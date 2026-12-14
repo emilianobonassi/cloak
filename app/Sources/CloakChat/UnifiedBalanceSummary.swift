@@ -7,7 +7,7 @@ public struct UnifiedBalanceSummary: Sendable, Equatable {
         public var name: String { meta.0 }
         public var assetLabel: String { meta.1 }
         private var meta: (String, String) {
-            switch self { case .arc: ("Arc", "USDC"); case .base: ("Base", "USDC · Venice & Surplus"); case .tempo: ("Tempo", "USDC.e · Boundless"); case .ethereum: ("Ethereum", "ETH · Anon Inference") }
+            switch self { case .arc: ("Arc", "USDC"); case .base: ("Base", "USDC"); case .tempo: ("Tempo", "USDC.e"); case .ethereum: ("Ethereum", "ETH") }
         }
     }
 

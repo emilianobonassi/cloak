@@ -16,6 +16,7 @@ struct WalletsPane: View {
     @State private var refreshingAll = false; @State private var lastRefreshedAt: Date?
     @State private var compatKeys: [SettingsView.CloudProviderTab: Bool] = [:]
     @State private var selectedTypes: Set<SettingsView.CloudPrivacyTag> = []
+    @State private var onlyReady = false
     @State private var providerQuery = ""
     var previewHoveredProvider: SettingsView.CloudProviderTab? = nil; var previewSelectedTypes: Set<SettingsView.CloudPrivacyTag>? = nil; var previewBypassTerms = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
@@ -96,9 +97,11 @@ struct WalletsPane: View {
                 let activeFilter = previewSelectedTypes ?? selectedTypes
                 let taxonomy = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running)
                 let allowedProviders = SettingsView.CloudProviderTab.allProviders.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) }
+                let readiness = buildReadinessOverview(allowed: allowedProviders)
                 let q = providerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let visibleProviders = allowedProviders
                     .filter { provider in
+                        if onlyReady && !isProviderReady(provider) { return false }
                         if !activeFilter.isEmpty && !taxonomy.matches(provider: provider, selected: activeFilter) { return false }
                         guard !q.isEmpty else { return true }
                         return provider.title.lowercased().contains(q) || providerRail(for: provider).lowercased().contains(q)
@@ -107,11 +110,23 @@ struct WalletsPane: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if termsAccepted {
-                            UnifiedBalanceCard(summary: unified, primaryActionTitle: (running || tokenReady) ? "Refresh All" : nil, primaryActionBusy: refreshingAll, lastRefreshedAt: lastRefreshedAt, arrivalTarget: .cloudAndFundsOverview, primaryAction: (running || tokenReady) ? { Task { await refreshAll() } } : nil, embeddedInForm: false)
+                            UnifiedBalanceCard(
+                                summary: unified,
+                                readiness: readiness,
+                                primaryActionTitle: (running || tokenReady) ? "Refresh" : nil,
+                                primaryActionBusy: refreshingAll,
+                                secondaryActionTitle: settings.effectiveSecurityProfile == .privateCloud ? "Bridge…" : nil,
+                                secondaryAction: settings.effectiveSecurityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil,
+                                lastRefreshedAt: lastRefreshedAt,
+                                arrivalTarget: .cloudAndFundsOverview,
+                                primaryAction: (running || tokenReady) ? { Task { await refreshAll() } } : nil,
+                                onSelectProvider: openCloudProvider,
+                                embeddedInForm: false
+                            )
                         } else {
                             HStack(spacing: 10) {
                                 Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text("API-key and OAuth providers work right away. Accept Beta Wallet Terms to create or spend from self-custodial wallets.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Text("API-key and OAuth providers work right away (\(readiness.readyCount) of \(readiness.totalCount) ready). Accept Beta Wallet Terms to create or spend from self-custodial wallets.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 8)
                                 Button("Review Terms…") { activeSheet = .terms }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             }.cloudOverviewSurface()
@@ -122,7 +137,7 @@ struct WalletsPane: View {
                             VeniceAccountCreditSection(venice: veniceMode, running: tokenReady, compact: true, onManage: { openCloudProvider(.venice) }, embeddedInForm: false)
                         }
                         if !running { StartRow(supervisor: supervisor, download: download, showDetails: showStatus).cloudOverviewSurface() }
-                        providersGallerySection(allowed: allowedProviders, visible: visibleProviders, activeFilter: activeFilter, taxonomy: taxonomy, torRunning: running)
+                        providersGallerySection(allowed: allowedProviders, visible: visibleProviders, readyCount: readiness.readyCount, activeFilter: activeFilter, taxonomy: taxonomy, torRunning: running)
                         if settings.effectiveSecurityProfile == .privateCloud { secretsBrokerCard }
                         if termsAccepted { inspectBridgeAndBackupCard }
                         if settings.effectiveSecurityProfile == .anonCloud {
@@ -165,16 +180,30 @@ struct WalletsPane: View {
     private static let galleryColumns = [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 10, alignment: .top)]
 
     @ViewBuilder
-    private func providersGallerySection(allowed: [SettingsView.CloudProviderTab], visible: [SettingsView.CloudProviderTab], activeFilter: Set<SettingsView.CloudPrivacyTag>, taxonomy: SettingsView.CloudPrivacyTaxonomy.Snapshot, torRunning: Bool) -> some View {
+    private func providersGallerySection(allowed: [SettingsView.CloudProviderTab], visible: [SettingsView.CloudProviderTab], readyCount: Int, activeFilter: Set<SettingsView.CloudPrivacyTag>, taxonomy: SettingsView.CloudPrivacyTaxonomy.Snapshot, torRunning: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(trailingWrap: .trailing) {
                 HStack(spacing: 8) {
                     Text("Cloud Providers").font(.subheadline.weight(.semibold))
-                    Text(activeFilter.isEmpty && providerQuery.isEmpty ? "\(allowed.count)" : "\(visible.count) of \(allowed.count)")
+                    Text(activeFilter.isEmpty && providerQuery.isEmpty && !onlyReady ? "\(allowed.count)" : "\(visible.count) of \(allowed.count)")
                         .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1.5).background(Color.primary.opacity(0.07), in: Capsule())
-                    if !activeFilter.isEmpty || !providerQuery.isEmpty {
-                        Button("Clear filters") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.buttonStyle(.borderless).font(.caption)
+                    if readyCount > 0 && readyCount < allowed.count {
+                        Button {
+                            withAnimation(reduceMotion ? nil : Motion.quick) { onlyReady.toggle() }
+                        } label: {
+                            Text("Ready (\(readyCount))")
+                                .font(.caption.weight(onlyReady ? .semibold : .medium))
+                                .foregroundStyle(onlyReady ? Color.accentColor : .secondary)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(onlyReady ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.045), in: Capsule())
+                                .overlay(Capsule().strokeBorder(onlyReady ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.09), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .tip("Show only configured or funded providers")
+                    }
+                    if !activeFilter.isEmpty || !providerQuery.isEmpty || onlyReady {
+                        Button("Clear filters") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = ""; onlyReady = false } }.buttonStyle(.borderless).font(.caption)
                     }
                 }
             } trailing: {
@@ -219,7 +248,7 @@ struct WalletsPane: View {
                     if settings.effectiveSecurityProfile != .privateCloud && !settings.offlineSessionEnforced {
                         Button("Switch to All modes") { settings.securityProfile = .privateCloud }.controlSize(.small).buttonStyle(.cloakProminent).fixedSize()
                     }
-                    Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.controlSize(.small).fixedSize()
+                    Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = ""; onlyReady = false } }.controlSize(.small).fixedSize()
                 }.cloudOverviewSurface()
             } else {
                 LazyVGrid(columns: Self.galleryColumns, spacing: 10) { ForEach(visible) { providerCard(for: $0, activeFilter: activeFilter, taxonomy: taxonomy) } }
@@ -311,6 +340,61 @@ struct WalletsPane: View {
         case .deepInfra: "Direct OpenAI-compatible host"; case .akashMl: "Direct AkashML host · API key"; case .malibu: "Apple Silicon pool · 1M free tokens/day"
         case .pearl: "Prepaid USD · Dynamic /models · Global/EU"
         }
+    }
+
+    private func isProviderReady(_ provider: SettingsView.CloudProviderTab) -> Bool {
+        switch provider {
+        case .wallets: false
+        case .zkapi: (payer.withdrawal?.privateBalance ?? 0) > 0 && payer.state != .taken && payer.band(at: .now) != .due
+        case .boundless: ((wallet.look?.deposit).flatMap { $0.gone == true ? nil : $0.left.units } ?? 0) > 0 || (wallet.look?.balance.units ?? 0) > 0
+        case .near: nearMode.hasKey == true && nearMode.keyVerification != .rejected
+        case .venice:
+            if settings.venicePays == .key {
+                switch veniceMode.accountReadiness() { case .ready, .uncheckedSaved: true; default: false }
+            } else { (veniceMode.credit?.usd ?? 0) > 0 || (veniceMode.funds?.units ?? 0) > 0 }
+        case .surplus:
+            settings.surplusPays == .key
+                ? (surplusMode.hasKey == true && surplusMode.keyAccountStop == nil && surplusMode.keyAccount?.canSpend != false)
+                : ((surplusMode.funds?.units ?? 0) > 0)
+        case .orbio: AppDelegate.current?.madeOrbioMode?.isConnected == true
+        case .openGradient:
+            AppDelegate.current?.madeOpenGradientMode.map { og in
+                og.isPrivateConfigured || (og.opgWallet.map { !$0.opgBalanceWei.isEmpty && $0.opgBalanceWei != "0" } ?? false)
+            } ?? false
+        case .chutes: !settings.chutesE2EEEnabled && compatKeys[.chutes] == true
+        case .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu: compatKeys[provider] == true
+        }
+    }
+
+    private func buildReadinessOverview(allowed: [SettingsView.CloudProviderTab]) -> CloudReadinessOverview {
+        var ready = 0, fundedWallets = 0, keyOrAccount = 0
+        var credits: [CloudReadinessOverview.CreditChip] = []
+        for p in allowed {
+            guard isProviderReady(p) else { continue }
+            ready += 1
+            let isWalletBacked: Bool = switch p {
+            case .zkapi, .boundless: true
+            case .venice: settings.venicePays == .wallet
+            case .surplus: settings.surplusPays == .wallet
+            default: false
+            }
+            if isWalletBacked { fundedWallets += 1 } else { keyOrAccount += 1 }
+        }
+        if allowed.contains(.venice), settings.venicePays == .key, case .ready(let a) = veniceMode.accountReadiness() {
+            if let d = a.diem, d > 0 { credits.append(.init(id: .venice, title: "Venice", value: "\(VeniceAccountCreditSection.formatDIEM(d)) DIEM")) }
+            else if let u = a.usd, u > 0 { credits.append(.init(id: .venice, title: "Venice", value: u.formatted(.currency(code: "USD")))) }
+        }
+        if allowed.contains(.surplus), settings.surplusPays == .key, let usd = surplusMode.keyAccount?.usd, usd > 0 {
+            credits.append(.init(id: .surplus, title: "Surplus", value: usd.formatted(.currency(code: "USD"))))
+        }
+        if allowed.contains(.orbio), let bal = AppDelegate.current?.madeOrbioMode?.status?.connection.keyInfo?.balanceUsd, bal.isFinite, bal > 0 {
+            credits.append(.init(id: .orbio, title: "Orbio", value: bal.formatted(.currency(code: "USD"))))
+        }
+        if allowed.contains(.openGradient), let og = AppDelegate.current?.madeOpenGradientMode?.opgWallet,
+           !og.opgBalanceWei.isEmpty, og.opgBalanceWei != "0", !og.opgBalanceDisplay.isEmpty {
+            credits.append(.init(id: .openGradient, title: "OpenGradient", value: og.opgBalanceDisplay))
+        }
+        return CloudReadinessOverview(readyCount: ready, totalCount: allowed.count, fundedWalletCount: fundedWallets, apiKeyOrAccountCount: keyOrAccount, accountCredits: credits)
     }
 
     private func providerStatus(for provider: SettingsView.CloudProviderTab) -> OverviewStatus {

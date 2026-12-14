@@ -410,18 +410,103 @@ struct CloudProviderTopBar: View {
 }
 
 struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
+    private struct ScrollEdges: Equatable, Sendable { let left: Bool; let right: Bool }
     let tabs: [Tab]; @Binding var selection: Tab; let title: (Tab) -> String; var showsTrafficSigil = true, emphasizePairing = false
     @Namespace private var activeTabNS
+    @State private var canScrollLeft = false
+    @State private var canScrollRight = false
+    @State private var scrollAnchorIndex = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                ViewThatFits(in: .horizontal) { tabStrip; ScrollView(.horizontal, showsIndicators: false) { tabStrip } }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .horizontal) {
+                    tabTrack(tabStrip)
+                    scrollableTabTrack
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()
         }
+    }
+
+    private var scrollableTabTrack: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) { tabStrip }
+            .onScrollGeometryChange(for: ScrollEdges.self) { geo in
+                ScrollEdges(
+                    left: geo.contentOffset.x > 2,
+                    right: geo.contentOffset.x + geo.containerSize.width < geo.contentSize.width - 2
+                )
+            } action: { _, next in
+                if canScrollLeft != next.left { canScrollLeft = next.left }
+                if canScrollRight != next.right { canScrollRight = next.right }
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    if canScrollLeft {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 28)
+                    }
+                    Rectangle().fill(.black)
+                    if canScrollRight {
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 28)
+                    }
+                }
+            }
+            .overlay(alignment: .leading) {
+                if canScrollLeft { scrollEdgeButton(direction: -1, proxy: proxy) }
+            }
+            .overlay(alignment: .trailing) {
+                if canScrollRight { scrollEdgeButton(direction: 1, proxy: proxy) }
+            }
+            .onAppear {
+                scrollAnchorIndex = tabs.firstIndex(of: selection) ?? 0
+                proxy.scrollTo(selection.id, anchor: .center)
+            }
+            .onChange(of: selection) { _, next in
+                scrollAnchorIndex = tabs.firstIndex(of: next) ?? 0
+                withAnimation(reduceMotion ? nil : Motion.quick) { proxy.scrollTo(next.id, anchor: .center) }
+            }
+        }
+        .modifier(TabTrackChrome())
+    }
+
+    private func scrollEdgeButton(direction: Int, proxy: ScrollViewProxy) -> some View {
+        let isLeft = direction < 0
+        return Button {
+            guard !tabs.isEmpty else { return }
+            let step = max(1, min(2, tabs.count - 1))
+            let target = min(max(scrollAnchorIndex + direction * step, 0), tabs.count - 1)
+            scrollAnchorIndex = target
+            withAnimation(reduceMotion ? nil : Motion.settle) {
+                proxy.scrollTo(tabs[target].id, anchor: isLeft ? .leading : .trailing)
+            }
+        } label: {
+            Image(systemName: isLeft ? "chevron.left" : "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+                .frame(maxHeight: .infinity)
+                .background(
+                    LinearGradient(
+                        colors: isLeft
+                            ? [Color(nsColor: .windowBackgroundColor).opacity(0.88), Color(nsColor: .windowBackgroundColor).opacity(0)]
+                            : [Color(nsColor: .windowBackgroundColor).opacity(0), Color(nsColor: .windowBackgroundColor).opacity(0.88)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLeft ? "Scroll tabs left" : "Scroll tabs right")
+        .tip(isLeft ? "Scroll left to see earlier tabs" : "Scroll right to see more tabs")
+    }
+
+    private func tabTrack<Content: View>(_ content: Content) -> some View {
+        content.fixedSize(horizontal: true, vertical: false).modifier(TabTrackChrome())
     }
 
     private var tabStrip: some View {
@@ -437,10 +522,21 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
                                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 2, y: 0.5).matchedGeometryEffect(id: "subTabActive", in: activeTabNS)
                             }
                         }
-                }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.97, hoverOpacity: 0.075, suppressHover: active)).accessibilityAddTraits(active ? .isSelected : [])
+                }
+                .id(tab.id)
+                .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.97, hoverOpacity: 0.075, suppressHover: active)).accessibilityAddTraits(active ? .isSelected : [])
             }
-        }.padding(3).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)).fixedSize(horizontal: true, vertical: false)
+        }.padding(3)
+    }
+}
+
+private struct TabTrackChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        content
+            .background(Color.primary.opacity(0.055), in: shape)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
     }
 }
 
