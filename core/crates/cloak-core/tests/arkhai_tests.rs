@@ -168,7 +168,7 @@ fn compute_intent_router_respects_ram_budget_and_security_profile() {
     });
     assert!(priv_public.rails.iter().find(|r| r.rail == ComputeRailKind::AntseedSwarm).unwrap().eligible);
 
-    // LocalOnly & Offline Session fail closed on all external rails.
+    // LocalOnly & Offline Session fail closed on all external rails; an oversized/VM workload returns NoFeasibleRoute instead of recommending an ineligible local host.
     let offline = route_compute_intent(&ComputeIntentRequest {
         workload_label: "H200 Eval".into(),
         required_vram_gb: 141,
@@ -181,8 +181,154 @@ fn compute_intent_router_respects_ram_budget_and_security_profile() {
         offline_session_enforced: true,
         has_tor_socket: true,
     });
-    assert_eq!(offline.recommended_rail, ComputeRailKind::LocalAppleSilicon);
+    assert_eq!(offline.recommended_rail, ComputeRailKind::NoFeasibleRoute);
     assert!(!offline.posture.allowed);
+    assert!(offline.rails.iter().all(|r| !r.eligible && !r.recommended && r.block_reason.is_some()));
+    assert!(offline.headline.to_ascii_lowercase().contains("no feasible"));
+    assert!(offline.rationale.contains("141 GB") && offline.rationale.contains("Offline Session"));
+
+    // Local workloads that DO fit local RAM still recommend LocalAppleSilicon cleanly under Offline Session.
+    let offline_local_fit = route_compute_intent(&ComputeIntentRequest {
+        workload_label: "Local LoRA".into(),
+        required_vram_gb: 24,
+        hours: 2,
+        max_budget_cents: 0,
+        prefer_private_weights: true,
+        needs_dedicated_vm: false,
+        host_ram_gb_override: Some(48),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: true,
+        has_tor_socket: false,
+    });
+    assert_eq!(offline_local_fit.recommended_rail, ComputeRailKind::LocalAppleSilicon);
+    let local_card = offline_local_fit.rails.iter().find(|r| r.rail == ComputeRailKind::LocalAppleSilicon).unwrap();
+    assert!(local_card.eligible && local_card.recommended && local_card.block_reason.is_none());
+    assert!(offline_local_fit.rationale.contains("fits") && offline_local_fit.rationale.contains("Offline Session"));
+}
+
+#[test]
+fn b12_compute_chooser_never_recommends_ineligible_rail_and_filters_all_paid_budgets() {
+    // 1. Ineligible local + Arkhai over budget (VM required) -> NoFeasibleRoute, never LocalAppleSilicon.
+    let over_budget_vm = route_compute_intent(&ComputeIntentRequest {
+        workload_label: "H200 Over Cap".into(),
+        required_vram_gb: 141,
+        hours: 4,
+        max_budget_cents: 500, // $5.00 < $13.00 H200 estimate
+        prefer_private_weights: true,
+        needs_dedicated_vm: true,
+        host_ram_gb_override: Some(48),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        has_tor_socket: true,
+    });
+    assert_eq!(over_budget_vm.recommended_rail, ComputeRailKind::NoFeasibleRoute);
+    assert!(over_budget_vm.rails.iter().all(|r| !r.eligible && !r.recommended && r.block_reason.is_some()));
+    assert!(over_budget_vm.rationale.contains("$5.00"));
+
+    // 2. Budget filtering applies consistently across Private Cloud ($4.80), Antseed ($3.40), and Arkhai ($9.60).
+    let antseed_only_budget = route_compute_intent(&ComputeIntentRequest {
+        workload_label: "Public 64GB Burst".into(),
+        required_vram_gb: 64,
+        hours: 4,
+        max_budget_cents: 400, // $4.00 fits Antseed ($3.40), excludes Private Cloud ($4.80) and Arkhai ($9.60)
+        prefer_private_weights: false,
+        needs_dedicated_vm: false,
+        host_ram_gb_override: Some(48),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        has_tor_socket: true,
+    });
+    assert_eq!(antseed_only_budget.recommended_rail, ComputeRailKind::AntseedSwarm);
+    let cld = antseed_only_budget.rails.iter().find(|r| r.rail == ComputeRailKind::PrivateCloudInference).unwrap();
+    let swm = antseed_only_budget.rails.iter().find(|r| r.rail == ComputeRailKind::AntseedSwarm).unwrap();
+    let ark = antseed_only_budget.rails.iter().find(|r| r.rail == ComputeRailKind::ArkhaiScm).unwrap();
+    assert!(!cld.eligible && !cld.recommended && cld.block_reason.as_deref().unwrap_or("").contains("$4.00"));
+    assert!(swm.eligible && swm.recommended && swm.block_reason.is_none());
+    assert!(!ark.eligible && !ark.recommended && ark.block_reason.as_deref().unwrap_or("").contains("$4.00"));
+
+    // 3. Lower budget ($3.00) eliminates Antseed ($3.40) as well -> explicit NoFeasibleRoute.
+    let all_paid_over_budget = route_compute_intent(&ComputeIntentRequest {
+        workload_label: "Public 64GB Too Tight".into(),
+        required_vram_gb: 64,
+        hours: 4,
+        max_budget_cents: 300,
+        prefer_private_weights: false,
+        needs_dedicated_vm: false,
+        host_ram_gb_override: Some(48),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        has_tor_socket: true,
+    });
+    assert_eq!(all_paid_over_budget.recommended_rail, ComputeRailKind::NoFeasibleRoute);
+    assert!(all_paid_over_budget.rails.iter().all(|r| !r.eligible && !r.recommended && r.block_reason.is_some()));
+    assert_eq!(
+        serde_json::to_value(all_paid_over_budget.recommended_rail).unwrap(),
+        serde_json::json!("noFeasibleRoute")
+    );
+
+    // 4. High VRAM (>80 GB) public workload where Arkhai exceeds budget falls back to eligible Private Cloud (not ineligible Local).
+    let cloud_fallback = route_compute_intent(&ComputeIntentRequest {
+        workload_label: "Public 100GB Eval".into(),
+        required_vram_gb: 100,
+        hours: 4,
+        max_budget_cents: 500, // $5.00 < $13.00 Arkhai H200, >= $4.80 Private Cloud
+        prefer_private_weights: false,
+        needs_dedicated_vm: false,
+        host_ram_gb_override: Some(48),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        has_tor_socket: true,
+    });
+    assert_eq!(cloud_fallback.recommended_rail, ComputeRailKind::PrivateCloudInference);
+
+    // 5. Exhaustive invariant matrix: recommended ALWAYS implies eligible, block_reason matches !eligible, and budgets/posture hold.
+    for profile in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud, SecurityProfile::PrivateCloud] {
+        for offline in [false, true] {
+            for tor in [false, true] {
+                for vram in [16u32, 64, 141] {
+                    for vm in [false, true] {
+                        for priv_w in [false, true] {
+                            for budget in [0u64, 100, 350, 500, 5_000] {
+                                let res = route_compute_intent(&ComputeIntentRequest {
+                                    workload_label: "Matrix".into(),
+                                    required_vram_gb: vram,
+                                    hours: 4,
+                                    max_budget_cents: budget,
+                                    prefer_private_weights: priv_w,
+                                    needs_dedicated_vm: vm,
+                                    host_ram_gb_override: Some(48),
+                                    security_profile: profile,
+                                    offline_session_enforced: offline,
+                                    has_tor_socket: tor,
+                                });
+                                assert_eq!(res.rails.len(), 4);
+                                for r in &res.rails {
+                                    assert!(r.rail != ComputeRailKind::NoFeasibleRoute);
+                                    assert!(!r.recommended || r.eligible, "recommended rail must be eligible: {r:?}");
+                                    assert_eq!(r.eligible, r.block_reason.is_none(), "eligible/block_reason mismatch: {r:?}");
+                                    if budget > 0 && r.rail != ComputeRailKind::LocalAppleSilicon && r.estimated_total_cents > budget {
+                                        assert!(!r.eligible, "paid rail over budget must be ineligible: {r:?}");
+                                    }
+                                    if !res.posture.allowed && r.rail != ComputeRailKind::LocalAppleSilicon {
+                                        assert!(!r.eligible, "remote rail must be ineligible when posture blocks egress: {r:?}");
+                                    }
+                                }
+                                let rec_count = res.rails.iter().filter(|r| r.recommended).count();
+                                if res.recommended_rail == ComputeRailKind::NoFeasibleRoute {
+                                    assert_eq!(rec_count, 0);
+                                    assert!(res.rails.iter().all(|r| !r.eligible));
+                                    assert!(res.headline.to_ascii_lowercase().contains("no feasible"));
+                                } else {
+                                    assert_eq!(rec_count, 1);
+                                    assert!(res.rails.iter().any(|r| r.rail == res.recommended_rail && r.recommended && r.eligible));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

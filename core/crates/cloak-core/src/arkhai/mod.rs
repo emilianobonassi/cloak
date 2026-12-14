@@ -389,7 +389,13 @@ pub struct ComputeIntentRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ComputeRailKind { LocalAppleSilicon, PrivateCloudInference, AntseedSwarm, ArkhaiScm }
+pub enum ComputeRailKind {
+    LocalAppleSilicon,
+    PrivateCloudInference,
+    AntseedSwarm,
+    ArkhaiScm,
+    NoFeasibleRoute,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -419,48 +425,95 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     let posture = evaluate_arkhai_network_posture(req.security_profile, req.offline_session_enforced, req.has_tor_socket);
     let hrs = u64::from(req.hours.clamp(1, 9_999));
     let usable = (ram.saturating_mul(70) / 100).max(4);
-    let local_ok = u64::from(req.required_vram_gb) <= usable && !req.needs_dedicated_vm;
+    let host_label = if cfg!(target_os = "macos") { "Mac" } else { "device" };
+    let fits_ram = u64::from(req.required_vram_gb) <= usable;
+    let local_ok = fits_ram && !req.needs_dedicated_vm;
     let gpu = match req.required_vram_gb { 142.. => ArkhaiGpu::B200, 81..=141 => ArkhaiGpu::H200, 49..=80 => ArkhaiGpu::H100, _ => ArkhaiGpu::A100 };
     let gpus = req.required_vram_gb.div_ceil(gpu.expected_min_vram_gb()).clamp(1, 8);
     let ark_est = gpu.reference_hourly_cents_per_gpu().saturating_mul(u64::from(gpus)).saturating_mul(hrs);
     let (cld_est, swm_est) = (120u64.saturating_mul(hrs), 85u64.saturating_mul(hrs));
-    let cld_ok = posture.allowed && !req.needs_dedicated_vm && !req.prefer_private_weights;
-    let swm_ok = req.security_profile == SecurityProfile::PrivateCloud
+    let within_budget = |est: u64| req.max_budget_cents == 0 || est <= req.max_budget_cents;
+    let budget_blk = |est: u64| {
+        (req.max_budget_cents > 0 && est > req.max_budget_cents).then(|| {
+            format!("Est. {} exceeds {} ceiling.", format_usd_cents(est), format_usd_cents(req.max_budget_cents))
+        })
+    };
+    let cld_ok = posture.allowed && !req.needs_dedicated_vm && !req.prefer_private_weights && within_budget(cld_est);
+    let swm_ok = posture.allowed
+        && req.security_profile == SecurityProfile::PrivateCloud
         && !req.offline_session_enforced
         && !req.needs_dedicated_vm
-        && !req.prefer_private_weights;
-    let ark_ok = posture.allowed && (req.max_budget_cents == 0 || ark_est <= req.max_budget_cents);
-    let rec = if local_ok || !posture.allowed {
-        ComputeRailKind::LocalAppleSilicon
-    } else if req.needs_dedicated_vm || req.prefer_private_weights || req.required_vram_gb > 80 {
-        if ark_ok { ComputeRailKind::ArkhaiScm } else { ComputeRailKind::LocalAppleSilicon }
-    } else if cld_ok { ComputeRailKind::PrivateCloudInference } else if ark_ok { ComputeRailKind::ArkhaiScm } else { ComputeRailKind::LocalAppleSilicon };
-    let ark_blk = posture.block_reason.clone().or_else(|| (req.max_budget_cents > 0 && ark_est > req.max_budget_cents).then(|| format!("Est. {} exceeds ceiling.", format_usd_cents(ark_est))));
-    let vm_blk = posture.block_reason.clone().or_else(|| (req.needs_dedicated_vm || req.prefer_private_weights).then(|| "Needs dedicated VM/private weights.".into()));
+        && !req.prefer_private_weights
+        && within_budget(swm_est);
+    let ark_ok = posture.allowed && within_budget(ark_est);
+    let local_blk = if local_ok {
+        None
+    } else if !fits_ram && req.needs_dedicated_vm {
+        Some(format!("Needs {} GB (> ~{usable} GB safe RAM on this {ram} GB {host_label}) and a dedicated VM.", req.required_vram_gb))
+    } else if !fits_ram {
+        Some(format!("Needs {} GB, exceeding ~{usable} GB safe RAM on this {ram} GB {host_label}.", req.required_vram_gb))
+    } else {
+        Some("Workload requires a dedicated remote VM.".into())
+    };
+    let ark_blk = posture.block_reason.clone().or_else(|| budget_blk(ark_est));
+    let vm_blk = (req.needs_dedicated_vm || req.prefer_private_weights).then(|| String::from("Needs dedicated VM/private weights."));
+    let cld_blk = posture.block_reason.clone().or_else(|| vm_blk.clone()).or_else(|| budget_blk(cld_est));
     let swm_blk = if req.offline_session_enforced || req.security_profile == SecurityProfile::LocalOnly {
         posture.block_reason.clone()
     } else if req.security_profile == SecurityProfile::AnonCloud {
         Some("Anon Cloud (Tor-only) blocks Antseed P2P.".into())
+    } else if !posture.allowed {
+        posture.block_reason.clone()
     } else {
-        vm_blk.clone()
+        vm_blk.or_else(|| budget_blk(swm_est))
     };
-    let host_label = if cfg!(target_os = "macos") { "Mac" } else { "device" };
-    let rails = [
-        (ComputeRailKind::LocalAppleSilicon, format!("This {host_label} ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), None),
+    let mut rails: Vec<RailScoreCard> = [
+        (ComputeRailKind::LocalAppleSilicon, format!("This {host_label} ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), local_blk.clone()),
         (ComputeRailKind::ArkhaiScm, format!("Arkhai SCM ({gpus} × {})", gpu.as_str()), ark_ok, ark_est, if posture.via_tor { "Dedicated VM · Tor" } else { "Dedicated VM" }, format!("Est. {} for {hrs} h + HW check.", format_usd_cents(ark_est)), ark_blk),
-        (ComputeRailKind::PrivateCloudInference, "Private Cloud Inference".into(), cld_ok, cld_est, if posture.via_tor { "ZDR/TEE · Tor" } else { "ZDR/TEE API" }, format!("Token-metered (est. {}).", format_usd_cents(cld_est)), vm_blk),
+        (ComputeRailKind::PrivateCloudInference, "Private Cloud Inference".into(), cld_ok, cld_est, if posture.via_tor { "ZDR/TEE · Tor" } else { "ZDR/TEE API" }, format!("Token-metered (est. {}).", format_usd_cents(cld_est)), cld_blk),
         (ComputeRailKind::AntseedSwarm, "Antseed P2P Swarm".into(), swm_ok, swm_est, "Peer inference · Private Cloud", format!("Peer burst (est. {}).", format_usd_cents(swm_est)), swm_blk),
     ]
     .into_iter()
     .map(|(rail, title, eligible, estimated_total_cents, priv_p, summary, block_reason)| RailScoreCard {
-        rail, title, eligible, recommended: rail == rec, estimated_total_cents, privacy_posture: priv_p.into(), summary, block_reason,
+        rail, title, eligible, recommended: false, estimated_total_cents, privacy_posture: priv_p.into(), summary, block_reason,
     })
     .collect();
+    let priority: &[ComputeRailKind] = if req.needs_dedicated_vm || req.prefer_private_weights || req.required_vram_gb > 80 {
+        &[ComputeRailKind::LocalAppleSilicon, ComputeRailKind::ArkhaiScm, ComputeRailKind::PrivateCloudInference, ComputeRailKind::AntseedSwarm]
+    } else {
+        &[ComputeRailKind::LocalAppleSilicon, ComputeRailKind::PrivateCloudInference, ComputeRailKind::AntseedSwarm, ComputeRailKind::ArkhaiScm]
+    };
+    let rec = priority
+        .iter()
+        .copied()
+        .find(|kind| rails.iter().any(|r| r.rail == *kind && r.eligible))
+        .unwrap_or(ComputeRailKind::NoFeasibleRoute);
+    if let Some(chosen) = rails.iter_mut().find(|r| r.rail == rec && r.eligible) {
+        chosen.recommended = true;
+    }
     let (headline, rationale) = match rec {
-        ComputeRailKind::LocalAppleSilicon => (format!("Run locally on this {ram} GB {host_label} ($0)"), posture.block_reason.clone().unwrap_or_else(|| format!("{} GB fits local RAM at $0.", req.required_vram_gb))),
+        ComputeRailKind::LocalAppleSilicon => (
+            format!("Run locally on this {ram} GB {host_label} ($0)"),
+            if let Some(ref block) = posture.block_reason {
+                format!("{} GB fits ~{usable} GB safe local RAM at $0; outbound compute is disabled ({}).", req.required_vram_gb, block.trim_end_matches('.'))
+            } else {
+                format!("{} GB fits ~{usable} GB safe local RAM at $0.", req.required_vram_gb)
+            },
+        ),
         ComputeRailKind::ArkhaiScm => (format!("Burst to Arkhai SCM ({gpus} × {} · est. {})", gpu.as_str(), format_usd_cents(ark_est)), "Dedicated VRAM or private weights; Alkahest caps exposure with a reclaim deadline.".into()),
         ComputeRailKind::PrivateCloudInference => (format!("Route to Private Cloud (est. {})", format_usd_cents(cld_est)), "Fits ZDR cloud inference without VM provisioning.".into()),
         ComputeRailKind::AntseedSwarm => (format!("Route to Antseed Swarm (est. {})", format_usd_cents(swm_est)), "Public burst fits decentralized swarm pricing.".into()),
+        ComputeRailKind::NoFeasibleRoute => {
+            let local_reason = local_blk.as_deref().unwrap_or("local host cannot satisfy workload").trim_end_matches('.');
+            let remote_reason = if let Some(ref block) = posture.block_reason {
+                block.trim_end_matches('.').to_string()
+            } else if req.max_budget_cents > 0 {
+                format!("all compatible remote rails exceed the {} budget ceiling", format_usd_cents(req.max_budget_cents))
+            } else {
+                "no remote rail satisfies the current security posture and workload constraints".into()
+            };
+            ("No feasible compute route".into(), format!("No feasible route: local ineligible ({local_reason}); remote blocked ({remote_reason})."))
+        }
     };
     ComputeRouteRecommendation { recommended_rail: rec, headline, rationale, rails, posture }
 }
