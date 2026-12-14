@@ -54,6 +54,12 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         let detail: String
         let selected: Bool
         var section: String? = nil
+        var priceSummary: String? = nil
+        var veniceTier: VeniceTier? = nil
+        var createdAt: Date? = nil
+        var freshnessBadge: CloudModelFreshness.Badge? = nil
+        var privacyBadge: CloudModelPrivacyBadge? = nil
+        var servingOptions: [CloudModelServingOption] = []
     }
 
     private static let usdPerMillionFormat = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
@@ -62,75 +68,279 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         "\(input.formatted(usdPerMillionFormat)) / \(output.formatted(usdPerMillionFormat)) per 1M"
     }
 
+    @MainActor
+    static func privateRoutePoolForCurrentApp() -> [CloudPrivateRouteMatch] {
+        if let chat = AppDelegate.current?.madeChat {
+            return privateRoutePool(chat: chat)
+        }
+        guard AppSettings.standard.effectiveSecurityProfile.allowsNear else { return [] }
+        return NearModel.defaultCatalog.map {
+            CloudPrivateRouteMatch(
+                providerID: Self.near.rawValue,
+                providerTitle: "NEAR AI",
+                modelID: $0.id,
+                modelName: $0.name,
+                strength: .verifiedTEE,
+                guaranteeLabel: "Verified TEE",
+                priceSummary: $0.pricingLabel,
+                isConfigured: false
+            )
+        }
+    }
+
+    @MainActor
+    static func privateRoutePool(chat: Chat) -> [CloudPrivateRouteMatch] {
+        let profile = chat.settings.effectiveSecurityProfile
+        var pool: [CloudPrivateRouteMatch] = []
+        if profile.allowsNear {
+            let configured = chat.nearMode.hasKey == true && chat.nearMode.keyVerification != .rejected
+            for m in chat.nearMode.models {
+                pool.append(CloudPrivateRouteMatch(
+                    providerID: Self.near.rawValue,
+                    providerTitle: "NEAR AI",
+                    modelID: m.id,
+                    modelName: m.name,
+                    strength: .verifiedTEE,
+                    guaranteeLabel: "Verified TEE",
+                    priceSummary: m.pricingLabel,
+                    isConfigured: configured
+                ))
+            }
+        }
+        if profile.allowsTokenInference {
+            let phalaReady = chat.phalaMode.hasKey == true
+            for m in chat.phalaMode.models {
+                let price = m.inputPerMillion.flatMap { i in m.outputPerMillion.map { Self.priceText(i, $0) } }
+                pool.append(CloudPrivateRouteMatch(
+                    providerID: Self.phala.rawValue,
+                    providerTitle: "Phala",
+                    modelID: m.id,
+                    modelName: m.name,
+                    strength: .verifiedTEE,
+                    guaranteeLabel: "Verified TEE",
+                    priceSummary: price,
+                    isConfigured: phalaReady
+                ))
+            }
+            let veniceReady: Bool = switch chat.settings.venicePays {
+            case .key: chat.veniceMode.isKeyRouteAvailable()
+            case .wallet: (chat.veniceMode.credit?.usd ?? 0) > 0 || (chat.veniceMode.funds?.units ?? 0) > 0
+            }
+            for m in chat.veniceMode.offered where !m.offline && m.tier.isVenicePrivate {
+                pool.append(CloudPrivateRouteMatch(
+                    providerID: Self.venice.rawValue,
+                    providerTitle: "Venice",
+                    modelID: m.id,
+                    modelName: m.name,
+                    strength: .zeroRetentionContract,
+                    guaranteeLabel: m.tier == .tee ? "Venice TEE · zero-retention" : "Venice Private · zero-retention",
+                    priceSummary: Self.priceText(m.input, m.output),
+                    isConfigured: veniceReady
+                ))
+            }
+            let orbioReady = chat.compatIsReady(.orbioIncognito)
+            for m in chat.compatModels[.orbioIncognito] ?? [] {
+                let price = (m.inputPerMillion != nil && m.outputPerMillion != nil) ? Self.priceText(m.inputPerMillion!, m.outputPerMillion!) : nil
+                pool.append(CloudPrivateRouteMatch(
+                    providerID: Self.orbioIncognito.rawValue,
+                    providerTitle: "Orbio Incognito",
+                    modelID: m.id,
+                    modelName: m.name,
+                    strength: .verifiedTEE,
+                    guaranteeLabel: "Attested TEE",
+                    priceSummary: price,
+                    isConfigured: orbioReady
+                ))
+            }
+        }
+        return pool
+    }
+
+    @MainActor
+    private func isTorEnabled(settings: AppSettings) -> Bool {
+        switch self {
+        case .near: settings.nearTor
+        case .orbioIncognito, .orbioGateway: settings.orbioTor
+        case .primeInference: settings.primeTor
+        case .pearl: settings.pearlTor
+        default: settings.tokenTor
+        }
+    }
+
+    @MainActor
+    private func isZDREnabled(settings: AppSettings) -> Bool {
+        switch self {
+        case .openRouter: settings.openrouterRequireZDR
+        case .engy: settings.engyRequireZDR
+        case .surplus: settings.surplusRequireZDR
+        default: false
+        }
+    }
+
+    @MainActor
+    func enrich(_ raw: ModelEntry, chat: Chat, privatePool: [CloudPrivateRouteMatch], now: Date = .now) -> ModelEntry {
+        var entry = raw
+        entry.freshnessBadge = CloudModelFreshnessStore.shared.badge(
+            provider: rawValue,
+            modelID: raw.id,
+            inlineCreatedAt: raw.createdAt,
+            now: now
+        )
+        let matches = CloudModelServingPlanner.findPrivateMatches(
+            for: raw.id,
+            excludingProviderID: rawValue,
+            candidates: privatePool
+        )
+        let ctx = CloudModelServingPlanner.Context(
+            providerID: rawValue,
+            providerTitle: title,
+            modelID: raw.id,
+            modelName: raw.name,
+            priceSummary: raw.priceSummary,
+            veniceTier: raw.veniceTier,
+            torEnabled: isTorEnabled(settings: chat.settings),
+            zdrEnabled: isZDREnabled(settings: chat.settings),
+            surplusZDRAvailable: chat.surplusMode.providerCatalog?.zdrRoutingAvailable == true,
+            privateMatches: matches
+        )
+        entry.privacyBadge = CloudModelServingPlanner.privacyBadge(for: ctx)
+        entry.servingOptions = CloudModelServingPlanner.servingOptions(for: ctx)
+        return entry
+    }
+
+    @MainActor
+    func newModelNames(chat: Chat, now: Date = .now) -> [String] {
+        let items: [(id: String, name: String, createdAt: Date?)] = switch self {
+        case .near: chat.nearMode.models.map { ($0.id, $0.name, $0.createdAt) }
+        case .phala: chat.phalaMode.models.map { ($0.id, $0.name, $0.createdAt) }
+        case .venice: chat.veniceMode.offered.filter { !$0.offline }.map { ($0.id, $0.name, $0.createdAt) }
+        case .surplus: chat.surplusMode.offered.map { ($0.id, $0.name, $0.createdAt) }
+        case .boundless: (chat.wallet.look?.models ?? []).map { ($0.id, Chat.shortModelName($0.id), $0.createdAt) }
+        case .zkapi: (chat.payer.models ?? []).map { ($0.id, Chat.shortModelName($0.id), $0.createdAt) }
+        default: payProvider.map { (chat.compatModels[$0] ?? []).map { ($0.id, $0.name, $0.createdAt) } } ?? []
+        }
+        return items.compactMap { item in
+            CloudModelFreshnessStore.shared.badge(provider: rawValue, modelID: item.id, inlineCreatedAt: item.createdAt, now: now) != nil ? item.name : nil
+        }
+    }
+
+    @MainActor
+    func activeModelMetadata(chat: Chat, conversation: Conversation?, now: Date = .now) -> (freshness: CloudModelFreshness.Badge?, privacy: CloudModelPrivacyBadge?) {
+        let entries = modelEntries(chat: chat, conversation: conversation, isActive: true)
+        if let active = entries.first(where: \.selected) {
+            return (active.freshnessBadge, active.privacyBadge)
+        }
+        let activeID: String? = switch self {
+        case .near: chat.resolvedNearModelID(for: conversation)
+        case .phala: chat.phalaMode.selectedModelID
+        case .venice: conversation?.venice?.model ?? chat.veniceMode.effectiveChoice?.id
+        case .surplus: conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
+        case .boundless: chat.wallet.model
+        case .zkapi: chat.payer.model ?? chat.settings.vModel
+        default: payProvider.map { chat.settings.compatModel(for: $0) }
+        }
+        guard let activeID, !activeID.isEmpty else { return (nil, nil) }
+        let pool = Self.privateRoutePool(chat: chat)
+        let veniceTier: VeniceTier? = self == .venice ? (conversation?.venice?.tier ?? chat.veniceMode.effectiveChoice?.tier) : nil
+        let synthetic = enrich(
+            ModelEntry(id: activeID, name: Chat.shortModelName(activeID), detail: "", selected: true, veniceTier: veniceTier),
+            chat: chat,
+            privatePool: pool,
+            now: now
+        )
+        return (synthetic.freshnessBadge, synthetic.privacyBadge)
+    }
+
     private static func surplusEntry(_ m: SurplusModel, selected: String?, isActive: Bool) -> ModelEntry {
         let disc = m.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
-        return ModelEntry(id: m.id, name: m.name, detail: "\(disc)\(m.provider) · \(priceText(m.inputPerMillion, m.outputPerMillion))", selected: isActive && m.id == selected)
+        let price = priceText(m.inputPerMillion, m.outputPerMillion)
+        return ModelEntry(id: m.id, name: m.name, detail: "\(disc)\(m.provider) · \(price)", selected: isActive && m.id == selected, priceSummary: price, createdAt: m.createdAt)
     }
 
     @MainActor
     func filteredModelEntries(chat: Chat, conversation: Conversation?, isActive: Bool, query q: String, limit: Int) -> (total: Int, items: [ModelEntry]) {
+        let pool = Self.privateRoutePool(chat: chat)
+        let now = Date.now
         if self == .surplus {
             let all = chat.surplusMode.offered, sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
-            let matched = q.isEmpty ? all : all.filter {
-                $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.provider.lowercased().contains(q)
-            }
-            return (all.count, matched.prefix(limit).map { Self.surplusEntry($0, selected: sel, isActive: isActive) })
+            let enriched = all.map { enrich(Self.surplusEntry($0, selected: sel, isActive: isActive), chat: chat, privatePool: pool, now: now) }
+            let matched = q.isEmpty ? enriched : enriched.filter { Self.matchesFilter($0, query: q) }
+            let ordered = Self.floatNewToTop(matched)
+            return (all.count, Array(ordered.prefix(limit)))
         }
-        let entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive)
-        let matched = q.isEmpty ? entries : entries.filter {
-            $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.detail.lowercased().contains(q)
-        }
-        return (entries.count, Array(matched.prefix(limit)))
+        let entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive, privatePool: pool, now: now)
+        let matched = q.isEmpty ? entries : entries.filter { Self.matchesFilter($0, query: q) }
+        let ordered = Self.floatNewToTop(matched)
+        return (entries.count, Array(ordered.prefix(limit)))
+    }
+
+    private static func matchesFilter(_ entry: ModelEntry, query q: String) -> Bool {
+        if entry.name.lowercased().contains(q) || entry.id.lowercased().contains(q) || entry.detail.lowercased().contains(q) { return true }
+        if q == "new", entry.freshnessBadge != nil { return true }
+        if let priv = entry.privacyBadge, priv.label.lowercased().contains(q) { return true }
+        return false
+    }
+
+    private static func floatNewToTop(_ entries: [ModelEntry]) -> [ModelEntry] {
+        let fresh = entries.filter { $0.freshnessBadge != nil }
+        guard !fresh.isEmpty else { return entries }
+        return fresh + entries.filter { $0.freshnessBadge == nil }
     }
 
     @MainActor
-    func modelEntries(chat: Chat, conversation: Conversation?, isActive: Bool) -> [ModelEntry] {
+    func modelEntries(chat: Chat, conversation: Conversation?, isActive: Bool, privatePool: [CloudPrivateRouteMatch]? = nil, now: Date = .now) -> [ModelEntry] {
+        let pool = privatePool ?? Self.privateRoutePool(chat: chat)
+        let raw: [ModelEntry]
         switch self {
         case .near:
             let sel = chat.resolvedNearModelID(for: conversation)
             let standard = chat.nearMode.standardModels.map {
-                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel)
+                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, priceSummary: $0.pricingLabel, createdAt: $0.createdAt)
             }
             let red = chat.nearMode.redTeamModels.map {
-                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, section: "NEAR AI Red")
+                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, section: "NEAR AI Red", priceSummary: $0.pricingLabel, createdAt: $0.createdAt)
             }
-            return standard + red
+            raw = standard + red
         case .phala:
             let sel = chat.phalaMode.selectedModelID
             let make: (PhalaModel, String?) -> ModelEntry = { m, section in
                 let price = m.inputPerMillion.flatMap { i in m.outputPerMillion.map { Self.priceText(i, $0) } }
-                return ModelEntry(id: m.id, name: m.name, detail: price ?? "Verified TEE", selected: isActive && m.id == sel, section: section)
+                return ModelEntry(id: m.id, name: m.name, detail: price ?? "Verified TEE", selected: isActive && m.id == sel, section: section, priceSummary: price, createdAt: m.createdAt)
             }
-            return chat.phalaMode.standardModels.map { make($0, nil) } + chat.phalaMode.uncensoredModels.map { make($0, "") }
+            raw = chat.phalaMode.standardModels.map { make($0, nil) } + chat.phalaMode.uncensoredModels.map { make($0, "") }
         case .venice:
             let sel = conversation?.venice?.model ?? chat.veniceMode.effectiveChoice?.id
-            return chat.veniceMode.offered.filter { !$0.offline }.map {
-                ModelEntry(id: $0.id, name: $0.name, detail: "\($0.tier.name) · \(Self.priceText($0.input, $0.output))", selected: isActive && $0.id == sel)
+            raw = chat.veniceMode.offered.filter { !$0.offline }.map {
+                let price = Self.priceText($0.input, $0.output)
+                return ModelEntry(id: $0.id, name: $0.name, detail: "\($0.tier.name) · \(price)", selected: isActive && $0.id == sel, priceSummary: price, veniceTier: $0.tier, createdAt: $0.createdAt)
             }
         case .surplus:
             let sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
-            return chat.surplusMode.offered.map { Self.surplusEntry($0, selected: sel, isActive: isActive) }
+            raw = chat.surplusMode.offered.map { Self.surplusEntry($0, selected: sel, isActive: isActive) }
         case .boundless:
-            return (chat.wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }.map {
-                ModelEntry(id: $0.id, name: Chat.shortModelName($0.id), detail: Self.priceText(Decimal($0.pricing.input), Decimal($0.pricing.output)), selected: isActive && $0.id == chat.wallet.model)
+            raw = (chat.wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }.map {
+                let price = Self.priceText(Decimal($0.pricing.input), Decimal($0.pricing.output))
+                return ModelEntry(id: $0.id, name: Chat.shortModelName($0.id), detail: price, selected: isActive && $0.id == chat.wallet.model, priceSummary: price, createdAt: $0.createdAt)
             }
         case .zkapi:
             let models = chat.payer.models ?? []
             let rec = Payer.recommendedModels.compactMap { id in models.first { $0.id == id } }
-            return (rec + models.filter { !Payer.recommendedModels.contains($0.id) }).map { m in
+            raw = (rec + models.filter { !Payer.recommendedModels.contains($0.id) }).map { m in
                 let hold = Money.dollars(microUSD: m.cap)
-                let det = chat.payer.prices?[m.id]?.perMillion.map { "\(Self.priceText($0.input, $0.output)) · \(hold) hold" } ?? "\(hold) temporary hold"
-                return ModelEntry(id: m.id, name: Chat.shortModelName(m.id), detail: det, selected: isActive && m.id == chat.payer.model)
+                let price = chat.payer.prices?[m.id]?.perMillion.map { Self.priceText($0.input, $0.output) }
+                let det = price.map { "\($0) · \(hold) hold" } ?? "\(hold) temporary hold"
+                return ModelEntry(id: m.id, name: Chat.shortModelName(m.id), detail: det, selected: isActive && m.id == chat.payer.model, priceSummary: price, createdAt: m.createdAt)
             }
         default:
             guard let pay = payProvider else { return [] }
             let sel = chat.settings.compatModel(for: pay)
-            return (chat.compatModels[pay] ?? []).map { m in
+            raw = (chat.compatModels[pay] ?? []).map { m in
                 let price = (m.inputPerMillion != nil && m.outputPerMillion != nil) ? Self.priceText(m.inputPerMillion!, m.outputPerMillion!) : nil
                 let det = [m.subtitle, price].compactMap { $0 }.joined(separator: " · ")
-                return ModelEntry(id: m.id, name: m.name, detail: det, selected: isActive && m.id == sel)
+                return ModelEntry(id: m.id, name: m.name, detail: det, selected: isActive && m.id == sel, priceSummary: price, createdAt: m.createdAt)
             }
         }
+        return raw.map { enrich($0, chat: chat, privatePool: pool, now: now) }
     }
 
     @MainActor
@@ -191,8 +401,14 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
 
 struct TitlebarModePill: View {
     @Bindable var chat: Chat; let kind: Chat.Kind; var conversation: Conversation? = nil; var isPopout = false; let showLlamaSettings, showNearSettings: () -> Void
+    private struct PendingServingChoice {
+        let provider: CloudPickerProvider
+        let entry: CloudPickerProvider.ModelEntry
+    }
+
     @State private var localServerModels: [DiscoveredLocalModel]?
     @State private var inspectedCloud: CloudPickerProvider?
+    @State private var pendingServingChoice: PendingServingChoice?
     @State private var modelFilter = ""
     @State private var availDiskText = ""
     @State private var showUnconfiguredCloud = false
@@ -207,8 +423,19 @@ struct TitlebarModePill: View {
     private var activeCloudProvider: CloudPickerProvider? {
         CloudPickerProvider.from(kind: kind, payProvider: chat.activePayProvider(for: target))
     }
+    private var activeCloudMeta: (freshness: CloudModelFreshness.Badge?, privacy: CloudModelPrivacyBadge?) {
+        activeCloudProvider?.activeModelMetadata(chat: chat, conversation: target) ?? (nil, nil)
+    }
+    private var pillTooltip: String {
+        var parts = ["Run on \(primaryPlaceLabel) · \(chat.activeModelFullName(for: kind, conversation: target))"]
+        if let freshness = activeCloudMeta.freshness { parts.append(freshness.tooltip) }
+        if let privacy = activeCloudMeta.privacy { parts.append("\(privacy.label): \(privacy.tooltip)") }
+        parts.append("Click to choose where this chat runs.")
+        return parts.joined(separator: " ")
+    }
 
     var body: some View {
+        let meta = activeCloudMeta
         Button { chat.showingModelPicker.toggle() } label: {
             HStack(spacing: 5) {
                 if let logo = CloudProviderLogo.forChat(kind: kind, providerName: primaryPlaceLabel) { CloudProviderLogo(provider: logo, size: 14) }
@@ -216,6 +443,12 @@ struct TitlebarModePill: View {
                 Text(primaryPlaceLabel).fontWeight(.medium).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
                 Text(modelLabel).foregroundStyle(contrast == .increased ? Color.primary : Color.secondary).lineLimit(1).truncationMode(.tail).frame(minWidth: 0)
+                if let privacy = meta.privacy {
+                    Image(systemName: privacy.symbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(privacy.isCurrentlyPrivate ? Color.green : Color.teal)
+                        .accessibilityLabel(privacy.label)
+                }
                 Image(systemName: "chevron.down").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
             }.fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8).padding(.vertical, 4)
         }
@@ -260,13 +493,26 @@ struct TitlebarModePill: View {
                 .frame(width: 392)
                 if let inspected = inspectedCloud, chat.settings.effectiveSecurityProfile.allowsAnyCloud {
                     Divider()
-                    cloudModelSublist(for: inspected).frame(width: 316)
+                    if let choice = pendingServingChoice, choice.provider == inspected {
+                        CloudModelServingChooserView(
+                            modelName: choice.entry.name,
+                            providerTitle: inspected.title,
+                            freshnessBadge: choice.entry.freshnessBadge,
+                            options: choice.entry.servingOptions,
+                            onBack: { pendingServingChoice = nil },
+                            onSelect: { applyServingOption($0, for: choice) }
+                        )
+                        .frame(width: 344)
+                    } else {
+                        cloudModelSublist(for: inspected).frame(width: 344)
+                    }
                 }
             }
             .frame(maxHeight: 620)
             .task {
                 availDiskText = await Task.detached(priority: .utility) { Self.availableDiskLabel() }.value
                 inspectedCloud = activeCloudProvider
+                pendingServingChoice = nil
                 modelFilter = ""
                 chat.refreshCompatKeyStatuses()
                 if showCredits { await refreshCloudCreditsIfNeeded() }
@@ -278,8 +524,11 @@ struct TitlebarModePill: View {
             .onChange(of: showCredits) { _, on in
                 if on { Task { await refreshCloudCreditsIfNeeded() } }
             }
+            .onChange(of: chat.showingModelPicker) { _, open in
+                if !open { pendingServingChoice = nil }
+            }
         }
-        .tip("Run on \(primaryPlaceLabel) · \(chat.activeModelFullName(for: kind, conversation: target)). Click to choose where this chat runs.")
+        .tip(pillTooltip)
     }
 
     private nonisolated static func availableDiskLabel() -> String {
@@ -385,15 +634,17 @@ struct TitlebarModePill: View {
     private func cloudProviderRow(_ p: CloudPickerProvider) -> some View {
         let isActive = activeCloudProvider == p, isInspected = inspectedCloud == p
         let state = providerState(for: p)
+        let newNames = p.newModelNames(chat: chat)
         return CloudProviderPickerRow(
             provider: p,
             subtitle: providerSubtitle(p),
             state: state,
+            newModelNames: newNames,
             showCredits: showCredits,
             isActive: isActive,
             isInspected: isInspected,
-            onSelect: { modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } },
-            onInspect: { if inspectedCloud != p { modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } } },
+            onSelect: { pendingServingChoice = nil; modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } },
+            onInspect: { if inspectedCloud != p { pendingServingChoice = nil; modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } } },
             onConfigure: { openConfigure(for: p) }
         )
     }
@@ -474,25 +725,63 @@ struct TitlebarModePill: View {
                         }.padding(6)
                     } else {
                         ForEach(filtered) { item in
-                            Button { selectModel(item.id, displayName: item.name, on: p) } label: {
-                                HStack(alignment: .top, spacing: 6) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.name).font(.callout.weight(item.selected ? .semibold : .medium)).foregroundStyle(.primary).lineLimit(1)
-                                        if !item.detail.isEmpty { Text(item.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2) }
-                                    }
-                                    Spacer(minLength: 4)
-                                    if item.selected { Image(systemName: "checkmark").font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor).padding(.top, 2) }
-                                }
-                                .padding(.horizontal, 8).padding(.vertical, 5)
-                                .background(item.selected ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.tactile(cornerRadius: 7, pressScale: 0.985, hoverOpacity: 0.07, suppressHover: item.selected))
-                            .help(item.id)
+                            CloudModelPickerRow(
+                                item: item,
+                                onSelect: { handleModelSelection(item, on: p) },
+                                onChooseServingMode: item.servingOptions.count >= 2 ? {
+                                    pendingServingChoice = PendingServingChoice(provider: p, entry: item)
+                                } : nil
+                            )
                         }
                     }
                 }
             }
         }.padding(12)
+    }
+
+    private func handleModelSelection(_ item: CloudPickerProvider.ModelEntry, on p: CloudPickerProvider) {
+        if item.servingOptions.count >= 2,
+           !chat.settings.hasConfiguredCloudModel(provider: p.rawValue, modelID: item.id) {
+            pendingServingChoice = PendingServingChoice(provider: p, entry: item)
+            return
+        }
+        selectModel(item.id, displayName: item.name, on: p)
+    }
+
+    private func applyServingOption(_ option: CloudModelServingOption, for choice: PendingServingChoice) {
+        chat.settings.markCloudModelConfigured(provider: choice.provider.rawValue, modelID: choice.entry.id)
+        pendingServingChoice = nil
+        switch option.action {
+        case .keepModel(let torEnabled, let zdrEnabled):
+            if let tor = torEnabled {
+                switch choice.provider {
+                case .near: chat.settings.nearTor = tor
+                case .orbioIncognito, .orbioGateway: chat.settings.orbioTor = tor
+                case .primeInference: chat.settings.primeTor = tor
+                case .pearl: chat.settings.pearlTor = tor
+                default: chat.settings.tokenTor = tor
+                }
+            }
+            if let zdr = zdrEnabled {
+                switch choice.provider {
+                case .openRouter: chat.settings.openrouterRequireZDR = zdr
+                case .engy: chat.settings.engyRequireZDR = zdr
+                case .surplus: chat.settings.surplusRequireZDR = zdr
+                default: break
+                }
+            }
+            selectModel(choice.entry.id, displayName: choice.entry.name, on: choice.provider)
+        case .switchProvider(let targetProviderID, let targetModelID, let targetModelName):
+            guard let targetProvider = CloudPickerProvider(rawValue: targetProviderID) else {
+                selectModel(choice.entry.id, displayName: choice.entry.name, on: choice.provider)
+                return
+            }
+            chat.settings.markCloudModelConfigured(provider: targetProvider.rawValue, modelID: targetModelID)
+            selectModel(targetModelID, displayName: targetModelName, on: targetProvider)
+            if option.requiresSetup {
+                openConfigure(for: targetProvider)
+            }
+        }
     }
 
     private func selectModel(_ modelID: String, displayName: String, on p: CloudPickerProvider) {
@@ -660,6 +949,7 @@ private struct CloudProviderPickerRow: View {
     let provider: CloudPickerProvider
     let subtitle: String
     let state: CloudProviderPickerState
+    let newModelNames: [String]
     let showCredits: Bool
     let isActive: Bool
     let isInspected: Bool
@@ -668,17 +958,35 @@ private struct CloudProviderPickerRow: View {
     let onConfigure: () -> Void
     @State private var hovering = false
 
+    private var newModelsTooltip: String {
+        let sample = newModelNames.prefix(3).joined(separator: ", ")
+        let extra = newModelNames.count > 3 ? " +\(newModelNames.count - 3) more" : ""
+        return "New in \(provider.title) this week: \(sample)\(extra)."
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Button(action: onSelect) {
                 HStack(spacing: 8) {
                     CloudProviderLogo(provider: provider.logo, size: 15).frame(width: 18, height: 18)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(provider.title)
-                            .font(.callout.weight(isActive ? .semibold : .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        HStack(spacing: 5) {
+                            Text(provider.title)
+                                .font(.callout.weight(isActive ? .semibold : .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if !newModelNames.isEmpty {
+                                Text("New")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .fixedSize()
+                                    .help(newModelsTooltip)
+                            }
+                        }
                         Text(subtitle)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -811,5 +1119,93 @@ struct RoutePickerRow: View {
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(selected ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }.buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.985, hoverOpacity: 0.07, suppressHover: selected)).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct CloudModelPickerRow: View {
+    let item: CloudPickerProvider.ModelEntry
+    let onSelect: () -> Void
+    let onChooseServingMode: (() -> Void)?
+    @State private var hovering = false
+
+    private var rowTooltip: String {
+        var parts = [item.id]
+        if let fresh = item.freshnessBadge { parts.append(fresh.tooltip) }
+        if let priv = item.privacyBadge { parts.append("\(priv.label): \(priv.tooltip)") }
+        return parts.joined(separator: "\n")
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Button(action: onSelect) {
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(item.name)
+                                .font(.callout.weight(item.selected ? .semibold : .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if let freshness = item.freshnessBadge {
+                                CloudModelNewBadge(badge: freshness, compact: true)
+                            }
+                        }
+                        if item.privacyBadge != nil || !item.detail.isEmpty {
+                            HStack(spacing: 5) {
+                                if let privacy = item.privacyBadge {
+                                    CloudModelPrivacyPill(badge: privacy, compact: true)
+                                }
+                                if !item.detail.isEmpty {
+                                    Text(item.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(rowTooltip)
+
+            if let onChooseServingMode, hovering || item.selected {
+                Button(action: onChooseServingMode) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.tactile(cornerRadius: 5, pressScale: 0.92, hoverOpacity: 0.12))
+                .help("Compare serving options (cost, latency, and security guarantees)")
+                .accessibilityLabel("Choose serving mode for \(item.name)")
+            }
+
+            if item.selected {
+                Image(systemName: "checkmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            item.selected ? Color.accentColor.opacity(0.11) : (hovering ? Color.primary.opacity(0.06) : .clear),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .onHover { hovering = $0 }
+        .contextMenu {
+            if let onChooseServingMode {
+                Button("Choose serving mode…", action: onChooseServingMode)
+            }
+        }
+        .accessibilityAddTraits(item.selected ? .isSelected : [])
     }
 }

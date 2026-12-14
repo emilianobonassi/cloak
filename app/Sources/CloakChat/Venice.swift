@@ -55,6 +55,15 @@ public enum VeniceTier: String, Codable, Sendable, CaseIterable {
 
 public struct VeniceModel: Sendable, Equatable, Identifiable {
     public let id: String, name: String, tier: VeniceTier, offline: Bool, remapped: Bool, context: Int, input: Decimal, output: Decimal
+    public let createdAt: Date?
+
+    public init(
+        id: String, name: String, tier: VeniceTier, offline: Bool, remapped: Bool,
+        context: Int, input: Decimal, output: Decimal, createdAt: Date? = nil
+    ) {
+        self.id = id; self.name = name; self.tier = tier; self.offline = offline; self.remapped = remapped
+        self.context = context; self.input = input; self.output = output; self.createdAt = createdAt
+    }
 }
 
 public struct VeniceChat: Codable, Sendable, Equatable {
@@ -439,7 +448,7 @@ enum StreamHTTP {
 
 private struct Listed: Decodable {
     struct LossyEntry: Decodable { let entry: Entry?; init(from decoder: any Decoder) throws { entry = try? Entry(from: decoder) } }
-    struct Entry: Decodable { let id: String, type: String, model_spec: Spec }
+    struct Entry: Decodable { let id: String, type: String, created: Double?, model_spec: Spec }
     struct Spec: Decodable {
         enum Privacy: String, Decodable { case `private`, anonymized }
         struct Capabilities: Decodable { let supportsTeeAttestation: Bool }
@@ -452,7 +461,8 @@ private struct Listed: Decodable {
         data.compactMap(\.entry).filter { $0.type == "text" }.map { e in
             let s = e.model_spec
             return VeniceModel(id: e.id, name: s.name, tier: s.capabilities.supportsTeeAttestation ? .tee : s.privacy == .private ? .private : .anonymous,
-                               offline: s.offline, remapped: s.deprecation?.autoRemap ?? false, context: s.availableContextTokens, input: s.pricing.input.usd, output: s.pricing.output.usd)
+                               offline: s.offline, remapped: s.deprecation?.autoRemap ?? false, context: s.availableContextTokens, input: s.pricing.input.usd, output: s.pricing.output.usd,
+                               createdAt: e.created.flatMap(CloudModelFreshness.dateFromUnix))
         }
     }
 }

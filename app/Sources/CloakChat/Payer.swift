@@ -326,7 +326,15 @@ public final class Payer {
 
     // MARK: Models & Sending
 
-    public func loadModels() async throws(PayStop) { struct List: Decodable { let data: [PayModel] }; models = try decode(await queue.call("GET", "/v1/models"), as: List.self).data }
+    public func loadModels() async throws(PayStop) {
+        struct List: Decodable { let data: [PayModel] }
+        let fetched = try decode(await queue.call("GET", "/v1/models"), as: List.self).data
+        CloudModelFreshnessStore.shared.observe(
+            provider: "zkapi",
+            items: fetched.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+        )
+        models = fetched
+    }
     public func loadPrices() async throws(PayStop) {
         struct List: Decodable { let data: [PayPrice] }
         prices = Dictionary(try decode(await queue.call("GET", "/cloak/prices"), as: List.self).data.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

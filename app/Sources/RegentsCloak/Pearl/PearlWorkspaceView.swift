@@ -277,11 +277,30 @@ struct PearlWorkspaceView: View {
         let isSelected = activeProfile.selectedModelId == model.id
         let modelID = clean(model.id) ?? "Unnamed model"
         let priceText = PearlFormatting.formatPricingPair(input: model.inputUsdPerMtok, output: model.outputUsdPerMtok)
+        let freshness = CloudModelFreshnessStore.shared.badge(provider: "pearl", modelID: model.id)
+        let matches = CloudModelServingPlanner.findPrivateMatches(
+            for: model.id,
+            excludingProviderID: "pearl",
+            candidates: CloudPickerProvider.privateRoutePoolForCurrentApp()
+        )
+        let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+            providerID: "pearl",
+            providerTitle: "Pearl",
+            modelID: model.id,
+            modelName: modelID,
+            priceSummary: priceText == "Pricing unknown" ? nil : priceText,
+            torEnabled: settings.pearlTor,
+            privateMatches: matches
+        ))
         return cardBox(highlighted: isSelected) {
             HStack(spacing: 8) {
-                Text(verbatim: modelID).font(.callout.monospaced().weight(isSelected ? .semibold : .regular))
-                    .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
-                    .environment(\.layoutDirection, .leftToRight).help(modelID)
+                HStack(spacing: 5) {
+                    Text(verbatim: modelID).font(.callout.monospaced().weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
+                        .environment(\.layoutDirection, .leftToRight).help(modelID)
+                    if let freshness { CloudModelNewBadge(badge: freshness, compact: true) }
+                    if let privacy { CloudModelPrivacyPill(badge: privacy, compact: true) }
+                }
                 Spacer(minLength: 8)
                 Button(isSelected ? "Selected" : "Select") { Task { await store.selectModel(model.id, settings: settings) } }
                     .buttonStyle(isSelected ? .cloakProminent : .cloakPush).controlSize(.small).fixedSize().disabled(isSelected)

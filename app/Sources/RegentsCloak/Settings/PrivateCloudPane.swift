@@ -140,9 +140,13 @@ struct PrivateCloudPane: View {
         } footer: { Text("Cloak keeps chats encrypted end to end and uploads nothing. Add this folder as Exported traces at [gateway.near.ai](https://gateway.near.ai).") }
         Section {
             HStack(spacing: 6) {
-                SettingsMenuRow("Model", value: nearMode.selectedModel.name, selection: $settings.nearModel, note: "Private models on NEAR's verified secure hardware. Third-party incognito models are left out.") {
-                    ForEach(nearMode.standardModels) { Text($0.name).tag($0.id) }
-                    if !nearMode.redTeamModels.isEmpty { Divider(); ForEach(nearMode.redTeamModels) { Text($0.name).tag($0.id) } }
+                let nearLabel: (NearModel) -> String = { m in
+                    let isNew = CloudModelFreshnessStore.shared.badge(provider: "near", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
+                    return isNew ? "[New] \(m.name)" : m.name
+                }
+                SettingsMenuRow("Model", value: nearLabel(nearMode.selectedModel), selection: $settings.nearModel, note: "Private models on NEAR's verified secure hardware. Third-party incognito models are left out.") {
+                    ForEach(nearMode.standardModels) { Text(nearLabel($0)).tag($0.id) }
+                    if !nearMode.redTeamModels.isEmpty { Divider(); ForEach(nearMode.redTeamModels) { Text(nearLabel($0)).tag($0.id) } }
                 }
                 if nearMode.loadingModels { ProgressView().controlSize(.small) }
                 else {
@@ -150,6 +154,17 @@ struct PrivateCloudPane: View {
                         .buttonStyle(.borderless).controlSize(.small).accessibilityLabel("Refresh NEAR models").disabled(nearMode.route == nil)
                         .tip(nearMode.route == nil ? "Start Tor to refresh models over Tor, or turn off Tor for NEAR below." : "Fetch the latest NEAR AI model catalog.")
                 }
+            }
+            HStack(spacing: 6) {
+                if let freshness = CloudModelFreshnessStore.shared.badge(provider: "near", modelID: nearMode.selectedModel.id, inlineCreatedAt: nearMode.selectedModel.createdAt) {
+                    CloudModelNewBadge(badge: freshness)
+                }
+                if let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+                    providerID: "near", providerTitle: "NEAR AI", modelID: nearMode.selectedModel.id, modelName: nearMode.selectedModel.name, torEnabled: settings.nearTor
+                )) {
+                    CloudModelPrivacyPill(badge: privacy)
+                }
+                Spacer(minLength: 0)
             }
             if !nearMode.selectedModel.compactSummary.isEmpty {
                 LabeledContent("Details") { Text(nearMode.selectedModel.compactSummary).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
@@ -186,15 +201,30 @@ struct PrivateCloudPane: View {
             footer: { if phala.hasKey != true { Text("Get a key at [cloud.phala.com](https://cloud.phala.com).") } }
         Section {
             HStack(spacing: 6) {
-                SettingsMenuRow("Model", value: phala.selectedModel.name, selection: Binding(get: { phala.selectedModelID }, set: { settings.setCompatModel($0, for: .phala) }), note: "Open models Phala serves on checked hardware.") {
-                    ForEach(phala.standardModels) { Text($0.name).tag($0.id) }
-                    if !phala.uncensoredModels.isEmpty { Divider(); ForEach(phala.uncensoredModels) { Text($0.name).tag($0.id) } }
+                let phalaLabel: (PhalaModel) -> String = { m in
+                    let isNew = CloudModelFreshnessStore.shared.badge(provider: "phala", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
+                    return isNew ? "[New] \(m.name)" : m.name
+                }
+                SettingsMenuRow("Model", value: phalaLabel(phala.selectedModel), selection: Binding(get: { phala.selectedModelID }, set: { settings.setCompatModel($0, for: .phala) }), note: "Open models Phala serves on checked hardware.") {
+                    ForEach(phala.standardModels) { Text(phalaLabel($0)).tag($0.id) }
+                    if !phala.uncensoredModels.isEmpty { Divider(); ForEach(phala.uncensoredModels) { Text(phalaLabel($0)).tag($0.id) } }
                 }
                 if phala.loadingModels { ProgressView().controlSize(.small) }
                 else {
                     Button { Task { await phala.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                         .buttonStyle(.borderless).controlSize(.small).accessibilityLabel("Refresh Phala models").disabled(phala.route == nil)
                 }
+            }
+            HStack(spacing: 6) {
+                if let freshness = CloudModelFreshnessStore.shared.badge(provider: "phala", modelID: phala.selectedModel.id, inlineCreatedAt: phala.selectedModel.createdAt) {
+                    CloudModelNewBadge(badge: freshness)
+                }
+                if let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+                    providerID: "phala", providerTitle: "Phala", modelID: phala.selectedModel.id, modelName: phala.selectedModel.name, torEnabled: settings.tokenTor
+                )) {
+                    CloudModelPrivacyPill(badge: privacy)
+                }
+                Spacer(minLength: 0)
             }
             if let err = phala.modelsError {
                 HStack(spacing: 8) {

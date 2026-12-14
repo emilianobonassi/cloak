@@ -24,13 +24,14 @@ public struct PhalaEvidence: Codable, Sendable, Equatable {
 public struct PhalaModel: Decodable, Identifiable, Equatable, Hashable, Sendable {
     public static let defaultID = "qwen/qwen3.8-27b"
     public let id: String, name: String, contextLength: Int?, inputPerMillion: Decimal?, outputPerMillion: Decimal?
+    public let createdAt: Date?
     public var isUncensored: Bool { id.contains("uncensored") }
 
-    public init(id: String, name: String, contextLength: Int? = nil, inputPerMillion: Decimal? = nil, outputPerMillion: Decimal? = nil) {
-        self.id = id; self.name = name; self.contextLength = contextLength; self.inputPerMillion = inputPerMillion; self.outputPerMillion = outputPerMillion
+    public init(id: String, name: String, contextLength: Int? = nil, inputPerMillion: Decimal? = nil, outputPerMillion: Decimal? = nil, createdAt: Date? = nil) {
+        self.id = id; self.name = name; self.contextLength = contextLength; self.inputPerMillion = inputPerMillion; self.outputPerMillion = outputPerMillion; self.createdAt = createdAt
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, contextLength, pricing }
+    private enum CodingKeys: String, CodingKey { case id, name, contextLength, pricing, created, createdAt }
     private struct Pricing: Decodable { let prompt: String?, completion: String? }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self), pricing = try c.decodeIfPresent(Pricing.self, forKey: .pricing)
@@ -38,6 +39,13 @@ public struct PhalaModel: Decodable, Identifiable, Equatable, Hashable, Sendable
         id = try c.decode(String.self, forKey: .id); name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         contextLength = try c.decodeIfPresent(Int.self, forKey: .contextLength)
         inputPerMillion = perMillion(pricing?.prompt); outputPerMillion = perMillion(pricing?.completion)
+        if let rawCreated = (try? c.decodeIfPresent(Double.self, forKey: .created)) ?? nil {
+            createdAt = CloudModelFreshness.dateFromUnix(rawCreated)
+        } else if let rawStr = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? nil {
+            createdAt = CloudModelFreshness.parseTimestamp(rawStr)
+        } else {
+            createdAt = nil
+        }
     }
 
     /// The OpenAI-style model list Connected Apps read, prices per million tokens.
@@ -45,6 +53,7 @@ public struct PhalaModel: Decodable, Identifiable, Equatable, Hashable, Sendable
         let items: [[String: Any]] = models.map { m in
             var e: [String: Any] = ["id": m.id, "object": "model", "owned_by": "phala", "name": m.name]
             if let ctx = m.contextLength { e["context_length"] = ctx }
+            if let createdAt = m.createdAt { e["created"] = Int64(createdAt.timeIntervalSince1970) }
             if let i = m.inputPerMillion, let o = m.outputPerMillion { e["pricing"] = ["input": NSDecimalNumber(decimal: i), "output": NSDecimalNumber(decimal: o)] }
             return e
         }

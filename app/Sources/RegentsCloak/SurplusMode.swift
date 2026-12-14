@@ -183,6 +183,10 @@ final class SurplusMode: EVMWalletMode {
         do {
             async let c = Surplus.providers(transport: t); async let m = Surplus.models(transport: t)
             let (catalog, fetched) = try await (c, m); guard gen == modelsGeneration else { return }
+            CloudModelFreshnessStore.shared.observe(
+                provider: "surplus",
+                items: fetched.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             providerCatalog = catalog; models = fetched; modelsFetchedAt = .now; listStop = nil
         } catch let stop as SurplusStop {
             guard gen == modelsGeneration else { return }

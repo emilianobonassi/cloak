@@ -79,6 +79,10 @@ final class Wallet: EVMWalletMode {
         let err = await run { [exchange] () async throws(RemoteStop) in
             let next = try await Remote.look(address: address, deposits: deposits, exchange: exchange)
             guard self.refreshGeneration == gen else { return }
+            CloudModelFreshnessStore.shared.observe(
+                provider: "boundless",
+                items: next.models.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             self.look = next; self.checkedAt = .now
         }
         guard self.refreshGeneration == gen, canConnect, !Task.isCancelled else { return }

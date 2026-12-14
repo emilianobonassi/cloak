@@ -144,7 +144,11 @@ public struct Amount: Sendable, Equatable, Comparable, Codable {
 }
 
 public struct Look: Sendable, Equatable, Decodable {
-    public struct Model: Sendable, Equatable, Decodable, Identifiable { public let id: String, pricing: Pricing }
+    public struct Model: Sendable, Equatable, Decodable, Identifiable {
+        public let id: String, pricing: Pricing, created: Double?
+        public var createdAt: Date? { created.flatMap(CloudModelFreshness.dateFromUnix) }
+        public init(id: String, pricing: Pricing, created: Double? = nil) { self.id = id; self.pricing = pricing; self.created = created }
+    }
     public struct Pricing: Sendable, Equatable, Decodable { public let input: Double, output: Double }
     public struct Deposit: Sendable, Equatable, Decodable {
         public let deposit: Amount, spent: Amount, closeRequestedAt: UInt64?, withdrawAt: UInt64?, gone: Bool?

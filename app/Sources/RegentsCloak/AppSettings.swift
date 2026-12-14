@@ -54,7 +54,7 @@ final class AppSettings {
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
         case lastIMDSection
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
-        case preferredMlxEngine
+        case preferredMlxEngine, configuredCloudModels
     }
     nonisolated static let currentWalletTermsVersion = 1
     nonisolated static let currentAnonFundsTermsVersion = 1
@@ -315,6 +315,23 @@ final class AppSettings {
         var list = pinnedLocalModels
         if let idx = list.firstIndex(of: id) { list.remove(at: idx) } else { list.append(id) }
         pinnedLocalModels = list
+    }
+    /// Cloud `"<provider>:<modelID>"` keys whose first-selection serving choice has been confirmed.
+    var configuredCloudModels: [String] {
+        get { access(keyPath: \.configuredCloudModels); return defaults.stringArray(forKey: Key.configuredCloudModels.rawValue) ?? [] }
+        set { write(\.configuredCloudModels, .configuredCloudModels, (Array(NSOrderedSet(array: newValue)) as? [String]) ?? newValue) }
+    }
+    func hasConfiguredCloudModel(provider: String, modelID: String) -> Bool {
+        let key = "\(provider.lowercased())::\(modelID)"
+        return configuredCloudModels.contains(key)
+    }
+    func markCloudModelConfigured(provider: String, modelID: String) {
+        let key = "\(provider.lowercased())::\(modelID)"
+        var list = configuredCloudModels
+        guard !list.contains(key) else { return }
+        list.append(key)
+        if list.count > 400 { list.removeFirst(list.count - 400) }
+        configuredCloudModels = list
     }
     var persistEncryptedKVCache: Bool {
         get { bool(\.persistEncryptedKVCache, .persistEncryptedKVCache, default: false) }
@@ -738,6 +755,7 @@ final class AppSettings {
             case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution); case .malibuAttribution: reset(key, \.malibuAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
             case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
+            case .configuredCloudModels: reset(key, \.configuredCloudModels)
             case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .lastIMDSection, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
             }
         }

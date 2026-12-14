@@ -121,7 +121,9 @@ public struct PayQuote: Decodable, Sendable, Equatable {
 public struct PayModel: Decodable, Sendable, Equatable, Identifiable {
     public let id: String
     public let cap: UInt64
-    enum CodingKeys: String, CodingKey { case id; case cap = "oaRequestLimitMicroUsd" }
+    public let created: Double?
+    public var createdAt: Date? { created.flatMap(CloudModelFreshness.dateFromUnix) }
+    enum CodingKeys: String, CodingKey { case id, created; case cap = "oaRequestLimitMicroUsd" }
 }
 
 public struct PayPrice: Decodable, Sendable, Equatable {
