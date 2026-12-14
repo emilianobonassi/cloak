@@ -227,9 +227,7 @@ fn is_truthy(v: &Value) -> bool {
 
 /// Emits exact Python `json.dumps(value, sort_keys=True)` output: `", "` and `": "` separators,
 /// ASCII-escaped `\uXXXX` (including surrogate pairs), and lexicographically sorted object keys.
-pub fn python_json_dumps_sorted(v: &Value) -> String {
-    crate::jcs::python_json_dumps_sorted(v)
-}
+pub(crate) use crate::jcs::python_json_dumps_sorted;
 
 pub fn response_content_for_hash(response_body: &Value) -> String {
     let choice = response_body.get("choices").and_then(Value::as_array).and_then(|a| a.first());
@@ -403,12 +401,7 @@ pub fn parse_and_verify_sse_stream(
         }
         let Ok(frame) = serde_json::from_str::<Value>(payload) else { continue };
         if let Some(err) = frame.get("error") && !err.is_null() {
-            return Err(OpenGradientError::Upstream {
-                status: 502,
-                code: "tee_stream_error".into(),
-                message: err.to_string(),
-                retryable: false,
-            });
+            return Err(OpenGradientError::upstream(502, "tee_stream_error", err.to_string()));
         }
         let choice = frame.get("choices").and_then(Value::as_array).and_then(|a| a.first());
         let delta = choice.and_then(|c| c.get("delta"));

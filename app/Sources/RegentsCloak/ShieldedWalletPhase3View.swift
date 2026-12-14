@@ -57,7 +57,7 @@ struct ShieldedPrivateSwapView: View {
 
     @State private var chains: [SupportedChainInfo] = []; @State private var chainsError: String?
     @State private var sourceChainId: ShieldedChainId = .ethereum; @State private var destinationChainId: ShieldedChainId = .base
-    @State private var sellTokenSymbol = "USDC"; @State private var buyTokenSymbol = "ETH"; @State private var sellAmount = "100"
+    @State private var sellTokenSymbol = "USDC"; @State private var buyTokenSymbol = "USDC"; @State private var sellAmount = "100"
     @State private var maxSlippageBps = 50; @State private var preferredRail: ShieldedBridgeRail = .across
     @State private var activeRequest: PrivateSwapQuoteRequest?; @State private var activeQuote: PrivateSwapQuote?
     @State private var consumedHashesSnapshot: Set<String> = []
@@ -79,12 +79,13 @@ struct ShieldedPrivateSwapView: View {
         self.dataSource = dataSource; self.securityProfile = securityProfile; self.ledger = ledger
         self.poolSnapshot = poolSnapshot; self.recentActivity = recentActivity; self.spendableNotes = spendableNotes
         self.transport = transport; self.networkHeader = networkHeader; self._sourceChainId = State(initialValue: initialSourceChainId)
-        if initialSourceChainId == .localTestchain { self._destinationChainId = State(initialValue: .localTestchain); self._preferredRail = State(initialValue: .cow) }
+        if initialSourceChainId == .localTestchain { self._destinationChainId = State(initialValue: .localTestchain); self._buyTokenSymbol = State(initialValue: "ETH"); self._preferredRail = State(initialValue: .cow) }
         self.onAuthenticateOwner = onAuthenticateOwner; self.onSubmitted = onSubmitted
     }
 
     private var availableDestinationChains: [ShieldedChainId] {
-        let base = chains.isEmpty ? [.ethereum, .arbitrum, .polygon, .base] : chains.filter(\.enabled).map(\.chainId)
+        let base = (chains.isEmpty ? [.ethereum, .arbitrum, .polygon, .base] : chains.filter(\.enabled).map(\.chainId))
+            .filter { $0.isTestnet == sourceChainId.isTestnet }
         return preferredRail == .across ? base.filter { $0 != .arc && $0 != .tempo } : base
     }
     private var currentRequest: PrivateSwapQuoteRequest {
@@ -99,18 +100,26 @@ struct ShieldedPrivateSwapView: View {
         return ShieldedBridgeRail.allCases.filter { $0 != .cow && ($0 != .across || (destinationChainId != .arc && destinationChainId != .tempo)) }
     }
     private var isSameChainSameToken: Bool { sourceChainId == destinationChainId && sellTokenSymbol == buyTokenSymbol }
+    private var isAcrossCrossAsset: Bool { preferredRail == .across && sellTokenSymbol != buyTokenSymbol }
     private var isRailIncompatible: Bool { !availableRails.contains(preferredRail) }
-    private var isMainnetPreviewOnly: Bool { !sourceChainId.isTestnet }
+    private var isMainnetPreviewOnly: Bool { !sourceChainId.isTestnet || !destinationChainId.isTestnet }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: activeQuote == nil ? 60 : 1)) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
             .task { if chains.isEmpty { await reloadChains() } }
     }
 
+    private func normalizeSelection() {
+        if !availableDestinationChains.contains(destinationChainId), let fallback = availableDestinationChains.first { destinationChainId = fallback }
+        if !availableRails.contains(preferredRail) { preferredRail = availableRails.first ?? .direct }
+    }
+
     private func reloadChains() async {
         chainsError = nil
-        do { chains = try await dataSource.loadSupportedChains().chains }
-        catch { chainsError = ShieldedWallet.message(for: error) ?? error.localizedDescription }
+        do {
+            chains = try await dataSource.loadSupportedChains().chains
+            normalizeSelection()
+        } catch { chainsError = ShieldedWallet.message(for: error) ?? error.localizedDescription }
     }
 
     @ViewBuilder private func content(nowUnix: Int64) -> some View {
@@ -130,16 +139,22 @@ struct ShieldedPrivateSwapView: View {
                 Picker("Receive", selection: $buyTokenSymbol) { Text("ETH").tag("ETH"); Text("USDC").tag("USDC") }.disabled(isSubmitting)
                 Picker("Venue rail", selection: $preferredRail) { ForEach(availableRails) { Text($0.title).tag($0) } }.disabled(isSubmitting)
                 Picker("Max slippage", selection: $maxSlippageBps) { ForEach(Self.slippagePresets, id: \.bps) { Text($0.label).tag($0.bps) } }.pickerStyle(.segmented).disabled(isSubmitting)
-                if isSameChainSameToken {
-                    Text("Choose a different receive token or destination chain (selling and receiving the same token on the same chain is blocked).").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                if isSameChainSameToken || isAcrossCrossAsset {
+                    Text(isSameChainSameToken
+                         ? "Choose a different receive token or destination chain (selling and receiving the same token on the same chain is blocked)."
+                         : "Across v3 bridges like-for-like assets (USDC → USDC or ETH → ETH). Match the receive token or swap on the source chain first.")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
                     Spacer(); if isLoadingQuote { ProgressView().controlSize(.small) }
                     Button(activeQuote == nil ? "Get quote" : "Refresh quote", action: fetchQuote)
                         .buttonStyle(.cloakProminent)
-                        .disabled(!securityProfile.allowsAnyCloud || isLoadingQuote || isSubmitting || isSameChainSameToken || isRailIncompatible || ShieldedDecimalParser.parsePositiveAmount(sellAmount) == nil)
+                        .disabled(!securityProfile.allowsAnyCloud || isLoadingQuote || isSubmitting || isSameChainSameToken || isAcrossCrossAsset || isRailIncompatible || ShieldedDecimalParser.parsePositiveAmount(sellAmount) == nil)
                 }
-            } header: { Text("Private swap") } footer: { if !securityProfile.allowsAnyCloud { Text(securityProfile.refusalMessage(for: "Private swaps")) } }
+            } header: { Text("Private swap") } footer: {
+                if !securityProfile.allowsAnyCloud { Text(securityProfile.refusalMessage(for: "Private swaps")) }
+                else if isMainnetPreviewOnly { Text("Dry-quote audit only on mainnet: CoW Protocol and Across v3 fetch live quotes over Tor and check Chainlink prices locally, while mainnet execution stays disabled.") }
+            }
 
             let hints = ShieldedPrivacyHintEngine.evaluate(ShieldedHintContext(action: .unshield, tokenSymbol: sellTokenSymbol, amountDecimal: sellAmount, poolSnapshot: poolSnapshot, recentActivity: recentActivity, spendableNotes: spendableNotes, transport: transport, nowUnix: nowUnix))
             if !hints.isEmpty {
@@ -158,8 +173,7 @@ struct ShieldedPrivateSwapView: View {
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
             .onChange(of: "\(sourceChainId)-\(destinationChainId)-\(sellTokenSymbol)-\(buyTokenSymbol)-\(sellAmount)-\(maxSlippageBps)-\(preferredRail)") {
-                if !availableRails.contains(preferredRail) { preferredRail = availableRails.first ?? .direct }
-                if !availableDestinationChains.contains(destinationChainId), let fallback = availableDestinationChains.first { destinationChainId = fallback }
+                normalizeSelection()
                 invalidateQuote()
             }
     }
@@ -180,7 +194,7 @@ struct ShieldedPrivateSwapView: View {
                 }.tip("Chainlink aggregator \(quote.chainlinkOracle.feedAddress)\(quote.chainlinkOracle.roundId.map { " · round \($0)" } ?? "")")
             }
             LabeledContent("Price impact") { Text(String(format: "%.2f%%", Double(quote.priceImpactBps) / 100.0)).monospacedDigit() }
-            LabeledContent("Fee") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit() }
+            LabeledContent("Fee") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit().tip("Includes venue/relayer fee and 0.25% RAILGUN unshield fee.") }
             ShieldedQuoteReviewTail(
                 expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix, quoteSha256: quote.exactQuoteSha256,
                 verificationErrors: verification.isApproved ? [] : verification.reasons.map(\.message),
@@ -190,6 +204,7 @@ struct ShieldedPrivateSwapView: View {
                 submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Submitting verified swap…",
                 confirmLabel: "Confirm with Touch ID",
                 canConfirm: verification.isApproved,
+                canRefresh: !isLoadingQuote && securityProfile.allowsAnyCloud,
                 onRefresh: fetchQuote
             ) { confirmSwap(quote: quote, request: request) }
         }
@@ -215,7 +230,7 @@ struct ShieldedPrivateSwapView: View {
     }
 
     private func confirmSwap(quote: PrivateSwapQuote, request: PrivateSwapQuoteRequest) {
-        guard !isSubmitting, !isMainnetPreviewOnly else { return }
+        guard !isSubmitting, !isMainnetPreviewOnly, quote.sourceChainId.isTestnet, quote.destinationChainId.isTestnet else { return }
         let seq = quoteSeq
         errorMessage = nil
         isSubmitting = true
@@ -393,6 +408,7 @@ struct ShieldedFundPrivateAIView: View {
                 submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Funding \(quote.target.shortTitle)…",
                 confirmLabel: "Fund \(quote.target.shortTitle) with Touch ID",
                 canConfirm: verification.isApproved,
+                canRefresh: !isLoadingQuote && selectedTarget.isAllowed(under: securityProfile),
                 onRefresh: fetchFundingQuote
             ) { confirmFunding(quote: quote, request: request) }
         }
@@ -479,6 +495,7 @@ private struct ShieldedQuoteReviewTail: View {
     let isSubmitting: Bool
     let submittingLabel, confirmLabel: String
     let canConfirm: Bool
+    var canRefresh: Bool = true
     var onRefresh: (() -> Void)? = nil
     let onConfirm: () -> Void
     var body: some View {
@@ -502,7 +519,7 @@ private struct ShieldedQuoteReviewTail: View {
             if isSubmitting { ProgressView().controlSize(.small); Text(submittingLabel).font(.callout).foregroundStyle(.secondary) }
             Spacer()
             if expired, let onRefresh {
-                Button("Refresh Quote", action: onRefresh).buttonStyle(.cloakProminent).disabled(isSubmitting)
+                Button("Refresh quote", action: onRefresh).buttonStyle(.cloakProminent).disabled(isSubmitting || !canRefresh)
             } else {
                 Button(isMainnetPreviewOnly ? "Preview Only (Mainnet Gated)" : confirmLabel, action: onConfirm)
                     .buttonStyle(.cloakProminent).disabled(isMainnetPreviewOnly || !canConfirm || isSubmitting)

@@ -147,12 +147,6 @@ impl OpenGradientService {
 
     pub fn set_tor_socks_proxy(&self, tor_socks_proxy: Option<String>) { self.tor.set(tor_socks_proxy); }
 
-    fn resolve_tor_proxy_url(&self) -> Result<String, OpenGradientError> {
-        self.tor
-            .resolve_proxy_url("Tor required but SOCKS5 proxy is not active")
-            .map_err(OpenGradientError::TorNotQualified)
-    }
-
     fn require_private_cloud(profile: SecurityProfile, feature: &str) -> Result<(), OpenGradientError> {
         if profile != SecurityProfile::PrivateCloud {
             return Err(OpenGradientError::ProfileBlocked(profile.refusal_message(feature)));
@@ -166,7 +160,8 @@ impl OpenGradientService {
             mutate(&mut s);
             s.clone()
         };
-        self.save_settings(&snap)?;
+        write_json_pretty_atomically(&self.data_dir.join(SETTINGS_FILENAME), &snap)
+            .map_err(|e| OpenGradientError::Registry(e.to_string()))?;
         Ok(snap)
     }
 
@@ -179,11 +174,6 @@ impl OpenGradientService {
 
     pub fn settings(&self) -> OpenGradientSettings {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn save_settings(&self, s: &OpenGradientSettings) -> Result<(), OpenGradientError> {
-        write_json_pretty_atomically(&self.data_dir.join(SETTINGS_FILENAME), s)
-            .map_err(|e| OpenGradientError::Registry(e.to_string()))
     }
 
     fn load_auth(&self) -> SealedOpenGradientAuth {
@@ -240,14 +230,10 @@ impl OpenGradientService {
         self.clear_guard_locked(&mut self.payment_guard.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn set_payment_guard(&self, guard: Option<OpenGradientPaymentGuard>) {
+    fn set_payment_guard(&self, rec: OpenGradientPaymentGuard) {
         let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = guard {
-            let _ = write_json_pretty_atomically(&self.data_dir.join(GUARD_FILENAME), &rec);
-            *g = Some(rec);
-        } else {
-            self.clear_guard_locked(&mut g);
-        }
+        let _ = write_json_pretty_atomically(&self.data_dir.join(GUARD_FILENAME), &rec);
+        *g = Some(rec);
     }
 
     fn clear_payment_guard_for(&self, operation_id: Uuid) {
@@ -568,8 +554,8 @@ impl OpenGradientService {
         }
         let wei = opg_decimal_to_wei_string_allowing_zero(opg_cap_decimal)?;
         let client = self.build_standard_http_client(via_tor)?;
-        let tx_hash = send_bounded_opg_permit2_approve(&client, &self.settings().base_rpc_url, wallet_key, wallet_address, &wei).await?;
-        Ok(json!({ "txHash": tx_hash, "approvedOpgWei": wei }))
+        let (tx_hash, confirmed) = send_bounded_opg_permit2_approve(&client, &self.settings().base_rpc_url, wallet_key, wallet_address, &wei).await?;
+        Ok(json!({ "txHash": tx_hash, "approvedOpgWei": wei, "confirmed": confirmed }))
     }
 
     pub async fn doctor(&self, profile: SecurityProfile, wallet_address: Option<&str>, via_tor: bool) -> Result<Value, OpenGradientError> {
@@ -646,12 +632,8 @@ impl OpenGradientService {
                     continue; // Relay did not forward or bill; reseal to fresh registry TEE
                 }
                 dispatch.finalize_failure(status >= 500);
-                return Err(OpenGradientError::Upstream {
-                    status,
-                    code: if is_tee_inactive { "tee_not_active".into() } else { format!("relay_http_{status}") },
-                    message: text,
-                    retryable: false,
-                });
+                let code = if is_tee_inactive { "tee_not_active".into() } else { format!("relay_http_{status}") };
+                return Err(OpenGradientError::upstream(status, code, text));
             }
 
             let (inner_body, reply_text, proof) = if call.stream {
@@ -681,7 +663,7 @@ impl OpenGradientService {
                     .map_err(|_| dispatch.fail_post(OpenGradientError::VerificationFailed("decrypted OHTTP reply is not valid JSON".into())))?;
                 let inner = if let (Some(st), Some(b)) = (decoded.get("status").and_then(Value::as_u64), decoded.get("body")) {
                     if st >= 400 {
-                        return Err(dispatch.fail_post(OpenGradientError::Upstream { status: st as u16, code: "tee_inner_error".into(), message: b.to_string(), retryable: false }));
+                        return Err(dispatch.fail_post(OpenGradientError::upstream(st as u16, "tee_inner_error", b.to_string())));
                     }
                     b.clone()
                 } else {
@@ -735,7 +717,11 @@ impl OpenGradientService {
         let tee = select_tee(&tees, false, true, s.expected_pcr_hash.as_deref())?;
         let valid_endpoint = validate_tee_endpoint_url(&tee.endpoint)?;
         let chat_url = format!("{}/v1/chat/completions", valid_endpoint.as_str().trim_end_matches('/'));
-        let resolved_tor = if via_tor { Some(self.resolve_tor_proxy_url()?) } else { None };
+        let resolved_tor = if via_tor {
+            Some(self.tor.resolve_proxy_url("Tor required but SOCKS5 proxy is not active").map_err(OpenGradientError::TorNotQualified)?)
+        } else {
+            None
+        };
         let pinned_client = build_pinned_tee_http_client(&tee.tls_cert_der, resolved_tor.as_deref(), via_tor)?;
 
         let est_micro = 50_000u64;
@@ -756,7 +742,7 @@ impl OpenGradientService {
         let first = build_x402_req()
             .send()
             .await
-            .map_err(|e| dispatch.fail_pre(OpenGradientError::Upstream { status: 503, code: "tee_tls_or_connect".into(), message: e.to_string(), retryable: false }))?;
+            .map_err(|e| dispatch.fail_pre(OpenGradientError::upstream(503, "tee_tls_or_connect", e.to_string())))?;
 
         let (final_resp, signed_nonce) = if first.status().as_u16() == 402 {
             let pr_header = first.headers().get("payment-required").and_then(|v| v.to_str().ok())
@@ -769,7 +755,7 @@ impl OpenGradientService {
             let (payment_sig_header, nonce_dec) = sign_opg_permit2_payment_header(wallet_key, wallet_address, &challenge, now_unix).map_err(|e| dispatch.fail_pre(e))?;
 
             // Persist pre-dispatch payment guard + journal Accepted BEFORE transmitting signed x402 header
-            self.set_payment_guard(Some(OpenGradientPaymentGuard {
+            self.set_payment_guard(OpenGradientPaymentGuard {
                 operation_id: dispatch.operation_id,
                 wallet_address: wallet_address.to_string(),
                 nonce_decimal: nonce_dec.clone(),
@@ -777,7 +763,7 @@ impl OpenGradientService {
                 tee_id: tee.tee_id.clone(),
                 expires_at_unix: now_unix.saturating_add(challenge.max_timeout_seconds).saturating_add(30),
                 recorded_at: Utc::now(),
-            }));
+            });
             dispatch.mark_accepted();
 
             let paid = build_x402_req()
@@ -807,12 +793,7 @@ impl OpenGradientService {
 
         if status >= 400 {
             dispatch.finalize_failure(signed_nonce.is_some());
-            return Err(OpenGradientError::Upstream {
-                status,
-                code: format!("x402_http_{status}"),
-                message: String::from_utf8_lossy(&body_bytes).to_string(),
-                retryable: false,
-            });
+            return Err(OpenGradientError::upstream(status, format!("x402_http_{status}"), String::from_utf8_lossy(&body_bytes)));
         }
 
         let inner: Value = serde_json::from_slice(&body_bytes)
@@ -1008,7 +989,7 @@ impl OpenGradientDispatch<'_> {
 }
 
 fn ambiguous_io_err(code: &str, e: impl std::fmt::Display) -> OpenGradientError {
-    OpenGradientError::Upstream { status: 502, code: code.into(), message: format!("{OG_AMBIGUOUS_CHARGE_NOTICE} ({e})"), retryable: false }
+    OpenGradientError::upstream(502, code, format!("{OG_AMBIGUOUS_CHARGE_NOTICE} ({e})"))
 }
 
 /// Host-supplied trust boundary for shared cross-host OpenGradient action dispatch.
@@ -1073,28 +1054,17 @@ impl OpenGradientService {
             ctx.spend_policy.clone(),
         );
         let resolve_wallet_addr = |param_key: &str| -> Option<String> {
-            if ctx.allow_param_wallet {
-                str_opt(param_key).map(str::to_string).or_else(|| ctx.wallet_address.map(str::to_string))
-            } else {
-                ctx.wallet_address.map(str::to_string)
-            }
+            let candidate = if ctx.allow_param_wallet { str_opt(param_key).or(ctx.wallet_address) } else { ctx.wallet_address };
+            candidate.map(str::to_string)
         };
         let resolve_wallet_pair = |addr_key: &str| -> Result<(String, Zeroizing<String>), OpenGradientError> {
-            if ctx.allow_param_wallet {
-                let addr = str_opt(addr_key)
-                    .or(ctx.wallet_address)
-                    .ok_or_else(|| OpenGradientError::UnsupportedRequest(format!("{addr_key} is required")))?
-                    .to_string();
-                let key = str_opt("privateKeyHex")
-                    .or(ctx.wallet_key)
-                    .ok_or_else(|| OpenGradientError::UnsupportedRequest("privateKeyHex is required".into()))?
-                    .to_string();
-                Ok((addr, Zeroizing::new(key)))
-            } else {
-                let (Some(addr), Some(key)) = (ctx.wallet_address, ctx.wallet_key) else {
-                    return Err(OpenGradientError::WalletMissing);
-                };
-                Ok((addr.to_string(), Zeroizing::new(key.to_string())))
+            let addr = resolve_wallet_addr(addr_key);
+            let key = if ctx.allow_param_wallet { str_opt("privateKeyHex").or(ctx.wallet_key) } else { ctx.wallet_key };
+            match (addr, key) {
+                (Some(a), Some(k)) => Ok((a, Zeroizing::new(k.to_string()))),
+                (None, _) if ctx.allow_param_wallet => Err(OpenGradientError::UnsupportedRequest(format!("{addr_key} is required"))),
+                (_, None) if ctx.allow_param_wallet => Err(OpenGradientError::UnsupportedRequest("privateKeyHex is required".into())),
+                _ => Err(OpenGradientError::WalletMissing),
             }
         };
 

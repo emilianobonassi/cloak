@@ -76,6 +76,10 @@ pub enum OpenGradientError {
 }
 
 impl OpenGradientError {
+    pub fn upstream(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Upstream { status, code: code.into(), message: message.into(), retryable: false }
+    }
+
     pub const fn code(&self) -> &'static str {
         match self {
             Self::ProfileBlocked(_) => "security_profile_blocked",

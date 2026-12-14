@@ -341,16 +341,6 @@ pub(super) async fn post_json_rpc<T: serde::de::DeserializeOwned>(
         .map_err(|e| map_err(format!("{label} invalid JSON: {e}")))
 }
 
-async fn post_base_rpc<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
-    base_rpc_url: &str,
-    payload: &Value,
-    timeout_secs: u64,
-    label: &str,
-) -> Result<T, OpenGradientError> {
-    post_json_rpc(client, base_rpc_url, payload, timeout_secs, label, OpenGradientError::Payment).await
-}
-
 fn rpc_batch_hex_result(arr: &[Value], id: u64) -> Result<&str, OpenGradientError> {
     let item = arr
         .iter()
@@ -380,7 +370,7 @@ pub async fn fetch_opg_wallet_status(
         {"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to":OG_BASE_OPG_ADDRESS,"data":allow_data},"latest"]},
         {"jsonrpc":"2.0","id":3,"method":"eth_getBalance","params":[address,"latest"]}
     ]);
-    let arr: Vec<Value> = post_base_rpc(client, base_rpc_url, &batch, 12, "Base RPC").await?;
+    let arr: Vec<Value> = post_json_rpc(client, base_rpc_url, &batch, 12, "Base RPC", OpenGradientError::Payment).await?;
 
     let hex_to_dec = |id: u64| -> Result<String, OpenGradientError> {
         let clean = crate::taskmarket_tempo::strip_hex_prefix(rpc_batch_hex_result(&arr, id)?);
@@ -422,13 +412,14 @@ pub fn encode_opg_permit2_approve_calldata(amount_wei_decimal: &str) -> Result<V
 }
 
 /// Signs and broadcasts a bounded Base Mainnet EIP-1559 (Type-2) ERC-20 `approve(Permit2, cap)` tx.
+/// Returns `(tx_hash, confirmed)` where `confirmed` is `true` only if a mined `0x1` receipt was observed.
 pub async fn send_bounded_opg_permit2_approve(
     client: &reqwest::Client,
     base_rpc_url: &str,
     wallet_key: &WalletSigningKey,
     wallet_address: &str,
     amount_wei_decimal: &str,
-) -> Result<String, OpenGradientError> {
+) -> Result<(String, bool), OpenGradientError> {
     let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
         .map_err(|_| OpenGradientError::Payment("invalid secp256k1 wallet private key".into()))?;
     if !signer.payer_address().eq_ignore_ascii_case(wallet_address.trim()) {
@@ -442,7 +433,7 @@ pub async fn send_bounded_opg_permit2_approve(
         {"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":[wallet_address,"pending"]},
         {"jsonrpc":"2.0","id":2,"method":"eth_gasPrice","params":[]}
     ]);
-    let arr: Vec<Value> = post_base_rpc(client, base_rpc_url, &batch, 12, "Base RPC gas/nonce query").await?;
+    let arr: Vec<Value> = post_json_rpc(client, base_rpc_url, &batch, 12, "Base RPC gas/nonce query", OpenGradientError::Payment).await?;
     let parse_u64 = |id: u64| -> Result<u64, OpenGradientError> {
         let h = crate::taskmarket_tempo::strip_hex_prefix(rpc_batch_hex_result(&arr, id)?);
         u64::from_str_radix(h, 16).map_err(|e| OpenGradientError::Payment(e.to_string()))
@@ -455,7 +446,7 @@ pub async fn send_bounded_opg_permit2_approve(
     ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
     let raw_tx_hex = format!("0x{}", hex::encode(raw));
     let send_req = json!({"jsonrpc":"2.0","id":3,"method":"eth_sendRawTransaction","params":[raw_tx_hex]});
-    let body: Value = post_base_rpc(client, base_rpc_url, &send_req, 20, "Base eth_sendRawTransaction").await?;
+    let body: Value = post_json_rpc(client, base_rpc_url, &send_req, 20, "Base eth_sendRawTransaction", OpenGradientError::Payment).await?;
     if let Some(err) = body.get("error") && !err.is_null() {
         return Err(OpenGradientError::Payment(format!("Permit2 approval tx rejected: {err}")));
     }
@@ -467,13 +458,14 @@ pub async fn send_bounded_opg_permit2_approve(
     // Poll Base receipt (~2s blocks, bounded to 12s) so reverted approvals fail closed and
     // immediate allowance refreshes reflect the newly mined approval or revocation.
     let receipt_req = json!({"jsonrpc":"2.0","id":4,"method":"eth_getTransactionReceipt","params":[&tx_hash]});
+    let mut confirmed = false;
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let Ok(rec): Result<Value, _> = post_base_rpc(client, base_rpc_url, &receipt_req, 8, "Base eth_getTransactionReceipt").await else {
+        let Ok(rec): Result<Value, _> = post_json_rpc(client, base_rpc_url, &receipt_req, 8, "Base eth_getTransactionReceipt", OpenGradientError::Payment).await else {
             continue;
         };
         match rec.get("result").and_then(classify_tx_receipt_status) {
-            Some(true) => break,
+            Some(true) => { confirmed = true; break; }
             Some(false) => {
                 return Err(OpenGradientError::Payment(format!(
                     "Permit2 approval transaction reverted on Base ({tx_hash})"
@@ -482,7 +474,7 @@ pub async fn send_bounded_opg_permit2_approve(
             None => continue,
         }
     }
-    Ok(tx_hash)
+    Ok((tx_hash, confirmed))
 }
 
 /// Classifies an `eth_getTransactionReceipt` `result` object: `None` if pending/null,

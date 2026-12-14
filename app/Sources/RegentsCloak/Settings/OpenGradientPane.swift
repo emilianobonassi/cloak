@@ -23,17 +23,14 @@ struct OpenGradientPane: View {
 
     private static let maxPromptChars = 32_000
 
-    private var opgCapError: String? {
-        let t = opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return "Enter a positive $OPG cap." }
-        guard let v = Double(t), v.isFinite, v > 0, v <= 1_000_000 else { return "Cap must be a positive number up to 1,000,000 OPG." }
-        return nil
-    }
+    private var opgCapError: String? { OpenGradientMode.validateOpgCap(opgCapDraft) }
     private var pcrPinError: String? {
         let t = pcrPinDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         return t.wholeMatch(of: /^0[xX][0-9a-fA-F]{64}$/) == nil ? "PCR hash must be 0x followed by 64 hex characters." : nil
     }
+    private var shownTab: Int { previewTab ?? tab }
+    private var profileAllowed: Bool { settings.effectiveSecurityProfile == .privateCloud }
     private var torBlocked: Bool { settings.tokenTor && Launch.supervisor.torSocket == nil }
     private var filteredTees: [OpenGradientTeeSummaryDTO] {
         let q = teeQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -48,27 +45,28 @@ struct OpenGradientPane: View {
                     Text("OpenGradient").font(.headline)
                     Text("Confidential OHTTP (no wallet) & Direct Base $OPG x402 · Registry-attested AWS Nitro TEEs").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(); Button("Doctor") { og.runDoctor() }.controlSize(.small).disabled(og.busyMessage != nil || torBlocked)
+                Spacer(); Button("Doctor") { og.runDoctor() }.controlSize(.small).disabled(og.busyMessage != nil || torBlocked || !profileAllowed)
             }
-            let shownTab = previewTab ?? tab
             let trackBinding = Binding(get: { shownTab }, set: { tab = $0 })
             AdaptiveSegmentedPicker(title: "Track", selection: trackBinding, labelsHidden: false, fixedSegmented: false) {
                 Text("OHTTP").tag(0); Text("$OPG x402").tag(1); Text("Receipts").tag(2)
             }
         }.onAppear { if pcrPinDraft.isEmpty, let pin = og.status?.expectedPcrHash { pcrPinDraft = pin } }
-        .onChange(of: settings.effectiveSecurityProfile) { _, _ in og.refreshStatus() }
+        .onDisappear { og.cancelCliAuth(clearSummary: false) }
+        .onChange(of: settings.effectiveSecurityProfile) { _, next in
+            if next != .privateCloud { og.cancelCliAuth(clearSummary: false) }
+            og.refreshStatus()
+        }
+        .cloakExternalBrowserSheet($og.pendingCliAuthURL) { og.startCliAuthPolling(for: $0) }
         .sheet(isPresented: $showWalletTerms) {
             WalletTermsGateView(settings: settings)
                 .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
         }
 
         if let notice = og.status?.profileNotice {
-            Section {
-                Label { Text(verbatim: notice) } icon: { Image(systemName: "lock.shield") }
-                    .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
-            }
+            Section { InlineNoticeBanner(notice, tone: .attention) }
         }
-        if settings.tokenTor && Launch.supervisor.torSocket == nil { Section { InlineStartTorBanner(message: "OpenGradient requires Tor while Tor routing is enabled.", settings: settings) } }
+        if torBlocked { Section { InlineStartTorBanner(message: "OpenGradient requires Tor while Tor routing is enabled.", settings: settings) } }
         if let busy = og.busyMessage {
             Section {
                 HStack(spacing: 8) {
@@ -89,7 +87,6 @@ struct OpenGradientPane: View {
                 HStack(spacing: 8) { CopyActionButton("Copy", text: summary).controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
             }
         }
-        let shownTab = previewTab ?? tab
         if shownTab == 0 { privateOhttpSections } else if shownTab == 1 { verifiedX402Sections } else { receiptsAndEnclavesSections }
         if let res = og.lastResult {
             Section("Latest Verified Reply") {
@@ -120,9 +117,15 @@ struct OpenGradientPane: View {
                     saveBtn
                 }
             }
+            if og.status?.authKind == "refreshUncertain" {
+                InlineNoticeBanner("Your OpenGradient session was interrupted during refresh. Sign in again or disconnect to reset.", tone: .attention)
+            }
             HStack(spacing: 8) {
-                Button("Sign in via Browser (/cli-auth)…") { og.openBrowserCliAuth() }.controlSize(.small).disabled(og.busyMessage != nil || !(og.status?.allowedInCurrentProfile ?? true))
-                if og.isPrivateConfigured { Button("Disconnect", role: .destructive) { og.disconnectPrivate() }.controlSize(.small).disabled(og.busyMessage != nil) }
+                Button { og.openBrowserCliAuth() } label: {
+                    HStack(spacing: 4) { Text("Sign in on Web"); Image(systemName: "arrow.up.right").font(.caption2).accessibilityHidden(true) }
+                }.controlSize(.small).disabled(og.busyMessage != nil || !profileAllowed)
+                if og.cliAuthPolling { Button("Cancel Sign-In") { og.cancelCliAuth() }.controlSize(.small) }
+                if og.hasPrivateSession { Button("Disconnect", role: .destructive) { og.disconnectPrivate() }.controlSize(.small).disabled(og.busyMessage != nil) }
             }
         }
         Section("Test Verified OHTTP Prompt") { modelAndPromptControls(verifiedX402: false) }
@@ -150,10 +153,10 @@ struct OpenGradientPane: View {
                     CopyableMonoRow(label: "Isolated Base Wallet", value: addr)
                     HStack(spacing: 8) { ExportPrivateKeyButton(title: "OpenGradient Wallet", address: addr, loadKey: { try OpenGradientWalletKeychain.key() }); Spacer(minLength: 0) }
                     if let w = og.opgWallet {
-                        LabeledContent("$OPG Balance", value: w.opgBalanceDisplay)
+                        LabeledContent("$OPG Balance") { Text(verbatim: w.opgBalanceDisplay).monospacedDigit() }
                         let allowance = formatPermit2Allowance(w.permit2AllowanceDisplay)
                         if allowance.isUnlimited { CopyableMonoRow(label: "Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG") }
-                        else { LabeledContent("Permit2 Allowance", value: allowance.display) }
+                        else { LabeledContent("Permit2 Allowance") { Text(verbatim: allowance.display).monospacedDigit() } }
                         LabeledContent("Base ETH Gas", value: w.hasMinimumGas ? "Ready" : "Low ETH for Permit2 gas")
                     }
                     VStack(alignment: .leading, spacing: 6) {
@@ -166,9 +169,10 @@ struct OpenGradientPane: View {
                         HStack(spacing: 8) {
                             let baseBlocked = AppSettings.spendPolicy(in: .standard).enabled && !AppSettings.spendPolicy(in: .standard).allowedNetworks.contains(.base)
                             let lowGas = og.opgWallet?.hasMinimumGas == false
-                            let permit2BlockTip: String? = torBlocked ? "Start Tor or disable Tor routing first."
-                                : (baseBlocked ? "Base is disabled in Spend Guardrails."
-                                    : (lowGas ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 gas." : nil))
+                            let permit2BlockTip: String? = !profileAllowed ? settings.effectiveSecurityProfile.refusalMessage(for: "OpenGradient")
+                                : (torBlocked ? "Start Tor or disable Tor routing first."
+                                    : (baseBlocked ? "Base is disabled in Spend Guardrails."
+                                        : (lowGas ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 gas." : nil)))
                             Button("Approve Permit2 Cap") { og.approvePermit2(opgCap: opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)) }
                                 .controlSize(.small)
                                 .disabled(og.busyMessage != nil || permit2BlockTip != nil || opgCapError != nil || og.status?.paymentUncertainPending == true)
@@ -181,7 +185,7 @@ struct OpenGradientPane: View {
                             }
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
                                 .controlSize(.small)
-                                .disabled(og.busyMessage != nil || torBlocked)
+                                .disabled(og.busyMessage != nil || torBlocked || !profileAllowed)
                         }
                     }
                 } else {
@@ -287,33 +291,36 @@ struct OpenGradientPane: View {
     }
 
     @ViewBuilder private func modelAndPromptControls(verifiedX402: Bool) -> some View {
-        if og.models.isEmpty {
+        let eligible = og.models.filter { verifiedX402 ? $0.x402Supported : $0.ohttpSupported }
+        let capped = Array(eligible.prefix(50))
+        let effectiveModel = capped.contains(where: { $0.id == selectedModel }) ? selectedModel : (capped.first?.id ?? selectedModel)
+        if capped.isEmpty {
             HStack(spacing: 8) {
                 Text("No OpenGradient models loaded yet.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Reload Models") { og.loadModels() }.controlSize(.small)
             }
         } else {
-            let capped = Array(og.models.prefix(50))
-            let modelBinding = Binding(get: { capped.contains(where: { $0.id == selectedModel }) ? selectedModel : capped[0].id }, set: { selectedModel = $0 })
+            let modelBinding = Binding(get: { effectiveModel }, set: { selectedModel = $0 })
             Picker("Model", selection: modelBinding) {
                 ForEach(capped) { m in Text(verbatim: "\(m.name) (\(m.upstreamProvider))").tag(m.id) }
             }
-            if og.models.count > 50 { Text("Showing first 50 of \(og.models.count.formatted()) models.").font(.caption2).foregroundStyle(.secondary) }
+            if eligible.count > 50 { Text("Showing first 50 of \(eligible.count.formatted()) models.").font(.caption2).foregroundStyle(.secondary) }
         }
         TextField("Ask OpenGradient…", text: $promptDraft, prompt: Text("Ask OpenGradient…"), axis: .vertical).labelsHidden().textFieldStyle(.roundedBorder).lineLimit(2...5)
         if promptDraft.count > Self.maxPromptChars {
             Text("Prompt exceeds \(Self.maxPromptChars.formatted()) characters (\(promptDraft.count.formatted())).")
                 .font(.caption).foregroundStyle(.red)
         }
-        Button(verifiedX402 ? "Send via Pinned TLS + $OPG x402" : "Send via Confidential OHTTP") {
-            og.runTestPrompt(verifiedX402: verifiedX402, model: selectedModel, prompt: promptDraft)
+        Button(verifiedX402 ? "Send Paid Test ($OPG)" : "Send Private Test") {
+            og.runTestPrompt(verifiedX402: verifiedX402, model: effectiveModel, prompt: promptDraft)
         }
         .buttonStyle(.cloakProminent).controlSize(.small)
         .disabled(
             og.busyMessage != nil
+                || !profileAllowed
                 || torBlocked
-                || og.models.isEmpty
+                || capped.isEmpty
                 || promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || promptDraft.count > Self.maxPromptChars
                 || (!verifiedX402 && !og.isPrivateConfigured)

@@ -41,9 +41,23 @@ final class OpenGradientMode: EVMWalletMode {
     var progressStage: String?
     var busyMessage: String?
     var errorMessage: String?
+    var pendingCliAuthURL: URL?
     private var cliAuthPollTask: Task<Void, Never>?
 
     var isPrivateConfigured: Bool { status?.authKind == "developerApiKey" || status?.authKind == "chatSession" }
+    var hasPrivateSession: Bool { isPrivateConfigured || status?.authKind == "refreshUncertain" }
+    var cliAuthPolling: Bool { cliAuthPollTask != nil }
+
+    nonisolated static func validatedCliAuthURL(_ raw: String) -> URL? {
+        guard let c = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              c.scheme?.lowercased() == "https", c.user == nil, c.password == nil, c.port == nil, c.fragment == nil,
+              c.host?.lowercased() == "chat.opengradient.ai", c.path == "/cli-auth",
+              let cbRaw = c.queryItems?.first(where: { $0.name == "callback" })?.value,
+              let cb = URLComponents(string: cbRaw),
+              cb.scheme?.lowercased() == "http", cb.user == nil, cb.password == nil, cb.host == "127.0.0.1", cb.path == "/callback",
+              let port = cb.port, port > 0 else { return nil }
+        return c.url
+    }
     private var dataDirPath: String { Launch.layout.support.path }
     private func profileRaw() -> String { AppSettings.standard.effectiveSecurityProfile.rawValue }
     private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.tokenTor) }
@@ -82,14 +96,12 @@ final class OpenGradientMode: EVMWalletMode {
         ContextReq(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress, address: address, viaTor: viaTor)
     }
 
-    private func authenticateOwner(reason: String) async -> Bool {
-        do throws(OwnerAuth.Failure) {
-            try await OwnerAuth.authenticateForSigning(reason: reason)
-            return true
-        } catch {
-            if error != .cancelled { self.errorMessage = error.localizedDescription }
-            return false
-        }
+    nonisolated static func validateOpgCap(_ raw: String, allowZero: Bool = false) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return "Enter a positive $OPG cap." }
+        if allowZero && t == "0" { return nil }
+        guard let v = Double(t), v.isFinite, v > 0, v <= 1_000_000 else { return "Cap must be a positive number up to 1,000,000 OPG." }
+        return nil
     }
 
     func refreshAll() { Task { await findWallet(); refreshStatus(); loadModels() } }
@@ -107,43 +119,52 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func saveApiKey(_ key: String) {
+        cancelCliAuth(clearSummary: false)
         struct Req: Encodable, Sendable { let dataDir, profile: String; let apiKey: String? }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         runFFI("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed), refreshAfter: true) { (_: OpenGradientSuiteStatusDTO) in }
     }
 
     func disconnectPrivate() {
+        cancelCliAuth(clearSummary: false)
         runFFI("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: IgnoredRes) in }
     }
 
+    func cancelCliAuth(clearSummary: Bool = true) {
+        cliAuthPollTask?.cancel(); cliAuthPollTask = nil; pendingCliAuthURL = nil
+        if clearSummary { doctorSummary = nil }
+    }
+
     func openBrowserCliAuth() {
-        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return }
-        errorMessage = nil; cliAuthPollTask?.cancel()
+        guard preflight(.ohttp) != nil else { return }
+        errorMessage = nil; cancelCliAuth(clearSummary: false)
         struct Req: Encodable, Sendable { let dataDir, profile: String; let callbackPort: UInt16 }
         struct Res: Decodable, Sendable { let authUrl: String; let callbackPort: UInt16 }
-        let req = Req(dataDir: dataDirPath, profile: profileRaw(), callbackPort: 17661)
+        runFFI("opengradient.start_cli_auth", params: Req(dataDir: dataDirPath, profile: profileRaw(), callbackPort: 17661)) { (res: Res) in
+            guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { return }
+            guard let url = Self.validatedCliAuthURL(res.authUrl) else {
+                self.errorMessage = "Refused unexpected OpenGradient sign-in URL."
+                return
+            }
+            self.pendingCliAuthURL = url
+            self.doctorSummary = "Confirm browser sign-in to connect OpenGradient (listening on 127.0.0.1:\(res.callbackPort))…"
+        }
+    }
+
+    func startCliAuthPolling(for url: URL) {
+        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { cancelCliAuth(clearSummary: false); return }
+        NSWorkspace.shared.open(url)
+        cliAuthPollTask?.cancel()
         cliAuthPollTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let res: Res = try await CloakFFI.invokeDetached("opengradient.start_cli_auth", params: req)
-                guard let url = URL(string: res.authUrl), url.scheme?.lowercased() == "https" else {
-                    self.errorMessage = "Invalid OpenGradient sign-in URL returned."
-                    return
-                }
-                NSWorkspace.shared.open(url)
-                self.doctorSummary = "Browser sign-in opened (listening on 127.0.0.1:\(res.callbackPort) for callback)…"
-                for _ in 0..<80 {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    guard !Task.isCancelled else { return }
-                    self.refreshStatus()
-                    if self.status?.authKind == "chatSession" {
-                        self.doctorSummary = "OpenGradient CLI-Auth connected."
-                        return
-                    }
-                }
-            } catch {
-                self.errorMessage = error.localizedDescription
+            defer { self.cliAuthPollTask = nil }
+            for _ in 0..<80 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, AppSettings.standard.effectiveSecurityProfile == .privateCloud else { return }
+                self.refreshStatus()
+                if self.status?.authKind == "chatSession" { self.doctorSummary = "OpenGradient connected."; return }
             }
+            self.doctorSummary = "Browser sign-in timed out after 2 minutes. Try signing in again if needed."
         }
     }
 
@@ -177,46 +198,53 @@ final class OpenGradientMode: EVMWalletMode {
         }
     }
 
-    private func preflightPaidBase(termsMsg: String, guardMsg: String) -> SpendPolicy? {
-        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return nil }
-        guard AppSettings.standard.walletTermsAccepted else { errorMessage = termsMsg; return nil }
-        guard status?.paymentUncertainPending != true else { errorMessage = guardMsg; return nil }
+    private enum ActionKind { case ohttp, permit2, x402 }
+
+    private func preflight(_ action: ActionKind) -> SpendPolicy? {
+        func fail(_ msg: String) -> SpendPolicy? { errorMessage = msg; return nil }
+        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { return fail(AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient")) }
         let policy = AppSettings.spendPolicy(in: .standard)
-        guard !policy.enabled || policy.allowedNetworks.contains(.base) else { errorMessage = "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."; return nil }
+        guard action != .ohttp else { return policy }
+        guard AppSettings.standard.walletTermsAccepted else {
+            return fail(action == .permit2 ? "Accept Beta Wallet Terms before approving a Base $OPG Permit2 cap." : "Accept Beta Wallet Terms before spending Base $OPG via x402.")
+        }
+        guard status?.paymentUncertainPending != true else {
+            return fail(action == .permit2 ? "Clear the pending Base $OPG payment guard after checking your balance before approving Permit2." : "Clear the pending Base $OPG payment guard after checking your balance before sending another paid turn.")
+        }
+        guard !policy.enabled || policy.allowedNetworks.contains(.base) else { return fail("Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks.") }
+        return policy
+    }
+
+    private func authenticatePaidBase(_ action: ActionKind, expectedAddress: String?, reason: String) async -> SpendPolicy? {
+        do throws(OwnerAuth.Failure) {
+            try await OwnerAuth.authenticateForSigning(reason: reason)
+        } catch {
+            if error != .cancelled { self.errorMessage = error.localizedDescription }
+            return nil
+        }
+        guard let policy = preflight(action), walletAddress == expectedAddress else { return nil }
         return policy
     }
 
     func approvePermit2(opgCap: String) {
-        guard busyMessage == nil,
-              let policy = preflightPaidBase(
-                  termsMsg: "Accept Beta Wallet Terms before approving a Base $OPG Permit2 cap.",
-                  guardMsg: "Clear the pending Base $OPG payment guard after checking your balance before approving Permit2."
-              ) else { return }
-        let trimmedCap = opgCap.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isRevoke = trimmedCap == "0"
-        if !isRevoke {
-            guard let v = Double(trimmedCap), v.isFinite, v > 0, v <= 1_000_000 else {
-                errorMessage = "Cap must be a positive number up to 1,000,000 OPG."
-                return
-            }
-        }
+        guard busyMessage == nil, preflight(.permit2) != nil else { return }
+        let trimmedCap = opgCap.trimmingCharacters(in: .whitespacesAndNewlines), isRevoke = trimmedCap == "0"
+        if let capErr = Self.validateOpgCap(trimmedCap, allowZero: true) { errorMessage = capErr; return }
         guard let addr = walletAddress else { errorMessage = "Create an OpenGradient Base wallet first."; return }
+        let dir = dataDirPath
         let authReason = isRevoke
             ? "Authenticate to revoke your OpenGradient $OPG Permit2 allowance on Base."
             : "Authenticate to approve a \(trimmedCap) $OPG Permit2 cap on Base."
-        let busyText = isRevoke
-            ? "Revoking $OPG Permit2 allowance on Base…"
-            : "Broadcasting bounded $OPG Permit2 approval on Base…"
-        let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor
-        let ffiPolicy = TMFFISpendPolicy(from: policy)
         busyMessage = isRevoke ? "Authenticating Base $OPG Permit2 revocation…" : "Authenticating Base $OPG Permit2 approval…"
         errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
-            guard await self.authenticateOwner(reason: authReason) else { return }
-            self.busyMessage = busyText
+            guard let freshPolicy = await self.authenticatePaidBase(.permit2, expectedAddress: addr, reason: authReason) else { return }
+            let prof = self.profileRaw(), tor = self.torProxyURL(), viaTor = AppSettings.standard.tokenTor
+            let ffiPolicy = TMFFISpendPolicy(from: freshPolicy)
+            self.busyMessage = isRevoke ? "Revoking $OPG Permit2 allowance on Base…" : "Broadcasting bounded $OPG Permit2 approval on Base…"
             struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool; let spendPolicy: TMFFISpendPolicy }
-            struct Res: Decodable, Sendable { let txHash: String }
+            struct Res: Decodable, Sendable { let txHash: String; let confirmed: Bool? }
             do {
                 let res: Res = try await Task.detached(priority: .userInitiated) {
                     var keyData = try OpenGradientWalletKeychain.key(); defer { Places.zeroize(&keyData) }
@@ -225,9 +253,10 @@ final class OpenGradientMode: EVMWalletMode {
                         params: Req(dataDir: dir, profile: prof, address: addr, privateKeyHex: keyData.cloakHexString, opgCap: trimmedCap, torSocksProxy: tor, viaTor: viaTor, spendPolicy: ffiPolicy)
                     )
                 }.value
-                self.doctorSummary = isRevoke
-                    ? "Permit2 allowance revoked on Base: \(res.txHash)"
-                    : "Permit2 approved on Base: \(res.txHash)"
+                let verb = isRevoke ? "revocation" : "approval"
+                self.doctorSummary = (res.confirmed == true)
+                    ? "Permit2 \(verb) confirmed on Base: \(res.txHash)"
+                    : "Permit2 \(verb) broadcast on Base (still confirming): \(res.txHash) — select Refresh Balances shortly."
                 self.refreshOpgWalletStatus()
             } catch { self.errorMessage = error.localizedDescription }
         }
@@ -248,32 +277,29 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func runTestPrompt(verifiedX402: Bool, model: String, prompt: String) {
-        guard busyMessage == nil else { return }
-        let spendPolicy: SpendPolicy
-        if verifiedX402 {
-            guard let pol = preflightPaidBase(termsMsg: "Accept Beta Wallet Terms before spending Base $OPG via x402.", guardMsg: "Clear the pending Base $OPG payment guard after checking your balance before sending another paid turn.") else { return }
-            spendPolicy = pol
-        } else {
-            guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return }
-            spendPolicy = AppSettings.spendPolicy(in: .standard)
-        }
-        let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor, addr = walletAddress, settlement = status?.settlementMode ?? "private"
+        guard busyMessage == nil, let initialPolicy = preflight(verifiedX402 ? .x402 : .ohttp) else { return }
+        let dir = dataDirPath, addr = walletAddress, settlement = status?.settlementMode ?? "private"
         if verifiedX402 && addr == nil { errorMessage = "Create an isolated OpenGradient Base wallet first."; return }
         errorMessage = nil
         progressStage = verifiedX402 ? "Authenticating Base $OPG x402 payment…" : "Encrypting → Running in TEE → Verifying…"
         busyMessage = progressStage
         Task {
             defer { self.busyMessage = nil; self.progressStage = nil }
+            let effectivePolicy: TMFFISpendPolicy
             if verifiedX402 {
-                guard await self.authenticateOwner(reason: "Authenticate to sign a Base $OPG x402 payment for OpenGradient.") else { return }
+                guard let freshPolicy = await self.authenticatePaidBase(.x402, expectedAddress: addr, reason: "Authenticate to sign a Base $OPG x402 payment for OpenGradient.") else { return }
+                effectivePolicy = TMFFISpendPolicy(from: freshPolicy)
                 self.progressStage = "Pinning TLS & signing $OPG x402 → Verifying…"
                 self.busyMessage = self.progressStage
+            } else {
+                effectivePolicy = TMFFISpendPolicy(from: initialPolicy)
             }
+            let prof = self.profileRaw(), tor = self.torProxyURL(), viaTor = AppSettings.standard.tokenTor
+            let op = verifiedX402 ? "opengradient.run_verified_chat" : "opengradient.run_private_chat"
             do {
-                let op = verifiedX402 ? "opengradient.run_verified_chat" : "opengradient.run_private_chat"
                 self.lastResult = try await Task.detached(priority: .userInitiated) {
                     var payload: [String: Any] = ["dataDir": dir, "profile": prof, "viaTor": viaTor, "body": ["model": model, "messages": [["role": "user", "content": prompt]], "max_tokens": 512, "stream": !verifiedX402]]
-                    if let polData = try? JSONEncoder().encode(spendPolicy), let polObj = try? JSONSerialization.jsonObject(with: polData) { payload["spendPolicy"] = polObj }
+                    if let polData = try? JSONEncoder().encode(effectivePolicy), let polObj = try? JSONSerialization.jsonObject(with: polData) { payload["spendPolicy"] = polObj }
                     if let tor { payload["torSocksProxy"] = tor }
                     if verifiedX402, let addr {
                         var keyData = try OpenGradientWalletKeychain.key(); defer { Places.zeroize(&keyData) }

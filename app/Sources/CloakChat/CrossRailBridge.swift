@@ -89,7 +89,7 @@ public struct RelayBridgeQuote: Codable, Equatable, Sendable {
         let rel = max(0, Self.dec(relayerFeeUsd)), gas = max(0, Self.dec(gasFeeUsd))
         return (rel > 0 && gas > 0) ? "Relayer \(Self.formatUSD(rel)) · Gas \(Self.formatUSD(gas))" : nil
     }
-    private static func formatUSD(_ value: Decimal) -> String { let n = NSDecimalNumber(decimal: value).doubleValue; return String(format: (n < 0.01 && n > 0) ? "$%.4f" : "$%.2f", n) }
+    public static func formatUSD(_ value: Decimal) -> String { let n = NSDecimalNumber(decimal: value).doubleValue; return String(format: (n < 0.01 && n > 0) ? "$%.4f" : "$%.2f", n) }
     private static func dec(_ s: String) -> Decimal { Decimal(string: s, locale: Locale(identifier: "en_US_POSIX")) ?? 0 }
 }
 
@@ -114,8 +114,8 @@ public enum CrossRailBridgePolicy {
             case .sameNetwork: "Choose two different networks to bridge between."
             case .networkDisallowed(let id): "Blocked by Spend Guardrails: \(PaymentNetwork.network(for: id).name) is disabled under Allowed networks."
             case .zeroOutput: "Blocked bridge quote: Relay returned zero output amount."
-            case .feeExceedsHardCap(let fee, let cap): "Blocked bridge quote: estimated bridge fee ($\(fee)) exceeds Cloak's safety cap of $\(cap)."
-            case .feeRatioTooHigh(let fee, let input): "Blocked bridge quote: estimated fee ($\(fee)) is disproportionately high for a $\(input) transfer. Try a larger amount or Circle Gateway."
+            case .feeExceedsHardCap(let fee, let cap): "Blocked bridge quote: estimated bridge fee (\(RelayBridgeQuote.formatUSD(fee))) exceeds Cloak's safety cap of \(RelayBridgeQuote.formatUSD(cap))."
+            case .feeRatioTooHigh(let fee, let input): "Blocked bridge quote: estimated fee (\(RelayBridgeQuote.formatUSD(fee))) is disproportionately high for a \(RelayBridgeQuote.formatUSD(input)) transfer. Try a larger amount or Circle Gateway."
             case .malformedExecutionTarget(let detail): "Blocked bridge quote: \(detail)"
             }
         }

@@ -166,7 +166,7 @@ public enum PrivateSwapRejectionReason: Hashable, Sendable, Identifiable {
     case sellTokenMismatch(expected: String, actual: String), buyTokenMismatch(expected: String, actual: String), sellAmountMismatch(expected: String, actual: String)
     case invalidEIP55Address(field: String, address: String), invalidNumericField(field: String), slippageExceedsCeiling(actualBps: Int, ceilingBps: Int)
     case minBuyBelowSlippageFloor(minBuy: String, floor: String), oracleStale(ageSeconds: Int64, heartbeatSeconds: Int), oracleFutureSkew(skewSeconds: Int64)
-    case oracleRateDivergence(deviationBps: Int, maxAllowedBps: Int), priceImpactExceedsCeiling(actualBps: Int, ceilingBps: Int)
+    case oracleRateDivergence(deviationBps: Int, maxAllowedBps: Int), priceImpactExceedsCeiling(actualBps: Int, ceilingBps: Int), feeExceedsCeiling(feeRatioBps: Int, maxFeeRatioBps: Int)
     case quoteExpired(expiresAtUnix: Int64, nowUnix: Int64), quoteLifetimeExceedsCeiling(lifetimeSeconds: Int64, maxLifetimeSeconds: Int64)
     case quoteHashMismatch, quoteAlreadyConsumed(exactQuoteSha256: String), missingIsolatedTorCircuit
 
@@ -179,7 +179,7 @@ public enum PrivateSwapRejectionReason: Hashable, Sendable, Identifiable {
         case .sellAmountMismatch(let e, let a): "sellAmountMismatch:\(e):\(a)"; case .invalidEIP55Address(let f, _): "invalidEIP55Address:\(f)"
         case .invalidNumericField(let f): "invalidNumericField:\(f)"; case .slippageExceedsCeiling(let a, let c): "slippageExceedsCeiling:\(a):\(c)"
         case .minBuyBelowSlippageFloor: "minBuyBelowSlippageFloor"; case .oracleStale: "oracleStale"; case .oracleFutureSkew: "oracleFutureSkew"
-        case .oracleRateDivergence(let d, _): "oracleRateDivergence:\(d)"; case .priceImpactExceedsCeiling(let a, _): "priceImpactExceedsCeiling:\(a)"
+        case .oracleRateDivergence(let d, _): "oracleRateDivergence:\(d)"; case .priceImpactExceedsCeiling(let a, _): "priceImpactExceedsCeiling:\(a)"; case .feeExceedsCeiling(let a, _): "feeExceedsCeiling:\(a)"
         case .quoteExpired: "quoteExpired"; case .quoteLifetimeExceedsCeiling: "quoteLifetimeExceedsCeiling"
         case .quoteHashMismatch: "quoteHashMismatch"; case .quoteAlreadyConsumed(let h): "quoteAlreadyConsumed:\(h)"
         case .missingIsolatedTorCircuit: "missingIsolatedTorCircuit"
@@ -202,6 +202,7 @@ public enum PrivateSwapRejectionReason: Hashable, Sendable, Identifiable {
         case .oracleFutureSkew(let s): "Chainlink oracle timestamp is \(s)s in the future and cannot be trusted."
         case .oracleRateDivergence(let d, let m): "Quoted rate diverges \(formatBps(d)) from Chainlink (max \(formatBps(m)))."
         case .priceImpactExceedsCeiling(let a, let c): "Price impact (\(formatBps(a))) exceeds the allowed limit (\(formatBps(c)))."
+        case .feeExceedsCeiling(let a, let m): "Total fee (\(formatBps(a))) exceeds the safety cap (\(formatBps(m)))."
         case .quoteExpired: "This quote has expired. Request a fresh quote before confirming."
         case .quoteLifetimeExceedsCeiling(let l, let m): "Quote lifetime (\(l)s) exceeds the maximum allowed safety ceiling (\(m)s)."
         case .quoteHashMismatch: "Quote integrity digest (exactQuoteSha256) does not match the quoted terms."
@@ -220,9 +221,9 @@ public struct PrivateSwapVerificationResult: Hashable, Sendable {
 
 public enum PrivateSwapQuoteVerifier {
     public struct Policy: Hashable, Sendable {
-        public let hardMaxSlippageBps, maxOracleDeviationBps, maxPriceImpactBps: Int; public let requireIsolatedTorCircuit: Bool; public let maxQuoteLifetimeSeconds: Int64
-        public init(hardMaxSlippageBps: Int = 300, maxOracleDeviationBps: Int = 250, maxPriceImpactBps: Int = 300, requireIsolatedTorCircuit: Bool = true, maxQuoteLifetimeSeconds: Int64 = 1_800) {
-            self.hardMaxSlippageBps = hardMaxSlippageBps; self.maxOracleDeviationBps = maxOracleDeviationBps; self.maxPriceImpactBps = maxPriceImpactBps
+        public let hardMaxSlippageBps, maxOracleDeviationBps, maxPriceImpactBps, maxFeeRatioBps: Int; public let requireIsolatedTorCircuit: Bool; public let maxQuoteLifetimeSeconds: Int64
+        public init(hardMaxSlippageBps: Int = 300, maxOracleDeviationBps: Int = 250, maxPriceImpactBps: Int = 300, maxFeeRatioBps: Int = 1_500, requireIsolatedTorCircuit: Bool = true, maxQuoteLifetimeSeconds: Int64 = 1_800) {
+            self.hardMaxSlippageBps = hardMaxSlippageBps; self.maxOracleDeviationBps = maxOracleDeviationBps; self.maxPriceImpactBps = maxPriceImpactBps; self.maxFeeRatioBps = maxFeeRatioBps
             self.requireIsolatedTorCircuit = requireIsolatedTorCircuit; self.maxQuoteLifetimeSeconds = maxQuoteLifetimeSeconds
         }
         public static let standard = Self()
@@ -255,6 +256,10 @@ public enum PrivateSwapQuoteVerifier {
         if request.maxSlippageBps < 0 || request.maxSlippageBps > policy.hardMaxSlippageBps { reasons.append(.slippageExceedsCeiling(actualBps: request.maxSlippageBps, ceilingBps: policy.hardMaxSlippageBps)) }
         if quote.slippageBps < 0 || quote.slippageBps > effCeil { reasons.append(.slippageExceedsCeiling(actualBps: quote.slippageBps, ceilingBps: effCeil)) }
         if quote.priceImpactBps < 0 || quote.priceImpactBps > policy.maxPriceImpactBps { reasons.append(.priceImpactExceedsCeiling(actualBps: quote.priceImpactBps, ceilingBps: policy.maxPriceImpactBps)) }
+        if let qs = quoteSell, qs > 0, let f = fee, f >= 0 {
+            let feeBps = shieldedRatioBps(f, over: qs)
+            if feeBps > policy.maxFeeRatioBps { reasons.append(.feeExceedsCeiling(feeRatioBps: feeBps, maxFeeRatioBps: policy.maxFeeRatioBps)) }
+        }
         if let eb = expectedBuy, eb > 0, let mb = minBuy, mb > 0 {
             let floor = eb * (Decimal(10_000) - Decimal(effCeil)) / Decimal(10_000)
             if mb < floor { reasons.append(.minBuyBelowSlippageFloor(minBuy: ShieldedDecimalParser.formattedDisplay(quote.minBuyAmountDecimal), floor: ShieldedDecimalParser.formattedDisplay(NSDecimalNumber(decimal: floor).stringValue))) }
@@ -265,9 +270,7 @@ public enum PrivateSwapQuoteVerifier {
         else if oracle.isStale(nowUnix: nowUnix) { reasons.append(.oracleStale(ageSeconds: oracle.ageSeconds(nowUnix: nowUnix), heartbeatSeconds: oracle.heartbeatSeconds)) }
         if let rate = ShieldedDecimalParser.parsePOSIX(oracle.referenceRateDecimal), rate > 0 {
             if let qs = quoteSell, qs > 0, let eb = expectedBuy, eb > 0, qs * rate > 0 {
-                let fair = qs * rate, diff = fair >= eb ? fair - eb : eb - fair
-                let rawDev = NSDecimalNumber(decimal: (diff / fair) * Decimal(10_000)).doubleValue.rounded(.up)
-                let dev = (rawDev.isFinite && rawDev >= 0 && rawDev < Double(Int.max)) ? Int(rawDev) : Int.max
+                let fair = qs * rate, dev = shieldedRatioBps(fair >= eb ? fair - eb : eb - fair, over: fair)
                 computedDev = dev; if dev > policy.maxOracleDeviationBps { reasons.append(.oracleRateDivergence(deviationBps: dev, maxAllowedBps: policy.maxOracleDeviationBps)) }
             }
         } else { reasons.append(.invalidNumericField(field: "chainlinkOracle.referenceRateDecimal")) }
@@ -299,11 +302,17 @@ public enum PrivateSwapQuoteVerifier {
             reasons.append(.invalidEIP55Address(field: field, address: addr)); return nil
         }
         let normExp = checkAddr(expectedAddress, field: "request.\(fieldPrefix)Address"), normAct = checkAddr(actualAddress, field: "\(fieldPrefix)Address")
-        if expectedAddress != nil || actualAddress != nil {
-            if let ne = normExp, let na = normAct, ne != na { reasons.append(mismatchCase(expectedAddress ?? expectedSymbol, actualAddress ?? actualSymbol)) }
-            else if (expectedAddress == nil) != (actualAddress == nil) { reasons.append(mismatchCase(expectedAddress ?? expectedSymbol, actualAddress ?? actualSymbol)) }
+        if let expectedAddress, !expectedAddress.isEmpty {
+            if let ne = normExp, let na = normAct, ne != na { reasons.append(mismatchCase(expectedAddress, actualAddress ?? actualSymbol)) }
+            else if actualAddress == nil || actualAddress?.isEmpty == true { reasons.append(mismatchCase(expectedAddress, actualSymbol)) }
         }
     }
+}
+
+internal func shieldedRatioBps(_ numerator: Decimal, over denominator: Decimal) -> Int {
+    guard denominator > 0 else { return Int.max }
+    let raw = NSDecimalNumber(decimal: (numerator / denominator) * Decimal(10_000)).doubleValue.rounded(.up)
+    return (raw.isFinite && raw >= 0 && raw < Double(Int.max)) ? Int(raw) : Int.max
 }
 
 public actor ConsumedSwapQuoteLedger {
