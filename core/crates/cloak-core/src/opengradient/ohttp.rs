@@ -69,32 +69,28 @@ fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
+fn concat_bytes(parts: &[&[u8]]) -> Vec<u8> {
+    let total = parts.iter().map(|p| p.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
 fn labeled_extract(salt: &[u8], label: &[u8], ikm: &[u8], suite_id: &[u8]) -> [u8; 32] {
-    let mut labeled = Vec::with_capacity(HPKE_VERSION.len() + suite_id.len() + label.len() + ikm.len());
-    labeled.extend_from_slice(HPKE_VERSION);
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(ikm);
-    hmac_sha256(salt, &labeled)
+    hmac_sha256(salt, &concat_bytes(&[HPKE_VERSION, suite_id, label, ikm]))
 }
 
 fn labeled_expand(prk: &[u8; 32], label: &[u8], info: &[u8], out_len: usize, suite_id: &[u8]) -> Vec<u8> {
-    let mut labeled = Vec::with_capacity(2 + HPKE_VERSION.len() + suite_id.len() + label.len() + info.len());
-    labeled.extend_from_slice(&(out_len as u16).to_be_bytes());
-    labeled.extend_from_slice(HPKE_VERSION);
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(info);
-    hkdf_expand_sha256(prk, &labeled, out_len)
+    let len_be = (out_len as u16).to_be_bytes();
+    hkdf_expand_sha256(prk, &concat_bytes(&[&len_be, HPKE_VERSION, suite_id, label, info]), out_len)
 }
 
 fn key_schedule_base(shared_secret: &[u8; 32], info: &[u8]) -> ([u8; NK], [u8; NN], [u8; 32]) {
     let psk_id_hash = labeled_extract(b"", b"psk_id_hash", b"", SUITE_ID_HPKE);
     let info_hash = labeled_extract(b"", b"info_hash", info, SUITE_ID_HPKE);
-    let mut ks_ctx = Vec::with_capacity(1 + 32 + 32);
-    ks_ctx.push(0x00); // HPKE Base mode
-    ks_ctx.extend_from_slice(&psk_id_hash);
-    ks_ctx.extend_from_slice(&info_hash);
+    let ks_ctx = concat_bytes(&[&[0x00], &psk_id_hash, &info_hash]); // HPKE Base mode
 
     let secret = labeled_extract(shared_secret, b"secret", b"", SUITE_ID_HPKE);
     (
@@ -109,9 +105,7 @@ fn hpke_export(exporter_secret: &[u8; 32], context: &[u8]) -> [u8; 32] {
 }
 
 fn derive_dhkem_shared_secret(dh: &[u8], enc: &[u8], pk_r: &[u8]) -> [u8; 32] {
-    let mut kem_ctx = Vec::with_capacity(enc.len() + pk_r.len());
-    kem_ctx.extend_from_slice(enc);
-    kem_ctx.extend_from_slice(pk_r);
+    let kem_ctx = concat_bytes(&[enc, pk_r]);
     let eae_prk = labeled_extract(b"", b"eae_prk", dh, SUITE_ID_KEM);
     to_array(&labeled_expand(&eae_prk, b"shared_secret", &kem_ctx, 32, SUITE_ID_KEM))
 }
@@ -158,10 +152,7 @@ pub(crate) fn encapsulate_with_shared_secret(
     key_id: u8,
 ) -> Result<EncapsulatedRequest, OpenGradientError> {
     let hdr = header_bytes(key_id);
-    let mut info = Vec::with_capacity(LABEL_REQUEST.len() + 1 + hdr.len());
-    info.extend_from_slice(LABEL_REQUEST);
-    info.push(0x00);
-    info.extend_from_slice(&hdr);
+    let info = concat_bytes(&[LABEL_REQUEST, &[0x00], &hdr]);
 
     let (mut key, base_nonce, mut exporter_secret) = key_schedule_base(&shared_secret, &info);
     let cipher = ChaCha20Poly1305::new_from_slice(&key)
@@ -175,11 +166,7 @@ pub(crate) fn encapsulate_with_shared_secret(
     key.zeroize();
     exporter_secret.zeroize();
 
-    let mut wire = Vec::with_capacity(hdr.len() + enc.len() + ciphertext.len());
-    wire.extend_from_slice(&hdr);
-    wire.extend_from_slice(&enc);
-    wire.extend_from_slice(&ciphertext);
-
+    let wire = concat_bytes(&[&hdr, &enc, &ciphertext]);
     Ok(EncapsulatedRequest { wire, enc, response_secret, chunked_response_secret })
 }
 
@@ -188,9 +175,7 @@ fn open_response_cipher(
     enc: &[u8; 32],
     response_nonce: &[u8],
 ) -> Result<(ChaCha20Poly1305, [u8; NN]), OpenGradientError> {
-    let mut salt = Vec::with_capacity(enc.len() + response_nonce.len());
-    salt.extend_from_slice(enc);
-    salt.extend_from_slice(response_nonce);
+    let salt = concat_bytes(&[enc, response_nonce]);
     let prk = hmac_sha256(&salt, response_secret);
     let mut key: [u8; NK] = to_array(&hkdf_expand_sha256(&prk, b"key", NK));
     let nonce: [u8; NN] = to_array(&hkdf_expand_sha256(&prk, b"nonce", NN));

@@ -179,7 +179,7 @@ struct CrossRailBridgeSheet: View {
                 HStack(spacing: 8) {
                     Label("Bridging to or from Anon Inference (zkAPI ETH) requires Tor to be enabled so your zkAPI address is never exposed over clearnet.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Button("Enable & Start Tor") { settings.tokenTor = true; _ = supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(settings.securityProfile == .localOnly)
+                    Button("Enable & Start Tor") { settings.tokenTor = true; _ = supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(settings.effectiveSecurityProfile == .localOnly)
                 }
             } else if needsTorRunning {
                 InlineStartTorBanner(message: "Start Tor to quote or bridge over Tor.", supervisor: supervisor, settings: settings)

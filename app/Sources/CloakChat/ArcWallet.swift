@@ -229,7 +229,8 @@ public enum ArcClient {
         let (scaled, overflow) = amount.microUnits.multipliedReportingOverflow(by: max(fastFeeBps ?? 2, 2))
         let quoted: UInt64 = overflow ? amount.microUnits - 1 : (scaled + 9_999) / 10_000
         let buffered = quoted.multipliedReportingOverflow(by: 2).overflow ? amount.microUnits - 1 : quoted * 2
-        return ArcUSDC(microUnits: min(max(buffered, 10_000), amount.microUnits - 1))
+        let minFloor = min(UInt64(10_000), amount.microUnits / 10)
+        return ArcUSDC(microUnits: min(max(buffered, minFloor), amount.microUnits - 1))
     }
 
     public static func cctpBurn(

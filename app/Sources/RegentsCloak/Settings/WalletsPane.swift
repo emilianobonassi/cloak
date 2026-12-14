@@ -252,10 +252,7 @@ struct WalletsPane: View {
         }
         return VStack(alignment: .leading, spacing: 8) {
             Text("Remote Cloud Host Credentials").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { header; Spacer(minLength: 8); actions }
-                VStack(alignment: .leading, spacing: 8) { header; HStack { Spacer(minLength: 0); actions } }
-            }
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) { header } trailing: { actions }
         }.cloudOverviewSurface()
     }
 
@@ -268,7 +265,7 @@ struct WalletsPane: View {
                     if settings.effectiveSecurityProfile == .privateCloud {
                         Button { activeSheet = .crossRailBridge } label: { Label("Bridge…", systemImage: "arrow.left.arrow.right") }
                             .buttonStyle(.cloakProminent).controlSize(.small)
-                            .tip("Move funds between Arc USDC, Venice Base USDC (gasless), Boundless Tempo USDC.e and Anon Inference ETH in 1–5 seconds through Relay.link.")
+                            .tip("Move funds between Arc USDC, Venice Base USDC (gasless outbound), Boundless Tempo USDC.e and Anon Inference ETH in 1–5 seconds through Relay.link.")
                     }
                     Button {
                         let isAnon = settings.effectiveSecurityProfile == .anonCloud

@@ -69,8 +69,7 @@ fn invalid_amount(msg: &str, place: &'static str) -> Failure {
     Failure::new(Code::InvalidAmount, msg, place)
 }
 
-/// Exact base-unit decimal parser (POSIX `.`, zero floating-point drift).
-pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> {
+fn parse_decimal_digits(raw: &str, decimals: u8) -> Result<String, Failure> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(invalid_amount(
@@ -101,27 +100,20 @@ pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> 
     digits.push_str(whole);
     digits.push_str(frac);
     digits.extend(std::iter::repeat_n('0', usize::from(decimals) - frac.len()));
-    digits
+    Ok(digits)
+}
+
+/// Exact base-unit decimal parser (POSIX `.`, zero floating-point drift).
+pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> {
+    parse_decimal_digits(raw, decimals)?
         .parse::<u128>()
         .map_err(|_| invalid_amount("That amount is out of range.", "decimal overflow"))
 }
 
 fn parse_decimal_u256_18(raw: &str) -> Result<U256, Failure> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() { return Err(Failure::new(Code::InvalidAmount, "The amount must be more than zero.", "decimal parse")); }
-    let mut parts = trimmed.split('.');
-    let (whole, frac) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    if parts.next().is_some() || (whole.is_empty() && frac.is_empty())
-        || !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(Failure::new(Code::InvalidAmount, "That amount is not a valid decimal number.", "decimal parse"));
-    }
-    if frac.len() > 18 { return Err(Failure::new(Code::InvalidAmount, "That amount has too many decimal places.", "decimal precision")); }
-    let mut digits = String::with_capacity(whole.len() + 18);
-    digits.push_str(whole);
-    digits.push_str(frac);
-    for _ in 0..(18 - frac.len()) { digits.push('0'); }
-    U256::from_str_radix(&digits, 10).map_err(|_| Failure::new(Code::InvalidAmount, "That amount is out of range.", "decimal overflow"))
+    let digits = parse_decimal_digits(raw, 18)?;
+    U256::from_str_radix(&digits, 10)
+        .map_err(|_| invalid_amount("That amount is out of range.", "decimal overflow"))
 }
 
 /// Formats base units into a canonical trimmed POSIX decimal string (`100`, `0.25`).
@@ -249,7 +241,7 @@ pub fn normalize_ai_target(
     }
 }
 
-fn require_eip55_address(raw: &str, place: &'static str) -> Result<Address, Failure> {
+pub(crate) fn require_eip55_address(raw: &str, place: &'static str) -> Result<Address, Failure> {
     hex_address(raw).ok_or_else(|| {
         Failure::new(
             Code::InvalidAddress,

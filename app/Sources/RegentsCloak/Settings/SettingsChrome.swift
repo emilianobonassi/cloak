@@ -253,6 +253,8 @@ enum SettingsSearchIndex {
         let cloudExtras: [SettingsSearchEntry] = [
             .init(id: "cloud.dstack", title: "Dstack Hardware Enclaves", subtitle: "Verify NEAR AI and Phala Intel TDX gateway attestation and signed receipts", destination: .cloud(.phala), keywords: ["dstack", "tdx", "tee", "enclave", "attestation", "phala", "near", "hardware"]),
             .init(id: "cloud.trace_commons", title: "Trace Commons (Local Export)", subtitle: "Opt-in local Letta Trajectory v1 JSON export for NEAR AI Gateway", destination: .cloud(.near), keywords: ["trace", "commons", "letta", "trajectory", "export", "near", "gateway"]),
+            .init(id: "cloud.circle_arc", title: "Circle · Arc, Gateway & CCTP V2", subtitle: "Arc USDC wallet, Circle Gateway fast bridge, and CCTP V2 burn-and-mint to Base", destination: .cloud(.wallets), keywords: ["circle", "arc", "gateway", "cctp", "usdc", "bridge", "base"]),
+            .init(id: "cloud.relay_bridge", title: "Relay Cross-Rail Bridge", subtitle: "Bridge between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Ethereum ETH", destination: .cloud(.wallets), keywords: ["relay", "bridge", "arc", "base", "tempo", "mpp", "x402", "permit2", "usdc"]),
         ]
         let privateFundsBase: [SettingsSearchEntry] = [
             .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
@@ -262,6 +264,8 @@ enum SettingsSearchIndex {
             .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
             .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
+            .init(id: "priv.cow", title: "CoW Protocol (Private Swaps)", subtitle: "Same-chain EVM Shielded swap quotes over Tor with Chainlink oracle checks (mainnet preview-only)", destination: .privateFunds, keywords: ["cow", "cowswap", "swap", "eip712", "mev", "private", "chainlink"]),
+            .init(id: "priv.across", title: "Across Protocol (Cross-Chain Swaps)", subtitle: "Cross-chain Across v3 bridge quotes in EVM Shielded wallet over Tor (mainnet preview-only)", destination: .privateFunds, keywords: ["across", "bridge", "spokepool", "cross-chain", "private", "swap"]),
         ]
         var privateFunds = privateFundsBase
         #if CLOAK_DEV_PRIVATE_FUNDS

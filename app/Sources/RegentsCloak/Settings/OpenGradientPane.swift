@@ -56,7 +56,7 @@ struct OpenGradientPane: View {
                 Text("OHTTP").tag(0); Text("$OPG x402").tag(1); Text("Receipts").tag(2)
             }
         }.onAppear { if pcrPinDraft.isEmpty, let pin = og.status?.expectedPcrHash { pcrPinDraft = pin } }
-        .onChange(of: settings.securityProfile) { _, _ in og.refreshStatus() }
+        .onChange(of: settings.effectiveSecurityProfile) { _, _ in og.refreshStatus() }
         .sheet(isPresented: $showWalletTerms) {
             WalletTermsGateView(settings: settings)
                 .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
@@ -81,17 +81,7 @@ struct OpenGradientPane: View {
             }
         }
         if let err = og.errorMessage {
-            Section {
-                Label {
-                    Text(verbatim: err)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                }
-                .foregroundStyle(.red)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-            }
+            Section { InlineNoticeBanner(err, tone: .attention, onDismiss: { og.errorMessage = nil }) }
         }
         if let summary = og.doctorSummary {
             Section("OpenGradient Status") {
@@ -175,15 +165,19 @@ struct OpenGradientPane: View {
                         if let capErr = opgCapError { Text(capErr).font(.caption).foregroundStyle(.red) }
                         HStack(spacing: 8) {
                             let baseBlocked = AppSettings.spendPolicy(in: .standard).enabled && !AppSettings.spendPolicy(in: .standard).allowedNetworks.contains(.base)
+                            let lowGas = og.opgWallet?.hasMinimumGas == false
+                            let permit2BlockTip: String? = torBlocked ? "Start Tor or disable Tor routing first."
+                                : (baseBlocked ? "Base is disabled in Spend Guardrails."
+                                    : (lowGas ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 gas." : nil))
                             Button("Approve Permit2 Cap") { og.approvePermit2(opgCap: opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)) }
                                 .controlSize(.small)
-                                .disabled(og.busyMessage != nil || torBlocked || baseBlocked || opgCapError != nil || og.status?.paymentUncertainPending == true || og.opgWallet?.hasMinimumGas == false)
-                                .tip(torBlocked ? "Start Tor or disable Tor routing first." : (baseBlocked ? "Base is disabled in Spend Guardrails." : (og.opgWallet?.hasMinimumGas == false ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 approval gas." : "Approve a bounded $OPG Permit2 cap.")))
+                                .disabled(og.busyMessage != nil || permit2BlockTip != nil || opgCapError != nil || og.status?.paymentUncertainPending == true)
+                                .tip(permit2BlockTip ?? "Approve a bounded $OPG Permit2 cap.")
                             if let w = og.opgWallet, w.permit2AllowanceWei != "0" {
                                 Button("Revoke", role: .destructive) { og.approvePermit2(opgCap: "0") }
                                     .controlSize(.small)
-                                    .disabled(og.busyMessage != nil || torBlocked || baseBlocked || og.status?.paymentUncertainPending == true || !w.hasMinimumGas)
-                                    .tip(torBlocked ? "Start Tor or disable Tor routing first." : (baseBlocked ? "Base is disabled in Spend Guardrails." : (!w.hasMinimumGas ? "Add ~$0.01 Base ETH to revoke Permit2 allowance." : "Revoke $OPG Permit2 allowance (set to 0).")))
+                                    .disabled(og.busyMessage != nil || permit2BlockTip != nil || og.status?.paymentUncertainPending == true)
+                                    .tip(permit2BlockTip ?? "Revoke $OPG Permit2 allowance (set to 0).")
                             }
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
                                 .controlSize(.small)
@@ -222,10 +216,7 @@ struct OpenGradientPane: View {
                 Button("Save Pin") { og.savePcrPin(pcrPinDraft) }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil || pcrPinError != nil)
                 if og.status?.expectedPcrHash != nil { Button("Clear") { pcrPinDraft = ""; og.savePcrPin("") }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil) }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { pcrField.frame(minWidth: 180); pcrBtns }
-                VStack(alignment: .leading, spacing: 6) { pcrField; HStack { Spacer(minLength: 0); pcrBtns } }
-            }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: nil, leadingMinWidth: 180, trailingWrap: .trailing) { pcrField } trailing: { pcrBtns }
             if let pcrPinError { Text(pcrPinError).font(.caption).foregroundStyle(.red) }
             if let activePin = og.status?.expectedPcrHash {
                 CopyableMonoRow(label: "Active PCR Pin", value: activePin)

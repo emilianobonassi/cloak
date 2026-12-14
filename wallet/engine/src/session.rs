@@ -1775,12 +1775,8 @@ impl Wallet {
             "swap slippage",
             "swap amount",
         )?;
-        if let Some(recipient) = &req.recipient_address && hex_address(recipient).is_none() {
-            return Err(Failure::new(
-                Code::InvalidAddress,
-                "That recipient address is not a valid EIP-55 Ethereum address.",
-                "swap recipient",
-            ));
+        if let Some(recipient) = &req.recipient_address {
+            phase3_swap_ai::require_eip55_address(recipient, "swap recipient")?;
         }
 
         self.rpc.check_chain(self.network.chain_id()).await?;
@@ -1952,15 +1948,14 @@ impl Wallet {
             .router_address
             .as_deref()
             .ok_or_else(|| Failure::rejected("Swap quote has no router address.", "swap router"))?;
-        let router = hex_address(router_str)
-            .ok_or_else(|| Failure::new(Code::InvalidAddress, "Swap router address is invalid.", "swap router"))?;
+        let router = phase3_swap_ai::require_eip55_address(router_str, "swap router")?;
         let (sell_token_addr, sell_decimals) = self.resolve_token_by_symbol_or_addr(
             &quote.sell_token_symbol,
             quote.sell_token_address.as_deref(),
         )?;
         let sell_units = parse_decimal_to_units(&quote.sell_amount_decimal, sell_decimals)?;
         self.ensure_live_phase3_gate(
-            "Live mainnet private swap execution fails closed unless CLOAK_SHIELDED_MAINNET_EXECUTE=1 is set.",
+            "Live mainnet private swap execution is preview-only and disabled in this release.",
             "swap mainnet gate",
             quote.source_chain_id != self.network.chain_id(),
             "Swap quote source chain does not match the active wallet network.",
@@ -2053,13 +2048,7 @@ impl Wallet {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let parsed = hex_address(raw_dest).ok_or_else(|| {
-                Failure::new(
-                    Code::InvalidAddress,
-                    "That AI provider destination address is not a valid EIP-55 Ethereum address.",
-                    "ai destination",
-                )
-            })?;
+            let parsed = phase3_swap_ai::require_eip55_address(raw_dest, "ai destination")?;
             if parsed == main_eoa {
                 return Err(Failure::rejected(
                     "AI provider destination address cannot equal your main public wallet address.",
@@ -2166,7 +2155,7 @@ impl Wallet {
         )?;
         let src_units = parse_decimal_to_units(&quote.source_amount_decimal, src_decimals)?;
         self.ensure_live_phase3_gate(
-            "Live mainnet Private AI funding execution fails closed unless CLOAK_SHIELDED_MAINNET_EXECUTE=1 is set.",
+            "Live mainnet Private AI funding execution is preview-only and disabled in this release.",
             "ai mainnet gate",
             quote.destination_chain_id != self.network.chain_id(),
             "Cross-chain live Private AI funding requires an atomic bridge rail; refusing to unshield on the wrong chain.",
