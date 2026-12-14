@@ -2042,18 +2042,73 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_seal(op: &str, params: Value) -> FfiResult {
     use cloak_core::seal;
-    let me = |e: seal::SealError| FfiError::new(e.code, e.message);
+    let map_err = |e: seal::SealError| FfiError::new(e.code, e.message);
     match op {
-        "seal.registry" => val(seal::registry_snapshot(default_host_ram_bytes(params.get("hostRamBytes").and_then(Value::as_u64)))),
-        "seal.validate_address" => val(seal::validate_seal_address(&ffi_params!(params; address: String).address).map_err(me)?),
-        "seal.validate_config" => { let p = ffi_params!(params; raw_json: String, #[serde(default)] relayer_pins_json: Option<String>); val(seal::validate_deployment_config(&p.raw_json, p.relayer_pins_json.as_deref()).map_err(me)?) }
-        "seal.plan_command" => {
-            let p = ffi_params!(params; action: seal::SealAction, security_profile: SecurityProfile, offline_session_enforced: bool, tor_socks_proxy: Option<String>, rpc_url: String, config_path: String, db_path: String, key_file: String, work_dir: String, #[serde(default)] touch_id_confirmed: bool, #[serde(default)] host_ram_bytes: Option<u64>);
-            let (profile, offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
-            val(seal::build_cli_invocation(&p.action, profile, offline, p.tor_socks_proxy.as_deref(), &p.rpc_url, &p.config_path, &p.db_path, &p.key_file, &p.work_dir, p.touch_id_confirmed, default_host_ram_bytes(p.host_ram_bytes)).map_err(me)?)
+        "seal.registry" => {
+            let host_ram = default_host_ram_bytes(params.get("hostRamBytes").and_then(Value::as_u64));
+            val(seal::registry_snapshot(host_ram))
         }
-        "seal.parse_envelope" => { let p = ffi_params!(params; raw_stdout: String, #[serde(default)] as_balances: bool); if p.as_balances { val(seal::parse_balance_envelope(&p.raw_stdout).map_err(me)?) } else { seal::parse_cli_envelope(&p.raw_stdout).map_err(me) } }
-        "seal.write_backup" => { let p = ffi_params!(params; dest_path: String, payload_base64: String); val(seal::write_encrypted_backup_atomic(&p.dest_path, &b64_decode(&p.payload_base64)?).map_err(me)?) }
+        "seal.validate_address" => {
+            let p = ffi_params!(params; address: String);
+            val(seal::validate_seal_address(&p.address).map_err(map_err)?)
+        }
+        "seal.validate_config" => {
+            let p = ffi_params!(params;
+                raw_json: String,
+                #[serde(default)] relayer_pins_json: Option<String>,
+            );
+            val(seal::validate_deployment_config(&p.raw_json, p.relayer_pins_json.as_deref())
+                .map_err(map_err)?)
+        }
+        "seal.plan_command" => {
+            let p = ffi_params!(params;
+                action: seal::SealAction,
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                tor_socks_proxy: Option<String>,
+                rpc_url: String,
+                config_path: String,
+                db_path: String,
+                key_file: String,
+                work_dir: String,
+                #[serde(default)] touch_id_confirmed: bool,
+                #[serde(default)] host_ram_bytes: Option<u64>,
+            );
+            let (profile, offline) =
+                effective_science_policy(p.security_profile, p.offline_session_enforced);
+            val(seal::build_cli_invocation(
+                &p.action,
+                profile,
+                offline,
+                p.tor_socks_proxy.as_deref(),
+                &p.rpc_url,
+                &p.config_path,
+                &p.db_path,
+                &p.key_file,
+                &p.work_dir,
+                p.touch_id_confirmed,
+                default_host_ram_bytes(p.host_ram_bytes),
+            )
+            .map_err(map_err)?)
+        }
+        "seal.parse_envelope" => {
+            let p = ffi_params!(params;
+                raw_stdout: String,
+                #[serde(default)] as_balances: bool,
+            );
+            if p.as_balances {
+                val(seal::parse_balance_envelope(&p.raw_stdout).map_err(map_err)?)
+            } else {
+                seal::parse_cli_envelope(&p.raw_stdout).map_err(map_err)
+            }
+        }
+        "seal.write_backup" => {
+            let p = ffi_params!(params; dest_path: String, payload_base64: String);
+            val(
+                seal::write_encrypted_backup_atomic(&p.dest_path, &b64_decode(&p.payload_base64)?)
+                    .map_err(map_err)?,
+            )
+        }
         _ => Err(FfiError::new("unknown_op", format!("unsupported seal op: {op}"))),
     }
 }

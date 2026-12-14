@@ -253,13 +253,25 @@ struct SealPrivateRailTests {
         let parsed: Parsed = try CloakFFI.invoke("seal.parse_envelope", params: EnvParams(rawStdout: String(decoding: stdout, as: UTF8.self)))
         #expect(parsed.status == "confined")
 
-        // Encrypted 0600 atomic backup via FFI rejects symlink and writes 0600 regular file
+        // Encrypted 0600 atomic backup via FFI rejects placeholder/symlink and writes valid AES-256-GCM 0600 file
         let backupDest = work.appending(path: "seal-account-backup.json")
-        let backupPayload = Data(#"{"format":"seal-account","stack":"hash-based","nonce":"abc","ciphertext":"def"}"#.utf8)
+        let validBackupPayload = Data(#"{"format":"seal-account","stack":"hash-based","nonce":"AQIDBAUGBwgJCgsM","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#.utf8)
+        let placeholderBackup = Data(#"{"format":"seal-account","stack":"hash-based","nonce":"pending-cli-export","ciphertext":"require-staged-seal-cli"}"#.utf8)
         struct BackupParams: Encodable { let destPath, payloadBase64: String }
+
+        do {
+            let _: SealBackupReceiptDTO = try CloakFFI.invoke(
+                "seal.write_backup",
+                params: BackupParams(destPath: backupDest.path, payloadBase64: placeholderBackup.base64EncodedString())
+            )
+            Issue.record("Placeholder backup payload must be rejected fail-closed")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "seal_invalid_backup")
+        }
+
         let receipt: SealBackupReceiptDTO = try CloakFFI.invoke(
             "seal.write_backup",
-            params: BackupParams(destPath: backupDest.path, payloadBase64: backupPayload.base64EncodedString())
+            params: BackupParams(destPath: backupDest.path, payloadBase64: validBackupPayload.base64EncodedString())
         )
         #expect(receipt.modeOctal == "0600")
         let attrs = try fm.attributesOfItem(atPath: backupDest.path)
@@ -271,12 +283,77 @@ struct SealPrivateRailTests {
         do {
             let _: SealBackupReceiptDTO = try CloakFFI.invoke(
                 "seal.write_backup",
-                params: BackupParams(destPath: symDest.path, payloadBase64: backupPayload.base64EncodedString())
+                params: BackupParams(destPath: symDest.path, payloadBase64: validBackupPayload.base64EncodedString())
             )
             Issue.record("Symlink backup destination must be rejected")
         } catch let err as CloakFFIError {
             #expect(err.code == "seal_symlink_rejected")
         }
+
+        // SealSandboxedRunner rejects symlinked workDirectory, symlinked ancestors, and loose 0755 existing directories
+        let symWork = dir.appending(path: "sym-work")
+        try fm.createSymbolicLink(at: symWork, withDestinationURL: work)
+        #expect(throws: SealSandboxedRunner.RunnerError.self) {
+            _ = try SealSandboxedRunner.run(binary: verified, invocation: inv, workDirectory: symWork, timeoutSeconds: 5)
+        }
+
+        let nestedUnderSym = symWork.appending(path: "nested-child", directoryHint: .isDirectory)
+        #expect(throws: SealSandboxedRunner.RunnerError.self) {
+            try SealSandboxedRunner.prepareOwnerOnlyWorkDirectory(nestedUnderSym)
+        }
+
+        let looseWork = dir.appending(path: "loose-work", directoryHint: .isDirectory)
+        try fm.createDirectory(at: looseWork, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: looseWork.path)
+        #expect(throws: SealSandboxedRunner.RunnerError.self) {
+            try SealSandboxedRunner.prepareOwnerOnlyWorkDirectory(looseWork)
+        }
+
+        // Freshly created directory is created owner-only (0700) via fchmod on O_NOFOLLOW FD
+        let freshWork = dir.appending(path: "fresh-work", directoryHint: .isDirectory)
+        try SealSandboxedRunner.prepareOwnerOnlyWorkDirectory(freshWork)
+        let freshPerms = ((try fm.attributesOfItem(atPath: freshWork.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        #expect(freshPerms == 0o700)
+
+        // SealOpaqueEnvelopeDTO decodes arbitrary nested JSON objects returned by seal.parse_envelope
+        let nestedStdout = #"{"schemaVersion":1,"ok":true,"data":{"action":"payment_send","execute":true,"review":{"shares":1000000,"nested":{"direct":false},"tags":["a","b"]}}}"#
+        let _: SealOpaqueEnvelopeDTO = try CloakFFI.invoke(
+            "seal.parse_envelope",
+            params: EnvParams(rawStdout: nestedStdout)
+        )
+        let failedStdout = #"{"schemaVersion":1,"ok":false,"error":{"code":"command_failed","message":"export failed with SEAL_SENDER_PRIVATE_KEY=0xdeadbeef"}}"#
+        do {
+            let _: SealOpaqueEnvelopeDTO = try CloakFFI.invoke(
+                "seal.parse_envelope",
+                params: EnvParams(rawStdout: failedStdout)
+            )
+            Issue.record("ok:false envelope must fail with redacted seal_cli_error")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "seal_cli_error")
+            #expect(!err.message.contains("SEAL_SENDER_PRIVATE_KEY"))
+        }
+
+        // Proxy env propagates both upper- and lower-case HTTP/HTTPS/ALL proxy vars when configured
+        let envWithProxy = SealSandboxedRunner.buildEnvironment(workDirectory: work, torProxyEnv: "socks5h://127.0.0.1:9050")
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            #expect(envWithProxy[key] == "socks5h://127.0.0.1:9050")
+        }
+        let envOffline = SealSandboxedRunner.buildEnvironment(workDirectory: work, torProxyEnv: "")
+        #expect(envOffline["HTTPS_PROXY"] == nil)
+        #expect(envOffline["http_proxy"] == nil)
+
+        // readOwnerFileNoFollow rejects symlinks and reads regular files cleanly
+        #expect(try SealSandboxedRunner.readOwnerFileNoFollow(at: backupDest, maxBytes: 4_096) == validBackupPayload)
+        #expect(throws: SealSandboxedRunner.RunnerError.self) {
+            _ = try SealSandboxedRunner.readOwnerFileNoFollow(at: symDest, maxBytes: 4_096)
+        }
+
+        // Amount human preview helper prevents atomic-vs-human unit confusion
+        #expect(SealAmountFormatter.humanPreview(atomic: "1000000", decimals: 6, symbol: "USDC") == "1 USDC")
+        #expect(SealAmountFormatter.humanPreview(atomic: "250000", decimals: 6, symbol: "USDC") == "0.25 USDC")
+        #expect(SealAmountFormatter.humanPreview(atomic: "10", decimals: 6, symbol: "USDC") == "0.00001 USDC")
+        #expect(SealAmountFormatter.humanPreview(atomic: "1000000000000000000", decimals: 18, symbol: "ETH") == "1 ETH")
+        #expect(SealAmountFormatter.humanPreview(atomic: "abc", decimals: 6, symbol: "USDC") == nil)
     }
 
     @Test("Worst-case Break-UI states: empty/huge balances, 1,758-char SEAL_..., missing backup, and prover/offline failures")

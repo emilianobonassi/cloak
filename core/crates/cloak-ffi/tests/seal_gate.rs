@@ -24,7 +24,10 @@ fn seal_dispatch_strictly_matches_dev_private_funds_feature() {
     if cfg!(feature = "dev-private-funds") {
         assert!(has_seal, "dev-private-funds catalog must expose seal_pool");
 
-        let reg = invoke("seal.registry", json!({ "hostRamBytes": 17_179_869_184u64 }));
+        let reg = invoke(
+            "seal.registry",
+            json!({ "hostRamBytes": 17_179_869_184u64 }),
+        );
         assert_eq!(reg["ok"], true, "{reg}");
         assert_eq!(reg["result"]["chainId"], 11_155_111);
         assert_eq!(reg["result"]["mainnetAudited"], false);

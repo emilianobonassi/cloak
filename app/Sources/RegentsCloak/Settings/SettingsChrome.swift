@@ -278,7 +278,15 @@ enum SettingsSearchIndex {
                 keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
             )
         )
-        privateFunds.append(.init(id: "priv.seal", title: "SEAL Private Rail (Sepolia)", subtitle: "Dev Preview (Sepolia Only): Post-quantum hash-based SNARK balances, Aave V3 earn, reclaimable/final sends, and RFQ over Tor", destination: .privateFunds, keywords: ["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"]))
+        privateFunds.append(
+            .init(
+                id: "priv.seal",
+                title: "SEAL Private Rail (Sepolia)",
+                subtitle: "Dev Preview (Sepolia Only): Post-quantum hash-based SNARK balances, Aave V3 earn, reclaimable/final sends, and RFQ over Tor",
+                destination: .privateFunds,
+                keywords: ["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"]
+            )
+        )
         #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         privateFunds.append(

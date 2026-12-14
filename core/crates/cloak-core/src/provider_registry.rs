@@ -385,7 +385,18 @@ impl ProviderRegistry {
             &["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm"],
         ));
         #[cfg(feature = "dev-private-funds")]
-        items.push(entry("seal_pool", IntegrationSphere::Private, "Post-Quantum Privacy Pools", "SEAL Pool (Sepolia)", "Dev Preview (Sepolia Only): Hash-based SNARK private balances, Aave V3 earn, reclaimable/final payments, and private RFQ quotes over Tor.", Some("https://sealpool.app"), false, true, MACOS_ONLY, &["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"]));
+        items.push(entry(
+            "seal_pool",
+            IntegrationSphere::Private,
+            "Post-Quantum Privacy Pools",
+            "SEAL Pool (Sepolia)",
+            "Dev Preview (Sepolia Only): Hash-based SNARK private balances, Aave V3 earn, reclaimable/final payments, and private RFQ quotes over Tor.",
+            Some("https://sealpool.app"),
+            false,
+            true,
+            MACOS_ONLY,
+            &["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"],
+        ));
 
         items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, false, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
         items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, false, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));

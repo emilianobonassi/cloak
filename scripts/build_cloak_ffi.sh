@@ -45,7 +45,7 @@ trap 'rm -f "$NM_TMP"' EXIT
 nm -gU "$LIB_PATH" | grep -v '\.rcgu\.o:$' > "$NM_TMP"
 FORBIDDEN_RE='ShieldedWallet|RAILGUN|Railgun|ShieldedHardware|ShieldedMacUSB|PrivacyPools|PrivacyPoolV2|0xbow|LeanSphincs|LeanSPHINCS|lean_vm|FramesAccount|FramesEncoder|Eip8141|Eip8250|Eip8288|Daisugi|PqFrames|PqSigner|LeanPcs|Whir|PcsClaim|PrivacyRail'
 if [[ "$DEV_PRIVATE_FUNDS" != "1" ]]; then
-  FORBIDDEN_RE="${FORBIDDEN_RE}|cloak_tacit|tacit_starfish|Starfish|starfish_verify|Aztec|dev_private_funds|erc8810|tacit|seal_pool|seal_rail|SealPool|cloak_seal_helper|seal_cli_wallet|seal_address"
+  FORBIDDEN_RE="${FORBIDDEN_RE}|cloak_tacit|tacit_starfish|Starfish|starfish_verify|Aztec|dev_private_funds|erc8810|tacit|dispatch_seal|seal_pool|seal_rail|SealPool|cloak_seal_helper|seal_cli_wallet|seal_address"
 fi
 if grep -Eiq "$FORBIDDEN_RE" "$NM_TMP"; then
   echo "error: forbidden dev-only symbol leaked into $LIB_PATH" >&2
