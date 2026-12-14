@@ -37,29 +37,31 @@ fn encode_abi_string_tail(s: &str) -> Vec<u8> {
     out
 }
 
-fn encode_bounty_tuple(
+struct TestBounty<'a> {
     id: u64,
-    issuer: &str,
-    name: &str,
-    desc: &str,
+    issuer: &'a str,
+    name: &'a str,
+    desc: &'a str,
     amount_u64: u64,
-    claimer: &str,
+    claimer: &'a str,
     created_at: u64,
     claim_id: u64,
-) -> Vec<u8> {
-    let name_tail = encode_abi_string_tail(name);
-    let desc_tail = encode_abi_string_tail(desc);
+}
+
+fn encode_bounty_tuple(b: &TestBounty<'_>) -> Vec<u8> {
+    let name_tail = encode_abi_string_tail(b.name);
+    let desc_tail = encode_abi_string_tail(b.desc);
     let name_offset = 8u64 * 32;
     let desc_offset = name_offset + name_tail.len() as u64;
     let mut out = Vec::new();
-    out.extend_from_slice(&pad_u64(id));
-    out.extend_from_slice(&pad_address(issuer));
+    out.extend_from_slice(&pad_u64(b.id));
+    out.extend_from_slice(&pad_address(b.issuer));
     out.extend_from_slice(&pad_u64(name_offset));
     out.extend_from_slice(&pad_u64(desc_offset));
-    out.extend_from_slice(&pad_u64(amount_u64));
-    out.extend_from_slice(&pad_address(claimer));
-    out.extend_from_slice(&pad_u64(created_at));
-    out.extend_from_slice(&pad_u64(claim_id));
+    out.extend_from_slice(&pad_u64(b.amount_u64));
+    out.extend_from_slice(&pad_address(b.claimer));
+    out.extend_from_slice(&pad_u64(b.created_at));
+    out.extend_from_slice(&pad_u64(b.claim_id));
     out.extend_from_slice(&name_tail);
     out.extend_from_slice(&desc_tail);
     out
@@ -113,16 +115,16 @@ fn abi_encoding_decoding_and_lossless_wei_formatting() {
     assert_eq!(encode_uint256_call("bounties(uint256)", 285).len(), 2 + 72);
     assert_eq!(encode_empty_call("MIN_BOUNTY_AMOUNT()").len(), 2 + 8);
 
-    let tuple = encode_bounty_tuple(
-        285,
-        "0x1111111111111111111111111111111111111111",
-        "Trailhead sign",
-        "Clear daylight photo",
-        1_500_000_000_000_000_000,
-        "0x0000000000000000000000000000000000000000",
-        1_760_000_000,
-        0,
-    );
+    let tuple = encode_bounty_tuple(&TestBounty {
+        id: 285,
+        issuer: "0x1111111111111111111111111111111111111111",
+        name: "Trailhead sign",
+        desc: "Clear daylight photo",
+        amount_u64: 1_500_000_000_000_000_000,
+        claimer: "0x0000000000000000000000000000000000000000",
+        created_at: 1_760_000_000,
+        claim_id: 0,
+    });
     let decoded = decode_bounty_tuple(&tuple).unwrap();
     assert_eq!(decoded.id, 285);
     assert_eq!(decoded.issuer, "0x1111111111111111111111111111111111111111");
@@ -244,10 +246,16 @@ async fn live_mock_rpc_verifies_bounty_detects_mismatches_blocks_spoofs_and_enfo
     let issuer = "0x1111111111111111111111111111111111111111";
     let tuple_hex = format!(
         "0x{}",
-        hex::encode(encode_bounty_tuple(
-            285, issuer, "Trailhead", "Take photo", 1_000_000_000_000_000_000,
-            "0x0000000000000000000000000000000000000000", 1_760_000_000, 0,
-        ))
+        hex::encode(encode_bounty_tuple(&TestBounty {
+            id: 285,
+            issuer,
+            name: "Trailhead",
+            desc: "Take photo",
+            amount_u64: 1_000_000_000_000_000_000,
+            claimer: "0x0000000000000000000000000000000000000000",
+            created_at: 1_760_000_000,
+            claim_id: 0,
+        }))
     );
     let zero_word = format!("0x{}", hex::encode(pad_u64(0)));
     let min_bounty = format!("0x{}", hex::encode(pad_u64(1_000_000_000_000_000)));

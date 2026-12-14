@@ -18,11 +18,9 @@ use url::Url;
 use crate::app_platform::reject_symlink_path;
 use crate::storage::write_owner_only_atomically;
 use crate::taskmarket::{
-    ArtifactLeakScan, TaskmarketError, is_blocked_sensitive_path, read_safe_mcp_staging_bytes,
-    scan_for_disclosure, sha256_hex_bytes,
-};
-use crate::taskmarket_disclosure::{
-    MetadataScrubReport, collect_private_corpus_from_data_dir, scrub_deliverable_metadata,
+    ArtifactLeakScan, MetadataScrubReport, TaskmarketError,
+    collect_private_corpus_from_data_dir, is_blocked_sensitive_path, read_safe_mcp_staging_bytes,
+    scan_for_disclosure, scrub_deliverable_metadata, sha256_hex_bytes,
 };
 
 pub use mcp::{

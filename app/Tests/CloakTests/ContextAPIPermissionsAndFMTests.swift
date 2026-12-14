@@ -150,6 +150,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_pearl_status", "cloak_pearl_list_models", "cloak_pearl_validate_json",
             "cloak_pearl_check_tool_call", "cloak_pearl_propose_run", "cloak_pearl_audit_receipts",
             "cloak_malibu_describe", "cloak_malibu_host_status",
+            "cloak_yukon_describe", "cloak_yukon_inspect_checkout", "cloak_yukon_preflight_scan", "cloak_yukon_ledger",
+            "cloak_poidh_status", "cloak_poidh_verify_bounty", "cloak_poidh_pending_withdrawals", "cloak_poidh_preflight_proof",
         ]
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!
@@ -169,6 +171,12 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(imdStatusSC["watchlistCount"] as? Int == 0)
         let imdDraftDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": ["name": "cloak_imd_draft_request", "arguments": ["outputKind": "report", "brief": "Public summary"]]]))
         #expect(((try JSONSerialization.jsonObject(with: imdDraftDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
+        // Verify macOS Door exposes strictly read-only POIDH MCP tools under PermissionCenter enforcement!
+        let poidhStatusRes = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": ["name": "cloak_poidh_status", "arguments": [:]]]))
+        let poidhStatusSC = try #require((((try JSONSerialization.jsonObject(with: poidhStatusRes.data) as? [String: Any])?["result"] as? [String: Any])?["structuredContent"] as? [String: Any]))
+        #expect(poidhStatusSC["readOnly"] as? Bool == true)
+        #expect(poidhStatusSC["canSign"] as? Bool == false)
+        #expect((poidhStatusSC["contracts"] as? [[String: Any]])?.count == 3)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))
