@@ -349,7 +349,7 @@ function ModelStudioSection({ state, localServers, freeDiskBytes, onStateUpdated
   const [readiness, setReadiness] = useState<OfflineReadinessReportDto | null>(null), [extSummary, setExtSummary] = useState<Record<string, ExtendedEvalSummaryDto>>({});
   const [recipe, setRecipe] = useState({ open: false, draft: "" }), [msg, setMsg] = useState<string | null>(null);
   const [cmp, setCmp] = useState({ open: false, prompt: "Summarize the trade-offs of running local quantized models in 3 bullet points.", baseId: "", candId: "", report: null as ProfileComparisonReportDto | null });
-  const op = useKeyedAsync(), offline = Boolean(state.offlineSessionEnforced), onlineAllowed = !offline && state.securityProfile !== "anonCloud";
+  const op = useKeyedAsync(), offline = Boolean(state.offlineSessionEnforced), onlineAllowed = !offline && state.securityProfile === "privateCloud";
 
   const refreshPins = useCallback(async () => { try { setPins(await cloakIpc.listPinnedModelArtifacts()); } catch { /* preview */ } }, []);
   useEffect(() => { void refreshPins(); void cloakIpc.getPlatformIsolationPosture().then(setPosture).catch(() => undefined); }, [refreshPins]);
@@ -396,7 +396,7 @@ function ModelStudioSection({ state, localServers, freeDiskBytes, onStateUpdated
           <button type="submit" disabled={!onlineAllowed || op.busy || !hf.query.trim()} className="cloak-btn-secondary inline-flex items-center gap-1"><Search aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("search") ? "Searching…" : "Search"}</button>
         </form>
       </div>
-      <p className="text-[11.5px] text-sec">{offline ? "Offline Session is enabled. Turn it off above to access Hugging Face; local model import remains available." : state.securityProfile === "anonCloud" ? "Direct Hugging Face lookups are paused under zkAPI only. Switch to Local PC only or Cloud allowed, or import a local file." : "Direct HTTPS lookup to huggingface.co. Chat prompts are never sent."}</p>
+      <p className="text-[11.5px] text-sec">{offline ? "Offline Session is enabled. Turn it off above to access Hugging Face; local model import remains available." : state.securityProfile === "localOnly" ? "Direct Hugging Face lookups are off in Local only mode (zero external egress). Switch to All modes to browse or download, or import a local file." : state.securityProfile === "anonCloud" ? "Direct Hugging Face lookups are paused under Anon only. Switch to All modes to download, or import a local file." : "Direct HTTPS lookup to huggingface.co. Chat prompts are never sent."}</p>
       <StatusNote notice={msg} error={op.error} />
 
       {recipe.open && (

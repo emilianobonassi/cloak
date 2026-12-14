@@ -242,13 +242,12 @@ export function evaluateSwarmPosture(input: SwarmPostureInput): SwarmPostureDeci
   const isAllModes = input.securityProfile === "privateCloud";
   const knownProfile = isLocalOnly || isAnonOnly || isAllModes;
 
-  const httpsAllowed = !input.offlineSessionEnforced && (isLocalOnly || isAllModes);
+  const httpsAllowed = !input.offlineSessionEnforced && isAllModes;
   const p2pModeAllowed = !input.offlineSessionEnforced && isAllModes;
   const torAllowed = !input.offlineSessionEnforced && (isAnonOnly || isAllModes);
   const effectiveTor = input.useTorControlPlane || input.mirrorIsOnion || isAnonOnly;
   const canQueryControlPlane = !input.offlineSessionEnforced && knownProfile && (effectiveTor ? torAllowed : httpsAllowed);
   const canBrowseCatalog = input.offlineSnapshotOnly || canQueryControlPlane;
-  const torDisabledInLocalOnly = !input.offlineSessionEnforced && effectiveTor && isLocalOnly;
 
   const unavailableReason = input.offlineSessionEnforced
     ? "Peer sharing is paused while Offline Session is on."
@@ -267,17 +266,19 @@ export function evaluateSwarmPosture(input: SwarmPostureInput): SwarmPostureDeci
     ? null
     : input.offlineSessionEnforced
       ? "Offline Session is active. Switch to Local Snapshot to search your cached Ed25519-verified catalog with zero network egress."
-      : torDisabledInLocalOnly
-        ? "Tor catalog routing is disabled in Local only mode. Switch to Anon only or All modes for Tor, or use openface.co or Local Snapshot."
-        : "Browsing requires Local only or All modes with Offline Session off, or Local Snapshot.";
+      : isLocalOnly
+        ? "External catalog lookups are off in Local only mode (zero external egress). Switch to All modes (or Anon only for Tor), or use Local Snapshot."
+        : "Browsing requires All modes (or Anon only with Tor) and Offline Session off, or Local Snapshot.";
 
   const httpsBlockedReason = httpsAllowed
     ? null
     : input.offlineSessionEnforced
       ? "Downloads are paused while Offline Session is on."
-      : isAnonOnly
-        ? "Direct HTTPS downloads are off in Anon only mode. Switch to Local only or All modes to download."
-        : "Direct HTTPS downloads are disabled in the active privacy mode.";
+      : isLocalOnly
+        ? "Direct HTTPS downloads are off in Local only mode (zero external egress). Switch to All modes to download, or use Local Snapshot."
+        : isAnonOnly
+          ? "Direct HTTPS downloads are off in Anon only mode. Switch to All modes to download."
+          : "Direct HTTPS downloads are disabled in the active privacy mode.";
 
   const p2pBlockedReason = p2pAllowed
     ? null
@@ -295,7 +296,7 @@ export function evaluateSwarmPosture(input: SwarmPostureInput): SwarmPostureDeci
     effectiveTor,
     canQueryControlPlane,
     canBrowseCatalog,
-    canOfferClearnetOpenFaceSwitch: torDisabledInLocalOnly && !input.offlineSnapshotOnly,
+    canOfferClearnetOpenFaceSwitch: false,
     canOfferLocalSnapshotSwitch: !input.offlineSnapshotOnly && !canBrowseCatalog,
     unavailableReason,
     catalogBlockedReason,
