@@ -135,6 +135,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "poidh",
+      "prefixes": ["cloak_poidh_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "poidh-m2"
     }
   ]
 }
