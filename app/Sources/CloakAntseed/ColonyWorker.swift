@@ -90,15 +90,6 @@ public final class ColonyWorker {
 
     public func start(model: AntseedLocalModel) {
         guard !active, readiness(model: model) == nil else { return }
-        let leaseId: UInt64
-        switch parts.acquireWorkLease(4 * 1_073_741_824) {
-        case .success(let id):
-            activeWorkLeaseId = id
-            leaseId = id
-        case .failure(let denial):
-            fail(denial)
-            return
-        }
         cancelEstimate()
         let rawPlan = plan
         let selection = rawPlan.trimmed()
@@ -107,8 +98,18 @@ public final class ColonyWorker {
         launch = Task {
             defer { launch = nil }
             await inquiry?.value
-            guard !Task.isCancelled else {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
+            guard !Task.isCancelled else { return }
+            let leaseId: UInt64
+            switch await parts.acquireWorkLease(4 * 1_073_741_824) {
+            case .success(let id):
+                if Task.isCancelled {
+                    parts.releaseWorkLease(id)
+                    return
+                }
+                activeWorkLeaseId = id
+                leaseId = id
+            case .failure(let denial):
+                fail(denial)
                 return
             }
             await checkInstallation()

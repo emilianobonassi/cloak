@@ -195,113 +195,51 @@ public enum VerifiedBinaryResolver {
         codesignValidator: CodesignValidator = { url, policy in policy.validateBinary(at: url) }
     ) -> WorkBinaryProbeResult {
         let stdHome = homeDirectory.standardizedFileURL
-        var rejected: [String] = []
-        var firstRejection: (path: String, reason: String)?
-
-        func recordRejection(path: String, reason: String) {
+        var rejected: [String] = [], firstRejection: (path: String, reason: String)?
+        func record(_ path: String, _ reason: String) {
             if firstRejection == nil { firstRejection = (path, reason) }
-            if rejected.count < 8 {
-                rejected.append("\(path): \(reason)")
-            }
+            if rejected.count < 8 { rejected.append("\(path): \(reason)") }
         }
-
         for candidate in candidates {
             let url = candidate.resolvedURL(homeDirectory: stdHome)
-            if candidate.requireOwnerPrivateChainUnderHome {
-                guard isPath(url.path, strictlyUnderDirectory: stdHome.path) else {
-                    recordRejection(path: url.path, reason: "path escapes home directory")
-                    continue
-                }
+            if candidate.requireOwnerPrivateChainUnderHome, !isPath(url.path, strictlyUnderDirectory: stdHome.path) {
+                record(url.path, "path escapes home directory"); continue
             }
-
             var st = stat()
             guard lstat(url.path, &st) == 0 else { continue }
-
-            guard (st.st_mode & S_IFMT) == S_IFREG else {
-                recordRejection(path: url.path, reason: "not a regular file (symlink or special node rejected)")
-                continue
-            }
-            guard st.st_nlink == 1 else {
-                recordRejection(path: url.path, reason: "hardlink alias rejected (nlink=\(st.st_nlink))")
-                continue
-            }
-            guard (st.st_mode & 0o022) == 0 else {
-                recordRejection(path: url.path, reason: "binary is group- or world-writable")
-                continue
-            }
-            guard access(url.path, X_OK) == 0 else {
-                recordRejection(path: url.path, reason: "file is not executable")
-                continue
-            }
-
+            guard (st.st_mode & S_IFMT) == S_IFREG else { record(url.path, "not a regular file (symlink or special node rejected)"); continue }
+            guard st.st_nlink == 1 else { record(url.path, "hardlink alias rejected (nlink=\(st.st_nlink))"); continue }
+            guard (st.st_mode & 0o022) == 0 else { record(url.path, "binary is group- or world-writable"); continue }
+            guard access(url.path, X_OK) == 0 else { record(url.path, "file is not executable"); continue }
             if candidate.requireOwnerPrivateChainUnderHome {
-                guard st.st_uid == expectedUID else {
-                    recordRejection(path: url.path, reason: "binary is not owned by current user")
-                    continue
-                }
-                guard isOwnerPrivateDirectoryChain(
-                    directory: url.deletingLastPathComponent(),
-                    underHome: stdHome,
-                    expectedUID: expectedUID
-                ) else {
-                    recordRejection(path: url.path, reason: "parent directory chain failed owner-private non-symlink check")
-                    continue
+                guard st.st_uid == expectedUID else { record(url.path, "binary is not owned by current user"); continue }
+                guard isOwnerPrivateDirectoryChain(directory: url.deletingLastPathComponent(), underHome: stdHome, expectedUID: expectedUID) else {
+                    record(url.path, "parent directory chain failed owner-private non-symlink check"); continue
                 }
             }
-
             switch codesign {
             case .none:
-                return WorkBinaryProbeResult(
-                    verifiedURL: url,
-                    matchedCandidate: candidate,
-                    codesignStatus: .notRequired,
-                    rejectedCandidates: rejected
-                )
+                return WorkBinaryProbeResult(verifiedURL: url, matchedCandidate: candidate, codesignStatus: .notRequired, rejectedCandidates: rejected)
             case .developerID(let policy):
                 if codesignValidator(url, policy) {
-                    return WorkBinaryProbeResult(
-                        verifiedURL: url,
-                        matchedCandidate: candidate,
-                        codesignStatus: .verified(
-                            teamID: policy.teamIdentifier,
-                            signingIdentifier: policy.signingIdentifier
-                        ),
-                        rejectedCandidates: rejected
-                    )
+                    return WorkBinaryProbeResult(verifiedURL: url, matchedCandidate: candidate, codesignStatus: .verified(teamID: policy.teamIdentifier, signingIdentifier: policy.signingIdentifier), rejectedCandidates: rejected)
                 }
-                recordRejection(
-                    path: url.path,
-                    reason: "failed Developer ID signature verification (\(policy.signingIdentifier), team \(policy.teamIdentifier))"
-                )
+                record(url.path, "failed Developer ID signature verification (\(policy.signingIdentifier), team \(policy.teamIdentifier))")
             }
         }
-
         if let firstRejection {
-            return WorkBinaryProbeResult(
-                verifiedURL: nil,
-                matchedCandidate: nil,
-                codesignStatus: .rejected(candidatePath: firstRejection.path, reason: firstRejection.reason),
-                rejectedCandidates: rejected
-            )
+            return WorkBinaryProbeResult(verifiedURL: nil, matchedCandidate: nil, codesignStatus: .rejected(candidatePath: firstRejection.path, reason: firstRejection.reason), rejectedCandidates: rejected)
         }
         return .notFound
     }
 
-    public static func isOwnerPrivateDirectoryChain(
-        directory: URL,
-        underHome homeDirectory: URL,
-        expectedUID: uid_t = geteuid()
-    ) -> Bool {
+    public static func isOwnerPrivateDirectoryChain(directory: URL, underHome homeDirectory: URL, expectedUID: uid_t = geteuid()) -> Bool {
         let stdHome = homeDirectory.standardizedFileURL.path
         var current = directory.standardizedFileURL
         guard isPath(current.path, equalOrUnderDirectory: stdHome) else { return false }
-
         while true {
             var st = stat()
-            guard lstat(current.path, &st) == 0 else { return false }
-            guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
-            guard st.st_uid == expectedUID else { return false }
-            guard (st.st_mode & 0o022) == 0 else { return false }
+            guard lstat(current.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == expectedUID, (st.st_mode & 0o022) == 0 else { return false }
             if current.path == stdHome { return true }
             let parent = current.deletingLastPathComponent().standardizedFileURL
             if parent.path == current.path { return false }
@@ -313,244 +251,98 @@ public enum VerifiedBinaryResolver {
         let prefix = dir.hasSuffix("/") ? dir : dir + "/"
         return path.hasPrefix(prefix) && path.count > prefix.count
     }
-
-    private static func isPath(_ path: String, equalOrUnderDirectory dir: String) -> Bool {
-        path == dir || isPath(path, strictlyUnderDirectory: dir)
-    }
+    private static func isPath(_ path: String, equalOrUnderDirectory dir: String) -> Bool { path == dir || isPath(path, strictlyUnderDirectory: dir) }
 }
 
-// MARK: - Verified Script Envelope & Ephemeral 0600 Secret File Handoff (Zero `curl | bash`)
-
 public struct VerifiedScriptOriginPolicy: Equatable, Sendable {
-    public let allowedHosts: Set<String>
-    public let allowedPaths: Set<String>
-    public let maxBytes: Int
-
-    public init(
-        allowedHosts: Set<String>,
-        allowedPaths: Set<String>,
-        maxBytes: Int = 512 * 1024
-    ) {
-        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
-        self.allowedPaths = allowedPaths
-        self.maxBytes = maxBytes
+    public let allowedHosts, allowedPaths: Set<String>; public let maxBytes: Int
+    public init(allowedHosts: Set<String>, allowedPaths: Set<String>, maxBytes: Int = 512 * 1024) {
+        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() }); self.allowedPaths = allowedPaths; self.maxBytes = maxBytes
     }
-
     public func validate(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.user == nil,
-              url.password == nil,
-              url.query == nil,
-              url.fragment == nil,
-              let host = url.host()?.lowercased(),
-              allowedHosts.contains(host)
-        else { return false }
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              let host = url.host()?.lowercased(), allowedHosts.contains(host) else { return false }
         return allowedPaths.contains(url.path)
     }
 }
 
+private func workHostError(_ domain: String, _ code: Int, _ msg: String) -> NSError {
+    NSError(domain: domain, code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+}
+
 public enum VerifiedScriptEnvelope {
     public static let defaultMaxBytes = 512 * 1024
-    private static let forbiddenEnvKeys: Set<String> = [
-        "BASH_ENV", "ENV", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH",
-    ]
+    private static let forbiddenEnvKeys: Set<String> = ["BASH_ENV", "ENV", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH"]
+    public static func sha256Hex(of data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
-    public static func sha256Hex(of data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// Reserves an ephemeral TCP port bound strictly to `127.0.0.1`.
     public static func reserveLoopbackPort() -> UInt16? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
+        let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return nil }; defer { Darwin.close(fd) }
         var reuse: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        guard ok else { return nil }
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &bound) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len) == 0
-            }
-        }
-        return named ? UInt16(bigEndian: bound.sin_port) : nil
+        var addr = sockaddr_in(); addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET); addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        guard withUnsafePointer(to: &addr, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }) else { return nil }
+        var bound = sockaddr_in(); var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        return withUnsafeMutablePointer(to: &bound, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &len) == 0 } }) ? UInt16(bigEndian: bound.sin_port) : nil
     }
 
-    /// Ensures `dirURL` is a real non-symlink owner-only `0700` directory owned by `expectedUID`.
-    /// Uses `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `fstat` + `fchmod` to eliminate
-    /// path-based TOCTOU and fail closed on foreign-owned, symlink, or un-chmodable directories.
-    public static func ensureOwnerOnlyDirectory(
-        _ dirURL: URL,
-        expectedUID: uid_t = geteuid()
-    ) throws {
+    public static func ensureOwnerOnlyDirectory(_ dirURL: URL, expectedUID: uid_t = geteuid()) throws {
         var preStat = stat()
         if lstat(dirURL.path, &preStat) != 0 {
-            guard errno == ENOENT else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-            }
-            try FileManager.default.createDirectory(
-                at: dirURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } else if (preStat.st_mode & S_IFMT) != S_IFDIR {
-            throw NSError(
-                domain: "VerifiedScriptEnvelope",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Refused non-directory or symlink staging directory."]
-            )
+            throw workHostError("VerifiedScriptEnvelope", 3, "Refused non-directory or symlink staging directory.")
         }
-
         let fd = open(dirURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
         defer { close(fd) }
-
         var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-            throw NSError(
-                domain: "VerifiedScriptEnvelope",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Staging directory failed directory type check."]
-            )
-        }
-        guard st.st_uid == expectedUID else {
-            throw NSError(
-                domain: "VerifiedScriptEnvelope",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "Refused staging directory not owned by current user."]
-            )
-        }
-        guard fchmod(fd, 0o700) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
-        }
+        guard fstat(fd, &st) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { throw workHostError("VerifiedScriptEnvelope", 3, "Staging directory failed directory type check.") }
+        guard st.st_uid == expectedUID else { throw workHostError("VerifiedScriptEnvelope", 4, "Refused staging directory not owned by current user.") }
+        guard fchmod(fd, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM) }
     }
 
-    /// Atomically stages verified script bytes with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
-    /// inside an owner-only `0700` non-symlink directory, eliminating any `0644 -> 0600` window.
-    public static func writeOwnerOnlyAtomic(
-        data: Data,
-        toDirectory dirURL: URL,
-        filename: String,
-        maxBytes: Int = defaultMaxBytes
-    ) throws -> URL {
-        guard !data.isEmpty, data.count <= maxBytes else {
-            throw NSError(
-                domain: "VerifiedScriptEnvelope",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Script byte size out of bounds."]
-            )
-        }
-        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else {
-            throw NSError(
-                domain: "VerifiedScriptEnvelope",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid staged filename."]
-            )
-        }
+    public static func writeOwnerOnlyAtomic(data: Data, toDirectory dirURL: URL, filename: String, maxBytes: Int = defaultMaxBytes) throws -> URL {
+        guard !data.isEmpty, data.count <= maxBytes else { throw workHostError("VerifiedScriptEnvelope", 1, "Script byte size out of bounds.") }
+        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else { throw workHostError("VerifiedScriptEnvelope", 2, "Invalid staged filename.") }
         try ensureOwnerOnlyDirectory(dirURL)
-
         let tmpURL = dirURL.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
         try writeOwnerOnlyNewFile(data, to: tmpURL)
         let targetURL = dirURL.appendingPathComponent(filename)
-        if rename(tmpURL.path, targetURL.path) != 0 {
-            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            unlink(tmpURL.path)
-            throw err
-        }
+        if rename(tmpURL.path, targetURL.path) != 0 { let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO); unlink(tmpURL.path); throw err }
         return targetURL
     }
 
-    /// Reads and verifies exact staged bytes into memory via `O_RDONLY | O_NOFOLLOW` + `fstat`
-    /// (`S_IFREG`, `st_nlink == 1`, exact byte count, exact SHA-256) so callers pipe verified bytes
-    /// directly to `/bin/bash -s` on `standardInput` without verify->close->exec path TOCTOU.
-    public static func readVerifiedStagedBytes(
-        path: String,
-        expectedSHA256Hex: String,
-        maxBytes: Int = defaultMaxBytes
-    ) -> Data? {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
+    public static func readVerifiedStagedBytes(path: String, expectedSHA256Hex: String, maxBytes: Int = defaultMaxBytes) -> Data? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW); guard fd >= 0 else { return nil }; defer { close(fd) }
         var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_nlink == 1,
-              st.st_size > 0,
-              st.st_size <= maxBytes
-        else { return nil }
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1, st.st_size > 0, st.st_size <= maxBytes else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try? handle.read(upToCount: maxBytes),
-              data.count == Int(st.st_size)
-        else { return nil }
+        guard let data = try? handle.read(upToCount: maxBytes), data.count == Int(st.st_size) else { return nil }
         return sha256Hex(of: data) == expectedSHA256Hex ? data : nil
     }
 
     public static func boundedPreview(of data: Data, maxLines: Int = 40, maxChars: Int = 4000) -> String {
-        let text = String(decoding: data, as: UTF8.self)
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(maxLines)
-        let joined = lines.joined(separator: "\n")
-        if joined.count > maxChars {
-            return String(joined.prefix(maxChars)) + "\n… (truncated preview)"
-        }
-        return joined
+        let joined = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).prefix(maxLines).joined(separator: "\n")
+        return joined.count > maxChars ? String(joined.prefix(maxChars)) + "\n… (truncated preview)" : joined
     }
 
-    /// Builds a stripped, non-inherited environment for verified installers — never forwarding
-    /// parent tokens, `DYLD_*`, `LD_*`, or shell startup hooks (`BASH_ENV`, `ENV`, `IFS`).
-    /// Uses the per-user Darwin temporary directory (`0700`) rather than world-writable `/tmp`.
-    public static func cleanInstallerEnvironment(
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        extra: [String: String] = [:]
-    ) -> [String: String] {
-        var env: [String: String] = [
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": homeDirectory.path,
-            "TMPDIR": temporaryDirectory.path,
-            "LC_ALL": "C",
-        ]
+    public static func cleanInstallerEnvironment(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser, temporaryDirectory: URL = FileManager.default.temporaryDirectory, extra: [String: String] = [:]) -> [String: String] {
+        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": homeDirectory.path, "TMPDIR": temporaryDirectory.path, "LC_ALL": "C"]
         for (key, value) in extra {
-            let upper = key.uppercased()
-            if upper.hasPrefix("DYLD_") || upper.hasPrefix("LD_") || forbiddenEnvKeys.contains(upper) {
-                continue
-            }
-            env[key] = value
+            let u = key.uppercased()
+            if !u.hasPrefix("DYLD_") && !u.hasPrefix("LD_") && !forbiddenEnvKeys.contains(u) { env[key] = value }
         }
         return env
     }
 
     fileprivate static func writeOwnerOnlyNewFile(_ data: Data, to fileURL: URL) throws {
         let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        var closed = false
-        defer { if !closed { close(fd) } }
-        do {
-            try writeAllBytes(data, toFD: fd)
-            _ = fsync(fd)
-            close(fd)
-            closed = true
-        } catch {
-            if !closed { close(fd); closed = true }
-            unlink(fileURL.path)
-            throw error
-        }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
+        var closed = false; defer { if !closed { close(fd) } }
+        do { try writeAllBytes(data, toFD: fd); _ = fsync(fd); close(fd); closed = true }
+        catch { if !closed { close(fd); closed = true }; unlink(fileURL.path); throw error }
     }
 
     fileprivate static func writeAllBytes(_ data: Data, toFD fd: Int32) throws {
@@ -559,75 +351,35 @@ public enum VerifiedScriptEnvelope {
             var written = 0
             while written < rawBuf.count {
                 let n = write(fd, base.advanced(by: written), rawBuf.count - written)
-                if n <= 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
+                if n <= 0 { if errno == EINTR { continue }; throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 written += n
             }
         }
     }
 }
 
-/// Owner-only `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`) temporary secret file for passing credentials
-/// (e.g., Malibu `MACPROVIDER_REFERRAL_CODE_FILE`, Antseed/Darkbloom join tokens) to a verified child
-/// process without exposing secrets in `argv`, shell history, or `ps`, with explicit zeroize-and-unlink.
 public struct EphemeralSecretFile: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let url: URL
-
     public var description: String { "[EPHEMERAL_SECRET_FILE]" }
     public var debugDescription: String { "[EPHEMERAL_SECRET_FILE]" }
 
-    public static func create(
-        secret: String,
-        inDirectory dirURL: URL,
-        prefix: String = "work-secret"
-    ) throws -> EphemeralSecretFile {
-        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bytes = Data(trimmed.utf8)
-        guard !bytes.isEmpty, bytes.count <= 4096 else {
-            throw NSError(
-                domain: "EphemeralSecretFile",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Secret length out of bounds."]
-            )
-        }
-        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw NSError(
-                domain: "EphemeralSecretFile",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Secret contains control characters."]
-            )
-        }
+    public static func create(secret: String, inDirectory dirURL: URL, prefix: String = "work-secret") throws -> EphemeralSecretFile {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines), bytes = Data(trimmed.utf8)
+        guard !bytes.isEmpty, bytes.count <= 4096 else { throw workHostError("EphemeralSecretFile", 1, "Secret length out of bounds.") }
+        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw workHostError("EphemeralSecretFile", 2, "Secret contains control characters.") }
         try VerifiedScriptEnvelope.ensureOwnerOnlyDirectory(dirURL)
-
-        let safePrefix = prefix.unicodeScalars.filter {
-            ($0.value >= 48 && $0.value <= 57)
-                || ($0.value >= 65 && $0.value <= 90)
-                || ($0.value >= 97 && $0.value <= 122)
-                || $0 == "-" || $0 == "_"
-        }
-        let name = ".\(String(safePrefix)).\(UUID().uuidString).secret"
-        let fileURL = dirURL.appendingPathComponent(name)
+        let safePrefix = prefix.unicodeScalars.filter { (48...57).contains($0.value) || (65...90).contains($0.value) || (97...122).contains($0.value) || $0 == "-" || $0 == "_" }
+        let fileURL = dirURL.appendingPathComponent(".\(String(safePrefix)).\(UUID().uuidString).secret")
         try VerifiedScriptEnvelope.writeOwnerOnlyNewFile(bytes, to: fileURL)
         return EphemeralSecretFile(url: fileURL)
     }
 
-    /// Overwrites the secret file with zero bytes (`O_NOFOLLOW`, owner + single-link verified),
-    /// fsyncs, and unlinks it.
     public func zeroizeAndRemove(expectedUID: uid_t = geteuid()) {
         let fd = open(url.path, O_WRONLY | O_NOFOLLOW)
         if fd >= 0 {
             var st = stat()
-            if fstat(fd, &st) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG,
-               st.st_uid == expectedUID,
-               st.st_nlink == 1,
-               st.st_size > 0,
-               st.st_size <= 65_536
-            {
-                let zeros = Data(repeating: 0, count: Int(st.st_size))
-                try? VerifiedScriptEnvelope.writeAllBytes(zeros, toFD: fd)
+            if fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == expectedUID, st.st_nlink == 1, st.st_size > 0, st.st_size <= 65_536 {
+                try? VerifiedScriptEnvelope.writeAllBytes(Data(repeating: 0, count: Int(st.st_size)), toFD: fd)
                 _ = fsync(fd)
             }
             close(fd)

@@ -172,6 +172,37 @@ public actor MlxServeManagedRuntime {
         }
     }
 
+    public struct EvictedModelReservation: Codable, Equatable, Hashable, Sendable {
+        public let kind: String
+        public let modelId: String
+        public let estimatedBytes: UInt64
+    }
+
+    public struct EvictedAuxiliaryReservation: Codable, Equatable, Hashable, Sendable {
+        public let kind: String
+        public let estimatedBytes: UInt64
+    }
+
+    public struct AdmissionEvictionPlan: Equatable, Sendable {
+        public let evictModels: [EvictedModelReservation]
+        public let evictAuxiliaries: [EvictedAuxiliaryReservation]
+        public let preemptWorkLeases: [WorkPreemptionTarget]
+
+        public var isEmpty: Bool {
+            evictModels.isEmpty && evictAuxiliaries.isEmpty && preemptWorkLeases.isEmpty
+        }
+
+        public init(
+            evictModels: [EvictedModelReservation] = [],
+            evictAuxiliaries: [EvictedAuxiliaryReservation] = [],
+            preemptWorkLeases: [WorkPreemptionTarget] = []
+        ) {
+            self.evictModels = evictModels
+            self.evictAuxiliaries = evictAuxiliaries
+            self.preemptWorkLeases = preemptWorkLeases
+        }
+    }
+
     private var active: ActiveProcess?
     private var pendingStart: PendingStart?
     private let governor: CloakFFIHandle?
@@ -179,7 +210,7 @@ public actor MlxServeManagedRuntime {
     private let restAfter: @Sendable () -> Duration?
     private let stateClock = Mutex<UInt64>(0)
     private var onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?
-    private var onPreemptWorkLeases: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)?
+    private var onExecuteAdmissionPlan: (@MainActor @Sendable (AdmissionEvictionPlan) async -> Bool)?
     private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "mlx-serve-managed")
 
     public init(
@@ -187,21 +218,21 @@ public actor MlxServeManagedRuntime {
         allowUngovernedForTesting: Bool = false,
         restAfter: @escaping @Sendable () -> Duration? = { nil },
         onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)? = nil,
-        onPreemptWorkLeases: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)? = nil
+        onExecuteAdmissionPlan: (@MainActor @Sendable (AdmissionEvictionPlan) async -> Bool)? = nil
     ) {
         self.governor = memoryGovernor
         self.allowUngovernedForTesting = allowUngovernedForTesting
         self.restAfter = restAfter
         self.onStateChanged = onStateChanged
-        self.onPreemptWorkLeases = onPreemptWorkLeases
+        self.onExecuteAdmissionPlan = onExecuteAdmissionPlan
     }
 
     public func setStateObserver(_ observer: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?) {
         self.onStateChanged = observer
     }
 
-    public func setWorkLeasePreemptionObserver(_ observer: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)?) {
-        self.onPreemptWorkLeases = observer
+    public func setAdmissionPlanObserver(_ observer: (@MainActor @Sendable (AdmissionEvictionPlan) async -> Bool)?) {
+        self.onExecuteAdmissionPlan = observer
     }
 
     /// Advances the shared monotonic state generation so synchronous `@MainActor` clears
@@ -767,61 +798,69 @@ public actor MlxServeManagedRuntime {
         try Task.checkCancellation()
 
         if let governor {
-            struct AcquireReq: Encodable {
-                let kind, modelId: String
-                let estimatedBytes: UInt64
-            }
-            struct AbortReq: Encodable {
-                let kind: String
-                let leaseId: UInt64
-            }
+            struct AcquireReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
+            struct AbortReq: Encodable { let kind: String; let leaseId: UInt64 }
+            struct RestoreReq: Encodable { let heavy: [EvictedModelReservation]; let auxiliaries: [EvictedAuxiliaryReservation] }
+            struct ReleaseReq: Encodable { let kind, modelId: String; let leaseId: UInt64? }
             struct AcquireRes: Decodable {
+                let leaseId: UInt64?
                 let blockedByInFlight: String?
                 let awaitingWorkPreemption: Bool?
+                let evictModelReservations: [EvictedModelReservation]?
+                let evictAuxiliaryReservations: [EvictedAuxiliaryReservation]?
                 let preemptWorkLeaseTokens: [WorkPreemptionTarget]?
             }
             let callAcquire: () throws -> AcquireRes = {
-                do {
-                    return try governor.call(
-                        "acquire_heavy",
-                        params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes)
-                    )
-                } catch {
-                    throw MlxServeManagedError.memoryGovernorUnavailable(error.localizedDescription)
+                do { return try governor.call("acquire_heavy", params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes)) }
+                catch { throw MlxServeManagedError.memoryGovernorUnavailable(error.localizedDescription) }
+            }
+            let executeOrRollback: (AdmissionEvictionPlan) async throws -> Bool = { evictionPlan in
+                guard !evictionPlan.isEmpty else { return true }
+                guard let observer = self.onExecuteAdmissionPlan else {
+                    for t in evictionPlan.preemptWorkLeases { let _: [String: Bool]? = try? governor.call("abort_work_lease_preemption", params: AbortReq(kind: t.kind, leaseId: t.leaseId)) }
+                    if !evictionPlan.evictModels.isEmpty || !evictionPlan.evictAuxiliaries.isEmpty {
+                        let _: [String: Bool]? = try? governor.call("restore_unconfirmed_evictions", params: RestoreReq(heavy: evictionPlan.evictModels, auxiliaries: evictionPlan.evictAuxiliaries))
+                    }
+                    return false
                 }
+                let ok = await observer(evictionPlan)
+                if !ok || Task.isCancelled {
+                    for t in evictionPlan.preemptWorkLeases { let _: [String: Bool]? = try? governor.call("abort_work_lease_preemption", params: AbortReq(kind: t.kind, leaseId: t.leaseId)) }
+                    return false
+                }
+                return true
             }
             var plan = try callAcquire()
             if plan.awaitingWorkPreemption == true {
-                let targets = plan.preemptWorkLeaseTokens ?? []
-                guard !targets.isEmpty, let observer = onPreemptWorkLeases else {
-                    for target in targets {
-                        let _: [String: Bool]? = try? governor.call(
-                            "abort_work_lease_preemption",
-                            params: AbortReq(kind: target.kind, leaseId: target.leaseId)
-                        )
-                    }
-                    throw MlxServeManagedError.memoryGovernorBusy(
-                        "Background work host must confirm shutdown before loading \(modelID)."
-                    )
-                }
-                let confirmed = await observer(targets)
-                if !confirmed || Task.isCancelled {
-                    for target in targets {
-                        let _: [String: Bool]? = try? governor.call(
-                            "abort_work_lease_preemption",
-                            params: AbortReq(kind: target.kind, leaseId: target.leaseId)
-                        )
-                    }
+                let pendingEvictions = AdmissionEvictionPlan(
+                    evictModels: plan.evictModelReservations ?? [],
+                    evictAuxiliaries: plan.evictAuxiliaryReservations ?? [],
+                    preemptWorkLeases: plan.preemptWorkLeaseTokens ?? []
+                )
+                guard try await executeOrRollback(pendingEvictions) else {
                     try Task.checkCancellation()
-                    throw MlxServeManagedError.memoryGovernorBusy(
-                        "Background workload did not confirm shutdown; keeping its memory reserved."
-                    )
+                    throw MlxServeManagedError.memoryGovernorBusy("Required unload or background shutdown was not confirmed before loading \(modelID).")
                 }
                 plan = try callAcquire()
             }
             if plan.awaitingWorkPreemption == true || plan.blockedByInFlight != nil {
-                let detail = plan.blockedByInFlight ?? "active workload"
-                throw MlxServeManagedError.memoryGovernorBusy(detail)
+                throw MlxServeManagedError.memoryGovernorBusy(plan.blockedByInFlight ?? "active workload")
+            }
+            guard let leaseId = plan.leaseId, leaseId > 0 else {
+                throw MlxServeManagedError.memoryGovernorUnavailable("Memory coordinator returned an invalid heavy lease token.")
+            }
+            let postEvictions = AdmissionEvictionPlan(
+                evictModels: plan.evictModelReservations ?? [],
+                evictAuxiliaries: plan.evictAuxiliaryReservations ?? [],
+                preemptWorkLeases: plan.preemptWorkLeaseTokens ?? []
+            )
+            if !postEvictions.isEmpty {
+                let confirmed = try await executeOrRollback(postEvictions)
+                if !confirmed {
+                    let _: [String: Bool]? = try? governor.call("release_heavy", params: ReleaseReq(kind: "localChat", modelId: modelID, leaseId: leaseId))
+                    try Task.checkCancellation()
+                    throw MlxServeManagedError.memoryGovernorBusy("Required memory eviction could not be confirmed before loading \(modelID).")
+                }
             }
         } else if !allowUngovernedForTesting {
             throw MlxServeManagedError.memoryGovernorUnavailable(

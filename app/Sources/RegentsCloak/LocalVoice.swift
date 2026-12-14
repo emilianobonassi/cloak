@@ -117,7 +117,10 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         case .speaking: if let madeSynthesizer, madeSynthesizer.isSpeaking { madeSynthesizer.stopSpeaking(at: .immediate) }
         case .speakingWithModel(_, let playback):
             playback.stop()
-            if playback.governorLeased { playback.governorLeased = false; notifyGovernor(acquire: false) }
+            if playback.governorLeased {
+                playback.governorLeased = false
+                _ = Launch.supervisor.releaseAuxiliary(kind: "supertonicVoice")
+            }
         }
         phase = next
         switch next {
@@ -132,9 +135,33 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func notifyGovernor(acquire: Bool) {
-        struct Req: Encodable { let kind: String; let estimatedBytes: UInt64? }
-        let _: [String: Bool]? = try? Launch.supervisor.memoryGovernor?.call(acquire ? "acquire_auxiliary" : "release_auxiliary", params: Req(kind: "supertonicVoice", estimatedBytes: acquire ? 260 << 20 : nil))
+    private static var supertonicInstances: [ObjectIdentifier: WeakLocalVoice] = [:]
+    private final class WeakLocalVoice { weak var value: LocalVoice?; init(_ v: LocalVoice) { value = v } }
+    private static var registeredAuxEviction = false
+
+    private static func registerSupertonicEvictionIfNeeded(owner: LocalVoice) {
+        supertonicInstances[ObjectIdentifier(owner)] = WeakLocalVoice(owner)
+        guard !registeredAuxEviction else { return }
+        registeredAuxEviction = true
+        Launch.supervisor.registerAuxiliaryEvictionHandler(for: "supertonicVoice") {
+            evictAllIdleSupertonic()
+        }
+    }
+
+    private static func evictAllIdleSupertonic() -> Bool {
+        supertonicInstances = supertonicInstances.filter { $0.value.value != nil }
+        for box in supertonicInstances.values {
+            guard let inst = box.value else { continue }
+            if case .speakingWithModel = inst.phase { return false }
+        }
+        for box in supertonicInstances.values {
+            if let inst = box.value {
+                inst.supertonicIdleTask?.cancel()
+                inst.supertonicIdleTask = nil
+                inst.supertonic = nil
+            }
+        }
+        return true
     }
 
     /// Releases Supertonic 3 CoreML/Neural Engine buffers (~180–350 MB) after 60s of idle playback.
@@ -297,38 +324,42 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                     supertonic = nil
                     transition(to: .error("Download Supertonic 3 in Settings → General → Voice to use it.", settingsPane: nil)); return
                 }
-                notifyGovernor(acquire: true); playback.governorLeased = true
                 let directory = Launch.layout.model(download.model)
-                let voice: (model: Supertonic3Manager, style: Supertonic3VoiceStyle)
-                if let supertonic { voice = supertonic } else {
+                if supertonic == nil {
                     guard try await download.installedFilesMatchPins() else {
                         if isCurrentPlayback(playback) { transition(to: .error("The downloaded voice files changed. Download Supertonic 3 again in Settings → General → Voice.", settingsPane: nil)) }
                         return
                     }
-                    switch Launch.supervisor.tryAcquireAuxiliary(
-                        kind: "supertonicVoice",
-                        estimatedBytes: 240_000_000,
-                        priority: "explicitCompute"
-                    ) {
-                    case .acquired:
-                        break
-                    case .denied(let reason):
-                        if isCurrentPlayback(playback) { transition(to: .error("Insufficient unified memory for Supertonic 3: \(reason)", settingsPane: nil)) }
-                        return
-                    case .unavailable(let reason):
-                        if isCurrentPlayback(playback) { transition(to: .error("Memory coordinator unavailable for Supertonic 3: \(reason)", settingsPane: nil)) }
-                        return
-                    }
-                    try Task.checkCancellation(); ModelHub.offlineMode = true
-                    do {
-                        let model = Supertonic3Manager(directory: directory, computeUnits: .cpuAndNeuralEngine, vectorEstimator: .aneBucketed(.int4))
-                        try await model.initialize(); try Task.checkCancellation()
-                        let style = try Supertonic3VoiceStyle.load(from: directory.appending(path: "supertonic-3/voice_styles/F1.json"))
-                        voice = (model, style); supertonic = voice
-                    } catch {
+                }
+                Self.registerSupertonicEvictionIfNeeded(owner: self)
+                switch await Launch.supervisor.tryAcquireAuxiliary(
+                    kind: "supertonicVoice",
+                    estimatedBytes: 260 << 20,
+                    priority: "explicitCompute"
+                ) {
+                case .acquired:
+                    playback.governorLeased = true
+                case .denied(let reason):
+                    if isCurrentPlayback(playback) { transition(to: .error("Insufficient unified memory for Supertonic 3: \(reason)", settingsPane: nil)) }
+                    return
+                case .unavailable(let reason):
+                    if isCurrentPlayback(playback) { transition(to: .error("Memory coordinator unavailable for Supertonic 3: \(reason)", settingsPane: nil)) }
+                    return
+                }
+                guard isCurrentPlayback(playback), !Task.isCancelled else {
+                    if playback.governorLeased {
+                        playback.governorLeased = false
                         _ = Launch.supervisor.releaseAuxiliary(kind: "supertonicVoice")
-                        throw error
                     }
+                    return
+                }
+                let voice: (model: Supertonic3Manager, style: Supertonic3VoiceStyle)
+                if let supertonic { voice = supertonic } else {
+                    try Task.checkCancellation(); ModelHub.offlineMode = true
+                    let model = Supertonic3Manager(directory: directory, computeUnits: .cpuAndNeuralEngine, vectorEstimator: .aneBucketed(.int4))
+                    try await model.initialize(); try Task.checkCancellation()
+                    let style = try Supertonic3VoiceStyle.load(from: directory.appending(path: "supertonic-3/voice_styles/F1.json"))
+                    voice = (model, style); supertonic = voice
                 }
                 let (samples, _) = try await voice.model.synthesize(text: text, language: "en", style: voice.style, speed: 1.5)
                 try Task.checkCancellation(); guard isCurrentPlayback(playback) else { return }
@@ -354,6 +385,9 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                     let failure = error as NSError
                     logger.error("Offline voice playback failed (\(failure.domain, privacy: .public), \(failure.code, privacy: .public)).")
                     transition(to: .error("Supertonic 3 couldn’t read this reply. Check the downloaded voice in Settings → General → Voice.", settingsPane: nil))
+                } else if playback.governorLeased {
+                    playback.governorLeased = false
+                    _ = Launch.supervisor.releaseAuxiliary(kind: "supertonicVoice")
                 }
             }
         }
