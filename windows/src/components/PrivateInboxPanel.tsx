@@ -3,9 +3,10 @@ import { Archive, BookOpen, Brain, ClipboardPaste, FilePlus2, Inbox, Plus, Trash
 import { formatRelativeTime, type PrivateInboxItem, type PrivateInboxStatus, type RagFolderDto } from "../types/cloak";
 import { cloakIpc, isTauriRuntime, pickLocalFile } from "../lib/ipc";
 import { errText, formatInt } from "../lib/format";
-import { useAsyncAction } from "../lib/hooks";
+import { useNotifiedAction } from "../lib/hooks";
+import { humanizeSlug } from "../lib/uiHelpers";
 import { SegmentedControl, StatusPill } from "./Controls";
-import { SectionCard, ShowMoreFooter } from "./primitives";
+import { ExpandableText, PaginatedList, SectionCard, StatusNote } from "./primitives";
 
 type FilterValue = "all" | PrivateInboxStatus;
 const INBOX_TEXT_EXTS = ["txt", "md", "markdown", "json", "yaml", "yml", "toml", "csv", "log", "xml", "html", "htm", "rst", "rs", "ts", "tsx", "js", "jsx", "py", "go", "swift", "c", "cpp", "h", "sh", "sql"];
@@ -16,13 +17,12 @@ const PROMOTE_TARGETS = [
   { id: "library" as const, btn: "Save to Library", Icon: BookOpen, done: "saved in your Library folder" },
 ];
 const PROMOTE_LABEL: Record<string, string> = { ai_profile: "AI Profile", memory: "Local Memory", library: "Library" };
-const STATUS_LABEL: Record<string, string> = { inbox: "Inbox", triaged: "Triaged", archived: "Archived" };
 
 export function PrivateInboxPanel({ folders, onPromoted, onAnnounce }: { folders: RagFolderDto[]; onPromoted?: () => void; onAnnounce: (msg: string) => void }) {
-  const [items, setItems] = useState<PrivateInboxItem[]>([]), [filter, setFilter] = useState<FilterValue>("inbox"), [limit, setLimit] = useState(50);
-  const [titleDraft, setTitleDraft] = useState(""), [contentDraft, setContentDraft] = useState(""), [notice, setNotice] = useState<string | null>(null), [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const act = useAsyncAction(async (fn: () => Promise<string | void>) => { setNotice(null); const msg = await fn(); if (msg) { setNotice(msg); onAnnounce(msg); } });
-  const load = useCallback(async () => { try { setItems(await cloakIpc.listPrivateInbox()); } catch (err) { act.setError(errText(err)); } }, []);
+  const [items, setItems] = useState<PrivateInboxItem[]>([]), [filter, setFilter] = useState<FilterValue>("inbox");
+  const [titleDraft, setTitleDraft] = useState(""), [contentDraft, setContentDraft] = useState("");
+  const act = useNotifiedAction(onAnnounce);
+  const load = useCallback(async () => { try { setItems(await cloakIpc.listPrivateInbox()); } catch (err) { act.setError(errText(err)); } }, [act.setError]);
   useEffect(() => { void load(); }, [load]);
 
   const visible = items.filter((i) => filter === "all" || i.status === filter);
@@ -43,46 +43,35 @@ export function PrivateInboxPanel({ folders, onPromoted, onAnnounce }: { folders
             <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={act.busy || !contentDraft.trim()} onClick={() => contentDraft.trim() && void act.run(async () => { await cloakIpc.addPrivateInboxItem(titleDraft.trim() || null, contentDraft, "note", null); setTitleDraft(""); setContentDraft(""); await load(); return "Saved note locally to Private Inbox."; })}><Plus aria-hidden="true" className="h-3.5 w-3.5" />Save to Inbox</button>
           </div>
         </div>
-        {notice && <p role="status" className="text-[12px] text-ok">{notice}</p>}
-        {act.error && <p role="alert" className="text-[12px] text-err">{act.error}</p>}
+        <StatusNote notice={act.notice} error={act.error} />
       </SectionCard>
 
       <SectionCard headingId="private-inbox-items-heading" title={`Captured items (${formatInt(visible.length)})`} icon={<Inbox aria-hidden="true" className="h-4 w-4 text-sec" />} className="p-5 space-y-3.5"
-        actions={<SegmentedControl ariaLabel="Filter Private Inbox status" value={filter} onChange={(next) => { setFilter(next); setLimit(50); }} options={[{ value: "inbox", label: "Inbox" }, { value: "triaged", label: "Triaged" }, { value: "archived", label: "Archived" }, { value: "all", label: "All" }]} />}>
-        {!visible.length ? <p className="py-4 text-center text-[12.5px] text-muted">No items in this view yet.</p> : (
-          <>
-            <ul className="space-y-2.5">{visible.slice(0, limit).map((item) => {
-              const expanded = Boolean(expandedIds[item.id]), isLong = item.content.length > 220 || item.content.includes("\n");
-              const displayContent = !expanded && item.content.length > 800 ? `${item.content.slice(0, 800)}…` : item.content;
-              return (
-                <li key={item.id} className="rounded-[9px] bg-subtle border border-hairline p-3.5 space-y-2">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span dir="auto" className="text-[13px] font-semibold [overflow-wrap:anywhere]">{item.title}</span>
-                        <span className="text-[11px] font-medium text-muted">{STATUS_LABEL[item.status] ?? item.status}</span>
-                        {(item.content.match(/\uFFFD/g)?.length ?? 0) > 2 && <StatusPill tone="amber">Unreadable text</StatusPill>}
-                        {item.promotedTo.length > 0 && <span className="text-[11px] font-medium text-ok">→ {item.promotedTo.map((t) => PROMOTE_LABEL[t] ?? t.replaceAll("_", " ")).join(", ")}</span>}
-                      </div>
-                      <p dir="auto" className={`mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[12.5px] text-sec ${expanded ? "" : "line-clamp-3"}`}>{displayContent}</p>
-                      {isLong && <button type="button" onClick={() => setExpandedIds((p) => ({ ...p, [item.id]: !p[item.id] }))} className="mt-1 text-[11.5px] font-medium text-info hover:underline cursor-pointer">{expanded ? "Show less" : "Show more"}</button>}
-                    </div>
-                    <span className="shrink-0 text-[11px] text-muted">{formatRelativeTime(item.createdAt)}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {PROMOTE_TARGETS.map(({ id, btn, Icon, done }) => (
-                      <button key={id} type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" disabled={act.busy || (id === "library" && !folders.length)} title={id === "library" ? (!folders.length ? "Add an approved Library folder first" : "Save as Markdown file in Library") : undefined}
-                        onClick={() => void act.run(async () => { await cloakIpc.promoteInboxItem(item.id, id, undefined, folders[0]?.id ?? null); await load(); onPromoted?.(); return `Item ${done}.`; })}><Icon aria-hidden="true" className="h-3 w-3" />{btn}</button>
-                    ))}
-                    {item.status !== "archived" && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px] ml-auto" disabled={act.busy} onClick={() => void act.run(async () => { await cloakIpc.setPrivateInboxStatus(item.id, "archived"); await load(); })}><Archive aria-hidden="true" className="h-3 w-3" />Archive</button>}
-                    <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" aria-label={`Delete ${item.title}`} disabled={act.busy} onClick={() => void act.run(async () => { await cloakIpc.deletePrivateInboxItem(item.id); await load(); })}><Trash2 aria-hidden="true" className="h-3 w-3" />Delete</button>
-                  </div>
-                </li>
-              );
-            })}</ul>
-            <ShowMoreFooter shown={Math.min(limit, visible.length)} total={visible.length} onMore={() => setLimit((n) => n + 50)} />
-          </>
-        )}
+        actions={<SegmentedControl ariaLabel="Filter Private Inbox status" value={filter} onChange={setFilter} options={[{ value: "inbox", label: "Inbox" }, { value: "triaged", label: "Triaged" }, { value: "archived", label: "Archived" }, { value: "all", label: "All" }]} />}>
+        <PaginatedList items={visible} resetKey={filter} className="space-y-2.5" empty={<p className="py-4 text-center text-[12.5px] text-muted">No items in this view yet.</p>} renderItem={(item) => (
+          <li key={item.id} className="rounded-[9px] bg-subtle border border-hairline p-3.5 space-y-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span dir="auto" className="text-[13px] font-semibold [overflow-wrap:anywhere]">{item.title}</span>
+                  <span className="text-[11px] font-medium text-muted">{humanizeSlug(item.status)}</span>
+                  {(item.content.match(/\uFFFD/g)?.length ?? 0) > 2 && <StatusPill tone="amber">Unreadable text</StatusPill>}
+                  {item.promotedTo.length > 0 && <span className="text-[11px] font-medium text-ok">→ {item.promotedTo.map((t) => humanizeSlug(t, PROMOTE_LABEL)).join(", ")}</span>}
+                </div>
+                <ExpandableText text={item.content} threshold={220} className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[12.5px] text-sec" />
+              </div>
+              <span className="shrink-0 text-[11px] text-muted">{formatRelativeTime(item.createdAt)}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {PROMOTE_TARGETS.map(({ id, btn, Icon, done }) => (
+                <button key={id} type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" disabled={act.busy || (id === "library" && !folders.length)} title={id === "library" ? (!folders.length ? "Add an approved Library folder first" : "Save as Markdown file in Library") : undefined}
+                  onClick={() => void act.run(async () => { await cloakIpc.promoteInboxItem(item.id, id, undefined, folders[0]?.id ?? null); await load(); onPromoted?.(); return `Item ${done}.`; })}><Icon aria-hidden="true" className="h-3 w-3" />{btn}</button>
+              ))}
+              {item.status !== "archived" && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px] ml-auto" disabled={act.busy} onClick={() => void act.run(async () => { await cloakIpc.setPrivateInboxStatus(item.id, "archived"); await load(); })}><Archive aria-hidden="true" className="h-3 w-3" />Archive</button>}
+              <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" aria-label={`Delete ${item.title}`} disabled={act.busy} onClick={() => void act.run(async () => { await cloakIpc.deletePrivateInboxItem(item.id); await load(); })}><Trash2 aria-hidden="true" className="h-3 w-3" />Delete</button>
+            </div>
+          </li>
+        )} />
       </SectionCard>
     </div>
   );

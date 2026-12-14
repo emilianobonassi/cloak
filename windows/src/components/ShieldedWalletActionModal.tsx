@@ -1,18 +1,19 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Copy, Loader2, RefreshCw, Send } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Loader2, Send } from "lucide-react";
 import { Disclosure, Modal, StatusPill } from "./Controls";
-import { AlertBanner, FormRow, PrivacyExitRiskAck, PrivacyHintsList, SubtlePanel, TechnicalErrorBanner } from "./primitives";
+import { AlertBanner, CopyButton, FormRow, PrivacyExitRiskAck, PrivacyHintsList, RefreshButton, SubtlePanel, TechnicalErrorBanner } from "./primitives";
+import { FreshRecipientButton } from "./WalletPrimitives";
 import type {
-  PoolBucketDto, ShieldedAction, ShieldedActionKind, ShieldedActivityEntryDto, ShieldedBroadcastMode, ShieldedNoteDto,
+  PoolBucketDto, ShieldedAction, ShieldedActionKind, ShieldedActivityEntryDto, ShieldedBroadcastMode, ShieldedBroadcastOptionsDto, ShieldedNoteDto,
   ShieldedOpenedDto, ShieldedQuoteHandleDto, ShieldedSnapshotDto, ShieldedWalletNetwork, TransportMode,
 } from "../types/shieldedWallet";
-import { chainDisplayName, evaluatePrivacyHints, formatShieldedCeiling, formatShieldedEntry, formatShieldedUnits, networkKeyToChainId, parseShieldedAmount, shortShieldedAddress } from "../lib/shieldedWallet";
+import { chainDisplayName, evaluatePrivacyHints, formatShieldedCeiling, formatShieldedEntry, formatShieldedUnits, isValidEvmAddress, networkKeyToChainId, parseShieldedAmount, shortShieldedAddress } from "../lib/shieldedWallet";
 import { cloakIpc } from "../lib/ipc";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { errText } from "../lib/format";
 import { useAsyncAction, useTauriEvent } from "../lib/hooks";
 
-export interface ReviewRow { label: string; value: ReactNode; mono?: boolean; full?: boolean; action?: ReactNode; show?: boolean; }
+interface ReviewRow { label: string; value: ReactNode; mono?: boolean; full?: boolean; action?: ReactNode; show?: boolean; }
 
 export function useKnownPersonas(active: boolean) {
   const [knownPersonas, setKnownPersonas] = useState<Array<{ label: string; address: string }>>([]);
@@ -39,7 +40,7 @@ export function ShieldedTxStepModal({ open, title, subtitle, busy, onClose, step
           <AlertBanner tone={done.tone ?? "ok"} icon={done.tone && done.tone !== "ok" ? undefined : <CheckCircle2 aria-hidden="true" className="h-4 w-4" />} title={done.title}>{done.body}</AlertBanner>
           <div className="space-y-2">
             {done.hashLabel && <p className="text-[12px] font-medium text-sec">{done.hashLabel}</p>}
-            {done.hashes.map((hash) => <SubtlePanel key={hash} className="flex items-center justify-between gap-2 rounded-[6px] px-3 py-2"><code className="font-mono-cloak text-[12px] truncate" title={hash}>{shortShieldedAddress(hash)}</code><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => done.onCopyHash(hash)}><Copy aria-hidden="true" className="h-3 w-3" />Copy</button></SubtlePanel>)}
+            {done.hashes.map((hash) => <SubtlePanel key={hash} className="flex items-center justify-between gap-2 rounded-[6px] px-3 py-2"><code className="font-mono-cloak text-[12px] truncate" title={hash}>{shortShieldedAddress(hash)}</code><CopyButton value={hash} label="Copy" size="xs" onCopy={() => done.onCopyHash(hash)} /></SubtlePanel>)}
           </div>
           <div className="flex justify-end pt-1"><button type="button" className="cloak-btn-primary" onClick={onClose}>Done</button></div>
         </div>
@@ -101,9 +102,8 @@ export function ShieldedWalletActionModal({
     const reset = (open && !prevRef.current.open) || (open && prevRef.current.kind !== kind); prevRef.current = { open, kind };
     if (reset) { setTokenId(tokens[0]?.id ?? ""); setAmount(initialAmount ?? ""); setRecipient(""); setBroadcastMode(kind !== "deposit" && network !== "testChain" ? "public_broadcaster" : "self_eoa"); setRiskAck(false); setFieldError(null); setReview(null); setSendStep(null); setHashes([]); }
   }, [open, kind, initialAmount, network]);
-  const [riskAck, setRiskAck] = useState(false);
-  const [allocFresh, setAllocFresh] = useState(false);
-  const [advBroadcastOpen, setAdvBroadcastOpen] = useState(false);
+  const [riskAck, setRiskAck] = useState(false), [advBroadcastOpen, setAdvBroadcastOpen] = useState(false);
+  const allocAct = useAsyncAction(async () => setRecipient((await shieldedWalletIpc.allocateEphemeralRecipient("railgun_withdraw")).address), (message) => setFieldError({ field: "to", message }));
   const knownPersonas = useKnownPersonas(open);
   useEffect(() => { setRiskAck(false); }, [amount, recipient, tokenId, broadcastMode]);
   useEffect(() => { if (open && !tokenId && tokens[0]) setTokenId(tokens[0].id); }, [open, tokenId, tokens]);
@@ -115,7 +115,7 @@ export function ShieldedWalletActionModal({
   const onlineAllowed = transportMode === "tor" || transportMode === "directDegraded", copy = ACTION_COPY[kind], ActionIcon = copy.Icon;
   const isMainnetRailgunLocked = network === "ethereum" || network === "arbitrum" || network === "polygon";
 
-  const quoteAct = useAsyncAction(async (action: ShieldedAction, token: TokenChoice, broadcast?: import("../types/shieldedWallet").ShieldedBroadcastOptionsDto) => { setReview({ handle: await shieldedWalletIpc.quote(action, broadcast), token }); }, (message) => setFieldError({ field: "general", message }));
+  const quoteAct = useAsyncAction(async (action: ShieldedAction, token: TokenChoice, broadcast?: ShieldedBroadcastOptionsDto) => { setReview({ handle: await shieldedWalletIpc.quote(action, broadcast), token }); }, (message) => setFieldError({ field: "general", message }));
   const sendAct = useAsyncAction(async () => {
     if (!review || hashes.length) return;
     setFieldError(null); setSendStep("proving");
@@ -126,7 +126,7 @@ export function ShieldedWalletActionModal({
 
   const handleRequestQuote = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isMainnetRailgunLocked || quoteAct.busy || sendAct.busy || allocFresh || review || hashes.length) return;
+    if (isMainnetRailgunLocked || quoteAct.busy || sendAct.busy || allocAct.busy || review || hashes.length) return;
     setFieldError(null);
     if (!onlineAllowed) return setFieldError({ field: "general", message: transportMode === "torRequiredUnavailable" ? "Start Tor in Cloud AI before quoting or broadcasting." : "Allowed connections is set to Local only. Switch to zkAPI only (with Tor) or Cloud allowed to continue." });
     if (!selectedToken) return setFieldError({ field: "general", message: "Sync the wallet first to load available token balances." });
@@ -141,7 +141,7 @@ export function ShieldedWalletActionModal({
     const to = recipient.trim();
     if (kind !== "deposit" && !to) { setFieldError({ field: "to", message: kind === "send" ? "Enter the recipient’s private 0zk address." : "Enter the destination public 0x address." }); rcptRef.current?.focus(); return; }
     if (needsRiskAck && !riskAck) { setFieldError({ field: "general", message: "Acknowledge the high linkability risk warning (or adjust amount / recipient) before reviewing." }); return; }
-    let broadcast: import("../types/shieldedWallet").ShieldedBroadcastOptionsDto | undefined;
+    let broadcast: ShieldedBroadcastOptionsDto | undefined;
     if (kind !== "deposit") {
       if (broadcastMode === "self_eoa") {
         broadcast = { mode: "self_eoa" };
@@ -155,7 +155,7 @@ export function ShieldedWalletActionModal({
         broadcast = { mode: "public_broadcaster", broadcaster: { url, railgunAddress: addr, feeToken: selectedToken.address, feeAmount: feeP.units, maxFeeCap: capP.units } };
       } else {
         const contract = contract7702.trim(), rpc = builderRpc7702.trim(), tipP = parseShieldedAmount(tipCapEth, 18);
-        if (!/^0x[0-9a-fA-F]{40}$/.test(contract) || !rpc.startsWith("https://")) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid 0x RelayAdapt7702 contract address and HTTPS block builder RPC URL." }); }
+        if (!isValidEvmAddress(contract) || !rpc.startsWith("https://")) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid 0x RelayAdapt7702 contract address and HTTPS block builder RPC URL." }); }
         if (!tipP.ok || !tipP.units) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid max coinbase tip in ETH." }); }
         broadcast = { mode: "relay_adapt_7702", relayAdapt7702: { contract, builderRpc: rpc, maxCoinbaseTip: tipP.units } };
       }
@@ -171,7 +171,7 @@ export function ShieldedWalletActionModal({
     <ShieldedTxStepModal open={open} title={copy.title} subtitle={subtitle} busy={sendAct.busy || quoteAct.busy} onClose={onClose} step={hashes.length ? "done" : review ? "review" : "form"}
       done={{ title: "Confirmed", body: <p className="text-sec">Your Cloak Private Funds snapshot has been updated.</p>, hashes, hashLabel: "Transaction hash", onCopyHash: (h) => copySecret(h, "Transaction hash copied (auto-clears in 30s)", true) }}
       review={{
-        rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <button type="button" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" onClick={() => destAddr && copySecret(destAddr, "Destination address copied (auto-clears in 30s)", false)}>Copy</button> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
+        rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <CopyButton value={destAddr} label="Copy" size="xs" onCopy={() => { if (destAddr) copySecret(destAddr, "Destination address copied (auto-clears in 30s)", false); }} /> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
         extra: <><p className="text-[12px] leading-relaxed text-sec">{copy.visibility}</p><PrivacyHintsList hints={hints} title="Privacy hints (non-blocking)" /></>,
         error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: isMainnetRailgunLocked ? "Paused on Mainnet" : copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed || isMainnetRailgunLocked, busy: sendAct.busy,
         onBack: () => { setReview(null); setFieldError(null); }, onConfirm: () => void sendAct.run(),
@@ -186,17 +186,15 @@ export function ShieldedWalletActionModal({
             </AlertBanner>
           )}
           <FormRow label="Token" htmlFor={`${id}-token`}>
-            {!tokens.length ? <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"><p className="text-[12.5px] text-sec">Sync first to load available balances on this network.</p>{onSyncNow && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 shrink-0" disabled={syncing || !onlineAllowed} onClick={onSyncNow}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} /><span>{syncing ? "Syncing…" : "Sync now"}</span></button>}</SubtlePanel>
+            {!tokens.length ? <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"><p className="text-[12.5px] text-sec">Sync first to load available balances on this network.</p>{onSyncNow && <RefreshButton busy={syncing} disabled={!onlineAllowed} label="Sync now" busyLabel="Syncing…" onClick={onSyncNow} />}</SubtlePanel>
               : <select id={`${id}-token`} value={selectedToken?.id ?? ""} onChange={(e) => setTokenId(e.target.value)} className="cloak-input w-full">{tokens.map((t) => <option key={t.id} value={t.id}>{t.symbol} — Available {formatShieldedUnits(t.balanceUnits, t.decimals, t.symbol)}</option>)}</select>}
           </FormRow>
-          <FormRow label="Amount" htmlFor={`${id}-amount`} actions={selectedToken && <button type="button" className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-sec" onClick={() => setAmount(formatShieldedEntry(selectedToken.balanceUnits, selectedToken.decimals))}>Max ({formatShieldedUnits(selectedToken.balanceUnits, selectedToken.decimals, selectedToken.symbol)})</button>}>
-            <input ref={amountRef} id={`${id}-amount`} name="amount" type="text" inputMode="decimal" autoComplete="off" data-autofocus="true" value={amount} onChange={(e) => { setAmount(e.target.value); if (fieldError?.field === "amount") setFieldError(null); }} aria-invalid={fieldError?.field === "amount" ? "true" : undefined} aria-describedby={fieldError?.field === "amount" ? `${id}-amount-err` : undefined} placeholder="0.00" className="cloak-input w-full tabular-nums" />
-            {fieldError?.field === "amount" && <p id={`${id}-amount-err`} className="text-[12px] text-err">{fieldError.message}</p>}
+          <FormRow label="Amount" htmlFor={`${id}-amount`} error={fieldError?.field === "amount" ? fieldError.message : undefined} actions={selectedToken && <button type="button" className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-sec" onClick={() => setAmount(formatShieldedEntry(selectedToken.balanceUnits, selectedToken.decimals))}>Max ({formatShieldedUnits(selectedToken.balanceUnits, selectedToken.decimals, selectedToken.symbol)})</button>}>
+            <input ref={amountRef} id={`${id}-amount`} name="amount" type="text" inputMode="decimal" autoComplete="off" data-autofocus="true" value={amount} onChange={(e) => { setAmount(e.target.value); if (fieldError?.field === "amount") setFieldError(null); }} aria-invalid={fieldError?.field === "amount" ? "true" : undefined} placeholder="0.00" className="cloak-input w-full tabular-nums" />
           </FormRow>
           {kind !== "deposit" && (
-            <FormRow label="Recipient" htmlFor={`${id}-to`} actions={kind === "withdraw" && <button type="button" disabled={allocFresh} className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-sec" onClick={() => { setAllocFresh(true); void shieldedWalletIpc.allocateEphemeralRecipient("railgun_withdraw").then((e) => setRecipient(e.address)).catch((err) => setFieldError({ field: "to", message: errText(err) })).finally(() => setAllocFresh(false)); }}>{allocFresh ? "Deriving…" : "Fresh address"}</button>}>
-              <input ref={rcptRef} id={`${id}-to`} name="recipient" type="text" autoComplete="off" value={recipient} onChange={(e) => { setRecipient(e.target.value); if (fieldError?.field === "to") setFieldError(null); }} aria-invalid={fieldError?.field === "to" ? "true" : undefined} aria-describedby={fieldError?.field === "to" ? `${id}-to-err` : undefined} placeholder={kind === "send" ? "0zk…" : "0x…"} className="cloak-input font-mono-cloak w-full text-[12.5px]" />
-              {fieldError?.field === "to" && <p id={`${id}-to-err`} className="text-[12px] text-err">{fieldError.message}</p>}
+            <FormRow label="Recipient" htmlFor={`${id}-to`} error={fieldError?.field === "to" ? fieldError.message : undefined} actions={kind === "withdraw" && <FreshRecipientButton busy={allocAct.busy} onAllocate={() => allocAct.run()} />}>
+              <input ref={rcptRef} id={`${id}-to`} name="recipient" type="text" autoComplete="off" value={recipient} onChange={(e) => { setRecipient(e.target.value); if (fieldError?.field === "to") setFieldError(null); }} aria-invalid={fieldError?.field === "to" ? "true" : undefined} placeholder={kind === "send" ? "0zk…" : "0x…"} className="cloak-input font-mono-cloak w-full text-[12.5px]" />
             </FormRow>
           )}
           <PrivacyHintsList hints={hints} title="Privacy Guardrails" symbol={selectedToken?.symbol} onSelectAmount={(a) => setAmount(a)} />

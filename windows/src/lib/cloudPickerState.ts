@@ -7,31 +7,10 @@ import type { CloudProviderTab } from "./navigation.ts";
 
 const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
-export interface OgStatusLite {
-  authKind: "none" | "developerApiKey" | "chatSession" | "refreshUncertain";
-  walletAddress: string | null;
-  paymentUncertainPending?: boolean;
-}
-export interface OgOpgLite {
-  opgBalanceDisplay: string;
-  opgBalanceWei?: string;
-  hasMinimumGas: boolean;
-}
-
-export interface CloudProviderItemState {
-  isReady: boolean;
-  actionLabel: string;
-  creditsText: string;
-  detail: string;
-}
-
-export interface CloudProviderMeta {
-  route: CloudRoute;
-  title: string;
-  subtitle: (state: AppStateSnapshot) => string;
-  tab: Exclude<CloudProviderTab, "wallets">;
-  group: "private" | "other";
-}
+export interface OgStatusLite { authKind: "none" | "developerApiKey" | "chatSession" | "refreshUncertain"; walletAddress: string | null; paymentUncertainPending?: boolean; }
+export interface OgOpgLite { opgBalanceDisplay: string; opgBalanceWei?: string; hasMinimumGas: boolean; }
+export interface CloudProviderItemState { isReady: boolean; actionLabel: string; creditsText: string; detail: string; }
+export interface CloudProviderMeta { route: CloudRoute; title: string; subtitle: (state: AppStateSnapshot) => string; tab: Exclude<CloudProviderTab, "wallets">; group: "private" | "other"; }
 
 export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "zkapi", title: "Anon Inference", subtitle: () => "Anonymous · ETH deposit", tab: "zkapi", group: "private" },
@@ -84,45 +63,60 @@ export function evaluateCloudProviderState(
       terms.some((t) => c.id.toLowerCase().includes(t) || c.name.toLowerCase().includes(t)),
     );
 
+  const walletChainState = (opts: {
+    terms: string[];
+    creditsWhat: string;
+    errMsg?: string;
+    noWalletDetail?: string;
+    unfundedAction: string;
+    unfundedText?: (chain: ChainBalanceSummaryDto["chains"][number] | undefined) => string;
+    unfundedDetail: string;
+    skipHiddenCheck?: boolean;
+  }): CloudProviderItemState => {
+    if (!opts.skipHiddenCheck && creditsHidden && !balances) return creditsOff(opts.creditsWhat);
+    const chain = findChain(...opts.terms);
+    if (opts.errMsg) {
+      const hit = chainCheck(chain, opts.errMsg);
+      if (hit) return hit;
+    } else if (chain?.hasBalance) {
+      return mk(true, "Configure", chain.amountText, `Ready · ${chain.amountText}`);
+    }
+    if (opts.noWalletDetail && chain && !chain.address) {
+      return mk(false, "Add wallet", "No wallet", opts.noWalletDetail);
+    }
+    const text = opts.unfundedText ? opts.unfundedText(chain) : (chain?.amountText ?? "$0.00");
+    return mk(false, opts.unfundedAction, text, opts.unfundedDetail);
+  };
+
   switch (route) {
     case "zkapi": {
       if (state.platform === "linux" || p3?.zkapiSupported === false) {
-        return mk(
-          false, "Configure", "Unavailable", "Anonymous Cloud is not available on this platform yet",
-        );
+        return mk(false, "Configure", "Unavailable", "Anonymous Cloud is not available on this platform yet");
       }
-      if (creditsHidden && !balances) return creditsOff("Anonymous Cloud ETH deposit");
-      const chain = findChain("zkapi", "eth");
-      const hit = chainCheck(chain, "Could not check Anonymous Cloud deposit");
-      if (hit) return hit;
-      const text = balances?.totalEthText ?? chain?.amountText ?? "0 ETH";
-      return mk(false, "Deposit", text, "Deposit ETH in Cloud AI to use Anonymous Cloud");
+      return walletChainState({
+        terms: ["zkapi", "eth"], creditsWhat: "Anonymous Cloud ETH deposit",
+        errMsg: "Could not check Anonymous Cloud deposit", unfundedAction: "Deposit",
+        unfundedText: (c) => balances?.totalEthText ?? c?.amountText ?? "0 ETH",
+        unfundedDetail: "Deposit ETH in Cloud AI to use Anonymous Cloud",
+      });
     }
     case "near":
       return apiKeyState(creds?.hasNearKey, "NEAR AI");
-    case "tempo": {
-      if (creditsHidden && !balances) return creditsOff("Tempo USDC.e balance");
-      const chain = findChain("tempo", "boundless");
-      const hit = chainCheck(chain, "Could not read Boundless balance");
-      if (hit) return hit;
-      if (chain && !chain.address) {
-        return mk(false, "Add wallet", "No wallet", "Create a Tempo wallet in Cloud AI");
-      }
-      return mk(false, "Fund", chain?.amountText ?? "$0.00", "Add Tempo USDC.e to use Boundless");
-    }
+    case "tempo":
+      return walletChainState({
+        terms: ["tempo", "boundless"], creditsWhat: "Tempo USDC.e balance",
+        errMsg: "Could not read Boundless balance", noWalletDetail: "Create a Tempo wallet in Cloud AI",
+        unfundedAction: "Fund", unfundedDetail: "Add Tempo USDC.e to use Boundless",
+      });
     case "venice": {
       if (state.venicePays === "key") {
         if (!creds?.hasVeniceKey) return apiKeyState(false, "Venice");
         if (veniceCredit?.apiKeyStop) return mk(false, "Fix key", "Key error", veniceCredit.apiKeyStop);
-        if (veniceCredit?.apiKeyCanSpend === false) {
-          return mk(false, "Fix key", "Denied", "Venice API key cannot spend");
+        if (veniceCredit?.apiKeyCanSpend === false) return mk(false, "Fix key", "Denied", "Venice API key cannot spend");
+        const diem = veniceCredit?.apiKeyDiem ?? 0, usd = veniceCredit?.apiKeyUsd ?? 0, bundled = veniceCredit?.apiKeyBundledCredits ?? 0;
+        if (veniceCredit && veniceCredit.apiKeyDiem !== null && veniceCredit.apiKeyUsd !== null && diem <= 0 && usd <= 0 && bundled <= 0) {
+          return mk(false, "Top up", "$0.00", "Venice account has 0 credits");
         }
-        const diem = veniceCredit?.apiKeyDiem ?? 0;
-        const usd = veniceCredit?.apiKeyUsd ?? 0;
-        const bundled = veniceCredit?.apiKeyBundledCredits ?? 0;
-        const zeroKey = veniceCredit && veniceCredit.apiKeyDiem !== null
-          && veniceCredit.apiKeyUsd !== null && diem <= 0 && usd <= 0 && bundled <= 0;
-        if (zeroKey) return mk(false, "Top up", "$0.00", "Venice account has 0 credits");
         const parts = [
           diem > 0 ? `${diem.toFixed(2)} DIEM` : null,
           usd > 0 ? USD_FMT.format(usd) : bundled > 0 && diem <= 0 ? USD_FMT.format(bundled) : null,
@@ -131,9 +125,7 @@ export function evaluateCloudProviderState(
         return mk(true, "Configure", creditsText, `Ready · ${creditsText}`);
       }
       if (creditsHidden && !veniceCredit && !balances) return creditsOff("Venice wallet balance");
-      const walletUsd = veniceCredit?.walletCreditUsd ?? 0;
-      const baseMicro = veniceCredit?.walletBaseUsdcMicro ?? 0;
-      const chain = findChain("venice");
+      const walletUsd = veniceCredit?.walletCreditUsd ?? 0, baseMicro = veniceCredit?.walletBaseUsdcMicro ?? 0;
       if (walletUsd > 0) {
         const text = USD_FMT.format(walletUsd);
         return mk(true, "Configure", text, `Ready · ${text} Venice credit`);
@@ -142,24 +134,22 @@ export function evaluateCloudProviderState(
         const text = `${USD_FMT.format(baseMicro / 1_000_000)} Base`;
         return mk(true, "Top up", text, `${text} ready to top up Venice`);
       }
-      if (chain?.hasBalance) return mk(true, "Configure", chain.amountText, `Ready · ${chain.amountText}`);
-      if (chain && !chain.address) {
-        return mk(false, "Add wallet", "No wallet", "Create a Venice Base wallet in Cloud AI");
-      }
-      return mk(false, "Fund", chain?.amountText ?? "$0.00", "Add Venice credit or Base USDC");
+      return walletChainState({
+        terms: ["venice"], creditsWhat: "Venice wallet balance", skipHiddenCheck: true,
+        noWalletDetail: "Create a Venice Base wallet in Cloud AI",
+        unfundedAction: "Fund", unfundedDetail: "Add Venice credit or Base USDC",
+      });
     }
     case "surplus": {
       if (state.surplusUncertainPayment) {
         return mk(false, "Configure", "Pending", "Pending Surplus payment needs review before sending again");
       }
       if (creds?.hasSurplusKey) return apiKeyState(true, "Surplus");
-      if (creditsHidden && !balances) return creditsOff("Surplus Base USDC balance");
-      const chain = findChain("surplus");
-      if (chain?.hasBalance) return mk(true, "Configure", chain.amountText, `Ready · ${chain.amountText}`);
-      return mk(
-        false, "Add key", chain?.amountText ?? "No key",
-        "Add a Surplus API key or fund Base USDC in Cloud AI",
-      );
+      return walletChainState({
+        terms: ["surplus"], creditsWhat: "Surplus Base USDC balance",
+        unfundedAction: "Add key", unfundedText: (c) => c?.amountText ?? "No key",
+        unfundedDetail: "Add a Surplus API key or fund Base USDC in Cloud AI",
+      });
     }
     case "orbio_incognito":
     case "orbio_gateway": {

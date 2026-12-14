@@ -1,13 +1,14 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Crown, KeyRound, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
-import { Modal } from "../components/Controls";
-import { CopyButton } from "../components/primitives";
+import { ExternalBrowserConfirmModal, Modal } from "../components/Controls";
 import { RegentsCrown } from "../components/BrandMark";
 import { errText, formatDateTime } from "../lib/format";
-import { useCopyText } from "../lib/hooks";
-import { cloakIpc } from "../lib/ipc";
+import { useCopyText, useGuardedAsync } from "../lib/hooks";
+import { cloakIpc, plural } from "../lib/ipc";
 import { moveTabFocus } from "../lib/navigation";
 import { evaluateRegentsAccess } from "../lib/regentsGuard";
+import { humanizeSlug } from "../lib/uiHelpers";
+import { StatusNote } from "../components/primitives";
 import { SECURITY_PROFILE_META, type AppStateSnapshot, type RegentsItem, type RegentsReply } from "../types/cloak";
 
 const icons: Record<string, typeof Users> = { today: CalendarDays, techtree: Network, keyfleet: Users, patchbay: MessageSquare,
@@ -47,64 +48,44 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const [pages, setPages] = useState<Record<string, Page>>({}), [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [editing, setEditing] = useState(false), [query, setQuery] = useState(""), [lane, setLane] = useState("");
   const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
-  const [busy, setBusy] = useState(""), [error, setError] = useState("");
-  const request = useRef(0), activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
+  const [cancelled, setCancelled] = useState(false);
+  const activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
   const prevAgentsOpen = useRef(agentsOpen), siwaLoaded = useRef(false);
   const { copy } = useCopyText(onAnnounce);
-  const { online, local, torNeeded } = evaluateRegentsAccess({
-    securityProfile: state.securityProfile,
-    offlineSessionEnforced: state.offlineSessionEnforced,
-    tokenTor: state.firewallSnapshot.tokenTor,
-    torRunning,
-  }, slug);
+  const { online, local, torNeeded } = evaluateRegentsAccess({ securityProfile: state.securityProfile, offlineSessionEnforced: state.offlineSessionEnforced, tokenTor: state.firewallSnapshot.tokenTor, torRunning }, slug);
   const profile = state.offlineSessionEnforced ? "Offline session" : SECURITY_PROFILE_META[state.securityProfile].title;
   const current = catalog.find((p) => p.kind === slug), page = pages[slug], draft = drafts[slug];
   const selected = page?.selected == null ? null : page.list.items[page.selected];
 
-  function cancel() {
-    request.current++;
-    const cid = activeReqId.current;
-    activeReqId.current = null;
-    if (cid) void cloakIpc.regentsWork("cancel", cid, cid).catch(() => {});
-    setBusy(""); setError("");
-  }
-
-  function show(product: string, edit = false) {
-    if (slug === "siwa") clearPage(); else cancel();
-    setSlug(product); setEditing(edit);
-  }
-
-  function updatePage(value: Page) { setPages((all) => ({ ...all, [slug]: value })); }
-  function clearPage(product = slug) {
-    cancel();
-    setPages((all) => { const next = { ...all }; delete next[product]; return next; });
-  }
-
-  async function read(op: string, input = "", file?: File) {
-    cancel();
-    const id = ++request.current;
+  const readAct = useGuardedAsync(async (isCurrent, op: string, input: string = "", file?: File) => {
     const reqId = !local && op !== "catalog" ? nextRequestId() : undefined;
     activeReqId.current = reqId ?? null;
-    setBusy(op); setError("");
     try {
       if (file) {
         if (file.size > 256 * 1024) throw new Error("Choose a repair record up to 256 KB.");
         input = await file.text();
-        if (id !== request.current) return;
+        if (!isCurrent()) return;
       }
       const result = op === "mobile" || op === "cloak"
         ? { updated: new Date().toISOString(), items: [{ title: "Device status", kind: "Local", detail: await localStatus(op), url: "", op: "", input: "" }] }
         : await cloakIpc.regentsWork(op, input, reqId);
-      if (id !== request.current) return;
+      if (!isCurrent()) return;
       if (op === "catalog") setCatalog(result.items);
       else if (selected?.op === op && page) updatePage({ ...page, detail: result });
       else updatePage({ list: result, selected: local && result.items.length === 1 ? 0 : undefined });
-    } catch (e) {
-      if (id === request.current) setError(errText(e));
-    } finally {
-      if (id === request.current) { activeReqId.current = null; setBusy(""); }
-    }
+    } finally { if (isCurrent()) activeReqId.current = null; }
+  });
+  const busy = readAct.busy && !cancelled, error = readAct.error ?? "";
+
+  function cancel() {
+    readAct.invalidate(); readAct.clearError(); setCancelled(true);
+    const cid = activeReqId.current; activeReqId.current = null;
+    if (cid) void cloakIpc.regentsWork("cancel", cid, cid).catch(() => {});
   }
+  const show = (product: string, edit = false) => { if (slug === "siwa") clearPage(); else cancel(); setSlug(product); setEditing(edit); };
+  const updatePage = (value: Page) => setPages((all) => ({ ...all, [slug]: value }));
+  const clearPage = (product = slug) => { cancel(); setPages((all) => { const next = { ...all }; delete next[product]; return next; }); };
+  const read = (op: string, input = "", file?: File) => { cancel(); setCancelled(false); return readAct.run(op, input, file); };
 
   useEffect(() => {
     if (!catalog.length) void read("catalog");
@@ -119,11 +100,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   useEffect(() => {
     const wasOpen = prevAgentsOpen.current;
     prevAgentsOpen.current = agentsOpen;
-    if (agentsOpen && slug === "siwa") {
-      clearPage("siwa");
-    } else if (wasOpen && !agentsOpen && slug === "siwa" && siwaLoaded.current) {
-      void read("identities");
-    }
+    if (agentsOpen && slug === "siwa") clearPage("siwa");
+    else if (wasOpen && !agentsOpen && slug === "siwa" && siwaLoaded.current) void read("identities");
   }, [agentsOpen]);
 
   if (!current) return error ? <p role="alert">{error} <button type="button" className="cloak-btn-secondary" onClick={() => read("catalog")}>Try again</button></p> : <p role="status">Opening Regents…</p>;
@@ -224,7 +202,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
             {slug === "patchbay" && <input type="search" aria-label="Search Patchbay" placeholder="Describe the issue" className="cloak-input min-w-0 flex-auto" maxLength={120} value={query}
               onChange={(e) => { clearPage(); setQuery(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && online && !torNeeded && !busy && query.trim()) void read(op, query.trim()); }} />}
             {slug === "techtree" && <select className="cloak-input" aria-label="Experiment lane" value={lane} onChange={(e) => { clearPage(); setLane(e.target.value); }}>
-              <option value="">All lanes</option>{["skills", "models", "environments", "evals", "forecasting", "model_climb"].map((id) => <option key={id} value={id}>{id === "model_climb" ? "Model climb" : id[0].toUpperCase() + id.slice(1)}</option>)}</select>}
+              <option value="">All lanes</option>{["skills", "models", "environments", "evals", "forecasting", "model_climb"].map((id) => <option key={id} value={id}>{humanizeSlug(id)}</option>)}</select>}
             {slug === "defend" ? <label className="min-w-0 max-w-full">Choose a repair record · JSON, up to 256 KB
               <input className="cloak-input block mt-2 w-full" type="file" accept=".json,application/json" data-testid={actionId("defend")}
                 onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) { clearPage(); void read("defend", "", f); } }} /></label> : lookup(op || slug)}
@@ -235,7 +213,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
 
           {busy && <div className={row}><p role="status">Loading…</p><button type="button" className="cloak-btn-secondary" onClick={cancel}>Cancel</button></div>}
           {page && <div className="space-y-3">
-            <p role="status" className="text-[12px] text-sec">{page.list.items.length ? `${page.list.items.length} ${page.list.items.length === 1 ? "result" : "results"}` : "No results"} · {formatDateTime(detail?.updated || page.list.updated)}</p>
+            <p role="status" className="text-[12px] text-sec">{page.list.items.length ? plural(page.list.items.length, "result", "results") : "No results"} · {formatDateTime(detail?.updated || page.list.updated)}</p>
             {selected && item ? <article className={panel}>
               {!local || page.list.items.length > 1 ? <button type="button" className="flex items-center gap-1 text-info cursor-pointer" onClick={() => {
                 const idx = page.selected;
@@ -260,7 +238,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
             {slug === "techtree" && selected && <button type="button" className="cloak-btn-secondary" onClick={() => prepare("keyfleet")}>{drafts.keyfleet ? "Review fleet draft" : "Draft fleet update"}</button>}
           </div>
         </>}
-        {error && <p role="alert" className="text-err">{error}</p>}
+        <StatusNote error={error || null} />
         {slug !== "siwa" && <footer className="flex items-center flex-wrap gap-3 border-t border-hairline pt-4">
           <button type="button" data-testid={actionId("ask")} disabled={!!busy} className="cloak-btn-secondary inline-flex items-center gap-2" onClick={() => {
             setInclude(!!reference);
@@ -279,12 +257,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
         </footer>}
       </section>
     </div>
-    <Modal open={confirmUrl !== null} title="Open in default web browser?" onClose={() => setConfirmUrl(null)} maxWidth="max-w-md">
-      {confirmUrl && <div className="space-y-4">
-        <p className="text-[13px] text-ink leading-relaxed break-all">Open <span className="font-mono-cloak font-medium select-all">{confirmUrl}</span> in your default web browser?</p>
-        <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
-        <div className="flex flex-wrap items-center justify-between gap-2"><CopyButton value={confirmUrl} label="Copy Link" onAnnounce={onAnnounce} announceMsg="Copied link" /><div className="flex items-center gap-2"><button type="button" onClick={() => setConfirmUrl(null)} className="cloak-btn-secondary">Cancel</button><button type="button" data-autofocus disabled={!online} onClick={() => { const t = confirmUrl; setConfirmUrl(null); void cloakIpc.openRegentsUrl(t).catch((e) => setError(errText(e))); }} className="cloak-btn-primary">Open in Browser</button></div></div>
-      </div>}
-    </Modal>
+    <ExternalBrowserConfirmModal url={confirmUrl} confirmDisabled={!online} onClose={() => setConfirmUrl(null)} onAnnounce={onAnnounce}
+      onConfirm={() => { if (confirmUrl) void cloakIpc.openRegentsUrl(confirmUrl).catch((e) => readAct.setError(errText(e))); }} />
   </div>;
 }

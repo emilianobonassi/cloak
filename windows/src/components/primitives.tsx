@@ -1,10 +1,10 @@
-import { useId, useMemo, useState, type ReactNode } from "react";
-import { AlertTriangle, Check, CheckCircle2, Clock, Copy, Info, Loader2, Lock, Play, ShieldAlert, ShieldCheck, Square } from "lucide-react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { AlertTriangle, Check, CheckCircle2, Clock, Copy, Info, Loader2, Lock, Mic, Pause, Play, RefreshCw, ShieldAlert, ShieldCheck, Square } from "lucide-react";
 import { encodeQrCode, qrMatrixToSvgPath } from "../lib/qrCode";
-import { useCopyText, useQuoteCountdown } from "../lib/hooks";
-import { formatCountdown, formatInt } from "../lib/format";
+import { useAsyncAction, useCopyText, useQuoteCountdown } from "../lib/hooks";
+import { downloadWord, formatBytesProgress, formatCountdown, formatInt } from "../lib/format";
 import { summarizeTechnicalError, type PrivacyHint } from "../lib/shieldedWallet";
-import { StatusPill, Switch } from "./Controls";
+import { Disclosure, Modal, StatusPill, Switch } from "./Controls";
 
 export type Tone = "info" | "ok" | "warn" | "err" | "neutral";
 const TONE_CLASS: Record<Tone, string> = { info: "cloak-tone-info", ok: "cloak-tone-ok", warn: "cloak-tone-warn", err: "cloak-tone-err", neutral: "cloak-tone-neutral" };
@@ -108,13 +108,20 @@ export function ToggleRow({ title, description, checked, onChange, disabled = fa
   );
 }
 
-export function CopyButton({ value, label = "Copy", copiedLabel = "Copied", ariaLabel, onAnnounce, announceMsg, className = "cloak-btn-secondary" }: {
-  value: string; label?: string; copiedLabel?: string; ariaLabel?: string; onAnnounce?: (msg: string) => void; announceMsg?: string; className?: string;
+const COPY_SIZE_CLS = { md: "", sm: "py-0.5 px-2 text-[11px]", xs: "py-0 px-1.5 text-[10.5px]" } as const;
+
+export function CopyButton({ value, label = "Copy", copiedLabel = "Copied", ariaLabel, onAnnounce, announceMsg, onCopy, size = "md", className = "cloak-btn-secondary" }: {
+  value: string; label?: string; copiedLabel?: string; ariaLabel?: string; onAnnounce?: (msg: string) => void; announceMsg?: string; onCopy?: () => void | Promise<void>; size?: keyof typeof COPY_SIZE_CLS; className?: string;
 }) {
   const { copiedKey, copy } = useCopyText((msg) => onAnnounce?.(announceMsg && msg.startsWith("Copied") ? announceMsg : msg));
-  const copied = copiedKey !== null;
+  const [customCopied, setCustomCopied] = useState(false), copied = onCopy ? customCopied : copiedKey !== null;
+  const handleClick = async () => {
+    if (!onCopy) return void copy(value, label);
+    try { await onCopy(); setCustomCopied(true); window.setTimeout(() => setCustomCopied(false), 1600); }
+    catch (err) { onAnnounce?.(String(err)); }
+  };
   return (
-    <button type="button" onClick={() => void copy(value, label)} aria-label={ariaLabel ?? label} className={`${className} shrink-0 whitespace-nowrap inline-flex items-center gap-1.5`}>
+    <button type="button" onClick={() => void handleClick()} aria-label={ariaLabel ?? label} className={`${className} ${COPY_SIZE_CLS[size]} shrink-0 whitespace-nowrap inline-flex items-center gap-1.5`.trim()}>
       {copied ? <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}{copied ? copiedLabel : label}
     </button>
   );
@@ -195,9 +202,9 @@ export const ShieldedQuoteReviewCard = ({ ariaLabel, approved, expired, secondsL
   </section>
 );
 
-export const ProgressBar = ({ percent, label, tone = "ok", height = "h-[5px]", className = "" }: { percent: number; label?: string; tone?: "ok" | "cta" | "warn" | "info"; height?: string; className?: string }) => {
+export const ProgressBar = ({ percent, label, tone = "ok", height = "h-[5px]", className = "" }: { percent: number; label?: string; tone?: "ok" | "cta" | "warn" | "info" | "err"; height?: string; className?: string }) => {
   const clamped = Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
-  const fill = tone === "cta" ? "bg-cta" : tone === "warn" ? "bg-warn" : tone === "info" ? "bg-info" : "bg-ok";
+  const fill = tone === "cta" ? "bg-cta" : tone === "warn" ? "bg-warn" : tone === "err" ? "bg-err" : tone === "info" ? "bg-info" : "bg-ok";
   return <div role={label ? "progressbar" : undefined} aria-label={label} aria-valuemin={label ? 0 : undefined} aria-valuemax={label ? 100 : undefined} aria-valuenow={label ? clamped : undefined} className={`${height} w-full overflow-hidden rounded-full bg-hover ${className}`}><div className={`h-full w-full origin-left rtl:origin-right rounded-full transition-transform duration-150 ease-[var(--ease-out)] ${fill}`} style={{ transform: `scaleX(${clamped / 100})` }} /></div>;
 };
 
@@ -245,5 +252,227 @@ export const SeedPhraseGrid = ({ phrase, ariaLabel, compact = false }: { phrase:
 
 export const PrivacyExitRiskAck = ({ needed, checked, onChange }: { needed: boolean; checked: boolean; onChange: (next: boolean) => void }) =>
   needed ? <label className="flex items-start gap-2 text-[12px] text-err cursor-pointer"><input type="checkbox" className="mt-0.5" checked={checked} onChange={(e) => onChange(e.target.checked)} /><span>I understand this exit has high on-chain linkability risk and still want to proceed.</span></label> : null;
+
+export const RefreshButton = ({ busy = false, disabled = false, label = "Refresh", busyLabel, onClick, className = "cloak-btn-secondary" }: {
+  busy?: boolean; disabled?: boolean; label?: string; busyLabel?: string; onClick: () => void; className?: string;
+}) => (
+  <button type="button" disabled={busy || disabled} onClick={onClick} className={`${className} inline-flex items-center gap-1.5 shrink-0`}>
+    <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 ${busy ? "animate-spin" : ""}`} />{busy && busyLabel ? busyLabel : label}
+  </button>
+);
+
+export const StatusNote = ({ notice, error, className = "text-[12px]" }: { notice?: string | null; error?: string | null; className?: string }) => (
+  <>
+    {notice && <p role="status" className={`${className} text-ok select-text [overflow-wrap:anywhere]`}>{notice}</p>}
+    {error && <p role="alert" className={`${className} text-err select-text [overflow-wrap:anywhere]`}>{error}</p>}
+  </>
+);
+
+export function PaginatedList<T>({ items, step = 50, resetKey, empty = null, as = "ul", className = "space-y-2", footerClassName = "pt-2", renderItem }: {
+  items: readonly T[]; step?: number; resetKey?: unknown; empty?: ReactNode; as?: "ul" | "div";
+  className?: string; footerClassName?: string; renderItem: (item: T, index: number) => ReactNode;
+}) {
+  const [limit, setLimit] = useState(step);
+  useEffect(() => { setLimit(step); }, [step, resetKey]);
+  if (items.length === 0) return <>{empty}</>;
+  const Tag = as;
+  return (
+    <>
+      <Tag className={className}>{items.slice(0, limit).map(renderItem)}</Tag>
+      <ShowMoreFooter shown={limit} total={items.length} step={step} onMore={() => setLimit((n) => n + step)} className={footerClassName} />
+    </>
+  );
+}
+
+export function FilterableList<T>({ items, match, step = 20, placeholder = "Filter…", emptyText, emptyMatchText = "No matching items.", showCount = false, minToFilter = 1, listClassName = "space-y-1.5 max-h-64 overflow-y-auto", renderItem }: {
+  items: readonly T[]; match: (item: T, query: string) => boolean; step?: number; placeholder?: string;
+  emptyText?: ReactNode; emptyMatchText?: ReactNode; showCount?: boolean; minToFilter?: number;
+  listClassName?: string; renderItem: (item: T, index: number) => ReactNode;
+}) {
+  const [query, setQuery] = useState(""), [shown, setShown] = useState(step);
+  const q = query.trim().toLowerCase(), filtered = q ? items.filter((item) => match(item, q)) : items;
+  if (items.length === 0) return emptyText ? <>{emptyText}</> : null;
+  return (
+    <div className="space-y-2">
+      {items.length >= minToFilter && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <input type="search" value={query} onChange={(e) => { setQuery(e.target.value); setShown(step); }} placeholder={placeholder} className="cloak-input flex-1 min-w-[180px] text-[12px]" />
+          {showCount && <span className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(shown, filtered.length))} of {formatInt(filtered.length)}</span>}
+        </div>
+      )}
+      {filtered.length === 0 ? <p className="text-[12px] text-muted">{emptyMatchText}</p> : <>
+        <div className={listClassName}>{filtered.slice(0, shown).map(renderItem)}</div>
+        <ShowMoreFooter shown={shown} total={filtered.length} step={step} onMore={() => setShown((n) => n + step)} />
+      </>}
+    </div>
+  );
+}
+
+export const ItemRow = ({ primary, secondary, mono = false, badge, actions, className = "cloak-subtle px-3 py-2" }: {
+  primary: ReactNode; secondary?: ReactNode; mono?: boolean; badge?: ReactNode; actions?: ReactNode; className?: string;
+}) => (
+  <div className={`flex flex-wrap items-center justify-between gap-2 ${className}`}>
+    <div className="min-w-0 flex-1 space-y-0.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`text-[12.5px] font-medium [overflow-wrap:anywhere] ${mono ? "font-mono-cloak" : ""}`}>{primary}</span>{badge}
+      </div>
+      {secondary && <div className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{secondary}</div>}
+    </div>
+    {actions && <div className="flex shrink-0 flex-wrap items-center gap-1.5">{actions}</div>}
+  </div>
+);
+
+export function ProviderApiKeyForm({ id, label, hasKey, placeholder, clearLabel = "Clear key", onSave, onClear, extra }: {
+  id: string; label: ReactNode; hasKey: boolean; placeholder?: string; clearLabel?: string;
+  onSave: (key: string) => Promise<void>; onClear: () => Promise<void>; extra?: ReactNode;
+}) {
+  const [draft, setDraft] = useState("");
+  const act = useAsyncAction(async (next: string | null) => {
+    if (next === null) await onClear(); else { await onSave(next); setDraft(""); }
+  });
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); if (draft.trim() && !act.busy) void act.run(draft.trim()); }} className="space-y-2">
+      <label htmlFor={id} className="text-[12.5px] font-medium block cursor-pointer">{label}</label>
+      <div className="flex flex-wrap gap-2">
+        <input id={id} type="password" autoComplete="off" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={hasKey ? "Saved encrypted. Paste a new key to replace it" : (placeholder ?? "Paste key. Saved encrypted and never shown again")} className="cloak-input min-w-0 w-full sm:w-auto sm:flex-1 sm:min-w-[220px]" />
+        <button type="submit" disabled={act.busy || !draft.trim()} className="cloak-btn-primary">{act.busy ? "Saving…" : "Save key"}</button>
+        {hasKey && <button type="button" disabled={act.busy} onClick={() => void act.run(null)} className="cloak-btn-secondary">{clearLabel}</button>}
+        {extra}
+      </div>
+      <StatusNote error={act.error} />
+    </form>
+  );
+}
+
+export const InlineSaveField = ({ label, htmlFor, hint, error, buttonLabel, busy = false, disabled = false, primary = false, onSubmit, extra, children }: {
+  label?: ReactNode; htmlFor?: string; hint?: ReactNode; error?: ReactNode; buttonLabel: string;
+  busy?: boolean; disabled?: boolean; primary?: boolean; onSubmit: () => void; extra?: ReactNode; children: ReactNode;
+}) => {
+  const row = (
+    <form onSubmit={(e) => { e.preventDefault(); if (!busy && !disabled) onSubmit(); }} className="flex flex-wrap items-center gap-1.5">
+      {children}
+      <button type="submit" disabled={busy || disabled} className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} shrink-0`}>{buttonLabel}</button>
+      {extra}
+    </form>
+  );
+  return label ? <FormRow label={label} htmlFor={htmlFor} hint={hint} error={error}>{row}</FormRow> : row;
+};
+
+export const UncertainPaymentBanner = ({ title, detail, busy = false, onVerify, verifyLabel = "Verify Balances", onClear, clearLabel = "I checked my balance — Clear alert" }: {
+  title: string; detail: ReactNode; busy?: boolean; onVerify?: () => void; verifyLabel?: string; onClear: () => void; clearLabel?: string;
+}) => (
+  <AlertBanner tone="warn" role="alert" title={title} actions={<>
+    {onVerify && <button type="button" disabled={busy} onClick={onVerify} className="cloak-btn-secondary">{verifyLabel}</button>}
+    <button type="button" disabled={busy} onClick={onClear} className="cloak-btn-primary">{clearLabel}</button>
+  </>}>
+    <div className="text-sec">{detail}</div>
+  </AlertBanner>
+);
+
+export function TechDetailsDisclosure({ title = "Technical details", rows, codeBlock, children }: {
+  title?: string; rows?: ReadonlyArray<[string, ReactNode]>; codeBlock?: string; children?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Disclosure title={title} open={open} onToggle={() => setOpen((v) => !v)}>
+      {rows && rows.length > 0 && <KvList className="space-y-1 text-[11.5px]" rows={rows.map(([label, value]) => ({ label, value, mono: true }))} />}
+      {codeBlock && <pre className="max-h-48 overflow-auto rounded bg-input border border-hairline p-2 font-mono-cloak text-[11px] whitespace-pre-wrap break-all select-text">{codeBlock}</pre>}
+      {children}
+    </Disclosure>
+  );
+}
+
+export const CopyablePathRow = ({ label, path, onAnnounce, extra }: { label: string; path: string; onAnnounce?: (msg: string) => void; extra?: ReactNode }) => (
+  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+    <span className="shrink-0">{label}:</span>
+    <code className="font-mono-cloak min-w-0 flex-1 truncate select-all text-sec" title={path}>{path}</code>
+    {extra}
+    <CopyButton value={path} label="Copy path" size="xs" onAnnounce={onAnnounce} announceMsg={`Copied ${label.toLowerCase()}`} />
+  </div>
+);
+
+export const TitledCodeBlock = ({ title, code, copyLabel = "Copy", onAnnounce, hint }: { title: ReactNode; code: string; copyLabel?: string; onAnnounce?: (msg: string) => void; hint?: ReactNode }) => (
+  <div className="space-y-1">
+    <div className="flex items-center justify-between gap-2"><span className="text-[11.5px] font-medium text-sec">{title}</span><CopyButton value={code} label={copyLabel} size="xs" onAnnounce={onAnnounce} /></div>
+    <pre className="font-mono-cloak max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-[7px] border border-hairline bg-input p-2.5 text-[11.5px] leading-relaxed select-text">{code}</pre>
+    {hint && <p className="text-[11px] text-muted">{hint}</p>}
+  </div>
+);
+
+export function ExpandableText({ text, threshold = 180, className = "text-[12px] text-sec whitespace-pre-wrap [overflow-wrap:anywhere]" }: { text: string; threshold?: number; className?: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = text.length > threshold || text.split("\n").length > 3;
+  return (
+    <div className="space-y-0.5">
+      <p dir="auto" className={`${className} ${long && !expanded ? "line-clamp-3" : ""}`}>{text}</p>
+      {long && <button type="button" onClick={() => setExpanded((v) => !v)} className="text-[11px] font-medium text-info hover:underline cursor-pointer">{expanded ? "Show less" : "Show more"}</button>}
+    </div>
+  );
+}
+
+export function QrPairingModal({ open, title, subtitle, qrValue, qrAriaLabel, expiresAtUnix, copyValue, copyLabel = "Copy link", onRegenerate, regenerating = false, onClose, onAnnounce, children }: {
+  open: boolean; title: string; subtitle?: string; qrValue: string; qrAriaLabel?: string; expiresAtUnix: number | null | undefined;
+  copyValue?: string; copyLabel?: string; onRegenerate?: () => void; regenerating?: boolean; onClose: () => void; onAnnounce?: (msg: string) => void; children?: ReactNode;
+}) {
+  const { secondsLeft, expired } = useQuoteCountdown(expiresAtUnix);
+  return (
+    <Modal open={open} title={title} subtitle={subtitle} onClose={onClose} maxWidth="max-w-md" footer={<div className="flex justify-end"><button type="button" onClick={onClose} className="cloak-btn-secondary">Close</button></div>}>
+      <div className="space-y-3 text-center">
+        {expired ? (
+          <AlertBanner tone="warn" title="Pairing code expired" actions={onRegenerate ? <button type="button" disabled={regenerating} onClick={onRegenerate} className="cloak-btn-primary">{regenerating ? "Creating…" : "New Code"}</button> : undefined}>
+            <p className="text-sec">Create a fresh code to continue pairing.</p>
+          </AlertBanner>
+        ) : (<>
+          <QrCodeSvg value={qrValue} ariaLabel={qrAriaLabel} />
+          {expiresAtUnix ? <p className="text-[11.5px] text-muted tabular-nums">Expires in {formatCountdown(secondsLeft)}</p> : null}
+          {copyValue && <div className="flex justify-center"><CopyButton value={copyValue} label={copyLabel} onAnnounce={onAnnounce} /></div>}
+        </>)}
+        {children}
+      </div>
+    </Modal>
+  );
+}
+
+export function InlineConfirmButton({ label, confirmLabel = "Confirm", busy = false, disabled = false, danger = true, className = "cloak-btn-secondary", onConfirm }: {
+  label: ReactNode; confirmLabel?: string; busy?: boolean; disabled?: boolean; danger?: boolean; className?: string; onConfirm: () => void | Promise<void>;
+}) {
+  const [armed, setArmed] = useState(false);
+  if (!armed) return <button type="button" disabled={busy || disabled} onClick={() => setArmed(true)} className={className}>{label}</button>;
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <button type="button" disabled={busy} onClick={() => setArmed(false)} className="cloak-btn-secondary">Cancel</button>
+      <button type="button" disabled={busy} onClick={() => { setArmed(false); void onConfirm(); }} className={danger ? "cloak-btn-danger" : "cloak-btn-primary"}>{busy ? "Working…" : confirmLabel}</button>
+    </span>
+  );
+}
+
+export const ModelProgressStrip = ({ phase, downloadedBytes, totalBytes, label, onPause, onCancel }: {
+  phase: string; downloadedBytes: number; totalBytes: number; label?: string; onPause?: () => void; onCancel?: () => void;
+}) => (
+  <div className="space-y-1.5">
+    <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sec tabular-nums">
+      <span className="truncate">{label ?? downloadWord(phase)} · {formatBytesProgress(downloadedBytes, totalBytes)}</span>
+      <span className="inline-flex items-center gap-1.5 shrink-0">
+        {phase === "downloading" && onPause && <button type="button" onClick={onPause} className="cloak-btn-secondary py-0.5 px-2 text-[11px] inline-flex items-center gap-1"><Pause aria-hidden="true" className="h-3 w-3" />Pause</button>}
+        {phase === "downloading" && onCancel && <button type="button" onClick={onCancel} className="cloak-btn-secondary py-0.5 px-2 text-[11px]">Cancel</button>}
+      </span>
+    </div>
+    <ProgressBar percent={totalBytes > 0 ? Math.min(100, (downloadedBytes / totalBytes) * 100) : 0} label={label ?? downloadWord(phase)} />
+  </div>
+);
+
+export const DictationButton = ({ dictating, transcribing, disabled = false, compact = false, onToggle }: { dictating: boolean; transcribing: boolean; disabled?: boolean; compact?: boolean; onToggle: () => void }) => (
+  <button type="button" disabled={disabled || transcribing} aria-pressed={dictating} aria-label={dictating ? "Stop dictating" : "Dictate offline"} title={dictating ? "Stop dictating" : "Dictate offline on this PC"} onClick={onToggle} className={`cloak-btn-secondary inline-flex items-center gap-1 ${dictating ? "cloak-tone-err text-err" : ""}`}>
+    {dictating ? <Square aria-hidden="true" className="h-3.5 w-3.5" /> : <Mic aria-hidden="true" className="h-3.5 w-3.5" />}
+    {dictating ? "Stop" : transcribing ? "…" : compact ? "Voice" : "Dictate"}
+  </button>
+);
+
+export const LabeledBox = ({ label, accessory, boxed = true, className = "", children }: { label: ReactNode; accessory?: ReactNode; boxed?: boolean; className?: string; children: ReactNode }) => (
+  <div className={`${boxed ? "rounded-[8px] border border-hairline bg-subtle p-2.5" : ""} space-y-1 ${className}`.trim()}>
+    <div className="flex items-center justify-between gap-2"><p className="text-[11px] font-semibold text-muted">{label}</p>{accessory}</div>
+    {children}
+  </div>
+);
 
 export { StatusPill, useQuoteCountdown };

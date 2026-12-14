@@ -6,7 +6,7 @@ import { useKeyedAsync, useTauriEvent } from "../lib/hooks";
 import type { OfflineDatasetDto, RagFolderDto } from "../types/cloak";
 import { ConfirmModal, CopySnippet, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
-import { ProgressBar, SectionCard } from "./primitives";
+import { ProgressBar, SectionCard, StatusNote } from "./primitives";
 
 const PMC_COMMAND = "aws s3 ls s3://pmc-oa-opendata/ --no-sign-request", PMC_URL = "https://registry.opendata.aws/ncbi-pmc/";
 
@@ -65,7 +65,7 @@ export default function OfflineData({ folders, refresh }: { folders: RagFolderDt
         <CopySnippet label="Download command" value={PMC_COMMAND} />
       </SectionCard>
       <p className="text-[12px] text-sec">Downloads connect directly to each dataset&apos;s public host, never through Tor and never tied to an account. Stored on this PC in Cloak&apos;s data folder.</p>
-      {op.error && <p role="alert" className="text-[12.5px] text-err">{op.error}</p>}
+      <StatusNote error={op.error} className="text-[12.5px]" />
       <ConfirmModal open={deleting !== null} title="Delete Files" confirmLabel="Delete Files" danger body={`Deletes downloaded ${deleting?.name} files from this PC. You can download them again anytime.`}
         onClose={() => setDeleting(null)} onConfirm={() => { const t = deleting; setDeleting(null); if (t) runOp(`rm:${t.id}`, async () => { const next = await cloakIpc.removeOfflineData(t.id); await refresh(); return next; }); }} />
     </section>

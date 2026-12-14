@@ -1,16 +1,17 @@
 import { useState } from "react";
-import { AlertTriangle, Clock, Coins, RefreshCw } from "lucide-react";
+import { AlertTriangle, Clock, Coins } from "lucide-react";
 import { dollarsToCents, type VeniceCreditBalanceDto, type VeniceOnChainHoldingsDto } from "../types/cloak";
 import { formatInt } from "../lib/format";
-import { useAsyncAction, usePolling } from "../lib/hooks";
+import { useAsyncAction, useLocalStorageState, usePolling } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
+import { isValidEvmAddress } from "../lib/shieldedWallet";
+import { fmtDiem } from "../lib/uiHelpers";
 import { Disclosure, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
-import { MetricStrip, ShowMoreFooter, SubtlePanel } from "./primitives";
+import { MetricStrip, RefreshButton, ShowMoreFooter, StatusNote, SubtlePanel } from "./primitives";
 
 const WATCH_KEY = "cloak.veniceStakingWatchAddress";
 const LINKS = [["https://venice.ai/token", "Stake VVV & DIEM"], ["https://venice.ai/settings/api", "Create API Key"], ["https://diem-calculator.venice.ai", "DIEM Calculator"]] as const;
-const fmtDiem = (d: number) => !Number.isFinite(d) || d <= 0 ? "0 DIEM" : d < 0.0001 ? "<0.0001 DIEM" : `${d.toLocaleString(undefined, { maximumFractionDigits: d < 10 ? 4 : 2 })} DIEM`;
 const fmtEpoch = (iso: string | null | undefined, now: number) => {
   const ts = iso ? Date.parse(iso) : NaN; if (!Number.isFinite(ts)) return null;
   const s = Math.floor((ts - now) / 1000); if (s <= 0) return "Refreshing soon";
@@ -27,9 +28,13 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
   hasVeniceKey: boolean; canReachCloud: boolean; credit: VeniceCreditBalanceDto | null; refreshing: boolean; veniceWalletAddress?: string | null; onRefresh: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now()), [openDisc, setOpenDisc] = useState<Record<string, boolean>>({}), [limitCount, setLimitCount] = useState(50);
-  const [watchAddr, setWatchAddr] = useState(() => { try { return window.localStorage.getItem(WATCH_KEY) ?? ""; } catch { return ""; } });
+  const [watchAddr, setWatchAddr] = useLocalStorageState(WATCH_KEY, "");
   const [holdings, setHoldings] = useState<VeniceOnChainHoldingsDto | null>(null);
-  const checkHoldings = useAsyncAction(async () => { const c = watchAddr.trim(); if (!/^0x[0-9a-fA-F]{40}$/.test(c)) throw new Error("Paste a valid 42-character Base 0x address to check read-only VVV / sVVV / DIEM balances."); setHoldings(await cloakIpc.getVeniceOnchainHoldings(c)); });
+  const checkHoldings = useAsyncAction(async () => {
+    const c = watchAddr.trim();
+    if (!isValidEvmAddress(c)) throw new Error("Paste a valid 42-character Base 0x address to check read-only VVV / sVVV / DIEM balances.");
+    setHoldings(await cloakIpc.getVeniceOnchainHoldings(c));
+  });
   usePolling(true, 60_000, () => setNowMs(Date.now()));
   const toggle = (k: string) => setOpenDisc((p) => ({ ...p, [k]: !p[k] }));
   const countdown = fmtEpoch(credit?.apiKeyNextEpochBegins, nowMs), expiry = fmtExpiry(credit?.apiKeyExpiration, nowMs), rateLimits = credit?.apiKeyRateLimits ?? [];
@@ -45,7 +50,7 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
             ? <span className="text-[11.5px] text-muted">{expiry.label}</span>
             : <StatusPill tone={expiry.tone} icon={<AlertTriangle aria-hidden="true" className="h-3 w-3" />}>{expiry.label}</StatusPill>)}
         </div>
-        {hasVeniceKey && canReachCloud && <button type="button" disabled={refreshing} onClick={onRefresh} className="cloak-btn-secondary inline-flex items-center gap-1.5"><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Checking…" : "Refresh credits"}</button>}
+        {hasVeniceKey && canReachCloud && <RefreshButton busy={refreshing} label="Refresh credits" busyLabel="Checking…" onClick={onRefresh} />}
       </div>
       {!hasVeniceKey ? <p className="text-[12px] leading-relaxed text-sec">Save a Venice API key above to use recurring daily DIEM credits ($1/day of API credit per staked DIEM) or USD account credits. Separate from the Base USDC wallet below.</p>
         : credit?.apiKeyStop ? <p role="alert" className="text-[12px] min-w-0 [overflow-wrap:anywhere] text-warn">Couldn&apos;t read Venice API key credits: {credit.apiKeyStop}</p>
@@ -72,13 +77,13 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
         <div className="space-y-2.5">
           <p className="text-[11.5px] leading-relaxed text-sec">Read-only Base balance check for any public address (no private key required). Separate from Venice API daily DIEM credits above.</p>
           <div className="flex flex-wrap gap-2">
-            <input type="text" value={watchAddr} placeholder="0x… public Base watch address" aria-label="Base watch address for VVV, sVVV, and DIEM" spellCheck={false} className="cloak-input font-mono-cloak flex-1 min-w-[220px]" onChange={(e) => { setWatchAddr(e.target.value); try { window.localStorage.setItem(WATCH_KEY, e.target.value); } catch { /* ignore */ } }} />
+            <input type="text" value={watchAddr} placeholder="0x… public Base watch address" aria-label="Base watch address for VVV, sVVV, and DIEM" spellCheck={false} className="cloak-input font-mono-cloak flex-1 min-w-[220px]" onChange={(e) => setWatchAddr(e.target.value)} />
             {veniceWalletAddress && watchAddr.trim().toLowerCase() !== veniceWalletAddress.toLowerCase() && (
-              <button type="button" className="cloak-btn-secondary shrink-0" onClick={() => { setWatchAddr(veniceWalletAddress); try { window.localStorage.setItem(WATCH_KEY, veniceWalletAddress); } catch { /* ignore */ } }}>Use Cloak Venice Base wallet</button>
+              <button type="button" className="cloak-btn-secondary shrink-0" onClick={() => setWatchAddr(veniceWalletAddress)}>Use Cloak Venice Base wallet</button>
             )}
             <button type="button" disabled={checkHoldings.busy || !canReachCloud || !watchAddr.trim()} onClick={() => void checkHoldings.run()} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Coins aria-hidden="true" className="h-3.5 w-3.5" />{checkHoldings.busy ? "Reading Base…" : "Check holdings"}</button>
           </div>
-          {checkHoldings.error && <p role="alert" className="text-[12px] min-w-0 [overflow-wrap:anywhere] text-err">{checkHoldings.error}</p>}
+          <StatusNote error={checkHoldings.error} />
           {holdings && <MetricStrip cols="grid-cols-1 sm:grid-cols-3" items={[{ label: "VVV (unstaked)", value: holdings.vvvFormatted }, { label: "sVVV (staked)", value: holdings.svvvFormatted }, { label: "DIEM (liquid token)", value: holdings.diemFormatted }]} />}
         </div>
       </Disclosure>

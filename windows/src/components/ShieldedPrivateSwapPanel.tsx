@@ -1,32 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeftRight, Copy, Info, Loader2, Lock, RefreshCw, Sparkles } from "lucide-react";
-import { Disclosure, StatusPill } from "./Controls";
-import { AlertBanner, FormRow, MetricStrip, PresetChips, PrivacyHintsList, SectionCard, ShieldedQuoteReviewCard, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
-import { useAsyncAction, useSeqGuard } from "../lib/hooks";
+import { ArrowLeftRight, Info, Loader2, Lock, Sparkles } from "lucide-react";
+import { StatusPill } from "./Controls";
+import { AlertBanner, CopyButton, FormRow, MetricStrip, PresetChips, PrivacyHintsList, RefreshButton, SectionCard, ShieldedQuoteReviewCard, SubtlePanel, TechDetailsDisclosure, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
+import { AmountPresetRow } from "./WalletPrimitives";
+import { useAsyncAction, useGuardedAsync } from "../lib/hooks";
 import type {
   PrivateAiFundExecuteResponseDto, PrivateAiFundingTarget, PrivateAiFundQuoteResponseDto,
   PrivateSwapExecuteResponseDto, PrivateSwapQuoteResponseDto, ShieldedBridgeRail, ShieldedChainId,
   SupportedChainInfoDto, TransportMode,
 } from "../types/shieldedWallet";
 import { chainDisplayName, evaluatePhase3SwapHints, formatBpsPercent, isQuoteExpired, railBadgeLabel, shortShieldedAddress } from "../lib/shieldedWallet";
-import { errText, formatCountdown, formatDecimalString } from "../lib/format";
+import { formatCountdown, formatDecimalString } from "../lib/format";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
-
-function TechDetailsDisclosure({ rows }: { rows: Array<[string, string]> }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <Disclosure title="Technical details" open={open} onToggle={() => setOpen((v) => !v)}>
-      <dl className="space-y-1 text-[11.5px]">
-        {rows.map(([k, v]) => (
-          <div key={k} className="flex flex-wrap items-baseline justify-between gap-2">
-            <dt className="text-sec">{k}</dt>
-            <dd className="font-mono-cloak text-ink break-all select-text">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </Disclosure>
-  );
-}
 
 interface SharedQuoteProps {
   chains: SupportedChainInfoDto[]; activeChainId: ShieldedChainId; transportMode: TransportMode;
@@ -45,29 +30,23 @@ function useQuoteFlow<Q extends { expiresAtUnix: number }, R>(
 ) {
   const sourceChains = useMemo(() => chains.filter((c) => c.hasNativeRailgunPool && c.enabled), [chains]);
   const [sourceChainId, setSourceChainId] = useState<ShieldedChainId>(() => sourceChains.some((c) => c.chainId === activeChainId) ? activeChainId : (sourceChains[0]?.chainId ?? 1));
-  const [quoteResp, setQuoteResp] = useState<QuoteEnv<Q> | null>(null), [receipt, setReceipt] = useState<R | null>(null), [confirmed, setConfirmed] = useState(false);
-  const [quoteBusy, setQuoteBusy] = useState(false), [quoteErr, setQuoteErr] = useState<string | null>(null);
-  const prevActiveRef = useRef(activeChainId), quoteSeq = useSeqGuard(), quote = quoteResp?.quote ?? null, verification = quoteResp?.verification ?? null;
+  const [quoteResp, setQuoteResp] = useState<QuoteEnv<Q> | null>(null), [receipt, setReceipt] = useState<R | null>(null), [confirmed, setConfirmed] = useState(false), [invalidated, setInvalidated] = useState(false);
+  const prevActiveRef = useRef(activeChainId), quote = quoteResp?.quote ?? null, verification = quoteResp?.verification ?? null;
   const { nowUnix, secondsLeft } = useQuoteCountdown(quote?.expiresAtUnix), expired = quote ? isQuoteExpired(quote.expiresAtUnix, nowUnix) : false;
 
-  const quoteAct = {
-    busy: quoteBusy, error: quoteErr, clearError: () => setQuoteErr(null),
-    run: async () => {
-      const seq = quoteSeq.next(); setQuoteBusy(true); setQuoteErr(null); setReceipt(null); setConfirmed(false); setQuoteResp(null);
-      try {
-        const resp = await fetchQuote(sourceChainId);
-        if (!quoteSeq.isCurrent(seq)) return;
-        setQuoteResp(resp);
-        if (resp.verification) onAnnounce?.(announceQuote(resp.verification.approved, resp.quote ?? null));
-      } catch (err) { if (quoteSeq.isCurrent(seq)) setQuoteErr(errText(err)); }
-      finally { if (quoteSeq.isCurrent(seq)) setQuoteBusy(false); }
-    },
-  };
+  const rawQuoteAct = useGuardedAsync(async (isCurrent) => {
+    setReceipt(null); setConfirmed(false); setQuoteResp(null);
+    const resp = await fetchQuote(sourceChainId);
+    if (!isCurrent()) return;
+    setQuoteResp(resp);
+    if (resp.verification) onAnnounce?.(announceQuote(resp.verification.approved, resp.quote ?? null));
+  });
+  const quoteAct = { busy: rawQuoteAct.busy && !invalidated, error: rawQuoteAct.error, clearError: rawQuoteAct.clearError, run: () => { setInvalidated(false); return rawQuoteAct.run(); } };
   const execAct = useAsyncAction(async () => {
     if (!quote || !verification?.approved || expired || !confirmed) return;
     const res = await execQuote(quote); setQuoteResp(null); setReceipt(res); setConfirmed(false); onCompleted?.(); onAnnounce?.(announceExec(res));
   });
-  const invalidate = () => { quoteSeq.invalidate(); setQuoteBusy(false); setQuoteResp(null); setReceipt(null); setConfirmed(false); setQuoteErr(null); execAct.clearError(); };
+  const invalidate = () => { rawQuoteAct.invalidate(); rawQuoteAct.clearError(); setInvalidated(true); setQuoteResp(null); setReceipt(null); setConfirmed(false); execAct.clearError(); };
   useEffect(() => {
     if (prevActiveRef.current === activeChainId) return;
     prevActiveRef.current = activeChainId;
@@ -140,7 +119,7 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <p className="text-[11.5px] text-muted">Quoting never signs or broadcasts a transaction.</p>
-            <button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || flow.quoteAct.busy || flow.execAct.busy || isSameTokenSameChain || !f.sellAmount.trim()}>{flow.quoteAct.busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />}<span>{flow.quoteAct.busy ? "Checking quote…" : "Review verified quote"}</span></button>
+            <RefreshButton busy={flow.quoteAct.busy} disabled={!onlineAllowed || !sidecarVerified || flow.execAct.busy || isSameTokenSameChain || !f.sellAmount.trim()} label="Review verified quote" busyLabel="Checking quote…" className="cloak-btn-primary" onClick={() => void flow.quoteAct.run()} />
           </div>
         </form>
       </SectionCard>
@@ -188,14 +167,13 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
           ))}
         </div>
         <form onSubmit={(e) => { e.preventDefault(); if (!flow.quoteAct.busy && !flow.execAct.busy) void flow.quoteAct.run(); }} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <SelectRow id={`${id}-src`} label="Source shielded pool" value={flow.sourceChainId} disabled={flow.execAct.busy} onChange={(v) => { flow.setSourceChainId(Number(v) as ShieldedChainId); flow.invalidate(); }} options={flow.sourceChains.map((c) => ({ value: c.chainId, label: c.name }))} />
             <SelectRow id={`${id}-tok`} label="Source asset" value={f.token} disabled={flow.execAct.busy} onChange={(token) => { const p = presetsFor(token); patch({ token, amount: p[1] ?? p[0] }); }} options={["USDC", "ETH", "WETH"].map((s) => ({ value: s, label: s }))} />
-            <FormRow label={`Amount (${f.token})`} htmlFor={`${id}-amt`}><input id={`${id}-amt`} type="text" inputMode="decimal" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.amount} onChange={(e) => patch({ amount: e.target.value })} className="cloak-input w-full font-mono-cloak tabular-nums" /></FormRow>
           </div>
+          <AmountPresetRow id={`${id}-amt`} label={`Amount (${f.token})`} value={f.amount} disabled={flow.execAct.busy} onChange={(amount) => patch({ amount })} presets={presetsFor(f.token)} formatPreset={(p) => `${p} ${f.token}`} />
           <FormRow label="Optional destination address" htmlFor={`${id}-dest`}><input id={`${id}-dest`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.dest} onChange={(e) => patch({ dest: e.target.value })} placeholder="0x… (leave empty for one-time address only)" className="cloak-input w-full font-mono-cloak text-[12px]" /></FormRow>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5"><span className="text-[11.5px] text-sec">Presets:</span><PresetChips options={presetsFor(f.token)} selected={f.amount} format={(p) => `${p} ${f.token}`} onSelect={(amount) => !flow.execAct.busy && patch({ amount })} /></div>
+          <div className="flex justify-end">
             <button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || flow.quoteAct.busy || flow.execAct.busy || !f.amount.trim()}>{flow.quoteAct.busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />}<span>{flow.quoteAct.busy ? "Preparing quote…" : `Quote ${activeTarget.title}`}</span></button>
           </div>
         </form>
@@ -208,7 +186,7 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
           confirmLabel: `Fund ${targetTitle(q.target)} with ${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol} from ${chainDisplayName(q.sourceChainId)} private pool to ${shortShieldedAddress(q.freshEphemeralAddress)}`, busyLabel: "Funding…", actionLabel: "Confirm 1-click AI funding",
           body: <>
             <SubtlePanel className="rounded-[9px] p-3.5 space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><span className="text-[12px] font-semibold">One-time address (#{q.addressIndex})</span><span className="text-[11px] font-medium text-ok">Never reused · Separate from public wallet</span></div><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" onClick={() => onCopyAddress(q.freshEphemeralAddress, "One-time address")}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy</span></button></div>
+              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><span className="text-[12px] font-semibold">One-time address (#{q.addressIndex})</span><span className="text-[11px] font-medium text-ok">Never reused · Separate from public wallet</span></div><CopyButton value={q.freshEphemeralAddress} label="Copy" size="xs" onCopy={() => onCopyAddress(q.freshEphemeralAddress, "One-time address")} /></div>
               <code className="block font-mono-cloak text-[12px] break-all select-text">{q.freshEphemeralAddress}</code><p className="text-[11.5px] text-sec">{q.routeSummary}</p>
             </SubtlePanel>
             <MetricStrip cols="grid-cols-1 sm:grid-cols-5" items={[{ label: "Spend", value: `${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: "Est. AI credits", value: `$${formatDecimalString(q.estimatedAiCreditsUsd)} USD`, mono: true }, { label: "Minimum received", value: `${formatDecimalString(q.minReceivedDecimal)} ${q.destinationTokenSymbol}`, mono: true }, { label: "Estimated fee", value: `${formatDecimalString(q.feeDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: `Rate (${q.chainlinkOracle.pairLabel})`, value: q.chainlinkReferenceRateDecimal, mono: true }]} />

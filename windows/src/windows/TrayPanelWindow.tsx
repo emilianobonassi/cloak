@@ -1,22 +1,22 @@
-import { useEffect, useEffectEvent, useState, type FormEvent, type ReactNode } from "react";
-import { getVersion } from "@tauri-apps/api/app";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
 import {
   ArrowDownCircle, Briefcase, Cable, Check, ChevronDown, ChevronRight, CircleArrowUp, Compass, Copy, CreditCard, Laptop,
-  LoaderCircle, Lock, MemoryStick, MessageSquare, Play, Power, Settings, ShieldAlert, TriangleAlert,
+  Lock, MemoryStick, MessageSquare, Play, Power, Settings, ShieldAlert,
 } from "lucide-react";
 import {
   DOOR_ROUTE_META, firstStop, formatMicroUsd, liveActiveGrants, modelFixTitle, type ActivityEntryDto,
-  type AppStateSnapshot, type ConnectedAppDto, type GgufCatalogSnapshotDto, type GgufModelStatusDto,
-  type ManagedLlamaStatusDto, type ModelDownloadProgressEvent, type PermissionGrant, type Phase3RuntimeStatusDto,
+  type AppStateSnapshot, type ConnectedAppDto, type GgufCatalogSnapshotDto,
+  type ManagedLlamaStatusDto, type PermissionGrant, type Phase3RuntimeStatusDto,
   type PinnedAppDto, type StopPart,
 } from "../types/cloak";
 import { cloakIpc, isTauriRuntime, plural, type TrayScreen } from "../lib/ipc";
-import { downloadWord, errText, formatBytesProgress } from "../lib/format";
-import { useAsyncAction, useCopyText, useSeqGuard, useTauriEvent, useWindowReady } from "../lib/hooks";
+import { downloadWord, errText } from "../lib/format";
+import { useAppVersion, useAsyncAction, useCopyText, useSeqGuard, useTauriEvent, useWindowFocus, useWindowKeydown, useWindowReady } from "../lib/hooks";
+import { useModelDownloads } from "../lib/localModels";
+import { runPhase3DaemonOp } from "../lib/phase3Daemon";
 import { CloakTileLogo } from "../components/BrandMark";
 import { StatusPill, Switch } from "../components/Controls";
-import { ProgressBar, ShowMoreFooter } from "../components/primitives";
+import { AlertBanner, ModelProgressStrip, PaginatedList } from "../components/primitives";
 
 const CARD = "rounded-[10px] border border-hairline bg-subtle";
 const GLANCE_TONE = { red: "cloak-tone-err", amber: "cloak-tone-warn", green: "cloak-tone-ok", neutral: "bg-subtle border-hairline" } as const;
@@ -24,28 +24,6 @@ const GLANCE_TONE = { red: "cloak-tone-err", amber: "cloak-tone-warn", green: "c
 const spendLine = (s: AppStateSnapshot) => {
   const { spentTodayMicroUsd: spent, reservedMicroUsd: pending } = s.spendSnapshot, { enabled, dailyLimitMicroUsd: lim } = s.spendPolicy;
   return spent <= 0 && pending <= 0 ? null : `Today: ${formatMicroUsd(spent)}${enabled && lim > 0 ? ` of ${formatMicroUsd(lim)}` : ""}${pending > 0 ? ` · ${formatMicroUsd(pending)} pending` : ""}`;
-};
-const StopBanner = ({ title, remedy, action }: { title: string; remedy: string; action?: ReactNode }) => (
-  <section className="space-y-2 rounded-[10px] border px-3 py-2.5 cloak-tone-warn">
-    <div className="flex items-start gap-2"><TriangleAlert aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" /><p className="min-h-12 min-w-0 flex-1 text-[12px] leading-4 line-clamp-3 text-sec" title={`${title} ${remedy}`}><span className="font-medium text-ink">{title}</span> {remedy}</p></div>
-    {action && <div className="flex justify-end">{action}</div>}
-  </section>
-);
-
-const syncActiveDownloads = (prev: Record<string, ModelDownloadProgressEvent>, catalog: GgufCatalogSnapshotDto): Record<string, ModelDownloadProgressEvent> => {
-  const activeIds = new Set(catalog.activeDownloads ?? []), next: Record<string, ModelDownloadProgressEvent> = {};
-  for (const [id, ev] of Object.entries(prev)) {
-    if ((ev.phase === "downloading" || ev.phase === "verifying") && (catalog.activeDownloads === undefined || activeIds.has(id))) next[id] = ev;
-  }
-  for (const id of activeIds) {
-    if (next[id]) continue;
-    const model = catalog.models.find((m) => m.id === id);
-    const adapter = !model ? catalog.models.find((m) => m.unfiltered?.id === id)?.unfiltered : undefined;
-    const downloadedBytes = model?.downloadedBytes ?? adapter?.downloadedBytes ?? 0;
-    const totalBytes = Math.max(1, model?.totalBytes ?? adapter?.totalBytes ?? 1);
-    next[id] = { modelId: id, fileName: model?.filename ?? "", downloadedBytes, totalBytes, percent: Math.min(100, (downloadedBytes / totalBytes) * 100), phase: "downloading", message: "" };
-  }
-  return next;
 };
 
 const ActionRow = ({ icon: Icon, title, pill, dot, iconTone, onClick }: {
@@ -63,49 +41,40 @@ const ActionRow = ({ icon: Icon, title, pill, dot, iconTone, onClick }: {
 export function TrayPanelWindow() {
   const [state, setState] = useState<AppStateSnapshot | null>(null), [apps, setApps] = useState<ConnectedAppDto[]>([]), [grants, setGrants] = useState<PermissionGrant[]>([]);
   const [pinned, setPinned] = useState<PinnedAppDto[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]), [phase3, setPhase3] = useState<Phase3RuntimeStatusDto | null>(null);
-  const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [models, setModels] = useState<GgufModelStatusDto[]>([]), [downloads, setDownloads] = useState<Record<string, ModelDownloadProgressEvent>>({});
-  const [version, setVersion] = useState("0.11.0"), [draft, setDraft] = useState(""), [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null);
-  const [pinnedLimit, setPinnedLimit] = useState(50), [showEndpoints, setShowEndpoints] = useState(false);
-  const refreshSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
+  const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [catalog, setCatalog] = useState<GgufCatalogSnapshotDto | null>(null);
+  const [draft, setDraft] = useState(""), [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [showEndpoints, setShowEndpoints] = useState(false);
+  const version = useAppVersion("0.11.0"), refreshSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
 
   const fail = (e: unknown) => setProblem(errText(e)), run = <T,>(p: Promise<T>, onOk?: (v: T) => void) => { setProblem(null); p.then(onOk, fail); };
   const refresh = useEffectEvent(() => {
     const seq = refreshSeq.next();
     run(
       Promise.all([cloakIpc.getAppState(), cloakIpc.listConnectedApps(), cloakIpc.listPermissionGrants(), cloakIpc.getPinnedApps(), cloakIpc.listRecentActivity(), cloakIpc.getPhase3RuntimeStatus(), cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]),
-      ([snap, connected, permGrants, pins, recent, p3, managed, catalog]) => {
+      ([snap, connected, permGrants, pins, recent, p3, managed, nextCatalog]) => {
         if (!refreshSeq.isCurrent(seq)) return;
-        setState(snap); setApps(connected); setGrants(permGrants); setPinned(pins); setActivity(recent); setPhase3(p3); setLlama(managed); setModels(catalog.models);
-        setDownloads((prev) => syncActiveDownloads(prev, catalog));
+        setState(snap); setApps(connected); setGrants(permGrants); setPinned(pins); setActivity(recent); setPhase3(p3); setLlama(managed); setCatalog(nextCatalog);
       },
     );
   });
   const dismiss = async () => { setChoosingFor(null); setShowEndpoints(false); if (isTauriRuntime()) await cloakIpc.hideUtilityWindow("traypanel"); };
-  const onKeyDown = useEffectEvent((e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); void dismiss(); } });
 
   const onListenerReady = useWindowReady("traypanel", 5, cloakIpc.windowReady);
   useTauriEvent(cloakIpc.onStateChanged, setState, onListenerReady);
   useTauriEvent(cloakIpc.onAppsChanged, () => { Promise.all([cloakIpc.listConnectedApps(), cloakIpc.listPermissionGrants(), cloakIpc.getPinnedApps()]).then(([c, g, p]) => { setApps(c); setGrants(g); setPinned(p); }, fail); }, onListenerReady);
   useTauriEvent(cloakIpc.onActivityChanged, () => { cloakIpc.listRecentActivity().then(setActivity, fail); }, onListenerReady);
   useTauriEvent(cloakIpc.onTorChanged, () => { cloakIpc.getPhase3RuntimeStatus().then(setPhase3, fail); }, onListenerReady);
-  useTauriEvent(cloakIpc.onModelDownloadProgress, (ev) => setDownloads((prev) => {
-    if (ev.phase === "downloading" || ev.phase === "verifying") return { ...prev, [ev.modelId]: ev };
-    if (!(ev.modelId in prev)) return prev;
-    const next = { ...prev }; delete next[ev.modelId]; return next;
-  }), onListenerReady);
+  const { downloads } = useModelDownloads(catalog, undefined, onListenerReady);
   useEffect(() => { if (choosingFor && !pinned.some((a) => a.id === choosingFor && a.cloud.kind === "chooseProvider")) setChoosingFor(null); }, [choosingFor, pinned]);
-  useEffect(() => {
-    refresh(); let stopFocus: (() => void) | undefined, live = true;
-    if (isTauriRuntime()) { void getCurrentWindow().onFocusChanged(({ payload: f }) => { if (f) refresh(); else { setChoosingFor(null); setShowEndpoints(false); } }).then((u) => { if (live) stopFocus = u; else u(); }); getVersion().then(setVersion, () => {}); }
-    const onKey = (e: KeyboardEvent) => onKeyDown(e); window.addEventListener("keydown", onKey);
-    return () => { live = false; stopFocus?.(); window.removeEventListener("keydown", onKey); };
-  }, []);
+  useEffect(() => { if (isTauriRuntime()) refresh(); }, []);
+  useWindowFocus(refresh, () => { setChoosingFor(null); setShowEndpoints(false); });
+  useWindowKeydown((e) => { if (e.key === "Escape") { e.preventDefault(); void dismiss(); } });
 
   const openMain = (screen: TrayScreen) => { dismiss().then(() => cloakIpc.openMainWindow(screen)).catch(fail); };
-  const startAgainAction = useAsyncAction(async (part: StopPart) => {
+  const phase3Act = useAsyncAction(async (part: StopPart, action: "start" | "stop" = "start") => {
     setProblem(null);
-    try { setPhase3(part === "tor" ? await cloakIpc.startTorDaemon() : await cloakIpc.startZkapiVm()); }
-    catch (err) { const r = await cloakIpc.getPhase3RuntimeStatus(); setPhase3(r); if (!(part === "tor" ? r.torStop : r.vmStop)) fail(err); }
+    const res = await runPhase3DaemonOp(part, action);
+    if (res.status) setPhase3(res.status);
+    if (res.failed && !(part === "tor" ? res.status?.torStop : res.status?.vmStop)) setProblem(res.message);
   });
   const copyFlash = (key: string, text: string) => { void copyText(text, undefined, key); };
   const submitAct = useAsyncAction(async (text: string) => {
@@ -116,7 +85,8 @@ export function TrayPanelWindow() {
   const port = state?.doorPort ?? 8742, baseUrl = `http://127.0.0.1:${port}`, openaiUrl = `${baseUrl}/v1`, mcpUrl = `${baseUrl}/v1/context/mcp`;
   const torRunning = phase3?.torState === "running", torBooting = phase3?.torState === "bootstrapping" || phase3?.torState === "starting";
   const attention = phase3 ? firstStop(phase3) : null, modelStop = llama?.stop ?? null;
-  const active = Object.values(downloads).filter((d) => d.phase === "downloading" || d.phase === "verifying");
+  const models = catalog?.models ?? [];
+  const active = Object.values(downloads);
   const modelNames = Object.fromEntries(models.flatMap((m) => (m.unfiltered ? [[m.id, m.name], [m.unfiltered.id, "Unfiltered"]] : [[m.id, m.name]])));
   const runningModel = llama?.running ? (models.find((m) => m.id === llama.modelId) ?? null) : null;
   const modelDownloading = modelStop !== null && active.some((d) => d.modelId === modelStop.modelId);
@@ -140,7 +110,7 @@ export function TrayPanelWindow() {
               <p className="mt-0.5 flex items-center gap-1.5 text-[11.5px]"><span aria-hidden="true" className={`h-[7px] w-[7px] shrink-0 rounded-full ${gwDot}`} /><span className={`truncate ${state?.doorPaused ? "text-warn" : "text-sec"}`}>{gwLabel}</span></p>
             </div>
           </button>
-          <button type="button" disabled={!cloudAllowed || startAgainAction.busy} onClick={() => void (torRunning || torBooting ? run(cloakIpc.stopTorDaemon(), setPhase3) : startAgainAction.run("tor"))} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? (state?.offlineSessionEnforced ? "Tor is disabled while Offline is on." : "Tor is disabled in Local PC only mode.") : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
+          <button type="button" disabled={!cloudAllowed || phase3Act.busy} onClick={() => void phase3Act.run("tor", torRunning || torBooting ? "stop" : "start")} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? (state?.offlineSessionEnforced ? "Tor is disabled while Offline is on." : "Tor is disabled in Local PC only mode.") : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
             <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3.5Q7.2 1.8 5.8 1M8 3.5Q8.8 1.8 10.2 1M8 3.5C9.9 4.5 13.4 6.7 13.4 9.9C13.4 13.1 10.9 15 8 15C5.1 15 2.6 13.1 2.6 9.9C2.6 6.7 6.1 4.5 8 3.5ZM8 4C5 7.7 5 12.5 8 14.9M8 4C11 7.7 11 12.5 8 14.9" /></svg>
           </button>
           <button type="button" aria-expanded={showEndpoints} aria-label={showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints"} onClick={() => setShowEndpoints((v) => !v)} className="inline-flex h-6 w-5 shrink-0 items-center justify-center text-sec cursor-pointer">
@@ -183,7 +153,7 @@ export function TrayPanelWindow() {
         {pinned.length > 0 && (
           <section aria-labelledby="traypanel-pinned" className={`${CARD} px-3 py-1.5`}>
             <h2 id="traypanel-pinned" className="text-[11.5px] font-semibold leading-6 text-sec">Private Cloud</h2>
-            <ul>{pinned.slice(0, pinnedLimit).map((app) => (
+            <PaginatedList items={pinned} className="" footerClassName="pb-1.5 pt-1" renderItem={(app) => (
               <li key={app.id}>
                 <div className="flex min-h-10 items-center gap-2 py-1">
                   <div className="min-w-0 flex-1"><p className="truncate text-[12.5px] font-medium" title={app.name}>{app.name}</p>{app.cloud.kind === "switch" && <p className="truncate text-[11px] text-sec" title={app.cloud.detail}>{app.cloud.detail}</p>}</div>
@@ -191,13 +161,24 @@ export function TrayPanelWindow() {
                 </div>
                 {app.cloud.kind === "chooseProvider" && choosingFor === app.id && <div className="flex flex-wrap gap-1.5 pb-2">{app.cloud.providers.map((route) => <button key={route} type="button" onClick={() => { setChoosingFor(null); run(cloakIpc.setPinnedAppCloud(app.id, true, route)); }} className="cloak-btn-secondary">{DOOR_ROUTE_META[route].shortLabel}</button>)}</div>}
               </li>
-            ))}</ul>
-            <ShowMoreFooter shown={pinnedLimit} total={pinned.length} onMore={() => setPinnedLimit((n) => n + 50)} className="pb-1.5 pt-1" />
+            )} />
           </section>
         )}
-        {attention && <StopBanner title={attention.stop.title} remedy={attention.stop.remedy} action={attention.stop.startAgain && <button type="button" disabled={startAgainAction.busy} onClick={() => void startAgainAction.run(attention.part)} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Play aria-hidden="true" className="h-3 w-3" />{startAgainAction.busy ? "Starting…" : "Start Again"}</button>} />}
-        {modelStop && <StopBanner title={modelStop.title} remedy={modelStop.remedy} action={<button type="button" disabled={modelDownloading} onClick={() => run(cloakIpc.downloadGgufModel(modelStop.modelId).then(() => cloakIpc.getManagedLlamaStatus()), setLlama)} className="cloak-btn-secondary">{modelFixTitle(modelStop.fix, modelDownloading)}</button>} />}
-        {active.map((d) => { const pct = Math.min(100, (d.downloadedBytes / Math.max(d.totalBytes, 1)) * 100), title = [downloadWord(d.phase), modelNames[d.modelId]].filter(Boolean).join(" "); return <section key={d.modelId} className={`${CARD} space-y-1.5 px-3 py-2`}><div className="flex min-h-7 items-center gap-2 py-0.5"><LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec motion-safe:animate-spin" /><p className="min-w-0 flex-1 truncate text-[12px] font-medium" title={title}>{title}</p>{d.phase === "downloading" && <button type="button" onClick={() => run(cloakIpc.cancelGgufDownload(d.modelId))} className="cloak-btn-secondary shrink-0">Cancel</button>}</div><div className="flex items-center gap-2 text-[11.5px] tabular-nums text-sec"><ProgressBar percent={pct} label={title} className="flex-1" /><span className="shrink-0">{formatBytesProgress(d.downloadedBytes, d.totalBytes)}</span></div></section>; })}
+        {attention && (
+          <AlertBanner tone="warn" title={attention.stop.title} actions={attention.stop.startAgain && <button type="button" disabled={phase3Act.busy} onClick={() => void phase3Act.run(attention.part)} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Play aria-hidden="true" className="h-3 w-3" />{phase3Act.busy ? "Starting…" : "Start Again"}</button>}>
+            <p className="text-sec">{attention.stop.remedy}</p>
+          </AlertBanner>
+        )}
+        {modelStop && (
+          <AlertBanner tone="warn" title={modelStop.title} actions={<button type="button" disabled={modelDownloading} onClick={() => run(cloakIpc.downloadGgufModel(modelStop.modelId).then(() => cloakIpc.getManagedLlamaStatus()), setLlama)} className="cloak-btn-secondary">{modelFixTitle(modelStop.fix, modelDownloading)}</button>}>
+            <p className="text-sec">{modelStop.remedy}</p>
+          </AlertBanner>
+        )}
+        {active.map((d) => (
+          <section key={d.modelId} className={`${CARD} px-3 py-2`}>
+            <ModelProgressStrip phase={d.phase} downloadedBytes={d.downloadedBytes} totalBytes={d.totalBytes} label={[downloadWord(d.phase), modelNames[d.modelId]].filter(Boolean).join(" ")} onCancel={() => run(cloakIpc.cancelGgufDownload(d.modelId))} />
+          </section>
+        ))}
 
         <div className="flex items-center gap-1.5">
           <form onSubmit={submitDraft} className={`${CARD} flex min-h-9 min-w-0 flex-1 items-center gap-2 px-2.5 py-1 focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-[var(--focus-ring)]`}>

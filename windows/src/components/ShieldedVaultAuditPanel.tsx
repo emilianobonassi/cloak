@@ -1,13 +1,14 @@
 import { useEffect, useId, useState } from "react";
-import { AlertTriangle, ArrowDownToLine, CheckCircle2, Clock, Copy, Info, Loader2, RefreshCw, ShieldCheck, Vault } from "lucide-react";
+import { AlertTriangle, ArrowDownToLine, CheckCircle2, Clock, Info, Loader2, ShieldCheck, Vault } from "lucide-react";
 import { Disclosure, StatusPill } from "./Controls";
-import { AlertBanner, CopyButton, KvList, SectionCard, ShowMoreFooter, SubtlePanel } from "./primitives";
+import { AlertBanner, CopyButton, KvList, PaginatedList, RefreshButton, SectionCard, SubtlePanel } from "./primitives";
 import type { EphemeralVaultStatusDto, EphemeralVaultsResponseDto, LeanPcsWhirResponseDto, PrivacyAuditResponseDto, ShieldedChainId, SweepEphemeralResponseDto } from "../types/shieldedWallet";
-import { chainDisplayName, evaluatePrivacyAuditChecks, formatAiTargetLabel, isSweepDestinationAllowed0zk, shortShieldedAddress } from "../lib/shieldedWallet";
+import { chainDisplayName, classifySettlementStatus, evaluatePrivacyAuditChecks, formatAiTargetLabel, formatVaultLiveBalances, isSweepDestinationAllowed0zk, shortShieldedAddress } from "../lib/shieldedWallet";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
-import { errText, formatBytes, formatDateTime, formatInt } from "../lib/format";
+import { formatBytes, formatDateTime, formatInt } from "../lib/format";
 import { plural } from "../lib/ipc";
 import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
+import { humanizeSlug, settleAll } from "../lib/uiHelpers";
 
 export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onlineAllowed, canSend, onCopyAddress, onCompleted, onAnnounce }: {
   ownPrivateAddress: string | null; activeChainId?: number; onlineAllowed: boolean; canSend: boolean;
@@ -15,16 +16,17 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
 }) {
   const [vaultsData, setVaultsData] = useState<EphemeralVaultsResponseDto | null>(null), [auditData, setAuditData] = useState<PrivacyAuditResponseDto | null>(null);
   const [lastSweep, setLastSweep] = useState<SweepEphemeralResponseDto | null>(null), [whirVars, setWhirVars] = useState(15), [whirResp, setWhirResp] = useState<LeanPcsWhirResponseDto | null>(null);
-  const [vaultsLimit, setVaultsLimit] = useState(50), [advCryptoOpen, setAdvCryptoOpen] = useState(false);
+  const [advCryptoOpen, setAdvCryptoOpen] = useState(false);
   const id = useId(), sweepAct = useKeyedAsync();
-  const formatVaultStatus = (s: string) => s ? s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()) : "";
 
   const loadAct = useAsyncAction(async () => {
-    const [vRes, aRes] = await Promise.allSettled([shieldedWalletIpc.ephemeralVaults(), shieldedWalletIpc.privacyAudit()]);
-    const errs: string[] = [];
-    if (vRes.status === "fulfilled") setVaultsData(vRes.value); else errs.push(`Ephemeral vaults: ${errText(vRes.reason)}`);
-    if (aRes.status === "fulfilled") setAuditData(aRes.value); else errs.push(`Privacy audit: ${errText(aRes.reason)}`);
-    if (errs.length) throw new Error(errs.join(" · "));
+    const { values: [vaults, audit], errors } = await settleAll([
+      ["Ephemeral vaults", shieldedWalletIpc.ephemeralVaults()],
+      ["Privacy audit", shieldedWalletIpc.privacyAudit()],
+    ] as const);
+    if (vaults) setVaultsData(vaults);
+    if (audit) setAuditData(audit);
+    if (errors.length) throw new Error(errors.join(" · "));
   });
   useEffect(() => { void loadAct.run(); }, [loadAct.run]);
   const whirAct = useAsyncAction(async () => { setWhirResp(await shieldedWalletIpc.leanPcsProveWhir({ numVariables: whirVars, syntheticSeedTag: 42, witnessClassification: "synthetic_test_fixture" })); });
@@ -37,8 +39,8 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
       const r = await shieldedWalletIpc.sweepEphemeral({ addressIndex: v.addressIndex, destinationPrivateAddress: ownPrivateAddress });
       const dst = r.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : "your 0zk pool";
       setLastSweep(r);
-      const st = (r.settlementStatus ?? "").toLowerCase();
-      onAnnounce(st.includes("revert") ? `Sweep tx reverted on-chain — Vault #${r.addressIndex} funds remain recoverable` : st === "in_flight_submitted" || st === "asp_screening_pending" ? `Submitted ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from vault #${r.addressIndex} → ${dst} (${st})` : `Shielded ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from ephemeral vault #${r.addressIndex} directly into ${dst}`);
+      const { kind } = classifySettlementStatus(r.settlementStatus);
+      onAnnounce(kind === "reverted" ? `Sweep tx reverted on-chain — Vault #${r.addressIndex} funds remain recoverable` : kind === "pending" ? `Submitted ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from vault #${r.addressIndex} → ${dst} (${r.settlementStatus})` : `Shielded ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from ephemeral vault #${r.addressIndex} directly into ${dst}`);
       onCompleted?.(); await loadAct.run();
     });
   };
@@ -49,53 +51,46 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
       {err && <AlertBanner tone="err" role="alert"><span>{err}</span></AlertBanner>}
       <SectionCard headingId={`${id}-vaults`} title="One-Time AI Funding Vaults" icon={<Vault aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
         subtitle={<>Re-shield leftover balances or Darkbloom payouts from one-time vaults directly into your Private Funds pool (Privacy Pools v2 on Base, <code className="font-mono-cloak">0zk</code> elsewhere). Sweeping to a public wallet is blocked automatically.</>}
-        actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={loadAct.busy} onClick={() => void loadAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loadAct.busy ? "animate-spin" : ""}`} /><span>{loadAct.busy ? "Refreshing…" : "Refresh"}</span></button>}>
+        actions={<RefreshButton busy={loadAct.busy} busyLabel="Refreshing…" onClick={() => void loadAct.run()} />}>
         {lastSweep && (() => {
-          const st = (lastSweep.settlementStatus ?? "").toLowerCase(), isRev = st.includes("revert"), isPend = st === "in_flight_submitted" || st === "asp_screening_pending";
+          const { kind } = classifySettlementStatus(lastSweep.settlementStatus);
           const dst = lastSweep.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : shortShieldedAddress(lastSweep.destinationPrivateAddress);
-          return <AlertBanner tone={isRev ? "err" : isPend ? "warn" : "ok"} role="status" actions={<><code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code><CopyButton value={lastSweep.txHash} label="Copy" ariaLabel="Copy sweep transaction hash" onAnnounce={onAnnounce} announceMsg="Copied transaction hash" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" /></>}><span className="font-medium">{isRev ? `Sweep tx reverted on-chain — Vault #${lastSweep.addressIndex} funds remain recoverable` : isPend ? `Submitted ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} → ${dst} (${st === "asp_screening_pending" ? "awaiting screening approval" : "awaiting confirmation"})` : `Shielded ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} into ${dst}`}</span></AlertBanner>;
+          const sweepMsg = kind === "reverted" ? `Sweep tx reverted on-chain — Vault #${lastSweep.addressIndex} funds remain recoverable`
+            : kind === "pending" ? `Submitted ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} → ${dst} (${lastSweep.settlementStatus === "asp_screening_pending" ? "awaiting screening approval" : "awaiting confirmation"})`
+            : `Shielded ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} into ${dst}`;
+          return <AlertBanner tone={kind === "reverted" ? "err" : kind === "pending" ? "warn" : "ok"} role="status" actions={<><code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code><CopyButton value={lastSweep.txHash} label="Copy" size="xs" ariaLabel="Copy sweep transaction hash" onAnnounce={onAnnounce} announceMsg="Copied transaction hash" /></>}><span className="font-medium">{sweepMsg}</span></AlertBanner>;
         })()}
         {vaultsData?.status === "unavailable" ? <SubtlePanel className="flex items-start gap-2 p-3.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><span>{vaultsData.reason}</span></SubtlePanel>
           : !vaultsData?.vaults.length ? <p className="text-[12.5px] py-2 text-sec">No ephemeral funding vaults recorded yet. Vaults created by 1-Click Fund Private AI will appear here with their live sweepable balances.</p> : (
-            <>
-              <ul className="space-y-2.5" aria-label="Ephemeral funding vaults">
-                {vaultsData.vaults.slice(0, vaultsLimit).map((v) => {
-                  const isSwept = v.status === "swept", isSweeping = sweepAct.isBusy(String(v.addressIndex));
-                  const canSweep = v.canSweepOnActiveNetwork ?? (!isSwept && !v.balanceReadFailed);
-                  const liveParts = v.balanceReadFailed ? [] : [
-                    ...(Number(v.liveUsdcDecimal || "0") > 0 ? [`${v.liveUsdcDecimal} USDC`] : []),
-                    ...(Number(v.liveEthDecimal || "0") > 0 ? [`${v.liveEthDecimal} ETH`] : []),
-                    ...(v.liveWethDecimal && Number(v.liveWethDecimal) > 0 ? [`${v.liveWethDecimal} WETH`] : []),
-                  ];
-                  const liveText = v.balanceReadFailed ? "Balance read failed over RPC" : (liveParts.length ? liveParts.join(" · ") : "0");
-                  return (
-                    <li key={`${v.addressIndex}-${v.ephemeralAddress}`} className="cloak-subtle p-3.5 space-y-2.5">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="space-y-0.5 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{formatVaultStatus(v.status)}</StatusPill></div>
-                          <p className="text-[12px] tabular-nums text-sec">{chainDisplayName((v.polledChainId ?? v.destinationChainId) as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className={v.balanceReadFailed ? "text-warn" : "text-ink"}>{liveText}</strong></p>
-                          {!canSweep && !isSwept && v.sweepBlockedReason && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason}</p>}
-                        </div>
-                        {!isSwept && canSend && ownPrivateAddress && (
-                          <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5 shrink-0" disabled={!onlineAllowed || sweepAct.busy || !canSweep} title={v.sweepBlockedReason ?? undefined} onClick={() => handleSweep(v)}>
-                            {isSweeping ? <><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /><span>{activeChainId === 8453 ? "Shielding into PPv2…" : "Sweeping to 0zk…"}</span></> : <><ArrowDownToLine aria-hidden="true" className="h-3.5 w-3.5" /><span>{activeChainId === 8453 ? "Shield into Privacy Pools v2" : "Sweep to my 0zk pool"}</span></>}
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sec">
-                        <div className="flex flex-wrap items-center gap-3 min-w-0">
-                          <span>One-time: <code className="font-mono-cloak">{shortShieldedAddress(v.ephemeralAddress)}</code></span>
-                          {v.sweepTxHash && <span className="inline-flex items-center gap-1">Sweep tx: <code className="font-mono-cloak">{shortShieldedAddress(v.sweepTxHash)}</code><CopyButton value={v.sweepTxHash} label="Copy" ariaLabel="Copy sweep tx hash" onAnnounce={onAnnounce} announceMsg="Copied sweep transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" /></span>}
-                          {v.activationTxHash && <span className="inline-flex items-center gap-1">Activation: <code className="font-mono-cloak">{shortShieldedAddress(v.activationTxHash)}</code><CopyButton value={v.activationTxHash} label="Copy" ariaLabel="Copy activation tx hash" onAnnounce={onAnnounce} announceMsg="Copied activation transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" /></span>}
-                        </div>
-                        <button type="button" aria-label={`Copy ephemeral address for Vault #${v.addressIndex}`} className="inline-flex items-center gap-1 underline cursor-pointer shrink-0" onClick={() => onCopyAddress(v.ephemeralAddress, `Ephemeral vault #${v.addressIndex}`)}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy address</span></button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-              <ShowMoreFooter shown={vaultsLimit} total={vaultsData.vaults.length} onMore={() => setVaultsLimit((n) => n + 50)} />
-            </>
+            <PaginatedList items={vaultsData.vaults} className="space-y-2.5" renderItem={(v) => {
+              const isSwept = v.status === "swept", isSweeping = sweepAct.isBusy(String(v.addressIndex));
+              const canSweep = v.canSweepOnActiveNetwork ?? (!isSwept && !v.balanceReadFailed);
+              const liveText = v.balanceReadFailed ? "Balance read failed over RPC" : formatVaultLiveBalances(v);
+              return (
+                <li key={`${v.addressIndex}-${v.ephemeralAddress}`} className="cloak-subtle p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{humanizeSlug(v.status, undefined, "")}</StatusPill></div>
+                      <p className="text-[12px] tabular-nums text-sec">{chainDisplayName((v.polledChainId ?? v.destinationChainId) as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className={v.balanceReadFailed ? "text-warn" : "text-ink"}>{liveText}</strong></p>
+                      {!canSweep && !isSwept && v.sweepBlockedReason && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason}</p>}
+                    </div>
+                    {!isSwept && canSend && ownPrivateAddress && (
+                      <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5 shrink-0" disabled={!onlineAllowed || sweepAct.busy || !canSweep} title={v.sweepBlockedReason ?? undefined} onClick={() => handleSweep(v)}>
+                        {isSweeping ? <><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /><span>{activeChainId === 8453 ? "Shielding into PPv2…" : "Sweeping to 0zk…"}</span></> : <><ArrowDownToLine aria-hidden="true" className="h-3.5 w-3.5" /><span>{activeChainId === 8453 ? "Shield into Privacy Pools v2" : "Sweep to my 0zk pool"}</span></>}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sec">
+                    <div className="flex flex-wrap items-center gap-3 min-w-0">
+                      <span>One-time: <code className="font-mono-cloak">{shortShieldedAddress(v.ephemeralAddress)}</code></span>
+                      {v.sweepTxHash && <span className="inline-flex items-center gap-1">Sweep tx: <code className="font-mono-cloak">{shortShieldedAddress(v.sweepTxHash)}</code><CopyButton value={v.sweepTxHash} label="Copy" size="xs" ariaLabel="Copy sweep tx hash" onAnnounce={onAnnounce} announceMsg="Copied sweep transaction hash" /></span>}
+                      {v.activationTxHash && <span className="inline-flex items-center gap-1">Activation: <code className="font-mono-cloak">{shortShieldedAddress(v.activationTxHash)}</code><CopyButton value={v.activationTxHash} label="Copy" size="xs" ariaLabel="Copy activation tx hash" onAnnounce={onAnnounce} announceMsg="Copied activation transaction hash" /></span>}
+                    </div>
+                    <CopyButton value={v.ephemeralAddress} label="Copy address" size="xs" ariaLabel={`Copy ephemeral address for Vault #${v.addressIndex}`} onCopy={() => onCopyAddress(v.ephemeralAddress, `Ephemeral vault #${v.addressIndex}`)} />
+                  </div>
+                </li>
+              );
+            }} />
           )}
       </SectionCard>
 

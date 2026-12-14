@@ -1,33 +1,33 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { formatCountdown } from "../lib/format";
 import { cloakIpc, isTauriRuntime } from "../lib/ipc";
-import { useTauriEvent, useWindowReady } from "../lib/hooks";
+import { useTauriEvent, useWindowKeydown, useWindowReady } from "../lib/hooks";
 import { createHudPromptTracker } from "../lib/stateHelpers";
 
 const getPromptId = (p: { id?: string; promptId?: string }): string => p.id ?? p.promptId ?? "";
 
 /** Shared state machine for fail-closed HUD windows (ID-deduped single-decision latch + Tauri handshake). */
 export function useHudPrompt<P extends { id?: string; promptId?: string }, D>({
-  initialPrompt, samplePrompt, subscribe, fetchActive, resolveIpc, failClosedDecision, windowLabel, onIncoming, onResolvedBrowserPreview,
+  samplePrompt, subscribe, fetchActive, resolveIpc, failClosedDecision, windowLabel, onIncoming, onResolvedBrowserPreview,
 }: {
-  initialPrompt?: P; samplePrompt: P; subscribe: (cb: (p: P) => void) => Promise<() => void>; fetchActive?: () => Promise<P | null>;
+  samplePrompt: P; subscribe: (cb: (p: P) => void) => Promise<() => void>; fetchActive?: () => Promise<P | null>;
   resolveIpc: (p: P, decision: D) => Promise<void>; failClosedDecision: D; windowLabel?: string; onIncoming?: (p: P) => void; onResolvedBrowserPreview?: (decision: D) => void;
 }) {
-  const initPrompt = initialPrompt ?? (isTauriRuntime() ? null : samplePrompt);
-  const [prompt, setPrompt] = useState<P | null>(() => initPrompt);
+  const initPrompt = isTauriRuntime() ? null : samplePrompt;
+  const [prompt, setPrompt] = useState<P | null>(initPrompt);
   const promptRef = useRef<P | null>(initPrompt);
   promptRef.current = prompt;
   const trackerRef = useRef(createHudPromptTracker(initPrompt ? getPromptId(initPrompt) : null));
-  const onIncomingRef = useRef(onIncoming), onResolvedRef = useRef(onResolvedBrowserPreview);
-  onIncomingRef.current = onIncoming; onResolvedRef.current = onResolvedBrowserPreview;
+  const onResolvedRef = useRef(onResolvedBrowserPreview);
+  onResolvedRef.current = onResolvedBrowserPreview;
 
-  const acceptPrompt = useCallback((incoming: P) => {
+  const acceptPrompt = useEffectEvent((incoming: P) => {
     const id = getPromptId(incoming);
     if (!trackerRef.current.accept(id)) return;
     promptRef.current = incoming;
     setPrompt(incoming);
-    onIncomingRef.current?.(incoming);
-  }, []);
+    onIncoming?.(incoming);
+  });
 
   const decide = useCallback(async (decision: D) => {
     const target = promptRef.current;
@@ -54,9 +54,9 @@ export function useHudPrompt<P extends { id?: string; promptId?: string }, D>({
     let active = true;
     void fetchActive().then((cur) => { if (active && cur) acceptPrompt(cur); });
     return () => { active = false; };
-  }, [fetchActive, acceptPrompt]);
+  }, [fetchActive]);
   const failClosed = useCallback(() => { void decide(failClosedDecision); }, [decide, failClosedDecision]);
-  return { prompt, acceptPrompt, decide, failClosed };
+  return { prompt, decide, failClosed };
 }
 
 /** Shared fail-closed floating HUD frame for Tripwire & Permission prompts (Escape + timeout always fail closed). */
@@ -68,16 +68,18 @@ export function FailClosedHudShell({
   icon: ReactNode; title: ReactNode; subtitle: ReactNode; subtitleClass?: string; paddingClass?: string; onFailClosed: () => void; body?: ReactNode; actions: ReactNode;
 }) {
   const totalMs = Math.max(minSeconds, timeoutSeconds) * 1000, [secondsLeft, setSecondsLeft] = useState(() => Math.ceil(totalMs / 1000));
-  useEffect(() => { const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onFailClosed(); } }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [onFailClosed]);
+  const triggerFailClosed = useEffectEvent(onFailClosed);
+  useWindowKeydown((e) => { if (e.key === "Escape") { e.preventDefault(); triggerFailClosed(); } });
   useEffect(() => {
-    const startedAt = performance.now(); setSecondsLeft(Math.ceil(totalMs / 1000));
+    const startedAt = performance.now();
+    setSecondsLeft(Math.ceil(totalMs / 1000));
     const timer = window.setInterval(() => {
       const left = Math.max(0, totalMs - (performance.now() - startedAt)), next = Math.ceil(left / 1000);
       setSecondsLeft((prev) => (prev === next ? prev : next));
-      if (left <= 0) { window.clearInterval(timer); onFailClosed(); }
+      if (left <= 0) { window.clearInterval(timer); triggerFailClosed(); }
     }, 200);
     return () => window.clearInterval(timer);
-  }, [promptKey, totalMs, onFailClosed]);
+  }, [promptKey, totalMs]);
 
   return (
     <div role="alertdialog" aria-label={ariaLabel} className={`flex max-h-[calc(100vh-1rem)] w-full flex-col rounded-[12px] ${paddingClass} select-text bg-card border ${borderClass} shadow-[var(--shadow-float)]`}>

@@ -47,25 +47,27 @@ export const localPillarsForPlatform = (platform: "windows" | "macos" | "linux")
   LOCAL_PILLARS.map((p) => (p.id === "voiceMedia" && platform !== "windows" ? { ...p, label: "Translate", subPages: [{ id: "voice" as LocalPage, label: "Translate" }] } : p));
 export const pillarForLocalPage = (page: LocalPage): LocalPillar => LOCAL_PILLARS.find((p) => p.subPages.some((sub) => sub.id === page))?.id ?? "models";
 
-export const CLOUD_PROVIDER_TABS: ReadonlyArray<{ id: CloudProviderTab; label: string }> = [
-  { id: "wallets", label: "Overview" }, { id: "near", label: "NEAR AI" }, { id: "phala", label: "Phala" }, { id: "boundless", label: "Boundless" },
-  { id: "venice", label: "Venice" }, { id: "surplus", label: "Surplus" },
-  { id: "prime_inference", label: "Prime" }, { id: "openrouter", label: "OpenRouter" }, { id: "engy", label: "Engy" },
-  { id: "deepinfra", label: "DeepInfra" }, { id: "akashml", label: "AkashML" }, { id: "chutes", label: "Chutes" },
-  { id: "orbio", label: "Orbio" }, { id: "opengradient", label: "OpenGradient" }, { id: "zkapi", label: "Anon Inference" },
+type CloudProviderId = Exclude<CloudProviderTab, "wallets">;
+const CLOUD_PROVIDERS: ReadonlyArray<readonly [CloudProviderId, string, string]> = [
+  ["near", "NEAR AI", "https://cloud.near.ai"], ["phala", "Phala", "https://phala.com"],
+  ["boundless", "Boundless", "https://boundless.network"], ["venice", "Venice", "https://venice.ai"],
+  ["surplus", "Surplus", "https://surplusintelligence.ai"], ["prime_inference", "Prime", "https://www.primeintellect.ai"],
+  ["openrouter", "OpenRouter", "https://openrouter.ai"], ["engy", "Engy", "https://engy.ai"],
+  ["deepinfra", "DeepInfra", "https://deepinfra.com"], ["akashml", "AkashML", "https://akashml.com"],
+  ["chutes", "Chutes", "https://chutes.ai"], ["orbio", "Orbio", "https://www.orbio.so"],
+  ["opengradient", "OpenGradient", "https://opengradient.ai"], ["zkapi", "Anon Inference", "https://zkapi.openanonymity.ai"],
 ];
-export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; providers: ReadonlyArray<Exclude<CloudProviderTab, "wallets">> }> = [
+export const CLOUD_PROVIDER_TABS: ReadonlyArray<{ id: CloudProviderTab; label: string }> = [
+  { id: "wallets", label: "Overview" },
+  ...CLOUD_PROVIDERS.map(([id, label]) => ({ id, label })),
+];
+export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; providers: ReadonlyArray<CloudProviderId> }> = [
   { id: "anonymous", label: "Anonymous & Unlinkable", providers: ["zkapi"] },
   { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "orbio"] },
   { id: "zdr", label: "Zero-Retention & Oblivious", providers: ["opengradient", "venice", "surplus"] },
   { id: "direct", label: "Direct & Gateway", providers: ["boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml"] },
 ];
-export const CLOUD_PROVIDER_URLS: Record<Exclude<CloudProviderTab, "wallets">, string> = {
-  zkapi: "https://zkapi.openanonymity.ai", near: "https://cloud.near.ai", phala: "https://phala.com", boundless: "https://boundless.network",
-  venice: "https://venice.ai", surplus: "https://surplusintelligence.ai", chutes: "https://chutes.ai", orbio: "https://www.orbio.so", opengradient: "https://opengradient.ai",
-  prime_inference: "https://www.primeintellect.ai", openrouter: "https://openrouter.ai",
-  engy: "https://engy.ai", deepinfra: "https://deepinfra.com", akashml: "https://akashml.com",
-};
+export const CLOUD_PROVIDER_URLS = Object.fromEntries(CLOUD_PROVIDERS.map(([id, , url]) => [id, url])) as Record<CloudProviderId, string>;
 export const isCloudTabAllowed = (tab: CloudProviderTab, profile: SecurityProfile): boolean =>
   profile !== "localOnly" && (tab === "wallets" || tab === "zkapi" || profile === "privateCloud");
 export const allowedCloudTabsForProfile = (profile: SecurityProfile): CloudProviderTab[] =>
@@ -101,13 +103,21 @@ const SCREEN_ROUTES: Record<string, ScreenDestination> = {
 };
 export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen] } : null);
 
-export function moveTabFocus(event: ReactKeyboardEvent) {
+export function moveRovingFocus(
+  event: ReactKeyboardEvent,
+  role: "tab" | "radio" = "tab",
+  onSelectIndex?: (index: number) => void,
+) {
   const { key, currentTarget } = event;
   if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return;
-  const tabs = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:enabled'));
-  const index = tabs.indexOf(event.target as HTMLButtonElement);
+  const items = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>(`[role="${role}"]:enabled`));
+  const index = items.indexOf(event.target as HTMLButtonElement);
   if (index < 0) return;
   event.preventDefault();
   const delta = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
-  tabs[key === "Home" ? 0 : key === "End" ? tabs.length - 1 : (index + delta + tabs.length) % tabs.length].focus();
+  const nextIndex = key === "Home" ? 0 : key === "End" ? items.length - 1 : (index + delta + items.length) % items.length;
+  items[nextIndex].focus();
+  onSelectIndex?.(nextIndex);
 }
+
+export const moveTabFocus = (event: ReactKeyboardEvent) => moveRovingFocus(event, "tab");

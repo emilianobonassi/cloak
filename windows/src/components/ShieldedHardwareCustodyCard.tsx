@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useId, useState } from "react";
-import { AlertTriangle, CheckCircle2, Copy, Info, Loader2, RefreshCw, ShieldAlert, Usb } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { AlertTriangle, CheckCircle2, Info, Loader2, ShieldAlert, Usb } from "lucide-react";
 import { StatusPill } from "./Controls";
-import { AlertBanner, FormRow, KvList, SectionCard, SubtlePanel } from "./primitives";
+import { AlertBanner, CopyButton, FormRow, KvList, RefreshButton, SectionCard, SubtlePanel, TitledCodeBlock } from "./primitives";
 import type { HardwareDeviceDto, HardwareDevicesResponseDto, HardwareDeriveResultDto } from "../types/shieldedWallet";
-import { formatHardwareModelName, formatHardwareTransport, shortShieldedAddress } from "../lib/shieldedWallet";
+import { formatHardwareModelName, formatHardwareTransport, isNonZeroEvmAddress, shortShieldedAddress } from "../lib/shieldedWallet";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { deviceNoun, secretBackingName, type CloakPlatform } from "../lib/platform";
-import { errText, formatInt } from "../lib/format";
-import { useAsyncAction, useSeqGuard } from "../lib/hooks";
+import { formatInt } from "../lib/format";
+import { useAsyncAction, useGuardedAsync } from "../lib/hooks";
 
 const MonoInput = ({ id, label, value, placeholder, type = "text", onChange }: { id: string; label: string; value: string; placeholder: string; type?: string; onChange: (v: string) => void }) => (
   <FormRow label={label} htmlFor={id}><input id={id} type={type} autoComplete="off" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} className="cloak-input font-mono-cloak w-full" /></FormRow>
@@ -19,43 +19,41 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
   onDerived: (result: HardwareDeriveResultDto) => void; onAnnounce: (msg: string) => void;
 }) {
   const vaultName = secretBackingName(platform), dev = deviceNoun(platform);
-  const [data, setData] = useState<HardwareDevicesResponseDto | null>(null), [loading, setLoading] = useState(false);
+  const [data, setData] = useState<HardwareDevicesResponseDto | null>(null);
   const [accountIndex, setAccountIndex] = useState(0), [selectedId, setSelectedId] = useState("");
   const [form, setForm] = useState({ address: "", sig: "", fw: "", app: "", ack: false });
-  const [scanErr, setScanErr] = useState<string | null>(null), [showMinVer, setShowMinVer] = useState(false);
-  const id = useId(), scanSeq = useSeqGuard();
+  const [showMinVer, setShowMinVer] = useState(false);
+  const id = useId();
 
-  const refreshDevices = useCallback(async (idx: number) => {
-    const seq = scanSeq.next(); setLoading(true); setScanErr(null);
-    try {
-      const resp = await shieldedWalletIpc.hardwareDevices(idx);
-      if (!scanSeq.isCurrent(seq)) return;
-      setData(resp); setSelectedId((prev) => prev && resp.devices.some((d) => d.deviceId === prev && d.versionAllowed) ? prev : (resp.devices.find((d) => d.versionAllowed)?.deviceId ?? ""));
-    } catch (err) { if (scanSeq.isCurrent(seq)) setScanErr(errText(err)); } finally { if (scanSeq.isCurrent(seq)) setLoading(false); }
-  }, [scanSeq]);
-  useEffect(() => { void refreshDevices(accountIndex); }, [accountIndex, refreshDevices]);
+  const scanAct = useGuardedAsync(async (isCurrent, idx: number) => {
+    const resp = await shieldedWalletIpc.hardwareDevices(idx);
+    if (!isCurrent()) return;
+    setData(resp);
+    setSelectedId((prev) => prev && resp.devices.some((d) => d.deviceId === prev && d.versionAllowed) ? prev : (resp.devices.find((d) => d.versionAllowed)?.deviceId ?? ""));
+  });
+  useEffect(() => { void scanAct.run(accountIndex); }, [accountIndex, scanAct.run]);
 
   const sel: HardwareDeviceDto | null = data?.devices.find((d) => d.deviceId === selectedId && d.versionAllowed) ?? null;
   const verifiedSel = Boolean(sel && sel.versionVerified === true);
   const needsFw = Boolean(sel && (!verifiedSel || !sel.firmwareVersion)), needsApp = Boolean(sel && sel.vendor === "ledger" && (!verifiedSel || !sel.appVersion));
   const deriveAct = useAsyncAction(async () => {
     if (!sel) return;
-    setScanErr(null);
+    scanAct.clearError();
     const firmwareVersion = (verifiedSel && sel.firmwareVersion ? sel.firmwareVersion : form.fw).trim(), appVersion = sel.vendor === "ledger" ? (verifiedSel && sel.appVersion ? sel.appVersion : form.app).trim() : null;
     const addr = form.address.trim(), sig = form.sig.trim();
     const checks: Array<[boolean, string]> = [
       [!form.ack, "Acknowledge the hardware-derived software custody disclosure before deriving keys."],
       [!firmwareVersion, "Enter the firmware version shown on your USB hardware wallet screen (e.g. 2.2.4)."],
       [sel.vendor === "ledger" && !appVersion, "Enter the Ledger Ethereum app version shown on your device screen (minimum 1.11.0)."],
-      [!/^0x[0-9a-fA-F]{40}$/.test(addr) || /^0x0{40}$/i.test(addr), "Enter a valid 42-character EIP-55 0x Ethereum address shown on your USB device."],
+      [!isNonZeroEvmAddress(addr), "Enter a valid 42-character EIP-55 0x Ethereum address shown on your USB device."],
       [!/^0x[0-9a-fA-F]{130}$/.test(sig), "Paste a valid 65-byte (0x + 130 hex chars) signature produced by signing the USB challenge."],
     ];
     const failed = checks.find(([bad]) => bad);
     if (failed) throw new Error(failed[1]);
-    const result = await shieldedWalletIpc.hardwareDerive({ vendor: sel.vendor, model: sel.model, transport: sel.transport, firmwareVersion, appVersion, accountIndex, deviceAddress: form.address.trim(), signatureHex: form.sig.trim(), disclosureAcknowledged: form.ack });
+    const result = await shieldedWalletIpc.hardwareDerive({ vendor: sel.vendor, model: sel.model, transport: sel.transport, firmwareVersion, appVersion, accountIndex, deviceAddress: addr, signatureHex: sig, disclosureAcknowledged: form.ack });
     setForm((p) => ({ ...p, sig: "", ack: false }));
     onAnnounce(`Derived Cloak Private Funds wallet from ${formatHardwareModelName(result.custody.model)} and sealed to ${vaultName}`);
-    onDerived(result); void refreshDevices(accountIndex);
+    onDerived(result); void scanAct.run(accountIndex);
   });
 
   const verifiedCount = data?.devices.filter((d) => d.versionAllowed && d.versionVerified === true).length ?? 0, unverifiedCount = data?.devices.filter((d) => d.versionAllowed && d.versionVerified !== true).length ?? 0, blocked = (data?.devices.length ?? 0) - verifiedCount - unverifiedCount, minVer = data?.minimumVersions;
@@ -63,7 +61,7 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
     <SectionCard headingId={`${id}-heading`} title="Hardware-Derived Custody (Ledger & Trezor)" icon={<Usb aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
       badge={<StatusPill tone="amber" icon={<ShieldAlert aria-hidden="true" className="h-3 w-3" />}>USB only</StatusPill>}
       subtitle={<>Derive your private <code className="font-mono-cloak">0zk</code> wallet from a one-time USB signature, stored encrypted in {vaultName}.</>}
-      actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={platform === "linux" || loading || deriveAct.busy} title={platform === "linux" ? "USB scanning is not available on Linux yet — verify device version manually on-screen." : "Scan connected USB Ledger or Trezor devices"} onClick={() => void refreshDevices(accountIndex)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /><span>{platform === "linux" ? "USB Scan (Unavailable on Linux)" : loading ? "Scanning USB…" : "Scan USB"}</span></button>}>
+      actions={<RefreshButton busy={scanAct.busy} disabled={platform === "linux" || deriveAct.busy} label={platform === "linux" ? "USB Scan (Unavailable on Linux)" : "Scan USB"} busyLabel="Scanning USB…" onClick={() => void scanAct.run(accountIndex)} />}>
       <div role="note" className="flex items-start gap-2.5 rounded-[8px] px-3.5 py-3 text-[12.5px] cloak-tone-warn">
         <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
         <div className="space-y-1"><p className="font-semibold text-warn">Hardware-derived software custody (not on-device 0zk signing)</p><p className="text-sec">{data?.disclosureSummary ?? `Your Ledger or Trezor signs a one-time USB message to derive your private 0zk wallet. Derived keys are stored encrypted in ${vaultName} on this ${dev} — spending proofs are NOT signed on the hardware screen.`}</p></div>
@@ -74,7 +72,7 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
         </AlertBanner>
       )}
       {data && !data.engineSupported && data.reason && <AlertBanner tone="neutral" role="status" icon={<Info aria-hidden="true" className="h-3.5 w-3.5" />}><span className="text-sec">{data.reason}</span></AlertBanner>}
-      {(deriveAct.error ?? scanErr) && <AlertBanner tone="err" role="alert"><span>{deriveAct.error ?? scanErr}</span></AlertBanner>}
+      {(deriveAct.error ?? scanAct.error) && <AlertBanner tone="err" role="alert"><span>{deriveAct.error ?? scanAct.error}</span></AlertBanner>}
 
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -109,12 +107,9 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
         <form onSubmit={(e) => { e.preventDefault(); if (!deriveAct.busy) void deriveAct.run(); }} className="space-y-3.5 pt-2 border-t border-hairline" noValidate>
           <div className="grid gap-3 sm:grid-cols-2">
             <FormRow label="Account index" htmlFor={`${id}-account`}><input id={`${id}-account`} type="number" min={0} max={99} disabled={deriveAct.busy} value={accountIndex} onChange={(e) => { const n = Number.parseInt(e.target.value, 10); setAccountIndex(Number.isFinite(n) && n >= 0 ? Math.min(99, n) : 0); }} className="cloak-input w-full tabular-nums" /></FormRow>
-            <FormRow label="Derivation path"><SubtlePanel className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"><code className="font-mono-cloak">{data.derivationPath}</code><button type="button" aria-label="Copy derivation path" className="text-[11.5px] underline cursor-pointer" onClick={() => onCopyText(data.derivationPath, "Derivation path", false)}>Copy</button></SubtlePanel></FormRow>
+            <FormRow label="Derivation path"><SubtlePanel className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"><code className="font-mono-cloak">{data.derivationPath}</code><CopyButton value={data.derivationPath} label="Copy" size="xs" ariaLabel="Copy derivation path" onCopy={() => onCopyText(data.derivationPath, "Derivation path", false)} /></SubtlePanel></FormRow>
           </div>
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2"><span className="text-[12px] font-medium">1. Sign this exact challenge on your USB device</span><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" onClick={() => onCopyText(data.challengeMessage, "Challenge message", false)}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy challenge</span></button></div>
-            <pre className="rounded-[7px] bg-subtle border border-hairline p-3 text-[11.5px] font-mono-cloak whitespace-pre-wrap break-words text-ink select-text">{data.challengeMessage}</pre>
-          </div>
+          <TitledCodeBlock title="1. Sign this exact challenge on your USB device" code={data.challengeMessage} copyLabel="Copy challenge" onAnnounce={onAnnounce} />
           {(needsFw || needsApp) && sel && <SubtlePanel className="grid gap-3 sm:grid-cols-2">{needsFw && <MonoInput id={`${id}-fw`} label={`Firmware version (shown on ${formatHardwareModelName(sel.model)})`} placeholder="e.g. 2.2.4" value={form.fw} onChange={(fw) => setForm((p) => ({ ...p, fw }))} />}{needsApp && <MonoInput id={`${id}-app`} label={`Ledger Ethereum app version (≥ ${data.minimumVersions.ledgerEthereumApp})`} placeholder="e.g. 1.12.0" value={form.app} onChange={(app) => setForm((p) => ({ ...p, app }))} />}</SubtlePanel>}
           <div className="grid gap-3 sm:grid-cols-2">
             <MonoInput id={`${id}-addr`} label="2. Hardware wallet Ethereum address" placeholder="0x…" value={form.address} onChange={(address) => setForm((p) => ({ ...p, address }))} />
@@ -122,7 +117,7 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
           </div>
           <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={form.ack} onChange={(e) => setForm((p) => ({ ...p, ack: e.target.checked }))} /><span>I understand this uses <strong>hardware-derived software custody</strong> (not on-device <code className="font-mono-cloak">0zk</code> signing) and seals derived keys inside {vaultName} on this {dev}.</span></label>
           {(() => {
-            const addrOk = /^0x[0-9a-fA-F]{40}$/.test(form.address.trim()) && !/^0x0{40}$/i.test(form.address.trim());
+            const addrOk = isNonZeroEvmAddress(form.address);
             const sigOk = /^0x[0-9a-fA-F]{130}$/.test(form.sig.trim());
             const fwOk = Boolean(!needsFw || form.fw.trim()), appOk = Boolean(!needsApp || form.app.trim());
             const formReady = Boolean(sel && form.ack && data.engineSupported && sidecarVerified && addrOk && sigOk && fwOk && appOk);

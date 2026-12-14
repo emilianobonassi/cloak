@@ -4,13 +4,11 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type * as T from "../types/cloak";
 import type { ChatLink, ChatMessage, SavedChats } from "./chatHistory";
 import type { CloudRoute } from "./models";
-import { formatCount } from "./format";
-import { isTauriRuntime, onEvent, onSignal, rpc } from "./rpc";
+import { isTauriRuntime, onEvent, onSignal, r0, r1, r2, bind0With, bind1With, rpc } from "./rpc";
 
 export { isTauriRuntime };
-export { SURPLUS_DEFAULT_MODEL } from "./models";
+export { formatCount as plural } from "./format";
 export type TrayScreen = "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline" | "cloud" | "zkapi" | "apps" | "activity" | "permissions" | "privateFunds" | "local-work" | "darkbloom" | "taskmarket" | "regents" | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates";
-export const plural = (count: number, one: string, many: string) => formatCount(count, one, many);
 const RECORDING_EXT = ["m4a", "mp3", "wav", "flac", "aac", "ogg", "opus", "mp4", "mov", "m4v"];
 export const isRecording = (path: string) => RECORDING_EXT.includes(path.split(".").pop()?.toLowerCase() ?? "");
 const firstPicked = (v: string | string[] | null) => (typeof v === "string" ? v : Array.isArray(v) ? (v[0] ?? null) : null);
@@ -29,16 +27,20 @@ export async function pickAttachmentFiles(): Promise<string[]> {
 }
 
 const toSnake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-const r0 = <R>() => 0 as unknown as R;
-const r1 = <A, R>(k: string) => k as unknown as [A, R];
-const r2 = <A, B, R>(a: string, b: string) => [a, b] as unknown as [A, B, R];
 const ev = <P>(name: string) => name as unknown as P;
-const bind0 = <M extends Record<string, unknown>>(spec: M) => Object.fromEntries(Object.keys(spec).map((k) => [k, () => rpc(toSnake(k))])) as { [K in keyof M]: () => Promise<M[K]> };
-const bind1 = <M extends Record<string, [unknown, unknown]>>(spec: M) => Object.fromEntries(Object.entries(spec).map(([k, a]) => [k, (v: unknown) => rpc(toSnake(k), { [a as unknown as string]: v })])) as { [K in keyof M]: (arg: M[K][0]) => Promise<M[K][1]> };
+const bind0 = <M extends Record<string, unknown>>(spec: M) => bind0With(spec, (k) => rpc(toSnake(k)));
+const bind1 = <M extends Record<string, [unknown, unknown]>>(spec: M) => bind1With(spec, (k, a, v) => rpc(toSnake(k), { [a!]: v }));
 const bind1Null = <M extends Record<string, [unknown, unknown]>>(spec: M) => Object.fromEntries(Object.entries(spec).map(([k, a]) => [k, (v?: unknown) => rpc(toSnake(k), { [a as unknown as string]: v ?? null })])) as { [K in keyof M]: (arg?: M[K][0] | null) => Promise<M[K][1]> };
 const bind2 = <M extends Record<string, [unknown, unknown, unknown]>>(spec: M) => Object.fromEntries(Object.entries(spec).map(([k, [a, b]]) => [k, (x: unknown, y: unknown) => rpc(toSnake(k), { [a as unknown as string]: x, [b as unknown as string]: y })])) as { [K in keyof M]: (a: M[K][0], b: M[K][1]) => Promise<M[K][2]> };
 const bindEv = <M extends Record<string, unknown>>(spec: M) => Object.fromEntries(Object.entries(spec).map(([k, e]) => [k, (h: (p: unknown) => void) => onEvent(e as string, h)])) as { [K in keyof M]: (h: (p: M[K]) => void) => Promise<UnlistenFn> };
 const bindSig = <K extends string>(spec: Record<K, string>) => Object.fromEntries(Object.entries(spec).map(([k, e]) => [k, (h: () => void) => onSignal(e as string, h)])) as Record<K, (h: () => void) => Promise<UnlistenFn>>;
+const actionRpc = <TDef = unknown>(cmd: string) => <TRes = TDef>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc(cmd, { action, params });
+const bindOpts = <TReq extends Record<string, unknown>, TRes>(cmd: string, defaults: Record<string, unknown> = {}) =>
+  (opts: TReq = {} as TReq): Promise<TRes> => {
+    const payload: Record<string, unknown> = { ...defaults };
+    for (const [k, v] of Object.entries(opts)) payload[k] = v === undefined ? (k in defaults ? defaults[k] : null) : v;
+    return rpc(cmd, payload);
+  };
 const streamRpc = <TRes, TMsg>(cmd: string, request: unknown, key: string, onMsg: (m: TMsg) => void): Promise<TRes> => {
   if (!isTauriRuntime()) return rpc(cmd, { request });
   const ch = new Channel<TMsg>(); ch.onmessage = onMsg; return rpc(cmd, { request, [key]: ch });
@@ -56,8 +58,10 @@ export const cloakIpc = {
     discoverLocalServers: r0<T.DiscoveredLocalServerDto[]>(), listRagFolders: r0<T.RagFolderDto[]>(), getRagIndexSize: r0<T.RagIndexSize>(), clearRagIndex: r0<T.RagIndexSize>(),
     getProviderCredentialsStatus: r0<T.ProviderCredentialsStatusDto>(), listProviderDefinitions: r0<T.ProviderDefinitionDto[]>(), getProviderPrivacyTaxonomy: r0<T.EvaluatedPrivacyTaxonomyDto>(), testVeniceConnection: r0<T.VeniceConnectionCheckDto>(), listVaultWallets: r0<T.VaultWalletDto[]>(),
     getWalletBalances: r0<T.ChainBalanceSummaryDto>(), listBridgeTransfers: r0<T.BridgeTransferRecordDto[]>(), listGgufCatalog: r0<T.GgufCatalogSnapshotDto>(),
-    getLocalModelsEnhanced: r0<T.LocalModelsEnhancedDto>(), checkLocalModelUpdates: r0<T.ModelUpdateInfoDto[]>(), resolveModelMatrix: r0<T.MachineMatrixResolutionDto>(), openUserModelOverrides: r0<T.UserModelOverridesReportDto>(),
-    listPinnedModelArtifacts: r0<T.PinnedArtifactStoreDto>(),
+    getLocalModelsEnhanced: r0<T.LocalModelsEnhancedDto>(), checkLocalModelUpdates: r0<T.ModelUpdateInfoDto[]>(), openUserModelOverrides: r0<T.UserModelOverridesReportDto>(),
+    listPinnedModelArtifacts: r0<T.PinnedArtifactStoreDto>(), verifyPhala: r0<T.PhalaCheckResultDto>(), getModelShareStatus: r0<T.ModelShareStatusDto>(), listCrossSeedRoots: r0<T.DiscoveredModelRootDto[]>(),
+    getHermesStatus: r0<T.HermesInstallationStatusDto>(), getHermesRemoteMcpStatus: r0<T.HermesRemoteMcpStatusDto>(),
+    fetchAntscanMarketplace: r0<{ status?: string; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings?: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; cachedInputUsdPerMillion?: number | null; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> }>(),
     getPlatformIsolationPosture: r0<T.PlatformIsolationPostureDto>(),
     getKvCacheStatus: r0<T.EncryptedKvCacheStatusDto>(), shredKvCache: r0<{ shreddedCount: number; status: T.EncryptedKvCacheStatusDto }>(), getRewordingModel: r0<T.RewordingModelDto>(), downloadRewordingModel: r0<T.RewordingModelDto>(),
     getManagedLlamaStatus: r0<T.ManagedLlamaStatusDto>(), stopManagedLlama: r0<T.ManagedLlamaStatusDto>(), startedCommands: r0<string[][]>(), readMemory: r0<T.MemoryDto>(),
@@ -92,7 +96,9 @@ export const cloakIpc = {
     inspectLocalGguf: r1<string, T.ModelArtifactDto>("path"), pinModelArtifact: r1<T.ModelArtifactDto, T.PinnedArtifactStoreDto>("artifact"),
     removePinnedModelArtifact: r1<string, T.PinnedArtifactStoreDto>("artifactId"), setActivePinnedModelArtifact: r1<string | null, T.PinnedArtifactStoreDto>("artifactId"),
     exportModelRecipeBundle: r1<string, string>("artifactId"), importModelRecipeBundle: r1<string, T.PinnedArtifactStoreDto>("recipeJson"),
-    buildOwnedDeviceScope: r1<string[], T.OwnedDeviceScopeDto>("selectedDeviceIds"),
+    startOpenRouterPkce: r1<number, T.OpenRouterPkceDto>("callbackPort"), regentsAgent: r1<{ op: "create" | "status"; input: string } | { op: "pair"; input: string; code: string }, T.RegentsReply>("request"),
+    openRegentsUrl: r1<string, void>("url"), openYukonUrl: r1<string, void>("url"),
+    showModelShareInstall: r1<string, void>("installId"), inspectLocalTorrent: r1<string, T.LocalTorrentInspectDto>("input"),
     setKvCachePersistent: r1<boolean, T.EncryptedKvCacheStatusDto>("persistent"), downloadGgufModel: r1<string, T.GgufModelStatusDto>("modelId"),
     downloadUnfilteredAdapter: r1<string, T.UnfilteredAdapterDto>("modelId"), pauseGgufDownload: r1<string, boolean>("modelId"), cancelGgufDownload: r1<string, boolean>("modelId"),
     deleteGgufModel: r1<string, boolean>("modelId"), showGgufModel: r1<string, void>("modelId"), cancelReword: r1<string, void>("rewordId"),
@@ -116,8 +122,14 @@ export const cloakIpc = {
     revokeContextPermission: r1<string, boolean>("grantId"),
     submitCloakFeedback: r1<{ kind: "feedback" | "bug_report" | "screenshot"; message: string; appVersion: string; activeView?: string | null; images: { name: string; base64Data: string; isCurrentScreen?: boolean }[] }, { ok: boolean; id: string; riskLevel: string; attachmentCount: number; secretsRedacted: boolean; message: string }>("input"),
   }),
-  ...bind1Null({ createPhonePairingInvite: r1<string, T.PhonePairingInviteDto>("tailscaleOrigin"), probeSurplusRoute: r1<string, T.SurplusRouteProbeResult>("model"), listUnifiedActivity: r1<string, T.UnifiedActivityEntryDto[]>("sourceFilter") }),
+  ...bind1Null({
+    createPhonePairingInvite: r1<string, T.PhonePairingInviteDto>("tailscaleOrigin"), probeSurplusRoute: r1<string, T.SurplusRouteProbeResult>("model"), listUnifiedActivity: r1<string, T.UnifiedActivityEntryDto[]>("sourceFilter"),
+    verifyNearTee: r1<string, T.NearAttestationResultDto>("model"), stopModelShare: r1<string, { stopped: number }>("id"),
+    unwireHermesPrivacy: r1<string, boolean>("profileName"), auditHermesCloudMigration: r1<string, T.HermesCloudAuditReportDto>("profileName"), revokeHermesRemoteMcpLease: r1<string, number>("leaseId"),
+    wireHermesPrivacy: r1<T.HermesWireOptionsDto, T.HermesWireOutcomeDto>("options"),
+  }),
   ...bind2({
+    installHfModelArtifact: r2<T.ModelArtifactDto, T.ModelFileSpecDto[], T.PinnedArtifactStoreDto>("artifact", "files"),
     setProviderApiKey: r2<string, string | null, T.ProviderCredentialsStatusDto>("providerId", "apiKey"),
     setChatModel: r2<CloudRoute, string, T.AppStateSnapshot>("route", "model"), setAppPinned: r2<string, boolean, void>("appId", "pinned"),
     setAppPaused: r2<string, boolean, void>("appId", "paused"), setAppRules: r2<string, T.AppRulesDto, void>("appId", "rules"),
@@ -147,7 +159,6 @@ export const cloakIpc = {
     onAppsChanged: "cloak://apps-changed", onActivityChanged: "cloak://activity-changed", onTorChanged: "cloak://tor-changed", onCoverLogChanged: "cloak://cover-log-changed",
     onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal",
   }),
-  startOpenRouterPkce: (callbackPort: number): Promise<T.OpenRouterPkceDto> => rpc("start_openrouter_pkce", { callbackPort }),
   probeConnectedApp: (appId?: string | null, toolId?: string | null): Promise<T.DoorConnectionCheck> => rpc("probe_connected_app", { appId: appId ?? null, toolId: toolId ?? null }),
   setDefaultRoute: (route: T.DoorRoute, smartAutoFailover?: boolean): Promise<T.AppStateSnapshot> => rpc("set_default_route", { route, smartAutoFailover }),
   setPinnedAppCloud: (appId: string, cloud: boolean, provider: T.DoorRoute | null): Promise<void> => rpc("set_pinned_app_cloud", { appId, cloud, provider }),
@@ -160,8 +171,6 @@ export const cloakIpc = {
   setChatSaving: (saving: boolean, turnIds?: string[]): Promise<void> => rpc("set_chat_saving", { saving, turnIds: turnIds ?? null }),
   setLocalServer: (baseUrl: string | null, model?: string): Promise<T.AppStateSnapshot> => rpc("set_local_server", { baseUrl, model }),
   searchRag: (query: string, limit?: number): Promise<T.RagHitDto[]> => rpc("search_rag", { query, limit }),
-  verifyNearTee: (model?: string): Promise<T.NearAttestationResultDto> => rpc("verify_near_tee", { model }),
-  verifyPhala: (): Promise<T.PhalaCheckResultDto> => rpc("verify_phala"),
   transcribeVoiceWav: (wavBytes: Uint8Array): Promise<string> => (isTauriRuntime() ? invoke("transcribe_voice_wav", wavBytes) : rpc("transcribe_voice_wav")),
   saveVoiceTranscript: (input: Omit<T.VoiceNoteDto, "created" | "localSummary" | "actionItems" | "modelUsed">): Promise<T.VoiceNoteDto> => rpc("save_voice_transcript", { ...input }),
   exportNearTrace: (chatId: string, model: string, createdMs: number, turns: T.NearTraceTurnInput[]): Promise<T.NearTracesSnapshotDto> => rpc("export_near_trace", { chatId, model, createdMs, turns }),
@@ -176,15 +185,11 @@ export const cloakIpc = {
   promoteInboxItem: (id: string, target: "ai_profile" | "memory" | "library", category?: T.AiProfileCategory, folderId?: string | null): Promise<T.PrivateInboxItem> => rpc("promote_inbox_item", { id, target, category: category ?? null, folderId: folderId ?? null }),
   captureKnowledgeSnapshot: (kind: T.KnowledgeSnapshotKind, label?: string | null): Promise<T.KnowledgeSnapshotMeta> => rpc("capture_knowledge_snapshot", { kind, label: label ?? null }),
   grantContextPermission: (appId: string, scope: T.ContextPermissionScope, duration: T.PermissionDuration, allowedProfileCategories: T.AiProfileCategory[] = [], _appName = "Connected App", allowedOutputFolder: string | null = null, inferenceBudgetMicroUsd: number | null = null): Promise<T.PermissionGrant> => rpc("grant_context_permission", { appId, scope, duration, allowedProfileCategories, allowedOutputFolder, inferenceBudgetMicroUsd }),
-  regentsAgent: (request: { op: "create" | "status"; input: string } | { op: "pair"; input: string; code: string }): Promise<T.RegentsReply> => rpc("regents_agent", { request }),
   regentsWork: (op: string, input = "", requestId?: string): Promise<T.RegentsReply> => rpc("regents_work", { request: requestId ? { op, input, requestId } : { op, input } }),
   regentsCompanion: (): Promise<"unavailable" | "paired" | "unpaired" | "idle"> => rpc("regents_companion"),
-  openRegentsUrl: (url: string): Promise<void> => rpc("open_regents_url", { url }),
   yukonRead: <TRes = unknown>(request: Record<string, unknown>): Promise<TRes> => rpc("yukon_read", { request }),
   yukonPreflightScan: <TRes = unknown>(request: { files?: Array<{ path: string; content: string }>; notes?: string; privateTerms?: string[] }): Promise<TRes> => rpc("yukon_preflight_scan", { request }),
   yukonInspectCheckout: <TRes = unknown>(request: { rootDir: string; arm?: boolean; editablePaths?: string[] }): Promise<TRes> => rpc("yukon_inspect_checkout", { request }),
-  openYukonUrl: (url: string): Promise<void> => rpc("open_yukon_url", { url }),
-  taskmarketAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("taskmarket_action", { action, params }),
   windowReady: (label: string): Promise<void> => rpc<void>("window_ready", { label }, () => undefined).catch(() => {}),
   getActiveTripwirePrompt: (): Promise<T.TripwirePromptEvent | null> => rpc<T.TripwirePromptEvent | null>("get_active_tripwire_prompt", undefined, () => null).catch(() => null),
   hideUtilityWindow: (label: string): Promise<void> => rpc<void>("hide_utility_window", { label }, () => undefined).catch(async () => {
@@ -192,48 +197,28 @@ export const cloakIpc = {
   }),
   inspectHfGgufRepo: (repoRef: string, preferredFile?: string | null): Promise<T.HfRepoInspectionDto> => rpc("inspect_hf_gguf_repo", { repoRef, preferredFile: preferredFile ?? null }),
   searchHfGgufRepos: (query: string, limit = 8): Promise<T.HfSearchResponseDto> => rpc("search_hf_gguf_repos", { query, limit }),
-  installHfModelArtifact: (artifact: T.ModelArtifactDto, files: T.ModelFileSpecDto[]): Promise<T.PinnedArtifactStoreDto> => rpc("install_hf_model_artifact", { artifact, files }),
-  getModelShareStatus: (): Promise<T.ModelShareStatusDto> => rpc("get_model_share_status"),
-  showModelShareInstall: (installId: string): Promise<void> => rpc("show_model_share_install", { installId }),
-  inspectLocalTorrent: (input: string): Promise<T.LocalTorrentInspectDto> => rpc("inspect_local_torrent", { input }),
-  browseOpenFaceCatalog: (opts: { mirrorUrl?: string | null; query?: string; health?: string | null; limit?: number | null; offset?: number | null; maxSizeBytes?: number | null; safeOnly?: boolean; officialOnly?: boolean; viaTor?: boolean; offlineSnapshotOnly?: boolean } = {}): Promise<T.OpenFaceBrowseResponseDto> =>
-    rpc("browse_openface_catalog", { mirrorUrl: opts.mirrorUrl ?? null, query: opts.query ?? "", health: opts.health ?? null, limit: opts.limit ?? 25, offset: opts.offset ?? 0, maxSizeBytes: opts.maxSizeBytes ?? null, safeOnly: Boolean(opts.safeOnly), officialOnly: Boolean(opts.officialOnly), viaTor: Boolean(opts.viaTor), offlineSnapshotOnly: Boolean(opts.offlineSnapshotOnly) }),
-  syncOpenFaceSnapshot: (opts: { mirrorUrl?: string | null; viaTor?: boolean; forceRefresh?: boolean; offlineOnly?: boolean } = {}): Promise<T.OpenFaceSnapshotSyncDto> =>
-    rpc("sync_openface_snapshot", { mirrorUrl: opts.mirrorUrl ?? null, viaTor: Boolean(opts.viaTor), forceRefresh: Boolean(opts.forceRefresh), offlineOnly: Boolean(opts.offlineOnly) }),
-  findOpenFaceSha256: (opts: { sha256: string; includePirateface?: boolean; piratefaceApiBase?: string | null; viaTor?: boolean }): Promise<T.Sha256ProvenanceResponseDto> =>
-    rpc("find_openface_sha256", { sha256: opts.sha256, includePirateface: Boolean(opts.includePirateface), piratefaceApiBase: opts.piratefaceApiBase ?? null, viaTor: Boolean(opts.viaTor) }),
-  getPirateFaceHome: (opts: { apiBase?: string | null; viaTor?: boolean } = {}): Promise<T.PirateFaceHomeDto> =>
-    rpc("get_pirateface_home", { apiBase: opts.apiBase ?? null, viaTor: Boolean(opts.viaTor) }),
-  lookupPirateFaceRepo: (opts: { repoId: string; quant?: string | null; apiBase?: string | null; viaTor?: boolean }): Promise<T.PirateFaceLookupDto> =>
-    rpc("lookup_pirateface_repo", { repoId: opts.repoId, quant: opts.quant ?? null, apiBase: opts.apiBase ?? null, viaTor: Boolean(opts.viaTor) }),
-  startPirateFaceDownload: (opts: { repoId: string; quant?: string | null; includePatterns?: string[]; licenseHint?: string | null; expectedRevision?: string | null; expectedInfohash?: string | null; expectedManifestFingerprint?: string | null; apiBase?: string | null; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
-    rpc("start_pirateface_download", { repoId: opts.repoId, quant: opts.quant ?? null, includePatterns: opts.includePatterns ?? [], licenseHint: opts.licenseHint ?? null, expectedRevision: opts.expectedRevision ?? null, expectedInfohash: opts.expectedInfohash ?? null, expectedManifestFingerprint: opts.expectedManifestFingerprint ?? null, apiBase: opts.apiBase ?? null, useP2p: opts.useP2p, allowDht: opts.allowDht ?? true, viaTor: Boolean(opts.viaTor), explicitP2pConsent: opts.explicitP2pConsent }),
-  startOpenFaceDownload: (opts: { selection: T.OpenFaceSelectionDto; includePatterns?: string[]; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
-    rpc("start_openface_download", { selection: opts.selection, includePatterns: opts.includePatterns ?? [], useP2p: opts.useP2p, allowDht: opts.allowDht ?? true, viaTor: Boolean(opts.viaTor), explicitP2pConsent: opts.explicitP2pConsent }),
-  startModelShareSeed: (opts: { installId: string; uploadCapBps?: number | null; allowDht?: boolean; explicitSeedConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
-    rpc("start_model_share_seed", { installId: opts.installId, uploadCapBps: opts.uploadCapBps ?? null, allowDht: opts.allowDht ?? true, explicitSeedConsent: opts.explicitSeedConsent }),
-  stopModelShare: (id?: string | null): Promise<{ stopped: number }> => rpc("stop_model_share", { id: id ?? null }),
-  exportModelShareHfCache: (opts: { installId: string; hubDir?: string | null; preserveExistingRef?: boolean }): Promise<T.HfCacheExportResultDto> =>
-    rpc("export_model_share_hf_cache", { installId: opts.installId, hubDir: opts.hubDir ?? null, preserveExistingRef: Boolean(opts.preserveExistingRef) }),
-  listCrossSeedRoots: (): Promise<T.DiscoveredModelRootDto[]> => rpc("list_cross_seed_roots"),
-  scanCrossSeedDirs: (opts: { dirs: string[]; minAnchorBytes?: number | null }): Promise<T.CrossSeedScanResultDto> =>
-    rpc("scan_cross_seed_dirs", { dirs: opts.dirs, minAnchorBytes: opts.minAnchorBytes ?? null }),
-  ingestCrossSeedMatch: (opts: { infohashV2: string; matchedFiles: T.CrossSeedMatchedFileDto[] }): Promise<T.CrossSeedIngestResultDto> =>
-    rpc("ingest_cross_seed_match", { infohashV2: opts.infohashV2, matchedFiles: opts.matchedFiles }),
+  browseOpenFaceCatalog: bindOpts<{ mirrorUrl?: string | null; query?: string; health?: string | null; limit?: number | null; offset?: number | null; maxSizeBytes?: number | null; safeOnly?: boolean; officialOnly?: boolean; viaTor?: boolean; offlineSnapshotOnly?: boolean }, T.OpenFaceBrowseResponseDto>("browse_openface_catalog", { mirrorUrl: null, query: "", health: null, limit: 25, offset: 0, maxSizeBytes: null, safeOnly: false, officialOnly: false, viaTor: false, offlineSnapshotOnly: false }),
+  syncOpenFaceSnapshot: bindOpts<{ mirrorUrl?: string | null; viaTor?: boolean; forceRefresh?: boolean; offlineOnly?: boolean }, T.OpenFaceSnapshotSyncDto>("sync_openface_snapshot", { mirrorUrl: null, viaTor: false, forceRefresh: false, offlineOnly: false }),
+  findOpenFaceSha256: bindOpts<{ sha256: string; includePirateface?: boolean; piratefaceApiBase?: string | null; viaTor?: boolean }, T.Sha256ProvenanceResponseDto>("find_openface_sha256", { includePirateface: false, piratefaceApiBase: null, viaTor: false }),
+  getPirateFaceHome: bindOpts<{ apiBase?: string | null; viaTor?: boolean }, T.PirateFaceHomeDto>("get_pirateface_home", { apiBase: null, viaTor: false }),
+  lookupPirateFaceRepo: bindOpts<{ repoId: string; quant?: string | null; apiBase?: string | null; viaTor?: boolean }, T.PirateFaceLookupDto>("lookup_pirateface_repo", { quant: null, apiBase: null, viaTor: false }),
+  startPirateFaceDownload: bindOpts<
+    { repoId: string; quant?: string | null; includePatterns?: string[]; licenseHint?: string | null; expectedRevision?: string | null; expectedInfohash?: string | null; expectedManifestFingerprint?: string | null; apiBase?: string | null; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean },
+    T.LiveModelShareTransferDto
+  >("start_pirateface_download", { quant: null, includePatterns: [], licenseHint: null, expectedRevision: null, expectedInfohash: null, expectedManifestFingerprint: null, apiBase: null, allowDht: true, viaTor: false }),
+  startOpenFaceDownload: bindOpts<{ selection: T.OpenFaceSelectionDto; includePatterns?: string[]; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean }, T.LiveModelShareTransferDto>("start_openface_download", { includePatterns: [], allowDht: true, viaTor: false }),
+  startModelShareSeed: bindOpts<{ installId: string; uploadCapBps?: number | null; allowDht?: boolean; explicitSeedConsent: boolean }, T.LiveModelShareTransferDto>("start_model_share_seed", { uploadCapBps: null, allowDht: true }),
+  exportModelShareHfCache: bindOpts<{ installId: string; hubDir?: string | null; preserveExistingRef?: boolean }, T.HfCacheExportResultDto>("export_model_share_hf_cache", { hubDir: null, preserveExistingRef: false }),
+  scanCrossSeedDirs: bindOpts<{ dirs: string[]; minAnchorBytes?: number | null }, T.CrossSeedScanResultDto>("scan_cross_seed_dirs", { minAnchorBytes: null }),
+  ingestCrossSeedMatch: bindOpts<{ infohashV2: string; matchedFiles: T.CrossSeedMatchedFileDto[] }, T.CrossSeedIngestResultDto>("ingest_cross_seed_match"),
   runLocalModelSmokeCheck: (baseUrl: string, modelId: string, artifactId: string, runJsonFixture = true): Promise<T.EvaluationRunDto> => rpc("run_local_model_smoke_check", { baseUrl, modelId, artifactId, runJsonFixture }),
   runLocalModelExtendedEval: (baseUrl: string, modelId: string, artifactId: string): Promise<T.ExtendedEvalSummaryDto> => rpc("run_local_model_extended_eval", { baseUrl, modelId, artifactId }),
   compareLocalModelProfiles: (prompt: string, baselineArtifactId: string, baselineBaseUrl: string, baselineModelId: string, candidateArtifactId: string, candidateBaseUrl: string, candidateModelId: string): Promise<T.ProfileComparisonReportDto> => rpc("compare_local_model_profiles", { prompt, baselineArtifactId, baselineBaseUrl, baselineModelId, candidateArtifactId, candidateBaseUrl, candidateModelId }),
   checkLocalOfflineReadiness: (workflowName: string, requiresRagFolders = false, requiresOfflineDataset = false): Promise<T.OfflineReadinessReportDto> => rpc("check_local_offline_readiness", { workflowName, requiresRagFolders, requiresOfflineDataset }),
-  getHermesStatus: (): Promise<T.HermesInstallationStatusDto> => rpc("get_hermes_status"),
-  wireHermesPrivacy: (options?: T.HermesWireOptionsDto): Promise<T.HermesWireOutcomeDto> => rpc("wire_hermes_privacy", { options: options ?? null }),
-  unwireHermesPrivacy: (profileName?: string | null): Promise<boolean> => rpc("unwire_hermes_privacy", { profileName: profileName ?? null }),
-  auditHermesCloudMigration: (profileName?: string | null): Promise<T.HermesCloudAuditReportDto> => rpc("audit_hermes_cloud_migration", { profileName: profileName ?? null }),
   exportHermesCloudBundle: (profileName?: string | null, maskPii = true): Promise<T.HermesCloudBundleExportDto> => rpc("export_hermes_cloud_bundle", { profileName: profileName ?? null, maskPii }),
-  getHermesRemoteMcpStatus: (): Promise<T.HermesRemoteMcpStatusDto> => rpc("get_hermes_remote_mcp_status"),
-  createHermesRemoteMcpLease: (opts: { label?: string; ttlMinutes?: number; allowContextRead?: boolean; allowMemory?: boolean; allowWriteDraft?: boolean; allowTaskmarketRead?: boolean; allowTaskmarketPropose?: boolean }): Promise<T.HermesRemoteMcpCreateOutcomeDto> => rpc("create_hermes_remote_mcp_lease", opts),
-  revokeHermesRemoteMcpLease: (leaseId?: string | null): Promise<number> => rpc("revoke_hermes_remote_mcp_lease", { leaseId: leaseId ?? null }),
-  orbioAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("orbio_action", { action, params }),
-  opengradientAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("opengradient_action", { action, params }),
-  secretsBrokerAction: <TRes = T.SecretsBrokerSnapshotDto>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("secrets_broker_action", { action, params }),
-  fetchAntscanMarketplace: (): Promise<{ status?: string; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings?: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; cachedInputUsdPerMillion?: number | null; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> }> => rpc("fetch_antscan_marketplace"),
+  createHermesRemoteMcpLease: bindOpts<{ label?: string; ttlMinutes?: number; allowContextRead?: boolean; allowMemory?: boolean; allowWriteDraft?: boolean; allowTaskmarketRead?: boolean; allowTaskmarketPropose?: boolean }, T.HermesRemoteMcpCreateOutcomeDto>("create_hermes_remote_mcp_lease"),
+  taskmarketAction: actionRpc("taskmarket_action"),
+  orbioAction: actionRpc("orbio_action"),
+  opengradientAction: actionRpc("opengradient_action"),
+  secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
 };

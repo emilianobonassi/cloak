@@ -201,7 +201,6 @@ export interface CompareSideResultDto { label: string; artifactId: string; profi
 export interface ProfileComparisonReportDto { comparisonId: string; comparedAt: string; prompt: string; baseline: CompareSideResultDto; candidate: CompareSideResultDto; localApiFeesUsd: number; costNote: string; referenceRateNote: string | null; baselinePreservedNote: string; }
 export interface OfflineReadinessReportDto { workflowName: string; readyOffline: boolean; items: Array<{ id: string; label: string; ready: boolean; detail: string }>; summary: string; }
 export interface PlatformIsolationPostureDto { platform: string; level: string; mechanism: string; note: string; }
-export interface OwnedDeviceScopeDto { scopeId: string; createdAt: string; executionClassification: string; nonTransitive: boolean; approvedDevices: Array<{ deviceId: string; label: string; platform: string; boxPubKeyB64Url: string }>; }
 export interface MeshPeerConfigDto { id: string; name: string; baseUrl: string; spkiSha256Pin: string; ed25519PubkeyHex: string; hmacSecretHex?: string | null; tailscaleHost?: string | null; enabled: boolean; }
 export interface RewordingModelDto { id: string; name: string; state: "installed" | "notInstalled" | "downloading"; totalBytes: number; downloadedBytes: number; needsMemoryGb: number; fits: boolean; blocked: string | null; canReword: boolean; }
 export type RewordOutcomeDto = { outcome: "reworded"; texts: string[] } | { outcome: "stopped"; reason: "tooLong" | "timedOut" | "refused" | "cancelled" | "stopped"; title: string; detail: string };
@@ -297,7 +296,7 @@ export interface TaskmarketRichTaskSummaryDto {
   id: string; referenceCode: string | null; title: string; descriptionPreview: string; chainId: number | null; category: string | null; tags: string[];
   rewardMicroUsd: number; netRewardMicroUsd: number; netRewardUnknown?: boolean; estimatedWorkerUsdBonus: number; estimatedWorkerDreamsBonus?: number; hasSponsoredRewards: boolean; mode: string | null; status: string | null; phase: string | null; claimedBy?: string | null;
   submissionCount: number; pitchCount: number; auctionBidCount: number; expiryRemainingSecs: number | null;
-  eligibility: { eligible: boolean; reasons: string[] }; briefSafety: { flagged: boolean; riskLevel: string; reasons: string[] };
+  eligibility: { eligible: boolean; reasons: string[] }; briefSafety: TaskmarketSafetyFlag;
   settlement: { requester: string | null; requesterDisplayName: string | null; reviewWindowSecs: number | null; maxRevisions: number | null; releaseAllowed: boolean | null; escrowTxHash: string | null; webUrl: string; evaluator?: string | null; reviewDeadline?: string | null; decisionDeadline?: string | null };
 }
 export interface TaskmarketRichTaskDetailDto extends TaskmarketRichTaskSummaryDto { description: string; feedback: string | null; checks: Array<Record<string, unknown>>; metricDescription: string | null; metricTarget: string | null; pendingActions: string[]; raw: unknown; }
@@ -336,7 +335,7 @@ export interface TaskmarketCleanRoomAliasEntryDto { original: string; alias: str
 export interface TaskmarketCleanRoomAbstractResultDto { cleanRoomId: string; abstractedBrief: string; abstractedFiles: Array<{ fileName: string; content: string }>; aliasCount: number; replacementsApplied: number; strippedCommentCount: number; aliasPreview: TaskmarketCleanRoomAliasEntryDto[]; residualDisclosureScan: { passed: boolean; secretCount: number; piiCount: number; findings: string[] }; honestBoundaryNote: string; }
 export interface TaskmarketStagedDiffManifestDto { sessionId: string; manifestSha256: string; changes: Array<{ relativePath: string; kind: string; baselineSha256?: string | null; stagedSha256?: string | null; previewDiff: string }>; }
 export interface TaskmarketStagedApplyOutcomeDto { appliedPaths: string[]; deletedPaths: string[]; manifestSha256: string; }
-export interface TaskmarketCleanRoomDeabstractResultDto { cleanRoomId: string; files: Array<{ fileName: string; targetRelativePath: string; deabstractedContent: string; replacementsRestored: number; safety: { flagged: boolean; riskLevel: string; reasons: string[] } }>; totalRestored: number; safetyRiskLevel: string; safetyReasons: string[]; stagedSessionId?: string | null; stagedDiffManifest?: TaskmarketStagedDiffManifestDto | null; untrustedDataWarning: string; }
+export interface TaskmarketCleanRoomDeabstractResultDto { cleanRoomId: string; files: Array<{ fileName: string; targetRelativePath: string; deabstractedContent: string; replacementsRestored: number; safety: TaskmarketSafetyFlag }>; totalRestored: number; safetyRiskLevel: string; safetyReasons: string[]; stagedSessionId?: string | null; stagedDiffManifest?: TaskmarketStagedDiffManifestDto | null; untrustedDataWarning: string; }
 export interface TaskmarketHoldoutSuiteSummaryDto { suiteId: string; draftId?: string | null; taskId?: string | null; checkCount: number; passThresholdPct: number; createdAt: string; }
 export interface TaskmarketHoldoutEvalReportDto { suiteId: string; passedCount: number; failedCount: number; unsupportedCount: number; totalCount: number; earnedWeight: number; totalWeight: number; scorePct: number; thresholdPct: number; passed: boolean; executionBoundary: string; results: Array<{ id: string; label: string; fileName?: string | null; status: "passed" | "failed" | "unsupported"; weight: number; detail: string }>; }
 export interface TaskmarketQuarantinedReportDto { taskId: string; submissionId: string; verificationLevel: string; commitmentVerified: boolean; allChecksPassed: boolean; allHashesMatched: boolean; safetyRiskLevel: string; safetyReasons: string[]; untrustedDataWarning: string; files: Array<{ fileName: string; actualSha256: string; sizeBytes: number; hashMatched: boolean; checkReport?: { passed: boolean; hasUnsupported?: boolean; results: Array<{ check?: string; status: string; detail?: string }> }; previewText?: string | null; previewTruncated: boolean }>; holdoutReport?: TaskmarketHoldoutEvalReportDto | null; }
@@ -346,13 +345,16 @@ export interface TaskmarketLoraCandidateDto { category: string; acceptedCount: n
 export interface TaskmarketLoraFlywheelPrepDto { category: string; baseModelId: string; dataset: { rowCount: number; datasetSha256: string; outputPath?: string | null; mlxLoraCommand: string }; ramPlan: { fits: boolean; evictResidentChatFirst: boolean; recommendedRank: number; recommendedMaxSeqLen: number; summary: string; mlxCommand: string }; appleSiliconHost: boolean; honestNote: string; }
 export interface TaskmarketDeadEndDto { id: string; scope: string; title: string; attemptedApproach: string; failureSymptom: string; avoidanceRule: string; tags: string[]; harnessId?: string | null; modelId?: string | null; createdAt: string; }
 export interface TaskmarketScoutAlertDto { alertId: string; taskId: string; title: string; category?: string | null; netRewardMicroUsd: number; eligible: boolean; safetyRiskLevel: string; scoutLabel: string; scoutReason: string; estimatedFit?: string | null; verifiedLocally: boolean; dismissed: boolean; createdAt: string; }
+type TaskmarketVerificationLevel = "localBytesChecked" | "apiManifestMatched" | "chainCommitmentVerified";
+type TaskmarketSafetyFlag = { flagged: boolean; riskLevel: string; reasons: string[] };
+type TaskmarketNetworkPolicy = { securityProfile: SecurityProfile; requireTor: boolean; torSocksPort: number | null; torSocksUnixPath?: string | null; computePolicy: "localOnly" | "privateCloudAllowed" };
 export interface TaskmarketSnapshotDto {
-  config: { enabled: boolean; paused: boolean; workerPaused?: boolean; agentRequesterEnabled?: boolean; maxAgentProposedEscrowMicroUsd?: number; workerMarginCapBps?: number; disclosureReviewRule?: string | null; defaultAgentHarness?: string | null; adapter: "directApi" | "bundledCli"; baseUrl: string; chainId: number; securityProfile: SecurityProfile; requireTor: boolean; torSocksPort: number | null; torSocksUnixPath?: string | null; requireBiometricOnFinancialOps: boolean; computePolicy: "localOnly" | "privateCloudAllowed"; wallet: { walletAddress: string | null; singleAuthoritativeComputer: boolean; dedicatedTaskmarketWallet: boolean }; grant: { allowedCategories?: string[]; rollingFeeAllowanceMicroUsd: number; feeSpentMicroUsd?: number; expiresAt: string | null; maxActiveCommitments: number; autoPublishArtifacts?: boolean }; withdrawalPins: Record<string, { chainId: number; pinnedAddress: string }>; bundledCliPath: string | null; bundledCliWalletDir: string | null };
-  networkGate: { allowed: boolean; securityProfile: SecurityProfile; requireTor: boolean; torSocksPort: number | null; torSocksUnixPath?: string | null; computePolicy: "localOnly" | "privateCloudAllowed"; reason: string | null };
+  config: TaskmarketNetworkPolicy & { enabled: boolean; paused: boolean; workerPaused?: boolean; agentRequesterEnabled?: boolean; maxAgentProposedEscrowMicroUsd?: number; workerMarginCapBps?: number; disclosureReviewRule?: string | null; defaultAgentHarness?: string | null; adapter: "directApi" | "bundledCli"; baseUrl: string; chainId: number; requireBiometricOnFinancialOps: boolean; wallet: { walletAddress: string | null; singleAuthoritativeComputer: boolean; dedicatedTaskmarketWallet: boolean }; grant: { allowedCategories?: string[]; rollingFeeAllowanceMicroUsd: number; feeSpentMicroUsd?: number; expiresAt: string | null; maxActiveCommitments: number; autoPublishArtifacts?: boolean }; withdrawalPins: Record<string, { chainId: number; pinnedAddress: string }>; bundledCliPath: string | null; bundledCliWalletDir: string | null };
+  networkGate: TaskmarketNetworkPolicy & { allowed: boolean; reason: string | null };
   capabilities: Record<"browse" | "prepare" | "claim" | "submit" | "fund" | "accept" | "reject" | "release" | "stake" | "paidBid" | "withdraw", TaskmarketActionPolicy> & { xmtpEnabled: boolean };
   walletStatus?: { configured: boolean; walletAddress: string | null; keyStoredInVault: boolean; secretBacking: string; secretBackingOsManaged?: boolean };
   operations: TaskmarketOperationDto[];
-  artifacts: Array<{ artifactId: string; taskId: string; fileName: string; mimeType: string; role: string; sizeBytes: number; frozenSha256: string; frozenKeccak256?: string; checkReport: { passed: boolean; hasUnsupported: boolean; results: Array<{ check: string; status: "passed" | "failed" | "unsupported"; detail: string }>; checkedAt: string }; leakScan?: { passed: boolean; secretCount: number; piiCount: number; binaryUnscanned?: boolean; privateTermHits?: string[]; corpusOverlapHits?: TaskmarketCorpusOverlapHitDto[]; advisoryDisclaimer?: string; findings: string[] }; metadataScrubbed?: TaskmarketMetadataScrubReportDto | null; verificationLevel: "localBytesChecked" | "apiManifestMatched" | "chainCommitmentVerified"; uploadedKey?: string | null; uploadedAt?: string | null; createdAt: string }>;
+  artifacts: Array<{ artifactId: string; taskId: string; fileName: string; mimeType: string; role: string; sizeBytes: number; frozenSha256: string; frozenKeccak256?: string; checkReport: { passed: boolean; hasUnsupported: boolean; results: Array<{ check: string; status: "passed" | "failed" | "unsupported"; detail: string }>; checkedAt: string }; leakScan?: { passed: boolean; secretCount: number; piiCount: number; binaryUnscanned?: boolean; privateTermHits?: string[]; corpusOverlapHits?: TaskmarketCorpusOverlapHitDto[]; advisoryDisclaimer?: string; findings: string[] }; metadataScrubbed?: TaskmarketMetadataScrubReportDto | null; verificationLevel: TaskmarketVerificationLevel; uploadedKey?: string | null; uploadedAt?: string | null; createdAt: string }>;
   events: Array<{ id: string; kind: string; taskId: string | null; address: string | null; chainId: number | null; createdAt: string | null; payload: unknown }>;
   queuedNotificationIds: string[]; spendSnapshot: SpendSnapshot; lastSpendPersistenceError: string | null;
   modelLeaderboard: Array<{ harnessId?: string | null; modelId: string; adapterId: string | null; category: string; attempts: number; accepted: number; acceptRatePct: number; avgRating?: number; totalNetProfitMicroUsd: number; netUsdPerHour: number }>;
@@ -412,31 +414,18 @@ export function resolveAppRouteStatus(app: Pick<ConnectedAppDto, "localOnly" | "
 export const routeRewords = (route: DoorRoute) => route === "zkapi" || route === "venice" || route === "tempo" || route === "surplus" || route === "opengradient_verified" || route === "phala";
 export const enforcesPromptRewriting = (profile: SecurityProfile) => profile === "anonCloud";
 export function secretsBrokerRemoteAccess(state: Pick<AppStateSnapshot, "securityProfile" | "offlineSessionEnforced">): { allowed: boolean; blockedReason: string | null } {
-  if (state.offlineSessionEnforced) {
-    return { allowed: false, blockedReason: "Remote SSH tunnels are paused while Offline Session is enabled." };
-  }
-  if (state.securityProfile === "localOnly") {
-    return { allowed: false, blockedReason: "Remote SSH tunnels pause in Local-only mode." };
-  }
-  if (state.securityProfile !== "privateCloud") {
-    return { allowed: false, blockedReason: "Remote SSH tunnels require Cloud allowed in Settings → General." };
-  }
+  if (state.offlineSessionEnforced) return { allowed: false, blockedReason: "Remote SSH tunnels are paused while Offline Session is enabled." };
+  if (state.securityProfile === "localOnly") return { allowed: false, blockedReason: "Remote SSH tunnels pause in Local-only mode." };
+  if (state.securityProfile !== "privateCloud") return { allowed: false, blockedReason: "Remote SSH tunnels require Cloud allowed in Settings → General." };
   return { allowed: true, blockedReason: null };
 }
 export function normalizeHostLabelCommit(raw: string, current: string): { next: string | null; resetValue: string } {
-  const trimmed = raw.trim();
-  const fallback = current.trim() || "devbox";
-  if (!trimmed) return { next: null, resetValue: fallback };
-  return { next: trimmed !== current ? trimmed : null, resetValue: trimmed };
+  const trimmed = raw.trim(), fallback = current.trim() || "devbox";
+  return !trimmed ? { next: null, resetValue: fallback } : { next: trimmed !== current ? trimmed : null, resetValue: trimmed };
 }
 export function phalaReceiptBadge(phala: PhalaReceiptSummary | null | undefined): { label: string; title: string } | null {
-  if (!phala) return null;
-  const commit = phala.repoCommit.trim().slice(0, 7);
-  if (!commit) return null;
-  return {
-    label: `Phala ACI · ${commit}`,
-    title: `Verified Phala gateway attestation (${phala.appId}) and signed receipt ${phala.receiptId}.`,
-  };
+  const commit = phala?.repoCommit.trim().slice(0, 7);
+  return phala && commit ? { label: `Phala ACI · ${commit}`, title: `Verified Phala gateway attestation (${phala.appId}) and signed receipt ${phala.receiptId}.` } : null;
 }
 
 const DIGITS = /^\d+$/;
@@ -532,10 +521,13 @@ export interface SecretsBrokerSnapshotDto {
   secretsSocketPath: string; agentSocketPath: string; baseDir: string; upstreamAgentPath: string; agentInstructionsSnippet: string; statusMessage?: string | null;
 }
 
-export interface OpenFaceSelectionDto {
-  id: string; mirrorUrl: string; repoType: string; repoId: string; revision: string; subset: string;
-  partIndex: number; partTotal: number; infohashV1: string; infohashV2: string;
-  manifestSha256: string; signedPayloadSha256: string;
+type RepoRevision = { repoId: string; revision: string };
+type InfohashPair = { infohashV1: string; infohashV2: string };
+type OrgTrustMeta = { isOfficialOrg?: boolean; typosquatOf?: string | null };
+type CodeCautionMeta = { pickleWarningFiles: string[]; hasPythonCode?: boolean; pythonWarningFiles?: string[] };
+export interface OpenFaceSelectionDto extends RepoRevision, InfohashPair {
+  id: string; mirrorUrl: string; repoType: string; subset: string;
+  partIndex: number; partTotal: number; manifestSha256: string; signedPayloadSha256: string;
   archiveOnly: boolean; trustPolicyVersion: string;
 }
 export interface LiveModelShareTransferDto {
@@ -544,8 +536,7 @@ export interface LiveModelShareTransferDto {
   infohashV1: string; infohashV2: string | null; phase: string;
   downloadedBytes: number; uploadedBytes: number; totalBytes: number;
   livePeers: number; downloadSpeedBps: number; uploadSpeedBps: number; uploadCapBps: number | null;
-  error: string | null; updatedAt: string;
-  includePatterns?: string[];
+  error: string | null; updatedAt: string; includePatterns?: string[];
 }
 export interface CommittedShareInstallDto {
   installId: string; artifactId: string; groupId: string; repoId?: string | null; licenseSpdx?: string | null; totalBytes: number; runtimeViewDir: string;
@@ -563,16 +554,14 @@ export interface ModelShareStatusDto {
   seedBlocks?: Record<string, string>;
   fsProbe?: { probed: boolean; supportsSparseFiles: boolean; supportsHardLinks: boolean; warning?: string | null } | null;
 }
-export interface OpenFaceAuditedItemDto {
+export interface OpenFaceAuditedItemDto extends RepoRevision, InfohashPair, OrgTrustMeta, CodeCautionMeta {
   selection: OpenFaceSelectionDto; downloadIssue: string | null;
   files: { path: string; size: number; sha256: string; url: string }[];
-  repoId: string; repoType: string; revision: string; upstreamUrl: string; license: string | null;
-  totalSizeBytes: number; fileCount: number; formats: string[]; infohashV1: string; infohashV2: string; magnetUri: string;
-  seederCount: number; trackerSeeders: number; trackerLeechers: number; health: string; hasTorrentBlob: boolean;
-  locallyVerifiedWitnesses: number; validSignatureCount: number; trustBadge: string; pickleWarningFiles: string[];
-  hasPythonCode?: boolean; pythonWarningFiles?: string[]; verifiedWitnessLabels?: string[];
-  isOfficialOrg?: boolean; typosquatOf?: string | null;
-  seedingEligible: boolean; seedingDenialReason: string | null; summary: string; torrentUrl: string;
+  repoType: string; upstreamUrl: string; license: string | null; totalSizeBytes: number; fileCount: number;
+  formats: string[]; magnetUri: string; seederCount: number; trackerSeeders: number; trackerLeechers: number;
+  health: string; hasTorrentBlob: boolean; locallyVerifiedWitnesses: number; validSignatureCount: number;
+  trustBadge: string; verifiedWitnessLabels?: string[]; seedingEligible: boolean; seedingDenialReason: string | null;
+  summary: string; torrentUrl: string;
 }
 export interface OpenFaceBrowseResponseDto {
   mirrorUrl: string; total: number; items: OpenFaceAuditedItemDto[]; note: string;
@@ -580,76 +569,53 @@ export interface OpenFaceBrowseResponseDto {
   stats?: { total_repos: number; verified_repos: number; endangered_count: number; active_swarm_seeders: number; active_swarm_leechers: number } | null;
 }
 export interface OpenFaceSnapshotSyncDto {
-  fromCache: boolean; notModified: boolean; staleFallback: boolean;
-  sourceUrl: string; viaTor: boolean; cachePath: string; fetchedAt: string;
-  totalEntries: number; verifiedEntries: number; rejectedEntries: number;
+  fromCache: boolean; notModified: boolean; staleFallback: boolean; sourceUrl: string; viaTor: boolean;
+  cachePath: string; fetchedAt: string; totalEntries: number; verifiedEntries: number; rejectedEntries: number;
 }
-export interface OpenFaceSha256HitDto {
-  source: string; repoId: string; repoType: string; revision: string; filePath: string;
-  sizeBytes: number; sha256: string; infohashV1: string; infohashV2: string;
+export interface OpenFaceSha256HitDto extends RepoRevision, InfohashPair {
+  source: string; repoType: string; filePath: string; sizeBytes: number; sha256: string;
   license: string | null; locallyVerifiedWitnesses: number;
 }
-export interface PirateFaceSha256HitDto {
-  sha256: string; repoId: string; path: string; revision: string | null; infohash: string | null;
-}
+export interface PirateFaceSha256HitDto { sha256: string; repoId: string; path: string; revision: string | null; infohash: string | null; }
 export interface Sha256ProvenanceResponseDto {
-  openfaceHits: OpenFaceSha256HitDto[];
-  piratefaceHits: PirateFaceSha256HitDto[];
-  piratefaceStatus?: "skipped" | "ok" | "unavailable" | "policyDenied" | string;
-  piratefaceError?: string | null;
+  openfaceHits: OpenFaceSha256HitDto[]; piratefaceHits: PirateFaceSha256HitDto[];
+  piratefaceStatus?: "skipped" | "ok" | "unavailable" | "policyDenied" | string; piratefaceError?: string | null;
 }
-export interface PirateFaceSpotlightDto {
+export interface PirateFaceSpotlightDto extends OrgTrustMeta {
   repoId: string; infohash: string; magnet: string; license: string | null;
   seeders: number; targetSeeders: number; progressPct: number; sizeBytes: number;
   seedingEligible: boolean; openfaceWitnessVerified: boolean;
-  isOfficialOrg?: boolean; typosquatOf?: string | null;
 }
 export interface PirateFaceNeedsSeederDto { repoId: string; requestCount: number; }
-export interface PirateFaceMakerDto {
-  repoId: string; author: string; name: string; license: string | null;
-  paramLabel: string; sizeBytes: number; sizeLabel: string; format: string; revision: string;
-  seeders: number; leechers: number; trackerSeeders: number; dhtSeeders: number;
-  hfBacked: boolean; openfaceWitnessVerified: boolean;
-  isOfficialOrg?: boolean; typosquatOf?: string | null;
-}
 export interface PirateFaceHomeDto {
-  apiBase: string; viaTor: boolean;
-  spotlights: PirateFaceSpotlightDto[]; needsSeeders: PirateFaceNeedsSeederDto[]; makers: PirateFaceMakerDto[];
-  note: string;
+  apiBase: string; viaTor: boolean; spotlights: PirateFaceSpotlightDto[]; needsSeeders: PirateFaceNeedsSeederDto[]; note: string;
 }
-export interface PirateFaceLookupDto {
-  apiBase: string; repoId: string; revision: string; source: string; status: string;
-  license: string | null; seeders: number; leechers: number; infohash: string; magnet: string;
-  torrentUrl: string | null; hfBacked: boolean; activeQuant: string | null;
+export interface PirateFaceLookupDto extends RepoRevision, OrgTrustMeta, CodeCautionMeta {
+  apiBase: string; source: string; status: string; license: string | null; seeders: number; leechers: number;
+  infohash: string; magnet: string; torrentUrl: string | null; hfBacked: boolean; activeQuant: string | null;
   files: { path: string; sha256: string }[];
   quants: { quantId: string; label: string; revision: string; fileCount: number; weightFiles: string[]; pickleWarningFiles: string[]; hasPythonCode: boolean }[];
-  pickleWarningFiles: string[]; hasPythonCode: boolean; pythonWarningFiles: string[];
-  seedingEligible: boolean; openfaceWitnessVerified: boolean;
-  isOfficialOrg?: boolean; typosquatOf?: string | null;
+  hasPythonCode: boolean; pythonWarningFiles: string[]; seedingEligible: boolean; openfaceWitnessVerified: boolean;
   manifestFingerprint?: string | null; note: string;
 }
-export interface HfCacheExportResultDto {
+export interface HfCacheExportResultDto extends RepoRevision {
   hubDir: string; repoCacheDir: string; blobsDir: string; snapshotPath: string;
-  repoId: string; revision: string; filesWritten: number; totalBytes: number;
-  cowClones: number; atomicCopies: number; refUpdated: boolean;
+  filesWritten: number; totalBytes: number; cowClones: number; atomicCopies: number; refUpdated: boolean;
 }
 export interface DiscoveredModelRootDto { label: string; path: string; }
 export interface CrossSeedMatchedFileDto { manifestPath: string; localPath: string; sizeBytes: number; sha256: string; }
-export interface CrossSeedRepoMatchDto {
-  repoId: string; repoType: string; revision: string; infohashV1: string; infohashV2: string;
-  license: string | null; isOfficialOrg: boolean; typosquatOf?: string | null;
-  seedingEligible: boolean; seedingDenialReason: string | null;
-  fullMatch: boolean; alreadyInstalled: boolean;
+export interface CrossSeedRepoMatchDto extends RepoRevision, InfohashPair, OrgTrustMeta {
+  repoType: string; license: string | null; isOfficialOrg: boolean; seedingEligible: boolean;
+  seedingDenialReason: string | null; fullMatch: boolean; alreadyInstalled: boolean;
   matchedFiles: CrossSeedMatchedFileDto[]; matchedBytes: number; totalFiles: number; totalBytes: number;
 }
 export interface CrossSeedScanResultDto {
-  matches: CrossSeedRepoMatchDto[];
+  matches: CrossSeedRepoMatchDto[]; scannedDirs: string[];
   stats: { filesVisited: number; sizeCandidates: number; filesHashed: number; cacheHits: number; bytesHashed: number; matchedRepos: number; fullRepos: number; matchedBytes: number };
-  scannedDirs: string[];
 }
-export interface CrossSeedIngestResultDto {
-  installId: string; repoId: string; revision: string; infohashV1: string;
-  filesIngested: number; totalBytes: number; cowClones: number; atomicCopies: number; seedingEligible: boolean;
+export interface CrossSeedIngestResultDto extends RepoRevision {
+  installId: string; infohashV1: string; filesIngested: number; totalBytes: number;
+  cowClones: number; atomicCopies: number; seedingEligible: boolean;
 }
 export interface LocalTorrentInspectDto {
   kind: "torrent" | "magnet";

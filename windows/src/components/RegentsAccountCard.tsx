@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ArrowUpRight, Globe, Laptop, QrCode, RefreshCw, ShieldCheck, Smartphone, Unlink } from "lucide-react";
-import { Modal, StatusPill } from "./Controls";
-import { CopyableField, CopyButton, QrCodeSvg, SectionCard, ShowMoreFooter, SubtlePanel, useQuoteCountdown } from "./primitives";
-import { errText, formatCountdown, shortMiddle } from "../lib/format";
-import { useKeyedAsync, usePolling } from "../lib/hooks";
+import { StatusPill } from "./Controls";
+import { CopyableField, ItemRow, PaginatedList, QrPairingModal, RefreshButton, SectionCard, StatusNote, SubtlePanel, useQuoteCountdown } from "./primitives";
+import { errText, shortMiddle } from "../lib/format";
+import { useKeyedAsync, usePolling, useSeqGuard } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { isRegentsAccountAllowed } from "../lib/regentsGuard";
 import type { PendingDeviceLinkDto, RegentsAccountStatusDto, SecurityProfile } from "../types/cloak";
@@ -21,42 +21,39 @@ const DeviceIcon = ({ platform }: { platform: string }) => {
 export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = false, onOpenConnections, onAnnounce }: { securityProfile: SecurityProfile; offlineSessionEnforced?: boolean; onOpenConnections?: () => void; onAnnounce: (msg: string) => void }) {
   const [status, setStatus] = useState<RegentsAccountStatusDto | null>(null), [sheetOpen, setSheetOpen] = useState(false);
   const [pending, setPending] = useState<PendingDeviceLinkDto | null>(null), [sheetError, setSheetError] = useState<string | null>(null);
-  const [devicesLimit, setDevicesLimit] = useState(50), [walletsLimit, setWalletsLimit] = useState(50);
-  const act = useKeyedAsync(), pollingRef = useRef(false), linkSeqRef = useRef(0);
+  const act = useKeyedAsync(), linkSeq = useSeqGuard();
 
   const loadStatus = useCallback(async () => { try { setStatus(await cloakIpc.getRegentsAccountState()); } catch { /* keep last */ } }, []);
-  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeqRef.current += 1; setSheetOpen(false); setPending(null); setSheetError(null); } }, [securityProfile, offlineSessionEnforced, loadStatus]);
+  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); } }, [securityProfile, offlineSessionEnforced, loadStatus, linkSeq]);
 
   const allowed = isRegentsAccountAllowed(securityProfile, status?.allowedInCurrentProfile, offlineSessionEnforced);
-  const { secondsLeft, expired: isExpired } = useQuoteCountdown(sheetOpen ? pending?.expiresAtUnix : null);
+  const { expired: isExpired } = useQuoteCountdown(sheetOpen ? pending?.expiresAtUnix : null);
   usePolling(Boolean(allowed && sheetOpen && pending && !isExpired), pending ? Math.max(2000, Math.min(5000, pending.pollIntervalSeconds * 1000)) : 2000, async () => {
-    if (pollingRef.current) return;
-    const seq = linkSeqRef.current;
-    pollingRef.current = true;
+    const seq = linkSeq.next();
     try {
       const res = await cloakIpc.pollRegentsDeviceLink();
-      if (linkSeqRef.current !== seq) return;
+      if (!linkSeq.isCurrent(seq)) return;
       setStatus(res.status);
-      if (res.poll.state === "approved") { linkSeqRef.current += 1; setPending(null); setSheetOpen(false); setSheetError(null); onAnnounce("Regents Account connected."); }
+      if (res.poll.state === "approved") { linkSeq.invalidate(); setPending(null); setSheetOpen(false); setSheetError(null); onAnnounce("Regents Account connected."); }
       else if (POLL_FAIL[res.poll.state]) { setPending(null); setSheetError(POLL_FAIL[res.poll.state]); }
     } catch (err) {
-      if (linkSeqRef.current !== seq) return;
+      if (!linkSeq.isCurrent(seq)) return;
       const msg = errText(err); if (msg.toLowerCase().includes("expired")) { setPending(null); setSheetError(msg); }
-    } finally { pollingRef.current = false; }
+    }
   });
 
   const startLink = () => {
-    const seq = ++linkSeqRef.current;
+    const seq = linkSeq.next();
     void act.run("start", async () => {
       setSheetError(null);
       try {
         const next = await cloakIpc.startRegentsDeviceLink();
-        if (linkSeqRef.current !== seq) { void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); return; }
+        if (!linkSeq.isCurrent(seq)) { void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); return; }
         setPending(next);
-      } catch (err) { if (linkSeqRef.current === seq) { setPending(null); setSheetError(errText(err)); } }
+      } catch (err) { if (linkSeq.isCurrent(seq)) { setPending(null); setSheetError(errText(err)); } }
     });
   };
-  const closeSheet = () => { linkSeqRef.current += 1; setSheetOpen(false); setPending(null); setSheetError(null); void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); };
+  const closeSheet = () => { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); };
   const runCard = (kind: "refresh" | "disconnect", fn: () => Promise<RegentsAccountStatusDto>, msg: string) => void act.run(kind, async () => { setStatus(await fn()); onAnnounce(msg); });
   const account = status?.connected ? status.account : null;
 
@@ -66,67 +63,64 @@ export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = f
         subtitle="Link your Regents Account across web and Regents Mobile to discover paired devices and view linked wallet addresses. Local AI, Library, Anonymous Cloud, and local wallets never require an account."
         actions={status?.connected ? <StatusPill tone={allowed ? "green" : "amber"} icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{allowed ? "Connected" : "Paused in this mode"}</StatusPill> : <span className="text-[12px] text-muted">Not connected</span>}>
         {!allowed && (
-          <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px] text-sec">
-            <span className="min-w-0 flex-1">{status?.profileNotice ?? "Switch Allowed connections to Cloud allowed to link a Regents Account. Zero background requests occur in this mode."}</span>
-            {onOpenConnections && <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]" onClick={onOpenConnections}>Open Connections</button>}
-          </SubtlePanel>
+          <ItemRow
+            primary={<span className="text-[12px] font-normal text-sec">{status?.profileNotice ?? "Switch Allowed connections to Cloud allowed to link a Regents Account. Zero background requests occur in this mode."}</span>}
+            actions={onOpenConnections && <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]" onClick={onOpenConnections}>Open Connections</button>}
+          />
         )}
         {account ? (
           <div className="space-y-3 pt-1">
-            <SubtlePanel className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <p className="truncate text-[13.5px] font-semibold" title={account.handle ? `@${account.handle}` : (account.displayName ?? "Regents Account")}>{account.handle ? `@${account.handle}` : (account.displayName ?? "Regents Account")}</p>
-                <p className="truncate text-[11.5px] text-muted" title={`Account ID: ${account.privyUserId}`}>Linked Regents Account</p>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!allowed || act.isBusy("refresh") || act.isBusy("disconnect")} onClick={() => runCard("refresh", () => cloakIpc.refreshRegentsAccount(), "Refreshed Regents Account summary.")}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${act.isBusy("refresh") ? "animate-spin" : ""}`} />Refresh</button>
+            <ItemRow
+              className="cloak-subtle px-3.5 py-2.5"
+              primary={<span className="text-[13.5px] font-semibold">{account.handle ? `@${account.handle}` : (account.displayName ?? "Regents Account")}</span>}
+              secondary={<span title={`Account ID: ${account.privyUserId}`}>Linked Regents Account</span>}
+              actions={<>
+                <RefreshButton busy={act.isBusy("refresh")} disabled={!allowed || act.isBusy("disconnect")} onClick={() => runCard("refresh", () => cloakIpc.refreshRegentsAccount(), "Refreshed Regents Account summary.")} />
                 <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={act.isBusy("disconnect")} onClick={() => runCard("disconnect", () => cloakIpc.disconnectRegentsAccount(), "Regents Account disconnected and local token removed.")}><Unlink aria-hidden="true" className="h-3.5 w-3.5" />{act.isBusy("disconnect") ? "Disconnecting…" : "Disconnect"}</button>
-              </div>
-            </SubtlePanel>
+              </>}
+            />
             {account.linkedDevices.length > 0 && (
               <div className="space-y-1.5">
                 <p className="text-[12px] font-medium text-sec">Paired devices</p>
-                <ul className="space-y-1">{account.linkedDevices.slice(0, devicesLimit).map((d) => <li key={d.deviceId} className="flex items-center justify-between gap-2 rounded-[6px] bg-subtle border border-hairline px-3 py-1.5 text-[12.5px]"><span className="inline-flex min-w-0 items-center gap-2 truncate"><DeviceIcon platform={d.platform} /><span className="truncate font-medium" title={d.label}>{d.label}</span></span><span className="shrink-0 text-[11.5px] capitalize text-muted">{d.platform}</span></li>)}</ul>
-                <ShowMoreFooter shown={devicesLimit} total={account.linkedDevices.length} onMore={() => setDevicesLimit((n) => n + 50)} />
+                <PaginatedList items={account.linkedDevices} className="space-y-1" renderItem={(d) => (
+                  <li key={d.deviceId}><ItemRow className="cloak-subtle px-3 py-1.5" primary={<span className="inline-flex items-center gap-2"><DeviceIcon platform={d.platform} />{d.label}</span>} actions={<span className="text-[11.5px] capitalize text-muted">{d.platform}</span>} /></li>
+                )} />
               </div>
             )}
             {account.linkedWallets.length > 0 && (
               <div className="space-y-1.5">
                 <p className="text-[12px] font-medium text-sec">Linked wallets (read-only)</p>
-                <div className="space-y-1">{account.linkedWallets.slice(0, walletsLimit).map((w) => <CopyableField key={`${w.chainType}-${w.address}`} label={`${w.chainType} · Read-only`} value={w.address} display={shortMiddle(w.address, 10, 8)} onAnnounce={onAnnounce} />)}</div>
-                <ShowMoreFooter shown={walletsLimit} total={account.linkedWallets.length} onMore={() => setWalletsLimit((n) => n + 50)} />
+                <PaginatedList items={account.linkedWallets} as="div" className="space-y-1" renderItem={(w) => <CopyableField key={`${w.chainType}-${w.address}`} label={`${w.chainType} · Read-only`} value={w.address} display={shortMiddle(w.address, 10, 8)} onAnnounce={onAnnounce} />} />
               </div>
             )}
             <p className="text-[11.5px] text-muted">Your Regents Account stays strictly separate from Cloak Private Funds, Anonymous Cloud, and Local Library keys.</p>
           </div>
         ) : (
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <span className="text-[12px] text-muted">Scan with Regents Mobile or approve in your browser.</span>
-            <button type="button" className="cloak-btn-secondary inline-flex shrink-0 items-center gap-1.5" disabled={!allowed} onClick={() => { setSheetOpen(true); startLink(); }}><QrCode aria-hidden="true" className="h-3.5 w-3.5" />Link Regents Account…</button>
-          </div>
+          <ItemRow className="p-0 pt-1" primary={<span className="font-normal text-[12px] text-muted">Scan with Regents Mobile or approve in your browser.</span>}
+            actions={<button type="button" className="cloak-btn-secondary inline-flex shrink-0 items-center gap-1.5" disabled={!allowed} onClick={() => { setSheetOpen(true); startLink(); }}><QrCode aria-hidden="true" className="h-3.5 w-3.5" />Link Regents Account…</button>} />
         )}
-        {act.error && <p role="alert" className="text-[12px] text-err">{act.error}</p>}
+        <StatusNote error={act.error} />
       </SectionCard>
 
-      <Modal open={sheetOpen} title="Link Regents Account" onClose={closeSheet} maxWidth="max-w-md">
-        <div className="space-y-4">
-          <p className="text-[12.5px] leading-relaxed text-sec">Scan this QR code in Regents Mobile, or open the link in your browser to sign in. Each code is single-use and bound to this device.</p>
-          {act.isBusy("start") ? <SubtlePanel className="flex h-[220px] flex-col items-center justify-center gap-2 rounded-[10px]"><RefreshCw aria-hidden="true" className="h-5 w-5 animate-spin" /><span className="text-[12.5px] text-sec">Creating pairing code…</span></SubtlePanel>
-            : pending && !isExpired ? (
-              <div className="flex flex-col items-center gap-3.5">
-                <QrCodeSvg value={pending.qrUrl} size={188} ariaLabel="QR code to link your Regents Account" />
-                <div className="flex flex-wrap items-center justify-center gap-2"><span className="font-mono-cloak break-all rounded-[6px] bg-subtle border border-strong px-3 py-1 text-[16px] font-semibold tracking-[0.12em]">{pending.shortCode}</span><CopyButton value={pending.shortCode} label="Copy" onAnnounce={onAnnounce} announceMsg="Copied pairing code" /></div>
-                <div className="flex items-center gap-2 text-[12px] text-sec"><span>Waiting for approval</span><span aria-hidden="true">·</span><span className="tabular-nums font-medium">Expires in {formatCountdown(secondsLeft)}</span></div>
-              </div>
-            ) : <SubtlePanel className="p-4 text-center space-y-2.5"><p className="text-[12.5px] text-sec">{sheetError ?? "This pairing code expired."}</p><button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={startLink}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />Generate New Code</button></SubtlePanel>}
-          {sheetError && pending && !isExpired && <p role="alert" className="text-center text-[12px] text-err">{sheetError}</p>}
-          <p className="text-[11.5px] leading-relaxed text-muted">Includes your Regents identity, paired devices, and read-only wallet addresses. Cloak never shares Private Funds, Anonymous Cloud, or Library keys.</p>
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button type="button" className="cloak-btn-secondary" onClick={closeSheet} data-autofocus>Cancel</button>
-            {pending && !isExpired && <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={() => void cloakIpc.openRegentsDeviceLinkBrowser().catch((err) => setSheetError(errText(err)))}>Open in Browser<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></button>}
+      <QrPairingModal open={sheetOpen} title="Link Regents Account" subtitle="Scan this QR code in Regents Mobile, or open the link in your browser to sign in. Each code is single-use and bound to this device."
+        qrValue={act.isBusy("start") || !pending ? "" : pending.qrUrl} qrAriaLabel="QR code to link your Regents Account" expiresAtUnix={sheetOpen && pending ? pending.expiresAtUnix : null}
+        copyValue={pending && !isExpired ? pending.shortCode : undefined} copyLabel="Copy code" onRegenerate={startLink} regenerating={act.isBusy("start")} onClose={closeSheet} onAnnounce={onAnnounce}>
+        {act.isBusy("start") ? (
+          <SubtlePanel className="flex h-[180px] flex-col items-center justify-center gap-2 rounded-[10px]"><RefreshCw aria-hidden="true" className="h-5 w-5 animate-spin" /><span className="text-[12.5px] text-sec">Creating pairing code…</span></SubtlePanel>
+        ) : pending && !isExpired ? (
+          <div className="space-y-2">
+            <div className="font-mono-cloak break-all inline-block rounded-[6px] bg-subtle border border-strong px-3 py-1 text-[16px] font-semibold tracking-[0.12em]">{pending.shortCode}</div>
+            <div><button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={() => void cloakIpc.openRegentsDeviceLinkBrowser().catch((err) => setSheetError(errText(err)))}>Open in Browser<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></button></div>
           </div>
-        </div>
-      </Modal>
+        ) : !pending && (
+          <SubtlePanel className="p-4 space-y-2.5">
+            <p className="text-[12.5px] text-sec">{sheetError ?? "This pairing code expired."}</p>
+            <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={startLink}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />Generate New Code</button>
+          </SubtlePanel>
+        )}
+        <StatusNote error={pending && !isExpired ? sheetError : null} />
+        <p className="text-[11.5px] leading-relaxed text-muted">Includes your Regents identity, paired devices, and read-only wallet addresses. Cloak never shares Private Funds, Anonymous Cloud, or Library keys.</p>
+      </QrPairingModal>
     </>
   );
 }

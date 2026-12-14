@@ -166,7 +166,7 @@ const redact = (v: string | null, show: boolean, empty = "") => (show ? v ?? emp
 export const buildActivityCsv = (entries: ShieldedActivityEntryDto[], includeUnredacted = false): string =>
   `${["timestamp,kind,symbol,amount_units,decimals,fee_units,status,block_number,counterparty,tx_hash,memo", ...entries.map((e) => [e.timestamp, e.kind, e.symbol, e.amountUnits, String(e.decimals), e.feeUnits ?? "", e.status, e.blockNumber !== null ? String(e.blockNumber) : "", redact(e.counterparty, includeUnredacted), redact(e.txHash, includeUnredacted), redact(e.memo, includeUnredacted)].map(neutralizeCsvCell).join(","))].join("\n")}\n`;
 export const buildActivityReceiptJson = (entries: ShieldedActivityEntryDto[], includeUnredacted = false): string =>
-  JSON.stringify({ schema: "regents-cloak.shielded-wallet-receipt.v1", redacted: !includeUnredacted, exportedAt: new Date().toISOString(), entries: includeUnredacted ? entries : entries.map((e) => ({ ...e, counterparty: e.counterparty ? "[REDACTED]" : null, txHash: e.txHash ? "[REDACTED]" : null, memo: e.memo ? "[REDACTED]" : null })) }, null, 2);
+  JSON.stringify({ schema: "regents-cloak.shielded-wallet-receipt.v1", redacted: !includeUnredacted, exportedAt: new Date().toISOString(), entries: includeUnredacted ? entries : entries.map((e) => ({ ...e, counterparty: redact(e.counterparty, false, null as unknown as string) || null, txHash: redact(e.txHash, false, null as unknown as string) || null, memo: redact(e.memo, false, null as unknown as string) || null })) }, null, 2);
 
 export const formatBpsPercent = (bps: number) => `${(bps / 100).toFixed(2)}%`;
 const RAIL_LABELS: Record<ShieldedBridgeRail, string> = { cow: "CoW Protocol", across: "Across", cctp: "CCTP", direct: "Direct Pool" };
@@ -181,10 +181,20 @@ export const evaluatePhase3SwapHints = (p: { sellAmountDecimal: string; sellSymb
 export const isQuoteExpired = (expiresAtUnix: number, nowUnix = Math.floor(Date.now() / 1000)) => nowUnix >= expiresAtUnix;
 const HW_MODELS: Record<string, string> = { nano_s: "Ledger Nano S (EOL)", nano_s_plus: "Ledger Nano S Plus", nano_x: "Ledger Nano X", stax: "Ledger Stax", flex: "Ledger Flex", trezor_one: "Trezor Model One", trezor_model_t: "Trezor Model T", trezor_safe_3: "Trezor Safe 3", trezor_safe_5: "Trezor Safe 5" };
 const HW_TRANSPORTS: Record<string, string> = { usb_hid: "USB HID", bluetooth: "Bluetooth (blocked)", network: "Network (blocked)", nfc: "NFC (blocked)" };
-const AI_TARGETS: Record<string, string> = { zkapiEth: "zkAPI (Ethereum ETH)", zkapi_eth: "zkAPI (Ethereum ETH)", veniceBaseUsdc: "Venice (Base USDC)", venice_base_usdc: "Venice (Base USDC)", surplusBaseUsdc: "Surplus (Base USDC)", surplus_base_usdc: "Surplus (Base USDC)", openGradientBaseOpg: "OpenGradient (Base $OPG)", open_gradient_base_opg: "OpenGradient (Base $OPG)", boundlessTempoUsdce: "Boundless (Tempo USDC.e)", boundless_tempo_usdce: "Boundless (Tempo USDC.e)", darkbloom_payout: "Darkbloom Payout", "darkbloom payout": "Darkbloom Payout" };
+const AI_TARGETS: Record<string, string> = { zkapieth: "zkAPI (Ethereum ETH)", venicebaseusdc: "Venice (Base USDC)", surplusbaseusdc: "Surplus (Base USDC)", opengradientbaseopg: "OpenGradient (Base $OPG)", boundlesstempousdce: "Boundless (Tempo USDC.e)", darkbloompayout: "Darkbloom Payout" };
 export const formatHardwareModelName = (m: string) => HW_MODELS[m.trim().toLowerCase()] ?? m;
 export const formatHardwareTransport = (t: string) => HW_TRANSPORTS[t.trim().toLowerCase()] ?? t;
-export const formatAiTargetLabel = (t: string) => AI_TARGETS[t] ?? t;
+export const formatAiTargetLabel = (t: string) => AI_TARGETS[t.replace(/[\s_]+/g, "").toLowerCase()] ?? t;
+export const isValidEvmAddress = (raw: string): boolean => /^0x[0-9a-fA-F]{40}$/.test(raw.trim());
+export const isNonZeroEvmAddress = (raw: string): boolean => isValidEvmAddress(raw) && !/^0x0{40}$/i.test(raw.trim());
+export function classifySettlementStatus(status: string | null | undefined): { kind: "reverted" | "pending" | "confirmed"; tone: "red" | "amber" | "green" } {
+  const s = (status ?? "").toLowerCase();
+  return s.includes("revert") || s.includes("fail") ? { kind: "reverted", tone: "red" }
+    : s.includes("in_flight") || s.includes("pending") || s.includes("screening") ? { kind: "pending", tone: "amber" }
+    : { kind: "confirmed", tone: "green" };
+}
+export const formatVaultLiveBalances = (v: { liveUsdcDecimal: string; liveEthDecimal: string; liveWethDecimal?: string | null }): string =>
+  [`${v.liveUsdcDecimal} USDC`, `${v.liveEthDecimal} ETH`, ...(v.liveWethDecimal && Number(v.liveWethDecimal) > 0 ? [`${v.liveWethDecimal} WETH`] : [])].join(" · ");
 
 export function isSweepDestinationAllowed0zk(destination: string, ownPrivateAddress: string): { allowed: boolean; reason: string | null } {
   const dest = destination.trim(), own = ownPrivateAddress.trim();

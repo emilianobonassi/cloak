@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Bell, CheckCircle2, Cpu, FileCheck2, FileDown, FileSearch, FunctionSquare, LoaderCircle, RefreshCw, ShieldCheck, Signature, TriangleAlert, XCircle } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Bell, CheckCircle2, Cpu, FileCheck2, FileDown, FileSearch, FunctionSquare, LoaderCircle, ShieldCheck, Signature } from "lucide-react";
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatDateTime, shortMiddle } from "../lib/format";
-import { useKeyedAsync, useTauriEvent } from "../lib/hooks";
+import { useGuardedAsync, useKeyedAsync, useTauriEvent } from "../lib/hooks";
 import { SECURITY_PROFILE_META, formatRelativeTime, phalaReceiptBadge, type CloudReceipt, type ExpiryCareDto, type ExpiryScheduleStatus, type ExpiryTrust, type ProofFreshness, type RegentsAccountStatusDto, type SignatureStatus, type TrustProofsSnapshotDto, type VerifyReceiptBundleResultDto } from "../types/cloak";
-import { Disclosure, Modal, StatusPill } from "./Controls";
-import { CopyButton, KvList, SectionCard, SubtlePanel } from "./primitives";
+import { Modal, StatusPill } from "./Controls";
+import { CopyButton, ItemRow, KvList, RefreshButton, SectionCard, StatusNote, SubtlePanel, TechDetailsDisclosure, TitledCodeBlock } from "./primitives";
 import { OutsideLink } from "./Feedback";
 
 type Tone = "green" | "amber" | "red" | "neutral";
@@ -16,7 +16,7 @@ const SIG_PILL: Record<SignatureStatus, [string, Tone]> = { signed: ["Signed", "
 const EXP_PILL: Record<ExpiryScheduleStatus, [string, Tone]> = { scheduled: ["Alerts scheduled", "green"], cleared: ["No alerts due", "neutral"], refused: ["Alerts off", "amber"], failed: ["Alert check failed", "amber"], unverified: ["Unchecked", "neutral"] };
 const REMINDER_LABEL: Record<ExpiryCareDto["reminders"][number]["tag"], string> = { "10d": "10 days before", "7d": "7 days before", "5d": "5 days before", "2d": "2 days before", "1d": "24 hours before" };
 const RECEIPT_SIG: Record<string, [string, Tone]> = { provider_tee: ["Model signed", "green"], gateway: ["Gateway signed", "green"], unverified: ["Unsigned", "amber"] };
-const TONE_COLOR: Record<Tone, string> = { green: "text-ok", red: "text-err", amber: "text-warn", neutral: "text-sec" };
+const VERIFY_FALLBACK: Record<string, [Tone, string]> = { altered: ["red", "changed after it was saved."], unsupported: ["amber", "comes from a newer version of Cloak."], tooLarge: ["red", "is too large to be a Cloak receipt."] };
 
 const FORMAL_CHECKS: Array<[string, string, "Mac app" | "Both apps" | "Shared core" | "Shared engine", string]> = [
   ["Chat mode", "ModeIsolation.tla", "Mac app", "A chat keeps the mode it started in, and files shared with a local chat never go to the cloud."],
@@ -42,9 +42,14 @@ const FORMAL_CHECKS: Array<[string, string, "Mac app" | "Both apps" | "Shared co
 ];
 
 const fmtAt = (iso: string) => formatDateTime(iso, { dateStyle: "medium", timeStyle: "short" });
-const NoteLine = ({ note }: { note: Note | null }) => { const Icon = note?.tone === "green" ? CheckCircle2 : note?.tone === "red" ? XCircle : TriangleAlert; return <p role="status" className={`flex min-h-9 items-start gap-1.5 text-[12px] leading-[18px] ${note ? TONE_COLOR[note.tone] : "text-sec"}`}>{note && <>{note.tone !== "neutral" && <Icon aria-hidden="true" className="mt-[2px] h-3.5 w-3.5 shrink-0" />}<span className="min-w-0 [overflow-wrap:anywhere]" title={note.text}>{note.text}</span></>}</p>; };
-const ActionBtn = ({ busy, disabled = false, primary = false, icon, label, busyLabel, onClick }: { busy: boolean; disabled?: boolean; primary?: boolean; icon?: ReactNode; label: string; busyLabel: string; onClick: () => void }) => <button type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={busy || disabled} onClick={onClick}>{busy ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : icon}{busy ? busyLabel : label}</button>;
-const ReminderList = ({ items, prefix = "" }: { items: ExpiryCareDto["reminders"]; prefix?: string }) => !items.length ? null : <ul className="space-y-1 pt-0.5">{items.map((r) => <li key={`${prefix}${r.tag}`} className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] bg-subtle border border-hairline px-2.5 py-1.5 text-[11.5px]"><span className="font-medium">{REMINDER_LABEL[r.tag]} · {r.title}</span><span className="tabular-nums text-sec">{fmtAt(r.fireAt)}</span></li>)}</ul>;
+const ToneBadge = ({ tone, label, pillGreen = false, icon, title }: { tone: Tone; label: string; pillGreen?: boolean; icon?: ReactNode; title?: string }) =>
+  tone === "amber" || tone === "red" || (pillGreen && tone === "green") ? <StatusPill tone={tone} icon={icon} title={title}>{label}</StatusPill> : <span className={`text-[11.5px] ${tone === "green" ? "text-ok font-medium" : "text-muted"}`}>{label}</span>;
+const SlotNote = ({ note }: { note: Note | null }) => !note ? null : note.tone === "neutral" ? <p role="status" className="text-[12px] text-sec [overflow-wrap:anywhere]">{note.text}</p> : <StatusNote notice={note.tone === "green" ? note.text : null} error={note.tone !== "green" ? note.text : null} />;
+const ActionBtn = ({ busy, disabled = false, primary = false, icon, label, busyLabel, onClick }: { busy: boolean; disabled?: boolean; primary?: boolean; icon?: ReactNode; label: string; busyLabel: string; onClick: () => void }) =>
+  <button type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={busy || disabled} onClick={onClick}>{busy ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : icon}{busy ? busyLabel : label}</button>;
+const ProofSection = ({ title, Icon, actions, children }: { title: string; Icon: typeof Cpu; actions?: ReactNode; children: ReactNode }) =>
+  <SectionCard title={title} icon={<Icon aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5" actions={actions}>{children}</SectionCard>;
+const ReminderList = ({ items, prefix = "" }: { items: ExpiryCareDto["reminders"]; prefix?: string }) => !items.length ? null : <ul className="space-y-1 pt-0.5">{items.map((r) => <li key={`${prefix}${r.tag}`}><ItemRow className="cloak-subtle px-2.5 py-1.5" primary={`${REMINDER_LABEL[r.tag]} · ${r.title}`} actions={<span className="text-[11.5px] tabular-nums text-sec">{fmtAt(r.fireAt)}</span>} /></li>)}</ul>;
 const expiryState = (e: ExpiryTrust, title: string): [string, Tone, string] => e.state === "off" ? ["Off", "neutral", `${title} doesn't use zkAPI.`] : e.state === "notRunning" ? ["VM stopped", "neutral", "Start the Sealed VM to read your deposit."] : e.state === "noDeposit" ? ["No deposit", "neutral", "You have no zkAPI deposit right now."] : e.state === "deposit" ? ["Active", "neutral", `Your deposit expires ${fmtAt(e.expiresAt)}.`] : ["Unreadable", "amber", e.reason];
 const verifyNote = (r: VerifyReceiptBundleResultDto): Note => {
   if (r.outcome === "intact") {
@@ -52,24 +57,20 @@ const verifyNote = (r: VerifyReceiptBundleResultDto): Note => {
     return { tone: signed ? "green" : "amber", text: `${r.fileName}: ${honesty} ${plural(r.entryCount, "receipt", "receipts")} from Cloak ${r.release}, checksum ${r.bundleSha256.slice(0, 12)}…${r.usageSummary ? ` · Usage: ${r.usageSummary}` : ""}` };
   }
   if (r.honestySummary) return { tone: r.outcome === "unsupported" ? "amber" : "red", text: `${r.fileName}: ${r.honestySummary}` };
-  return r.outcome === "altered" ? { tone: "red", text: `${r.fileName} changed after it was saved.` }
-    : r.outcome === "unsupported" ? { tone: "amber", text: `${r.fileName} comes from a newer version of Cloak.` }
-    : r.outcome === "tooLarge" ? { tone: "red", text: `${r.fileName} is too large to be a Cloak receipt.` }
-    : { tone: "red", text: `${r.fileName} isn't a Cloak receipt, or Cloak couldn't open it.` };
+  const [tone, suffix] = VERIFY_FALLBACK[r.outcome] ?? ["red", "isn't a Cloak receipt, or Cloak couldn't open it."];
+  return { tone, text: `${r.fileName} ${suffix}` };
 };
 const receiptUsage = (u: CloudReceipt["usage"]) => !u ? null : u.diemCreditsMicroUSD && u.diemCreditsMicroUSD > 0 ? `${(u.diemCreditsMicroUSD / 1_000_000).toFixed(4)} DIEM` : u.usdCreditsMicroUSD && u.usdCreditsMicroUSD > 0 ? `$${(u.usdCreditsMicroUSD / 1_000_000).toFixed(4)} credits` : u.computeValueMicroUSD && u.computeValueMicroUSD > 0 ? `$${(u.computeValueMicroUSD / 1_000_000).toFixed(4)}` : null;
 
 export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { platform?: string; onClose: () => void; onAnnounce?: (msg: string) => void }) {
   const isLinux = platform === "linux", [snapshot, setSnapshot] = useState<TrustProofsSnapshotDto | null>(null), [account, setAccount] = useState<RegentsAccountStatusDto | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null), [openDisc, setOpenDisc] = useState({ cmds: false, checks: false }), [notes, setNotes] = useState<Partial<Record<"hw" | "exp" | "rcpt", Note | null>>>({});
-  const act = useKeyedAsync(), refreshSeqRef = useRef(0);
-
-  const refresh = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    try { const [next, acc] = await Promise.all([cloakIpc.getTrustProofsSnapshot(), cloakIpc.getRegentsAccountState().catch(() => null)]); if (refreshSeqRef.current !== seq) return; setSnapshot(next); setAccount(acc); setLoadError(null); } catch (err) { if (refreshSeqRef.current === seq) setLoadError(errText(err)); }
-  }, []);
-  useEffect(() => { void refresh(); }, [refresh]);
-  useTauriEvent(cloakIpc.onTorChanged, () => { void refresh(); });
+  const [notes, setNotes] = useState<Partial<Record<"hw" | "exp" | "rcpt", Note | null>>>({}), act = useKeyedAsync();
+  const loader = useGuardedAsync(async (isCurrent) => {
+    const [next, acc] = await Promise.all([cloakIpc.getTrustProofsSnapshot(), cloakIpc.getRegentsAccountState().catch(() => null)]);
+    if (isCurrent()) { setSnapshot(next); setAccount(acc); }
+  });
+  useEffect(() => { void loader.run(); }, [loader.run]);
+  useTauriEvent(cloakIpc.onTorChanged, () => { void loader.run(); });
 
   const runSlot = (key: string, slot: "hw" | "exp" | "rcpt" | null, fn: () => Promise<void>) => void act.run(key, async () => {
     if (slot) setNotes((p) => ({ ...p, [slot]: null }));
@@ -77,97 +78,80 @@ export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { p
   });
   const hashRow = (label: string, val: string | null | undefined, what: string, hide = false) => ({
     label, value: val ? shortMiddle(val, 12, 10) : <span className="text-muted">Unavailable</span>, mono: Boolean(val), show: !hide || Boolean(val),
-    actions: val && <CopyButton value={val} ariaLabel={`Copy ${what}`} onAnnounce={onAnnounce} announceMsg={`Copied ${what}`} className="cloak-btn-secondary px-2 py-0.5 text-[11px]" />,
+    actions: val && <CopyButton value={val} size="sm" ariaLabel={`Copy ${what}`} onAnnounce={onAnnounce} announceMsg={`Copied ${what}`} />,
   });
+  const wrapModal = (children: ReactNode) => <Modal open title="Trust & Proofs" subtitle="Proof of what Cloak runs and sends." onClose={onClose} maxWidth="max-w-2xl" footer={<div className="flex justify-end"><button type="button" className="cloak-btn-primary" onClick={onClose}>Done</button></div>}>{children}</Modal>;
 
-  return (
-    <Modal open title="Trust & Proofs" subtitle="Proof of what Cloak runs and sends." onClose={onClose} maxWidth="max-w-2xl">
-      {snapshot ? (() => {
-        const title = SECURITY_PROFILE_META[snapshot.profile].title, hw = snapshot.hardware, rel = snapshot.release, care = snapshot.expiryCare;
-        const offlineBlocked = Boolean(hw.offlineSessionEnforced);
-        const torStopped = hw.nearTor && !hw.torRunning, check = hw.check, hwHint: Note | null = offlineBlocked ? { tone: "neutral", text: "Offline Session is active. Hardware checks are paused." } : !hw.helperInstalled ? { tone: "neutral", text: HELPER_MISSING } : torStopped ? { tone: "neutral", text: "Start Tor to check NEAR's hardware through Tor." } : null;
-        const [sigLabel, sigTone] = SIG_PILL[rel.signature.status], [expPill, expTone, expText] = expiryState(snapshot.expiry, title), [schedLabel, schedTone] = EXP_PILL[care.status], hidden = snapshot.receipts.length - RECEIPTS_SHOWN;
-        return (
-          <div className="space-y-3.5">
-            <div className="flex justify-end"><span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-sec"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />{title}</span></div>
-            <SectionCard title="Hardware" icon={<Cpu aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5"
-              actions={hw.allowsNear && (<>{!hw.helperInstalled && <OutsideLink href="https://github.com/regents-ai/cloak/releases" label="Download Cloak" />}{torStopped && !offlineBlocked && <ActionBtn busy={act.isBusy("tor")} label="Start Tor" busyLabel="Starting…" onClick={() => runSlot("tor", "hw", async () => { await cloakIpc.startTorDaemon(); await refresh(); })} />}<ActionBtn busy={act.isBusy("check")} disabled={offlineBlocked || !hw.helperInstalled || torStopped} icon={<RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />} label="Check" busyLabel="Checking…" onClick={() => runSlot("check", "hw", async () => { await cloakIpc.verifyNearTee(hw.model); await refresh(); })} /></>)}>
-              {!hw.allowsNear ? <p className="text-[12px] text-sec">{title} turns off NEAR AI, so Cloak makes no hardware checks.</p> : (<>
-                <div className="flex flex-wrap items-center gap-2">{check ? <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Verified</StatusPill> : hw.helperInstalled ? <span className="text-[12px] font-medium text-sec">Not checked</span> : <StatusPill tone="amber">Helper missing</StatusPill>}<span className="min-w-0 truncate text-[12px] text-sec" title={check ? `${hw.model} · ${plural(check.modelServers, "server", "servers")}, ${plural(check.gpus, "GPU", "GPUs")} · checked ${formatRelativeTime(check.checkedAt)}` : hw.model}>{check ? `${hw.model} · ${plural(check.modelServers, "server", "servers")}, ${plural(check.gpus, "GPU", "GPUs")} · checked ${formatRelativeTime(check.checkedAt)}` : hw.model}</span></div>
-                <NoteLine note={notes.hw ?? (hw.checkStop ? { tone: "amber", text: hw.checkStop } : hwHint)} />
-                <div className="space-y-2 pt-2 border-t border-hairline">
-                  <KvList rows={[{ label: "Connection", value: check ? `${check.postQuantum ? "Post-quantum" : "Standard"} encryption · ${check.viaTor ? "Tor" : "Direct"}${check.tlsProtocol ? ` (${[check.tlsProtocol, check.tlsKeyExchange].filter(Boolean).join(" · ")})` : ""}` : "Not checked yet" }, { label: "Cipher", value: check ? (check.tlsCipherSuite ?? "Not reported") : "Not checked yet", mono: Boolean(check?.tlsCipherSuite) }, { label: "Signatures", value: hw.requireSignature ? "Blocks unsigned replies" : "Warns if unsigned; blocks invalid" }]} />
-                  <div className="text-[12px] text-sec space-y-0.5"><p>{!hw.sessions.length ? "No NEAR session recorded yet" : `Recent local sessions (${hw.sessions.length}, in-memory only)`}</p>{hw.sessions.slice(0, 4).map((s) => { const line = `${formatDateTime(s.recordedAt, { hour: "numeric", minute: "2-digit" })} · ${s.viaTor ? "Tor" : "Direct"} · ${s.tlsProtocol} · ${s.tlsKeyExchange}`; return <p key={s.recordedAt} className="truncate font-mono-cloak text-[11px]" title={line}>{line}</p>; })}</div>
-                  <p className="text-[12px] text-sec">{FRESHNESS[hw.freshness]}</p>
-                </div>
-              </>)}
-            </SectionCard>
+  if (!snapshot) return wrapModal(loader.error
+    ? <div className="space-y-3 py-4"><StatusNote error={loader.error} /><button type="button" className="cloak-btn-secondary" onClick={() => void loader.run()}>Retry</button></div>
+    : <div className="flex items-center gap-2 py-8 text-[13px] text-sec"><LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" /><span>Checking…</span></div>);
 
-            <SectionCard title="Release" icon={<Signature aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5">
-              <KvList rows={[
-                { label: "Version", value: rel.version ?? <span className="text-muted">Unavailable</span> }, hashRow("Fingerprint", rel.binarySha256, "app fingerprint"),
-                { label: "Signature", value: rel.signature.status === "untrusted" ? "Signed by an unrecognized key. Compare the fingerprint below with GitHub Releases." : rel.signature.detail, badge: sigTone === "neutral" ? <span className="text-[11.5px] text-muted">{sigLabel}</span> : <StatusPill tone={sigTone}>{sigLabel}</StatusPill> }, { label: "Signer", value: rel.signature.signer, show: Boolean(rel.signature.signer) },
-                hashRow("Thumbprint", rel.signature.thumbprint, "certificate thumbprint", true), hashRow("Update key", rel.updateKeyId, "update key"),
-                { label: "Compare Against", value: <span className="flex flex-wrap gap-1.5"><OutsideLink href="https://github.com/regents-ai/cloak/releases" label="GitHub Releases" /><OutsideLink href="https://regents.sh/cloak" label="Cloak Website" /></span> },
-              ]} />
-              {rel.commands.length > 0 && (
-                <Disclosure title="Commands" subtitle={plural(rel.commands.length, "check", "checks")} open={openDisc.cmds} onToggle={() => setOpenDisc((p) => ({ ...p, cmds: !p.cmds }))}>
-                  <p className="text-[12px] text-sec">An app can&apos;t vouch for itself. Run these in {isLinux ? "your terminal" : "PowerShell"} and compare the results with the release page.</p>
-                  <div className="space-y-2">{rel.commands.map((cmd) => <div key={cmd.label} className="space-y-1"><div className="flex items-center justify-between gap-2"><p className="text-[11.5px] font-semibold text-sec">{cmd.label}</p><CopyButton value={cmd.command} ariaLabel={`Copy ${cmd.label}`} onAnnounce={onAnnounce} announceMsg={`Copied ${cmd.label}`} className="cloak-btn-secondary px-2 py-0.5 text-[11px]" /></div><code className="block truncate rounded-[6px] border border-hairline bg-input px-2.5 py-1.5 font-mono-cloak text-[11.5px] select-all" title={cmd.command}>{cmd.command}</code></div>)}</div>
-                </Disclosure>
-              )}
-            </SectionCard>
-
-            <SectionCard title="Safety Checks" icon={<FunctionSquare aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5">
-              <p className="text-[12px] text-sec">44 safety models (205 configurations) · 6 VM boundary checks passed</p>
-              <KvList rows={[{
-                label: "Account",
-                value: account?.connected ? (account.suspendedByProfile ? "Linked (paused outside Cloud allowed)" : "Linked (Cloud allowed only)") : "Not linked · Cloak needs no Regents account.",
-                badge: account?.connected ? (account.suspendedByProfile ? <StatusPill tone="amber">Paused</StatusPill> : <span className="text-[11.5px] font-medium text-ok">Linked</span>) : undefined,
-                actions: account?.connected && <ActionBtn busy={act.isBusy("disconnect")} label="Disconnect" busyLabel="Disconnecting…" onClick={() => runSlot("disconnect", null, async () => { try { setAccount(await cloakIpc.disconnectRegentsAccount()); onAnnounce?.("Disconnected Regents account"); } catch { await refresh(); } })} />,
-              }]} />
-              <p className="text-[12px] leading-relaxed text-sec">Core safety rules are checked automatically before each release. Bounded checks verify stated privacy and spending boundaries within each model&apos;s limits; they do not prove compiled code bug-free or replace a security audit.</p>
-              <Disclosure title="Technical details" open={openDisc.checks} onToggle={() => setOpenDisc((p) => ({ ...p, checks: !p.checks }))}>
-                <p className="text-[11.5px] leading-relaxed text-sec">Everystate TLA+ and OpenShell Z3 checks run in the repository&apos;s formal/ suite at build and review time, not inside this app at runtime.</p>
-                <ul className="space-y-2">{FORMAL_CHECKS.map(([t, spec, scope, covers]) => <li key={t} className="space-y-1 rounded-[7px] bg-subtle border border-hairline p-2.5"><div className="flex flex-wrap items-center gap-2 text-[12px]"><span className="font-semibold">{t}</span><span className="font-mono text-[10.5px] text-muted">{spec}</span><span className="text-[11px] text-muted">{scope}</span></div><p className="text-[11.5px] leading-relaxed text-sec">{covers}</p></li>)}</ul>
-              </Disclosure>
-            </SectionCard>
-
-            <SectionCard title="Expiry" icon={<Bell aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5" actions={<ActionBtn busy={act.isBusy("expiry")} label="Test Alert" busyLabel="Testing…" onClick={() => runSlot("expiry", "exp", async () => { const res = await cloakIpc.sendExpiryTestAlert(); setNotes((p) => ({ ...p, exp: { tone: res.ok ? "green" : "amber", text: res.message } })); if (res.ok) await refresh(); })} />}>
-              <div className="flex flex-wrap items-center gap-2">{expTone === "neutral" ? <span className="text-[12px] font-medium text-sec">{expPill}</span> : <StatusPill tone={expTone}>{expPill}</StatusPill>}<span className="min-w-0 text-[12px] text-sec [overflow-wrap:anywhere]">{expText}</span></div>
-              <KvList rows={[
-                { label: "Reminders", value: care.detail, badge: schedTone === "amber" || schedTone === "red" ? <StatusPill tone={schedTone}>{schedLabel}</StatusPill> : <span className={`text-[11.5px] ${schedTone === "green" ? "text-ok" : "text-muted"}`}>{schedLabel}</span> },
-                { label: "Auto-withdraw", value: care.autoWithdrawBeforeExpiry ? "On · 3 days before expiry while running" : "Off (enable in zkAPI wallet)" },
-              ]} />
-              <ReminderList items={care.reminders} />
-              {care.veniceKeyExpiry && (() => { const v = care.veniceKeyExpiry, [vl, vt] = EXP_PILL[v.status]; return <SubtlePanel className="space-y-1.5 p-2.5"><div className="flex flex-wrap items-center justify-between gap-2 text-[12px]"><span className="font-semibold">Venice API key expiry</span>{vt === "amber" || vt === "red" ? <StatusPill tone={vt}>{vl}</StatusPill> : <span className={`text-[11.5px] ${vt === "green" ? "text-ok" : "text-muted"}`}>{vl}</span>}</div><p className="text-[11.5px] text-sec [overflow-wrap:anywhere]" title={v.detail}>Expires <span className="tabular-nums">{formatDateTime(v.expiresAt, { dateStyle: "medium" })}</span> · {v.detail}</p><ReminderList items={v.reminders} prefix="venice-" /></SubtlePanel>; })()}
-              <p className="text-[12px] leading-relaxed text-sec">Cloak schedules system notifications 10, 5, 2, and 1 day before a zkAPI deposit expires (and 7 days and 24 hours before an expiring Venice API key) so alerts arrive even when Cloak is closed. Test Alert verifies that {isLinux ? "your desktop" : "Windows"} allows alerts from Cloak.</p>
-              <NoteLine note={notes.exp ?? null} />
-            </SectionCard>
-
-            <SectionCard title="Receipts" icon={<FileCheck2 aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5"
-              actions={<>
-                <ActionBtn busy={act.isBusy("verify")} icon={<FileSearch aria-hidden="true" className="h-3.5 w-3.5" />} label="Check integrity…" busyLabel="Checking…" onClick={() => runSlot("verify", "rcpt", async () => { const res = await cloakIpc.verifyTrustReceiptFile(); if (res) setNotes((p) => ({ ...p, rcpt: verifyNote(res) })); })} />
-                <ActionBtn busy={act.isBusy("export")} primary icon={<FileDown aria-hidden="true" className="h-3.5 w-3.5" />} label="Export…" busyLabel="Saving…" onClick={() => runSlot("export", "rcpt", async () => { const saved = await cloakIpc.exportTrustReceiptBundle(); if (saved) { setNotes((p) => ({ ...p, rcpt: { tone: "green", text: `Saved ${saved.fileName} with ${plural(saved.entryCount, "receipt", "receipts")}, checksum ${saved.bundleSha256.slice(0, 12)}…` } })); onAnnounce?.(`Saved ${saved.fileName}`); } })} />
-              </>}>
-              <div><p className="text-[13px] font-medium">{plural(snapshot.receipts.length, "cloud receipt", "cloud receipts")} since Cloak started</p><p className="text-[12px] text-sec">Each receipt says where a message went and how, with a local checksum to catch accidental edits (not signed with a key). Never the message, secrets or masked details. Receipts are kept until Cloak quits.</p></div>
-              {snapshot.receipts.length > 0 && (
-                <ul className="space-y-1.5 pt-1">
-                  {snapshot.receipts.slice(0, RECEIPTS_SHOWN).map((r) => { const sig = r.nearSignature?.kind ? RECEIPT_SIG[r.nearSignature.kind] : null; const phala = phalaReceiptBadge(r.phala); return (
-                    <li key={r.receiptID} className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] bg-subtle border border-hairline px-2.5 py-2">
-                      <div className="min-w-0"><p className="truncate text-[12px] font-medium" title={`${r.providerName} · ${r.modelName}`}>{r.providerName} · {r.modelName}</p><p className="truncate text-[11.5px] text-sec" title={r.destination}>{r.destination}</p><p className="text-[11px] tabular-nums text-muted">{[r.transport, formatRelativeTime(r.sentAt), r.rewrittenLocally && "Rewritten", r.replacementCount > 0 && `${r.replacementCount} masked`, receiptUsage(r.usage)].filter(Boolean).join(" · ")}</p></div>
-                      {(sig || phala) && <div className="flex flex-wrap items-center gap-1.5">{sig && <StatusPill tone={sig[1]}>{sig[0]}</StatusPill>}{phala && <span title={phala.title}><StatusPill tone="green">{phala.label}</StatusPill></span>}</div>}
-                    </li>
-                  ); })}
-                  {hidden > 0 && <li className="text-[11.5px] text-muted">{plural(hidden, "earlier receipt", "earlier receipts")} also go in the export.</li>}
-                </ul>
-              )}
-              <NoteLine note={notes.rcpt ?? null} />
-            </SectionCard>
+  const title = SECURITY_PROFILE_META[snapshot.profile].title, hw = snapshot.hardware, rel = snapshot.release, care = snapshot.expiryCare;
+  const offlineBlocked = Boolean(hw.offlineSessionEnforced), torStopped = hw.nearTor && !hw.torRunning, check = hw.check;
+  const hwHint: Note | null = offlineBlocked ? { tone: "neutral", text: "Offline Session is active. Hardware checks are paused." } : !hw.helperInstalled ? { tone: "neutral", text: HELPER_MISSING } : torStopped ? { tone: "neutral", text: "Start Tor to check NEAR's hardware through Tor." } : null;
+  const hwSummary = check ? `${hw.model} · ${plural(check.modelServers, "server", "servers")}, ${plural(check.gpus, "GPU", "GPUs")} · checked ${formatRelativeTime(check.checkedAt)}` : hw.model;
+  const [sigLabel, sigTone] = SIG_PILL[rel.signature.status], [expPill, expTone, expText] = expiryState(snapshot.expiry, title), [schedLabel, schedTone] = EXP_PILL[care.status], hidden = snapshot.receipts.length - RECEIPTS_SHOWN;
+  return wrapModal(
+    <div className="space-y-3.5">
+      <div className="flex justify-end"><span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-sec"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />{title}</span></div>
+      <ProofSection title="Hardware" Icon={Cpu} actions={hw.allowsNear && (<>{!hw.helperInstalled && <OutsideLink href="https://github.com/regents-ai/cloak/releases" label="Download Cloak" />}{torStopped && !offlineBlocked && <ActionBtn busy={act.isBusy("tor")} label="Start Tor" busyLabel="Starting…" onClick={() => runSlot("tor", "hw", async () => { await cloakIpc.startTorDaemon(); await loader.run(); })} />}<RefreshButton busy={act.isBusy("check")} disabled={offlineBlocked || !hw.helperInstalled || torStopped} label="Check" busyLabel="Checking…" onClick={() => runSlot("check", "hw", async () => { await cloakIpc.verifyNearTee(hw.model); await loader.run(); })} /></>)}>
+        {!hw.allowsNear ? <p className="text-[12px] text-sec">{title} turns off NEAR AI, so Cloak makes no hardware checks.</p> : (<>
+          <div className="flex flex-wrap items-center gap-2">{check ? <ToneBadge tone="green" label="Verified" pillGreen icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />} /> : hw.helperInstalled ? <span className="text-[12px] font-medium text-sec">Not checked</span> : <ToneBadge tone="amber" label="Helper missing" />}<span className="min-w-0 truncate text-[12px] text-sec" title={hwSummary}>{hwSummary}</span></div>
+          <SlotNote note={notes.hw ?? (hw.checkStop ? { tone: "amber", text: hw.checkStop } : hwHint)} />
+          <div className="space-y-2 pt-2 border-t border-hairline">
+            <KvList rows={[{ label: "Connection", value: check ? `${check.postQuantum ? "Post-quantum" : "Standard"} encryption · ${check.viaTor ? "Tor" : "Direct"}${check.tlsProtocol ? ` (${[check.tlsProtocol, check.tlsKeyExchange].filter(Boolean).join(" · ")})` : ""}` : "Not checked yet" }, { label: "Cipher", value: check ? (check.tlsCipherSuite ?? "Not reported") : "Not checked yet", mono: Boolean(check?.tlsCipherSuite) }, { label: "Signatures", value: hw.requireSignature ? "Blocks unsigned replies" : "Warns if unsigned; blocks invalid" }]} />
+            <div className="text-[12px] text-sec space-y-0.5"><p>{!hw.sessions.length ? "No NEAR session recorded yet" : `Recent local sessions (${hw.sessions.length}, in-memory only)`}</p>{hw.sessions.slice(0, 4).map((s) => { const line = `${formatDateTime(s.recordedAt, { hour: "numeric", minute: "2-digit" })} · ${s.viaTor ? "Tor" : "Direct"} · ${s.tlsProtocol} · ${s.tlsKeyExchange}`; return <p key={s.recordedAt} className="truncate font-mono-cloak text-[11px]" title={line}>{line}</p>; })}</div>
+            <p className="text-[12px] text-sec">{FRESHNESS[hw.freshness]}</p>
           </div>
-        );
-      })() : loadError ? <div className="space-y-3 py-4"><p className="text-[13px] text-err">{loadError}</p><button type="button" className="cloak-btn-secondary" onClick={() => void refresh()}>Retry</button></div> : <div className="flex items-center gap-2 py-8 text-[13px] text-sec"><LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" /><span>Checking…</span></div>}
-      <div className="mt-4 flex items-center justify-end gap-2 pt-3 border-t border-hairline"><button type="button" className="cloak-btn-primary" onClick={onClose}>Done</button></div>
-    </Modal>
+        </>)}
+      </ProofSection>
+      <ProofSection title="Release" Icon={Signature}>
+        <KvList rows={[
+          { label: "Version", value: rel.version ?? <span className="text-muted">Unavailable</span> }, hashRow("Fingerprint", rel.binarySha256, "app fingerprint"),
+          { label: "Signature", value: rel.signature.status === "untrusted" ? "Signed by an unrecognized key. Compare the fingerprint below with GitHub Releases." : rel.signature.detail, badge: <ToneBadge tone={sigTone} label={sigLabel} pillGreen /> }, { label: "Signer", value: rel.signature.signer, show: Boolean(rel.signature.signer) },
+          hashRow("Thumbprint", rel.signature.thumbprint, "certificate thumbprint", true), hashRow("Update key", rel.updateKeyId, "update key"),
+          { label: "Compare Against", value: <span className="flex flex-wrap gap-1.5"><OutsideLink href="https://github.com/regents-ai/cloak/releases" label="GitHub Releases" /><OutsideLink href="https://regents.sh/cloak" label="Cloak Website" /></span> },
+        ]} />
+        {rel.commands.length > 0 && <TechDetailsDisclosure title={`Commands (${plural(rel.commands.length, "check", "checks")})`}><p className="text-[12px] text-sec">An app can&apos;t vouch for itself. Run these in {isLinux ? "your terminal" : "PowerShell"} and compare the results with the release page.</p><div className="space-y-2">{rel.commands.map((cmd) => <TitledCodeBlock key={cmd.label} title={cmd.label} code={cmd.command} onAnnounce={onAnnounce} />)}</div></TechDetailsDisclosure>}
+      </ProofSection>
+      <ProofSection title="Safety Checks" Icon={FunctionSquare}>
+        <p className="text-[12px] text-sec">44 safety models (205 configurations) · 6 VM boundary checks passed</p>
+        <KvList rows={[{
+          label: "Account",
+          value: account?.connected ? (account.suspendedByProfile ? "Linked (paused outside Cloud allowed)" : "Linked (Cloud allowed only)") : "Not linked · Cloak needs no Regents account.",
+          badge: account?.connected ? <ToneBadge tone={account.suspendedByProfile ? "amber" : "green"} label={account.suspendedByProfile ? "Paused" : "Linked"} /> : undefined,
+          actions: account?.connected && <ActionBtn busy={act.isBusy("disconnect")} label="Disconnect" busyLabel="Disconnecting…" onClick={() => runSlot("disconnect", null, async () => { try { setAccount(await cloakIpc.disconnectRegentsAccount()); onAnnounce?.("Disconnected Regents account"); } catch { await loader.run(); } })} />,
+        }]} />
+        <p className="text-[12px] leading-relaxed text-sec">Core safety rules are checked automatically before each release. Bounded checks verify stated privacy and spending boundaries within each model&apos;s limits; they do not prove compiled code bug-free or replace a security audit.</p>
+        <TechDetailsDisclosure>
+          <p className="text-[11.5px] leading-relaxed text-sec">Everystate TLA+ and OpenShell Z3 checks run in the repository&apos;s formal/ suite at build and review time, not inside this app at runtime.</p>
+          <ul className="space-y-2">{FORMAL_CHECKS.map(([t, spec, scope, covers]) => <li key={t} className="space-y-1 rounded-[7px] bg-subtle border border-hairline p-2.5"><div className="flex flex-wrap items-center gap-2 text-[12px]"><span className="font-semibold">{t}</span><span className="font-mono text-[10.5px] text-muted">{spec}</span><span className="text-[11px] text-muted">{scope}</span></div><p className="text-[11.5px] leading-relaxed text-sec">{covers}</p></li>)}</ul>
+        </TechDetailsDisclosure>
+      </ProofSection>
+      <ProofSection title="Expiry" Icon={Bell} actions={<ActionBtn busy={act.isBusy("expiry")} label="Test Alert" busyLabel="Testing…" onClick={() => runSlot("expiry", "exp", async () => { const res = await cloakIpc.sendExpiryTestAlert(); setNotes((p) => ({ ...p, exp: { tone: res.ok ? "green" : "amber", text: res.message } })); if (res.ok) await loader.run(); })} />}>
+        <div className="flex flex-wrap items-center gap-2"><ToneBadge tone={expTone} label={expPill} /><span className="min-w-0 text-[12px] text-sec [overflow-wrap:anywhere]">{expText}</span></div>
+        <KvList rows={[{ label: "Reminders", value: care.detail, badge: <ToneBadge tone={schedTone} label={schedLabel} /> }, { label: "Auto-withdraw", value: care.autoWithdrawBeforeExpiry ? "On · 3 days before expiry while running" : "Off (enable in zkAPI wallet)" }]} />
+        <ReminderList items={care.reminders} />
+        {care.veniceKeyExpiry && (() => { const v = care.veniceKeyExpiry, [vl, vt] = EXP_PILL[v.status]; return <SubtlePanel className="space-y-1.5 p-2.5"><div className="flex flex-wrap items-center justify-between gap-2 text-[12px]"><span className="font-semibold">Venice API key expiry</span><ToneBadge tone={vt} label={vl} /></div><p className="text-[11.5px] text-sec [overflow-wrap:anywhere]" title={v.detail}>Expires <span className="tabular-nums">{formatDateTime(v.expiresAt, { dateStyle: "medium" })}</span> · {v.detail}</p><ReminderList items={v.reminders} prefix="venice-" /></SubtlePanel>; })()}
+        <p className="text-[12px] leading-relaxed text-sec">Cloak schedules system notifications 10, 5, 2, and 1 day before a zkAPI deposit expires (and 7 days and 24 hours before an expiring Venice API key) so alerts arrive even when Cloak is closed. Test Alert verifies that {isLinux ? "your desktop" : "Windows"} allows alerts from Cloak.</p>
+        <SlotNote note={notes.exp ?? null} />
+      </ProofSection>
+      <ProofSection title="Receipts" Icon={FileCheck2} actions={<>
+        <ActionBtn busy={act.isBusy("verify")} icon={<FileSearch aria-hidden="true" className="h-3.5 w-3.5" />} label="Check integrity…" busyLabel="Checking…" onClick={() => runSlot("verify", "rcpt", async () => { const res = await cloakIpc.verifyTrustReceiptFile(); if (res) setNotes((p) => ({ ...p, rcpt: verifyNote(res) })); })} />
+        <ActionBtn busy={act.isBusy("export")} primary icon={<FileDown aria-hidden="true" className="h-3.5 w-3.5" />} label="Export…" busyLabel="Saving…" onClick={() => runSlot("export", "rcpt", async () => { const saved = await cloakIpc.exportTrustReceiptBundle(); if (saved) { setNotes((p) => ({ ...p, rcpt: { tone: "green", text: `Saved ${saved.fileName} with ${plural(saved.entryCount, "receipt", "receipts")}, checksum ${saved.bundleSha256.slice(0, 12)}…` } })); onAnnounce?.(`Saved ${saved.fileName}`); } })} />
+      </>}>
+        <div><p className="text-[13px] font-medium">{plural(snapshot.receipts.length, "cloud receipt", "cloud receipts")} since Cloak started</p><p className="text-[12px] text-sec">Each receipt says where a message went and how, with a local checksum to catch accidental edits (not signed with a key). Never the message, secrets or masked details. Receipts are kept until Cloak quits.</p></div>
+        {snapshot.receipts.length > 0 && (
+          <ul className="space-y-1.5 pt-1">
+            {snapshot.receipts.slice(0, RECEIPTS_SHOWN).map((r) => {
+              const sig = r.nearSignature?.kind ? RECEIPT_SIG[r.nearSignature.kind] : null, phala = phalaReceiptBadge(r.phala);
+              return <li key={r.receiptID}><ItemRow className="cloak-subtle px-2.5 py-2" primary={`${r.providerName} · ${r.modelName}`} secondary={<><span className="block truncate">{r.destination}</span><span className="block text-[11px] tabular-nums text-muted">{[r.transport, formatRelativeTime(r.sentAt), r.rewrittenLocally && "Rewritten", r.replacementCount > 0 && `${r.replacementCount} masked`, receiptUsage(r.usage)].filter(Boolean).join(" · ")}</span></>} actions={(sig || phala) && <>{sig && <ToneBadge tone={sig[1]} label={sig[0]} pillGreen />}{phala && <ToneBadge tone="green" label={phala.label} title={phala.title} pillGreen />}</>} /></li>;
+            })}
+            {hidden > 0 && <li className="text-[11.5px] text-muted">{plural(hidden, "earlier receipt", "earlier receipts")} also go in the export.</li>}
+          </ul>
+        )}
+        <SlotNote note={notes.rcpt ?? null} />
+      </ProofSection>
+    </div>
   );
 }

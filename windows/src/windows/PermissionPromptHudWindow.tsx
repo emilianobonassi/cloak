@@ -9,10 +9,10 @@ const ALL_CATEGORIES = AI_PROFILE_CATEGORIES.map((c) => c.id);
 const DENY_DECISION: ContextPermissionDecision = { allowed: false, duration: null, allowedProfileCategories: [] };
 const respondPermission = (p: ContextPermissionPrompt, d: ContextPermissionDecision) => cloakIpc.respondPermissionPrompt(p.promptId, d);
 
-export function PermissionPromptHudWindow({ initialPrompt, onResolvedBrowserPreview }: { initialPrompt?: ContextPermissionPrompt; onResolvedBrowserPreview?: (decision: ContextPermissionDecision) => void }) {
+export function PermissionPromptHudWindow({ onResolvedBrowserPreview }: { onResolvedBrowserPreview?: (decision: ContextPermissionDecision) => void }) {
   const [selected, setSelected] = useState<AiProfileCategory[]>(ALL_CATEGORIES);
   const reset = useCallback(() => setSelected(ALL_CATEGORIES), []);
-  const { prompt, decide, failClosed } = useHudPrompt({ initialPrompt, samplePrompt: SAMPLE_PROMPT, subscribe: cloakIpc.onPermissionPrompt, fetchActive: cloakIpc.getActivePermissionPrompt, resolveIpc: respondPermission, failClosedDecision: DENY_DECISION, windowLabel: "permission", onIncoming: reset, onResolvedBrowserPreview });
+  const { prompt, decide, failClosed } = useHudPrompt({ samplePrompt: SAMPLE_PROMPT, subscribe: cloakIpc.onPermissionPrompt, fetchActive: cloakIpc.getActivePermissionPrompt, resolveIpc: respondPermission, failClosedDecision: DENY_DECISION, windowLabel: "permission", onIncoming: reset, onResolvedBrowserPreview });
 
   if (!prompt) return null;
   const isProfile = prompt.scope === "read_ai_profile", allowDisabled = isProfile && selected.length === 0;

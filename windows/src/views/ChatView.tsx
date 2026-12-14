@@ -2,22 +2,23 @@ import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useEffe
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import {
   AudioWaveform, BookOpen, Brain, CheckCircle2, ChevronDown, CircleStop, Cloud, CodeXml, Cpu, Download,
-  Eraser, Eye, Gauge, GitBranch, Hammer, Hash, Info, LoaderCircle, Lock, Mic, PanelLeft, Paperclip, Pause, PencilLine, Play,
-  Send, Shield, ShieldAlert, ShieldCheck, Smartphone, Sparkles, Square, Trash2, TriangleAlert, Undo2, Volume2, Waypoints, X, Zap,
+  Eraser, Eye, Gauge, GitBranch, Hammer, Hash, Info, LoaderCircle, Lock, PanelLeft, Paperclip, PencilLine, Play,
+  Send, Shield, ShieldAlert, ShieldCheck, Smartphone, Sparkles, Trash2, TriangleAlert, Undo2, Volume2, Waypoints, X, Zap,
 } from "lucide-react";
 import {
   DOOR_ROUTE_META, RESPONSE_EFFORT_META, SECURITY_PROFILE_META, enforcesPromptRewriting, firstStop, formatMicroUsd,
   modelFixTitle, routeAllowedInProfile, routeRewords, type AgentStep, type AppSettingsPatch, type AppStateSnapshot,
   type ChatAttachment, type ChatHistoryMessage, type ChatTurnFailure, type ChatTurnRequest, type ChatTurnResponse,
-  type ChatTurnReview, type DiscoveredLocalServerDto, type DoorRoute, type FirewallRulePatch, type GgufModelStatusDto,
-  type ManagedLlamaStatusDto, type ModelDownloadProgressEvent, type ModelStop, type NearTracesSnapshotDto, type Phase3RuntimeStatusDto,
+  type ChatTurnReview, type DiscoveredLocalServerDto, type DoorRoute, type FirewallRulePatch, type GgufCatalogSnapshotDto,
+  type GgufModelStatusDto, type ManagedLlamaStatusDto, type ModelStop, type NearTracesSnapshotDto, type Phase3RuntimeStatusDto,
   type ProviderCredentialsStatusDto, type RagFolderDto, type ResponseEffort, type RewordOutcomeDto,
-  type RewordingModelDto, type ScrubPreviewResult, type SmartPrivatePreset, type SmartPrivateSuggestionDto,
+  type RewordingModelDto, type SmartPrivatePreset, type SmartPrivateSuggestionDto,
   type Stop, type StopPart, type TokenCounts, type TurnWording, type VenicePays,
 } from "../types/cloak";
 import { cloakIpc, isRecording, isTauriRuntime, pickAttachmentFiles, plural } from "../lib/ipc";
 import { errText, formatBytesProgress, formatGbValue, formatInt } from "../lib/format";
-import { useDismissOnOutsideOrEscape, useTauriEvent } from "../lib/hooks";
+import { useDismissOnOutsideOrEscape, useLocalStorageState, useScrubPreview, useSeqGuard, useTauriEvent, useWindowKeydown } from "../lib/hooks";
+import { isFeatured32GbModel, isGgufRunnable, startManagedLlamaChecked, useModelDownloads } from "../lib/localModels";
 import { deviceNoun, sampleLocalPath, sealedVmIsolationDetail, sealedVmPaymentDiskLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { readAloud, stopReading, toggleReading, useReading } from "../lib/readAloud";
 import { useDictation } from "../lib/voiceCapture";
@@ -37,7 +38,7 @@ import { CloudProviderPicker } from "../components/CloudProviderPicker";
 import type { CloudProviderTab } from "../lib/navigation";
 import { ContinueDialog, Elapsed, PendingTurnRow, ReviewDialog, SentButton, SentDialog, SignatureLine, SurplusReceiptLine, signatureBorder, type ContinueOption, type ContinueSource } from "../components/ChatTurnDetails";
 import { ConfirmModal, Modal, StatusPill } from "../components/Controls";
-import { AlertBanner, CollapsiblePills, SubtlePanel } from "../components/primitives";
+import { AlertBanner, CollapsiblePills, DictationButton, ModelProgressStrip, ProgressBar, SubtlePanel } from "../components/primitives";
 import { TaskCard, taskEndTitle } from "../components/TaskCard";
 import { MessageText, Pane, WordingPanes } from "../components/WordingPanes";
 
@@ -45,29 +46,23 @@ const ProjectsModal = lazy(() => import("../components/ProjectsModal").then((m) 
 const CodingAgentQuickstartModal = lazy(() => import("../components/CodingAgentQuickstartModal").then((m) => ({ default: m.CodingAgentQuickstartModal })));
 
 interface ChatViewProps {
-  history: ChatHistory; state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[]; ragFolders: RagFolderDto[];
-  credentialsStatus: ProviderCredentialsStatusDto | null; phase3Status: Phase3RuntimeStatusDto | null;
-  onRefreshState: () => Promise<void>; onStateUpdated: (next: AppStateSnapshot) => void;
-  onRefreshLocalServers: () => Promise<DiscoveredLocalServerDto[]>; onUpdateRule: (patch: FirewallRulePatch) => Promise<void>;
-  onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>;
-  onOpenGeneral: () => void; onOpenConnectedApps: () => void; onOpenLiveTraffic: () => void;
-  onOpenLocalModels: () => void; onOpenPrivateCloud: (tab?: CloudProviderTab) => void; onOpenPhonePairing?: () => void;
-  drawerOpen?: boolean; drawerOverlay?: boolean; onToggleDrawer?: () => void; onStartAgain: (part: StopPart) => Promise<void>;
-  onStartCloak: (stop: AbortSignal) => Promise<void>; onAnnounce: (msg: string) => void; openRequest: ChatOpenRequest | null; onOpenRequestHandled: () => void;
+  history: ChatHistory; state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[]; ragFolders: RagFolderDto[]; credentialsStatus: ProviderCredentialsStatusDto | null; phase3Status: Phase3RuntimeStatusDto | null;
+  onRefreshState: () => Promise<void>; onStateUpdated: (next: AppStateSnapshot) => void; onRefreshLocalServers: () => Promise<DiscoveredLocalServerDto[]>;
+  onUpdateRule: (patch: FirewallRulePatch) => Promise<void>; onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>;
+  onOpenGeneral: () => void; onOpenConnectedApps: () => void; onOpenLiveTraffic: () => void; onOpenLocalModels: () => void; onOpenPrivateCloud: (tab?: CloudProviderTab) => void; onOpenPhonePairing?: () => void;
+  drawerOpen?: boolean; drawerOverlay?: boolean; onToggleDrawer?: () => void; onStartAgain: (part: StopPart) => Promise<void>; onStartCloak: (stop: AbortSignal) => Promise<void>;
+  onAnnounce: (msg: string) => void; openRequest: ChatOpenRequest | null; onOpenRequestHandled: () => void;
 }
 export type ChatOpenRequest = { kind: "new"; route: DoorRoute | null } | { kind: "compose"; text: string; route?: DoorRoute; source?: "taskmarket" };
 type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
 const COMPAT_ROUTES = ["prime_inference", "openrouter", "engy", "deepinfra", "akashml", "chutes", "orbio_incognito", "orbio_gateway", "opengradient_private", "opengradient_verified"] as const;
 type CompatRoute = (typeof COMPAT_ROUTES)[number];
-interface ModelLists extends Record<CompatRoute, ModelRow[] | null> {
-  near: NearModel[] | null; phala: ModelRow[] | null; venice: VeniceModel[] | null; surplus: SurplusModel[] | null; tempo: BoundlessModel[] | null; zkapi: ZkapiModel[] | null;
-}
+interface ModelLists extends Record<CompatRoute, ModelRow[] | null> { near: NearModel[] | null; phala: ModelRow[] | null; venice: VeniceModel[] | null; surplus: SurplusModel[] | null; tempo: BoundlessModel[] | null; zkapi: ZkapiModel[] | null; }
 interface ModelChoice { key: string; label: string; detail: string; model: string; serverBaseUrl?: string; builtInId?: string; effort?: boolean; }
 interface ModelPicker { rows: ModelChoice[]; red: ModelChoice[]; status: string | null; note: string | null; }
 interface DraftTurn { question: ChatMessage; resend: ChatResend; }
-const WINDOW_STEP = 40, STARTS_FRESH = "The agent won't remember the earlier tasks here.";
-const CLOUD_DROP_NOTICE = "Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
+const WINDOW_STEP = 40, STARTS_FRESH = "The agent won't remember the earlier tasks here.", CLOUD_DROP_NOTICE = "Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
 const EFFORT_ICONS: Record<ResponseEffort, typeof Zap> = { low: Zap, medium: Gauge, high: Brain };
 const VISION_HINTS = ["vision", "-vl", "vl:", "llava", "gemma-3", "gemma3", "qwen3.5", "qwen3.8", "qwen4", "inkling"];
 const PRESETS: ReadonlyArray<{ preset: SmartPrivatePreset; label: string; Icon: typeof Zap }> = [{ preset: "coding", label: "Coding", Icon: CodeXml }, { preset: "reasoning", label: "Reasoning", Icon: Brain }, { preset: "fast", label: "Quick", Icon: Zap }];
@@ -76,8 +71,7 @@ const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   prime_inference: "Prime Inference · Your API key with local spend cap", openrouter: "OpenRouter · Your API key, approved hosts only", engy: "Engy · Zero data retention with region control",
   deepinfra: "DeepInfra · Direct cloud with your API key", akashml: "AkashML · Direct cloud (30-day error log note)", chutes: "Chutes · Encrypted cloud with your API key",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",
-  opengradient_private: "OpenGradient Private · Encrypted chat, no wallet needed",
-  opengradient_verified: "OpenGradient Verified · Secure hardware, paid per request",
+  opengradient_private: "OpenGradient Private · Encrypted chat, no wallet needed", opengradient_verified: "OpenGradient Verified · Secure hardware, paid per request",
 };
 const SUGGESTED_VENICE: Record<VenicePays, string> = { wallet: "Venice · No prompt logs, paid in USDC", key: "Venice · No prompt logs, your API key" };
 
@@ -85,31 +79,25 @@ const parseCompatModels = (raw: unknown): ModelRow[] => {
   const data = typeof raw === "object" && raw !== null && Array.isArray((raw as { data?: unknown }).data) ? (raw as { data: unknown[] }).data : [];
   return data.flatMap((v): ModelRow[] => {
     const e = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : null;
-    if (!e || typeof e.id !== "string") return [];
-    const badge = typeof e.hostBadge === "string" ? e.hostBadge : typeof e.owned_by === "string" ? e.owned_by : "Cloud";
-    return [{ id: e.id, name: typeof e.name === "string" ? e.name : e.id, detail: badge }];
+    return !e || typeof e.id !== "string" ? [] : [{ id: e.id, name: typeof e.name === "string" ? e.name : e.id, detail: typeof e.hostBadge === "string" ? e.hostBadge : typeof e.owned_by === "string" ? e.owned_by : "Cloud" }];
   });
 };
 const cloudChoices = (route: CloudRoute, rows: ModelRow[]): ModelChoice[] => rows.map((r) => ({ key: `${route}::${r.id}`, label: r.name, detail: r.detail, model: r.id }));
 const simplePicker = (route: CloudRoute, rows: ModelRow[], empty: string): ModelPicker => { const c = cloudChoices(route, rows); return { rows: c, red: [], status: c.length ? null : empty, note: null }; };
-const compatSpec = (r: CompatRoute) => ({
-  parse: parseCompatModels,
-  picker: (l: ModelLists) => simplePicker(r, l[r] ?? [], `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`),
-  defaultModel: (l: ModelLists, s: string | undefined) => s ?? l[r]?.[0]?.id ?? "",
-});
-const CLOUD_ROUTES: Record<CloudRoute, { parse: (raw: unknown) => ModelLists[CloudRoute]; picker: (l: ModelLists, ctx: { allTiers: boolean; filter: string; nearFailed: boolean }) => ModelPicker; defaultModel: (l: ModelLists, saved: string | undefined, allTiers: boolean) => string }> = {
+type PartialLists = Partial<ModelLists>;
+type CloudRouteSpec = { parse: (raw: unknown) => ModelLists[CloudRoute]; picker: (l: PartialLists, ctx: { allTiers: boolean; filter: string; nearFailed: boolean }) => ModelPicker; defaultModel: (l: PartialLists, saved: string | undefined, allTiers: boolean) => string };
+const compatSpec = (r: CompatRoute): CloudRouteSpec => ({ parse: parseCompatModels, picker: (l) => simplePicker(r, l[r] ?? [], `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`), defaultModel: (l, s) => s ?? l[r]?.[0]?.id ?? "" });
+const CLOUD_ROUTES: Record<CloudRoute, CloudRouteSpec> = {
   near: { parse: parseNearModels, picker: (l, { nearFailed }) => { const m = l.near ?? NEAR_CATALOG; return { rows: cloudChoices("near", nearRows(m.filter((x) => !x.red))), red: cloudChoices("near", nearRows(m.filter((x) => x.red))), status: null, note: nearFailed ? "Couldn't refresh live NEAR catalog; showing verified default models." : null }; }, defaultModel: (_l, s) => s ?? NEAR_DEFAULT_MODEL },
   phala: { parse: parseCompatModels, picker: (l) => simplePicker("phala", l.phala ?? [], "Phala models will appear when Cloak can reach Phala."), defaultModel: (_l, s) => s ?? PHALA_DEFAULT_MODEL },
-  venice: { parse: parseVeniceModels, picker: (l, { allTiers }) => simplePicker("venice", veniceRows(l.venice ?? [], allTiers), "Venice models will appear when Cloak can reach Venice."), defaultModel: (l, s, all) => veniceDefault(l.venice, s, all) ?? "" },
+  venice: { parse: parseVeniceModels, picker: (l, { allTiers }) => simplePicker("venice", veniceRows(l.venice ?? [], allTiers), "Venice models will appear when Cloak can reach Venice."), defaultModel: (l, s, all) => veniceDefault(l.venice ?? null, s, all) ?? "" },
   surplus: { parse: parseSurplusModels, picker: (l, { filter }) => { const all = l.surplus ?? SURPLUS_CATALOG, q = filter.trim().toLowerCase(); return simplePicker("surplus", surplusRows(q ? all.filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)) : all), "No Surplus models match that search."); }, defaultModel: (_l, s) => s ?? SURPLUS_DEFAULT_MODEL },
   tempo: { parse: parseBoundlessModels, picker: (l) => simplePicker("tempo", boundlessRows(l.tempo ?? []), "Set up Boundless in Cloud AI to load its model list."), defaultModel: (_l, s) => s ?? BOUNDLESS_DEFAULT_MODEL },
-  zkapi: { parse: parseZkapiModels, picker: (l) => simplePicker("zkapi", zkapiRows(l.zkapi ?? []), "Start Cloak to load zkAPI models."), defaultModel: (l, s) => zkapiDefault(l.zkapi, s) ?? "" },
-  prime_inference: compatSpec("prime_inference"), openrouter: compatSpec("openrouter"), engy: compatSpec("engy"),
-  deepinfra: compatSpec("deepinfra"), akashml: compatSpec("akashml"), chutes: compatSpec("chutes"),
-  orbio_incognito: compatSpec("orbio_incognito"), orbio_gateway: compatSpec("orbio_gateway"),
-  opengradient_private: compatSpec("opengradient_private"), opengradient_verified: compatSpec("opengradient_verified"),
+  zkapi: { parse: parseZkapiModels, picker: (l) => simplePicker("zkapi", zkapiRows(l.zkapi ?? []), "Start Cloak to load zkAPI models."), defaultModel: (l, s) => zkapiDefault(l.zkapi ?? null, s) ?? "" },
+  ...(Object.fromEntries(COMPAT_ROUTES.map((r) => [r, compatSpec(r)])) as Record<CompatRoute, CloudRouteSpec>),
 };
 
+const routeModelLabel = (route: DoorRoute, model: string) => `${DOOR_ROUTE_META[route].label} · ${model}`;
 const waitingWords = (part: StopPart, { title, remedy, startAgain }: Stop) => (startAgain && part === "vm" ? `${title} Start Cloak again to send.` : `${title} ${remedy}`);
 const modelStopWords = ({ title, fix }: ModelStop) => `${title} ${fix === "repair" ? "Repair" : "Download"} it to ask.`;
 const isTokenRoute = (r: DoorRoute) => r === "venice" || r === "surplus" || r === "tempo";
@@ -148,13 +136,10 @@ const EffortMenu = ({ effort, onChange }: { effort: ResponseEffort; onChange: (e
 };
 
 const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint, retryModel, busy, onRetry, onDismiss, onShowSent }: { msg: ChatMessage; failure: ChatFailure; newest: boolean; retryHint?: string; retryModel?: string; busy: boolean; onRetry: (f: ChatFailure) => void; onDismiss: () => void; onShowSent: () => void }) {
-  const charged = msg.route !== "local" && failure.kind === "mayHaveSent", headerLabel = `${DOOR_ROUTE_META[msg.route].label} · ${msg.model}`;
+  const charged = msg.route !== "local" && failure.kind === "mayHaveSent", header = routeModelLabel(msg.route, msg.model);
   return (
     <article aria-label={failure.stopped ? "Stopped request" : "Failed request"} className="me-2 sm:me-6 rounded-[9px] bg-warn-bg p-3.5 space-y-2" style={{ border: msg.nearSignature ? signatureBorder(msg.nearSignature) : "1px solid var(--status-amber-border)" }}>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-        <span className="min-w-0 truncate font-semibold" title={headerLabel}>{headerLabel}</span>
-        <div className="flex items-center gap-1.5">{msg.sentRequest && <SentButton onClick={onShowSent} />}<StatusPill tone={msg.neuralPiiBlocked ? "red" : "amber"} icon={<TriangleAlert aria-hidden="true" className="h-3 w-3" />}>{msg.neuralPiiBlocked ? "Firewall · Unavailable" : failure.stopped ? "Stopped" : "Not answered"}</StatusPill></div>
-      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]"><span className="min-w-0 truncate font-semibold" title={header}>{header}</span><div className="flex items-center gap-1.5">{msg.sentRequest && <SentButton onClick={onShowSent} />}<StatusPill tone={msg.neuralPiiBlocked ? "red" : "amber"} icon={<TriangleAlert aria-hidden="true" className="h-3 w-3" />}>{msg.neuralPiiBlocked ? "Firewall · Unavailable" : failure.stopped ? "Stopped" : "Not answered"}</StatusPill></div></div>
       {msg.text && <AnswerText text={msg.text} />}{msg.nearSignature && <SignatureLine signature={msg.nearSignature} />}
       <p className="text-[12px] text-sec"><bdi>{sentLine(msg.route, failure.kind)}</bdi></p>
       {newest && (retryHint || retryModel) && <p className="text-[12px] [overflow-wrap:anywhere]" dir="auto">{retryHint ?? `Ask Again will use the built-in model ${retryModel}.`}</p>}
@@ -170,16 +155,13 @@ const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint,
 const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueCloud, reading, onTryCloud, onShowSent, onToggleRead, onAnnounce }: {
   msg: ChatMessage; index: number; canContinueCloud: boolean; reading: boolean; onTryCloud: (i: number) => void; onShowSent: (turnId: string | null) => void; onToggleRead: (id: string, text: string) => void; onAnnounce: (m: string) => void;
 }) {
-  const [openCits, setOpenCits] = useState<Record<number, boolean>>({});
-  const labels = msg.route === "local" && msg.guarantees?.includes("Local server")
-    ? msg.guarantees.map((label) => label === "Stayed on this PC" ? "Location unverified" : label)
-    : msg.guarantees;
-  const headerLabel = msg.role === "user" ? "You" : `${DOOR_ROUTE_META[msg.route].label} · ${msg.model}`;
+  const [openCits, setOpenCits] = useState<Record<number, boolean>>({}), isUser = msg.role === "user", header = isUser ? "You" : routeModelLabel(msg.route, msg.model);
+  const labels = msg.route === "local" && msg.guarantees?.includes("Local server") ? msg.guarantees.map((l) => (l === "Stayed on this PC" ? "Location unverified" : l)) : msg.guarantees;
   return (
-    <article aria-label={msg.role === "user" ? "Your message" : "Assistant reply"} className={`rounded-[9px] p-3.5 space-y-2 border [content-visibility:auto] [contain-intrinsic-size:auto_120px] ${msg.role === "user" ? "ms-4 sm:ms-10" : "me-2 sm:me-6"} ${msg.blocked ? "bg-err-bg border-err-border" : msg.role === "user" ? "bg-subtle border-strong" : "bg-card border-hairline"}`} style={!msg.blocked && msg.role === "assistant" && msg.nearSignature ? { border: signatureBorder(msg.nearSignature) } : undefined}>
+    <article aria-label={isUser ? "Your message" : "Assistant reply"} className={`rounded-[9px] p-3.5 space-y-2 border [content-visibility:auto] [contain-intrinsic-size:auto_120px] ${isUser ? "ms-4 sm:ms-10" : "me-2 sm:me-6"} ${msg.blocked ? "bg-err-bg border-err-border" : isUser ? "bg-subtle border-strong" : "bg-card border-hairline"}`} style={!msg.blocked && !isUser && msg.nearSignature ? { border: signatureBorder(msg.nearSignature) } : undefined}>
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-        <span className="min-w-0 truncate font-semibold" title={headerLabel}>{headerLabel}</span>
-        {msg.role === "assistant" && (
+        <span className="min-w-0 truncate font-semibold" title={header}>{header}</span>
+        {!isUser && (
           <div className="flex flex-wrap items-center gap-1.5">
             {msg.route === "local" && !msg.blocked && canContinueCloud && <button type="button" title="Open a linked cloud chat and review the exact outgoing request before sending. Local files and notes aren't attached to the cloud chat." onClick={() => onTryCloud(index)} className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-sec cursor-pointer transition-colors hover:bg-active"><Cloud aria-hidden="true" className="h-3 w-3" />Try a cloud model…</button>}
             {msg.sentRequest && <SentButton onClick={() => onShowSent(msg.sentRequest?.turnId ?? null)} />}
@@ -191,7 +173,7 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
           </div>
         )}
       </div>
-      {msg.role === "assistant" ? <AnswerText text={msg.text} /> : msg.reworded !== undefined ? <WordingPanes original={msg.text} rewritten={<MessageText text={msg.reworded} />} /> : <MessageText text={msg.text} />}
+      {!isUser ? <AnswerText text={msg.text} /> : msg.reworded !== undefined ? <WordingPanes original={msg.text} rewritten={<MessageText text={msg.reworded} />} /> : <MessageText text={msg.text} />}
       {msg.attachments && <AttachmentChips files={msg.attachments} resolveHeld />}
       {msg.nearSignature && <SignatureLine signature={msg.nearSignature} answer={msg.text} />}
       {msg.surplusReceipt && <SurplusReceiptLine receipt={msg.surplusReceipt} onAnnounce={onAnnounce} />}
@@ -220,25 +202,19 @@ function SendOptions({ blocked, neverReword, onSendOriginal, onNeverReword }: { 
 }
 
 export function ChatView({
-  history, state, localServers, ragFolders, credentialsStatus, phase3Status, onRefreshState, onStateUpdated,
-  onRefreshLocalServers, onUpdateRule, onUpdateSettings, onOpenGeneral, onOpenConnectedApps, onOpenLiveTraffic,
-  onOpenLocalModels, onOpenPrivateCloud, onOpenPhonePairing, drawerOpen = true, drawerOverlay = false, onToggleDrawer, onStartAgain, onStartCloak, onAnnounce, openRequest, onOpenRequestHandled,
+  history, state, localServers, ragFolders, credentialsStatus, phase3Status, onRefreshState, onStateUpdated, onRefreshLocalServers, onUpdateRule, onUpdateSettings,
+  onOpenGeneral, onOpenConnectedApps, onOpenLiveTraffic, onOpenLocalModels, onOpenPrivateCloud, onOpenPhonePairing, drawerOpen = true, drawerOverlay = false, onToggleDrawer, onStartAgain, onStartCloak, onAnnounce, openRequest, onOpenRequestHandled,
 }: ChatViewProps) {
   const zkapiReady = Boolean(phase3Status?.zkapiReady), cloakRunning = phase3Status?.torState === "running" && phase3Status?.vmState === "running";
   const cloudStop = phase3Status ? firstStop(phase3Status) : null, tempoAvailable = Boolean(credentialsStatus?.senderSidecarAvailable), isLocalProfile = state.securityProfile === "localOnly";
   const [startingAgain, setStartingAgain] = useState(false), [pickedRoute, setPickedRoute] = useState<DoorRoute>(() => (!routeAllowedInProfile(state.defaultRoute, state.securityProfile) || (state.defaultRoute === "tempo" && !tempoAvailable) ? "local" : state.defaultRoute));
   const chat = history.openChat, { messages } = chat, [visibleLimit, setVisibleLimit] = useState(WINDOW_STEP);
-  useEffect(() => { setVisibleLimit(WINDOW_STEP); }, [chat.id]);
-
   const [readingModels, setReadingModels] = useState(false), sending = chat.pending !== null || readingModels, [starting, setStarting] = useState<string | null>(null);
-  const modelStart = useRef<Promise<ManagedLlamaStatusDto> | null>(null), [cloakStarts, setCloakStarts] = useState<Record<string, { started: number; stop: AbortController }>>({});
-  const cloakStart = cloakStarts[chat.id] ?? null;
-  const busy = sending || history.busy || cloakStart !== null;
+  const modelStart = useRef<Promise<{ status: ManagedLlamaStatusDto | null; error: unknown | null }> | null>(null), [cloakStarts, setCloakStarts] = useState<Record<string, { started: number; stop: AbortController }>>({});
+  const cloakStart = cloakStarts[chat.id] ?? null, busy = sending || history.busy || cloakStart !== null, taskmarket = chat.source === "taskmarket";
   const stoppable = chat.pending !== null && (chat.pending.steps !== undefined || chat.pending.route !== "tempo") && starting === null && cloakStart === null;
-  const taskmarket = chat.source === "taskmarket";
   const [providerSwitch, setProviderSwitch] = useState<{ chat: string; route: DoorRoute } | null>(null), chatStarted = messages.length > 0 || chat.unsent !== null || chat.rewording !== null;
-  const allDrafts = useSyncExternalStore(history.subscribeDrafts, history.readDrafts);
-  const curDraft = allDrafts[chat.id] ?? EMPTY_DRAFT, { route: draftRoute, text: prompt, files: draftFiles, notice: draftNotice } = curDraft;
+  const allDrafts = useSyncExternalStore(history.subscribeDrafts, history.readDrafts), curDraft = allDrafts[chat.id] ?? EMPTY_DRAFT, { route: draftRoute, text: prompt, files: draftFiles, notice: draftNotice } = curDraft;
   const route = (providerSwitch?.chat === chat.id ? providerSwitch.route : undefined) ?? messages.at(-1)?.route ?? chat.unsent?.resend.route ?? chat.rewording?.route ?? (draftRoute && routeAllowedInProfile(draftRoute, state.securityProfile) && (draftRoute !== "tempo" || tempoAvailable) ? draftRoute : pickedRoute);
   const chatModel = route === "local" ? undefined : (messages.filter((m) => m.route === route).at(-1)?.model ?? (chat.unsent?.resend.route === route ? chat.unsent.resend.model : undefined));
   const venicePays = messages.find((m) => m.route === "venice" && m.pays !== undefined)?.pays ?? state.venicePays, agentChat = chatStarted ? messages[0]?.agent === true : !taskmarket && state.platform !== "linux" && history.agentOn && hasAgent(route);
@@ -250,29 +226,32 @@ export function ChatView({
   const rewordingChat = history.chats.find((c) => c.rewording !== null), rewordsElsewhere = rewordsHere && rewordingChat !== undefined && rewordingChat.id !== chat.id, boxHeld = chat.unsent !== null || (rewordsHere && (rewordingChat !== undefined || !canReword));
   const [switching, setSwitching] = useState<{ to: DoorRoute; from: DoorRoute; turns: number; go: (chatId: string, fresh: boolean) => void } | null>(null);
   const [suggesting, setSuggesting] = useState(false), [suggestions, setSuggestions] = useState<SmartPrivateSuggestionDto[] | null>(null);
-  const [lists, setLists] = useState<ModelLists>({ near: null, phala: null, venice: null, surplus: null, tempo: null, zkapi: null, prime_inference: null, openrouter: null, engy: null, deepinfra: null, akashml: null, chutes: null, orbio_incognito: null, orbio_gateway: null, opengradient_private: null, opengradient_verified: null });
-  const [surplusFilter, setSurplusFilter] = useState(""), [nearFailed, setNearFailed] = useState(false);
-  const loads = useRef(new Map<CloudRoute, Promise<ModelLists[CloudRoute]>>()), [managed, setManaged] = useState<ManagedLlamaStatusDto | null>(null), [builtIns, setBuiltIns] = useState<GgufModelStatusDto[]>([]), [catalogMemGb, setCatalogMemGb] = useState<number | null>(null), [downloading, setDownloading] = useState<ReadonlySet<string>>(() => new Set()), [dlProgress, setDlProgress] = useState<Record<string, ModelDownloadProgressEvent>>({});
-  const [looking, setLooking] = useState(false), lookGen = useRef(0), [deleting, setDeleting] = useState<string | null>(null), [focusAfterDelete, setFocusAfterDelete] = useState<{ chat: string | null } | null>(null);
+  const [lists, setLists] = useState<PartialLists>({}), [surplusFilter, setSurplusFilter] = useState(""), [nearFailed, setNearFailed] = useState(false);
+  const loads = useRef(new Map<CloudRoute, Promise<ModelLists[CloudRoute]>>()), [managed, setManaged] = useState<ManagedLlamaStatusDto | null>(null), [catalog, setCatalog] = useState<GgufCatalogSnapshotDto | null>(null);
+  const builtIns = catalog?.models ?? [], catalogMemGb = catalog?.memoryGb ?? null;
+  const [looking, setLooking] = useState(false), lookSeq = useSeqGuard(), [deleting, setDeleting] = useState<string | null>(null), [focusAfterDelete, setFocusAfterDelete] = useState<{ chat: string | null } | null>(null);
   const [sentFor, setSentFor] = useState<string | null>(null), [review, setReview] = useState<{ chatId: string; of: "box" | "unsent"; ready: ReadyReview; stale: boolean } | null>(null), [reviewBusy, setReviewBusy] = useState(false);
   const activeProject = state.projectProfiles.find((p) => p.id === state.activeProjectId);
-  const maskInput = useMemo(() => ({ text: prompt.trim(), mask: state.firewallSnapshot.maskEntities }), [chat.id, prompt, state.firewallSnapshot.maskEntities, state.privateWords, state.activeProjectId, activeProject?.privateTerms]);
-  const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeqRef = useRef(0), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [masked, setPreview] = useState<{ input: typeof maskInput; result: ScrubPreviewResult } | null>(null), [error, setError] = useState<{ chat: string; text: string } | null>(null);
+  const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeq = useSeqGuard(), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [error, setError] = useState<{ chat: string; text: string } | null>(null);
   activeChatIdRef.current = chat.id;
   const endRef = useRef<HTMLDivElement | null>(null), transcriptRef = useRef<HTMLDivElement | null>(null), nearBottomRef = useRef(true), prevChatIdRef = useRef(chat.id), modelSelectRef = useRef<HTMLSelectElement | null>(null), composerRef = useRef<HTMLTextAreaElement | null>(null), composerFormRef = useRef<HTMLFormElement | null>(null), wasAnswering = useRef(false), onScreen = useRef(false), readingId = useReading();
   const setPrompt = (text: string, target = route, id = activeChatIdRef.current) => history.updateDraft(id, (d) => ({ ...d, text, route: target }));
-  const attachmentSession = useRef(0);
-  useEffect(() => { setReview((r) => (r && r.chatId !== chat.id ? null : r)); }, [chat.id]);
-  const [attaching, setAttaching] = useState(0), [attachingRecordings, setAttachingRecordings] = useState(0), [dropping, setDropping] = useState(false);
+  const attachmentSession = useRef(0), [attaching, setAttaching] = useState(0), [attachingRecordings, setAttachingRecordings] = useState(0), [dropping, setDropping] = useState(false);
   useLayoutEffect(() => { setAttaching(0); setAttachingRecordings(0); return () => { attachmentSession.current++; }; }, [chat.id, route]);
   const [modal, setModal] = useState<null | "projects" | "quickstart">(null), [exportedTraceIds, setExportedTraceIds] = useState<Set<string>>(() => new Set()), [traceBusy, setTraceBusy] = useState(false), [phonePairedName, setPhonePairedName] = useState<string | null>(null);
-  const [trioGuideDismissed, setTrioGuideDismissed] = useState(() => { try { return window.localStorage.getItem("sh.regents.cloak.trioGuideDismissed") === "true"; } catch { return false; } });
+  const [trioGuideDismissed, setTrioGuideDismissed] = useLocalStorageState("sh.regents.cloak.trioGuideDismissed", false, (r) => r === "true");
 
   const fail = (err: unknown, id = chat.id) => setError({ chat: id, text: errText(err) });
   const syncTraces = (s: NearTracesSnapshotDto) => setExportedTraceIds(new Set(s.exported.map((f) => f.chatId.toLowerCase())));
+  const readRewordingModel = useEffectEvent(() => { const id = chat.id; cloakIpc.getRewordingModel().then(setRewordingModel, (e: unknown) => fail(e, id)); });
+  useEffect(() => { readRewordingModel(); }, []);
+  const { downloads: dlProgress } = useModelDownloads(catalog, () => {
+    readRewordingModel(); cloakIpc.listGgufCatalog().then(setCatalog).catch(() => undefined); cloakIpc.getManagedLlamaStatus().then(setManaged).catch(() => undefined);
+  });
+  const isDownloading = (id: string) => id in dlProgress;
   const rewordNeed = !rewordsHere || !rewordingModel || canReword ? null
     : !rewordingModel.fits ? `${rewordingModel.blocked ?? "This PC can't run the model."} Rewording is on, so nothing goes as written. ${rewordLocked ? "Use Local AI to chat." : "Turn Rewrite wording off in Connected Apps, or use Local AI or NEAR."}`
-    : rewordingModel.state === "downloading" || downloading.has(rewordingModel.id) ? "Downloading the Prompt Rewriter. You can send once it is on this PC."
+    : rewordingModel.state === "downloading" || isDownloading(rewordingModel.id) ? "Downloading the Prompt Rewriter. You can send once it is on this PC."
     : rewordingModel.blocked !== null ? `${rewordingModel.blocked} Free up space to download the Prompt Rewriter.` : "Download the Prompt Rewriter to send. Rewording is on, so nothing goes as written.";
 
   const { dictating, transcribing, toggle: toggleDictation, cancel: cancelDictation } = useDictation({
@@ -280,10 +259,19 @@ export function ChatView({
     onNoSpeech: () => onAnnounce("No speech heard. Try again."), onError: (text) => setError({ chat: activeChatIdRef.current, text }),
   });
 
-  useEffect(() => { stopReading(); cancelDictation(); }, [chat.id, route, cancelDictation]);
+  useEffect(() => {
+    setVisibleLimit(WINDOW_STEP);
+    setReview((r) => (r && r.chatId !== chat.id ? null : r));
+  }, [chat.id]);
+  useEffect(() => {
+    stopReading();
+    cancelDictation();
+    setError((p) => (p && p.chat === chat.id ? null : p));
+  }, [chat.id, route, cancelDictation]);
   useEffect(() => { if (isLocalProfile) return; let a = true; void cloakIpc.listNearTraces().then((s) => { if (a) syncTraces(s); }).catch(() => {}); return () => { a = false; }; }, [isLocalProfile, state.nearShareTraces]);
-  useEffect(() => { if (isLocalProfile) return; let a = true; void cloakIpc.getPhoneCompanionStatus(false).then((st) => { if (a) setPhonePairedName(st.pairedDeviceName ?? null); }).catch(() => {}); return () => { a = false; }; }, [isLocalProfile]);
-  useTauriEvent(cloakIpc.onPhoneCompanionUpdated, () => { void cloakIpc.getPhoneCompanionStatus(false).then((st) => setPhonePairedName(st.pairedDeviceName ?? null)).catch(() => {}); });
+  const refreshPhoneName = useCallback(() => { void cloakIpc.getPhoneCompanionStatus(false).then((st) => setPhonePairedName(st.pairedDeviceName ?? null)).catch(() => {}); }, []);
+  useEffect(() => { if (!isLocalProfile) refreshPhoneName(); }, [isLocalProfile, refreshPhoneName]);
+  useTauriEvent(cloakIpc.onPhoneCompanionUpdated, refreshPhoneName);
   useEffect(() => { onScreen.current = true; const h = () => { if (document.hidden) stopReading(); }; document.addEventListener("visibilitychange", h); return () => { onScreen.current = false; document.removeEventListener("visibilitychange", h); }; }, []);
   const onReplyArrived = useEffectEvent((chatId: string, reply: ChatMessage) => { if (onScreen.current && chatId === chat.id && state.localVoiceAutoSpeak && reply.text.trim()) readAloud(reply.id, reply.text).catch((e) => fail(e, chatId)); });
   useEffect(() => { if (!routeAllowedInProfile(pickedRoute, state.securityProfile)) setPickedRoute("local"); }, [pickedRoute, state.securityProfile]);
@@ -294,59 +282,54 @@ export function ChatView({
     loads.current.set(listRoute, load); return load;
   };
   const lookForLocalModels = async () => {
-    const gen = ++lookGen.current; setLooking(true);
-    try { const [, status, catalog] = await Promise.all([onRefreshLocalServers(), cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]); if (gen === lookGen.current) { setManaged(status); setBuiltIns(catalog.models); setCatalogMemGb(catalog.memoryGb); if (catalog.activeDownloads?.length) setDownloading(new Set(catalog.activeDownloads)); } }
-    catch (err) { fail(err); } finally { if (gen === lookGen.current) setLooking(false); }
+    const seq = lookSeq.next();
+    setLooking(true);
+    try {
+      const [, status, nextCatalog] = await Promise.all([onRefreshLocalServers(), cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]);
+      if (lookSeq.isCurrent(seq)) {
+        setManaged(status);
+        setCatalog(nextCatalog);
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      if (lookSeq.isCurrent(seq)) setLooking(false);
+    }
   };
-  const readRewordingModel = useEffectEvent(() => { const id = chat.id; cloakIpc.getRewordingModel().then(setRewordingModel, (e: unknown) => fail(e, id)); });
-  useEffect(() => { readRewordingModel(); }, []);
-  useTauriEvent(cloakIpc.onModelDownloadProgress, (ev) => {
-    const underWay = ev.phase === "downloading" || ev.phase === "verifying";
-    setDownloading((prev) => { if (prev.has(ev.modelId) === underWay) return prev; const next = new Set(prev); if (underWay) next.add(ev.modelId); else next.delete(ev.modelId); return next; });
-    setDlProgress((prev) => { if (underWay) return { ...prev, [ev.modelId]: ev }; if (!(ev.modelId in prev)) return prev; const next = { ...prev }; delete next[ev.modelId]; return next; });
-    if (!underWay) readRewordingModel();
-    if (ev.phase === "complete" || ev.phase === "paused" || ev.phase === "cancelled" || ev.phase === "failed") { cloakIpc.listGgufCatalog().then((c) => { setBuiltIns(c.models); setCatalogMemGb(c.memoryGb); }).catch(() => undefined); cloakIpc.getManagedLlamaStatus().then(setManaged).catch(() => undefined); }
-  });
-  const onModelsShown = useEffectEvent(() => { if (route === "local") void lookForLocalModels(); else if (routeAllowedInProfile(route, state.securityProfile) && !state.offlineSessionEnforced && !(route === "zkapi" && !zkapiReady) && lists[route] === null) loadModels(route).catch(() => undefined); });
+  const onModelsShown = useEffectEvent(() => { if (route === "local") void lookForLocalModels(); else if (routeAllowedInProfile(route, state.securityProfile) && !state.offlineSessionEnforced && !(route === "zkapi" && !zkapiReady) && lists[route] == null) loadModels(route).catch(() => undefined); });
   useEffect(() => { onModelsShown(); }, [route]);
   const saveChatModel = async (r: CloudRoute, model: string) => { try { await cloakIpc.setChatModel(r, model); } catch (err) { fail(err); } };
   const onVeniceListed = useEffectEvent((list: VeniceModel[]) => { const pick = veniceDefault(list, state.chatModels.venice, state.veniceAllTiers); if (pick !== undefined && pick !== state.chatModels.venice) void saveChatModel("venice", pick); });
-  useEffect(() => { if (lists.venice !== null) onVeniceListed(lists.venice); }, [lists.venice]);
+  useEffect(() => { if (lists.venice != null) onVeniceListed(lists.venice); }, [lists.venice]);
 
+  const hasProgress = (m: GgufModelStatusDto) => (m.id in dlProgress) || m.hasPartials || m.downloadedBytes > 0;
+  const isRecModel = (m: GgufModelStatusDto) => m.recommended || m.hardwareRecommended || (catalogMemGb != null && catalogMemGb >= 32 && isFeatured32GbModel(m));
   const picker = useMemo((): ModelPicker => {
     if (route !== "local") return CLOUD_ROUTES[route].picker(lists, { allTiers: state.veniceAllTiers, filter: surplusFilter, nearFailed });
     if (looking && !builtIns.length && !localServers.length) return { rows: [], red: [], status: "Looking for models on this PC…", note: null };
-    const offered = builtIns.filter((m) => m.installed || m.filename.toLowerCase().endsWith(".gguf"));
-    const kept = offered.filter((m) => m.recommended || m.hardwareRecommended || m.installed || m.hasPartials || m.downloadedBytes > 0 || downloading.has(m.id) || (managed?.running && managed.modelId === m.id) || (catalogMemGb != null && catalogMemGb >= 32 && m.id === "qwen4-35b-a3b-ud-q3"));
+    const offered = builtIns.filter((m) => m.installed || isGgufRunnable(m));
+    const kept = offered.filter((m) => isRecModel(m) || m.installed || hasProgress(m) || (managed?.running && managed.modelId === m.id));
     const rows: ModelChoice[] = [
-      ...(kept.length ? kept : offered).map((m) => { const detail = [m.installed ? "Ready" : downloading.has(m.id) ? "Downloading…" : "Download needed", ...(m.hasVisionMmproj ? ["Vision"] : []), ...(m.capabilities.includes("Coding tools") ? ["Tools"] : [])].join(" · "); return { key: `builtin::${m.id}`, label: `${m.name} · ${detail}`, detail, model: m.name, builtInId: m.id, effort: m.capabilities.includes("Thinking depth") }; }),
+      ...(kept.length ? kept : offered).map((m) => { const detail = [m.installed ? "Ready" : (m.id in dlProgress) ? "Downloading…" : "Download needed", ...(m.hasVisionMmproj ? ["Vision"] : []), ...(m.capabilities.includes("Coding tools") ? ["Tools"] : [])].join(" · "); return { key: `builtin::${m.id}`, label: `${m.name} · ${detail}`, detail, model: m.name, builtInId: m.id, effort: m.capabilities.includes("Thinking depth") }; }),
       ...localServers.flatMap((srv) => srv.models.map((m) => ({ key: `local::${srv.baseUrl}::${m}`, label: `${m} · ${srv.baseUrl}`, detail: srv.baseUrl, model: m, serverBaseUrl: srv.baseUrl, effort: srv.effortModels.includes(m) }))),
     ];
     return { rows, red: [], status: rows.length ? null : "Cloak couldn't find any models on this PC.", note: null };
-  }, [route, looking, managed, builtIns, catalogMemGb, downloading, localServers, lists, nearFailed, state.veniceAllTiers, surplusFilter]);
+  }, [route, looking, managed, builtIns, catalogMemGb, dlProgress, localServers, lists, nearFailed, state.veniceAllTiers, surplusFilter]);
 
-  const hasLocalReady = builtIns.some((m) => m.installed) || localServers.some((s) => s.models.length > 0);
-  const fittingBuiltIns = useMemo(() => builtIns.filter((m) => m.filename.toLowerCase().endsWith(".gguf") && (catalogMemGb == null || catalogMemGb >= m.needsMemoryGb)), [builtIns, catalogMemGb]);
-  const primaryRec = useMemo(() => fittingBuiltIns.find((m) => m.recommended) ?? fittingBuiltIns.find((m) => m.hardwareRecommended) ?? fittingBuiltIns[0] ?? null, [fittingBuiltIns]);
-  const onboardingModel = useMemo(() => route !== "local" || hasLocalReady ? null : (builtIns.find((m) => !m.installed && (downloading.has(m.id) || m.hasPartials || m.downloadedBytes > 0)) ?? primaryRec), [route, hasLocalReady, builtIns, downloading, primaryRec]);
-  const altRecs = useMemo(() => (!onboardingModel || downloading.has(onboardingModel.id) || onboardingModel.hasPartials || onboardingModel.downloadedBytes > 0) ? [] : fittingBuiltIns.filter((m) => m.id !== onboardingModel.id && !m.installed && (m.recommended || m.hardwareRecommended || (catalogMemGb != null && catalogMemGb >= 32 && m.id === "qwen4-35b-a3b-ud-q3"))), [onboardingModel, downloading, fittingBuiltIns, catalogMemGb]);
+  const { primaryRec, onboardingModel, altRecs } = useMemo(() => {
+    const fitting = builtIns.filter((m) => isGgufRunnable(m) && (catalogMemGb == null || catalogMemGb >= m.needsMemoryGb));
+    const primary = fitting.find((m) => m.recommended) ?? fitting.find((m) => m.hardwareRecommended) ?? fitting[0] ?? null;
+    const ready = builtIns.some((m) => m.installed) || localServers.some((s) => s.models.length > 0);
+    const onboarding = route !== "local" || ready ? null : (builtIns.find((m) => !m.installed && hasProgress(m)) ?? primary);
+    return { primaryRec: primary, onboardingModel: onboarding, altRecs: !onboarding || hasProgress(onboarding) ? [] : fitting.filter((m) => m.id !== onboarding.id && !m.installed && isRecModel(m)) };
+  }, [route, builtIns, localServers, dlProgress, catalogMemGb]);
 
   const startingModel = (r: DoorRoute) => (r === "local" ? state.defaultModel : CLOUD_ROUTES[r].defaultModel(lists, state.chatModels[r], state.veniceAllTiers));
-  const activeModel = chatModel ?? startingModel(route);
-  const configured = credentialsStatus?.configuredProviders;
-  const continueRoutes: CloudRoute[] = ["near"];
-  if (configured?.includes("phala")) continueRoutes.push("phala");
-  continueRoutes.push("venice", "surplus");
-  if (tempoAvailable) continueRoutes.push("tempo");
-  continueRoutes.push(...COMPAT_ROUTES.filter((r) => configured?.includes(r)));
-  if (state.platform !== "linux" && phase3Status?.zkapiSupported !== false) continueRoutes.push("zkapi");
-  const continueOptions: ContinueOption[] = continueRoutes
-    .filter((r) => routeAllowedInProfile(r, state.securityProfile))
-    .map((r) => ({ route: r, model: startingModel(r) }));
-  const server = route === "local" ? state.localServerUrl : null;
-  const shownChoices = [...picker.rows, ...picker.red];
-  const activeChoice: ModelChoice | null = !activeModel ? null : (shownChoices.find((c) => c.model === activeModel && (c.serverBaseUrl ?? null) === server)
-    ?? { key: `active::${activeModel}`, label: server ? `${activeModel} · ${server}` : route === "local" ? localModelName(activeModel) : activeModel, detail: server ?? "", model: activeModel });
+  const activeModel = chatModel ?? startingModel(route), configured = credentialsStatus?.configuredProviders;
+  const continueOptions: ContinueOption[] = (["near", ...(configured?.includes("phala") ? ["phala" as const] : []), "venice", "surplus", ...(tempoAvailable ? ["tempo" as const] : []), ...COMPAT_ROUTES.filter((r) => configured?.includes(r)), ...(state.platform !== "linux" && phase3Status?.zkapiSupported !== false ? ["zkapi" as const] : [])] as CloudRoute[])
+    .filter((r) => routeAllowedInProfile(r, state.securityProfile)).map((r) => ({ route: r, model: startingModel(r) }));
+  const server = route === "local" ? state.localServerUrl : null, shownChoices = [...picker.rows, ...picker.red];
+  const activeChoice: ModelChoice | null = !activeModel ? null : (shownChoices.find((c) => c.model === activeModel && (c.serverBaseUrl ?? null) === server) ?? { key: `active::${activeModel}`, label: server ? `${activeModel} · ${server}` : route === "local" ? localModelName(activeModel) : activeModel, detail: server ?? "", model: activeModel });
   const unlistedChoice = activeChoice && !shownChoices.includes(activeChoice) ? activeChoice : null, modelStop = route === "local" && state.localServerUrl === null ? (managed?.stop ?? null) : null;
 
   const openNewChat = (nextRoute: DoorRoute) => { if (!history.busy) { history.newChat(); setPickedRoute(nextRoute); } };
@@ -371,16 +354,14 @@ export function ChatView({
     if (openedRequest.current === req) return; openedRequest.current = req;
     if (req.kind === "compose") {
       history.setAgentOn(false); const opened = history.newChat(req.source); if (req.route) setPickedRoute(req.route);
-      if (opened) setPrompt(req.text, req.route ?? pickedRoute, opened);
-      requestAnimationFrame(() => composerRef.current?.focus());
+      if (opened) setPrompt(req.text, req.route ?? pickedRoute, opened); requestAnimationFrame(() => composerRef.current?.focus());
     } else if (req.route === null) startNewChat(); else openNewChat(req.route);
     onOpenRequestHandled();
   });
   useEffect(() => { if (openRequest && !history.busy) onOpenRequest(openRequest); }, [openRequest, history.busy]);
 
   const attachFiles = async (paths?: string[]) => {
-    const session = attachmentSession.current;
-    paths ??= await pickAttachmentFiles();
+    const session = attachmentSession.current; paths ??= await pickAttachmentFiles();
     if (!paths.length || session !== attachmentSession.current) return;
     const recs = paths.filter(isRecording).length; setAttaching((n) => n + 1); setAttachingRecordings((n) => n + recs);
     const read = await Promise.allSettled(paths.map(async (p) => photoForLocalModel(await cloakIpc.readChatAttachment(p))));
@@ -390,25 +371,24 @@ export function ChatView({
     history.updateDraft(activeChatIdRef.current, (d) => ({ ...d, route: "local", files: [...d.files.filter((f) => !files.some((nf) => nf.name === f.name)), ...files], notice: errors.length ? errors.join(" ") : null }));
   };
   const onDragDrop = useEffectEvent((ev: DragDropEvent) => {
-    if (ev.type === "leave") { setDropping(false); return; }
+    if (ev.type === "leave") return setDropping(false);
     const ratio = window.devicePixelRatio, under = document.elementFromPoint(ev.position.x / ratio, ev.position.y / ratio), onComp = under !== null && composerFormRef.current?.contains(under) === true;
-    if (ev.type !== "drop") { setDropping(onComp && route === "local"); return; }
+    if (ev.type !== "drop") return setDropping(onComp && route === "local");
     setDropping(false); if (!onComp) return;
     if (route === "local") void attachFiles(ev.paths); else history.updateDraft(chat.id, (d) => ({ ...d, route, notice: CLOUD_DROP_NOTICE }));
   });
   useEffect(() => { if (!isTauriRuntime()) return; let live = true, stop = () => {}; void getCurrentWebview().onDragDropEvent((e) => onDragDrop(e.payload)).then((u) => { if (live) stop = u; else u(); }); return () => { live = false; stop(); }; }, []);
-  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
+  useWindowKeydown((e) => {
     const ctrlOnly = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey, ctrlShift = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
     if (ctrlOnly && e.key.toLowerCase() === "n" && !document.querySelector("dialog[open]")) { e.preventDefault(); startNewChat(); }
     else if (ctrlOnly && e.key === "." && stoppable) { e.preventDefault(); stopTurn(); }
     else if (ctrlShift && e.key.toLowerCase() === "d" && !sending && !transcribing && !document.querySelector("dialog[open]")) { e.preventDefault(); void toggleDictation(); }
   });
-  useEffect(() => { const fn = (e: KeyboardEvent) => onShortcut(e); window.addEventListener("keydown", fn); return () => window.removeEventListener("keydown", fn); }, []);
 
   const handleModelChange = async (key: string) => {
     const choice = shownChoices.find((c) => c.key === key); if (!choice) return;
     if (route === "local") {
-      const builtIn = builtIns.find((m) => m.id === choice.builtInId); if (builtIn && !builtIn.installed) { onOpenLocalModels(); return; }
+      const builtIn = builtIns.find((m) => m.id === choice.builtInId); if (builtIn && !builtIn.installed) return onOpenLocalModels();
       const baseUrl = builtIn ? null : choice.serverBaseUrl; if (baseUrl === undefined) return;
       try { await cloakIpc.setLocalServer(baseUrl, choice.model); await onRefreshState(); } catch (err) { fail(err); }
       return;
@@ -421,20 +401,15 @@ export function ChatView({
   const listedChats = history.chats.filter((c) => !isEmptyChat(c, allDrafts[c.id])), cancelRewrite = (id: string | undefined) => { if (id) cloakIpc.cancelReword(id).catch((e) => fail(e)); };
   const deleteChat = async () => {
     if (deleting === null) return;
-    const id = deleting, at = listedChats.findIndex((c) => c.id === id); setFocusAfterDelete({ chat: listedChats[at + 1]?.id ?? listedChats[at - 1]?.id ?? null }); setDeleting(null);
-    cloakStarts[id]?.stop.abort();
+    const id = deleting, at = listedChats.findIndex((c) => c.id === id); setFocusAfterDelete({ chat: listedChats[at + 1]?.id ?? listedChats[at - 1]?.id ?? null }); setDeleting(null); cloakStarts[id]?.stop.abort();
     if (await history.remove(id)) {
       if (listedChats[at]?.messages[0]?.route === "near") { try { syncTraces(await cloakIpc.removeNearTrace(id)); } catch (e) { fail(e); } }
       onAnnounce("Chat deleted");
     }
   };
 
-  const canUseNotes = !taskmarket && chat.continuedFrom === null && ragFolders.length > 0;
-  const useRag = canUseNotes && history.includeNotes;
-  const livePendingText = useSyncExternalStore(
-    history.subscribeStreams,
-    () => history.readStream(chat.pending?.turnId),
-  );
+  const canUseNotes = !taskmarket && chat.continuedFrom === null && ragFolders.length > 0, useRag = canUseNotes && history.includeNotes;
+  const livePendingText = useSyncExternalStore(history.subscribeStreams, () => history.readStream(chat.pending?.turnId));
   const deferredPendingText = useDeferredValue(chat.pending && !chat.pending.steps ? livePendingText : "");
   const nearTraceTurns = useMemo(() => (route === "near" ? extractNearTraceTurns(chat) : []), [route, chat]), chatTraceExported = exportedTraceIds.has(chat.id.toLowerCase());
   const handleToggleChatTrace = async () => {
@@ -446,21 +421,12 @@ export function ChatView({
   const visionBlocked = textOnly && draftFiles.some((f) => f.kind === "image" && !f.text), photoTextOnly = textOnly && !visionBlocked && draftFiles.some((f) => f.kind === "image"), installedVisionBuiltIn = builtIns.find((m) => m.installed && m.hasVisionMmproj) ?? null;
   useEffect(() => { if (focusAfterDelete === null) return; const next = focusAfterDelete.chat; (next === null ? composerRef.current : document.querySelector<HTMLElement>(`[data-chat-id="${CSS.escape(next)}"] button`))?.focus(); }, [focusAfterDelete]);
   const stoppedBuiltIn = route === "local" && !(state.localServerUrl !== null || localServers.some((s) => s.active)) && activeChoice?.builtInId ? (builtIns.find((m) => m.id === activeChoice.builtInId && m.installed && !(managed?.running && managed.modelId === m.id)) ?? null) : null;
-
-  useEffect(() => { setError((p) => (p && p.chat === chat.id ? null : p)); }, [route, chat.id]);
-  useEffect(() => {
-    if (!maskInput.text) { setPreview(null); return; }
-    let active = true;
-    const t = window.setTimeout(() => { void cloakIpc.scrubPreview(maskInput.text, maskInput.mask).then((result) => { if (active) setPreview({ input: maskInput, result }); }).catch(() => { if (active) setPreview(null); }); }, 120);
-    return () => { active = false; window.clearTimeout(t); };
-  }, [maskInput]);
-  const preview = masked?.input === maskInput && (masked.result.secretCount > 0 || masked.result.entityCount > 0) ? masked.result : null;
+  const rawPreview = useScrubPreview(prompt.trim(), state.firewallSnapshot.maskEntities, 120), preview = rawPreview && (rawPreview.secretCount > 0 || rawPreview.entityCount > 0) ? rawPreview : null;
   useEffect(() => {
     const switched = prevChatIdRef.current !== chat.id; prevChatIdRef.current = chat.id;
     if (switched) nearBottomRef.current = true;
     if (!nearBottomRef.current) return;
-    const instant = switched || Boolean(livePendingText) || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    endRef.current?.scrollIntoView({ behavior: instant ? "auto" : "smooth", block: "nearest" });
+    endRef.current?.scrollIntoView({ behavior: switched || Boolean(livePendingText) || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "nearest" });
   }, [chat.id, messages.length, sending, livePendingText, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
 
   const guarantees = useMemo(() => {
@@ -468,31 +434,33 @@ export function ChatView({
     const shield = { label: "Privacy Shield", value: fw.blockSecrets ? (fw.maskEntities ? "Blocks secrets, replaces details" : "Blocks secrets") : "Secret blocking off", ok: fw.blockSecrets };
     const rewording = agentChat ? [] : [{ label: "Rewording", value: neverReword ? "Off, sent as written" : reviewsRewrites ? `Rewritten on this ${deviceNoun(state.platform)}, you check it` : `Rewritten on this ${deviceNoun(state.platform)}`, ok: !neverReword }];
     const cap = { label: "Daily cap", value: state.spendPolicy.enabled ? `${formatMicroUsd(state.spendSnapshot.spentTodayMicroUsd)} / ${formatMicroUsd(state.spendPolicy.dailyLimitMicroUsd)}` : "Spend cap off", ok: state.spendPolicy.enabled };
+    const transport = (viaTor: boolean, direct = "Direct connection", directOk = false) => ({ label: "Transport", value: viaTor ? "Over Tor" : direct, ok: viaTor || directOk });
     if (route === "local") return [...proj, { label: "Network", value: server ? "The server may forward requests." : "Nothing leaves this PC", ok: !server }, { label: server ? "Server" : "Engine", value: server ?? "Built-in model on this PC", ok: !server }, { label: "Library", value: useRag ? `On (${plural(ragFolders.length, "folder", "folders")})` : ragFolders.length ? "Off for this message" : "No folders added", ok: true }, { label: server ? "Cloak fee" : "Cost", value: "$0.00", ok: true }];
     if (route === "zkapi") return [...proj, { label: "Tier", value: "Private Cloud · Unlinkable ZK / Tor", ok: true }, { label: "Isolation", value: sealedVmIsolationDetail(state.platform), ok: true }, { label: "Anonymity", value: "One-time key, Tor and Cover Traffic always on", ok: true }, ...rewording, shield, { label: "Payments", value: sealedVmPaymentDiskLabel(state.platform), ok: true }];
-    if (route === "near") return [...proj, { label: "Tier", value: "Private Cloud · Hardware TEE (E2EE)", ok: true }, { label: "Hardware", value: fw.nearRequireSignature ? "Verified, signed replies required" : "Verified", ok: true }, { label: "Transport", value: fw.nearTor ? "Over Tor" : "Direct connection", ok: true }, shield, cap];
-    if (route === "phala") return [...proj, { label: "Tier", value: "Private Cloud · Verified TEE", ok: true }, { label: "Hardware", value: "Gateway checked, signed receipts", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
-    if (isTokenRoute(route)) return [...proj, { label: "Tier", value: "Private Cloud · Zero-retention", ok: true }, { label: "Provider", value: route === "tempo" ? "Boundless, paid per prompt in USDC.e" : route === "surplus" ? `Surplus Intelligence · ${state.surplusRequireZdr !== false ? "ZDR enforced" : "standard"}` : "Venice, zero retention", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
-    return [...proj, { label: "Tier", value: "Standard Cloud (API key — remote provider sees scrubbed text)", ok: false }, { label: "Provider", value: SUGGESTED_PROVIDER[route], ok: true }, { label: "Transport", value: route === "prime_inference" && state.primeTor ? "Over Tor" : "Direct HTTPS", ok: route === "prime_inference" && Boolean(state.primeTor) }, shield, cap];
+    const tail = [shield, cap];
+    if (route === "near") return [...proj, { label: "Tier", value: "Private Cloud · Hardware TEE (E2EE)", ok: true }, { label: "Hardware", value: fw.nearRequireSignature ? "Verified, signed replies required" : "Verified", ok: true }, transport(fw.nearTor, "Direct connection", true), ...tail];
+    if (route === "phala") return [...proj, { label: "Tier", value: "Private Cloud · Verified TEE", ok: true }, { label: "Hardware", value: "Gateway checked, signed receipts", ok: true }, transport(fw.tokenTor), ...rewording, ...tail];
+    if (isTokenRoute(route)) return [...proj, { label: "Tier", value: "Private Cloud · Zero-retention", ok: true }, { label: "Provider", value: route === "tempo" ? "Boundless, paid per prompt in USDC.e" : route === "surplus" ? `Surplus Intelligence · ${state.surplusRequireZdr !== false ? "ZDR enforced" : "standard"}` : "Venice, zero retention", ok: true }, transport(fw.tokenTor), ...rewording, ...tail];
+    return [...proj, { label: "Tier", value: "Standard Cloud (API key — remote provider sees scrubbed text)", ok: false }, { label: "Provider", value: SUGGESTED_PROVIDER[route], ok: true }, transport(route === "prime_inference" && Boolean(state.primeTor), "Direct HTTPS"), ...tail];
   }, [route, state, server, ragFolders.length, useRag, activeProject, taskmarket, agentChat, neverReword, reviewsRewrites]);
 
   const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest => {
     const isTaskmarket = (history.current(chatId) ?? chat).source === "taskmarket";
-    return {
-      ...resend,
-      attachments: resend.route === "local" ? filesForModel(resend.attachments, activeSupportsVision) : resend.attachments,
-      localServerUrl: server,
-      omitLocalContext: isTaskmarket, turnId, chatId,
-      history: earlierMessages(before, activeSupportsVision ? resend.model : undefined, server),
-      useRag: !isTaskmarket && !continued && useRag, continued, reviewed,
-    };
+    return { ...resend, attachments: resend.route === "local" ? filesForModel(resend.attachments, activeSupportsVision) : resend.attachments, localServerUrl: server, omitLocalContext: isTaskmarket, turnId, chatId, history: earlierMessages(before, activeSupportsVision ? resend.model : undefined, server), useRag: !isTaskmarket && !continued && useRag, continued, reviewed };
+  };
+  const startBuiltInModel = async (builtIn: GgufModelStatusDto) => {
+    setStarting(builtIn.name);
+    try { const res = await (modelStart.current ??= startManagedLlamaChecked(builtIn.id).finally(() => { modelStart.current = null; })); if (res.status) setManaged(res.status); return res; }
+    finally { setStarting(null); }
   };
   const startChosenModel = async (model: string): Promise<ModelStop | null> => {
-    const [status, catalog] = await Promise.all([cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]), builtIn = catalog.models.find((m) => m.name === model) ?? catalog.models.find((m) => m.recommended);
+    const [status, cat] = await Promise.all([cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]);
+    const builtIn = cat.models.find((m) => m.name === model) ?? cat.models.find((m) => m.recommended);
     if (!builtIn || (status.running && status.modelId === builtIn.id)) return null;
-    setStarting(builtIn.name);
-    try { modelStart.current ??= cloakIpc.startManagedLlama(builtIn.id).finally(() => { modelStart.current = null; }); const started = await modelStart.current; setManaged(started); onAnnounce(started.summary); return null; }
-    catch (err) { const stopped = await cloakIpc.getManagedLlamaStatus(); setManaged(stopped); if (stopped.stop?.modelId !== builtIn.id) throw err; return stopped.stop; } finally { setStarting(null); }
+    const { status: next, error: startErr } = await startBuiltInModel(builtIn);
+    if (!startErr && next) { onAnnounce(next.summary); return null; }
+    if (next?.stop?.modelId === builtIn.id) return next.stop;
+    throw startErr;
   };
   const cloakNeed = useEffectEvent((sendRoute: DoorRoute, task: boolean): "start" | { stop: string | null } | null => {
     const fw = state.firewallSnapshot, needs = routeAllowedInProfile(sendRoute, state.securityProfile) && (task || sendRoute === "zkapi" ? !cloakRunning : isTokenRoute(sendRoute) ? fw.tokenTor && !cloakRunning : (sendRoute === "near" ? fw.nearTor && Boolean(credentialsStatus?.hasNearKey) : sendRoute === "phala" && fw.tokenTor && Boolean(credentialsStatus?.configuredProviders?.includes("phala"))) && phase3Status?.torState !== "running");
@@ -508,8 +476,7 @@ export function ChatView({
   useEffect(() => { if (isLocalProfile) Object.values(cloakStarts).forEach((s) => s.stop.abort()); }, [isLocalProfile, cloakStarts]);
 
   const ask = async (chatId: string, resend: ChatResend, question: ChatMessage, before: ChatMessage[], fresh: boolean, continued: boolean, reviewed?: string) => {
-    const turnId = crypto.randomUUID(), turn = history.beginTurn(chatId, turnId, resend.route, resend.model);
-    const localServer = resend.route === "local" ? server : undefined;
+    const turnId = crypto.randomUUID(), turn = history.beginTurn(chatId, turnId, resend.route, resend.model), localServer = resend.route === "local" ? server : undefined;
     const failAns = (text: string, stopped: boolean) => turn.answer({ id: crypto.randomUUID(), role: "assistant", text, route: resend.route, model: resend.model, failure: { kind: "notSent", stopped, question, resend, localServer } });
     setError(null); if (fresh) turn.show(question);
     try {
@@ -523,13 +490,8 @@ export function ChatView({
       let resp: ChatTurnResponse;
       try { resp = await cloakIpc.sendChatTurn(request, (piece) => { buffered += piece; if (flushTimer === null) flushTimer = window.setTimeout(flush, 65); }); } finally { flush(); }
       const sentPhoto = resp.route === "local" && !resp.blocked && !resp.failure && !resp.stopped && request.attachments.some((f) => f.imageDataBase64);
-      const reply: ChatMessage = {
-        id: resp.id, role: "assistant", text: resp.reply, route: resp.route, model: resp.model, pays: resend.pays, blocked: resp.blocked, neuralPiiBlocked: resp.neuralPiiBlocked,
-        degradedPrivacyReason: resp.degradedPrivacyReason ?? undefined, secretKinds: resp.secretKinds, entitiesMasked: resp.entitiesMasked, costMicroUsd: resp.costMicroUsd,
-        tokens: resp.tokens ?? undefined, restoredCount: resp.restoredCount, nearSignature: resp.nearSignature ?? undefined, sentRequest: resp.sentRequest ?? undefined,
-        surplusReceipt: resp.surplusReceipt ?? undefined, usageReceipt: resp.usageReceipt ?? undefined, phalaReceipt: resp.phalaReceipt ?? undefined, phalaProof: resp.phalaProof ?? undefined, attestationSummary: resp.attestationSummary, citations: resp.citations,
-        guarantees: resp.guarantees, photoServer: sentPhoto ? server : undefined, failure: resp.failure ? { kind: resp.failure, stopped: resp.stopped, question, resend, localServer } : undefined,
-      };
+      const { reply: text, blockReason: _br, timestamp: _ts, stopped, failure, tokens, nearSignature, sentRequest, ...rest } = resp;
+      const reply: ChatMessage = { ...rest, role: "assistant", text, pays: resend.pays, tokens: tokens ?? undefined, nearSignature: nearSignature ?? undefined, sentRequest: sentRequest ?? undefined, photoServer: sentPhoto ? server : undefined, failure: failure ? { kind: failure, stopped, question, resend, localServer } : undefined };
       turn.answer(reply);
       if (!resp.blocked && !resp.failure) onReplyArrived(chatId, reply);
       if (!resp.blocked) { await turn.save(question); if (!resp.failure) await turn.save(reply); }
@@ -553,32 +515,24 @@ export function ChatView({
   };
   const boxModel = async (): Promise<string | { stop: string }> => {
     if (route === "local" && stoppedBuiltIn && starting === null) {
-      setStarting(stoppedBuiltIn.name);
-      try {
-        modelStart.current ??= cloakIpc.startManagedLlama(stoppedBuiltIn.id).finally(() => { modelStart.current = null; });
-        const st = await modelStart.current; setManaged(st); await onRefreshState();
-        return st.modelName ?? (activeModel || stoppedBuiltIn.name);
-      } catch (err) { return { stop: errText(err) }; } finally { setStarting(null); }
+      const { status: st, error: startErr } = await startBuiltInModel(stoppedBuiltIn);
+      if (startErr) return { stop: errText(startErr) };
+      await onRefreshState(); return st?.modelName ?? (activeModel || stoppedBuiltIn.name);
     }
     if (activeModel !== "" || (route !== "venice" && route !== "zkapi")) return activeModel;
     setReadingModels(true);
     try {
-      const list = await loadModels(route), pick = CLOUD_ROUTES[route].defaultModel({ ...lists, [route]: list } as ModelLists, state.chatModels[route], state.veniceAllTiers);
+      const list = await loadModels(route), pick = CLOUD_ROUTES[route].defaultModel({ ...lists, [route]: list }, state.chatModels[route], state.veniceAllTiers);
       return pick || { stop: route === "venice" ? "Venice lists no private models right now." : "The service lists no model now. Try again later." };
     } catch (err) { return { stop: route === "zkapi" ? "Cloak couldn't read zkAPI's models. Try again." : errText(err) }; }
     finally { setReadingModels(false); }
   };
   const emptyComposer = (chatId = activeChatIdRef.current) => history.updateDraft(chatId, () => EMPTY_DRAFT);
-  const putInBox = (chatId: string, back: BoxBack) => history.updateDraft(chatId, (d) => ({
-    ...d, route: d.route ?? route,
-    text: back.text ? (d.text.trim() === "" ? back.text : `${d.text}\n\n${back.text}`) : d.text,
-    files: [...d.files.filter((f) => !back.files.some((bf) => bf.name === f.name)), ...back.files],
-  }));
+  const putInBox = (chatId: string, back: BoxBack) => history.updateDraft(chatId, (d) => ({ ...d, route: d.route ?? route, text: back.text ? (d.text.trim() === "" ? back.text : `${d.text}\n\n${back.text}`) : d.text, files: [...d.files.filter((f) => !back.files.some((bf) => bf.name === f.name)), ...back.files] }));
   const startFromBox = async (chatId: string, task: boolean, back: BoxBack): Promise<string | null> => {
     const model = (await cloakFirst(chatId, route, task)) ?? (await boxModel());
     if (typeof model === "string") return model;
-    putInBox(chatId, back);
-    if (model.stop !== null) setError({ chat: chatId, text: model.stop }); return null;
+    putInBox(chatId, back); if (model.stop !== null) setError({ chat: chatId, text: model.stop }); return null;
   };
   const submitTask = async () => { cancelDictation(); const text = prompt.trim(); if (!text || busy || runBlock !== null || !hasAgent(route)) return; const chatId = chat.id, back = { text, files: draftFiles }; emptyComposer(chatId); const model = await startFromBox(chatId, true, back); if (model !== null) await runTask(chatId, route, model, text); };
   const runAgain = async (taskRoute: "zkapi" | "tempo" | "venice", model: string, text: string) => { const chatId = chat.id, s = await cloakFirst(chatId, taskRoute, true); if (s === null) await runTask(chatId, taskRoute, model, text); else if (s.stop !== null) setError({ chat: chatId, text: s.stop }); };
@@ -619,8 +573,7 @@ export function ChatView({
   };
 
   const runReview = async (of: "box" | "unsent", expectedFp?: string) => {
-    const targetChatId = chat.id, seq = ++reviewSeqRef.current;
-    setReviewBusy(true);
+    const targetChatId = chat.id, seq = reviewSeq.next(); setReviewBusy(true);
     try {
       const turn = await (async () => {
         if (of === "unsent") { const u = chat.unsent; if (!u) return null; const wording: TurnWording = { kind: "reworded", text: u.reworded }; return { resend: { ...u.resend, wording }, send: (fp: string) => sendUnsent(wording, fp) }; }
@@ -629,14 +582,14 @@ export function ChatView({
         if (typeof model !== "string") { if (model.stop !== null) setError({ chat: targetChatId, text: model.stop }); return null; }
         const draft = draftTurn(box, model); return { resend: draft.resend, send: (fp: string) => send(route, (chatId, fresh) => { emptyComposer(targetChatId); askDraft(chatId, fresh, draft, fp); }) };
       })();
-      if (reviewSeqRef.current !== seq || activeChatIdRef.current !== targetChatId) return;
+      if (!reviewSeq.isCurrent(seq) || activeChatIdRef.current !== targetChatId) return;
       const res = turn ? await cloakIpc.reviewChatTurn(turnRequest(targetChatId, turn.resend, messages, crypto.randomUUID(), chat.continuedFrom !== null)) : null;
-      if (reviewSeqRef.current !== seq || activeChatIdRef.current !== targetChatId) return;
+      if (!reviewSeq.isCurrent(seq) || activeChatIdRef.current !== targetChatId) return;
       if (res && res.state !== "ready") setError({ chat: targetChatId, text: res.reason });
       const ready = res?.state === "ready" ? res : null;
       if (!turn || !ready) setReview(null); else if (expectedFp !== undefined && ready.fingerprint === expectedFp) { setReview(null); turn.send(ready.fingerprint); } else setReview({ chatId: targetChatId, of, ready, stale: expectedFp !== undefined });
-    } catch (err) { if (reviewSeqRef.current === seq) { setReview(null); fail(err, targetChatId); } }
-    finally { if (reviewSeqRef.current === seq) setReviewBusy(false); }
+    } catch (err) { if (reviewSeq.isCurrent(seq)) { setReview(null); fail(err, targetChatId); } }
+    finally { if (reviewSeq.isCurrent(seq)) setReviewBusy(false); }
   };
 
   const tryCloud = useCallback((at: number) => { const q = messages.slice(0, at).reverse().find((m) => m.role === "user"); if (q) setContinuing({ chatId: chat.id, origin: chat.source, title: chatTitle(chat, history.readDraft(chat.id)), question: q.text, answer: messages[at].text, earlierTurns: messages.filter((m) => m.role === "user").length > 1, attachments: (q.attachments?.length ?? 0) > 0 }); }, [chat, messages, history]);
@@ -645,70 +598,50 @@ export function ChatView({
   useEffect(() => { onChatOpened(); }, [chat.id]);
   const giveBack = useEffectEvent(() => { const stop = history.current(chat.id)?.stop, back = stop?.back; if (stop && back) { history.reword(chat.id, { stop: { ...stop, back: null } }); putInBox(chat.id, back); } });
   useEffect(() => { giveBack(); }, [chat.id, chat.stop]);
-  const retryTarget = (failure?: ChatFailure) => {
+  const { retryHint, retryModel } = (() => {
+    const failure = messages.at(-1)?.failure;
     if (failure?.resend.route !== "local") return {};
     const { question, resend, localServer: original } = failure;
     if (original && server === null && !question.attachments?.length) {
-      const installed = builtIns.filter((m) => m.installed);
-      const retryModel = installed.find((m) => m.name === activeModel || m.id === activeModel)?.name
-        ?? (managed?.running ? managed.modelName : null) ?? (installed.find((m) => m.recommended) ?? installed[0])?.name;
-      if (retryModel) return { retryModel };
+      const installed = builtIns.filter((m) => m.installed), rm = installed.find((m) => m.name === activeModel || m.id === activeModel)?.name ?? (managed?.running ? managed.modelName : null) ?? (installed.find((m) => m.recommended) ?? installed[0])?.name;
+      if (rm) return { retryModel: rm };
     }
     if (original !== server || resend.model !== activeModel) return { retryHint: `To ask again, select ${resend.model} on ${original ?? "the built-in engine"}.` };
     if (textOnly && resend.attachments.some((f) => f.imageDataBase64)) return { retryHint: "Restore photo support for this model to ask again." };
     return {};
-  };
-  const { retryHint, retryModel } = retryTarget(messages.at(-1)?.failure);
+  })();
   const retry = async (failedId: string, failure: ChatFailure) => {
-    const resend = retryModel ? { ...failure.resend, model: retryModel } : failure.resend;
-    const question = retryModel ? { ...failure.question, model: retryModel } : failure.question;
-    history.dismiss(chat.id, failedId);
-    await ask(chat.id, resend, question, messages.filter((m) => m.id !== failedId), false, chat.continuedFrom !== null);
+    const resend = retryModel ? { ...failure.resend, model: retryModel } : failure.resend, question = retryModel ? { ...failure.question, model: retryModel } : failure.question;
+    history.dismiss(chat.id, failedId); await ask(chat.id, resend, question, messages.filter((m) => m.id !== failedId), false, chat.continuedFrom !== null);
   };
   const handleToggleRead = useCallback((id: string, text: string) => { toggleReading(id, text).catch((err) => setError({ chat: chat.id, text: errText(err) })); }, [chat.id]);
 
   const hasCloudSecrets = route !== "local" && state.firewallSnapshot.blockSecrets && (preview?.secretCount ?? 0) > 0;
   const torRule: "nearTor" | "tokenTor" | null = route === "near" ? "nearTor" : isTokenRoute(route) || route === "phala" ? "tokenTor" : null, torOn = torRule !== null && state.firewallSnapshot[torRule];
-  const torTip = torRule === "nearTor"
-    ? (torOn ? (phase3Status?.torState === "running" ? "Tor is on for NEAR, so NEAR sees a Tor address, not yours. It's slower. Click to turn it off." : "Tor is on for NEAR. Cloak starts when you send and connects through Tor. Click to go direct.") : "Tor is off for NEAR, so NEAR sees this PC's address. Click to send over Tor.")
-    : (torOn ? ((route === "phala" ? phase3Status?.torState === "running" : cloakRunning) ? `Tor is on, so ${DOOR_ROUTE_META[route].shortLabel} sees a Tor address, not yours. It's slower. Click to go direct.` : "Tor is on. Cloak starts when you send and connects through Tor. Click to go direct.") : "Tor is off, so it's faster, and the provider sees this PC's address. Click to send over Tor.");
+  const torLabel = route === "near" ? "NEAR" : DOOR_ROUTE_META[route].shortLabel, torActiveHere = route === "near" || route === "phala" ? phase3Status?.torState === "running" : cloakRunning;
+  const torTip = !torOn ? `Tor is off, so ${torLabel} sees this PC's address. Click to send over Tor.` : torActiveHere ? `Tor is on, so ${torLabel} sees a Tor address, not yours. It's slower. Click to go direct.` : `Tor is on for ${torLabel}. Cloak starts when you send and connects through Tor. Click to go direct.`;
   const threadUsage = useMemo(() => messages.reduce((acc, m) => { if (m.role === "assistant" && !m.blocked) { if (m.tokens) acc.totalTokens += m.tokens.input + m.tokens.output; if (m.costMicroUsd && m.costMicroUsd > 0) acc.costMicroUsd += m.costMicroUsd; } return acc; }, { totalTokens: 0, costMicroUsd: 0 }), [messages]);
   const hiddenCount = Math.max(0, messages.length - visibleLimit), windowedMessages = hiddenCount > 0 ? messages.slice(hiddenCount) : messages, quickstartBadge = getQuickstartBadgeState(state.completedCodingAgentQuickstart, true);
-
-  const chatListProps = {
-    chats: listedChats, drafts: allDrafts, openId: chat.id, newChatOpen: isEmptyChat(chat, curDraft), busy: history.busy,
-    projects: state.projectProfiles, activeProjectId: state.activeProjectId, exportedTraceIds,
-    onSelectProject: async (id: string | null) => { try { const n = await cloakIpc.setActiveProjectProfile(id); onStateUpdated(n); onAnnounce(`Active project: ${id ? n.projectProfiles.find((p) => p.id === id)?.name ?? "Project" : "All folders"}`); } catch (e) { fail(e); } },
-    onManageProjects: () => setModal("projects"), onSelect: history.select, onDelete: setDeleting,
-  };
+  const chatList = (
+    <ChatList
+      overlay={drawerOverlay} onCloseOverlay={drawerOverlay ? onToggleDrawer : undefined}
+      chats={listedChats} drafts={allDrafts} openId={chat.id} newChatOpen={isEmptyChat(chat, curDraft)} busy={history.busy}
+      projects={state.projectProfiles} activeProjectId={state.activeProjectId} exportedTraceIds={exportedTraceIds}
+      onSelectProject={async (id: string | null) => { try { const n = await cloakIpc.setActiveProjectProfile(id); onStateUpdated(n); onAnnounce(`Active project: ${id ? n.projectProfiles.find((p) => p.id === id)?.name ?? "Project" : "All folders"}`); } catch (e) { fail(e); } }}
+      onManageProjects={() => setModal("projects")} onSelect={history.select} onDelete={setDeleting}
+      onNewChat={() => { startNewChat(); if (drawerOverlay) onToggleDrawer?.(); }}
+    />
+  );
 
   return (
     <div className="relative flex h-full min-h-0 gap-4">
-      {drawerOpen && !drawerOverlay && <ChatList {...chatListProps} onNewChat={startNewChat} />}
-      {drawerOpen && drawerOverlay && (
-        <div className="absolute inset-0 z-40 flex bg-black/35" onClick={onToggleDrawer}>
-          <div className="h-full max-w-full shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <ChatList overlay onCloseOverlay={onToggleDrawer} {...chatListProps} onNewChat={() => { startNewChat(); onToggleDrawer?.(); }} />
-          </div>
-        </div>
-      )}
+      {drawerOpen && (drawerOverlay ? <div className="absolute inset-0 z-40 flex bg-black/35" onClick={onToggleDrawer}><div className="h-full max-w-full shadow-xl" onClick={(e) => e.stopPropagation()}>{chatList}</div></div> : chatList)}
       <div className="@container flex min-w-0 flex-1 flex-col gap-4">
         <header className="space-y-2 pb-2 border-b border-hairline">
           <div className="flex flex-wrap items-center gap-2">
             {onToggleDrawer && <button type="button" aria-label={drawerOpen ? "Hide chats sidebar" : "Show chats sidebar"} aria-expanded={drawerOpen} title={`${drawerOpen ? "Hide" : "Show"} chats sidebar (Ctrl+Alt+S)`} onClick={onToggleDrawer} className={`inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[7px] border cursor-pointer transition-colors ${drawerOpen ? "border-strong bg-active text-ink" : "border-hairline bg-card text-sec hover:bg-hover hover:text-ink"}`}><PanelLeft aria-hidden="true" className="h-4 w-4" /></button>}
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <CloudProviderPicker
-                state={state}
-                route={route}
-                chatStarted={chatStarted}
-                switchesHere={switchesHere}
-                tempoAvailable={tempoAvailable}
-                credentialsStatus={credentialsStatus}
-                phase3Status={phase3Status}
-                onSelectRoute={chooseRoute}
-                onConfigureProvider={(tab) => onOpenPrivateCloud(tab)}
-                onOpenLocalModels={onOpenLocalModels}
-              />
+              <CloudProviderPicker state={state} route={route} chatStarted={chatStarted} switchesHere={switchesHere} tempoAvailable={tempoAvailable} credentialsStatus={credentialsStatus} phase3Status={phase3Status} onSelectRoute={chooseRoute} onConfigureProvider={(tab) => onOpenPrivateCloud(tab)} onOpenLocalModels={onOpenLocalModels} />
             </div>
             <div className="flex flex-wrap shrink-0 items-center gap-1.5">
               {(threadUsage.totalTokens > 0 || threadUsage.costMicroUsd > 0) && <button type="button" onClick={() => onOpenPrivateCloud()} title="Thread usage summary · Open Private Cloud & Cloud Spend Activity" className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11px] font-medium tabular-nums text-sec cursor-pointer hover:bg-hover">{threadUsage.totalTokens > 0 && <span>{formatInt(threadUsage.totalTokens)} tok</span>}{threadUsage.costMicroUsd > 0 && <span className="text-ink">{formatMicroUsd(threadUsage.costMicroUsd)}</span>}</button>}
@@ -744,21 +677,24 @@ export function ChatView({
                   <CloakTileLogo size={40} />
                   <div className="space-y-1 max-w-md"><h1 className="text-[17px] font-semibold tracking-tight">{server ? "Chat" : "Private Chat"} · {DOOR_ROUTE_META[route].label}</h1><p dir="auto" className="text-[12.5px] text-sec">{route === "local" ? server ? "Cloak cannot verify where this server processes messages." : `Local on this ${deviceNoun(state.platform)}.` : `Privacy Shield checks every message on this ${deviceNoun(state.platform)} before it is sent.`}</p></div>
                   {onboardingModel ? (() => {
-                    const live = dlProgress[onboardingModel.id], busyDl = downloading.has(onboardingModel.id);
-                    const done = live?.downloadedBytes ?? onboardingModel.downloadedBytes, total = live?.totalBytes || onboardingModel.totalBytes;
-                    const hasPartial = Boolean(onboardingModel.hasPartials) || done > 0, pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-                    const startDl = (id: string) => void cloakIpc.downloadGgufModel(id).catch((e) => fail(e));
+                    const live = dlProgress[onboardingModel.id], done = live?.downloadedBytes ?? onboardingModel.downloadedBytes, total = live?.totalBytes || onboardingModel.totalBytes;
+                    const hasPartial = Boolean(onboardingModel.hasPartials) || done > 0, startDl = (id: string) => void cloakIpc.downloadGgufModel(id).catch((e) => fail(e));
                     return (
                       <div className="w-full max-w-lg rounded-[10px] border border-hairline bg-subtle p-4 text-left space-y-3">
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2"><span className="text-[13.5px] font-semibold">{onboardingModel.name}</span>{primaryRec?.id === onboardingModel.id && <span className="text-[11px] font-medium text-ok">Recommended</span>}</div>
-                          <p className="text-[12px] tabular-nums text-sec">{busyDl || hasPartial ? `${formatBytesProgress(done, total)}${busyDl ? " · Downloading…" : " · Paused"}` : `${formatGbValue(onboardingModel.downloadGb)} download${catalogMemGb ? ` for ${Math.round(catalogMemGb)} GB ${deviceNoun(state.platform)}` : ""}, then it works offline.`}</p>
+                          {!live && <p className="text-[12px] tabular-nums text-sec">{hasPartial ? `${formatBytesProgress(done, total)} · Paused` : `${formatGbValue(onboardingModel.downloadGb)} download${catalogMemGb ? ` for ${Math.round(catalogMemGb)} GB ${deviceNoun(state.platform)}` : ""}, then it works offline.`}</p>}
                         </div>
-                        {(busyDl || hasPartial) && <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover"><div className="h-full bg-cta transition-[width]" style={{ width: `${pct}%` }} /></div>}
+                        {!live && hasPartial && <ProgressBar percent={total > 0 ? (done / total) * 100 : 0} label="Paused download" tone="cta" />}
                         <div className="flex flex-wrap items-center gap-2">
-                          {busyDl ? <button type="button" onClick={() => void cloakIpc.pauseGgufDownload(onboardingModel.id).catch((e) => fail(e))} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]"><Pause aria-hidden="true" className="h-3.5 w-3.5" />Pause</button>
-                            : <button type="button" onClick={() => startDl(onboardingModel.id)} className="cloak-btn-primary inline-flex items-center gap-1.5 text-[12px]"><Download aria-hidden="true" className="h-3.5 w-3.5" />{done > 0 ? "Continue" : "Download"}</button>}
-                          {(busyDl || hasPartial) && <button type="button" onClick={() => void cloakIpc.cancelGgufDownload(onboardingModel.id).catch((e) => fail(e))} className="cloak-btn-secondary text-[12px]">Cancel</button>}
+                          {live ? (
+                            <div className="w-full"><ModelProgressStrip phase={live.phase} downloadedBytes={done} totalBytes={total} onPause={() => void cloakIpc.pauseGgufDownload(onboardingModel.id).catch((e) => fail(e))} onCancel={() => void cloakIpc.cancelGgufDownload(onboardingModel.id).catch((e) => fail(e))} /></div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button type="button" onClick={() => startDl(onboardingModel.id)} className="cloak-btn-primary">{hasPartial ? "Continue" : "Download"}</button>
+                              {hasPartial && <button type="button" onClick={() => void cloakIpc.cancelGgufDownload(onboardingModel.id).catch((e) => fail(e))} className="cloak-btn-secondary">Remove partial</button>}
+                            </div>
+                          )}
                           <button type="button" onClick={onOpenLocalModels} className="ml-auto text-[12px] font-medium text-info hover:underline cursor-pointer">More Models…</button>
                         </div>
                         {altRecs.length > 0 && (
@@ -778,7 +714,7 @@ export function ChatView({
                   )}
                   {!trioGuideDismissed && !phonePairedName && onOpenPhonePairing && (
                     <div className="w-full max-w-lg rounded-[10px] border border-hairline bg-subtle p-3.5 text-left space-y-2.5">
-                      <div className="flex items-start justify-between gap-2"><div className="flex items-center gap-2"><Smartphone aria-hidden="true" className="h-4 w-4 text-info shrink-0" /><span className="text-[13px] font-semibold">Connect Phone &amp; Regents Account</span></div><DismissX onClick={() => { setTrioGuideDismissed(true); try { window.localStorage.setItem("sh.regents.cloak.trioGuideDismissed", "true"); } catch { /* ignore */ } }} /></div>
+                      <div className="flex items-start justify-between gap-2"><div className="flex items-center gap-2"><Smartphone aria-hidden="true" className="h-4 w-4 text-info shrink-0" /><span className="text-[13px] font-semibold">Connect Phone &amp; Regents Account</span></div><DismissX onClick={() => setTrioGuideDismissed(true)} /></div>
                       <p className="text-[12px] leading-relaxed text-sec">Pair Regents Mobile to chat with this {deviceNoun(state.platform)}&apos;s local models on the go, hand off threads, and approve actions on your phone.</p>
                       <div className="flex flex-wrap items-center gap-2"><button type="button" onClick={onOpenPhonePairing} className="cloak-btn-primary text-[12px]">Pair Phone…</button><button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary text-[12px]">Link Regents Account…</button></div>
                     </div>
@@ -789,7 +725,14 @@ export function ChatView({
                   {hiddenCount > 0 && <div className="flex justify-center"><button type="button" onClick={() => setVisibleLimit((n) => n + WINDOW_STEP)} className="cloak-btn-secondary text-[11.5px]">Show earlier messages ({formatInt(hiddenCount)} hidden)</button></div>}
                   {agentChat ? windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; if (msg.role !== "user") return null; const next = messages[i + 1], reply = next?.role === "assistant" ? next : null, newest = i === lastTask; return <TaskCard key={msg.id} task={msg} reply={reply} running={newest && reply === null && chat.pending?.steps ? chat.pending : null} newest={newest} block={runBlock} busy={busy} onStop={stopTurn} answerTools={reply && <ReadAloudButton reading={readingId === reply.id} onClick={() => handleToggleRead(reply.id, reply.text)} />} onRunAgain={() => { if (hasAgent(msg.route)) void runAgain(msg.route, msg.model, msg.text); }} />; })
                     : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} retryHint={retryHint} retryModel={retryModel} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
-                  {chat.pending && !chat.pending.steps && deferredPendingText !== "" && <article aria-label="Assistant reply" aria-busy="true" className="me-2 sm:me-6 rounded-[9px] border border-hairline bg-card p-3.5 space-y-2"><div className="min-w-0 truncate text-[11.5px] font-semibold" title={`${DOOR_ROUTE_META[chat.pending.route].label} · ${chat.pending.model}`}>{DOOR_ROUTE_META[chat.pending.route].label} · {chat.pending.model}</div><AnswerText text={deferredPendingText} /></article>}
+                  {chat.pending && !chat.pending.steps && deferredPendingText !== "" && (
+                    <article aria-label="Assistant reply" aria-busy="true" className="me-2 sm:me-6 rounded-[9px] border border-hairline bg-card p-3.5 space-y-2">
+                      <div className="min-w-0 truncate text-[11.5px] font-semibold" title={routeModelLabel(chat.pending.route, chat.pending.model)}>
+                        {routeModelLabel(chat.pending.route, chat.pending.model)}
+                      </div>
+                      <AnswerText text={deferredPendingText} />
+                    </article>
+                  )}
                   {chat.pending && !chat.pending.steps && <PendingTurnRow key={chat.pending.turnId} pending={chat.pending} cloakStarted={cloakStart?.started ?? null} onShowSent={() => setSentFor(chat.pending?.turnId ?? null)} />}
                   {chat.rewording && !chat.rewording.again && <article aria-label="Your message" aria-busy="true" className="ms-4 sm:ms-10 rounded-[9px] border border-strong bg-subtle p-3.5 space-y-2"><div className="text-[11.5px] font-semibold">You</div><Pane title="Original"><MessageText text={chat.rewording.original} /></Pane><RewritingRow started={chat.rewording.started} onCancel={() => cancelRewrite(chat.rewording?.id)} /></article>}
                   {chat.unsent && (
@@ -818,7 +761,19 @@ export function ChatView({
             </div>
 
             {preview && <AlertBanner tone={preview.secretCount > 0 ? "err" : "warn"} role="status" icon={preview.secretCount > 0 ? <ShieldAlert aria-hidden="true" className="h-4 w-4" /> : <Sparkles aria-hidden="true" className="h-4 w-4" />} title={preview.secretCount > 0 ? `Live Privacy Shield: ${plural(preview.secretCount, "secret", "secrets")} detected (${preview.secretKinds.join(", ")})` : `Live Privacy Shield: ${plural(preview.entityCount, "personal detail", "personal details")} will be masked`} actions={<button type="button" onClick={() => { setPrompt(preview.scrubbed); onAnnounce("Scrubbed prompt in place"); }} className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]"><Eraser aria-hidden="true" className="h-3 w-3" />Apply scrub</button>}><p dir="auto" tabIndex={0} aria-label="Masked text" className="max-h-20 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono-cloak rounded-[6px] border border-hairline bg-card px-2.5 py-1.5 text-[11.5px]">{preview.scrubbed}</p></AlertBanner>}
-            {modelStop && <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]"><TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" /><p className="min-w-0 flex-1 truncate" title={modelStopWords(modelStop)}>{modelStopWords(modelStop)}</p><button type="button" onClick={() => { if (modelStop.fix === "download" || downloading.has(modelStop.modelId)) onOpenLocalModels(); else void cloakIpc.downloadGgufModel(modelStop.modelId).catch((e) => fail(e)); }} className="cloak-btn-primary shrink-0">{modelFixTitle(modelStop.fix, downloading.has(modelStop.modelId))}</button></SubtlePanel>}
+            {modelStop && (
+              <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]">
+                <TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />
+                <p className="min-w-0 flex-1 truncate" title={modelStopWords(modelStop)}>{modelStopWords(modelStop)}</p>
+                <button
+                  type="button"
+                  onClick={() => { if (modelStop.fix === "download" || isDownloading(modelStop.modelId)) onOpenLocalModels(); else void cloakIpc.downloadGgufModel(modelStop.modelId).catch((e) => fail(e)); }}
+                  className="cloak-btn-primary shrink-0"
+                >
+                  {modelFixTitle(modelStop.fix, isDownloading(modelStop.modelId))}
+                </button>
+              </SubtlePanel>
+            )}
             {chat.stop && !chat.stop.again && <RewordNotice stop={chat.stop} onDismiss={() => history.reword(chat.id, { stop: null })} />}
             {cloakStart && <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]"><LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-sec" /><span role="status" className="font-medium">Starting Cloak…</span><Elapsed since={cloakStart.started} /><button type="button" onClick={() => cloakStart.stop.abort()} className="cloak-btn-secondary ml-auto shrink-0">Stop</button></SubtlePanel>}
             {rewordsElsewhere && <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]"><PencilLine aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec" /><p className="min-w-0 flex-1">Another chat is rewriting a prompt.</p><button type="button" title="Cancel the other chat's prompt rewrite" onClick={() => cancelRewrite(rewordingChat?.rewording?.id)} className="cloak-btn-secondary shrink-0">Cancel</button></SubtlePanel>}
@@ -842,7 +797,7 @@ export function ChatView({
                   {agentChat && chatStarted && vmRunning && chat.pending === null && !ranChats.has(chat.id) && <span title={STARTS_FRESH} className="inline-flex items-center gap-1 text-[11.5px] text-muted"><Info aria-hidden="true" className="h-3.5 w-3.5" />Starts fresh<span className="sr-only">. {STARTS_FRESH}</span></span>}
                   {route === "local" && activeChoice?.effort && <EffortMenu effort={state.responseEffort} onChange={(e) => void onUpdateSettings({ responseEffort: e })} />}
                   {route === "local" && <button type="button" onClick={async () => { try { await attachFiles(); } catch (e) { fail(e); } }} title="Attach text, PDF, DOCX, ODT, RTF, photo, audio or video files (or drop them here)." className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-sec cursor-pointer hover:bg-hover"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />{attachingRecordings > 0 ? "Transcribing…" : attaching > 0 ? "Reading…" : "Attach"}</button>}
-                  <button type="button" disabled={sending || transcribing} aria-pressed={dictating} aria-label={dictating ? "Stop dictating" : "Dictate offline"} title="Dictate offline on this PC (Ctrl+Shift+D)" onClick={() => void toggleDictation()} className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-hover disabled:opacity-45 ${dictating ? "bg-err-bg border-err-border text-err" : "bg-subtle border-hairline text-sec"}`}>{dictating ? <Square aria-hidden="true" className="h-3.5 w-3.5" /> : <Mic aria-hidden="true" className="h-3.5 w-3.5" />}{dictating ? "Stop" : transcribing ? "…" : "Dictate"}</button>
+                  <DictationButton dictating={dictating} transcribing={transcribing} disabled={sending} onToggle={() => void toggleDictation()} />
                   {canUseNotes && !agentChat && <button type="button" aria-pressed={useRag} onClick={() => history.setIncludeNotes((v) => !v)} title="Add matching passages from your Library folders. They are included in the request." className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors ${useRag ? "bg-ok-bg border-ok-border text-ok" : "bg-subtle border-hairline text-sec"}`}><BookOpen aria-hidden="true" className="h-3.5 w-3.5" /><span>Local notes ({formatInt(ragFolders.length)})</span></button>}
                   {!agentChat && torRule !== null && <PrivacyToggle label="Tor" on={torOn} busy={torOn && phase3Status?.torState === "bootstrapping"} tip={torTip} icon={<Waypoints aria-hidden="true" className="h-3.5 w-3.5" />} onToggle={() => void onUpdateRule({ [torRule]: !torOn })} />}
                   {route === "zkapi" && <PrivacyToggle label="Cover Traffic" on tip="Cover Traffic is always on for zkAPI. The Sealed VM visits random public pages over Tor, so your timing is hard to read." icon={<AudioWaveform aria-hidden="true" className="h-3.5 w-3.5" />} />}

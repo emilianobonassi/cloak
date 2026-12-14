@@ -1,4 +1,5 @@
 // Shared TypeScript DTOs matching `shielded_wallet.rs` and `wallet/engine/src/protocol.rs` (`camelCase` JSON).
+import type { SecretBackingDto } from "./cloak";
 export type ShieldedWalletNetwork = "ethereum" | "arbitrum" | "polygon" | "base" | "arc" | "tempo" | "sepolia" | "testChain";
 export type ShieldedChainId = 1 | 42161 | 137 | 8453 | 4217 | 5042 | 11155111 | 31337;
 export type ShieldedBridgeRail = "cow" | "across" | "cctp" | "direct";
@@ -29,7 +30,7 @@ export interface ShieldedWalletStatusDto {
   isOpen: boolean; opened: ShieldedOpenedDto | null; snapshot: ShieldedSnapshotDto | null;
   savedAt: string | null; sidecarVerified: boolean; sidecarMessage: string | null;
   locked?: boolean; lockReason?: string | null;
-  secretBacking?: { backingLabel: string; degradedFallback: boolean; warning?: string | null } | null;
+  secretBacking?: SecretBackingDto | null;
 }
 export type ShieldedAction = { kind: "deposit"; token: string | null; amount: string } | { kind: "send" | "withdraw"; token: string | null; amount: string; to: string };
 export interface LeanPcsWhirRequestDto { numVariables: number; syntheticSeedTag?: number; witnessClassification?: "synthetic_test_fixture" | "real_wallet_note"; }
@@ -145,9 +146,16 @@ export interface ClearSignSimulationReportDto {
   ensResolvedAddress?: string | null; revertReason?: string | null;
   tokenBalanceRaw?: string | null; currentAllowanceRaw?: string | null; outflowSummary: string;
 }
-export interface ClearSignPreviewResponseDto {
-  decoded: ClearSignDecodedIntentDto; risks: ClearSignRiskFlagDto[]; binding: ClearSignReviewBindingDto;
-  simulation?: ClearSignSimulationReportDto | null; requiresExplicitRiskAck: boolean;
+type ClearSignReviewCore = {
+  decoded: ClearSignDecodedIntentDto; risks: ClearSignRiskFlagDto[];
+  binding: ClearSignReviewBindingDto; requiresExplicitRiskAck: boolean;
+};
+type TxBroadcastResultCore = {
+  status: "confirmed" | "reverted" | "submitted"; chainId: number; txHash: string;
+  routedViaTor: boolean; actionSummary: string;
+};
+export interface ClearSignPreviewResponseDto extends ClearSignReviewCore {
+  simulation?: ClearSignSimulationReportDto | null;
 }
 export interface WalletAllowanceEntryDto {
   chainId: number; token: string; tokenSymbol: string; tokenDecimals: number;
@@ -160,10 +168,8 @@ export interface Eip1559SignAndBroadcastRequestDto {
   tx: ClearSignUnsignedTxDto; binding: ClearSignReviewBindingDto; allowMainnet: boolean;
   riskAcknowledged: boolean; hardwareSignatureHex?: string | null; hardwareSignerAddress?: string | null;
 }
-export interface Eip1559SignAndBroadcastResponseDto {
-  status: "confirmed" | "reverted" | "submitted"; chainId: number; txHash: string;
-  signerAddress: string; signerMode: string; routedViaTor: boolean;
-  reviewBindingDigestHex: string; actionSummary: string;
+export interface Eip1559SignAndBroadcastResponseDto extends TxBroadcastResultCore {
+  signerAddress: string; signerMode: string; reviewBindingDigestHex: string;
 }
 export interface SafeTxInputDto {
   chainId: number; safeAddress: string; to: string; valueWei: string; dataHex: string; operation: number;
@@ -173,20 +179,15 @@ export interface SafePolicyDecisionDto {
   allowedWithinDailyCap: boolean; requiresOwnerQuorum: boolean; blocked: boolean;
   signerTier: string; reason?: string | null;
 }
-export interface SafeTxPreviewResponseDto {
+export interface SafeTxPreviewResponseDto extends ClearSignReviewCore {
   domainSeparatorHex: string; structHashHex: string; safeTxHashHex: string;
-  decoded: ClearSignDecodedIntentDto; risks: ClearSignRiskFlagDto[]; binding: ClearSignReviewBindingDto;
-  policyDecision?: SafePolicyDecisionDto | null; requiresExplicitRiskAck: boolean;
+  policyDecision?: SafePolicyDecisionDto | null;
 }
-export interface SafeStateResponseDto { chainId: number; safeAddress: string; nonce: number; threshold: number; owners: string[]; routedViaTor: boolean; }
-export interface SafeTxExecuteResponseDto {
-  status: "confirmed" | "reverted" | "submitted"; chainId: number; safeAddress: string;
-  safeTxHashHex: string; txHash: string; nonce: number; signers: string[]; routedViaTor: boolean; actionSummary: string;
+export interface SafeStateResponseDto {
+  chainId: number; safeAddress: string; nonce: number; threshold: number; owners: string[]; routedViaTor: boolean;
 }
-export interface HardwareSignTxResponseDto {
-  vendor: string; model: string; transport: string; derivationPath: string; signingKind: string;
-  signingHashHex: string; reviewBindingDigestHex: string; hidPacketsHex: string[];
-  signatureVerified: boolean; verifiedSigner?: string | null; disclosureSummary: string;
+export interface SafeTxExecuteResponseDto extends TxBroadcastResultCore {
+  safeAddress: string; safeTxHashHex: string; nonce: number; signers: string[];
 }
 export interface DefiStateFieldDto { label: string; value: string; }
 export interface DefiReadStateResponseDto {

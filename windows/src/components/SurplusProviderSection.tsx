@@ -1,38 +1,17 @@
-import { useState, type ReactNode } from "react";
-import { KeyRound, Play, QrCode, RefreshCw, ShieldCheck, Sparkles, Wallet } from "lucide-react";
+import { useState } from "react";
+import { KeyRound, Play, ShieldCheck, Sparkles, Wallet } from "lucide-react";
 import {
   formatMicroUsd, parseUsdToMicro, type AppStateSnapshot, type ProviderCredentialsStatusDto,
   type SurplusPermit2Status, type SurplusPrivacyLevel, type SurplusProviderCatalog,
   type SurplusRouteObjective, type SurplusRouteProbeResult, type VaultWalletDto,
 } from "../types/cloak";
-import { cloakIpc, SURPLUS_DEFAULT_MODEL } from "../lib/ipc";
-import { useAsyncAction, useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
+import { cloakIpc } from "../lib/ipc";
+import { SURPLUS_DEFAULT_MODEL } from "../lib/models";
+import { useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { Disclosure, SegmentedControl, StatusPill } from "./Controls";
-import { AlertBanner, CopyButton, FormRow, SectionCard, SubtlePanel, ToggleRow } from "./primitives";
+import { AlertBanner, CopyButton, FormRow, InlineSaveField, ProviderApiKeyForm, RefreshButton, SectionCard, StatusNote, SubtlePanel, ToggleRow, UncertainPaymentBanner } from "./primitives";
+import { OperatingWalletCard } from "./WalletPrimitives";
 
-/** Shared encrypted provider API key form used across NEAR AI, Venice, and Surplus. */
-export function ProviderApiKeyForm({ id, label, hasKey, placeholder, onSave, onClear, extra }: {
-  id: string; label: ReactNode; hasKey: boolean; placeholder?: string; onSave: (key: string) => Promise<void>; onClear: () => Promise<void>; extra?: ReactNode;
-}) {
-  const [draft, setDraft] = useState("");
-  const act = useAsyncAction(async (next: string | null) => { if (next === null) await onClear(); else { await onSave(next); setDraft(""); } });
-  return (
-    <form onSubmit={(e) => { e.preventDefault(); if (draft.trim() && !act.busy) void act.run(draft.trim()); }} className="space-y-2">
-      <label htmlFor={id} className="text-[12.5px] font-medium block cursor-pointer">{label}</label>
-      <div className="flex flex-wrap gap-2">
-        <input id={id} type="password" autoComplete="off" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={hasKey ? "Saved encrypted. Paste a new key to replace it" : (placeholder ?? "Paste key. Saved encrypted and never shown again")} className="cloak-input min-w-0 w-full sm:w-auto sm:flex-1 sm:min-w-[220px]" />
-        <button type="submit" disabled={act.busy || !draft.trim()} className="cloak-btn-primary">{act.busy ? "Saving…" : "Save key"}</button>
-        {hasKey && <button type="button" disabled={act.busy} onClick={() => void act.run(null)} className="cloak-btn-secondary">Clear key</button>}
-        {extra}
-      </div>
-      {act.error && <p role="alert" className="text-[12px] text-err">{act.error}</p>}
-    </form>
-  );
-}
-
-const InlineField = ({ label, btn, onApply, children }: { label: string; btn: string; onApply: () => void; children: ReactNode }) => (
-  <FormRow label={label}><div className="flex gap-1.5">{children}<button type="button" className="cloak-btn-secondary shrink-0" onClick={onApply}>{btn}</button></div></FormRow>
-);
 const PRIVACY_LEVELS: Array<{ value: SurplusPrivacyLevel; label: string }> = [{ value: "none", label: "Default" }, { value: "seller_private", label: "Seller Private" }, { value: "zero_retention", label: "Zero Retention" }, { value: "confidential", label: "Confidential" }];
 const ROUTE_OBJECTIVES: Array<{ value: SurplusRouteObjective; label: string }> = [{ value: "price", label: "Cheapest" }, { value: "latency", label: "Fastest" }, { value: "reliability", label: "Reliable" }, { value: "cache", label: "Cache" }];
 
@@ -66,24 +45,24 @@ export function SurplusProviderSection({
       subtitle="Pay per message with Base USDC or a Surplus API key across 500+ no-logging models. Uses an isolated Base wallet separate from Venice."
       actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!canProbe} title={!hasKey && !surplusWallet ? "Create a Surplus Base wallet or save a Surplus API key first." : uncertain ? "Clear the uncertain payment alert first." : undefined} onClick={() => void act.run("probe", async () => { setProbeResult(null); const r = await cloakIpc.probeSurplusRoute(state.chatModels.surplus || SURPLUS_DEFAULT_MODEL); setProbeResult(r); onAnnounce(r.summary); })}><Play aria-hidden="true" className="h-3.5 w-3.5" />{act.isBusy("probe") ? "Testing route…" : "Test Route ($0.05 cap)"}</button>}>
       {uncertain && (
-        <AlertBanner tone="warn" role="alert" title="Surplus payment status uncertain" actions={<button type="button" className="cloak-btn-secondary shrink-0" onClick={() => patchSettings({ clearSurplusUncertainPayment: true }, "Cleared Surplus uncertain payment guard.")}>Clear alert</button>}>
-          <p className="text-sec">A payment up to {formatMicroUsd(uncertain.amountMicroUsd)} did not confirm cleanly. Check your Surplus Base USDC balance before clearing so Cloak never pays twice.</p>
-        </AlertBanner>
+        <UncertainPaymentBanner
+          title="Surplus payment status uncertain" clearLabel="Clear alert"
+          detail={`A payment up to ${formatMicroUsd(uncertain.amountMicroUsd)} did not confirm cleanly. Check your Surplus Base USDC balance before clearing so Cloak never pays twice.`}
+          onClear={() => patchSettings({ clearSurplusUncertainPayment: true }, "Cleared Surplus uncertain payment guard.")}
+        />
       )}
 
-      <SubtlePanel className="rounded-[10px] p-3.5 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      {surplusWallet ? (
+        <OperatingWalletCard
+          title={<span className="inline-flex items-center gap-2"><Wallet aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" />Surplus Base USDC Wallet <span className="text-[11px] font-normal text-muted">(Isolated from Venice Base wallet)</span></span>}
+          address={surplusWallet.address} onShowQr={() => onShowWalletQr(surplusWallet)} onRevealKey={() => onRevealWalletKey(surplusWallet)} onAnnounce={onAnnounce}
+        />
+      ) : (
+        <SubtlePanel className="rounded-[10px] p-3.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2"><Wallet aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" /><span className="text-[13px] font-medium">Surplus Base USDC Wallet</span><span className="text-[11px] text-muted">(Isolated from Venice Base wallet)</span></div>
-          {!surplusWallet ? <button type="button" className="cloak-btn-primary" onClick={onCreateSurplusWallet}>Create Surplus Wallet</button> : (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <CopyButton value={surplusWallet.address} label="Copy" ariaLabel="Copy Surplus Base wallet address" onAnnounce={onAnnounce} announceMsg="Copied Surplus wallet address." />
-              <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => onShowWalletQr(surplusWallet)}><QrCode aria-hidden="true" className="h-3 w-3" />QR</button>
-              <button type="button" className="cloak-btn-secondary" onClick={() => onRevealWalletKey(surplusWallet)}>Export Key…</button>
-            </div>
-          )}
-        </div>
-        {surplusWallet && <p className="font-mono-cloak text-[11.5px] break-all select-text text-sec">{surplusWallet.address}</p>}
-      </SubtlePanel>
+          <button type="button" className="cloak-btn-primary" onClick={onCreateSurplusWallet}>Create Surplus Wallet</button>
+        </SubtlePanel>
+      )}
 
       <ProviderApiKeyForm id="surplus-api-key-input" hasKey={hasKey} placeholder="si_live_… (optional when paying with Base USDC)"
         label={<span className="inline-flex items-center gap-1.5 text-sec"><KeyRound aria-hidden="true" className="h-3.5 w-3.5" />Surplus API key {hasKey ? "(saved)" : ""}</span>}
@@ -99,16 +78,20 @@ export function SurplusProviderSection({
           <FormRow label="Minimum privacy tier"><SegmentedControl ariaLabel="Surplus minimum privacy tier" value={state.surplusPrivacyLevel ?? "zero_retention"} options={PRIVACY_LEVELS} onChange={(v) => patchSettings({ surplusPrivacyLevel: v })} /></FormRow>
           <FormRow label="Route objective"><SegmentedControl ariaLabel="Surplus route objective" value={state.surplusRouteObjective ?? "price"} options={ROUTE_OBJECTIVES} onChange={(v) => patchSettings({ surplusRouteObjective: v })} /></FormRow>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <InlineField label="Per-turn cap (USD)" btn="Save" onApply={() => { const m = parseUsdToMicro(drafts.cap); if (!m || m <= 0) return act.setError("Enter a positive USD amount (e.g. 0.25)."); clearDirty("cap"); patchSettings({ surplusMaxTurnMicroUSD: m }, `Updated Surplus per-turn cap to ${formatMicroUsd(m)}.`); }}>
-              <input type="text" inputMode="decimal" value={drafts.cap} onChange={(e) => setDraft({ cap: e.target.value })} className="cloak-input min-w-0 w-full" placeholder="0.25" />
-            </InlineField>
-            <InlineField label="Min discount % (1–99)" btn="Set" onApply={() => { const r = drafts.disc.trim(), p = r === "" ? null : Number.parseInt(r, 10); if (p !== null && (!Number.isInteger(p) || p < 1 || p > 99)) return act.setError("Minimum discount must be 1–99% or blank."); clearDirty("disc"); patchSettings({ surplusMinDiscountPct: p }, "Updated Surplus minimum discount."); }}>
-              <input type="number" min={1} max={99} value={drafts.disc} onChange={(e) => setDraft({ disc: e.target.value })} className="cloak-input min-w-0 w-full" placeholder="Any" />
-            </InlineField>
-            <InlineField label="Pin upstream provider" btn="Set" onApply={() => { clearDirty("pin"); patchSettings({ surplusProviderPin: drafts.pin.trim() || null }, "Updated Surplus provider pin."); }}>
-              <input type="text" maxLength={200} value={drafts.pin} onChange={(e) => setDraft({ pin: e.target.value })} list="surplus-provider-pin-options" className="cloak-input min-w-0 w-full" placeholder="Auto" />
+            <InlineSaveField label="Per-turn cap (USD)" buttonLabel="Save" onSubmit={() => { const m = parseUsdToMicro(drafts.cap); if (!m || m <= 0) return act.setError("Enter a positive USD amount (e.g. 0.25)."); clearDirty("cap"); patchSettings({ surplusMaxTurnMicroUSD: m }, `Updated Surplus per-turn cap to ${formatMicroUsd(m)}.`); }}>
+              <input type="text" inputMode="decimal" value={drafts.cap} onChange={(e) => setDraft({ cap: e.target.value })} className="cloak-input min-w-0 flex-1" placeholder="0.25" />
+            </InlineSaveField>
+            <InlineSaveField label="Min discount % (1–99)" buttonLabel="Set" onSubmit={() => {
+              const r = drafts.disc.trim(), p = r === "" ? null : Number.parseInt(r, 10);
+              if (p !== null && (!Number.isInteger(p) || p < 1 || p > 99)) return act.setError("Minimum discount must be 1–99% or blank.");
+              clearDirty("disc"); patchSettings({ surplusMinDiscountPct: p }, "Updated Surplus minimum discount.");
+            }}>
+              <input type="number" min={1} max={99} value={drafts.disc} onChange={(e) => setDraft({ disc: e.target.value })} className="cloak-input min-w-0 flex-1" placeholder="Any" />
+            </InlineSaveField>
+            <InlineSaveField label="Pin upstream provider" buttonLabel="Set" onSubmit={() => { clearDirty("pin"); patchSettings({ surplusProviderPin: drafts.pin.trim() || null }, "Updated Surplus provider pin."); }}>
+              <input type="text" maxLength={200} value={drafts.pin} onChange={(e) => setDraft({ pin: e.target.value })} list="surplus-provider-pin-options" className="cloak-input min-w-0 flex-1" placeholder="Auto" />
               <datalist id="surplus-provider-pin-options">{providers?.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</datalist>
-            </InlineField>
+            </InlineSaveField>
           </div>
           <SubtlePanel className="rounded-[9px] space-y-2.5">
             <ToggleRow title="Pay exact token usage" description="Off by default (standard gasless payments). Turn on to pay exact actual token usage after a one-time spending approval on Base." checked={state.surplusPreferPermit2Upto ?? false} onChange={(v) => patchSettings({ surplusPreferPermit2Upto: v })} />
@@ -116,7 +99,7 @@ export function SurplusProviderSection({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px]">
                 <span className="tabular-nums text-sec">{permit2 ? `Base USDC: ${formatMicroUsd(permit2.usdcBalanceMicroUsd)} · Spending allowance: ${formatMicroUsd(permit2.allowanceMicroUsd)}` : "Check Base USDC & spending allowance"}</span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" disabled={act.isBusy("permit2") || !canReachCloud} onClick={() => runPermit2(null)}><RefreshCw aria-hidden="true" className="h-3 w-3" />Check Allowance</button>
+                  <RefreshButton busy={act.isBusy("permit2")} disabled={!canReachCloud} label="Check Allowance" onClick={() => runPermit2(null)} />
                   <select aria-label="Spending allowance cap" value={permit2CapMicro} onChange={(e) => setPermit2CapMicro(Number(e.target.value))} className="cloak-input py-1 text-[12px]">
                     <option value={10_000_000}>$10</option><option value={25_000_000}>$25</option><option value={50_000_000}>$50</option><option value={100_000_000}>$100</option>
                   </select>
@@ -134,7 +117,7 @@ export function SurplusProviderSection({
           {probeResult.receipt && <p className="flex flex-wrap items-center gap-2 text-[11.5px] text-sec"><span className="inline-flex min-w-0 items-center gap-1 [overflow-wrap:anywhere]"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />Request {probeResult.receipt.requestId ?? "—"}</span>{probeResult.receipt.discountPct != null && <span>· {Math.round(probeResult.receipt.discountPct)}% discount</span>}{probeResult.receipt.paymentScheme && <span>· Scheme: {probeResult.receipt.paymentScheme}</span>}</p>}
         </AlertBanner>
       )}
-      {act.error && <p role="alert" className="text-[12px] min-w-0 [overflow-wrap:anywhere] text-err">{act.error}</p>}
+      <StatusNote error={act.error} />
     </SectionCard>
   );
 }

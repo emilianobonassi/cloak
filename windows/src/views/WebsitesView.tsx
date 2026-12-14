@@ -3,19 +3,19 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, BookOpen, ChevronRight, Globe, LoaderCircle } from "lucide-react";
 import { AnswerText } from "../components/AnswerText";
 import { SegmentedControl } from "../components/Controls";
-import { CopyButton, FormRow, SectionCard, ShowMoreFooter } from "../components/primitives";
+import { CopyButton, FormRow, InlineConfirmButton, PaginatedList, SectionCard, StatusNote } from "../components/primitives";
 import { cloakIpc, isTauriRuntime, plural } from "../lib/ipc";
 import { rpc } from "../lib/rpc";
 import { errText, formatDateTime, formatInt } from "../lib/format";
-import { useAsyncAction } from "../lib/hooks";
-import { startAnswerModel } from "../lib/answerModel";
+import { useAsyncAction, useSeqGuard } from "../lib/hooks";
+import { startAnswerModel } from "../lib/localModels";
 
 type Mode = "page" | "site" | "browse";
 type Page = { url: string; title: string; text: string };
 type Preview = { pages: Page[]; warnings: string[] };
 type Entry = { id: string; title: string; url: string; pageCount: number; savedAt: string };
 type ImportEvent = { kind: "ready" } | { kind: "preview"; preview: Preview } | { kind: "failed"; message: string };
-type Job = { id?: string; cancelled: boolean };
+type Job = { id?: string; seq: number; cancelled: boolean };
 type Phase = "idle" | "reading" | "opening" | "browsing" | "capturing";
 
 const MODES: Array<{ value: Mode; label: string }> = [{ value: "page", label: "This page" }, { value: "site", label: "Linked pages" }, { value: "browse", label: "Interactive page" }];
@@ -38,7 +38,7 @@ function PageQuestion({ model, localServerUrl, page }: { model: string; localSer
     <form onSubmit={(e) => { e.preventDefault(); if (prompt.trim() && !askAct.busy) void askAct.run(); }} className="grid gap-3.5">
       <FormRow label="Ask Local AI about this page" htmlFor="web-page-q"><input id="web-page-q" className="cloak-input w-full min-w-0 font-normal" placeholder="What are the main points?" value={prompt} onChange={(e) => setPrompt(e.target.value)} required /></FormRow>
       <button type="submit" className="cloak-btn-secondary justify-self-start" disabled={!prompt.trim() || askAct.busy}>{askAct.busy ? "Asking…" : "Ask Local AI"}</button>
-      {askAct.error && <p role="alert" className="text-[13px] text-err">{askAct.error}</p>}
+      <StatusNote error={askAct.error} className="text-[13px]" />
       {answer && <div className={failed ? "text-[13px] text-err" : undefined} role={failed ? "alert" : "status"}><AnswerText text={answer} /></div>}
     </form>
   );
@@ -58,7 +58,7 @@ function Reader({ pages, localModel, localServerUrl, onAnnounce }: { pages: Page
       {pages.length > 1 && <FormRow label="Page" htmlFor="web-page-select"><select id="web-page-select" className="cloak-input w-full min-w-0 font-normal" value={safeIndex} onChange={(e) => select(Number(e.target.value))}>{pages.map((item, i) => <option key={i} value={i}>{i + 1}. {item.title || item.url}</option>)}</select></FormRow>}
       <article className="cloak-card grid gap-1 p-[clamp(18px,4vw,36px)]" aria-label="Page contents">
         <h2 ref={heading} tabIndex={-1} className="text-[21px] font-semibold [overflow-wrap:anywhere]">{page.title || page.url}</h2>
-        <div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 text-[13px] text-sec [overflow-wrap:anywhere]">{page.url}</p><CopyButton value={page.url} label="Copy URL" onAnnounce={onAnnounce} announceMsg="Copied page address" className="cloak-btn-secondary py-0.5 text-[11.5px]" /></div>
+        <div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 text-[13px] text-sec [overflow-wrap:anywhere]">{page.url}</p><CopyButton value={page.url} label="Copy URL" size="xs" onAnnounce={onAnnounce} announceMsg="Copied page address" /></div>
         {linked.length > 0 && <nav aria-label="Linked captured pages" className="mt-2 flex flex-wrap gap-1.5">{linked.map((i) => { const label = pages[i].title || pages[i].url; return <button key={i} type="button" title={label} className="cloak-btn-secondary max-w-full truncate text-[11.5px]" onClick={() => { select(i); requestAnimationFrame(() => heading.current?.focus()); }}>{label}</button>; })}</nav>}
         <div className="mt-3.5 text-[15px] leading-[1.65]"><AnswerText text={page.text} /></div>
       </article>
@@ -69,18 +69,18 @@ function Reader({ pages, localModel, localServerUrl, onAnnounce }: { pages: Page
 
 export default function WebsitesView({ localModel, localServerUrl, onAnnounce }: { localModel: string; localServerUrl: string | null; onAnnounce?: (msg: string) => void }) {
   const [entries, setEntries] = useState<Entry[]>([]), [loading, setLoading] = useState(true), [url, setUrl] = useState(""), [mode, setMode] = useState<Mode>("page"), [phase, setPhase] = useState<Phase>("idle");
-  const [draft, setDraft] = useState<{ id: string; preview: Preview } | null>(null), [open, setOpen] = useState<{ entry: Entry; pages: Page[] } | null>(null), [removing, setRemoving] = useState(false), [notice, setNotice] = useState(""), [entryLimit, setEntryLimit] = useState(50);
-  const job = useRef<Job | null>(null), importSeqRef = useRef(0), cancellingRef = useRef<Promise<void> | null>(null), mounted = useRef(false), title = useRef<HTMLHeadingElement>(null), field = useRef<HTMLInputElement>(null), native = isTauriRuntime(), op = useAsyncAction(async (fn: () => Promise<void>) => fn());
+  const [draft, setDraft] = useState<{ id: string; preview: Preview } | null>(null), [open, setOpen] = useState<{ entry: Entry; pages: Page[] } | null>(null), [notice, setNotice] = useState("");
+  const job = useRef<Job | null>(null), importSeq = useSeqGuard(), cancellingRef = useRef<Promise<void> | null>(null), mounted = useRef(false), title = useRef<HTMLHeadingElement>(null), field = useRef<HTMLInputElement>(null), native = isTauriRuntime(), op = useAsyncAction(async (fn: () => Promise<void>) => fn());
 
   useEffect(() => {
     mounted.current = true;
     if (native) void rpc<Entry[]>("list_websites").then(setEntries, (e) => op.setError(errText(e))).finally(() => setLoading(false)); else setLoading(false);
-    return () => { mounted.current = false; importSeqRef.current += 1; void cancelJob(job.current); job.current = null; };
-  }, [native]);
+    return () => { mounted.current = false; importSeq.invalidate(); void cancelJob(job.current); job.current = null; };
+  }, [native, importSeq]);
   useEffect(() => { if (open || draft) title.current?.focus(); }, [open, draft]);
 
   const stopActiveImport = () => {
-    importSeqRef.current += 1;
+    importSeq.invalidate();
     const p = cancelJob(job.current);
     cancellingRef.current = p.finally(() => { if (cancellingRef.current === p) cancellingRef.current = null; });
     job.current = null;
@@ -89,34 +89,33 @@ export default function WebsitesView({ localModel, localServerUrl, onAnnounce }:
   async function start(event: FormEvent) {
     event.preventDefault(); if (job.current || op.busy) return;
     let normalized: string; try { normalized = websiteUrl(url); } catch { op.setError("Enter a valid website address (for example, https://example.com)."); field.current?.focus(); return; }
-    const seq = ++importSeqRef.current, current: Job = { cancelled: false }, events = new Channel<ImportEvent>();
+    const seq = importSeq.next(), current: Job = { seq, cancelled: false }, events = new Channel<ImportEvent>();
     job.current = current; op.clearError(); setNotice(""); setPhase(mode === "browse" ? "opening" : "reading");
     events.onmessage = (msg) => {
-      if (!mounted.current || job.current !== current || current.cancelled || importSeqRef.current !== seq) return;
+      if (!mounted.current || job.current !== current || current.cancelled || !importSeq.isCurrent(seq)) return;
       if (msg.kind === "ready") return setPhase("browsing");
       job.current = null; setPhase("idle");
       if (msg.kind === "preview") setDraft({ id: crypto.randomUUID(), preview: msg.preview }); else op.setError(msg.message);
     };
     try {
       if (cancellingRef.current) await cancellingRef.current;
-      if (!mounted.current || job.current !== current || current.cancelled || importSeqRef.current !== seq) return;
+      if (!mounted.current || job.current !== current || current.cancelled || !importSeq.isCurrent(seq)) return;
       current.id = await invoke<string>("start_website_import", { url: normalized, mode, events });
-      if (current.cancelled || importSeqRef.current !== seq) void cancelJob(current);
-    } catch (err) { if (job.current === current && importSeqRef.current === seq) { job.current = null; setPhase("idle"); op.setError(errText(err)); } }
+      if (current.cancelled || !importSeq.isCurrent(seq)) void cancelJob(current);
+    } catch (err) { if (job.current === current && importSeq.isCurrent(seq)) { job.current = null; setPhase("idle"); op.setError(errText(err)); } }
   }
   async function capture() {
-    if (!job.current?.id) return; const current = job.current, seq = importSeqRef.current; setPhase("capturing");
+    if (!job.current?.id) return; const current = job.current; setPhase("capturing");
     try { await rpc("control_website_import", { id: current.id, action: "capture" }); }
-    catch (err) { if (job.current === current && importSeqRef.current === seq) { stopActiveImport(); op.setError(errText(err)); setPhase("idle"); } }
+    catch (err) { if (job.current === current && importSeq.isCurrent(current.seq)) { stopActiveImport(); op.setError(errText(err)); setPhase("idle"); } }
   }
-  const back = () => { setDraft(null); setOpen(null); setRemoving(false); op.clearError(); setNotice(""); requestAnimationFrame(() => field.current?.focus()); };
+  const back = () => { setDraft(null); setOpen(null); op.clearError(); setNotice(""); requestAnimationFrame(() => field.current?.focus()); };
 
   return (
     <div className="mx-auto grid max-w-[55rem] gap-5">
       {(draft || open) && <button className="inline-flex items-center gap-2 justify-self-start text-[13px] text-sec cursor-pointer hover:text-ink" onClick={back} disabled={op.busy}><ArrowLeft size={16} aria-hidden="true" /> Websites</button>}
       <header><h1 ref={title} tabIndex={-1} className="text-[25px] font-semibold tracking-tight">{draft ? "Import preview" : open ? "Saved website" : "Websites"}</h1><p className="mt-1 text-[13px] leading-[1.55] text-sec">{draft ? `${pageCount(draft.preview.pages.length)} ready to save on this PC.` : open ? `Saved ${formatDateTime(open.entry.savedAt, { dateStyle: "medium" })} · ${pageCount(open.pages.length)}` : "Import a readable copy to open offline or ask Local AI about it."}</p></header>
-      {op.error && <p className="text-[13px] text-err" role="alert">{op.error}</p>}
-      {notice && <p role="status" className="text-[13px] text-ok">{notice}</p>}
+      <StatusNote notice={notice} error={op.error} className="text-[13px]" />
       {!native && <p role="status" className="text-[13px] text-sec">Open the Cloak desktop app to import and read websites.</p>}
       {draft ? (<>
         <div className="flex flex-wrap items-center gap-2">
@@ -127,7 +126,7 @@ export default function WebsitesView({ localModel, localServerUrl, onAnnounce }:
         <Reader pages={draft.preview.pages} localServerUrl={localServerUrl} onAnnounce={onAnnounce} />
       </>) : open ? (<>
         <Reader pages={open.pages} localModel={localModel} localServerUrl={localServerUrl} onAnnounce={onAnnounce} />
-        {removing ? <div className="flex flex-wrap items-center gap-2"><span>Remove this saved copy from this PC?</span><button className="cloak-btn-danger" disabled={op.busy} onClick={() => void op.run(async () => { await rpc("remove_website", { id: open.entry.id }); setEntries((l) => l.filter((s) => s.id !== open.entry.id)); back(); setNotice("Removed the saved copy from this PC."); })}>Remove copy</button><button className="cloak-btn-secondary" onClick={() => setRemoving(false)} disabled={op.busy}>Keep copy</button></div> : <button className="justify-self-start text-[13px] text-sec cursor-pointer hover:text-ink" onClick={() => setRemoving(true)}>Remove saved website</button>}
+        <InlineConfirmButton label="Remove saved website" confirmLabel="Remove copy" busy={op.busy} className="justify-self-start text-[13px] text-sec cursor-pointer hover:text-ink" onConfirm={() => void op.run(async () => { await rpc("remove_website", { id: open.entry.id }); setEntries((l) => l.filter((s) => s.id !== open.entry.id)); back(); setNotice("Removed the saved copy from this PC."); })} />
       </>) : (<>
         <SectionCard title="Import a website" className="p-5">
           <form className="grid gap-3.5" onSubmit={start}>
@@ -140,22 +139,19 @@ export default function WebsitesView({ localModel, localServerUrl, onAnnounce }:
         </SectionCard>
         <section aria-labelledby="web-saved-title">
           <h2 id="web-saved-title" className="mb-2.5 text-[17px] font-semibold">Saved websites</h2>
-          {loading ? <p role="status" className="text-[13px] text-sec">Opening your library…</p> : !entries.length ? <p className="flex items-center gap-2 py-3 text-[13px] text-sec"><BookOpen size={19} aria-hidden="true" />No saved websites yet.</p> : (
-            <>
-              <ul className="divide-y divide-hairline">{entries.slice(0, entryLimit).map((e) => {
-                const displayTitle = e.title || e.url;
-                return (
-                  <li key={e.id}>
-                    <button onClick={() => void op.run(async () => { setNotice(""); setOpen({ entry: e, pages: await rpc<Page[]>("read_website", { id: e.id }) }); })} disabled={phase !== "idle" || op.busy} className="flex w-full items-center gap-3 rounded-[5px] px-1.5 py-3 text-left cursor-pointer hover:bg-hover">
-                      <Globe aria-hidden="true" size={18} className="shrink-0" />
-                      <span className="min-w-0 flex-1"><strong className="block truncate text-[14px] font-medium" title={displayTitle}>{displayTitle}</strong><small className="block truncate text-[13px] text-sec" title={e.url}>{e.url} · {pageCount(e.pageCount)} · {formatDateTime(e.savedAt, { dateStyle: "medium" })}</small></span>
-                      <ChevronRight aria-hidden="true" size={16} className="shrink-0" />
-                    </button>
-                  </li>
-                );
-              })}</ul>
-              <ShowMoreFooter shown={Math.min(entryLimit, entries.length)} total={entries.length} onMore={() => setEntryLimit((n) => n + 50)} />
-            </>
+          {loading ? <p role="status" className="text-[13px] text-sec">Opening your library…</p> : (
+            <PaginatedList items={entries} className="divide-y divide-hairline" empty={<p className="flex items-center gap-2 py-3 text-[13px] text-sec"><BookOpen size={19} aria-hidden="true" />No saved websites yet.</p>} renderItem={(e) => {
+              const displayTitle = e.title || e.url;
+              return (
+                <li key={e.id}>
+                  <button onClick={() => void op.run(async () => { setNotice(""); setOpen({ entry: e, pages: await rpc<Page[]>("read_website", { id: e.id }) }); })} disabled={phase !== "idle" || op.busy} className="flex w-full items-center gap-3 rounded-[5px] px-1.5 py-3 text-left cursor-pointer hover:bg-hover">
+                    <Globe aria-hidden="true" size={18} className="shrink-0" />
+                    <span className="min-w-0 flex-1"><strong className="block truncate text-[14px] font-medium" title={displayTitle}>{displayTitle}</strong><small className="block truncate text-[13px] text-sec" title={e.url}>{e.url} · {pageCount(e.pageCount)} · {formatDateTime(e.savedAt, { dateStyle: "medium" })}</small></span>
+                    <ChevronRight aria-hidden="true" size={16} className="shrink-0" />
+                  </button>
+                </li>
+              );
+            }} />
           )}
         </section>
       </>)}

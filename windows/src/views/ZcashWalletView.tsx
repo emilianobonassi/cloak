@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Copy, Droplet, Eye, EyeOff, KeyRound, Lock, RefreshCw, Send, Shield, ShieldAlert, Trash2 } from "lucide-react";
-import { Disclosure, HoldToConfirmButton, Modal, StatusPill } from "../components/Controls";
+import { ArrowDownLeft, ArrowUpRight, Droplet, Eye, EyeOff, KeyRound, Send, Trash2 } from "lucide-react";
+import { Disclosure, ExternalBrowserConfirmModal, Modal, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
-import { AlertBanner, ConfirmActionBar, FormRow, ProgressBar, QrCodeSvg, SectionCard, SeedPhraseGrid, ShowMoreFooter, TechnicalErrorBanner } from "../components/primitives";
+import { AlertBanner, ConfirmActionBar, CopyButton, ExpandableText, FormRow, PaginatedList, ProgressBar, QrCodeSvg, RefreshButton, SectionCard, TechnicalErrorBanner } from "../components/primitives";
+import { ForgetWalletModal, SeedBackupBlock, TransportStatusBanners, WalletEmptyOrLockedCard } from "../components/WalletPrimitives";
 import { formatInt, shortMiddle } from "../lib/format";
 import { cloakIpc, plural } from "../lib/ipc";
 import { rpc } from "../lib/rpc";
 import { useKeyedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
-import type { CloakPlatform } from "../lib/platform";
+import { humanizeSlug } from "../lib/uiHelpers";
 import type { TransportMode } from "../types/shieldedWallet";
 
 interface ZcashStatusDto {
-  network: "testnet" | "mainnet"; mainnetEnabled: boolean; hasWallet: boolean; isOpen: boolean; state: string;
+  network: "testnet" | "mainnet"; hasWallet: boolean; isOpen: boolean;
   transportMode: TransportMode; zcashAllowDirectWithoutTor: boolean; endpoint: string;
   secretBacking: { backing: string; label: string; description: string; isOsManaged: boolean; requiresPassphrase: boolean };
-  sidecarPresent: boolean; sidecarVerified: boolean; sidecarMessage: string | null; opened: { unifiedAddress?: string; birthdayHeight?: number; useQsk?: boolean } | null;
+  sidecarVerified: boolean; sidecarMessage: string | null; opened: { unifiedAddress?: string; birthdayHeight?: number; useQsk?: boolean } | null;
   balances: { totalZatoshis: number; availableZatoshis: number; pendingZatoshis: number; lockedZatoshis: number; syncedHeight: number; chainTipHeight: number } | null;
-  receiveAddress: { unifiedAddress: string; shieldedOnly: boolean; receivers?: string[] } | null;
+  receiveAddress: { unifiedAddress: string } | null;
   history: Array<{ id: string; txid: string; direction: string; status: string; amountZatoshis: number; feeZatoshis?: number; height?: number; pool?: string; memoUntrusted?: string }>;
   pendingTxids: string[];
 }
@@ -32,10 +33,7 @@ const formatZatoshis = (zats: number | undefined | null): string => {
   const frac = String(abs % 100_000_000).padStart(8, "0").replace(/0+$/, "");
   return `${sign}${whole}${LOCALE_DEC}${frac.length < 2 ? frac.padEnd(2, "0") : frac} ZEC`;
 };
-const humanToken = (raw: string): string => {
-  const l = raw.trim().toLowerCase(), known: Record<string, string> = { confirmed: "Confirmed", pending: "Pending", pending_confirmation: "Pending confirmation", expired: "Expired", orchard: "Orchard", sapling: "Sapling", p2sh: "P2SH" };
-  return known[l] ?? l.replace(/[_-]+/g, " ").split(/\s+/).filter(Boolean).map((w, i) => (w === "p2sh" ? "P2SH" : w === "nu7" ? "NU7" : i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
-};
+const humanToken = (raw: string): string => humanizeSlug(raw, { p2sh: "P2SH", nu7: "NU7" }, "");
 const formatEndpointLabel = (ep: string): string => {
   const c = ep.replace(/^https?:\/\//i, ""), m = c.match(/^(.*)(:\d+(?:\/.*)?)$/);
   return m && c.length > 34 ? (m[1].length > 22 ? `${shortMiddle(m[1], 12, 10)}${m[2]}` : c) : c.length > 34 ? shortMiddle(c, 14, 14) : c;
@@ -59,13 +57,13 @@ const GUIDE_ITEMS: ReadonlyArray<[string, string]> = [
   ["Sender notes", "Sender note (plain text only — never shared with AI). Encrypted memos are never forwarded to Chat, Local Context, or Connected Apps."],
 ];
 
-export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce }: { platform: CloakPlatform; onOpenPrivateCloud: () => void; onStartTor?: () => void; onOpenGeneral: () => void; onAnnounce: (msg: string) => void; }) {
+export function ZcashWalletView({ onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce }: { onOpenPrivateCloud: () => void; onStartTor?: () => void; onOpenGeneral: () => void; onAnnounce: (msg: string) => void; }) {
   const [status, setStatus] = useState<ZcashStatusDto | null>(null), [unlockPass, setUnlockPass] = useState(""), [modal, setModal] = useState<null | "create" | "restore" | "send" | "endpoint" | "forget" | "faucet">(null);
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
   const [createdSeed, setCreatedSeed] = useState<{ mnemonic24: string; birthdayHeight: number; useQsk: boolean } | null>(null);
   const [restoreForm, setRestoreForm] = useState({ phrase: "", birthday: "" }), [showRestorePhrase, setShowRestorePhrase] = useState(false), [sendForm, setSendForm] = useState({ recipient: "", amountZec: "", memo: "" });
   const [review, setReview] = useState<ZcashPreparedPaymentDto | null>(null), [endpointDraft, setEndpointDraft] = useState(""), [revealedSeed, setRevealedSeed] = useState<string | null>(null);
-  const [historyLimit, setHistoryLimit] = useState(50), [expandedMemos, setExpandedMemos] = useState<Record<string, boolean>>({}), [showAllPending, setShowAllPending] = useState(false);
+  const [showAllPending, setShowAllPending] = useState(false);
   const op = useKeyedAsync(), statusSeq = useSeqGuard(), copiedSensitiveRef = useRef(false);
   const clearSensitiveClipboard = useCallback(() => {
     if (copiedSensitiveRef.current) { copiedSensitiveRef.current = false; void cloakIpc.clearClipboard().catch(() => {}); }
@@ -83,6 +81,8 @@ export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, 
     if (statusSeq.isCurrent(seq)) setStatus(next);
     after?.();
   });
+  const closeCreated = () => { setModal(null); setCreatedSeed(null); clearSensitiveClipboard(); };
+  const reloadStatus = async () => { const seq = statusSeq.next(); const next = await zcashRpc<ZcashStatusDto>("status"); if (statusSeq.isCurrent(seq)) setStatus(next); };
   const openModal = (m: typeof modal) => { op.clearError(); setModal(m); };
   const closeModal = () => { op.clearError(); setModal(null); };
 
@@ -115,17 +115,15 @@ export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, 
         <ul className="space-y-2 text-xs text-sec">{GUIDE_ITEMS.map(([title, body]) => <li key={title} className="rounded-[7px] border border-hairline bg-card p-2.5 space-y-0.5"><p className="font-semibold text-ink">{title}</p><p className="leading-relaxed">{body}</p></li>)}</ul>
         <OutsideLink href="https://regents.sh/docs/cloak/wallets" label="Wallet Guide" />
       </Disclosure>
-      {status.transportMode === "torRequiredUnavailable" && <AlertBanner tone="err" role="alert" icon={<AlertTriangle aria-hidden="true" className="h-4 w-4" />} title="Tor is required by default for Zcash" actions={<div className="flex flex-wrap items-center gap-1.5">{onStartTor && <button type="button" className="cloak-btn-primary" onClick={onStartTor}>Start Tor</button>}<button type="button" className="cloak-btn-secondary" onClick={onOpenPrivateCloud}>Open Cloud AI</button></div>}><p className="text-sec">Cloak never silently degrades Zcash into Direct mode when Tor is stopped. Start Tor first, or explicitly opt into Direct mode below.</p></AlertBanner>}
-      {status.transportMode === "offline" && <AlertBanner tone="neutral" icon={<Lock aria-hidden="true" className="h-4 w-4" />} title="Offline (Local Only)" actions={<button type="button" className="cloak-btn-secondary" onClick={onOpenGeneral}>Allowed connections…</button>}><p className="text-sec">Network access is blocked. Your saved Zcash balance stays readable locally.</p></AlertBanner>}
-      {!status.sidecarVerified && status.sidecarMessage && <AlertBanner tone="warn" role="alert" icon={<ShieldAlert aria-hidden="true" className="h-4 w-4" />} title="Zcash wallet engine not installed or unverified" actions={<OutsideLink href="https://github.com/regents-ai/cloak/releases" label="Download Cloak" />}><p className="text-sec">{status.sidecarMessage}</p></AlertBanner>}
+      <TransportStatusBanners transportMode={status.transportMode === "directDegraded" ? undefined : status.transportMode} sidecarVerified={status.sidecarVerified} sidecarMessage={status.sidecarMessage} sidecarTitle="Zcash wallet engine not installed or unverified" onStartTor={onStartTor ?? onOpenPrivateCloud} onOpenGeneral={onOpenGeneral} />
       {hasUnknown && (
-        <AlertBanner tone="warn" role="alert" title="Post-Broadcast Reconciliation Required" actions={<button type="button" className="cloak-btn-primary" disabled={!onlineAllowed || txLocked || op.isBusy("reconcile")} onClick={() => runKey("reconcile", async () => { await zcashRpc("reconcile"); const seq = statusSeq.next(); const next = await zcashRpc<ZcashStatusDto>("status"); if (statusSeq.isCurrent(seq)) setStatus(next); onAnnounce("Zcash reconciliation completed"); })}>Reconcile ({formatInt(status.pendingTxids.length)})</button>}>
+        <AlertBanner tone="warn" role="alert" title="Post-Broadcast Reconciliation Required" actions={<button type="button" className="cloak-btn-primary" disabled={!onlineAllowed || txLocked || op.isBusy("reconcile")} onClick={() => runKey("reconcile", async () => { await zcashRpc("reconcile"); await reloadStatus(); onAnnounce("Zcash reconciliation completed"); })}>Reconcile ({formatInt(status.pendingTxids.length)})</button>}>
           <p className="text-sec">{plural(status.pendingTxids.length, "transaction", "transactions")} signed and persisted locally before broadcast confirmation completed. Reconcile before sending again.</p>
           <ul className="mt-1.5 space-y-1">
             {visiblePending.map((txid) => (
               <li key={txid} className="flex items-center justify-between gap-2 rounded bg-card/70 border border-hairline px-2 py-1 text-[0.6875rem]">
                 <code dir="ltr" title={txid} className="font-mono-cloak min-w-0 truncate [unicode-bidi:isolate]">{shortMiddle(txid, 14, 10)}</code>
-                <button type="button" aria-label="Copy pending transaction ID" className="shrink-0 text-sec hover:text-ink" onClick={() => copyZcash(txid, false, "Pending transaction ID")}><Copy aria-hidden="true" className="h-3 w-3" /></button>
+                <CopyButton value={txid} label="Copy" size="xs" ariaLabel="Copy pending transaction ID" onCopy={() => copyZcash(txid, false, "Pending transaction ID")} />
               </li>
             ))}
           </ul>
@@ -135,66 +133,54 @@ export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, 
       <TechnicalErrorBanner error={op.error} />
       {status.secretBacking.requiresPassphrase && <SectionCard title="Explicit Zcash Unlock Passphrase (Linux)" subtitle="Freedesktop Secret Service is unavailable. Cloak refuses silent LocalKeyFile fallback and requires an explicit passphrase (≥12 non-whitespace chars)." className="p-4 space-y-1.5"><input type="password" value={unlockPass} onChange={(e) => setUnlockPass(e.target.value)} placeholder="Enter unlock passphrase (≥12 characters)" className="cloak-input w-full" />{passphraseMissing && <p className="text-[0.71875rem] text-warn">Enter at least 12 non-whitespace characters above before creating, restoring, or unlocking.</p>}</SectionCard>}
       {!status.hasWallet ? (
-        <section className="cloak-card p-7 text-center space-y-4">
-          <div className="mx-auto inline-flex h-11 w-11 items-center justify-center rounded-[12px] bg-subtle border border-hairline"><Shield aria-hidden="true" className="h-5 w-5" /></div>
-          <div className="mx-auto max-w-md space-y-1"><h2 className="text-base font-semibold tracking-tight">Private Zcash (ZEC) Wallet</h2><p className="text-[0.8125rem] text-sec">Private Zcash on Testnet Beta with its own 24-word recovery phrase, encrypted locally and routed over Tor.</p></div>
-          <div className="flex flex-wrap justify-center gap-2">
-            <button type="button" className="cloak-btn-primary" disabled={op.isBusy("create") || op.isBusy("restore") || !status.sidecarVerified || passphraseMissing} onClick={() => runKey("create", async () => { const seq = statusSeq.next(); const res = await zcashRpc<{ mnemonic24: string; birthdayHeight: number; useQsk: boolean; status: ZcashStatusDto }>("create", { unlockPassphrase: unlockPass || undefined }); setCreatedSeed({ mnemonic24: res.mnemonic24, birthdayHeight: res.birthdayHeight, useQsk: res.useQsk }); if (statusSeq.isCurrent(seq)) setStatus(res.status); openModal("create"); })}>Create 24-word Wallet</button>
-            <button type="button" className="cloak-btn-secondary" disabled={op.isBusy("create") || op.isBusy("restore") || !status.sidecarVerified || passphraseMissing} onClick={() => openModal("restore")}>Restore 24-word Seed</button>
-          </div>
-        </section>
+        <WalletEmptyOrLockedCard mode="empty" title="Private Zcash (ZEC) Wallet" subtitle="Private Zcash on Testnet Beta with its own 24-word recovery phrase, encrypted locally and routed over Tor." primaryLabel="Create 24-word Wallet" secondaryLabel="Restore 24-word Seed" busy={op.isBusy("create") || op.isBusy("restore")} disabled={!status.sidecarVerified || passphraseMissing}
+          onPrimary={() => runKey("create", async () => { const seq = statusSeq.next(); const res = await zcashRpc<{ mnemonic24: string; birthdayHeight: number; useQsk: boolean; status: ZcashStatusDto }>("create", { unlockPassphrase: unlockPass || undefined }); setCreatedSeed({ mnemonic24: res.mnemonic24, birthdayHeight: res.birthdayHeight, useQsk: res.useQsk }); if (statusSeq.isCurrent(seq)) setStatus(res.status); openModal("create"); })}
+          onSecondary={() => openModal("restore")} />
       ) : !status.isOpen ? (
-        <SectionCard title="Zcash Wallet Locked" subtitle="Unlock your local Zcash vault to view private balances, receive address, and activity." className="p-5"><button type="button" className="cloak-btn-primary" disabled={op.isBusy("unlock") || !status.sidecarVerified || passphraseMissing} onClick={() => runStatus("unlock", () => zcashRpc<ZcashStatusDto>("unlock", { unlockPassphrase: unlockPass || undefined }))}>Unlock Zcash Wallet</button></SectionCard>
+        <WalletEmptyOrLockedCard mode="locked" title="Zcash Wallet Locked" subtitle="Unlock your local Zcash vault to view private balances, receive address, and activity." primaryLabel="Unlock Zcash Wallet" busy={op.isBusy("unlock")} disabled={!status.sidecarVerified || passphraseMissing} onPrimary={() => runStatus("unlock", () => zcashRpc<ZcashStatusDto>("unlock", { unlockPassphrase: unlockPass || undefined }))} />
       ) : <>
-        <SectionCard title="Shielded Balance" subtitle={syncPct != null && status.balances ? `Synced height ${formatInt(status.balances.syncedHeight)} / ${formatInt(displayTip)} (${syncPct}%)` : "Not synced yet — click Sync to scan over Tor"} className="p-5 space-y-3" actions={<div className="flex flex-wrap gap-2"><button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || txLocked || hasUnknown || (status.balances?.availableZatoshis ?? 0) === 0} title={hasUnknown ? "Reconcile pending broadcast before sending again" : (status.balances?.availableZatoshis ?? 0) === 0 ? "Sync or receive shielded ZEC before sending" : undefined} onClick={() => openModal("send")}><Send aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Send ZEC</span></button><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!onlineAllowed || txLocked || op.isBusy("sync")} onClick={() => runStatus("sync", () => zcashRpc<ZcashStatusDto>("sync"))}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 ${op.isBusy("sync") ? "animate-spin" : ""}`} /><span>{op.isBusy("sync") ? "Syncing…" : "Sync"}</span></button>{status.network === "testnet" && (status.balances?.totalZatoshis ?? 0) === 0 && (status.balances?.pendingZatoshis ?? 0) === 0 && ua && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" title="Copies your shielded Unified Address and opens the public Zcash Testnet faucet in your browser." onClick={() => openModal("faucet")}><Droplet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Get Testnet ZEC</span></button>}</div>}>
+        <SectionCard title="Shielded Balance" subtitle={syncPct != null && status.balances ? `Synced height ${formatInt(status.balances.syncedHeight)} / ${formatInt(displayTip)} (${syncPct}%)` : "Not synced yet — click Sync to scan over Tor"} className="p-5 space-y-3" actions={<div className="flex flex-wrap gap-2"><button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || txLocked || hasUnknown || (status.balances?.availableZatoshis ?? 0) === 0} title={hasUnknown ? "Reconcile pending broadcast before sending again" : (status.balances?.availableZatoshis ?? 0) === 0 ? "Sync or receive shielded ZEC before sending" : undefined} onClick={() => openModal("send")}><Send aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Send ZEC</span></button><RefreshButton busy={op.isBusy("sync")} disabled={!onlineAllowed || txLocked} label="Sync" busyLabel="Syncing…" onClick={() => runStatus("sync", () => zcashRpc<ZcashStatusDto>("sync"))} />{status.network === "testnet" && (status.balances?.totalZatoshis ?? 0) === 0 && (status.balances?.pendingZatoshis ?? 0) === 0 && ua && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" title="Copies your shielded Unified Address and opens the public Zcash Testnet faucet in your browser." onClick={() => openModal("faucet")}><Droplet aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Get Testnet ZEC</span></button>}</div>}>
           <div className="min-w-0"><p className="text-[0.6875rem] font-medium text-sec" title="Exact integer zatoshis">Spendable</p><p className="text-[clamp(1.25rem,5.5vw,1.625rem)] leading-tight font-semibold tracking-tight tabular-nums [overflow-wrap:anywhere]"><Ltr>{formatZatoshis(status.balances?.availableZatoshis)}</Ltr></p></div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-sec"><span>Total: <Ltr>{formatZatoshis(status.balances?.totalZatoshis)}</Ltr></span><span className={(status.balances?.pendingZatoshis ?? 0) > 0 ? "text-warn font-medium" : undefined}>Pending: <Ltr>{formatZatoshis(status.balances?.pendingZatoshis)}</Ltr></span><span>Locked: <Ltr>{formatZatoshis(status.balances?.lockedZatoshis)}</Ltr></span></div>
           {syncPct != null && <ProgressBar percent={syncPct} tone="info" label="Zcash sync progress" />}
         </SectionCard>
-        {ua && <SectionCard title="Receive (Private Address)" subtitle="Shielded Unified Address — never exposes a transparent address." className="p-4"><div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0"><div className="shrink-0"><QrCodeSvg value={ua} size={112} ariaLabel="Zcash shielded Unified Address QR code" /></div><div className="min-w-0 w-full sm:flex-1 space-y-2"><div className="rounded-[7px] bg-subtle border border-hairline px-3 py-2 min-w-0"><code dir="ltr" className="block font-mono-cloak text-xs break-all [unicode-bidi:isolate]">{ua}</code></div><button type="button" disabled={op.isBusy("copy")} className="cloak-btn-secondary inline-flex items-center gap-1 text-xs" onClick={() => copyZcash(ua, false, "Unified address")}><Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Copy address</span></button></div></div></SectionCard>}
+        {ua && <SectionCard title="Receive (Private Address)" subtitle="Shielded Unified Address — never exposes a transparent address." className="p-4"><div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0"><div className="shrink-0"><QrCodeSvg value={ua} size={112} ariaLabel="Zcash shielded Unified Address QR code" /></div><div className="min-w-0 w-full sm:flex-1 space-y-2"><div className="rounded-[7px] bg-subtle border border-hairline px-3 py-2 min-w-0"><code dir="ltr" className="block font-mono-cloak text-xs break-all [unicode-bidi:isolate]">{ua}</code></div><CopyButton value={ua} label="Copy address" size="sm" onCopy={() => copyZcash(ua, false, "Unified address")} /></div></div></SectionCard>}
         <SectionCard title="Shielded Activity" subtitle="Sender notes are shown as plain text only and never shared with AI." className="p-5 space-y-3">
-          {!status.history.length ? <p className="text-[0.8125rem] text-sec">No shielded transactions synced yet. Copy your Unified Address above to receive Testnet ZEC, then click Sync.</p> : (
-            <>
-              <ul className="divide-y divide-hairline">{status.history.slice(0, historyLimit).map((item) => {
-                const isIn = item.direction.toLowerCase() === "incoming" || item.direction.toLowerCase() === "received", expanded = Boolean(expandedMemos[item.id]);
-                const trimmedMemo = item.memoUntrusted?.trim() ?? "";
-                const longMemo = trimmedMemo.length > 55 || Boolean(item.memoUntrusted?.includes("\n"));
-                return (
-                  <li key={item.id} className="py-2.5 space-y-1.5 min-w-0">
-                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[0.8125rem] min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
-                        {isIn ? <ArrowDownLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" /> : <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec" />}
-                        <strong className="capitalize">{item.direction}</strong>
-                        <span className={`text-[0.6875rem] ${item.status === "confirmed" ? "text-muted" : "text-warn font-medium"}`}>{humanToken(item.status)}</span>
-                        {item.pool && <span className="text-[0.6875rem] text-muted">· {humanToken(item.pool)}</span>}
-                      </div>
-                      <Ltr className="shrink-0 font-semibold tabular-nums">{`${isIn ? "+" : "−"}${formatZatoshis(Math.abs(item.amountZatoshis))}`}</Ltr>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[0.6875rem] text-sec min-w-0">
-                      <div className="flex min-w-0 max-w-full items-center gap-1.5"><code dir="ltr" title={item.txid} className="truncate font-mono-cloak [unicode-bidi:isolate]">{shortMiddle(item.txid, 14, 10)}</code><button type="button" aria-label="Copy transaction ID" className="shrink-0 text-sec hover:text-ink" onClick={() => copyZcash(item.txid, false, "Transaction ID")}><Copy aria-hidden="true" className="h-3 w-3" /></button></div>
-                      <div className="flex flex-wrap gap-3 tabular-nums">{item.height != null && <span>Block {formatInt(item.height)}</span>}{item.feeZatoshis != null && item.feeZatoshis > 0 && <span>Fee <Ltr>{formatZatoshis(item.feeZatoshis)}</Ltr></span>}</div>
-                    </div>
-                    {trimmedMemo && (
-                      <div className="rounded bg-subtle border border-hairline px-2.5 py-1.5 space-y-1 min-w-0">
-                        <span className="block text-[0.625rem] text-sec">Sender note (plain text only — never shared with AI)</span>
-                        <p dir="auto" className={`font-mono-cloak text-[0.71875rem] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] ${expanded ? "" : "line-clamp-3"}`}>{item.memoUntrusted}</p>
-                        {longMemo && <button type="button" onClick={() => setExpandedMemos((p) => ({ ...p, [item.id]: !p[item.id] }))} className="text-[0.6875rem] font-medium text-sec underline cursor-pointer">{expanded ? "Show less" : "Show full memo"}</button>}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}</ul>
-              <ShowMoreFooter shown={historyLimit} total={status.history.length} onMore={() => setHistoryLimit((n) => n + 50)} />
-            </>
-          )}
+          <PaginatedList items={status.history} className="divide-y divide-hairline" empty={<p className="text-[0.8125rem] text-sec">No shielded transactions synced yet. Copy your Unified Address above to receive Testnet ZEC, then click Sync.</p>} renderItem={(item) => {
+            const isIn = item.direction.toLowerCase() === "incoming" || item.direction.toLowerCase() === "received";
+            const trimmedMemo = item.memoUntrusted?.trim() ?? "";
+            return (
+              <li key={item.id} className="py-2.5 space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[0.8125rem] min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
+                    {isIn ? <ArrowDownLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" /> : <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec" />}
+                    <strong className="capitalize">{item.direction}</strong>
+                    <span className={`text-[0.6875rem] ${item.status === "confirmed" ? "text-muted" : "text-warn font-medium"}`}>{humanToken(item.status)}</span>
+                    {item.pool && <span className="text-[0.6875rem] text-muted">· {humanToken(item.pool)}</span>}
+                  </div>
+                  <Ltr className="shrink-0 font-semibold tabular-nums">{`${isIn ? "+" : "−"}${formatZatoshis(Math.abs(item.amountZatoshis))}`}</Ltr>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[0.6875rem] text-sec min-w-0">
+                  <div className="flex min-w-0 max-w-full items-center gap-1.5"><code dir="ltr" title={item.txid} className="truncate font-mono-cloak [unicode-bidi:isolate]">{shortMiddle(item.txid, 14, 10)}</code><CopyButton value={item.txid} label="Copy" size="xs" ariaLabel="Copy transaction ID" onCopy={() => copyZcash(item.txid, false, "Transaction ID")} /></div>
+                  <div className="flex flex-wrap gap-3 tabular-nums">{item.height != null && <span>Block {formatInt(item.height)}</span>}{item.feeZatoshis != null && item.feeZatoshis > 0 && <span>Fee <Ltr>{formatZatoshis(item.feeZatoshis)}</Ltr></span>}</div>
+                </div>
+                {trimmedMemo && (
+                  <div className="rounded bg-subtle border border-hairline px-2.5 py-1.5 space-y-1 min-w-0">
+                    <span className="block text-[0.625rem] text-sec">Sender note (plain text only — never shared with AI)</span>
+                    <ExpandableText text={item.memoUntrusted ?? trimmedMemo} threshold={55} className="font-mono-cloak text-[0.71875rem] text-ink whitespace-pre-wrap [overflow-wrap:anywhere]" />
+                  </div>
+                )}
+              </li>
+            );
+          }} />
         </SectionCard>
         <SectionCard title="Transport & Isolated Recovery" subtitle={status.opened?.birthdayHeight != null ? `Birthday height ${formatInt(status.opened.birthdayHeight)} · Quantum-safe key (QSK): ${status.opened.useQsk === false ? "Off" : "Enabled"}` : undefined} className="p-4 space-y-3" actions={<div className="flex flex-wrap gap-2"><button type="button" disabled={txLocked || op.isBusy("reveal")} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-xs" onClick={() => runKey("reveal", async () => setRevealedSeed((await zcashRpc<{ mnemonic24: string }>("revealSeed", { unlockPassphrase: unlockPass || undefined })).mnemonic24))}><Eye aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Reveal 24-word Seed</span></button><button type="button" disabled={txLocked} className="cloak-btn-danger inline-flex items-center gap-1.5 text-xs" onClick={() => openModal("forget")}><Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Forget</span></button></div>}>
           <label className="inline-flex items-start gap-2 text-[0.8125rem] cursor-pointer"><input type="checkbox" className="mt-0.5 shrink-0" disabled={txLocked || op.isBusy("policy")} checked={status.zcashAllowDirectWithoutTor} onChange={(e) => runStatus("policy", () => zcashRpc<ZcashStatusDto>("setTransportPolicy", { zcashAllowDirectWithoutTor: e.target.checked }))} /><span>Explicitly allow Direct clearnet in All modes (off by default; ignored in Local only / Anon only)</span></label>
-          {revealedSeed && <div className="space-y-2"><SeedPhraseGrid compact ariaLabel="24-word Zcash recovery seed" phrase={revealedSeed} /><div className="flex flex-wrap gap-2"><button type="button" disabled={op.isBusy("copy")} className="cloak-btn-secondary text-xs" onClick={() => copyZcash(revealedSeed, true, "Zcash seed")}>Copy (clears in 30s)</button><button type="button" className="cloak-btn-secondary text-xs" onClick={() => setRevealedSeed(null)}>Hide</button></div></div>}
+          {revealedSeed && <SeedBackupBlock phrase={revealedSeed} ariaLabel="24-word Zcash recovery seed" onCopySecret={() => copyZcash(revealedSeed, true, "Zcash seed")} onHide={() => setRevealedSeed(null)} />}
         </SectionCard>
       </>}
-      <Modal open={modal === "create" && createdSeed !== null} onClose={() => { setModal(null); setCreatedSeed(null); clearSensitiveClipboard(); }} title="Back up your 24-word Zcash seed" subtitle="Write down all 24 words and your birthday height. Separate from EVM 12-word phrases and .cloakvault v1 exports.">
-        {createdSeed && <div className="space-y-3 text-[0.8125rem]"><SeedPhraseGrid compact ariaLabel="24-word Zcash recovery seed" phrase={createdSeed.mnemonic24} /><p className="text-sec tabular-nums">Birthday height: {formatInt(createdSeed.birthdayHeight)} · Quantum-safe key (QSK): {createdSeed.useQsk ? "Enabled" : "Off"}</p><div className="flex flex-wrap items-center justify-between gap-2"><button type="button" disabled={op.isBusy("copy")} className="cloak-btn-secondary text-xs" onClick={() => copyZcash(createdSeed.mnemonic24, true, "Zcash seed")}>Copy (clears in 30s)</button><button type="button" className="cloak-btn-primary" onClick={() => { setModal(null); setCreatedSeed(null); clearSensitiveClipboard(); }}>I wrote down all 24 words</button></div></div>}
+      <Modal open={modal === "create" && createdSeed !== null} onClose={closeCreated} title="Back up your 24-word Zcash seed" subtitle="Write down all 24 words and your birthday height. Separate from EVM 12-word phrases and .cloakvault v1 exports.">
+        {createdSeed && <div className="space-y-3 text-[0.8125rem]"><SeedBackupBlock phrase={createdSeed.mnemonic24} ariaLabel="24-word Zcash recovery seed" onCopySecret={() => copyZcash(createdSeed.mnemonic24, true, "Zcash seed")} onHide={closeCreated} extra={<button type="button" className="cloak-btn-primary" onClick={closeCreated}>I wrote down all 24 words</button>} /><p className="text-sec tabular-nums">Birthday height: {formatInt(createdSeed.birthdayHeight)} · Quantum-safe key (QSK): {createdSeed.useQsk ? "Enabled" : "Off"}</p></div>}
       </Modal>
       <Modal open={modal === "restore"} busy={op.isBusy("restore")} onClose={() => { if (!op.isBusy("restore")) closeModal(); }} title="Restore 24-word Zcash Wallet" subtitle="12-word EVM Private Funds phrases are never valid for Zcash.">
         <div className="space-y-3">
@@ -216,7 +202,7 @@ export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, 
             <p className="tabular-nums"><strong className="text-ink">Amount:</strong> <Ltr>{formatZatoshis(review.amountZatoshis)}</Ltr> · <strong className="text-ink">Fee:</strong> <Ltr>{formatZatoshis(review.feeZatoshis)}</Ltr> · <strong className="text-ink">Exact Total:</strong> <Ltr>{formatZatoshis(review.totalZatoshis)}</Ltr></p>
             <p className="text-sec tabular-nums">Expiry height: {formatInt(review.expiryHeight)} (~{plural(review.expectedConfirmations, "confirmation", "confirmations")})</p>
             {review.memo?.trim() && <p dir="auto" className="font-mono-cloak rounded bg-subtle border border-hairline p-2 whitespace-pre-wrap [overflow-wrap:anywhere]">Encrypted memo: {review.memo}</p>}
-            <ConfirmActionBar left={<button type="button" disabled={sending} className="cloak-btn-secondary" onClick={() => setReview(null)}>Back</button>} confirmLabel="Approve & Broadcast" busyLabel="Proving & Broadcasting…" busy={sending} onCancel={() => { if (!sending) { setReview(null); closeModal(); } }} onConfirm={() => runKey("send", async () => { await zcashRpc("authorizeAndSend", { reviewId: review.reviewId }); setReview(null); closeModal(); const seq = statusSeq.next(); const next = await zcashRpc<ZcashStatusDto>("status"); if (statusSeq.isCurrent(seq)) setStatus(next); onAnnounce("Zcash shielded transaction submitted"); })} />
+            <ConfirmActionBar left={<button type="button" disabled={sending} className="cloak-btn-secondary" onClick={() => setReview(null)}>Back</button>} confirmLabel="Approve & Broadcast" busyLabel="Proving & Broadcasting…" busy={sending} onCancel={() => { if (!sending) { setReview(null); closeModal(); } }} onConfirm={() => runKey("send", async () => { await zcashRpc("authorizeAndSend", { reviewId: review.reviewId }); setReview(null); closeModal(); await reloadStatus(); onAnnounce("Zcash shielded transaction submitted"); })} />
           </> : <>
             <FormRow label="Shielded Unified Address or ZIP-321 URI"><input type="text" value={sendForm.recipient} onChange={(e) => setSendForm((p) => ({ ...p, recipient: e.target.value }))} placeholder="utest1… or zcash:…" className="cloak-input font-mono-cloak w-full" /></FormRow>
             <FormRow label="Amount (ZEC, up to 8 decimal places)"><input type="text" value={sendForm.amountZec} onChange={(e) => setSendForm((p) => ({ ...p, amountZec: e.target.value }))} placeholder="0.01" className="cloak-input w-full tabular-nums" /></FormRow>
@@ -236,12 +222,11 @@ export function ZcashWalletView({ platform: _p, onOpenPrivateCloud, onStartTor, 
           <ConfirmActionBar confirmLabel="Save Server" busy={op.isBusy("endpoint")} onCancel={() => { if (!op.isBusy("endpoint")) closeModal(); }} onConfirm={() => runStatus("endpoint", () => zcashRpc<ZcashStatusDto>("setEndpoint", { endpoint: endpointDraft }), () => closeModal())} />
         </div>
       </Modal>
-      <Modal open={modal === "faucet" && ua !== null} onClose={closeModal} title="Testnet Faucet" maxWidth="max-w-md">
-        {ua && <div className="space-y-4 text-[0.8125rem]"><p className="text-sec leading-relaxed break-words">Cloak will copy your shielded Testnet Unified Address and open https://faucet.testnet.z.cash in your browser. External faucets can observe your IP unless opened over Tor Browser.</p><div className="flex flex-wrap justify-end gap-2"><button type="button" className="cloak-btn-secondary" onClick={closeModal}>Cancel</button><a href="https://faucet.testnet.z.cash" target="_blank" rel="noreferrer" data-autofocus onClick={() => { copyZcash(ua, false, "Unified address"); setModal(null); }} className="cloak-btn-primary inline-flex items-center gap-1 no-underline">Copy Address &amp; Open Faucet<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></a></div></div>}
-      </Modal>
-      <Modal open={modal === "forget"} busy={op.isBusy("forget")} onClose={() => { if (!op.isBusy("forget")) closeModal(); }} title="Forget Zcash Wallet?" maxWidth="max-w-md">
-        <div className="space-y-4 text-[0.8125rem]"><TechnicalErrorBanner error={op.error} /><p className="text-sec">Removes local Zcash data and sealed keys for {status.network}. EVM wallets are unaffected.</p><div className="flex flex-wrap justify-end gap-2"><button type="button" disabled={op.isBusy("forget")} className="cloak-btn-secondary" onClick={closeModal}>Cancel</button><HoldToConfirmButton disabled={txLocked} className="cloak-btn-danger" onConfirm={() => runStatus("forget", () => zcashRpc<ZcashStatusDto>("forget"), () => { closeModal(); setRevealedSeed(null); clearSensitiveClipboard(); })} holdingLabel="Keep holding…">Hold to Forget Zcash</HoldToConfirmButton></div></div>
-      </Modal>
+      <ExternalBrowserConfirmModal url={modal === "faucet" && ua ? "https://faucet.testnet.z.cash" : null} title="Testnet Faucet" confirmLabel="Open Faucet" onClose={closeModal} onAnnounce={onAnnounce}
+        body={ua ? <div className="space-y-2.5"><p className="text-[13px] text-sec leading-relaxed break-words">Copy your shielded Testnet Unified Address below and open https://faucet.testnet.z.cash in your browser. External faucets can observe your IP unless opened over Tor Browser.</p><CopyButton value={ua} label="Copy Address" size="sm" onCopy={() => copyZcash(ua, false, "Unified address")} /></div> : undefined} />
+      <ForgetWalletModal open={modal === "forget"} title="Forget Zcash Wallet?" holdLabel="Hold to Forget Zcash" busy={txLocked} onClose={closeModal}
+        body={<><TechnicalErrorBanner error={op.error} /><p>Removes local Zcash data and sealed keys for {status.network}. EVM wallets are unaffected.</p></>}
+        onConfirm={() => runStatus("forget", () => zcashRpc<ZcashStatusDto>("forget"), () => { closeModal(); setRevealedSeed(null); clearSensitiveClipboard(); })} />
     </div>
   );
 }

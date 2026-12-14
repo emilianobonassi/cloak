@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { Check, ChevronRight, Copy, X } from "lucide-react";
 import { useCopyText } from "../lib/hooks";
 import { isOutsideModalClick, shouldBlockModalDismiss, type ModalDismissSource } from "../lib/modalDismissGuard";
+import { moveRovingFocus } from "../lib/navigation";
 
 export interface SegmentedOption<T extends string> { value: T; label: string; disabled?: boolean; }
 const DISABLED_BTN = "cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed", EASE = "duration-150 ease-[var(--ease-out)]";
@@ -21,20 +22,12 @@ export function SegmentedControl<T extends string>({ ariaLabel, options, value, 
     const node = groupRef.current; if (!node || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure); ro.observe(node); return () => ro.disconnect();
   }, [measure]);
-  const onKeyDown = (index: number, e: React.KeyboardEvent) => {
-    const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-    const enabled = delta ? options.map((opt, idx) => ({ opt, idx })).filter(({ opt }) => !opt.disabled) : [];
-    if (!enabled.length) return;
-    e.preventDefault();
-    const target = enabled[(enabled.findIndex((x) => x.idx === index) + delta + enabled.length) % enabled.length];
-    onChange(target.opt.value); refs.current[target.idx]?.focus();
-  };
   return (
-    <div ref={groupRef} role="radiogroup" aria-label={ariaLabel} className="relative flex flex-wrap max-w-full items-center gap-1 rounded-[7px] p-1 bg-subtle border border-hairline">
+    <div ref={groupRef} role="radiogroup" aria-label={ariaLabel} onKeyDown={(e) => moveRovingFocus(e, "radio", (idx) => { const enabled = options.filter((o) => !o.disabled); if (enabled[idx]) onChange(enabled[idx].value); })} className="relative flex flex-wrap max-w-full items-center gap-1 rounded-[7px] p-1 bg-subtle border border-hairline">
       <span aria-hidden="true" className="cloak-seg-indicator pointer-events-none absolute top-0 left-0 rounded-[5px] bg-cta shadow-[0_1px_2px_rgba(0,0,0,0.14)]" style={thumb ? { width: thumb.w, height: thumb.h, transform: `translate3d(${thumb.x}px, ${thumb.y}px, 0)`, opacity: 1 } : { width: 0, height: 0, opacity: 0 }} />
       {options.map((opt, idx) => {
         const sel = value === opt.value;
-        return <button key={opt.value} ref={(el) => { refs.current[idx] = el; }} type="button" role="radio" aria-checked={sel} disabled={opt.disabled} tabIndex={sel || (value === null && idx === 0) ? 0 : -1} onKeyDown={(e) => onKeyDown(idx, e)} onClick={() => !opt.disabled && onChange(opt.value)} className={`relative z-10 flex-1 min-w-[78px] whitespace-nowrap rounded-[5px] px-2 sm:px-3 py-1.5 text-[12px] sm:text-[12.5px] font-medium ${DISABLED_BTN} ${sel ? (thumb ? "bg-transparent text-cta-text" : "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.12)]") : "bg-transparent text-sec"}`}>{opt.label}</button>;
+        return <button key={opt.value} ref={(el) => { refs.current[idx] = el; }} type="button" role="radio" aria-checked={sel} disabled={opt.disabled} tabIndex={sel || (value === null && idx === 0) ? 0 : -1} onClick={() => !opt.disabled && onChange(opt.value)} className={`relative z-10 flex-1 min-w-[78px] whitespace-nowrap rounded-[5px] px-2 sm:px-3 py-1.5 text-[12px] sm:text-[12.5px] font-medium ${DISABLED_BTN} ${sel ? (thumb ? "bg-transparent text-cta-text" : "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.12)]") : "bg-transparent text-sec"}`}>{opt.label}</button>;
       })}
     </div>
   );
@@ -172,25 +165,44 @@ export const ConfirmModal = ({ open, title, body, confirmLabel, busyLabel, cance
   </Modal>
 );
 
-export function ExternalBrowserConfirmModal({ url, onClose }: { url: string | null; onClose: () => void }) {
-  const { copiedKey, copy } = useCopyText();
-  const copied = copiedKey !== null;
+export function ChoicePills<T extends string>({ ariaLabel, options, value, onChange, role = "tablist", itemRole = "tab", className = "flex flex-wrap gap-1.5" }: {
+  ariaLabel: string; options: ReadonlyArray<{ value: T; label: ReactNode; disabled?: boolean; title?: string }>;
+  value: T; onChange: (next: T) => void; role?: "tablist" | "radiogroup"; itemRole?: "tab" | "radio"; className?: string;
+}) {
   return (
-    <Modal open={url !== null} title="Open in default web browser?" onClose={onClose} maxWidth="max-w-md">
+    <div role={role} aria-label={ariaLabel} onKeyDown={(e) => moveRovingFocus(e, itemRole, (idx) => { const enabled = options.filter((o) => !o.disabled); if (enabled[idx]) onChange(enabled[idx].value); })} className={className}>
+      {options.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button key={opt.value} type="button" role={itemRole} aria-selected={itemRole === "tab" ? active : undefined} aria-checked={itemRole === "radio" ? active : undefined} tabIndex={active ? 0 : -1} disabled={opt.disabled} title={opt.title} onClick={() => !opt.disabled && onChange(opt.value)}
+            className={`rounded-[6px] border px-2.5 py-1 text-[12px] font-medium ${DISABLED_BTN} ${active ? "bg-cta text-cta-text border-transparent shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-subtle text-sec border-hairline hover:bg-hover hover:text-ink"}`}>{opt.label}</button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ExternalBrowserConfirmModal({ url, onClose, onConfirm, confirmDisabled = false, confirmLabel = "Open in Browser", title = "Open in default web browser?", body, onAnnounce }: {
+  url: string | null; onClose: () => void; onConfirm?: () => void; confirmDisabled?: boolean; confirmLabel?: string; title?: string; body?: ReactNode; onAnnounce?: (msg: string) => void;
+}) {
+  const { copiedKey, copy } = useCopyText(onAnnounce), copied = copiedKey !== null;
+  return (
+    <Modal open={url !== null} title={title} onClose={onClose} maxWidth="max-w-md">
       {url && (
         <div className="space-y-4">
-          <p className="text-[13px] text-ink leading-relaxed break-all">
-            Open <span className="font-mono-cloak font-medium select-all">{url}</span> in your default web browser?
-          </p>
-          <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
+          {body ?? (<>
+            <p className="text-[13px] text-ink leading-relaxed break-all">Open <span className="font-mono-cloak font-medium select-all">{url}</span> in your default web browser?</p>
+            <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
+          </>)}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button type="button" onClick={() => void copy(url, "link")} className="cloak-btn-secondary inline-flex items-center gap-1.5">
-              {copied ? <Check aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5" />}
-              {copied ? "Copied" : "Copy Link"}
+              {copied ? <Check aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5" />}{copied ? "Copied" : "Copy Link"}
             </button>
             <div className="flex items-center gap-2">
               <button type="button" onClick={onClose} className="cloak-btn-secondary">Cancel</button>
-              <a href={url} target="_blank" rel="noreferrer" data-autofocus onClick={onClose} className="cloak-btn-primary inline-flex items-center no-underline">Open in Browser</a>
+              {onConfirm
+                ? <button type="button" data-autofocus disabled={confirmDisabled} onClick={() => { onConfirm(); onClose(); }} className="cloak-btn-primary inline-flex items-center">{confirmLabel}</button>
+                : <a href={url} target="_blank" rel="noreferrer" data-autofocus onClick={onClose} className="cloak-btn-primary inline-flex items-center no-underline">{confirmLabel}</a>}
             </div>
           </div>
         </div>

@@ -1,21 +1,22 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import { CheckCircle2, Command, Info, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
 import WindowsUpdates from "../components/WindowsUpdates";
 import { CoverLog, SessionLog, StartedCommands } from "../components/DiagnosticsLogs";
 import { Feedback } from "../components/Feedback";
 import { FIREWALL_PRESET_META, FREE_MEMORY_OPTS, PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, type AppSettingsPatch, type AppStateSnapshot, type EncryptedKvCacheStatusDto, type FirewallPreset, type FirewallRulePatch, type FreeMemory, type MemoryDto, type OfflineVoiceStatusDto, type Phase3RuntimeStatusDto, type ProofFreshness, type SecurityProfile } from "../types/cloak";
-import { ConfirmModal, Disclosure, SegmentedControl, StatusPill, Switch } from "../components/Controls";
-import { CopyButton, DaemonToggleBtn, KvList, ProgressBar, SectionCard, SettingRow, SubtlePanel, ToggleRow } from "../components/primitives";
+import { ConfirmModal, SegmentedControl, StatusPill, Switch } from "../components/Controls";
+import { CopyButton, DaemonToggleBtn, InlineSaveField, ItemRow, KvList, ProgressBar, SectionCard, SettingRow, StatusNote, SubtlePanel, TechDetailsDisclosure, ToggleRow } from "../components/primitives";
 import { PhoneCompanionCard } from "../components/PhoneCompanionCard";
 import { RegentsAccountCard } from "../components/RegentsAccountCard";
-import { errText, formatBytes, lastCheckText, memoryDetail } from "../lib/format";
-import { useAsyncAction, useKeyedAsync, usePolling, useTauriEvent } from "../lib/hooks";
+import { formatBytes, lastCheckText, memoryDetail } from "../lib/format";
+import { useAppVersion, useAsyncAction, useKeyedAsync, usePolling, useTauriEvent } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
 import { SETTINGS_TABS, type SettingsTab } from "../lib/navigation";
+import { runPhase3DaemonOp } from "../lib/phase3Daemon";
 import { deviceNoun, platformLabel, secretAccountLabel, systemTrayLabel, type CloakPlatform } from "../lib/platform";
 import { rpc } from "../lib/rpc";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
+import { settleAll } from "../lib/uiHelpers";
 import type { ShieldedWalletStatusDto } from "../types/shieldedWallet";
 
 const CreditsDialog = lazy(() => import("../components/CreditsDialog"));
@@ -68,14 +69,8 @@ type BackupState = ["text-ok" | "text-warn" | "text-muted", string];
 function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void }) {
   const [status, setStatus] = useState<{ operating: boolean | null; evm: ShieldedWalletStatusDto | null; zcash: { hasWallet: boolean; isOpen?: boolean } | null } | null>(null), [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    void Promise.allSettled([cloakIpc.listVaultWallets(), shieldedWalletIpc.status(), rpc<{ hasWallet: boolean; isOpen?: boolean }>("zcash_wallet_call", { op: "status" })]).then(([wR, eR, zR]) => {
-      const errs: string[] = [];
-      if (wR.status === "rejected") errs.push(`Operating wallets: ${errText(wR.reason)}`);
-      if (eR.status === "rejected") errs.push(`Private Funds EVM: ${errText(eR.reason)}`);
-      if (zR.status === "rejected") errs.push(`Private Funds Zcash: ${errText(zR.reason)}`);
-      setError(errs.length ? errs.join(" · ") : null);
-      setStatus({ operating: wR.status === "fulfilled" ? wR.value.length > 0 : null, evm: eR.status === "fulfilled" ? eR.value : null, zcash: zR.status === "fulfilled" ? zR.value : null });
-    });
+    void settleAll([["Operating wallets", cloakIpc.listVaultWallets()], ["Private Funds EVM", shieldedWalletIpc.status()], ["Private Funds Zcash", rpc<{ hasWallet: boolean; isOpen?: boolean }>("zcash_wallet_call", { op: "status" })]] as const)
+      .then(({ values: [w, e, z], errors }) => { setError(errors.length ? errors.join(" · ") : null); setStatus({ operating: w ? w.length > 0 : null, evm: e, zcash: z }); });
   }, []);
   const pending: BackupState = ["text-muted", "Checking…"], unknown: BackupState = ["text-muted", "Unknown"], device = deviceNoun(platform);
   const rows: Array<{ title: string; caption: string; state: BackupState; label: string; ariaLabel: string; onClick: () => void; blocked: string | null }> = [
@@ -87,17 +82,23 @@ function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPriva
     <SectionCard headingId="wallet-backups-heading" title="Wallet Backups" className="p-5 space-y-3">
       <div className="cloak-subtle divide-y divide-hairline">
         {rows.map((r) => (
-          <div key={r.title} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-            <div className="min-w-0"><p className="text-[13px] font-medium">{r.title}</p><p className="text-[12px] text-sec">{r.caption}</p>{r.blocked && <p className="text-[12px] text-warn">{r.blocked}</p>}</div>
-            <div className="flex shrink-0 items-center gap-2.5"><span className={`text-[12px] font-medium ${r.state[0]}`}>{r.state[1]}</span><button type="button" aria-label={r.ariaLabel} disabled={r.blocked !== null} onClick={r.onClick} className="cloak-btn-secondary">{r.label}</button></div>
-          </div>
+          <ItemRow key={r.title} className="px-3.5 py-2.5" primary={r.title} secondary={<><p>{r.caption}</p>{r.blocked && <p className="text-warn">{r.blocked}</p>}</>} actions={<><span className={`text-[12px] font-medium ${r.state[0]}`}>{r.state[1]}</span><button type="button" aria-label={r.ariaLabel} disabled={r.blocked !== null} onClick={r.onClick} className="cloak-btn-secondary">{r.label}</button></>} />
         ))}
       </div>
-      {error && <p role="alert" className="text-[12px] text-err">{error}</p>}
+      <StatusNote error={error} />
       <p className="text-[12px] text-muted">Cloak keeps keys strictly on this {device} with no cloud sync. Back up each active boundary before erasing or replacing your {device}.</p>
     </SectionCard>
   );
 }
+
+const DaemonStatusRow = ({ label, state, text, start, stop, blocked, busy, hideToggle, padded = false, onToggle }: {
+  label: string; state: string | undefined; text: string; start: string; stop: string; blocked?: boolean; busy: boolean; hideToggle: boolean; padded?: boolean; onToggle: () => void;
+}) => (
+  <div className={`flex flex-wrap items-center justify-between gap-3 ${padded ? "px-3.5 py-2.5" : ""}`}>
+    <div className="flex items-center gap-2"><span className="text-[13px] font-medium">{label}</span><StatusPill tone={state === "running" ? "green" : state === "error" ? "red" : "neutral"}>{text}</StatusPill></div>
+    {!hideToggle && <DaemonToggleBtn primaryWhenStopped={false} running={state === "running"} busy={busy} disabled={busy || Boolean(blocked)} stopLabel={stop} startLabel={start} onClick={onToggle} />}
+  </div>
+);
 
 export function GeneralView({
   state, phase3Status, requestedTab, saveChatHistory, historyBusy, onStateUpdated, onPhase3StatusUpdated,
@@ -114,8 +115,8 @@ export function GeneralView({
   checkUpdates: boolean; onUpdatesChecked: () => void; trustProofsRequestSeq?: number; phonePairRequestSeq?: number;
 }) {
   const [tab, setTab] = useState<SettingsTab>(requestedTab?.tab ?? "preferences"), [modal, setModal] = useState<null | "credits" | "restore" | "trust">(null);
-  const [techOpen, setTechOpen] = useState(false), [memory, setMemory] = useState<MemoryDto | null>(null), [kvCache, setKvCache] = useState<EncryptedKvCacheStatusDto | null>(null), [portDraft, setPortDraft] = useState(String(state.doorPort)), [appVersion, setAppVersion] = useState("0.11.0");
-  useEffect(() => { void getVersion().then(setAppVersion).catch(() => {}); }, []);
+  const [memory, setMemory] = useState<MemoryDto | null>(null), [kvCache, setKvCache] = useState<EncryptedKvCacheStatusDto | null>(null), [portDraft, setPortDraft] = useState(String(state.doorPort));
+  const appVersion = useAppVersion("0.11.0");
   const daemonAct = useKeyedAsync(onAnnounce), kvAct = useAsyncAction(async (fn: () => Promise<void>) => fn(), onAnnounce);
   const portAct = useAsyncAction(async () => {
     const t = portDraft.trim(); if (t === String(state.doorPort)) return;
@@ -150,14 +151,16 @@ export function GeneralView({
   const closeModal = useCallback(() => setModal(null), []), profileMeta = SECURITY_PROFILE_META[state.securityProfile];
   const activePreset: FirewallPreset | null = state.firewallLevel === "custom" ? null : state.firewallLevel, presetMeta = activePreset ? FIREWALL_PRESET_META[activePreset] : null, fw = state.firewallSnapshot;
   const toggleDaemon = (kind: "tor" | "vm") => void daemonAct.run(kind, async () => {
-    const run = kind === "tor" ? phase3Status?.torState === "running" : phase3Status?.vmState === "running";
-    const next = kind === "tor" ? (run ? await cloakIpc.stopTorDaemon() : await cloakIpc.startTorDaemon()) : (run ? await cloakIpc.stopZkapiVm() : await cloakIpc.startZkapiVm());
-    onPhase3StatusUpdated(next); onAnnounce(run ? (kind === "tor" ? "Tor stopped" : "Sealed VM stopped") : (kind === "tor" ? next.torSummary : next.vmSummary));
+    const running = kind === "tor" ? phase3Status?.torState === "running" : phase3Status?.vmState === "running";
+    const res = await runPhase3DaemonOp(kind, running ? "stop" : "start");
+    if (res.status) onPhase3StatusUpdated(res.status);
+    onAnnounce(res.message);
   });
   const torPct = phase3Status && Number.isFinite(phase3Status.torBootstrapPercent) ? Math.max(0, Math.min(100, Math.round(phase3Status.torBootstrapPercent))) : 0;
   const vmUnsupported = state.platform === "linux";
-  const torRow = { kind: "tor" as const, label: "Tor", state: phase3Status?.torState, text: phase3Status?.torState === "running" ? "Connected" : phase3Status?.torState === "bootstrapping" ? `Connecting ${torPct}%` : "Stopped", start: "Start Tor", stop: "Stop Tor", blocked: false };
-  const daemonRows = [{ kind: "vm" as const, label: "Sealed VM", state: phase3Status?.vmState, text: vmUnsupported ? "Unavailable" : phase3Status?.vmState === "running" ? "Running" : "Stopped", start: "Start Sealed VM", stop: "Stop VM", blocked: vmUnsupported || (phase3Status?.vmState !== "running" && !phase3Status?.hypervPreflight?.ready) }];
+  const torText = phase3Status?.torState === "running" ? "Connected" : phase3Status?.torState === "bootstrapping" ? `Connecting ${torPct}%` : "Stopped";
+  const vmText = vmUnsupported ? "Unavailable" : phase3Status?.vmState === "running" ? "Running" : "Stopped";
+  const vmBlocked = vmUnsupported || (phase3Status?.vmState !== "running" && !phase3Status?.hypervPreflight?.ready);
   const doorAddress = `127.0.0.1:${state.doorPort}`, doorStatusLabel = state.doorPaused ? "Paused" : state.door.state === "open" ? `Running (${doorAddress})` : state.door.state === "refused" ? (state.door.refusal.kind === "portTaken" ? `Port ${state.door.refusal.port} in use` : "Port unavailable") : "Stopped";
 
   return (
@@ -180,10 +183,7 @@ export function GeneralView({
           </SectionCard>
 
           <SectionCard headingId="general-tor-heading" title="Tor" subtitle={state.securityProfile === "localOnly" ? "Turn on Anonymous Cloud (Tor) or Cloud allowed above to use Tor." : "Tor and the local rewriter start automatically when you send a Tor chat."} className="p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2"><span className="text-[13px] font-medium">Tor</span><StatusPill tone={state.securityProfile === "localOnly" ? "neutral" : torRow.state === "running" ? "green" : torRow.state === "error" ? "red" : "neutral"}>{state.securityProfile === "localOnly" ? "Off" : torRow.text}</StatusPill></div>
-              {state.securityProfile !== "localOnly" && <DaemonToggleBtn primaryWhenStopped={false} running={torRow.state === "running"} busy={daemonAct.isBusy("tor")} disabled={daemonAct.isBusy("tor")} stopLabel="Stop Tor" startLabel="Start Tor" onClick={() => toggleDaemon("tor")} />}
-            </div>
+            <DaemonStatusRow label="Tor" state={state.securityProfile === "localOnly" ? undefined : phase3Status?.torState} text={state.securityProfile === "localOnly" ? "Off" : torText} start="Start Tor" stop="Stop Tor" busy={daemonAct.isBusy("tor")} hideToggle={state.securityProfile === "localOnly"} onToggle={() => toggleDaemon("tor")} />
           </SectionCard>
 
           <SectionCard headingId="rule-2-heading" title="Cloak Firewall" className="p-5 space-y-4" actions={state.firewallLevel === "custom" ? (<><StatusPill tone="amber" icon={<SlidersHorizontal aria-hidden="true" className="h-3 w-3" />}>Custom</StatusPill><button type="button" onClick={() => void onSelectPreset("standard")} className="cloak-btn-secondary">Reset</button></>) : undefined}>
@@ -205,7 +205,7 @@ export function GeneralView({
                 <div className="flex flex-wrap shrink-0 items-center gap-2"><button type="button" onClick={() => void onOpenQuickBar()} className="cloak-btn-secondary">Open</button><button type="button" onClick={() => void onPreviewTripwire()} className="cloak-btn-secondary inline-flex items-center gap-1.5"><ShieldAlert aria-hidden="true" className="h-3.5 w-3.5" />Preview Alert</button></div>
               </div>
               <ShortcutRecorder shortcut={state.quickBarShortcut} refusal={state.quickBarRefusal} />
-              {state.platform === "linux" && <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted"><span>On Wayland, bind <code className="font-mono-cloak text-sec">cloak quickbar</code> in your desktop keyboard shortcuts.</span><CopyButton value="cloak quickbar" label="Copy command" onAnnounce={onAnnounce} announceMsg="Copied cloak quickbar command" className="cloak-btn-secondary py-0.5 text-[11.5px]" /></div>}
+              {state.platform === "linux" && <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted"><span>On Wayland, bind <code className="font-mono-cloak text-sec">cloak quickbar</code> in your desktop keyboard shortcuts.</span><CopyButton value="cloak quickbar" label="Copy command" size="sm" onAnnounce={onAnnounce} announceMsg="Copied cloak quickbar command" /></div>}
             </div>
             <LaunchAtLogin stamp={state} />
             <div className="px-4 py-3"><ToggleRow title="Save chat history" checked={saveChatHistory} disabled={historyBusy} onChange={onChangeSaveChatHistory} description={`Save new chats on this ${deviceNoun(state.platform)}, encrypted for ${secretAccountLabel(state.platform)}. Blocked turns stay in memory. Turning this off deletes your saved chats.`} /></div>
@@ -222,16 +222,8 @@ export function GeneralView({
         <div className="space-y-5">
           <SectionCard headingId="runtime-status-heading" title="Runtime Status" subtitle="Tor and the local rewriter start automatically when you send a Tor chat." className="p-5 space-y-3">
             <div className="cloak-subtle divide-y divide-hairline">
-              {daemonRows.map((d) => {
-                const run = d.state === "running", busy = daemonAct.isBusy(d.kind);
-                return (
-                  <div key={d.kind} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-                    <div className="flex items-center gap-2"><span className="text-[13px] font-medium">{d.label}</span><StatusPill tone={run ? "green" : d.state === "error" ? "red" : "neutral"}>{d.text}</StatusPill></div>
-                    {state.securityProfile !== "localOnly" && <DaemonToggleBtn primaryWhenStopped={false} running={run} busy={busy} disabled={busy || d.blocked} stopLabel={d.stop} startLabel={d.start} onClick={() => toggleDaemon(d.kind)} />}
-                  </div>
-                );
-              })}
-              <div className="px-3.5 py-2.5"><KvList rows={[{ label: "Connected Apps door", value: doorStatusLabel, mono: !state.doorPaused && state.door.state === "open", actions: <CopyButton value={doorAddress} label="Copy address" onAnnounce={onAnnounce} announceMsg="Copied local server address" className="cloak-btn-secondary py-0.5 text-[11.5px]" /> }, { label: "Memory", value: memory ? (memory.total === null ? "Unknown" : formatBytes(memory.total)) : "Measuring…" }, { label: "Last check", value: lastCheckText(phase3Status?.vmLastCheck ?? null) }]} /></div>
+              <DaemonStatusRow padded label="Sealed VM" state={phase3Status?.vmState} text={vmText} start="Start Sealed VM" stop="Stop VM" blocked={vmBlocked} busy={daemonAct.isBusy("vm")} hideToggle={state.securityProfile === "localOnly"} onToggle={() => toggleDaemon("vm")} />
+              <div className="px-3.5 py-2.5"><KvList rows={[{ label: "Connected Apps door", value: doorStatusLabel, mono: !state.doorPaused && state.door.state === "open", actions: <CopyButton value={doorAddress} label="Copy address" size="sm" onAnnounce={onAnnounce} announceMsg="Copied local server address" /> }, { label: "Memory", value: memory ? (memory.total === null ? "Unknown" : formatBytes(memory.total)) : "Measuring…" }, { label: "Last check", value: lastCheckText(phase3Status?.vmLastCheck ?? null) }]} /></div>
             </div>
           </SectionCard>
           <SectionCard headingId="about-heading" title="Verification & About" className="p-5 space-y-3">
@@ -242,7 +234,7 @@ export function GeneralView({
               { label: <span className="text-[13.5px] font-medium text-ink">Credits &amp; Licenses</span>, value: "", actions: <button type="button" className="cloak-btn-secondary" onClick={() => setModal("credits")}>Open Credits…</button> },
             ]} />
           </SectionCard>
-          {phase3Status && <Disclosure title="Technical Details" open={techOpen} onToggle={() => setTechOpen((v) => !v)}><div className="space-y-1 font-mono-cloak text-[11.5px] text-muted select-text break-words"><p>Tor: {phase3Status.torSummary}</p><p>Sealed VM: {phase3Status.vmSummary}</p>{memory && <p>Memory: {memoryDetail(memory)}</p>}</div></Disclosure>}
+          {phase3Status && <TechDetailsDisclosure title="Technical Details" rows={[["Tor", phase3Status.torSummary], ["Sealed VM", phase3Status.vmSummary], ...(memory ? [["Memory", memoryDetail(memory)] as [string, string]] : [])]} />}
         </div>
       )}
 
@@ -267,7 +259,9 @@ export function GeneralView({
           </SectionCard>
           <SectionCard headingId="adv-port-heading" title="Connected Apps Port" className="p-5 space-y-2">
             <SettingRow id="settings-door-port-input" label="Port" desc={portAct.error ? <span role="alert" className="text-err">{portAct.error}</span> : `The loopback port Connected Apps use. Only apps on this ${deviceNoun(state.platform)} can connect.`}>
-              <div className="flex items-center gap-1.5"><input id="settings-door-port-input" type="text" inputMode="numeric" value={portDraft} onChange={(e) => { setPortDraft(e.target.value); portAct.clearError(); }} onKeyDown={(e) => { if (e.key === "Enter") void portAct.run(); }} placeholder="8742" aria-invalid={portAct.error !== null} className="cloak-input font-mono-cloak tabular-nums w-[82px] text-right" /><button type="button" disabled={portAct.busy || portDraft.trim() === String(state.doorPort)} onClick={() => void portAct.run()} className="cloak-btn-secondary">Save</button></div>
+              <InlineSaveField buttonLabel="Save" busy={portAct.busy} disabled={portDraft.trim() === String(state.doorPort)} onSubmit={() => void portAct.run()}>
+                <input id="settings-door-port-input" type="text" inputMode="numeric" value={portDraft} onChange={(e) => { setPortDraft(e.target.value); portAct.clearError(); }} placeholder="8742" aria-invalid={portAct.error !== null} className="cloak-input font-mono-cloak tabular-nums w-[82px] text-right" />
+              </InlineSaveField>
             </SettingRow>
           </SectionCard>
           <StartedCommands onAnnounce={onAnnounce} />
@@ -307,7 +301,7 @@ function OfflineVoiceRow({ useDownloadedVoice, onAnnounce, onStateUpdated }: { u
         </div>
       </div>
       {(st === "downloading" || st === "paused") && <div className="space-y-1"><ProgressBar percent={pct} tone={st === "paused" ? "warn" : "cta"} height="h-1.5" />{status?.currentFile && <p className="font-mono-cloak truncate text-[11px] text-muted" title={status.currentFile}>{status.currentFile}</p>}</div>}
-      {(op.error || status?.error) && <p role="alert" className="text-[12px] text-err">{op.error ?? status?.error}</p>}
+      <StatusNote error={op.error ?? status?.error} />
     </div>
   );
 }

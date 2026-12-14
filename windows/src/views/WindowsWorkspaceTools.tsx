@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AudioWaveform, CircleCheck, Image as ImageIcon, Mic } from "lucide-react";
 import type { RagFolderDto, VoiceNoteDto, VoiceNoteSource } from "../types/cloak";
-import { CopyButton, FormRow, ShowMoreFooter, SubtlePanel } from "../components/primitives";
+import { ChoicePills } from "../components/Controls";
+import { CopyButton, FormRow, PaginatedList, ShowMoreFooter, StatusNote, SubtlePanel } from "../components/primitives";
 import type { CloakPlatform } from "../lib/platform";
 import { decodeAudioFileToWav, recordVoice } from "../lib/voiceCapture";
 import { cloakIpc, isTauriRuntime, plural } from "../lib/ipc";
 import { rpc } from "../lib/rpc";
 import { errText, formatDateTime, formatInt } from "../lib/format";
-import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
-import { startAnswerModel } from "../lib/answerModel";
+import { useAsyncAction, useKeyedAsync, useSeqGuard } from "../lib/hooks";
+import { startAnswerModel } from "../lib/localModels";
 
 const LANGUAGES = ["English", "French", "Spanish", "German", "Italian", "Portuguese"];
 const NO_LOCAL_MODEL = "Download a local model in Local Models to summarize offline.";
@@ -100,7 +101,7 @@ function Translate({ onOpenModels }: { onOpenModels?: () => void }) {
       <FormRow label="Text to translate" htmlFor="tr-text"><textarea id="tr-text" dir="auto" className="cloak-input w-full" rows={4} disabled={act.busy} value={text} onChange={(e) => { edit(e.target.value); show(""); act.clearError(); }} /></FormRow>
       <button dir="auto" className="cloak-btn-primary" disabled={act.busy || !text.trim() || from === to} onClick={() => void act.run()}>{act.busy ? "Translating…" : "Translate offline"}</button>
       {result && <section aria-label="Translation" dir="auto" className="whitespace-pre-wrap [unicode-bidi:plaintext] [overflow-wrap:anywhere] rounded border p-3">{result}</section>}
-      {act.error && <p role="alert"><bdi>{act.error}</bdi></p>}
+      <StatusNote error={act.error} />
     </section>
   );
 }
@@ -108,31 +109,31 @@ function Translate({ onOpenModels }: { onOpenModels?: () => void }) {
 function MediaSearch({ folders, onOpenLibrary }: { folders: RagFolderDto[]; onOpenLibrary?: () => void }) {
   type Hit = { path: string; digest: string; score: number };
   const [choice, choose] = useState(""), [query, edit] = useState(""), [message, say] = useState(""), [hits, rank] = useState<Hit[]>([]), [image, show] = useState<{ name: string; uri: string } | null>(null), [failedUri, setFailedUri] = useState<string | null>(null);
-  const folderId = folders.find((f) => f.id === choice)?.id ?? folders[0]?.id ?? "", gen = useRef(0), audio = useRef<AudioContext | null>(null);
-  const act = useAsyncAction(async (fn: (g: number) => Promise<void>) => { const g = gen.current; say(""); await fn(g); });
-  useEffect(() => { gen.current++; rank([]); show(null); act.clearError(); say(""); return () => { gen.current++; void audio.current?.close().catch(() => {}); audio.current = null; }; }, [folderId]);
+  const folderId = folders.find((f) => f.id === choice)?.id ?? folders[0]?.id ?? "", gen = useSeqGuard(), audio = useRef<AudioContext | null>(null);
+  const act = useAsyncAction(async (fn: (g: number) => Promise<void>) => { const g = gen.next(); say(""); await fn(g); });
+  useEffect(() => { gen.invalidate(); rank([]); show(null); act.clearError(); say(""); return () => { gen.invalidate(); void audio.current?.close().catch(() => {}); audio.current = null; }; }, [folderId, gen]);
 
   const preview = (hit: Hit) => void act.run(async (g) => {
     show(null); await audio.current?.close().catch(() => {}); audio.current = null;
-    const res = await rpc<ArrayBuffer | number[]>("open_windows_media", { folderId, path: hit.path, expected: hit.digest }); if (g !== gen.current) return;
+    const res = await rpc<ArrayBuffer | number[]>("open_windows_media", { folderId, path: hit.path, expected: hit.digest }); if (!gen.isCurrent(g)) return;
     const data = Array.isArray(res) ? Uint8Array.from(res).buffer : res;
     if (hit.path.toLowerCase().endsWith(".wav")) {
-      const ctx = new AudioContext(); audio.current = ctx; const wav = await ctx.decodeAudioData(data); if (g !== gen.current || ctx.state === "closed") return;
+      const ctx = new AudioContext(); audio.current = ctx; const wav = await ctx.decodeAudioData(data); if (!gen.isCurrent(g) || ctx.state === "closed") return;
       const player = ctx.createBufferSource(); player.buffer = wav; player.connect(ctx.destination); await ctx.resume(); player.start(); say(`Playing ${hit.path}`);
-    } else { const r = new FileReader(); r.onload = () => { if (g === gen.current && typeof r.result === "string") show({ name: hit.path, uri: r.result }); }; r.readAsDataURL(new Blob([data], { type: "image/png" })); }
+    } else { const r = new FileReader(); r.onload = () => { if (gen.isCurrent(g) && typeof r.result === "string") show({ name: hit.path, uri: r.result }); }; r.readAsDataURL(new Blob([data], { type: "image/png" })); }
   });
 
   return (
     <section aria-label="Media search" className="space-y-3">
       <h2 className="text-xl font-semibold">Media search</h2><p>Find PNG screenshots and WAV recordings up to 10 seconds in an approved Library folder.</p>
-      <button className="cloak-btn-secondary" disabled={act.busy} onClick={() => void act.run(async (g) => { if ((await rpc<boolean>("choose_windows_media_pack")) && g === gen.current) say("Offline media pack verified."); })}>Choose offline media pack</button>
-      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void act.run(async (g) => { rank([]); show(null); const r = await rpc<{ matches: Hit[]; skipped: number }>("search_windows_media", { folderId, query }); if (g === gen.current) { rank(r.matches); say(`${plural(r.matches.length, "matching file", "matching files")}. ${formatInt(r.skipped)} skipped.`); } }); }}>
+      <button className="cloak-btn-secondary" disabled={act.busy} onClick={() => void act.run(async (g) => { if ((await rpc<boolean>("choose_windows_media_pack")) && gen.isCurrent(g)) say("Offline media pack verified."); })}>Choose offline media pack</button>
+      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void act.run(async (g) => { rank([]); show(null); const r = await rpc<{ matches: Hit[]; skipped: number }>("search_windows_media", { folderId, query }); if (gen.isCurrent(g)) { rank(r.matches); say(`${plural(r.matches.length, "matching file", "matching files")}. ${formatInt(r.skipped)} skipped.`); } }); }}>
         <FormRow label="Media collection" htmlFor="media-folder" actions={!folders.length && onOpenLibrary ? <button type="button" className="cloak-btn-secondary py-0.5 text-[11.5px]" onClick={onOpenLibrary}>Open Files</button> : undefined}><select id="media-folder" className="cloak-input block w-full" value={folderId} onChange={(e) => choose(e.target.value)}>{!folders.length && <option value="">Add a folder in Files first</option>}{folders.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></FormRow>
         <FormRow label="Describe the screenshot or sound" htmlFor="media-query"><input id="media-query" className="cloak-input w-full" value={query} onChange={(e) => edit(e.target.value)} /></FormRow>
         <button type="submit" className="cloak-btn-primary" disabled={act.busy || !folderId || !query.trim()}>{act.busy ? "Working…" : "Search media"}</button>
       </form>
-      {act.error && <p role="alert">{act.error}</p>}{message && <p role="status">{message}</p>}
-      {hits.length > 0 && <ol className="space-y-1">{hits.map((h) => <li key={h.path}><button className="cloak-btn-secondary max-w-full text-left [overflow-wrap:anywhere]" disabled={act.busy} onClick={() => preview(h)}>{h.path}</button></li>)}</ol>}
+      <StatusNote notice={message} error={act.error} />
+      <PaginatedList items={hits} resetKey={folderId} className="space-y-1" renderItem={(h) => <li key={h.path}><button className="cloak-btn-secondary max-w-full text-left [overflow-wrap:anywhere]" disabled={act.busy} onClick={() => preview(h)}>{h.path}</button></li>} />
       {image && (
         <figure className="space-y-1.5">
           {failedUri === image.uri ? (
@@ -149,20 +150,20 @@ function MediaSearch({ folders, onOpenLibrary }: { folders: RagFolderDto[]; onOp
 
 export default function WindowsWorkspaceTools({ platform = "windows", folders, onOpenInChat, onOpenModels, onOpenLibrary }: { platform?: CloakPlatform; folders: RagFolderDto[]; onOpenInChat?: (text: string) => void; onOpenModels?: () => void; onOpenLibrary?: () => void }) {
   const isWindows = platform === "windows", tabs = ["Voice Inbox", "Translate", "Media Search"] as const, [current, select] = useState<(typeof tabs)[number]>(isWindows ? "Voice Inbox" : "Translate");
-  if (!isWindows) {
-    return (
-      <div className="mx-auto max-w-[820px] space-y-5 pb-8">
-        <h1 className="text-2xl font-semibold">Workspace tools</h1>
-        <SubtlePanel className="text-[12.5px] text-sec">Voice Inbox transcription and offline Media Search require Windows and are not available on Linux.</SubtlePanel>
-        <Translate onOpenModels={onOpenModels} />
-      </div>
-    );
-  }
   return (
     <div className="mx-auto max-w-[820px] space-y-5 pb-8">
       <h1 className="text-2xl font-semibold">Workspace tools</h1>
-      <nav aria-label="Workspace tools" className="flex flex-wrap gap-2">{tabs.map((tab) => <button key={tab} className={current === tab ? "cloak-btn-primary" : "cloak-btn-secondary"} aria-pressed={current === tab} onClick={() => select(tab)}>{tab}</button>)}</nav>
-      {current === "Voice Inbox" ? <VoiceInbox onOpenInChat={onOpenInChat} onOpenModels={onOpenModels} /> : current === "Translate" ? <Translate onOpenModels={onOpenModels} /> : <MediaSearch folders={folders} onOpenLibrary={onOpenLibrary} />}
+      {isWindows ? (
+        <>
+          <ChoicePills ariaLabel="Workspace tools" value={current} onChange={select} options={tabs.map((tab) => ({ value: tab, label: tab }))} />
+          {current === "Voice Inbox" ? <VoiceInbox onOpenInChat={onOpenInChat} onOpenModels={onOpenModels} /> : current === "Translate" ? <Translate onOpenModels={onOpenModels} /> : <MediaSearch folders={folders} onOpenLibrary={onOpenLibrary} />}
+        </>
+      ) : (
+        <>
+          <SubtlePanel className="text-[12.5px] text-sec">Voice Inbox transcription and offline Media Search require Windows and are not available on Linux.</SubtlePanel>
+          <Translate onOpenModels={onOpenModels} />
+        </>
+      )}
     </div>
   );
 }

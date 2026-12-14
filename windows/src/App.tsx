@@ -1,4 +1,4 @@
-import { Activity, Component, lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
+import { Activity, Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
 import { Briefcase, Bug, Cable, ChevronLeft, Cloud, Crown, Laptop, Lock, MessageSquare, Moon, Settings, Sun, UsersRound, X } from "lucide-react";
 import {
   SECURITY_PROFILE_META, liveActiveGrants, type ActivityEntryDto, type AppSettingsPatch, type AppStateSnapshot, type ConnectedAppDto,
@@ -8,12 +8,13 @@ import {
 } from "./types/cloak";
 import { cloakIpc, isTauriRuntime } from "./lib/ipc";
 import { errText } from "./lib/format";
-import { useTauriEvent, useWindowReady } from "./lib/hooks";
+import { useDedupedEvent, useLocalStorageState, useTauriEvent, useWindowKeydown, useWindowReady } from "./lib/hooks";
+import { runPhase3DaemonOp } from "./lib/phase3Daemon";
 import { platformLabel } from "./lib/platform";
 import { CloakTileLogo } from "./components/BrandMark";
 import type { AppsViewTab } from "./views/AppsFirewallView";
 import type { ChatOpenRequest } from "./views/ChatView";
-import type { CommandWheelActionId } from "./lib/commandWheel";
+import { dispatchCommandWheelAction, type CommandWheelActionId } from "./lib/commandWheel";
 import { useChatHistory } from "./lib/chatHistory";
 import { ClipboardGuardToast } from "./components/ClipboardGuardToast";
 import { AlertBanner, CopyButton } from "./components/primitives";
@@ -35,9 +36,12 @@ type BrowserPreviewKind = null | "quickbar" | "tripwire" | "permission" | "comma
 type ActiveOverlay = null | { kind: "agents"; id?: string } | { kind: "preview"; preview: Exclude<BrowserPreviewKind, null> } | { kind: "tour" } | { kind: "bugReport" };
 type ThemePref = "system" | "light" | "dark";
 interface TabReqs { apps: { tab: AppsViewTab; seq: number } | null; local: { page: LocalPage; seq: number } | null; cloud: { tab: CloudProviderTab; seq: number } | null; localWork: { tab: LocalWorkTab; seq: number } | null; settings: { tab: SettingsTab; focus?: string; seq: number } | null; }
-const THEME_KEY = "sh.regents.cloak.theme";
+const THEME_KEY = "sh.regents.cloak.theme", NARROW_MQ = "(max-width: 767px)";
 const SPHERE_ICONS: Record<CloakSphere, typeof MessageSquare> = { chat: MessageSquare, local: Laptop, cloud: Cloud, apps: Cable, privateFunds: Lock, localWork: Briefcase, regents: Crown, settings: Settings };
-const readSavedTheme = (): ThemePref => { try { const r = window.localStorage.getItem(THEME_KEY); return r === "dark" || r === "light" || r === "system" ? r : "system"; } catch { return "system"; } };
+const PROFILE_BADGE: Record<SecurityProfile, readonly [string, string]> = { localOnly: ["bg-ok", "Local"], anonCloud: ["bg-warn", "Anon"], privateCloud: ["bg-info", "All"] };
+const parseTheme = (raw: string): ThemePref => (raw === "dark" || raw === "light" || raw === "system" ? raw : "system");
+const matchesNarrow = () => typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MQ).matches);
+const tauriWindowOp = (op: "close" | "minimize") => { if (isTauriRuntime()) void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow()[op]()).catch(() => {}); };
 
 class AppErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
   state: { error: string | null } = { error: null };
@@ -67,13 +71,13 @@ const RailButton = ({ label, fullTitle, shortcutHint, tooltipExtra, icon: Icon, 
 );
 
 function MainShell() {
-  const [isNarrowViewport, setIsNarrowViewport] = useState(() => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 767px)").matches));
-  const [sphere, setSphere] = useState<CloakSphere>("chat"), [returnLink, setReturnLink] = useState<ReturnLink | null>(null), [chatDrawerOpen, setChatDrawerOpen] = useState(() => !(typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)").matches));
+  const [isNarrowViewport, setIsNarrowViewport] = useState(matchesNarrow);
+  const [sphere, setSphere] = useState<CloakSphere>("chat"), [returnLink, setReturnLink] = useState<ReturnLink | null>(null), [chatDrawerOpen, setChatDrawerOpen] = useState(() => !matchesNarrow());
   const sphereRef = useRef<CloakSphere>(sphere);
   sphereRef.current = sphere;
   const enteredChatOnClickRef = useRef(false);
   useEffect(() => {
-    const mq = typeof window !== "undefined" ? window.matchMedia?.("(max-width: 767px)") : null;
+    const mq = typeof window !== "undefined" ? window.matchMedia?.(NARROW_MQ) : null;
     if (!mq) return;
     const onChange = (e: MediaQueryListEvent) => { setIsNarrowViewport(e.matches); setChatDrawerOpen(!e.matches); };
     mq.addEventListener?.("change", onChange);
@@ -81,7 +85,7 @@ function MainShell() {
   }, []);
   const [state, setState] = useState<AppStateSnapshot | null>(null), [tools, setTools] = useState<DetectedCodingTool[]>([]), [apps, setApps] = useState<ConnectedAppDto[]>([]), [grants, setGrants] = useState<PermissionGrant[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]);
   const [localServers, setLocalServers] = useState<DiscoveredLocalServerDto[]>([]), [ragFolders, setRagFolders] = useState<RagFolderDto[]>([]), [credentialsStatus, setCredentialsStatus] = useState<ProviderCredentialsStatusDto | null>(null), [phase3Status, setPhase3Status] = useState<Phase3RuntimeStatusDto | null>(null), [torBusy, setTorBusy] = useState(false);
-  const history = useChatHistory(), [theme, setTheme] = useState<ThemePref>(readSavedTheme), [statusMessage, setStatusMessage] = useState(""), [loadError, setLoadError] = useState<string | null>(null);
+  const history = useChatHistory(), [theme, setTheme] = useLocalStorageState<ThemePref>(THEME_KEY, "system", parseTheme), [statusMessage, setStatusMessage] = useState(""), [loadError, setLoadError] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<ActiveOverlay>(null), [checkUpdates, setCheckUpdates] = useState(false);
   const preview: BrowserPreviewKind = activeOverlay?.kind === "preview" ? activeOverlay.preview : null;
   const tourOpen = activeOverlay?.kind === "tour", bugReportOpen = activeOverlay?.kind === "bugReport";
@@ -92,7 +96,7 @@ function MainShell() {
   const inRegents = sphere === "regents", agentsOpen = activeOverlay?.kind === "agents";
   const openAgents = (id?: string) => setActiveOverlay({ kind: "agents", id });
   const mainRef = useRef<HTMLElement | null>(null), toastTimerRef = useRef<number | null>(null), toastRafRef = useRef<number | null>(null), cloakStarts = useRef<Promise<unknown>>(Promise.resolve());
-  const tourOfferedRef = useRef(false), lastComposeRef = useRef<{ text: string; at: number } | null>(null), lastNewChatRef = useRef<{ route: DoorRoute; at: number } | null>(null);
+  const tourOfferedRef = useRef(false), dedupeCompose = useDedupedEvent<string>(600), dedupeNewChat = useDedupedEvent<DoorRoute>(600);
 
   const navigateTo = useCallback((next: CloakSphere, opts?: { returnTo?: ReturnLink | null; localPage?: LocalPage; cloudTab?: CloudProviderTab; appsTab?: AppsViewTab; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab; settingsFocus?: string; ensureChatDrawer?: boolean }) => {
     const enteringChat = next === "chat" && sphereRef.current !== "chat";
@@ -146,27 +150,23 @@ function MainShell() {
   useTauriEvent(cloakIpc.onActivityChanged, () => { cloakIpc.listRecentActivity().then(setActivity, () => {}); }, onListenerReady);
   useEffect(() => { if (sphere === "apps") void hydrateApps(); else if (sphere === "local") void refreshLocalServers().catch(() => {}); }, [sphere, hydrateApps, refreshLocalServers]);
   useEffect(() => { if (tourOpen) { void hydrateApps(); void refreshLocalServers().catch(() => {}); } }, [tourOpen, hydrateApps, refreshLocalServers]);
-  useTauriEvent(cloakIpc.onChatCompose, (text) => {
-    const now = performance.now(), prev = lastComposeRef.current;
-    if (prev && prev.text === text && now - prev.at < 600) return;
-    lastComposeRef.current = { text, at: now };
-    setChatRequest({ kind: "compose", text }); navigateTo("chat");
-  }, onListenerReady);
-  useTauriEvent(cloakIpc.onChatNew, (route) => {
-    const now = performance.now(), prev = lastNewChatRef.current;
-    if (prev && prev.route === route && now - prev.at < 600) return;
-    lastNewChatRef.current = { route, at: now };
-    setChatRequest({ kind: "new", route }); navigateTo("chat");
-  }, onListenerReady);
-  useTauriEvent(cloakIpc.onTorChanged, () => { cloakIpc.getPhase3RuntimeStatus().then(setPhase3Status, () => {}); cloakIpc.getProviderCredentialsStatus().then(setCredentialsStatus, () => {}); }, onListenerReady);
-  useTauriEvent(cloakIpc.onOpenScreen, (screen) => {
-    const dest = resolveScreenRoute(screen); if (!dest) return;
+  const openResolvedScreen = useCallback((screen: string) => {
+    const dest = resolveScreenRoute(screen);
+    if (!dest) return;
     if (dest.openTour) { setActiveOverlay({ kind: "tour" }); return; }
     navigateTo(dest.sphere, { localPage: dest.localPage, cloudTab: dest.cloudTab, appsTab: dest.appsTab, localWorkTab: dest.localWorkTab, settingsTab: dest.settingsTab });
-    if (dest.checkUpdates) setCheckUpdates(true); if (dest.openTrustProofs) setTrustProofsRequestSeq((n) => n + 1);
+    if (dest.checkUpdates) setCheckUpdates(true);
+    if (dest.openTrustProofs) setTrustProofsRequestSeq((n) => n + 1);
+  }, [navigateTo]);
+  useTauriEvent(cloakIpc.onChatCompose, (text) => {
+    if (dedupeCompose(text)) { setChatRequest({ kind: "compose", text }); navigateTo("chat"); }
   }, onListenerReady);
+  useTauriEvent(cloakIpc.onChatNew, (route) => {
+    if (dedupeNewChat(route)) { setChatRequest({ kind: "new", route }); navigateTo("chat"); }
+  }, onListenerReady);
+  useTauriEvent(cloakIpc.onTorChanged, () => { cloakIpc.getPhase3RuntimeStatus().then(setPhase3Status, () => {}); cloakIpc.getProviderCredentialsStatus().then(setCredentialsStatus, () => {}); }, onListenerReady);
+  useTauriEvent(cloakIpc.onOpenScreen, openResolvedScreen, onListenerReady);
   useEffect(() => {
-    try { window.localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
     const root = document.documentElement;
     root.dataset.themePref = theme;
     if (theme !== "system") { root.dataset.theme = theme; return; }
@@ -196,25 +196,23 @@ function MainShell() {
   const goSettings = (from: CloakSphere, label = sphereFullTitle(from), settingsFocus = "settings-connections") => navigateTo("settings", { settingsTab: "preferences", settingsFocus, returnTo: { sphere: from, label } });
   const openPhonePairing = useCallback(() => { navigateTo("settings", { settingsTab: "preferences", settingsFocus: "settings-phone-companion", returnTo: { sphere, label: sphereFullTitle(sphere) } }); setPhonePairRequestSeq((n) => n + 1); }, [navigateTo, sphere]);
 
-  const handleToggleTor = async () => {
-    if (torBusy) return;
-    const running = phase3Status?.torState === "running";
-    if (!running && state?.securityProfile === "localOnly") return announce("Tor needs Anonymous Cloud or Cloud allowed");
-    setTorBusy(true);
-    try { const next = running ? await cloakIpc.stopTorDaemon() : await cloakIpc.startTorDaemon(); setPhase3Status(next); announce(running ? "Tor stopped" : "Tor started"); }
-    catch (err) { const r = await cloakIpc.getPhase3RuntimeStatus().catch(() => null); if (r) setPhase3Status(r); announce(r?.torStop ? r.torStop.title : errText(err)); }
-    finally { setTorBusy(false); }
+  const runDaemonOp = async (part: StopPart, action: "start" | "stop") => {
+    const res = await runPhase3DaemonOp(part, action);
+    if (res.status) setPhase3Status(res.status);
+    announce(res.message);
   };
-  const handleToggleSealedVm = async () => {
-    const running = phase3Status?.vmState === "running";
-    if (!running && state?.securityProfile === "localOnly") return announce("The Sealed VM needs Anonymous Cloud or Cloud allowed");
-    if (!running) announce("Starting the Sealed VM…");
-    try { setPhase3Status(running ? await cloakIpc.stopZkapiVm() : await cloakIpc.startZkapiVm()); announce(running ? "Sealed VM stopped" : "Sealed VM started"); } catch (err) { announce(String(err)); }
+  const toggleDaemon = async (part: StopPart) => {
+    if (part === "tor" && torBusy) return;
+    const running = (part === "tor" ? phase3Status?.torState : phase3Status?.vmState) === "running";
+    if (!running && state?.securityProfile === "localOnly") {
+      return announce(`${part === "tor" ? "Tor" : "The Sealed VM"} needs Anonymous Cloud or Cloud allowed`);
+    }
+    if (part === "tor") setTorBusy(true);
+    else if (!running) announce("Starting the Sealed VM…");
+    try { await runDaemonOp(part, running ? "stop" : "start"); }
+    finally { if (part === "tor") setTorBusy(false); }
   };
-  const handleStartAgain = async (part: StopPart) => {
-    try { setPhase3Status(part === "tor" ? await cloakIpc.startTorDaemon() : await cloakIpc.startZkapiVm()); announce(part === "tor" ? "Tor started" : "Sealed VM started"); }
-    catch (err) { const r = await cloakIpc.getPhase3RuntimeStatus(); setPhase3Status(r); const s = part === "tor" ? r.torStop : r.vmStop; announce(s ? s.title : String(err)); }
-  };
+  const handleStartAgain = (part: StopPart) => runDaemonOp(part, "start");
   const handleStartCloak = (stop?: AbortSignal): Promise<void> => {
     const run = cloakStarts.current.then(async () => {
       let torStarted = false, vmStarted = false;
@@ -229,64 +227,53 @@ function MainShell() {
     cloakStarts.current = run.catch(() => undefined); return run;
   };
 
-  const handleBrowserWheelAction = async (actionId: CommandWheelActionId) => {
-    const profile = state?.securityProfile ?? "privateCloud", paused = state?.doorPaused ?? false;
-    await ({
-      quickBar: handleOpenQuickBar, newLocalChat: () => openChat("local"), voiceNote: () => navigateTo("local", { localPage: "voice" }),
-      newCloudChat: () => { if (profile === "localOnly") { navigateTo("settings", { settingsTab: "preferences" }); announce("Cloud Chat is disabled in Local only"); } else openChat(profile === "anonCloud" ? "zkapi" : "near"); },
-      profileLocalOnly: () => handleSelectProfile("localOnly"), profileAnonOnly: () => handleSelectProfile("anonCloud"), profileAllModes: () => handleSelectProfile("privateCloud"),
-      togglePauseApps: () => handleUpdateSettings({ doorPaused: !paused }, !paused ? "Connected apps paused" : "Connected apps resumed"),
-      scrubClipboard: async () => { try { const r = await cloakIpc.scrubClipboardSecrets(); announce(r.scrubbedCount > 0 ? `Scrubbed ${r.scrubbedCount} secret${r.scrubbedCount === 1 ? "" : "s"} from clipboard.` : "Clipboard clean — no secrets detected."); } catch (err) { announce(String(err)); } },
-      testSecretBlock: async () => { try { await cloakIpc.runSecretFirewallDemo(); navigateTo("apps", { appsTab: "activity" }); announce("Test secret blocked locally."); } catch (err) { announce(String(err)); } },
-      liveActivity: () => navigateTo("apps", { appsTab: "activity" }), trustProofs: () => { navigateTo("settings", { settingsTab: "status" }); setTrustProofsRequestSeq((n) => n + 1); },
-      connectedApps: () => navigateTo("apps", { appsTab: "apps" }), cloudAndFunds: () => navigateTo("cloud", { cloudTab: "wallets" }), library: () => navigateTo("local", { localPage: "library" }), settings: () => navigateTo("settings", { settingsTab: "preferences" }),
-    } as Record<CommandWheelActionId, () => void | Promise<void>>)[actionId]();
-  };
+  const handleBrowserWheelAction = (actionId: CommandWheelActionId) => dispatchCommandWheelAction(
+    actionId,
+    { profile: state?.securityProfile ?? "privateCloud", appsPaused: state?.doorPaused ?? false },
+    {
+      openScreen: openResolvedScreen, openQuickBar: handleOpenQuickBar, openNewChat: openChat,
+      onCloudChatBlocked: () => announce("Cloud Chat is disabled in Local only"), setProfile: handleSelectProfile,
+      togglePauseApps: (doorPaused) => handleUpdateSettings({ doorPaused }, doorPaused ? "Connected apps paused" : "Connected apps resumed"),
+      scrubClipboard: () => cloakIpc.scrubClipboardSecrets().then((r) => announce(r.scrubbedCount > 0 ? `Scrubbed ${r.scrubbedCount} secret${r.scrubbedCount === 1 ? "" : "s"} from clipboard.` : "Clipboard clean — no secrets detected."), (err) => announce(String(err))),
+      testSecretBlock: () => cloakIpc.runSecretFirewallDemo().then(() => { navigateTo("apps", { appsTab: "activity" }); announce("Test secret blocked locally."); }, (err) => announce(String(err))),
+    },
+  );
 
-  const onShortcut = useEffectEvent((e: KeyboardEvent) => {
+  useWindowKeydown((e) => {
     if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === "Space") { e.preventDefault(); void runOrPreview(() => cloakIpc.toggleCommandWheel(), "commandwheel", true); return; }
-    if (e.key === "Escape" && !document.querySelector("dialog[open]") && activeOverlay) {
-      e.preventDefault(); setActiveOverlay(null); return;
-    }
+    if (e.key === "Escape" && !document.querySelector("dialog[open]") && activeOverlay) { e.preventDefault(); setActiveOverlay(null); return; }
     const sc = shortcutFor(e);
     if (!sc || !state) return;
     if (sc.kind === "close") {
       if (document.querySelector("dialog[open]")) return;
       e.preventDefault();
-      if (activeOverlay) { setActiveOverlay(null); return; }
-      if (isTauriRuntime()) void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().close()).catch(() => {});
+      if (activeOverlay) setActiveOverlay(null); else tauriWindowOp("close");
       return;
     }
     if (document.querySelector("dialog[open]") || (sc.kind === "newChat" && sc.route === null && sphere === "chat")) return;
-    if (sc.kind === "minimize") {
-      e.preventDefault();
-      if (isTauriRuntime()) void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
-      return;
-    }
+    if (sc.kind === "minimize") { e.preventDefault(); tauriWindowOp("minimize"); return; }
     if (sc.kind === "find") {
       const target = document.querySelector<HTMLInputElement>('input[type="search"], input[placeholder*="Search" i]');
       if (target) { e.preventDefault(); target.focus(); target.select(); }
       return;
     }
     if (sc.kind === "back") {
-      if (returnLink) { e.preventDefault(); navigateTo(returnLink.sphere, { localPage: returnLink.localPage, returnTo: null }); return; }
-      if (sphere === "cloud") { e.preventDefault(); navigateTo("cloud", { cloudTab: "wallets" }); return; }
+      if (returnLink) { e.preventDefault(); navigateTo(returnLink.sphere, { localPage: returnLink.localPage, returnTo: null }); }
+      else if (sphere === "cloud") { e.preventDefault(); navigateTo("cloud", { cloudTab: "wallets" }); }
       return;
     }
     e.preventDefault();
     if (sc.kind === "settings") navigateTo("settings", { settingsTab: "preferences" });
     else if (sc.kind === "sphere") navigateTo(sc.sphere);
-    else if (sc.kind === "toggleChatDrawer") { if (sphere !== "chat") { navigateTo("chat", { ensureChatDrawer: true }); } else { toggleChatDrawer(); } }
+    else if (sc.kind === "toggleChatDrawer") { if (sphere !== "chat") navigateTo("chat", { ensureChatDrawer: true }); else toggleChatDrawer(); }
     else if (sc.kind === "tour") setActiveOverlay({ kind: "tour" });
-    else if (sc.kind === "sealedVm") void handleToggleSealedVm();
+    else if (sc.kind === "sealedVm") void toggleDaemon("vm");
     else { const blocked = sc.route && chatBlockedReason(sc.route, state.securityProfile); if (blocked) announce(blocked); else openChat(sc.route); }
   });
-  useEffect(() => { const fn = (e: KeyboardEvent) => onShortcut(e); window.addEventListener("keydown", fn); return () => window.removeEventListener("keydown", fn); }, []);
 
   if (!state) return loadError ? <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-ink"><CloakTileLogo size={36} /><p className="text-[14px] font-semibold">Cloak couldn’t load its settings</p><p className="max-w-md text-[12.5px] text-sec">{loadError}</p><button type="button" className="cloak-btn-primary" onClick={() => { setLoadError(null); void refreshAll(); }}>Try again</button></div> : <div className="flex h-full items-center justify-center text-[13px] text-sec">Loading Regents Cloak…</div>;
 
-  const profileDotClass = state.securityProfile === "localOnly" ? "bg-ok" : state.securityProfile === "anonCloud" ? "bg-warn" : "bg-info";
-  const profileShortLabel = state.securityProfile === "localOnly" ? "Local" : state.securityProfile === "anonCloud" ? "Anon" : "All";
+  const [profileDotClass, profileShortLabel] = PROFILE_BADGE[state.securityProfile];
   const liveGrantCount = liveActiveGrants(grants, apps, state.doorPaused).length;
   const firewallLabel = state.firewallLevel.charAt(0).toUpperCase() + state.firewallLevel.slice(1);
   const statusTooltip = `Allowed connections: ${SECURITY_PROFILE_META[state.securityProfile].title} · ${state.doorPaused ? "Apps paused" : state.door.state === "open" ? `Apps ready (:${state.doorPort})` : "Apps stopped"} · Protection: ${firewallLabel}`;
@@ -316,7 +303,7 @@ function MainShell() {
             <button type="button" data-testid="cloak.agents.open" onClick={() => openAgents()} aria-haspopup="dialog" title="Pair an agent or check its status" className={(sphere === "apps" ? "cloak-btn-primary" : "cloak-btn-secondary") + " inline-flex items-center gap-1.5"}>
               <UsersRound aria-hidden="true" size={15} />{sphere === "apps" ? "Pair agent" : "Agents"}
             </button>
-            <NetworkTrafficSigil torRunning={phase3Status?.torState === "running"} torStarting={torBusy || phase3Status?.torState === "bootstrapping"} canStartTor={state.securityProfile !== "localOnly"} onToggleTor={() => void handleToggleTor()} onOpenSecuritySettings={() => navigateTo("settings", { settingsTab: "preferences", settingsFocus: "settings-connections" })} onAnnounce={announce} /></div>
+            <NetworkTrafficSigil torRunning={phase3Status?.torState === "running"} torStarting={torBusy || phase3Status?.torState === "bootstrapping"} canStartTor={state.securityProfile !== "localOnly"} onToggleTor={() => void toggleDaemon("tor")} onOpenSecuritySettings={() => navigateTo("settings", { settingsTab: "preferences", settingsFocus: "settings-connections" })} onAnnounce={announce} /></div>
         </header>
 
         <main id="main-content" ref={mainRef} tabIndex={-1} className="min-w-0 flex-1 overflow-y-auto px-6 py-5">

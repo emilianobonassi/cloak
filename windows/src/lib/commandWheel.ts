@@ -69,3 +69,27 @@ export function buildCommandWheelSnapshot({ profile, localReady, connectedAppsCo
 }
 export const getCommandWheelItem = (s: CommandWheelSnapshot, q: CommandWheelQuadrant, i: number) => s.items[q]?.[i] ?? null;
 export const findCommandWheelItem = (s: CommandWheelSnapshot, id: CommandWheelActionId) => COMMAND_WHEEL_QUADRANTS.flatMap((q) => s.items[q]).find((e) => e.id === id) ?? null;
+
+export interface CommandWheelDispatchAdapter {
+  openScreen: (screen: "voice" | "activity" | "trust-proofs" | "apps" | "cloud" | "local" | "settings") => void | Promise<unknown>;
+  openQuickBar: () => void | Promise<unknown>; openNewChat: (route: "local" | "zkapi" | "near") => void | Promise<unknown>;
+  onCloudChatBlocked?: () => void | Promise<unknown>; setProfile: (profile: SecurityProfile) => void | Promise<unknown>;
+  togglePauseApps: (nextPaused: boolean) => void | Promise<unknown>; scrubClipboard: () => void | Promise<unknown>; testSecretBlock: () => void | Promise<unknown>;
+}
+const WHEEL_SCREENS: Partial<Record<CommandWheelActionId, Parameters<CommandWheelDispatchAdapter["openScreen"]>[0]>> = {
+  voiceNote: "voice", liveActivity: "activity", trustProofs: "trust-proofs", connectedApps: "apps", cloudAndFunds: "cloud", library: "local", settings: "settings",
+};
+const WHEEL_PROFILES: Partial<Record<CommandWheelActionId, SecurityProfile>> = { profileLocalOnly: "localOnly", profileAnonOnly: "anonCloud", profileAllModes: "privateCloud" };
+
+export async function dispatchCommandWheelAction(actionId: CommandWheelActionId, ctx: { profile: SecurityProfile; appsPaused: boolean }, adapter: CommandWheelDispatchAdapter): Promise<void> {
+  if (WHEEL_SCREENS[actionId]) return void (await adapter.openScreen(WHEEL_SCREENS[actionId]!));
+  if (WHEEL_PROFILES[actionId]) return void (await adapter.setProfile(WHEEL_PROFILES[actionId]!));
+  if (actionId === "quickBar") return void (await adapter.openQuickBar());
+  if (actionId === "newLocalChat") return void (await adapter.openNewChat("local"));
+  if (actionId === "newCloudChat") {
+    if (ctx.profile === "localOnly") { await adapter.openScreen("settings"); await adapter.onCloudChatBlocked?.(); }
+    else await adapter.openNewChat(ctx.profile === "anonCloud" ? "zkapi" : "near");
+  } else if (actionId === "togglePauseApps") await adapter.togglePauseApps(!ctx.appsPaused);
+  else if (actionId === "scrubClipboard") await adapter.scrubClipboard();
+  else if (actionId === "testSecretBlock") await adapter.testSecretBlock();
+}

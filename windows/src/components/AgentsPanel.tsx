@@ -5,6 +5,8 @@ import { cloakIpc } from "../lib/ipc";
 import { evaluateRegentsAccess } from "../lib/regentsGuard";
 import type { AppStateSnapshot, RegentsItem } from "../types/cloak";
 import { Modal } from "./Controls";
+import { RefreshButton, StatusNote } from "./primitives";
+import { TransportStatusBanners } from "./WalletPrimitives";
 
 export default function AgentsPanel({ state, torRunning, initialId, onClose, onOpenApps, onStartTor, onOpenConnections }: {
   state: AppStateSnapshot; torRunning: boolean; initialId?: string; onClose: () => void; onOpenApps: (tab: "apps" | "permissions") => void;
@@ -74,7 +76,7 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
               <button type="button" data-testid="cloak.agents.getCode" disabled={busy || !online} className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => action.run("open")}>
                 {agent.op === "pair" ? "Get pairing code" : "Manage on Regents Web"}<ArrowUpRight aria-hidden="true" size={14} />
               </button>
-              <button type="button" data-testid="cloak.agents.status" className="cloak-btn-secondary" disabled={busy || !online || torNeeded} onClick={() => action.run("status")}>Check status</button>
+              <RefreshButton busy={busy} disabled={!online || torNeeded} label="Check status" onClick={() => void action.run("status")} />
             </div>
             {agent.op === "pair" && <>
               <label className="block font-medium">Pairing code
@@ -86,20 +88,13 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
             </>}
           </>}
         </>}
-        {!online && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-sec">
-            <span>Pairing and status checks need Cloud allowed and an online session.</span>
-            {onOpenConnections && <button type="button" className="cloak-btn-secondary shrink-0 text-[12px]" onClick={() => { onClose(); onOpenConnections(); }}>Open Connections</button>}
-          </div>
-        )}
-        {torNeeded && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-sec">
-            <span>Tor routing is on, but Tor isn’t running. Start Tor before pairing or checking status on Regents.</span>
-            {onStartTor && <button type="button" className="cloak-btn-secondary shrink-0 text-[12px]" onClick={onStartTor}>Start Tor</button>}
-          </div>
-        )}
+        <TransportStatusBanners
+          transportMode={!online ? "offline" : torNeeded ? "torRequiredUnavailable" : null}
+          onStartTor={onStartTor}
+          onOpenGeneral={onOpenConnections ? () => { onClose(); onOpenConnections(); } : undefined}
+        />
         {busy && <p role="status">Working…</p>}
-        {action.error && <p role="alert" className="text-err">{action.error}</p>}
+        <StatusNote error={action.error} />
       </>}
       <div className="space-y-2 border-t border-hairline pt-4">
         <h3 className="font-semibold">Cloak Incognito</h3>

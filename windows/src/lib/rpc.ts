@@ -44,3 +44,19 @@ export const onSignal = async (eventName: string, handler: () => void): Promise<
   }
   return () => {};
 };
+
+export const r0 = <R>() => 0 as unknown as R;
+export const r1 = <A, R>(key?: string) => key as unknown as [A, R];
+export const r2 = <A, B, R>(a: string, b: string) => [a, b] as unknown as [A, B, R];
+export const bind0With = <M extends Record<string, unknown>>(
+  spec: M,
+  call: (key: string) => Promise<unknown>,
+) => Object.fromEntries(Object.keys(spec).map((k) => [k, () => call(k)])) as {
+  [K in keyof M]: () => Promise<M[K]>;
+};
+export const bind1With = <M extends Record<string, [unknown, unknown]>>(
+  spec: M,
+  call: (key: string, argName: string | undefined, v: unknown) => Promise<unknown>,
+) => Object.fromEntries(
+  Object.entries(spec).map(([k, a]) => [k, (v: unknown) => call(k, a as unknown as string | undefined, v)]),
+) as { [K in keyof M]: (arg: M[K][0]) => Promise<M[K][1]> };

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Info } from "lucide-react";
-import { SegmentedControl } from "./Controls";
-import { AlertBanner, MetricStrip, ProgressBar, SectionCard, SubtlePanel } from "./primitives";
+import { ChoicePills, SegmentedControl } from "./Controls";
+import { AlertBanner, MetricStrip, ProgressBar, RefreshButton, SectionCard, SubtlePanel } from "./primitives";
 import type { PoolStatsResponseDto, PoolTokenStatsDto } from "../types/shieldedWallet";
 import { formatInt } from "../lib/format";
 import { plural } from "../lib/ipc";
@@ -31,16 +31,14 @@ export function PoolExplorerSection({
     <SectionCard title={title} className="p-5 space-y-4"
       badge={data?.aspApprovedLeafCount != null ? <span className="text-[12px] tabular-nums text-sec">{plural(data.aspApprovedLeafCount, "approved deposit", "approved deposits")}</span> : undefined}
       subtitle={data?.asOfBlock ? `As of block ${formatInt(data.asOfBlock)} · ${plural(data.totalShieldedEvents, "indexed event", "indexed events")}` : "Common deposit and exit amounts in the shielded pool"}
-      actions={<button type="button" className="cloak-btn-secondary" disabled={loading} onClick={onRefresh}>{loading ? "Refreshing…" : "Refresh"}</button>}>
+      actions={<RefreshButton busy={loading} busyLabel="Refreshing…" onClick={onRefresh} />}>
       {data?.isStale && <AlertBanner tone="warn" role="status" actions={onlineAllowed && onSyncNow ? <button type="button" className="cloak-btn-secondary" onClick={onSyncNow}>Sync now</button> : undefined}><p className="font-medium text-warn">{data.staleReason ?? "Pool statistics may be stale. Sync to fetch recent pool activity."}</p></AlertBanner>}
       <AlertBanner tone="neutral" icon={<Info aria-hidden="true" className="h-3.5 w-3.5" />}><p className="text-sec">{data?.disclaimer ?? "Event counts reflect shielded pool activity in each denomination, not distinct depositors. One participant or relayer can produce multiple events."}</p></AlertBanner>
 
       {data?.status === "unavailable" ? <SubtlePanel className="text-[12.5px] text-sec">{data.reason ?? "Pool statistics are unavailable right now."}</SubtlePanel> : active ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Pool token">
-              {tokenStats.map((t) => <button key={t.tokenSymbol} type="button" aria-pressed={active.tokenSymbol === t.tokenSymbol} onClick={() => setSym(t.tokenSymbol)} className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors ${active.tokenSymbol === t.tokenSymbol ? "bg-cta text-cta-text" : "bg-subtle border border-hairline text-sec"}`}>{t.tokenSymbol}</button>)}
-            </div>
+            <ChoicePills ariaLabel="Pool token" value={active.tokenSymbol} onChange={setSym} options={tokenStats.map((t) => ({ value: t.tokenSymbol, label: t.tokenSymbol }))} />
             <SegmentedControl<"deposits" | "exits"> ariaLabel="Pool direction" value={dir} onChange={setDir} options={[{ value: "deposits", label: "Deposits" }, { value: "exits", label: "Exits" }]} />
           </div>
           <MetricStrip cols="grid-cols-2 sm:grid-cols-4" items={[

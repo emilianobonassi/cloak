@@ -1,10 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import { ArrowUpRight } from "lucide-react";
 import type { CrashNoticeDto, DiagnosticReportDto } from "../types/cloak";
-import { cloakIpc, isTauriRuntime } from "../lib/ipc";
+import { cloakIpc } from "../lib/ipc";
 import { platformLabel, type CloakPlatform } from "../lib/platform";
-import { useAsyncAction } from "../lib/hooks";
+import { useAppVersion, useAsyncAction } from "../lib/hooks";
 import { ExternalBrowserConfirmModal, Modal, StatusPill } from "./Controls";
 import { CopyButton } from "./primitives";
 
@@ -16,16 +15,22 @@ export function buildPatchbayAgentPrompt(opts: { version?: string; platform?: Cl
   return `Post my feedback about the Regents Cloak${os} app${ver} on Patchbay at ${SUPPORT_URLS.patchbay}. ${extra} Leave out keys, passwords, wallet addresses and what my chats said.`;
 }
 
-export function OutsideLink({ href, label, name, primary = false }: { href: string; label: string; name?: string; primary?: boolean }) {
+export function OutsideLink({
+  href, label, name, primary = false, variant = "button", leadingIcon, className = "",
+}: {
+  href: string; label: string; name?: string; primary?: boolean; variant?: "button" | "inline"; leadingIcon?: ReactNode; className?: string;
+}) {
   const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
   const trimmed = href.trim(), isWebUrl = /^https?:\/\//i.test(trimmed), isMailto = /^mailto:/i.test(trimmed);
-  const cls = `${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1 no-underline`;
-  if (!isWebUrl && !isMailto) return <span aria-label={name} className={`${cls} opacity-55 cursor-not-allowed`}>{label}</span>;
+  const cls = variant === "inline"
+    ? `inline-flex items-center gap-0.5 text-info hover:underline ${className}`.trim()
+    : `${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1 no-underline ${className}`.trim();
+  if (!isWebUrl && !isMailto) return <span aria-label={name} className={`${cls} opacity-55 cursor-not-allowed`}>{leadingIcon}{label}</span>;
   return (
     <>
       <a href={trimmed} target="_blank" rel="noreferrer" aria-label={name}
         onClick={(e) => { if (isWebUrl) { e.preventDefault(); setConfirmUrl(trimmed); } }} className={cls}>
-        {label}<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+        {leadingIcon}{label}<ArrowUpRight aria-hidden="true" className={variant === "inline" ? "h-3 w-3 shrink-0" : "h-3.5 w-3.5 shrink-0"} />
       </a>
       {isWebUrl && <ExternalBrowserConfirmModal url={confirmUrl} onClose={() => setConfirmUrl(null)} />}
     </>
@@ -33,12 +38,11 @@ export function OutsideLink({ href, label, name, primary = false }: { href: stri
 }
 
 export function Feedback({ onAnnounce, platform = "windows" }: { onAnnounce: (msg: string) => void; platform?: CloakPlatform }) {
-  const [release, setRelease] = useState(""), [crashNotice, setCrashNotice] = useState<CrashNoticeDto | null>(null);
+  const release = useAppVersion(""), [crashNotice, setCrashNotice] = useState<CrashNoticeDto | null>(null);
   const [reportOpen, setReportOpen] = useState(false), [report, setReport] = useState<DiagnosticReportDto | null>(null);
   const reportAct = useAsyncAction(async () => setReport(await cloakIpc.generateDiagnosticReport()));
 
   useEffect(() => {
-    if (isTauriRuntime()) void getVersion().then(setRelease).catch(() => {});
     void cloakIpc.checkLatestCrash().then(setCrashNotice).catch(() => {});
   }, []);
   useEffect(() => { if (reportOpen) void reportAct.run(); }, [reportOpen, reportAct.run]);

@@ -2,21 +2,8 @@ export const tabs = ["Market", "My deals", "Sell", "Agents & activity"] as const
 export const gpus = ["H200", "H100", "B200", "A100"] as const;
 export const quoteFormat = "Reference | GPU | Count | Hours | Currency | VM/hour | Total fees | Expiry UTC";
 
-export interface Draft {
-  tab: typeof tabs[number];
-  gpu: typeof gpus[number];
-  count: string;
-  hours: string;
-  ceiling: string;
-  quotes: string;
-  review: number | null;
-  floor: string;
-  sellHours: string;
-}
-
-export const initialDraft: Draft = {
-  tab: "Market", gpu: "H200", count: "1", hours: "", ceiling: "", quotes: "", review: null, floor: "", sellHours: "",
-};
+export interface Draft { tab: typeof tabs[number]; gpu: typeof gpus[number]; count: string; hours: string; ceiling: string; quotes: string; review: number | null; floor: string; sellHours: string; }
+export const initialDraft: Draft = { tab: "Market", gpu: "H200", count: "1", hours: "", ceiling: "", quotes: "", review: null, floor: "", sellHours: "" };
 
 export function readDraft(key: string): Draft {
   const raw = localStorage.getItem(key);
@@ -49,14 +36,7 @@ export function requestIssue(draft: Draft) {
   return null;
 }
 
-export interface Quote {
-  id: number;
-  reference: string;
-  reason: string | null;
-  total?: number;
-  detail?: string;
-  expiry?: number;
-}
+export interface Quote { id: number; reference: string; reason: string | null; total?: number; detail?: string; expiry?: number; }
 
 export function compare(draft: Draft, now: number): Quote[] {
   const rows = draft.quotes.split(/[\r\n\v\f\u0085\u2028\u2029]/).filter((line) => line.trim())

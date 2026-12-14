@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { errText } from "./format";
+import { isTauriRuntime, rpc } from "./rpc";
 import { createInFlightCounter, createKeyedBusyTracker } from "./stateHelpers";
+import type { ScrubPreviewResult } from "../types/cloak";
 
 export function useAsyncAction<TArgs extends unknown[], TRes>(fn: (...args: TArgs) => Promise<TRes>, onError?: (msg: string) => void) {
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
@@ -105,10 +108,15 @@ export function useKeyedAsync(onError?: (msg: string) => void) {
 }
 
 export function usePolling(enabled: boolean, intervalMs: number, fn: () => void | Promise<void>) {
-  const ref = useRef(fn); ref.current = fn;
+  const ref = useRef(fn), inFlightRef = useRef(false);
+  ref.current = fn;
   useEffect(() => {
     if (!enabled) return;
-    const id = window.setInterval(() => { void ref.current(); }, intervalMs);
+    const id = window.setInterval(() => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      void Promise.resolve(ref.current()).finally(() => { inFlightRef.current = false; });
+    }, intervalMs);
     return () => window.clearInterval(id);
   }, [enabled, intervalMs]);
 }
@@ -144,19 +152,6 @@ export function useDirtyDrafts<T extends Record<string, string>>(incoming: T) {
   return { drafts, setDraft, setDrafts, dirtyRef, clearDirty };
 }
 
-export function useFilteredPage<T>(items: readonly T[], match: (item: T, q: string) => boolean, pageStep = 20) {
-  const [query, setQueryRaw] = useState(""), [shown, setShown] = useState(pageStep);
-  const matchRef = useRef(match); matchRef.current = match;
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? items.filter((item) => matchRef.current(item, q)) : items;
-  }, [items, query]);
-  const setQuery = useCallback((next: string) => { setQueryRaw(next); setShown(pageStep); }, [pageStep]);
-  const showMore = useCallback(() => setShown((n) => n + pageStep), [pageStep]);
-  const resetPage = useCallback(() => setShown(pageStep), [pageStep]);
-  return { query, setQuery, shown, showMore, resetPage, filtered };
-}
-
 export function useDismissOnOutsideOrEscape(open: boolean, ref: RefObject<HTMLElement | null>, onClose: (via: "outside" | "escape") => void) {
   const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
   useEffect(() => {
@@ -166,4 +161,106 @@ export function useDismissOnOutsideOrEscape(open: boolean, ref: RefObject<HTMLEl
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current("escape"); } }, { signal: ac.signal });
     return () => ac.abort();
   }, [open, ref]);
+}
+
+/** Async action with sequence guard so stale in-flight completions never overwrite newer state. */
+export function useGuardedAsync<TArgs extends unknown[], TRes>(fn: (isCurrent: () => boolean, ...args: TArgs) => Promise<TRes>, onError?: (msg: string) => void) {
+  const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
+  const seq = useSeqGuard(), fnRef = useRef(fn), onErrorRef = useRef(onError), mountedRef = useRef(true);
+  fnRef.current = fn; onErrorRef.current = onError;
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; seq.invalidate(); }; }, [seq]);
+  const run = useCallback(async (...args: TArgs): Promise<TRes | undefined> => {
+    const token = seq.next(), isCurrent = () => mountedRef.current && seq.isCurrent(token);
+    if (mountedRef.current) { setBusy(true); setError(null); }
+    try { return await fnRef.current(isCurrent, ...args); }
+    catch (err) { const msg = errText(err); if (isCurrent()) setError(msg); onErrorRef.current?.(msg); return undefined; }
+    finally { if (isCurrent()) setBusy(false); }
+  }, [seq]);
+  return { busy, error, setError, clearError: useCallback(() => setError(null), []), invalidate: seq.invalidate, run };
+}
+
+/** Async action paired with a transient success notice + optional global announcement. */
+export function useNotifiedAction(onAnnounce?: (msg: string) => void) {
+  const [notice, setNotice] = useState<string | null>(null), announceRef = useRef(onAnnounce);
+  announceRef.current = onAnnounce;
+  const act = useAsyncAction(async (fn: () => Promise<string | void>) => {
+    setNotice(null);
+    const msg = await fn();
+    if (typeof msg === "string" && msg) { setNotice(msg); announceRef.current?.(msg); }
+    return msg;
+  });
+  return { ...act, notice, setNotice, clearNotice: useCallback(() => setNotice(null), []) };
+}
+
+export function useAppVersion(fallback = ""): string {
+  const [version, setVersion] = useState(fallback);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    void getVersion().then((v) => { if (active) setVersion(v); }, () => {});
+    return () => { active = false; };
+  }, []);
+  return version;
+}
+
+export function useLocalStorageState<T>(key: string, fallback: T, parse?: (raw: string) => T, serialize: (value: T) => string = String): [T, (next: T | ((prev: T) => T)) => void] {
+  const [value, setValue] = useState<T>(() => {
+    try { const raw = window.localStorage.getItem(key); return raw === null ? fallback : parse ? parse(raw) : (raw as unknown as T); }
+    catch { return fallback; }
+  });
+  const serializeRef = useRef(serialize); serializeRef.current = serialize;
+  const setPersisted = useCallback((next: T | ((prev: T) => T)) => {
+    setValue((prev) => {
+      const resolved = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+      try { window.localStorage.setItem(key, serializeRef.current(resolved)); } catch { /* ignore */ }
+      return resolved;
+    });
+  }, [key]);
+  return [value, setPersisted];
+}
+
+export function useWindowKeydown(handler: (e: KeyboardEvent) => void, enabled = true) {
+  const onKey = useEffectEvent(handler);
+  useEffect(() => {
+    if (!enabled) return;
+    const listener = (e: KeyboardEvent) => onKey(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, [enabled]);
+}
+
+export function useWindowFocus(onFocus: () => void, onBlur?: () => void) {
+  const onFocusEv = useEffectEvent(onFocus), onBlurEv = useEffectEvent(() => onBlur?.());
+  useEffect(() => {
+    let active = true, unlisten: (() => void) | undefined;
+    if (isTauriRuntime()) {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(({ payload: focused }) => { if (active) (focused ? onFocusEv : onBlurEv)(); }))
+        .then((stop) => { if (active) unlisten = stop; else stop(); }, () => {});
+    } else onFocusEv();
+    return () => { active = false; unlisten?.(); };
+  }, []);
+}
+
+export function useScrubPreview(text: string, maskEntities: boolean, delayMs = 80): ScrubPreviewResult | null {
+  const [preview, setPreview] = useState<ScrubPreviewResult | null>(null);
+  useEffect(() => {
+    if (!text) { setPreview(null); return; }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void rpc<ScrubPreviewResult>("scrub_preview", { text, maskEntities }).then((res) => { if (active) setPreview(res); }, () => { if (active) setPreview(null); });
+    }, delayMs);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [text, maskEntities, delayMs]);
+  return preview;
+}
+
+export function useDedupedEvent<T>(windowMs = 600) {
+  const lastRef = useRef<{ value: T; at: number } | null>(null);
+  return useCallback((value: T): boolean => {
+    const now = performance.now(), prev = lastRef.current;
+    if (prev && prev.value === value && now - prev.at < windowMs) return false;
+    lastRef.current = { value, at: now };
+    return true;
+  }, [windowMs]);
 }
