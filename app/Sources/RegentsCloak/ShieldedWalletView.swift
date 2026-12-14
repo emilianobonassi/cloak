@@ -445,7 +445,10 @@ private struct WalletScreens: View {
                     VStack(spacing: 16) {
                         Image(systemName: "lock.shield").font(.system(size: 34)).foregroundStyle(.tint)
                         Text("Hold and send USDC and ETH privately over Tor.").multilineTextAlignment(.center)
-                        let createBtn = Button("Create wallet") { creating = true }.buttonStyle(.cloakProminent).fixedSize()
+                        let createBtn = Button("Create wallet") { creating = true }
+                            .buttonStyle(.cloakProminent)
+                            .arrivalPulse(.privateFundsPrivacyPools, cornerRadius: 8)
+                            .fixedSize()
                         let addBtn = Button("Add existing") { noWalletSheet = .add }.buttonStyle(.cloakPush).fixedSize()
                         let hwBtn = Button("USB Hardware…") { noWalletSheet = .hardware }.buttonStyle(.cloakPush).fixedSize()
                         ViewThatFits(in: .horizontal) {
@@ -597,6 +600,11 @@ private struct WalletForm: View {
                         }.padding(.leading, 20).padding(.trailing, 56).padding(.vertical, 10).background(.bar)
                     }.task { do { _ = try await wallet.loadEphemeralVaults(); ephemeralVaultsError = nil } catch { ephemeralVaultsError = "Couldn't read ephemeral vaults: \(error.localizedDescription)" } }
                 } else { viewOnlyUnavailableForm(feature: "Private AI funding") }
+            }
+        }
+        .onChange(of: ArrivalCueStore.shared.activeToken, initial: true) { _, _ in
+            if ArrivalCueStore.shared.isFresh(.privateFundsPrivacyPools) {
+                selectedTab = .privacyPools
             }
         }
         .onChange(of: wallet.pendingPrivateFund, initial: true) { _, req in

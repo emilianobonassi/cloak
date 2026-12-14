@@ -112,6 +112,7 @@ private struct ChatDetailPane: View {
     }
 
     @State private var localSheet: LocalSheet?; @State private var deferredLocalSheet: LocalSheet?; @State private var deletingUnreadable: UUID?
+    @State private var pendingTourRoute: TourRouteTarget?
     @State private var nearTab: NearGatewayTab = .chat; @State private var retryingKeychain = false
 
     private var activeConversation: Conversation? { fixedConversationID.flatMap { id in chat.conversations.first { $0.id == id } } ?? chat.selected }
@@ -160,12 +161,25 @@ private struct ChatDetailPane: View {
             .sheet(item: activeSheetBinding, onDismiss: {
                 if !chat.showingWallet { chat.requestedWalletTab = nil }
                 if let deferred = deferredLocalSheet { deferredLocalSheet = nil; localSheet = deferred }
+                if let route = pendingTourRoute {
+                    pendingTourRoute = nil
+                    AppDelegate.current?.openTourRoute(route)
+                }
                 if chat.pendingDraftReviewAfterContinuation { chat.pendingDraftReviewAfterContinuation = false; chat.openDraftCloudReview() }
             }) { sheet in
                 switch sheet {
                 case .wallet:
                     WalletView(wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode, payer: chat.payer, settings: chat.settings, nearMode: chat.nearMode, download: chat.rewordingDownload, kind: kind, tokens: activeConversation?.tokens, conversations: chat.conversations, spendReceipts: AppDelegate.current?.door.spendSnapshot.recentReceipts ?? [], loadAllSpendReceipts: { await AppDelegate.current?.door.allSpendReceipts() ?? [] }, initialTab: chat.requestedWalletTab, showDetails: showDetails, showNearSettings: showNearSettings)
-                case .tour: TourView(chat: chat, showConnectedApps: showAgents, showPhonePairing: { deferredLocalSheet = .phone; chat.showingTour = false })
+                case .tour:
+                    TourView(
+                        chat: chat,
+                        showConnectedApps: showAgents,
+                        showPhonePairing: { deferredLocalSheet = .phone; chat.showingTour = false },
+                        openRoute: { route in
+                            pendingTourRoute = route
+                            chat.showingTour = false
+                        }
+                    )
                 case .phone: PhoneHandoffView(chat: chat)
                 case .codingAgentQuickstart: CodingAgentQuickstartSheet(settings: chat.settings, showConnectedApps: showAgents, showLiveTraffic: { AppDelegate.current?.showActivityDashboard() })
                 case .cloudReview(let s): CloudRequestReviewSheet(prepared: s.prepared, staleNotice: chat.cloudReviewStaleNotice, requiresLocalRewrite: chat.requiresLocalRewrite(for: kind), onRefresh: { chat.refreshCloudReview() }, onSend: { chat.sendReviewedCloudRequest() }, onCancel: { chat.reviewingCloudRequest = nil; chat.cloudReviewStaleNotice = nil })

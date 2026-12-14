@@ -114,4 +114,68 @@ extension AppDelegate {
     func showPrivateCloudSettings(_ provider: SettingsView.CloudProviderTab, returnTo: CloakReturnLink? = nil) {
         settingsSelection.cloudProvider = provider; showMain(sphere: .cloudAndCredits, returnTo: returnTo)
     }
+
+    func showAgentHome() {
+        mainSelection.connectedAppsTab = .agentHome
+        showMain(sphere: .connectedApps)
+    }
+
+    func showPrivacyPools() {
+        ArrivalCueStore.shared.pulse(.privateFundsPrivacyPools)
+        showShieldedWallet(rail: .evm)
+    }
+
+    func showWalletAllowances() {
+        showShieldedWallet(rail: .evm)
+        mainSelection.activeSheet = .allowances
+    }
+
+    func openTourRoute(_ target: TourRouteTarget) {
+        let returnToChat = CloakReturnLink(sphere: .chat, label: "Chat")
+        switch target {
+        case .appsAgentHome:
+            showAgentHome()
+        case .localModels:
+            openLocalModels(returnTo: returnToChat)
+        case .localSwarm:
+            showLocalWorkspace(page: .swarm, returnTo: returnToChat)
+        case .localSecretsAndSSH:
+            showLocalWorkspace(page: .secretsBroker, returnTo: returnToChat)
+        case .cloudPrivacyShield:
+            showFirewallRules()
+        case .cloudWallets:
+            ArrivalCueStore.shared.pulse(.cloudAndFundsOverview)
+            showCloudAndFunds()
+        case .walletsAllowances:
+            showWalletAllowances()
+        case .privatePrivacyPools:
+            showPrivacyPools()
+        case .workBio:
+            showLocalWork(tab: .bio)
+        case .workTaskmarket:
+            showLocalWork(tab: .taskmarket)
+        case .workYukon:
+            showLocalWork(tab: .yukon)
+        case .workArkhaiSCM:
+            showLocalWork(tab: .arkhai)
+        case .workPOIDH:
+            showLocalWork(tab: .poidh)
+        case .workIMD:
+            showLocalWork(tab: .imd)
+        case .workAntseed:
+            showLocalWork(tab: .antseed)
+        case .workMalibu:
+            showLocalWork(tab: .malibu)
+        case .workPearl:
+            showLocalWork(tab: .pearl)
+        case .workDarkbloom:
+            #if DARKBLOOM
+            showDarkbloom()
+            #else
+            showLocalWork(tab: .darkbloom)
+            #endif
+        case .regentsToday:
+            showMain(sphere: .regents)
+        }
+    }
 }

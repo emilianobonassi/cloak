@@ -23,6 +23,7 @@ enum ArrivalTarget: String, CaseIterable, Hashable, Sendable {
     case settingsConnections
     case firewallRules
     case advancedPort
+    case privateFundsPrivacyPools
 }
 
 /// Coordinates 1-time arrival glow pulses and direct sheet launches across windows.

@@ -65,3 +65,20 @@ Every coding agent working on Cloak MUST enforce these exact technical distincti
 3. **WP3 — Universal Resource Authority:** Unified `MemoryGovernor` admission across all heavy/resize/auxiliary/Work/VM/prover paths + 5-tier priority + checkpoint-aware preemption + model inventory eviction ownership.
 4. **WP4 — Core Workflow & Observation Receipts:** Unified Proposals Inbox, adjacent consequential disclosures, `⌘K` Command Palette, Workspace Presets (navigation only), reversible auto-wirers, bounded `CloudReceiptBundle` v2, sanitized media export pipeline.
 5. **WP5 — Bounded Automation, Failover, Trust Pins & Mobile/Web Parity:** Property-matched `route_eligibility.rs`, TUF-grade `pin_updates.rs`, `privacy_watcher.rs`, honest Private Funds/zkAPI/PQ/SSH UX, `regents.sh/cloak` manifest sync, iOS/Android `ApprovalBindingV3` + scoped grants + delivery/ack state + restore rehearsal, and evaluation harnesses for unresolved decisions (`scripts/evals/`).
+
+---
+
+## 4. Route Tour & Product Story Honesty Contract
+
+Every product story surfaced in **Tour → Explore by route** (`app/Sources/CloakControl/TourRouteExamples.swift` + `app/Sources/RegentsCloak/TourView.swift`), `README.md`, `INTEGRATIONS.md`, or companion docs MUST obey this four-state honesty contract:
+
+1. **Single Source of Truth in `CloakControl`:** `TourRouteExample.liveExamples` defines all **19 live macOS routes** across the **6 spheres** (`Apps`, `Local`, `Cloud`, `Private` / `Wallets`, `Work`, `Regents`) as pure `Sendable` value types verified by `app/Tests/CloakTests/TourViewStoriesTests.swift`. Each card MUST include a plain human title (`<= 60` chars), a calm 2-sentence human+agent story, 3 concrete demo steps, a 1-line 4-state honesty note, and one verb-first `"Open …"` jump wired to the real `AppDelegate.openTourRoute(_:)` destination.
+2. **Top #1–#3 Story Focus:** Lead every sphere with real human+agent workflows rather than protocol jargon:
+   - **Apps & Local:** Offline Agent Home handoffs (`0600` Ed25519 receipts), `$0` hardware-ranked MLX/`llama.cpp` models, verified OpenFace/Pirate Face swarms, and biometric Secrets & SSH approvals.
+   - **Cloud, Private & Wallets:** Fail-closed Privacy Shield + **What Cloak sent** receipts, multi-rail cloud routing under spend caps, Tor-routed Privacy Pools v2 shielding, and live ERC-20 allowance revocation.
+   - **Work & Regents:** Isolated-chat Taskmarket earning, lossless read-only Yukon benchmark inspection, read-only POIDH v3 verification, Arkhai local GPU quote planning, private Bio/Molecule/marimo science with IP X-Ray, Pearl v2/Antseed/IMD/Malibu/Darkbloom (`macOS 27+`), and signed-out Regents Today posture.
+3. **Strict 4-State Separation (Never Conflate):**
+   - **Live in `0.11.0-1188` Mac Beta:** Shipped, user-reachable macOS routes wired in `TourRouteExample.liveExamples`.
+   - **Windows & Linux Parity (`0.11.0-beta.1` / `origin/main`):** Explicitly call out cross-platform routes (Taskmarket, Yukon, Secrets & SSH, Privacy Shield, Wallets, Model Swarm minus Windows P2P, Antseed read-only Network, Arkhai local quote planner, Regents core) separately from macOS-first GUIs (Agent Home UI, Bio/Molecule/Notebooks, POIDH UI, IMD UI, Malibu, Pearl v2 UI, Darkbloom `macOS 27+`).
+   - **Dev-Gated Previews (`-D CLOAK_DEV_PRIVATE_FUNDS` / `DEBUG`):** `SEAL (Sepolia)`, `Zama`, `Aztec`, and `Tacit & STARFISH` MUST NEVER appear in `TourRouteExample.liveExamples`, default production Tour UI, or signed Beta user onboarding.
+   - **Unavailable / Read-Only Boundaries:** Keep read-only, dry-run, or upstream-gated paths (e.g., Yukon non-execution/no CLI spawn, POIDH no autonomous proof submission, IMD read-only telemetry, Arkhai no autonomous booking, Bio literature-only & Molecule non-ZK labeling, Darkbloom macOS 27+ floor) explicitly visible in each card's honesty note.

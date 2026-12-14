@@ -143,7 +143,7 @@ final class MainWindowSelection {
             }
         }
     }
-    enum ActiveSheet: Hashable, Identifiable { case credits, trustProofs, agents(String?); var id: Self { self } }
+    enum ActiveSheet: Hashable, Identifiable { case credits, trustProofs, allowances, agents(String?); var id: Self { self } }
     var activeSheet: ActiveSheet?
     init() {
         self.nav = CloakNavigationState(sphere: .chat, returnLink: nil, poppedOutConversationID: nil, chatDrawerOpen: true)
@@ -303,6 +303,7 @@ struct MainWorkspaceView: View {
                 case .agents(let id): RegentsAgentsPanel(settings: settings, selection: selection, initialID: id)
                 case .credits: CreditsView(onClose: { selection.activeSheet = nil }).frame(minWidth: 520, minHeight: 460)
                 case .trustProofs: TrustProofsSheet(supervisor: supervisor, near: near, door: door, payer: chat.payer, settings: settings, chatReceipts: { AppDelegate.current?.chatSentCloudReceipts ?? [] }, onClose: { selection.activeSheet = nil }).frame(minWidth: 640, minHeight: 500)
+                case .allowances: WalletAllowanceView(wallet: .shared)
                 }
             }
             .textSelection(.enabled)
