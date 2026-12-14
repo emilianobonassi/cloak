@@ -1,4 +1,5 @@
 import CloakFFI
+import CryptoKit
 import Foundation
 
 // MARK: - Canonical 8-Object Personal Agent Home Contracts (Shared Leaf Target: CloakControl)
@@ -103,6 +104,16 @@ public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
         self.servingEnabled = servingEnabled
         self.requireTorForWork = requireTorForWork
     }
+
+    /// Deterministic SHA-256 digest over all 17 `PolicyDimensions` fields (`.sortedKeys` JSON).
+    /// Note: authoritative Rust-verified snapshots for FFI commit gates come from `PersonalAgentHomeClient.observePolicy(...)`.
+    public func canonicalJSONHash() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoded = (try? encoder.encode(self)) ?? Data()
+        let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+        return "sha256:\(digest)"
+    }
 }
 
 /// Object 2: 6-dimension PolicySnapshot + monotonic `policyEpoch` & JCS `postureHash`.
@@ -133,9 +144,7 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
     ) {
         self.policyEpoch = policyEpoch
         self.dimensions = dimensions
-        self.postureHash = postureHash.isEmpty
-            ? "\(policyEpoch):\(dimensions.securityProfile):offline=\(dimensions.offlineSessionEnforced):torWork=\(dimensions.requireTorForWork):tor=\(dimensions.torRunning)"
-            : postureHash
+        self.postureHash = postureHash.isEmpty ? dimensions.canonicalJSONHash() : postureHash
         self.hardBlockedScopes = hardBlockedScopes
         self.capturedAt = capturedAt
     }

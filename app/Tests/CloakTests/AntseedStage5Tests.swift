@@ -3,6 +3,11 @@ import CloakControl
 import Foundation
 import Testing
 
+private func costFailure(_ result: Result<Void, AntseedCostError>) -> AntseedCostError? {
+    if case .failure(let err) = result { return err }
+    return nil
+}
+
 private enum Stage5Fixtures {
     static let peerA = AntseedRecipient(
         kind: .directPeer,
@@ -267,20 +272,45 @@ struct AntseedPostureImmutabilityTests {
         #expect(offlinePrivate.evaluateAntseedSubprocessAccess() == .failure(.offlineSessionEnforced))
     }
 
-    @Test("AntseedCapabilityProvider enforces per-op network requirements, grant scopes, and approved proposals")
+    @Test("AntseedCapabilityProvider enforces full lattice authority, proposal arg/state/principal/project binding, and 17-dim PolicySnapshot hash")
     func capabilityProviderEnforcesPostureScopesAndProposals() async throws {
         let provider = AntseedCapabilityProvider()
         let principal = AgentPrincipal(kind: .localApp, label: "Claude Code")
+        let otherPrincipal = AgentPrincipal(kind: .localApp, label: "Codex")
         let tempDir = FileManager.default.temporaryDirectory
         let localOnlyPolicy = PolicySnapshot(dimensions: PolicyDimensions(securityProfile: "localOnly"))
         let releaseGrant = AgentGrant(principalId: principal.principalId, scopes: [.reserveDevice])
 
-        // 1. Local teardown (`networkRequirement == .none`) succeeds under LocalOnly.
-        let localCtx = CapabilityContext(principal: principal, policy: localOnlyPolicy, grant: releaseGrant, dataDir: tempDir)
-        let releaseProp = try await provider.rehearse(opId: "antseed.release_reservation", argumentsJSON: Data("{}".utf8), context: localCtx)
+        // 0. PolicySnapshot default hash binds all 17 dimensions (distinct dimensions never collide).
+        var dimsA = PolicyDimensions(securityProfile: "privateCloud", requireTorForWork: false)
+        var dimsB = dimsA
+        dimsB.appsPaused = true
+        var dimsC = dimsA
+        dimsC.servingEnabled = true
+        var dimsD = dimsA
+        dimsD.spendDailyRemainingMicroUsd = 500_000
+        let snapA = PolicySnapshot(policyEpoch: 1, dimensions: dimsA)
+        let snapB = PolicySnapshot(policyEpoch: 1, dimensions: dimsB)
+        let snapC = PolicySnapshot(policyEpoch: 1, dimensions: dimsC)
+        let snapD = PolicySnapshot(policyEpoch: 1, dimensions: dimsD)
+        #expect(snapA.postureHash.hasPrefix("sha256:"))
+        #expect(Set([snapA.postureHash, snapB.postureHash, snapC.postureHash, snapD.postureHash]).count == 4)
+
+        // 1. Local teardown (`networkRequirement == .none`) succeeds under LocalOnly and even when appsPaused == true.
+        let pausedPolicy = PolicySnapshot(policyEpoch: 2, dimensions: PolicyDimensions(securityProfile: "localOnly", appsPaused: true))
+        let pausedCtx = CapabilityContext(principal: principal, policy: pausedPolicy, grant: releaseGrant, dataDir: tempDir)
+        let releaseProp = try await provider.rehearse(opId: "antseed.release_reservation", argumentsJSON: Data("{}".utf8), context: pausedCtx)
         #expect(releaseProp.proposalHash.hasPrefix("sha256:"))
 
-        // 2. Posture mutation op, nil grant for non-owner, and non-remote-safe remote lease all fail closed.
+        // Non-teardown op fails closed when appsPaused == true.
+        let readGrant = AgentGrant(principalId: principal.principalId, scopes: [.readProjects])
+        let pausedHealthCtx = CapabilityContext(principal: principal, policy: pausedPolicy, grant: readGrant, dataDir: tempDir)
+        await #expect(throws: Error.self) {
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: pausedHealthCtx)
+        }
+
+        // 2. Posture mutation, nil grant, Remote MCP under disallowed posture, grant.requireTor, and grant bounds all fail closed.
+        let localCtx = CapabilityContext(principal: principal, policy: localOnlyPolicy, grant: releaseGrant, dataDir: tempDir)
         await #expect(throws: AntseedPostureBlock.postureMutationForbidden) {
             _ = try await provider.rehearse(opId: "antseed.set_security_profile", argumentsJSON: Data("{}".utf8), context: localCtx)
         }
@@ -288,24 +318,91 @@ struct AntseedPostureImmutabilityTests {
         await #expect(throws: Error.self) {
             _ = try await provider.rehearse(opId: "antseed.release_reservation", argumentsJSON: Data("{}".utf8), context: ungrantedCtx)
         }
+        // Remote MCP lease MUST fail closed when allowsRemoteBridge == false, even for remoteSafe + .none op (`antseed.health`).
         let remotePrincipal = AgentPrincipal(kind: .remoteMcpLease, label: "Remote Agent")
-        let remoteGrant = AgentGrant(principalId: remotePrincipal.principalId, scopes: [.operateWorkService, .reserveDevice])
-        let remoteCtx = CapabilityContext(principal: remotePrincipal, policy: Stage5Fixtures.privateCloudDirect, grant: remoteGrant, dataDir: tempDir)
+        let remoteReadGrant = AgentGrant(principalId: remotePrincipal.principalId, scopes: [.readProjects])
+        let remoteLocalOnlyCtx = CapabilityContext(principal: remotePrincipal, policy: localOnlyPolicy, grant: remoteReadGrant, dataDir: tempDir)
         await #expect(throws: Error.self) {
-            _ = try await provider.rehearse(opId: "antseed.reserve_and_prepare_batch", argumentsJSON: Data("{}".utf8), context: remoteCtx)
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: remoteLocalOnlyCtx)
+        }
+        let remoteWorkGrant = AgentGrant(principalId: remotePrincipal.principalId, scopes: [.operateWorkService, .reserveDevice])
+        let remoteCloudCtx = CapabilityContext(principal: remotePrincipal, policy: Stage5Fixtures.privateCloudDirect, grant: remoteWorkGrant, dataDir: tempDir)
+        await #expect(throws: Error.self) {
+            _ = try await provider.rehearse(opId: "antseed.reserve_and_prepare_batch", argumentsJSON: Data("{}".utf8), context: remoteCloudCtx)
         }
 
-        // 3. Tier-2 external op fails closed without approved, non-drifted WorkProposal.
-        let cloudPolicy = Stage5Fixtures.privateCloudDirect
-        let workGrant = AgentGrant(principalId: principal.principalId, scopes: [.operateWorkService, .reserveDevice])
-        let cloudCtx = CapabilityContext(principal: principal, policy: cloudPolicy, grant: workGrant, dataDir: tempDir)
-        var batchProp = try await provider.rehearse(opId: "antseed.reserve_and_prepare_batch", argumentsJSON: Data("{\"n\":1}".utf8), context: cloudCtx)
-        let durableJob = DurableJob(principalId: principal.principalId, opId: "antseed.reserve_and_prepare_batch", state: .running)
+        // grant.requireTor == true blocks clearnet externalAllowed ops and requires torRunning for market_search.
+        var torGrant = AgentGrant(principalId: principal.principalId, scopes: [.readProjects, .operateWorkService, .reserveDevice])
+        torGrant.requireTor = true
+        let torGrantDirectCtx = CapabilityContext(principal: principal, policy: Stage5Fixtures.privateCloudDirect, grant: torGrant, dataDir: tempDir)
+        await #expect(throws: AntseedPostureBlock.torUnsupportedForExternalAntseedCLI) {
+            _ = try await provider.rehearse(opId: "antseed.reserve_and_prepare_batch", argumentsJSON: Data("{}".utf8), context: torGrantDirectCtx)
+        }
+        await #expect(throws: AntseedPostureBlock.torRequiredNotRunning) {
+            _ = try await provider.rehearse(opId: "antseed.market_search", argumentsJSON: Data("{}".utf8), context: torGrantDirectCtx)
+        }
+
+        // Grant bounds: allowedOperations, remainingUses == 0, usedSteps >= maxSteps, and projectId mismatch all fail closed.
+        var restrictedOpsGrant = AgentGrant(principalId: principal.principalId, scopes: [.readProjects])
+        restrictedOpsGrant.allowedOperations = ["antseed.job_status"]
         await #expect(throws: Error.self) {
-            _ = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: Data("{}".utf8), context: cloudCtx)
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: CapabilityContext(principal: principal, policy: Stage5Fixtures.privateCloudDirect, grant: restrictedOpsGrant, dataDir: tempDir))
+        }
+        var zeroUsesGrant = AgentGrant(principalId: principal.principalId, scopes: [.readProjects])
+        zeroUsesGrant.remainingUses = 0
+        await #expect(throws: Error.self) {
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: CapabilityContext(principal: principal, policy: Stage5Fixtures.privateCloudDirect, grant: zeroUsesGrant, dataDir: tempDir))
+        }
+        var maxedStepsGrant = AgentGrant(principalId: principal.principalId, scopes: [.readProjects])
+        maxedStepsGrant.maxSteps = 4
+        maxedStepsGrant.usedSteps = 4
+        await #expect(throws: Error.self) {
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: CapabilityContext(principal: principal, policy: Stage5Fixtures.privateCloudDirect, grant: maxedStepsGrant, dataDir: tempDir))
+        }
+        let packA = ProjectContextPack(name: "Project A")
+        var packB = ProjectContextPack(name: "Project B")
+        packB.packSha256 = "sha256:pack-b-v1"
+        let projectBoundGrant = AgentGrant(principalId: principal.principalId, projectId: packA.projectId, scopes: [.readProjects])
+        await #expect(throws: Error.self) {
+            _ = try await provider.rehearse(opId: "antseed.health", argumentsJSON: Data("{}".utf8), context: CapabilityContext(principal: principal, policy: Stage5Fixtures.privateCloudDirect, grant: projectBoundGrant, projectPack: packB, dataDir: tempDir))
+        }
+
+        // 3. Tier-2 external op requires exact matching argumentsJSON, approved status, live packSha256, and matching principal/project.
+        let cloudPolicy = Stage5Fixtures.privateCloudDirect
+        let workGrant = AgentGrant(principalId: principal.principalId, projectId: packB.projectId, scopes: [.operateWorkService, .reserveDevice])
+        let cloudCtx = CapabilityContext(principal: principal, policy: cloudPolicy, grant: workGrant, projectPack: packB, dataDir: tempDir)
+        let argsOK = Data("{\"n\":1}".utf8)
+        let argsTampered = Data("{\"n\":999}".utf8)
+        var batchProp = try await provider.rehearse(opId: "antseed.reserve_and_prepare_batch", argumentsJSON: argsOK, context: cloudCtx)
+        let durableJob = DurableJob(principalId: principal.principalId, projectId: packB.projectId, opId: "antseed.reserve_and_prepare_batch", state: .running)
+
+        // Unapproved proposal rejected.
+        await #expect(throws: Error.self) {
+            _ = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: argsOK, context: cloudCtx)
         }
         batchProp.status = .approved
-        let result = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: Data("{}".utf8), context: cloudCtx)
+
+        // Tampered argumentsJSON bait-and-switch rejected.
+        await #expect(throws: Error.self) {
+            _ = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: argsTampered, context: cloudCtx)
+        }
+        // Drifted ProjectContextPack packSha256 rejected (no tautology).
+        var driftedPack = packB
+        driftedPack.packSha256 = "sha256:pack-b-v2-mutated"
+        let driftedCtx = CapabilityContext(principal: principal, policy: cloudPolicy, grant: workGrant, projectPack: driftedPack, dataDir: tempDir)
+        await #expect(throws: Error.self) {
+            _ = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: argsOK, context: driftedCtx)
+        }
+        // Cross-principal replay rejected.
+        let otherGrant = AgentGrant(principalId: otherPrincipal.principalId, projectId: packB.projectId, scopes: [.operateWorkService, .reserveDevice])
+        let otherCtx = CapabilityContext(principal: otherPrincipal, policy: cloudPolicy, grant: otherGrant, projectPack: packB, dataDir: tempDir)
+        let otherJob = DurableJob(principalId: otherPrincipal.principalId, projectId: packB.projectId, opId: "antseed.reserve_and_prepare_batch", state: .running)
+        await #expect(throws: Error.self) {
+            _ = try await provider.execute(job: otherJob, proposal: batchProp, argumentsJSON: argsOK, context: otherCtx)
+        }
+
+        // Exact matching approved proposal succeeds.
+        let result = try await provider.execute(job: durableJob, proposal: batchProp, argumentsJSON: argsOK, context: cloudCtx)
         #expect(result.job.jobId == durableJob.jobId)
     }
 }
@@ -611,9 +708,63 @@ struct AntseedSleepRestartReconciliationTests {
         #expect(recovered.yieldLease?.state == .resumeBlocked)
         #expect(recovered.yieldLease?.blockedReasons == [.appRestartedRequiresOwnerReview])
 
+        // Releasing after crash MUST NOT auto-start serving.
         let resume = recovered.releaseBuildReservation(input: Stage5Fixtures.makeHealthyResumeInput(posture: livePolicy))
         #expect(resume.shouldResumeServing == false)
         #expect(resume.blockedReasons.contains(.appRestartedRequiresOwnerReview))
+    }
+
+    @Test("Watchdog P2s: graceful quit marks open items ambiguous, unconfirmed drain / unowned serving blocks resume, and recordItemSuccess checks settle & failover status")
+    func watchdogP2RegressionsHold() throws {
+        // 1. handleGracefulQuit marks open pending items as .ambiguous.
+        var quitJob = Stage5Fixtures.makeJob(itemCount: 2)
+        let prop = Stage5Fixtures.makeProposal()
+        _ = quitJob.completePreFlight(posture: Stage5Fixtures.privateCloudDirect, disclosureClean: true, proposal: prop, needsHumanApproval: false)
+        _ = try quitJob.reserveAttempt(itemIndex: 0, attemptIndex: 0, recipient: Stage5Fixtures.peerA, posture: Stage5Fixtures.privateCloudDirect, maxMicroUSD: 20_000).get()
+        quitJob.handleGracefulQuit()
+        #expect(quitJob.items[0].status == .ambiguous)
+        #expect(quitJob.items[1].status == .pending)
+
+        // 2. recordItemSuccess rejects invalid reservationID without marking item completed,
+        //    and classifies failover retry success as .settledRetryOrFailover.
+        var settleJob = Stage5Fixtures.makeJob(itemCount: 1)
+        _ = settleJob.completePreFlight(posture: Stage5Fixtures.privateCloudDirect, disclosureClean: true, proposal: prop, needsHumanApproval: false)
+        let unknownID = UUID()
+        let badSettle = settleJob.recordItemSuccess(
+            itemIndex: 0, reservationID: unknownID, recipient: Stage5Fixtures.peerA,
+            outputText: "Should not apply", actualMicroUSD: 5_000, costSource: .reported
+        )
+        #expect(costFailure(badSettle) == .reservationNotFound(unknownID))
+        #expect(settleJob.items[0].status == .pending)
+
+        let failoverRes = try settleJob.reserveAttempt(itemIndex: 0, attemptIndex: 1, recipient: Stage5Fixtures.peerB, posture: Stage5Fixtures.privateCloudDirect, maxMicroUSD: 20_000).get()
+        try settleJob.recordItemSuccess(
+            itemIndex: 0, reservationID: failoverRes, recipient: Stage5Fixtures.peerB,
+            outputText: "Recovered on failover", actualMicroUSD: 15_000, costSource: .reported
+        ).get()
+        #expect(settleJob.items[0].status == .completed)
+        #expect(settleJob.costTracker.summary().observedRetryFailoverMicroUSD == 15_000)
+        #expect(settleJob.costTracker.summary().observedPrimaryMicroUSD == 0)
+
+        // 3. evaluateConditionalResume blocks when still .drainingStop OR !wasRunningByOwner.
+        var drainingJob = Stage5Fixtures.makeJob(itemCount: 1)
+        drainingJob.beginYieldingServing(snapshot: Stage5Fixtures.preYieldSnapshot)
+        let drainingOut = drainingJob.releaseBuildReservation(input: Stage5Fixtures.makeHealthyResumeInput())
+        #expect(!drainingOut.shouldResumeServing)
+        #expect(drainingOut.blockedReasons.contains(.servingProcessConflict))
+
+        let unownedSnap = AntseedPreYieldSnapshot(
+            servingKind: .colony,
+            targetConfigDigest: "colony-plan-digest-v1",
+            preYieldPostureHash: Stage5Fixtures.privateCloudDirect.postureHash,
+            wasRunningByOwner: false
+        )
+        var unownedJob = Stage5Fixtures.makeJob(itemCount: 1)
+        unownedJob.beginYieldingServing(snapshot: unownedSnap)
+        unownedJob.confirmServingYielded()
+        let unownedOut = unownedJob.releaseBuildReservation(input: Stage5Fixtures.makeHealthyResumeInput())
+        #expect(!unownedOut.shouldResumeServing)
+        #expect(unownedOut.blockedReasons.contains(.servingNotOwnedBeforeYield))
     }
 }
 
@@ -639,7 +790,7 @@ struct AntseedObservedCostAccountingTests {
         )
         #expect(dup == .failure(.duplicateInFlight(idempotencyKey: "job:0:0")))
         try tracker.settle(reservationID: r1, actualMicroUSD: 12_000, feeMicroUSD: 500, costSource: .reported, isPrimarySuccess: true).get()
-        #expect(tracker.settle(reservationID: r1, actualMicroUSD: 12_000, costSource: .reported, isPrimarySuccess: true) == .failure(.reservationAlreadyFinalized(r1)))
+        #expect(costFailure(tracker.settle(reservationID: r1, actualMicroUSD: 12_000, costSource: .reported, isPrimarySuccess: true)) == .reservationAlreadyFinalized(r1))
 
         let r2 = try tracker.reserve(
             idempotencyKey: "job:1:0", itemIndex: 1, attemptIndex: 0, isFailover: false,
@@ -726,8 +877,8 @@ struct AntseedObservedCostAccountingTests {
         #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
 
         for finalizedID in [rPrimary, rRetry, rReleased] {
-            #expect(tracker.releaseNoCharge(reservationID: finalizedID, reason: "Late release") == .failure(.reservationAlreadyFinalized(finalizedID)))
-            #expect(tracker.markAmbiguous(reservationID: finalizedID, reason: "Late sleep") == .failure(.reservationAlreadyFinalized(finalizedID)))
+            #expect(costFailure(tracker.releaseNoCharge(reservationID: finalizedID, reason: "Late release")) == .reservationAlreadyFinalized(finalizedID))
+            #expect(costFailure(tracker.markAmbiguous(reservationID: finalizedID, reason: "Late sleep")) == .reservationAlreadyFinalized(finalizedID))
         }
         #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
         #expect(tracker.summary().observedEndToEndMicroUSD == 27_750)
@@ -745,10 +896,10 @@ struct AntseedObservedCostAccountingTests {
             recipient: Stage5Fixtures.peerA, transport: .directClearnetExternalCLI, maxMicroUSD: 10_000
         ).get()
         try tracker.markAmbiguous(reservationID: rAmb, reason: "Mac sleep").get()
-        #expect(tracker.markAmbiguous(reservationID: rAmb, reason: "Duplicate sleep") == .failure(.reservationAlreadyFinalized(rAmb)))
+        #expect(costFailure(tracker.markAmbiguous(reservationID: rAmb, reason: "Duplicate sleep")) == .reservationAlreadyFinalized(rAmb))
         #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining - 10_000)
         try tracker.releaseNoCharge(reservationID: rAmb, reason: "Gateway confirmed uncharged on wake").get()
         #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
-        #expect(tracker.releaseNoCharge(reservationID: rAmb, reason: "Duplicate release") == .failure(.reservationAlreadyFinalized(rAmb)))
+        #expect(costFailure(tracker.releaseNoCharge(reservationID: rAmb, reason: "Duplicate release")) == .reservationAlreadyFinalized(rAmb))
     }
 }
