@@ -391,9 +391,11 @@ struct AgentHomeView: View {
                         if settings.doorPaused { StatusPill("Apps paused", .blocked) }
                     }
                     if let hash = store.livePolicy?.postureHash, !hash.isEmpty {
-                        Text(verbatim: "Posture digest: \(String(hash.prefix(24)))…")
+                        let shown = hash.count > 26 ? "\(hash.prefix(15))…\(hash.suffix(8))" : hash
+                        Text(verbatim: "Posture digest: \(shown)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
+                            .help(hash)
                     }
                     Text("Hard-blocked for every agent: modify security posture, private financial info, and external publication.")
                         .font(.caption)
@@ -491,8 +493,9 @@ struct AgentHomeView: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             if prop.redactedTermCount > 0 {
-                                Text(verbatim: "\(prop.redactedTermCount) private project term mention(s) flagged for review")
-                                    .font(.caption2)
+                                let n = prop.redactedTermCount
+                                Text(verbatim: "\(n.formatted()) private project term \(n == 1 ? "mention" : "mentions") flagged for review")
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.orange)
                             }
                         }
@@ -510,12 +513,19 @@ struct AgentHomeView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                if displayedProposals.count > 30 {
+                    Text("Showing 30 of \(displayedProposals.count.formatted()) proposals.")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
         } header: {
             HStack(spacing: 8) {
                 Text("Proposals Inbox")
                 if totalPendingCount > 0 {
-                    StatusPill("\(totalPendingCount)", .attention)
+                    StatusPill(totalPendingCount.formatted(), .attention)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
                 Spacer()
                 if totalRecordedCount > totalPendingCount {
@@ -584,20 +594,35 @@ struct AgentHomeView: View {
                             Divider()
                             VStack(alignment: .leading, spacing: 5) {
                                 ForEach(pack.handoffArtifacts.prefix(5)) { art in
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.secondary)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(verbatim: art.title).font(.caption.weight(.medium)).lineLimit(1)
-                                            Text(verbatim: "\(art.fileName) · \(art.createdByPrincipal) · sha256:\(String(art.sha256.prefix(12)))…")
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.tertiary)
+                                    AdaptiveSplitRow(trailingWrap: .trailing) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(verbatim: art.title)
+                                                    .font(.caption.weight(.medium))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                    .tip(art.title)
+                                                Text(verbatim: "\(art.fileName) · \(art.createdByPrincipal) · sha256:\(String(art.sha256.prefix(8)))…\(String(art.sha256.suffix(4)))")
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.tertiary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                    .tip("\(art.fileName) · sha256:\(art.sha256)")
+                                            }
                                         }
-                                        Spacer()
+                                    } trailing: {
                                         Button("Verify & Read") {
                                             Task { await openVerifiedHandoff(projectId: pack.projectId, artifactId: art.artifactId) }
                                         }
                                         .controlSize(.mini)
+                                        .fixedSize()
                                     }
+                                }
+                                if pack.handoffArtifacts.count > 5 {
+                                    Text("Showing 5 of \(pack.handoffArtifacts.count.formatted()) handoffs.")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
                                 }
                             }
                         }
@@ -651,18 +676,35 @@ struct AgentHomeView: View {
                         }
                     }
                 }
+                if store.jobs.count > 10 {
+                    Text("Showing 10 of \(store.jobs.count.formatted()) jobs.")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
                 if !store.receipts.isEmpty {
                     ForEach(store.receipts.prefix(10)) { entry in
                         HStack(spacing: 8) {
                             StatusPill(entry.verified ? "Ed25519 verified" : "Invalid signature", entry.verified ? .ready : .blocked, symbol: entry.verified ? "checkmark.seal" : "xmark.seal")
+                                .fixedSize()
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(verbatim: entry.receipt.payload.opId).font(.caption.weight(.medium).monospaced())
-                                Text(verbatim: "Epoch #\(entry.receipt.payload.policyEpoch) · key \(String(entry.receipt.signerKeyId.prefix(12)))… · \(entry.receipt.payload.recordedAt.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption2)
+                                Text(verbatim: entry.receipt.payload.opId).font(.caption.weight(.medium).monospaced()).lineLimit(1).truncationMode(.middle)
+                                let keyShort = entry.receipt.signerKeyId.count > 16
+                                    ? "\(entry.receipt.signerKeyId.prefix(8))…\(entry.receipt.signerKeyId.suffix(6))"
+                                    : entry.receipt.signerKeyId
+                                Text(verbatim: "Epoch #\(entry.receipt.payload.policyEpoch) · key \(keyShort) · \(entry.receipt.payload.recordedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(entry.receipt.signerKeyId)
                             }
                             Spacer()
                         }
+                    }
+                    if store.receipts.count > 10 {
+                        Text("Showing 10 of \(store.receipts.count.formatted()) receipts.")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
                     }
                 }
             }
@@ -844,7 +886,10 @@ private struct ProposalReviewSheet: View {
                         StatusPill("SHA-256 verified", .ready, symbol: "checkmark.seal")
                         StatusPill("0 secrets", .ready)
                         if proposal.redactedTermCount > 0 {
-                            StatusPill("\(proposal.redactedTermCount) private term hit(s)", .attention)
+                            let hits = proposal.redactedTermCount
+                            StatusPill("\(hits.formatted()) private term \(hits == 1 ? "hit" : "hits")", .attention)
+                                .monospacedDigit()
+                                .fixedSize()
                         }
                         Spacer()
                         Text(verbatim: "By \(preview.proposer.label)").font(.caption2).foregroundStyle(.secondary)

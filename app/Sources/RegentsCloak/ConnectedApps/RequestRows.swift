@@ -46,7 +46,7 @@ struct RequestRow: View {
                 if !details.isEmpty { Text(details.map { "\u{2068}\($0)\u{2069}" }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 6)
-            VStack(alignment: .trailing, spacing: 2) { stage; Text(when) }.font(.callout).foregroundStyle(.secondary).fixedSize()
+            VStack(alignment: .trailing, spacing: 2) { stage; Text(when).monospacedDigit() }.font(.callout).foregroundStyle(.secondary).fixedSize()
             if open != nil { Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption.weight(.semibold)).foregroundStyle(.tertiary).accessibilityHidden(true) }
         }
     }
@@ -76,7 +76,9 @@ struct RequestRow: View {
         if let shielded = request.shielded, shielded > 0 { items.append(CloudRequestInspector.replacementSummary(count: shielded)) }
         if request.restoredPlaceholderCount > 0 { items.append("Names restored") }
         if let cached = request.cachedPromptTokens, cached > 0 {
-            let k = cached >= 1_000 ? String(format: "%.1fk", Double(cached) / 1000.0) : "\(cached)"
+            let k = cached >= 1_000
+                ? "\((Double(cached) / 1000.0).formatted(.number.precision(.fractionLength(1))))k"
+                : cached.formatted()
             items.append(request.cacheHitPercent.map { "Cache hit \($0)% (\(k) tok)" } ?? "\(k) cached tok")
         }
         if request.leanTokensSaved > 0 { items.append("Lean saved ~\(request.leanTokensSaved.formatted()) tok") }

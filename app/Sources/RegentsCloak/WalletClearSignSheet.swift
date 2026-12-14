@@ -17,6 +17,7 @@ struct WalletClearSignSheet: View {
     @State private var allowMainnet = false
     @State private var riskAcknowledged = false
     @State private var showDetails = false
+    @State private var showAllRisks = false
     @State private var usbDevices: [HardwareDeviceInfo] = []
     @State private var working = false
     @State private var errorMessage: String?
@@ -213,12 +214,20 @@ struct WalletClearSignSheet: View {
                                 tone: .attention
                             )
                         } else {
-                            ForEach(preview.risks) { flag in
+                            let shownRisks = showAllRisks ? preview.risks : Array(preview.risks.prefix(3))
+                            ForEach(shownRisks) { flag in
                                 InlineNoticeBanner(
                                     flag.detail,
                                     title: flag.title,
                                     tone: flag.severity >= .critical ? .blocked : .attention
                                 )
+                            }
+                            if preview.risks.count > 3 {
+                                Button(showAllRisks ? "Show fewer warnings" : "Show all \(preview.risks.count.formatted()) warnings") {
+                                    showAllRisks.toggle()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
                             }
                         }
                         if needsRiskAck {
@@ -246,7 +255,7 @@ struct WalletClearSignSheet: View {
                                 Text(
                                     usbDevices.isEmpty
                                         ? "No USB Ledger or Trezor connected."
-                                        : "\(usbDevices.count) USB device(s) detected."
+                                        : (usbDevices.count == 1 ? "1 USB device detected." : "\(usbDevices.count.formatted()) USB devices detected.")
                                 )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

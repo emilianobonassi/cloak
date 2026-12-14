@@ -147,6 +147,7 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
             if case .speakingWithModel = self.phase { return }
             self.supertonic = nil
             self.supertonicIdleTask = nil
+            _ = Launch.supervisor.releaseAuxiliary(kind: "supertonicVoice")
         }
     }
 
@@ -304,11 +305,30 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                         if isCurrentPlayback(playback) { transition(to: .error("The downloaded voice files changed. Download Supertonic 3 again in Settings → General → Voice.", settingsPane: nil)) }
                         return
                     }
+                    switch Launch.supervisor.tryAcquireAuxiliary(
+                        kind: "supertonicVoice",
+                        estimatedBytes: 240_000_000,
+                        priority: "explicitCompute"
+                    ) {
+                    case .acquired:
+                        break
+                    case .denied(let reason):
+                        if isCurrentPlayback(playback) { transition(to: .error("Insufficient unified memory for Supertonic 3: \(reason)", settingsPane: nil)) }
+                        return
+                    case .unavailable(let reason):
+                        if isCurrentPlayback(playback) { transition(to: .error("Memory coordinator unavailable for Supertonic 3: \(reason)", settingsPane: nil)) }
+                        return
+                    }
                     try Task.checkCancellation(); ModelHub.offlineMode = true
-                    let model = Supertonic3Manager(directory: directory, computeUnits: .cpuAndNeuralEngine, vectorEstimator: .aneBucketed(.int4))
-                    try await model.initialize(); try Task.checkCancellation()
-                    let style = try Supertonic3VoiceStyle.load(from: directory.appending(path: "supertonic-3/voice_styles/F1.json"))
-                    voice = (model, style); supertonic = voice
+                    do {
+                        let model = Supertonic3Manager(directory: directory, computeUnits: .cpuAndNeuralEngine, vectorEstimator: .aneBucketed(.int4))
+                        try await model.initialize(); try Task.checkCancellation()
+                        let style = try Supertonic3VoiceStyle.load(from: directory.appending(path: "supertonic-3/voice_styles/F1.json"))
+                        voice = (model, style); supertonic = voice
+                    } catch {
+                        _ = Launch.supervisor.releaseAuxiliary(kind: "supertonicVoice")
+                        throw error
+                    }
                 }
                 let (samples, _) = try await voice.model.synthesize(text: text, language: "en", style: voice.style, speed: 1.5)
                 try Task.checkCancellation(); guard isCurrentPlayback(playback) else { return }
