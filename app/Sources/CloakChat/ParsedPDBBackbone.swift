@@ -388,3 +388,39 @@ public struct ParsedPDBBackbone: Sendable, Equatable {
         return (pts, kinds)
     }
 }
+
+/// Pure helpers for privacy-first notebook launch defaults and strict loopback URL validation.
+public enum NotebookLaunchDefaults {
+    public static func defaultMode(
+        trustState: String,
+        runtimeKind: String,
+        dependencies: [String]
+    ) -> (trust: String, runtime: String) {
+        if trustState != "sourceOnly" {
+            return (trustState, runtimeKind)
+        }
+        let needsAppleSiliconLocal = dependencies.contains { dep in
+            let low = dep.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "mlx" || low.hasPrefix("mlx") || low.hasPrefix("bioemu")
+        }
+        return needsAppleSiliconLocal ? ("localTrusted", "localPython") : ("wasm", "wasm")
+    }
+
+    public static func sanitizedVersion(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ok = !trimmed.isEmpty && trimmed.count <= 24 && trimmed.allSatisfy { $0.isNumber || $0 == "." }
+        return ok ? trimmed : "0.26.1"
+    }
+
+    public static func validatedLoopbackURL(loopbackURL: String, port: UInt16, isRunning: Bool) -> URL? {
+        guard port > 0 else { return nil }
+        let candidate = isRunning ? URL(string: loopbackURL) : URL(string: "http://127.0.0.1:\(port)")
+        guard let url = candidate,
+              url.scheme == "http",
+              url.host == "127.0.0.1",
+              url.port == Int(port) else {
+            return nil
+        }
+        return url
+    }
+}

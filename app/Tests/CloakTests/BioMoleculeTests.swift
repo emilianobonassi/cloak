@@ -369,4 +369,34 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(truncated.count == 8)
         #expect(truncated.last?.kind == .truncated)
     }
+
+    @Test("NotebookLaunchDefaults selects privacy-first WASM default, Apple Silicon for MLX, and pins loopback URLs")
+    func notebookLaunchDefaultsAndLoopbackValidation() {
+        let standard = NotebookLaunchDefaults.defaultMode(trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["polars"])
+        #expect(standard.trust == "wasm" && standard.runtime == "wasm")
+
+        let mlx = NotebookLaunchDefaults.defaultMode(trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["mlx"])
+        #expect(mlx.trust == "localTrusted" && mlx.runtime == "localPython")
+
+        let explicitSealed = NotebookLaunchDefaults.defaultMode(trustState: "sealed", runtimeKind: "sealedVm", dependencies: [])
+        #expect(explicitSealed.trust == "sealed" && explicitSealed.runtime == "sealedVm")
+
+        #expect(NotebookLaunchDefaults.sanitizedVersion("0.26.1") == "0.26.1")
+        #expect(NotebookLaunchDefaults.sanitizedVersion("0.26.1; rm -rf /") == "0.26.1")
+
+        let okRunning = NotebookLaunchDefaults.validatedLoopbackURL(
+            loopbackURL: "http://127.0.0.1:51705/?access_token=abc", port: 51705, isRunning: true
+        )
+        #expect(okRunning?.absoluteString == "http://127.0.0.1:51705/?access_token=abc")
+
+        let okIdle = NotebookLaunchDefaults.validatedLoopbackURL(
+            loopbackURL: "http://127.0.0.1:51705/?access_token=abc", port: 51705, isRunning: false
+        )
+        #expect(okIdle?.absoluteString == "http://127.0.0.1:51705")
+
+        // Rejects non-loopback host, port mismatch, and non-http scheme.
+        #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "https://evil.example:51705/", port: 51705, isRunning: true) == nil)
+        #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "http://127.0.0.1:9999/", port: 51705, isRunning: true) == nil)
+        #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "file:///etc/passwd", port: 51705, isRunning: true) == nil)
+    }
 }

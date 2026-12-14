@@ -253,7 +253,7 @@ struct SettingsView: View {
                 if !trimmedQuery.isEmpty { settingsSearchResults(query: trimmedQuery).settingsPaneStyle() }
                 else { AppKitPaneDeck(selection: selection.generalTab) { AnyView(generalTabContent($0)) } }
             }
-            .cloakThemeSurface(settings).navigationTitle(trimmedQuery.isEmpty ? selection.generalTab.title : "Search Settings")
+            .cloakThemeSurface(settings).textSelection(.enabled).navigationTitle(trimmedQuery.isEmpty ? selection.generalTab.title : "Search Settings")
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     HStack(spacing: 0) {

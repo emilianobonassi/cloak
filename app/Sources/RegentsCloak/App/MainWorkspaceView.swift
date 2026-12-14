@@ -289,6 +289,7 @@ struct MainWorkspaceView: View {
             .onChange(of: narrowCollapse) { _, isNarrow in if !isNarrow { railPeekOpen = false } }
         }
         .cloakThemeSurface(settings)
+        .textSelection(.enabled)
         .onChange(of: settings.hiddenSpheres) { _, _ in
             if !settings.isSphereVisible(.privateFunds) {
                 PrivateFundsLifecycle.shared.deactivateAll(reason: .sphereHidden) { selection.privateRail = .defaultRail }
@@ -297,11 +298,14 @@ struct MainWorkspaceView: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading).buttonStyle(.cloakPush)
         .sheet(item: $selection.activeSheet) { sheet in
-            switch sheet {
-            case .agents(let id): RegentsAgentsPanel(settings: settings, selection: selection, initialID: id)
-            case .credits: CreditsView(onClose: { selection.activeSheet = nil }).frame(minWidth: 520, minHeight: 460)
-            case .trustProofs: TrustProofsSheet(supervisor: supervisor, near: near, door: door, payer: chat.payer, settings: settings, chatReceipts: { AppDelegate.current?.chatSentCloudReceipts ?? [] }, onClose: { selection.activeSheet = nil }).frame(minWidth: 640, minHeight: 500)
+            Group {
+                switch sheet {
+                case .agents(let id): RegentsAgentsPanel(settings: settings, selection: selection, initialID: id)
+                case .credits: CreditsView(onClose: { selection.activeSheet = nil }).frame(minWidth: 520, minHeight: 460)
+                case .trustProofs: TrustProofsSheet(supervisor: supervisor, near: near, door: door, payer: chat.payer, settings: settings, chatReceipts: { AppDelegate.current?.chatSentCloudReceipts ?? [] }, onClose: { selection.activeSheet = nil }).frame(minWidth: 640, minHeight: 500)
+                }
             }
+            .textSelection(.enabled)
         }
         .bugReportCornerButton()
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV

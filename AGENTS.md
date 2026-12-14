@@ -52,6 +52,7 @@ Run every applicable gate before pushing to `main`:
 
 ## Core Engineering & Honesty Rules
 
+- **Human-first simplicity & selectable text (all apps and routes):** Cloak is built for non-technical humans and their personal agents. Keep technical details in MCP/agent tool descriptions, tooltips, or Settings — never as scary jargon on primary screens. Present one clear primary action with privacy-first defaults (for example, a single `Run` button instead of multi-mode walls), trust built-in Regents Labs templates instead of labeling them `Untrusted` / `Source Only`, prefer working controls (clickable links, 1-click install, 1-click copy) over instructional text, minimize colorful badge clutter, and keep all text across the app selectable (`.textSelection(.enabled)`).
 - **4-state honesty (`spec A19`):** Keep **implemented != released != active != enforced** strictly distinct in code, UI copy, docs, and status output. Never write "protected", "private", "audited", or "equivalent" beyond what verified gates establish.
 - **macOS-first design & shipping order (standing rule):**
   - Design, implement, verify, and ship every new feature, helper integration, or UI workflow to a **stable macOS build first** without blocking macOS delivery on simultaneous Windows/Linux feature ports.

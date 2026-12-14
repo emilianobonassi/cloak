@@ -8,6 +8,8 @@ struct NotebookLibraryView: View {
     @Bindable var selection: LocalWorkspaceView.Selection
     @State private var store: NotebookStore
     @State private var showAllWarnings = false
+    @State private var copiedInstallCommand = false
+    @State private var copiedLocalAddress = false
     @State private var confirmExternalURL: URL?
 
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
@@ -37,8 +39,13 @@ struct NotebookLibraryView: View {
                 inspectorPane(doc).frame(minWidth: 260, idealWidth: 300, maxWidth: 340)
             }
         }
+        .textSelection(.enabled)
         .task(id: selection.selectedNotebookID) { await store.loadSnapshot(selecting: selection.selectedNotebookID) }
-        .onChange(of: store.selectedNotebookID) { _, _ in showAllWarnings = false }
+        .onChange(of: store.selectedNotebookID) { _, _ in
+            showAllWarnings = false
+            copiedInstallCommand = false
+            copiedLocalAddress = false
+        }
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
         .onDisappear { store.stopActiveSession() }
@@ -49,11 +56,7 @@ struct NotebookLibraryView: View {
         @Bindable var store = store
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Notebooks").font(.headline).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    StatusPill("marimo \(activeSnapshot?.pinnedMarimoVersion ?? "0.26.1")", .off)
-                }
+                Text("Notebooks").font(.headline).accessibilityAddTraits(.isHeader)
                 HStack(spacing: 6) {
                     TextField("New notebook title…", text: $store.newNotebookTitle)
                         .textFieldStyle(.roundedBorder)
@@ -63,24 +66,28 @@ struct NotebookLibraryView: View {
                         .accessibilityIdentifier("cloak.notebooks.createButton")
                 }
                 Button { Task { await store.importIpynbFromPanel() } } label: {
-                    Label("Import .ipynb (Source Only)…", systemImage: "square.and.arrow.down")
+                    Label("Import .ipynb…", systemImage: "square.and.arrow.down")
                 }.buttonStyle(.cloakPush).controlSize(.small)
             }.padding(12)
             Divider()
             List(activeSnapshot?.notebooks ?? [], selection: $store.selectedNotebookID) { doc in
                 let displayTitle = ScienceUI.nonEmpty(doc.title, "Untitled Notebook")
-                VStack(alignment: .leading, spacing: 4) {
+                let isRunning = store.activeEditorURL != nil && store.activeLaunchSpec?.documentId == doc.documentId
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(verbatim: displayTitle).font(.callout.weight(.medium))
                             .lineLimit(1).truncationMode(.tail).help(displayTitle)
                             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        StatusPill(doc.provenance.origin, .off)
+                        if isRunning {
+                            Circle().fill(Color.green).frame(width: 6, height: 6)
+                                .accessibilityLabel("Running")
+                        }
                     }
-                    HStack(spacing: 6) {
-                        StatusPill(trustShortLabel(doc.trustState), doc.trustState == "sourceOnly" ? .attention : .ready)
-                        Text(verbatim: "rev \(doc.localDocumentRevision.formatted()) · \(ScienceUI.plural(doc.cells.count, "cell", "cells"))")
-                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                    }
+                    let meta = doc.provenance.origin == "import"
+                        ? "Imported · \(ScienceUI.plural(doc.cells.count, "cell", "cells"))"
+                        : ScienceUI.plural(doc.cells.count, "cell", "cells")
+                    Text(verbatim: meta)
+                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                 }.padding(.vertical, 2).tag(doc.documentId)
             }.listStyle(.sidebar)
         }
@@ -94,16 +101,36 @@ struct NotebookLibraryView: View {
                 Divider()
                 if let err = store.errorText { InlineNoticeBanner(err, tone: .blocked).padding(.horizontal, 12).padding(.top, 8) }
                 if let note = store.noticeText { InlineNoticeBanner(note, tone: .working).padding(.horizontal, 12).padding(.top, 8) }
-                if doc.trustState == "sourceOnly" { trustBanner(doc) }
+                if doc.provenance.origin == "import" && doc.trustState == "sourceOnly" {
+                    InlineNoticeBanner(
+                        "Imported from outside Cloak. Review the cells below before clicking Run.",
+                        tone: .attention,
+                        symbol: "doc.text.magnifyingglass"
+                    )
+                    .padding(.horizontal, 12).padding(.top, 8)
+                    .accessibilityIdentifier("cloak.notebooks.importReviewNotice")
+                }
                 if doc.dirtyTransientOutputsLost {
                     InlineNoticeBanner(
-                        "Crash recovery restored durable .py source (sha256 \(doc.sourceSha256.prefix(12))…). Transient Python kernel outputs were lost.",
+                        "Recovered your saved notebook file after an unexpected stop. Click Run to refresh outputs.",
                         tone: .attention
                     ).padding(.horizontal, 12).padding(.top, 6)
                 }
                 if !doc.conversionWarnings.isEmpty { warningsBox(doc.conversionWarnings) }
+                if let setupSpec = store.runtimeSetupSpec, setupSpec.documentId == doc.documentId {
+                    localRuntimeActionCard(spec: setupSpec, docID: doc.documentId)
+                        .padding(.horizontal, 12).padding(.top, 8)
+                } else if case .installed(let ver) = store.runtimeInstallState {
+                    InlineNoticeBanner(
+                        "Notebook Runtime installed (marimo \(ver)).",
+                        tone: .ready,
+                        onDismiss: { store.runtimeInstallState = .idle }
+                    ).padding(.horizontal, 12).padding(.top, 8)
+                }
                 let pendingDiffs = doc.proposedEdits.filter { !$0.committed }
                 if let url = store.activeEditorURL, let spec = store.activeLaunchSpec, spec.documentId == doc.documentId {
+                    runningLocalBar(spec: spec)
+                    Divider()
                     if !pendingDiffs.isEmpty {
                         ScrollView {
                             VStack(spacing: 8) {
@@ -130,13 +157,154 @@ struct NotebookLibraryView: View {
             }
         } else {
             ContentUnavailableView {
-                Label("First-Class marimo Notebooks", systemImage: "doc.text.magnifyingglass")
+                Label("Private Notebooks", systemImage: "doc.text.magnifyingglass")
             } description: {
-                Text("Create a local-first .py notebook or import a .ipynb file. Execution defaults to Source Only with network Off and zero wallet exposure.")
+                Text("Create a private notebook or import a .ipynb file. Everything runs locally on your Mac with internet off by default.")
             } actions: {
                 Button("Create Notebook") { Task { await store.createNotebook() } }.buttonStyle(.cloakProminent)
             }
         }
+    }
+
+    private func runningLocalBar(spec: MarimoLaunchSpecDTO) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(Color.green).frame(width: 7, height: 7).accessibilityHidden(true)
+            Button {
+                store.openLoopbackInBrowser(spec: spec)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: "View notebook running locally at 127.0.0.1:\(spec.port)")
+                    Image(systemName: "arrow.up.forward.square").font(.caption2)
+                }
+                .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.link)
+            .help("Open this notebook in your default browser on 127.0.0.1:\(spec.port)")
+
+            Spacer()
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("http://127.0.0.1:\(spec.port)", forType: .string)
+                copiedLocalAddress = true
+            } label: {
+                Label(copiedLocalAddress ? "Copied" : "Copy Address", systemImage: copiedLocalAddress ? "checkmark" : "doc.on.doc")
+            }
+            .buttonStyle(.cloakPush).controlSize(.mini)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    private func localRuntimeActionCard(spec: MarimoLaunchSpecDTO, docID: String) -> some View {
+        let blockedReason = store.runtimeInstallBlockedReason
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    store.openLoopbackInBrowser(spec: spec)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(verbatim: "View notebook running locally at 127.0.0.1:\(spec.port)")
+                        Image(systemName: "arrow.up.forward.square").font(.caption)
+                    }
+                    .font(.callout.weight(.medium))
+                }
+                .buttonStyle(.link)
+                .help("Open http://127.0.0.1:\(spec.port) in your browser")
+
+                Spacer(minLength: 8)
+                Button {
+                    store.runtimeSetupSpec = nil
+                } label: {
+                    Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            switch store.runtimeInstallState {
+            case .installing(let phase):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: phase).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { store.cancelRuntimeInstall() }
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                }
+            case .failed(let message):
+                Text(verbatim: message)
+                    .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                TMFlowLayout(spacing: 8) {
+                    Button("Retry Install") {
+                        Task { await store.installNotebookRuntime(autoLaunchDocID: docID) }
+                    }
+                    .buttonStyle(.cloakProminent).controlSize(.small)
+                    .disabled(blockedReason != nil)
+                    copyMarimoButton
+                    if blockedReason != nil {
+                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                            .buttonStyle(.cloakPush).controlSize(.small)
+                    }
+                }
+            case .idle, .installed:
+                Text("Install the Notebook Runtime once to open notebooks automatically inside Cloak, or copy the command to install marimo yourself.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let blockedReason {
+                    Text(verbatim: blockedReason)
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                TMFlowLayout(spacing: 8) {
+                    Button("Install Runtime Pack") {
+                        Task { await store.installNotebookRuntime(autoLaunchDocID: docID) }
+                    }
+                    .buttonStyle(.cloakProminent).controlSize(.small)
+                    .disabled(blockedReason != nil)
+                    .accessibilityIdentifier("cloak.notebooks.installRuntimeButton")
+
+                    copyMarimoButton
+
+                    if blockedReason != nil {
+                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                            .buttonStyle(.cloakPush).controlSize(.small)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(verbatim: store.marimoInstallCommand)
+                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Button(store.marimoSourceURL.absoluteString) {
+                    confirmExternalURL = store.marimoSourceURL
+                }
+                .buttonStyle(.link).font(.caption2.monospaced())
+                .lineLimit(1).truncationMode(.tail)
+                .help("Inspect marimo package source on PyPI")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.75))
+        .accessibilityIdentifier("cloak.notebooks.runtimeSetupCard")
+    }
+
+    private var copyMarimoButton: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(store.marimoInstallCommand, forType: .string)
+            copiedInstallCommand = true
+        } label: {
+            Label(
+                copiedInstallCommand ? "Copied Install Command" : "Copy Install Command",
+                systemImage: copiedInstallCommand ? "checkmark" : "doc.on.doc"
+            )
+        }
+        .buttonStyle(.cloakPush).controlSize(.small)
+        .help(store.marimoInstallCommand)
+        .accessibilityIdentifier("cloak.notebooks.copyInstallCommandButton")
     }
 
     private func warningsBox(_ warnings: [String]) -> some View {
@@ -162,46 +330,38 @@ struct NotebookLibraryView: View {
 
     private func documentToolbar(_ doc: NotebookDocumentDTO) -> some View {
         let displayTitle = ScienceUI.nonEmpty(doc.title, "Untitled Notebook")
+        let isRunning = store.activeEditorURL != nil && store.activeLaunchSpec?.documentId == doc.documentId
+        let pendingCount = doc.proposedEdits.filter { !$0.committed }.count
         return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: displayTitle).font(.headline).lineLimit(1).truncationMode(.tail).help(displayTitle)
-                TMFlowLayout(spacing: 6) {
-                    StatusPill("Local · \(doc.networkPolicy.label)", .ready, symbol: "lock.shield")
-                    StatusPill(trustShortLabel(doc.trustState), doc.trustState == "sourceOnly" ? .attention : .working)
-                    let pendingCount = doc.proposedEdits.filter { !$0.committed }.count
+                HStack(spacing: 8) {
+                    Label(
+                        doc.networkPolicy == .off ? "Private · Network Off" : doc.networkPolicy.label,
+                        systemImage: doc.networkPolicy == .off ? "lock.shield" : "network"
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
                     if pendingCount > 0 {
-                        StatusPill(ScienceUI.plural(pendingCount, "Agent Diff", "Agent Diffs"), .working, symbol: "sparkles")
+                        StatusPill(ScienceUI.plural(pendingCount, "Agent Edit", "Agent Edits"), .working, symbol: "sparkles")
                     }
                 }
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 6) {
-                if store.activeEditorURL != nil && store.activeLaunchSpec?.documentId == doc.documentId {
-                    Button("Interrupt / Stop") { Task { await store.interruptActiveRun(docID: doc.documentId) } }
+                if isRunning {
+                    Button("Stop") { Task { await store.interruptActiveRun(docID: doc.documentId) } }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 } else {
-                    Button("Launch Editor") { Task { await store.launchEmbeddedEditor(docID: doc.documentId) } }
+                    Button("Run") { Task { await store.runNotebook(doc) } }
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                        .disabled(doc.trustState == "sourceOnly")
+                        .disabled(store.isBusy || store.runtimeInstallState.isInstalling)
+                        .help("Run privately on this Mac with network off by default. Change runtime mode in Inspector → Runtime.")
+                        .accessibilityIdentifier("cloak.notebooks.runButton")
                 }
                 Button { store.showInspector.toggle() } label: { Image(systemName: "sidebar.right") }
                     .buttonStyle(.cloakPush).controlSize(.small)
                     .accessibilityLabel(store.showInspector ? "Hide Inspector" : "Show Inspector")
             }.fixedSize()
         }.padding(.horizontal, 14).padding(.vertical, 8).background(.bar.opacity(0.65))
-    }
-
-    private func trustBanner(_ doc: NotebookDocumentDTO) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Untrusted · Source Only — zero Python executed. Review source before choosing a runtime.", systemImage: "shield.lefthalf.filled")
-                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            TMFlowLayout(spacing: 6) {
-                Button("Run WASM") { Task { await store.updateTrustAndRuntime(docID: doc.documentId, trust: .wasm, runtime: .wasm) } }.buttonStyle(.cloakPush).controlSize(.small)
-                Button("Run Sealed") { Task { await store.updateTrustAndRuntime(docID: doc.documentId, trust: .sealed, runtime: .sealedVm) } }.buttonStyle(.cloakPush).controlSize(.small)
-                Button("Trust Locally") { Task { await store.updateTrustAndRuntime(docID: doc.documentId, trust: .localTrusted, runtime: .localPython) } }.buttonStyle(.cloakProminent).controlSize(.small)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(10).background(Color.orange.opacity(0.09))
-        .accessibilityIdentifier("cloak.notebooks.trustBanner")
     }
 
     private func sourcePreviewPane(_ doc: NotebookDocumentDTO) -> some View {
@@ -236,7 +396,8 @@ struct NotebookLibraryView: View {
                             HStack {
                                 Text(verbatim: ScienceUI.nonEmpty(cell.name, cell.cellId))
                                     .font(.caption.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.tail)
-                                StatusPill(cell.cellType.uppercased(), .off)
+                                Text(verbatim: cell.cellType.uppercased())
+                                    .font(.caption2).foregroundStyle(.secondary)
                                 Spacer()
                             }
                             Text(verbatim: cell.code).font(.system(.caption, design: .monospaced))
@@ -246,11 +407,22 @@ struct NotebookLibraryView: View {
                     }
                 }
             }.padding(14)
-        }.textSelection(.enabled)
+        }
     }
 
     private func inspectorPane(_ doc: NotebookDocumentDTO) -> some View {
         @Bindable var store = store
+        let selectedMode = Binding<NotebookRuntimeOption>(
+            get: { NotebookStore.preferredRunMode(for: doc).1 },
+            set: { next in
+                let trust: NotebookTrustOption = switch next {
+                case .wasm: .wasm
+                case .sealedVm: .sealed
+                case .localPython: .localTrusted
+                }
+                Task { await store.updateTrustAndRuntime(docID: doc.documentId, trust: trust, runtime: next, network: doc.networkPolicy) }
+            }
+        )
         return VStack(spacing: 0) {
             TMFlowLayout(spacing: 4) {
                 ForEach(NotebookInspectorTab.allCases) { tab in
@@ -267,22 +439,35 @@ struct NotebookLibraryView: View {
             Form {
                 switch store.inspectorTab {
                 case .runtime:
-                    Section("Runtime & Isolation") {
-                        LabeledContent("Runtime", value: doc.runtimeKind)
-                        LabeledContent("Trust Level", value: trustShortLabel(doc.trustState))
+                    Section("Run Mode & Privacy") {
+                        Picker("Run Mode", selection: selectedMode) {
+                            Text("Sandboxed (WASM)")
+                                .help("Strongest isolation in a browser sandbox with no access to Mac files or internet.")
+                                .tag(NotebookRuntimeOption.wasm)
+                            Text("Sealed VM")
+                                .help("Runs Python inside Cloak's isolated Linux microVM with no internet access.")
+                                .tag(NotebookRuntimeOption.sealedVm)
+                            Text("This Mac (Offline)")
+                                .help("Runs directly on Apple Silicon (required for Metal GPU models like BioEmu2-MLX). Network stays off by default.")
+                                .tag(NotebookRuntimeOption.localPython)
+                        }
+                        .help("Choose how Cloak isolates this notebook when you click Run.")
+                        Text(verbatim: runtimeModeSummary(selectedMode.wrappedValue))
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         LabeledContent("Network", value: doc.networkPolicy.label)
-                        LabeledContent("Wallet Signing", value: "Forbidden (Proposals Only)")
-                        Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.orange)
-                        Button("Check WASM (MW) Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
+                        LabeledContent("Wallet Access", value: "Blocked")
+                        Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.secondary)
+                        Button("Check Sandboxed (WASM) Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
                         if let rep = store.wasmReport {
-                            StatusPill(rep.compatible ? "WASM Compatible" : "WASM Incompatible (\(rep.incompatiblePackages.joined(separator: ", ")))", rep.compatible ? .ready : .blocked)
+                            StatusPill(rep.compatible ? "WASM Compatible" : "Needs Local or Sealed (\(rep.incompatiblePackages.joined(separator: ", ")))", rep.compatible ? .ready : .attention)
                             Text(verbatim: rep.equivalenceNotice).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    Section("PEP 723 Dependencies") {
+                    Section("Packages") {
                         if doc.dependencies.isEmpty {
-                            Text("Only pinned marimo runtime configured.").font(.caption2).foregroundStyle(.secondary)
+                            Text("No extra packages configured.").font(.caption2).foregroundStyle(.secondary)
                         } else {
                             ForEach(doc.dependencies, id: \.self) { dep in Text(verbatim: dep).font(.caption.monospaced()) }
                         }
@@ -292,9 +477,9 @@ struct NotebookLibraryView: View {
                         }
                     }
                 case .access:
-                    Section("Explicit File Grants (Zero $HOME Access)") {
+                    Section("File Access (Private by Default)") {
                         if doc.fileGrants.isEmpty {
-                            ScienceUI.wrappedNote("Isolated workspace only. No host folders mounted.")
+                            ScienceUI.wrappedNote("Only this notebook's folder is visible. No Mac folders are shared.")
                         } else {
                             ForEach(doc.fileGrants.prefix(25)) { g in
                                 VStack(alignment: .leading) {
@@ -303,40 +488,40 @@ struct NotebookLibraryView: View {
                                 }
                             }
                         }
-                        Button("Grant Read-Only File…") { Task { await store.attachReadOnlyFile(docID: doc.documentId) } }
+                        Button("Share Read-Only File…") { Task { await store.attachReadOnlyFile(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
                     }
                 case .provenance:
-                    Section("Reproducible Provenance") {
+                    Section("Notebook Details") {
                         LabeledContent("Origin", value: doc.provenance.origin)
                         LabeledContent("marimo", value: doc.provenance.marimoVersion)
                         LabeledContent("Python", value: doc.provenance.pythonVersion)
                         LabeledContent("Source SHA-256") { Text(verbatim: String(doc.sourceSha256.prefix(16)) + "…").font(.caption.monospaced()).help(doc.sourceSha256) }
-                        LabeledContent("Executions", value: doc.executionHistory.count.formatted()).monospacedDigit()
-                        Button("X-Ray Stage .py for Molecule") {
+                        LabeledContent("Runs", value: doc.executionHistory.count.formatted()).monospacedDigit()
+                        Button("Check & Stage for Molecule") {
                             Task { await store.stageNotebookToMoleculeAirlock(doc: doc) }
                         }
                         .buttonStyle(.cloakPush).controlSize(.small)
                         .disabled(store.isBusy)
-                        .help("Scan durable .py for secrets/PII and freeze SHA-256 in the local Molecule IP X-Ray Airlock.")
+                        .help("Scan this notebook for secrets or private terms and freeze its SHA-256 for Molecule Labs.")
                     }
                 case .agent:
-                    Section("Least-Privilege Agent Policy") {
+                    Section("Agent Access") {
                         TMFlowLayout(spacing: 6) {
                             ForEach(["inspect", "suggest", "drive"], id: \.self) { p in
                                 Button(p.capitalized) { Task { await store.applyAgentPreset(docID: doc.documentId, preset: p) } }.controlSize(.small)
                             }
                         }
                         LabeledContent("Read Source", value: doc.permission.readSource ? "Yes" : "No")
-                        LabeledContent("Propose / Commit", value: "\(doc.permission.proposeEdits ? "Yes" : "No") / \(doc.permission.commitEdits ? "Yes" : "No")")
-                        LabeledContent("Run Cells", value: doc.permission.runCells ? "Authorized" : "Denied")
+                        LabeledContent("Suggest / Apply Edits", value: "\(doc.permission.proposeEdits ? "Yes" : "No") / \(doc.permission.commitEdits ? "Yes" : "No")")
+                        LabeledContent("Run Cells", value: doc.permission.runCells ? "Allowed" : "Blocked")
                         LabeledContent("Install Packages", value: doc.permission.installPackages ? "Yes" : "No")
-                        Button("Preview Agent Cell Diff") { Task { await store.proposeSampleAgentEdit(doc: doc) } }
+                        Button("Preview Agent Edit") { Task { await store.proposeSampleAgentEdit(doc: doc) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
-                            .help("Queue a sample Claude Code cell proposal to test inline diff review.")
+                            .help("Queue a sample agent cell diff to preview inline review.")
                     }
                 case .export:
-                    Section("Export with Provenance") {
+                    Section("Export") {
                         TMFlowLayout(spacing: 6) {
                             ForEach(["html", "pdf", "ipynb", "script", "markdown", "wasmHtml", "sessionSnapshot"], id: \.self) { fmt in
                                 Button(fmt) { Task { await store.exportNotebook(docID: doc.documentId, format: fmt) } }
@@ -353,12 +538,14 @@ struct NotebookLibraryView: View {
         }
     }
 
-    private func trustShortLabel(_ raw: String) -> String {
-        switch raw {
-        case "wasm": "WASM"
-        case "sealed": "Sealed VM"
-        case "localTrusted": "Local Trusted"
-        default: "Source Only"
+    private func runtimeModeSummary(_ mode: NotebookRuntimeOption) -> String {
+        switch mode {
+        case .wasm:
+            "Sandboxed (WASM): Strongest isolation for standard Python; no access to your Mac's files or internet."
+        case .sealedVm:
+            "Sealed VM: Isolated Linux microVM with no internet access."
+        case .localPython:
+            "This Mac (Offline): Runs on Apple Silicon (needed for Metal GPU models like BioEmu2-MLX); internet stays off by default."
         }
     }
 }

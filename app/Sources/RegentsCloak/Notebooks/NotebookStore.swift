@@ -29,13 +29,27 @@ private final class NotebookProcessGuard: @unchecked Sendable {
     }
 }
 
+enum NotebookRuntimeInstallState: Equatable, Sendable {
+    case idle
+    case installing(phase: String)
+    case failed(message: String)
+    case installed(version: String)
+
+    var isInstalling: Bool {
+        if case .installing = self { return true }
+        return false
+    }
+}
+
 @MainActor @Observable
 final class NotebookStore {
     let settings: AppSettings
     private let procGuard = NotebookProcessGuard()
+    private let installProcGuard = NotebookProcessGuard()
     private var launchGeneration: UInt64 = 0
     private var loadGeneration: UInt64 = 0
     private var importGeneration: UInt64 = 0
+    private var installGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
@@ -46,6 +60,7 @@ final class NotebookStore {
                 wasmReport = nil
                 lastExport = nil
                 errorText = nil
+                runtimeSetupSpec = nil
             }
         }
     }
@@ -56,6 +71,8 @@ final class NotebookStore {
 
     var activeLaunchSpec: MarimoLaunchSpecDTO?
     var activeEditorURL: URL?
+    var runtimeSetupSpec: MarimoLaunchSpecDTO?
+    var runtimeInstallState: NotebookRuntimeInstallState = .idle
     var wasmReport: WasmCompatibilityReportDTO?
     var lastExport: NotebookExportOutcomeDTO?
     var errorText: String?
@@ -63,13 +80,53 @@ final class NotebookStore {
 
     init(settings: AppSettings) { self.settings = settings }
 
+    var pinnedMarimoVersion: String {
+        NotebookLaunchDefaults.sanitizedVersion(snapshot?.pinnedMarimoVersion)
+    }
+
+    var marimoInstallCommand: String {
+        locateUVBinary() != nil
+            ? "uv tool install marimo==\(pinnedMarimoVersion)"
+            : "python3 -m pip install marimo==\(pinnedMarimoVersion)"
+    }
+
+    var marimoSourceURL: URL {
+        URL(string: "https://pypi.org/project/marimo/\(pinnedMarimoVersion)/")
+            ?? URL(string: "https://pypi.org/project/marimo/")!
+    }
+
+    var runtimeInstallBlockedReason: String? {
+        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
+            return "Offline, Local-only, and Anon-only modes block direct package downloads. Allow Private Cloud in Settings to install automatically, or copy the command below."
+        }
+        if locateUVBinary() == nil && locatePythonBinary() == nil {
+            return "Python 3 or uv is required to install the Notebook Runtime automatically. Copy the command below after installing uv or Python."
+        }
+        return nil
+    }
+
+    static func preferredRunMode(for doc: NotebookDocumentDTO) -> (NotebookTrustOption, NotebookRuntimeOption) {
+        let pair = NotebookLaunchDefaults.defaultMode(
+            trustState: doc.trustState,
+            runtimeKind: doc.runtimeKind,
+            dependencies: doc.dependencies
+        )
+        return (
+            NotebookTrustOption(rawValue: pair.trust) ?? .wasm,
+            NotebookRuntimeOption(rawValue: pair.runtime) ?? .wasm
+        )
+    }
+
     func handlePolicyChange() {
+        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
+            cancelRuntimeInstall()
+        }
         guard let spec = activeLaunchSpec,
-              settings.offlineSessionEnforced || settings.securityProfile != .privateCloud else { return }
+              settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud else { return }
         let activeDoc = snapshot?.notebooks.first { $0.documentId == spec.documentId }
         if let activeDoc, activeDoc.networkPolicy != .off {
             stopActiveSession()
-            noticeText = "Stopped local marimo session because offline / Local Only / Anon-only policy was enabled."
+            noticeText = "Stopped notebook session because offline or local-only mode was turned on."
         }
     }
     var dataDir: String { Launch.layout.support.path }
@@ -106,7 +163,7 @@ final class NotebookStore {
         let args: [String: Any] = ["title": chosen.isEmpty ? "Local Analysis Notebook" : chosen, "origin": "library"]
         if let doc: NotebookDocumentDTO = await call("notebooks.create", args) {
             newNotebookTitle = ""
-            noticeText = "Created '\(doc.title)' (SourceOnly — zero implicit execution)."
+            noticeText = "Created '\(doc.title)'."
             await loadSnapshot(selecting: doc.documentId)
         }
     }
@@ -116,7 +173,7 @@ final class NotebookStore {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [UTType(filenameExtension: "ipynb") ?? .json]
-        panel.prompt = "Import Notebook (Source Only)"
+        panel.prompt = "Import Notebook"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         importGeneration &+= 1
         let gen = importGeneration
@@ -133,17 +190,20 @@ final class NotebookStore {
         }
         let args: [String: Any] = ["title": url.deletingPathExtension().lastPathComponent, "ipynbJson": raw]
         if let doc: NotebookDocumentDTO = await call("notebooks.import_ipynb", args) {
-            noticeText = "Imported '\(doc.title)' as SourceOnly (\(ScienceUI.plural(doc.conversionWarnings.count, "warning", "warnings")))."
+            noticeText = doc.conversionWarnings.isEmpty
+                ? "Imported '\(doc.title)'."
+                : "Imported '\(doc.title)' (\(ScienceUI.plural(doc.conversionWarnings.count, "warning", "warnings")))."
             await loadSnapshot(selecting: doc.documentId)
         }
     }
 
+    @discardableResult
     func updateTrustAndRuntime(
         docID: String,
         trust: NotebookTrustOption,
         runtime: NotebookRuntimeOption,
         network: NotebookNetworkPolicyDTO = .off
-    ) async {
+    ) async -> Bool {
         if trust == .sourceOnly && activeLaunchSpec?.documentId == docID { stopActiveSession() }
         let netVal: Any = switch network {
         case .off: "off"
@@ -157,7 +217,19 @@ final class NotebookStore {
         ]
         if let _: NotebookDocumentDTO = await call("notebooks.set_trust_and_runtime", args) {
             await loadSnapshot(selecting: docID)
+            return true
         }
+        return false
+    }
+
+    /// Single-click privacy-first Run CTA: selects the safest compatible runtime automatically and starts the notebook.
+    func runNotebook(_ doc: NotebookDocumentDTO) async {
+        if doc.trustState == "sourceOnly" {
+            let (trust, runtime) = Self.preferredRunMode(for: doc)
+            let updated = await updateTrustAndRuntime(docID: doc.documentId, trust: trust, runtime: runtime, network: doc.networkPolicy)
+            guard updated else { return }
+        }
+        await launchEmbeddedEditor(docID: doc.documentId)
     }
 
     func applyAgentPreset(docID: String, preset: String) async {
@@ -167,7 +239,7 @@ final class NotebookStore {
             "runCells": isDrive, "installPackages": false, "readGrantedFiles": isDrive,
         ]
         if let _: NotebookDocumentDTO = await call("notebooks.set_agent_permission", ["documentId": docID, "permission": perm]) {
-            noticeText = "Agent policy set to '\(preset)' (package installs stay separately gated)."
+            noticeText = "Agent access set to \(preset.capitalized)."
             await loadSnapshot(selecting: docID)
         }
     }
@@ -178,7 +250,7 @@ final class NotebookStore {
         wasmReport = nil
         if let _: NotebookDocumentDTO = await call("notebooks.add_dependency", ["documentId": docID, "packageSpec": pkg]) {
             newDependencySpec = ""
-            noticeText = "Added PEP 723 dependency '\(pkg)' (prior agent run authorization invalidated)."
+            noticeText = "Added package '\(pkg)'."
             await loadSnapshot(selecting: docID)
         }
     }
@@ -198,6 +270,8 @@ final class NotebookStore {
 
     func launchEmbeddedEditor(docID: String, readOnlyApp: Bool = false) async {
         stopActiveSession()
+        runtimeSetupSpec = nil
+        noticeText = nil
         launchGeneration &+= 1
         let myGen = launchGeneration
         let args: [String: Any] = [
@@ -208,7 +282,7 @@ final class NotebookStore {
               myGen == launchGeneration else { return }
         activeLaunchSpec = spec
         guard let bin = locateMarimoBinary() else {
-            noticeText = "Prepared authenticated loopback launch spec (127.0.0.1:\(spec.port)); install pinned Notebook Runtime Pack or `marimo` CLI to start live WKWebView."
+            runtimeSetupSpec = spec
             return
         }
         let proc = Process()
@@ -232,31 +306,173 @@ final class NotebookStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.activeEditorURL = nil
-                self.noticeText = "Local marimo process exited (status \(status)); durable .py source preserved."
+                if status != 0 {
+                    self.noticeText = "Notebook stopped (exit code \(status)). Your file is saved."
+                }
             }
         }
         do {
             try proc.run()
             procGuard.set(proc)
-            noticeText = "Starting local marimo on 127.0.0.1:\(spec.port)…"
+            noticeText = "Starting notebook at 127.0.0.1:\(spec.port)…"
             let ready = await Self.waitForLoopbackPort(UInt16(clamping: spec.port), process: proc)
             guard myGen == launchGeneration, procGuard.isSame(proc) else { return }
             if ready {
                 activeEditorURL = URL(string: spec.loopbackUrl)
-                noticeText = "Launched loopback marimo on 127.0.0.1:\(spec.port) with ephemeral auth token."
+                runtimeSetupSpec = nil
+                noticeText = nil
             } else if proc.isRunning {
                 stopActiveSession()
-                errorText = "Local marimo did not accept loopback connections on 127.0.0.1:\(spec.port) within 4 seconds."
+                errorText = "Notebook did not respond at 127.0.0.1:\(spec.port) within 4 seconds."
             }
         } catch {
             errorText = error.localizedDescription
         }
     }
 
+    func openLoopbackInBrowser(spec: MarimoLaunchSpecDTO) {
+        guard let url = NotebookLaunchDefaults.validatedLoopbackURL(
+            loopbackURL: spec.loopbackUrl,
+            port: spec.port,
+            isRunning: activeEditorURL != nil
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func installNotebookRuntime(autoLaunchDocID: String? = nil) async {
+        if let blocked = runtimeInstallBlockedReason {
+            runtimeInstallState = .failed(message: blocked)
+            return
+        }
+        cancelRuntimeInstall()
+        installGeneration &+= 1
+        let gen = installGeneration
+        let version = pinnedMarimoVersion
+        let packDir = Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook")
+        let uvBin = locateUVBinary()
+        let pyBin = locatePythonBinary()
+        let installGuard = installProcGuard
+
+        runtimeInstallState = .installing(phase: "Creating isolated Notebook Runtime…")
+        let outcome: Result<Void, RuntimeInstallError> = await Task.detached(priority: .userInitiated) {
+            Self.runPackInstall(packDir: packDir, version: version, uvBin: uvBin, pyBin: pyBin, procGuard: installGuard)
+        }.value
+
+        guard gen == installGeneration else { return }
+        switch outcome {
+        case .success:
+            runtimeInstallState = .installed(version: version)
+            runtimeSetupSpec = nil
+            if let docID = autoLaunchDocID {
+                await launchEmbeddedEditor(docID: docID)
+            }
+        case .failure(let err):
+            runtimeInstallState = .failed(message: err.message)
+        }
+    }
+
+    func cancelRuntimeInstall() {
+        installGeneration &+= 1
+        installProcGuard.terminate()
+        if runtimeInstallState.isInstalling {
+            runtimeInstallState = .idle
+        }
+    }
+
+    private struct RuntimeInstallError: Error, Sendable { let message: String }
+
+    private nonisolated static func runPackInstall(
+        packDir: URL,
+        version: String,
+        uvBin: URL?,
+        pyBin: URL?,
+        procGuard: NotebookProcessGuard
+    ) -> Result<Void, RuntimeInstallError> {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: packDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return .failure(RuntimeInstallError(message: "Could not prepare runtime folder: \(error.localizedDescription)"))
+        }
+
+        let venvBin: URL
+        let venvArgs: [String]
+        let installBin: URL
+        let installArgs: [String]
+        if let uv = uvBin {
+            venvBin = uv
+            venvArgs = ["venv", "--allow-existing", packDir.path]
+            installBin = uv
+            installArgs = ["pip", "install", "--python", packDir.appendingPathComponent("bin/python").path, "marimo==\(version)"]
+        } else if let py = pyBin {
+            venvBin = py
+            venvArgs = ["-m", "venv", packDir.path]
+            installBin = packDir.appendingPathComponent("bin/pip")
+            installArgs = ["install", "--disable-pip-version-check", "marimo==\(version)"]
+        } else {
+            return .failure(RuntimeInstallError(message: "No local uv or python3 executable found."))
+        }
+
+        let tmpDir = packDir.appendingPathComponent("tmp")
+        try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let cleanEnv: [String: String] = [
+            "HOME": packDir.path,
+            "TMPDIR": tmpDir.path,
+            "UV_CACHE_DIR": tmpDir.appendingPathComponent("uv-cache").path,
+            "PIP_CACHE_DIR": tmpDir.appendingPathComponent("pip-cache").path,
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(NSHomeDirectory())/.local/bin",
+            "LANG": "en_US.UTF-8",
+        ]
+
+        if let err = runStep(executable: venvBin, args: venvArgs, env: cleanEnv, procGuard: procGuard) {
+            return .failure(err)
+        }
+        if let err = runStep(executable: installBin, args: installArgs, env: cleanEnv, procGuard: procGuard) {
+            return .failure(err)
+        }
+        let installedMarimo = packDir.appendingPathComponent("bin/marimo").path
+        guard fm.isExecutableFile(atPath: installedMarimo) else {
+            return .failure(RuntimeInstallError(message: "Install finished, but marimo binary was not found in the runtime pack."))
+        }
+        return .success(())
+    }
+
+    private nonisolated static func runStep(
+        executable: URL,
+        args: [String],
+        env: [String: String],
+        procGuard: NotebookProcessGuard
+    ) -> RuntimeInstallError? {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = args
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return RuntimeInstallError(message: "Could not start \(executable.lastPathComponent): \(error.localizedDescription)")
+        }
+        procGuard.set(proc)
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        procGuard.clearIfSame(proc)
+        guard proc.terminationStatus == 0 else {
+            let tail = String(data: errData.suffix(400), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = tail.isEmpty ? "exit code \(proc.terminationStatus)" : tail
+            return RuntimeInstallError(message: "Runtime install failed: \(detail)")
+        }
+        return nil
+    }
+
     func interruptActiveRun(docID: String) async {
         stopActiveSession()
         if let _: NotebookDocumentDTO = await call("notebooks.interrupt", ["documentId": docID]) {
-            noticeText = "Interrupted notebook session cleanly; durable .py source preserved."
+            noticeText = "Stopped notebook. Your file is saved."
             await loadSnapshot(selecting: docID)
         }
     }
@@ -325,21 +541,21 @@ final class NotebookStore {
             "proposedBy": "Claude Code (via Cloak MCP)",
         ]
         if let _: ProposedCellEditDTO = await call("notebooks.propose_edit", args) {
-            noticeText = "Queued inline agent cell diff on '\(cellID)' — review before committing."
+            noticeText = "Queued agent edit on '\(cellID)' for your review."
             await loadSnapshot(selecting: doc.documentId)
         }
     }
 
     func commitProposal(docID: String, proposalID: String) async {
         if let doc: NotebookDocumentDTO = await call("notebooks.commit_edit", ["documentId": docID, "proposalId": proposalID]) {
-            noticeText = "Committed proposal to durable .py (rev \(doc.localDocumentRevision) · sha256 \(doc.sourceSha256.prefix(12))…)."
+            noticeText = "Applied edit (rev \(doc.localDocumentRevision))."
             await loadSnapshot(selecting: docID)
         }
     }
 
     func dismissProposal(docID: String, proposalID: String) async {
         if let _: NotebookDocumentDTO = await call("notebooks.dismiss_edit", ["documentId": docID, "proposalId": proposalID]) {
-            noticeText = "Dismissed pending agent proposal; durable .py unchanged."
+            noticeText = "Dismissed suggested edit."
             await loadSnapshot(selecting: docID)
         }
     }
@@ -376,6 +592,25 @@ final class NotebookStore {
             home + "/.local/share/uv/tools/marimo/bin/marimo",
             "/opt/homebrew/bin/marimo",
             "/usr/local/bin/marimo",
+        ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+    }
+
+    private func locateUVBinary() -> URL? {
+        let home = NSHomeDirectory()
+        return [
+            Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/uv").path,
+            home + "/.local/bin/uv",
+            "/opt/homebrew/bin/uv",
+            "/usr/local/bin/uv",
+        ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+    }
+
+    private func locatePythonBinary() -> URL? {
+        [
+            Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/python3").path,
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
         ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
 }
