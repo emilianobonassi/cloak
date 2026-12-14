@@ -119,11 +119,13 @@ class LinuxStagingSecurityTests(unittest.TestCase):
         body = rpm_script.read_text(encoding="utf-8")
         for token in (
             "dnf install -y",
-            "rpm -V --nomtime regents-cloak",
+            "rpm -qp --qf '%{NAME}\\n'",
+            'rpm -V --nomtime "${RPM_NAME}"',
+            "runuser -u cloaktest",
             "/usr/bin/cloak-share-worker",
             "/usr/share/polkit-1/actions/sh.regents.cloak.policy",
             "/usr/bin/cloak doctor --json",
-            "dnf remove -y regents-cloak",
+            'dnf remove -y "${RPM_NAME}"',
             '"updateChannel": "manual"',
         ):
             self.assertIn(token, body, f"verify-installed-rpm.sh missing expected check: {token}")

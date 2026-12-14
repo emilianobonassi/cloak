@@ -111,6 +111,10 @@ SUPERIORITY_DIMENSIONS: tuple[str, ...] = (
     "cost_and_reliability",
     "agent_usefulness",
 )
+ALWAYS_TASK_CRITICAL_DIMENSIONS: tuple[str, ...] = (
+    "privacy_and_control",
+    "cost_and_reliability",
+)
 
 VALID_STAGE_RESULTS = {"PASS", "FAIL", "PARTIAL", "UNVERIFIED"}
 VALID_DIMENSION_OUTCOMES = {"win", "parity", "disclosed_tradeoff", "regression"}
@@ -235,12 +239,12 @@ def _non_empty_real_text(val: Any) -> bool:
 
 def _check_honest_claims(text: str, location: str, violations: list[str]) -> None:
     lower = text.lower()
-    if "verified streaming" in lower and "not" not in lower and "no verified streaming" not in lower:
+    if "verified streaming" in lower and not re.search(r"\b(?:not|never|no|without)\b", lower):
         violations.append(
             f"{location}: dishonest claim 'verified streaming' detected (NEAR requires complete-response verification)."
         )
     if "zero-leak" in lower or "zero leak" in lower:
-        if "outside cloak" not in lower and "inference proxy" not in lower and "not" not in lower:
+        if "outside cloak" not in lower and "inference proxy" not in lower and not re.search(r"\b(?:not|never|no)\b", lower):
             violations.append(
                 f"{location}: unqualified 'zero-leak' claim detected without external-agent trust boundary disclosure."
             )
@@ -560,6 +564,10 @@ def validate_manifest(data: Any) -> dict[str, Any]:
                                 violations.append(
                                     f"{cell_prefix}.superiority.dimensions.{dim}.taskCritical: must be boolean."
                                 )
+                            elif dim in ALWAYS_TASK_CRITICAL_DIMENSIONS and critical is not True:
+                                violations.append(
+                                    f"{cell_prefix}.superiority.dimensions.{dim}.taskCritical: must be true for core dimension '{dim}'."
+                                )
                             if not _non_empty_real_text(metric):
                                 violations.append(
                                     f"{cell_prefix}.superiority.dimensions.{dim}.measuredMetric: missing measured comparison evidence."
@@ -567,6 +575,10 @@ def validate_manifest(data: Any) -> dict[str, Any]:
                             else:
                                 _check_honest_claims(
                                     metric, f"{cell_prefix}.superiority.dimensions.{dim}.measuredMetric", violations
+                                )
+                            if isinstance(note, str) and note.strip():
+                                _check_honest_claims(
+                                    note, f"{cell_prefix}.superiority.dimensions.{dim}.tradeoffNote", violations
                                 )
                             if outcome == "win":
                                 wins += 1
