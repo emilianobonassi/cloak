@@ -134,6 +134,10 @@ final class NearMode: NearKeyedMode {
         do throws(NearStop) {
             let live = try await near.models(route: route)
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
+            CloudModelFreshnessStore.shared.observe(
+                provider: "near",
+                items: live.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             models = live; hasLoadedLiveModels = true; modelsError = nil
         } catch {
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }

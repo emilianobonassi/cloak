@@ -15,12 +15,13 @@ public enum ProofFreshness: Int, CaseIterable, Identifiable, Sendable { case eve
 public struct NearModel: Codable, Identifiable, Equatable, Hashable, Sendable {
     public let id: String, name: String, contextLength: Int?, inputPricePerMillion: Double?, outputPricePerMillion: Double?
     public let supportsImages: Bool, supportsTools: Bool, supportsReasoning: Bool, isRedTeam: Bool
+    public let createdAt: Date?
 
     public init(id: String, name: String, contextLength: Int? = nil, inputPricePerMillion: Double? = nil, outputPricePerMillion: Double? = nil,
-                supportsImages: Bool = false, supportsTools: Bool = false, supportsReasoning: Bool = false, isRedTeam: Bool = false) {
+                supportsImages: Bool = false, supportsTools: Bool = false, supportsReasoning: Bool = false, isRedTeam: Bool = false, createdAt: Date? = nil) {
         self.id = id; self.name = name; self.contextLength = contextLength; self.inputPricePerMillion = inputPricePerMillion
         self.outputPricePerMillion = outputPricePerMillion; self.supportsImages = supportsImages; self.supportsTools = supportsTools
-        self.supportsReasoning = supportsReasoning; self.isRedTeam = isRedTeam
+        self.supportsReasoning = supportsReasoning; self.isRedTeam = isRedTeam; self.createdAt = createdAt
     }
 
     public var contextLabel: String? {
@@ -64,9 +65,10 @@ public struct NearModel: Codable, Identifiable, Equatable, Hashable, Sendable {
                 ?? rawName.flatMap { $0.isEmpty ? nil : (isRed && !$0.lowercased().contains("red") ? $0.replacingOccurrences(of: " Abliterated", with: " (Red)", options: .caseInsensitive) : $0) }
                 ?? id.split(separator: "/").last.map(String.init) ?? id
             let pricing = item["pricing"] as? [String: Any], features = Set((item["supported_features"] as? [String])?.map { $0.lowercased() } ?? [])
+            let createdAt = CloudModelFreshness.parseTimestamp(item["created"] ?? item["created_at"])
             parsed.append(NearModel(id: id, name: friendlyName, contextLength: item["context_length"] as? Int, inputPricePerMillion: numericDouble(pricing?["input"]),
                                     outputPricePerMillion: numericDouble(pricing?["output"]), supportsImages: inMod?.contains("image") ?? false,
-                                    supportsTools: features.contains("tools"), supportsReasoning: features.contains("reasoning"), isRedTeam: isRed))
+                                    supportsTools: features.contains("tools"), supportsReasoning: features.contains("reasoning"), isRedTeam: isRed, createdAt: createdAt))
         }
         return parsed.sorted { a, b in
             if a.isRedTeam != b.isRedTeam { return !a.isRedTeam }
@@ -81,6 +83,7 @@ public struct NearModel: Codable, Identifiable, Equatable, Hashable, Sendable {
         let items: [[String: Any]] = (models.isEmpty ? defaultCatalog : models).map { m in
             var e: [String: Any] = ["id": m.id, "object": "model", "owned_by": "near-ai", "name": m.name]
             if let ctx = m.contextLength { e["context_length"] = ctx }
+            if let createdAt = m.createdAt { e["created"] = Int64(createdAt.timeIntervalSince1970) }
             if let i = m.inputPricePerMillion, let o = m.outputPricePerMillion { e["pricing"] = ["input": i, "output": o] }
             return e
         }

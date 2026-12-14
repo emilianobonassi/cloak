@@ -370,6 +370,21 @@ final class PearlStore {
                 )
             )
             guard myCatalog == catalogGen else { return }
+            let rawCreated: [String: Date] = {
+                guard let root = try? JSONSerialization.jsonObject(with: raw),
+                      let arr = ((root as? [String: Any])?["data"] as? [[String: Any]]) ?? (root as? [[String: Any]]) else { return [:] }
+                var out: [String: Date] = [:]
+                for obj in arr {
+                    if let id = obj["id"] as? String, let ts = CloudModelFreshness.parseTimestamp(obj["created"] ?? obj["created_at"]) {
+                        out[id] = ts
+                    }
+                }
+                return out
+            }()
+            CloudModelFreshnessStore.shared.observe(
+                provider: "pearl",
+                items: snap.models.map { CloudModelFreshness.Item(id: $0.id, createdAt: rawCreated[$0.id]) }
+            )
             catalogState = .loaded(snap)
             connectionState = .connected(modelCount: snap.models.count, latencyMs: ms, host: snap.endpointOrigin)
             if let selected = profile.selectedModelId, !snap.models.contains(where: { $0.id == selected }) {

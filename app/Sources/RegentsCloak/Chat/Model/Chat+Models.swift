@@ -226,6 +226,10 @@ extension Chat {
         do {
             let data = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/models", method: "GET", body: nil)
             let parsed = Self.parseCompatModels(data)
+            CloudModelFreshnessStore.shared.observe(
+                provider: provider.rawValue,
+                items: parsed.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             compatModels[provider] = parsed
             if provider != .pearl, settings.compatChatModels[provider.rawValue] == nil, let first = parsed.first {
                 settings.setCompatModel(first.id, for: provider)
@@ -263,7 +267,8 @@ extension Chat {
             if let ctx, ctx > 0 { tags.append(ctx >= 1_000_000 ? "\(ctx / 1_000_000)M ctx" : "\(ctx / 1_000)K ctx") }
             if (obj["supports_tools"] as? Bool) == true { tags.append("Tools") }
             if let owner = (obj["owned_by"] as? String)?.split(separator: ":").last.map(String.init), !owner.isEmpty, tags.isEmpty { tags.append(owner) }
-            return CompatModelInfo(id: id, name: name, contextLength: ctx, inputPerMillion: inP, outputPerMillion: outP, subtitle: tags.isEmpty ? nil : tags.joined(separator: " · "))
+            let createdAt = CloudModelFreshness.parseTimestamp(obj["created"] ?? obj["created_at"])
+            return CompatModelInfo(id: id, name: name, contextLength: ctx, inputPerMillion: inP, outputPerMillion: outP, subtitle: tags.isEmpty ? nil : tags.joined(separator: " · "), createdAt: createdAt)
         }
     }
 

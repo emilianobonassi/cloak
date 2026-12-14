@@ -448,7 +448,7 @@ fn parse_surplus_providers(body: &[u8]) -> SurplusProviderCatalog { let Ok(root)
         min_privacy_available: root.get("min_privacy_available").and_then(Value::as_bool).unwrap_or(priv_any || !providers.is_empty()), providers, } }
 fn venice_door_list(listed: &[u8], all_tiers: bool) -> Result<Vec<u8>, DoorFailure> {
     #[derive(Deserialize)] struct Listed { data: Vec<Value> }
-    #[derive(Deserialize)] struct Entry { id: String, #[serde(rename = "type")] kind: String, model_spec: Spec }
+    #[derive(Deserialize)] struct Entry { id: String, #[serde(rename = "type")] kind: String, created: Option<i64>, model_spec: Spec }
     #[derive(Deserialize)] struct Spec { #[serde(rename = "name")] _n: String, privacy: Privacy, offline: bool, #[serde(rename = "availableContextTokens")] _c: i64, capabilities: Caps, pricing: Prices, deprecation: Option<Dep> }
     #[derive(Deserialize, PartialEq)] #[serde(rename_all = "lowercase")] enum Privacy { Private, Anonymized }
     #[derive(Deserialize)] struct Caps { #[serde(rename = "supportsTeeAttestation")] tee: bool }
@@ -458,7 +458,11 @@ fn venice_door_list(listed: &[u8], all_tiers: bool) -> Result<Vec<u8>, DoorFailu
     let listed: Listed = serde_json::from_slice(listed).map_err(|_| DoorFailure::invalid_upstream())?; let data: Vec<Value> = listed.data.into_iter()
         .filter_map(|e| serde_json::from_value::<Entry>(e).ok()).filter(|e| e.kind == "text" && !e.model_spec.deprecation.as_ref().is_some_and(|d| d.auto_remap)
             && !e.model_spec.offline && (all_tiers || e.model_spec.capabilities.tee || e.model_spec.privacy == Privacy::Private))
-        .map(|e| json!({"id": e.id, "object": "model", "owned_by": "venice-ai", "pricing": {"input": e.model_spec.pricing.input.usd, "output": e.model_spec.pricing.output.usd}}))
+        .map(|e| {
+            let mut obj = json!({"id": e.id, "object": "model", "owned_by": "venice-ai", "pricing": {"input": e.model_spec.pricing.input.usd, "output": e.model_spec.pricing.output.usd}});
+            if let Some(ts) = e.created { obj["created"] = json!(ts); }
+            obj
+        })
         .collect(); Ok(json!({"object": "list", "data": data}).to_string().into_bytes()) }
 fn venice_send_failure(stop: VeniceStop, via_tor: bool) -> DoorFailure { let (st, code, kind) = if stop.sent { (StatusCode::BAD_GATEWAY, "venice_failed", VeniceStopKind::Failed)
     } else { (StatusCode::SERVICE_UNAVAILABLE, "venice_unavailable", VeniceStopKind::Unreachable) }; DoorFailure::new(st, code, kind.words(via_tor)).with_detail(stop.detail) }

@@ -29,6 +29,20 @@ impl OpenAiCompatHooks for PrimeHooks {
         h
     }
     fn normalize_models(&self, body: Vec<u8>) -> Result<Vec<u8>, DoorFailure> {
+        let created_by_id: BTreeMap<String, Value> = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|it| {
+                        let id = it.get("id").and_then(Value::as_str)?.to_string();
+                        let ts = it.get("created").or_else(|| it.get("created_at"))?.clone();
+                        Some((id, ts))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let models = parse_prime_models(&body, self.fallback_catalog.as_ref()).map_err(|e| DoorFailure::invalid_upstream().with_detail(e))?;
         let data: Vec<Value> = models.into_iter()
             .filter(|m| self.show_gateway_models || m.host_class != PrimeHostClass::PrimeGateway)
@@ -40,6 +54,9 @@ impl OpenAiCompatHooks for PrimeHooks {
                     "supportsVision": m.supports_vision, "supportsTools": m.supports_tools,
                     "supportsReasoning": m.supports_reasoning, "metadataComplete": m.metadata_complete,
                 });
+                if let Some(ts) = created_by_id.get(&m.id) {
+                    v["created"] = ts.clone();
+                }
                 if let (Some(i), Some(o)) = (m.input_micro_usd_per_million, m.output_micro_usd_per_million) {
                     v["pricing"] = json!({ "input": i as f64 / 1_000_000.0, "output": o as f64 / 1_000_000.0 });
                 }

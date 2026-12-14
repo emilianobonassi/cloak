@@ -41,13 +41,16 @@ public enum SurplusRouteObjective: String, Codable, Sendable, CaseIterable, Iden
 public struct SurplusModel: Sendable, Equatable, Identifiable {
     public let id: String, name: String, provider: String, context: Int, inputPerMillion: Decimal, outputPerMillion: Decimal
     public let bestDiscountPct: Double?, supportsReasoning: Bool, supportsTools: Bool, supportsStreaming: Bool
+    public let createdAt: Date?
     public init(
         id: String, name: String, provider: String, context: Int, inputPerMillion: Decimal, outputPerMillion: Decimal,
-        bestDiscountPct: Double? = nil, supportsReasoning: Bool = false, supportsTools: Bool = false, supportsStreaming: Bool = true
+        bestDiscountPct: Double? = nil, supportsReasoning: Bool = false, supportsTools: Bool = false, supportsStreaming: Bool = true,
+        createdAt: Date? = nil
     ) {
         self.id = id; self.name = name; self.provider = provider; self.context = context; self.inputPerMillion = inputPerMillion
         self.outputPerMillion = outputPerMillion; self.bestDiscountPct = bestDiscountPct
         self.supportsReasoning = supportsReasoning; self.supportsTools = supportsTools; self.supportsStreaming = supportsStreaming
+        self.createdAt = createdAt
     }
 
     /// Strict weak ordering for Surplus catalog display: highest finite discount first,
@@ -427,7 +430,8 @@ public struct Surplus: Sendable {
             return SurplusModel(id: id, name: (r["name"] as? String) ?? id, provider: (r["provider"] as? String) ?? "Marketplace", context: context,
                                 inputPerMillion: prompt * million, outputPerMillion: completion * million, bestDiscountPct: discounts[id],
                                 supportsReasoning: features.contains("reasoning") || r["reasoning"] != nil, supportsTools: features.contains("tools"),
-                                supportsStreaming: features.isEmpty || features.contains("streaming"))
+                                supportsStreaming: features.isEmpty || features.contains("streaming"),
+                                createdAt: CloudModelFreshness.parseTimestamp(r["created"] ?? r["created_at"]))
         }
     }
 

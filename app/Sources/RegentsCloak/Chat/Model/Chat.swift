@@ -76,7 +76,7 @@ final class Chat {
         let sourceTurn: Turn; let hadAttachments: Bool; let hadEarlierTurns: Bool
     }
     struct CompatModelInfo: Identifiable, Equatable, Sendable {
-        let id, name: String; let contextLength: Int?; let inputPerMillion, outputPerMillion: Decimal?; let subtitle: String?
+        let id, name: String; let contextLength: Int?; let inputPerMillion, outputPerMillion: Decimal?; let subtitle: String?; let createdAt: Date?
     }
 
     let supervisor: Supervisor; let settings: AppSettings; let phone = PhoneHandoff(); let agent: Agent; let folder: URL

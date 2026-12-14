@@ -33,7 +33,32 @@ struct SurplusFundsSections: View {
 
         Section {
             HStack(spacing: 6) {
-                LabeledContent("Model") { Text(surplus.effectiveChoice?.name ?? Surplus.defaultModelID).foregroundStyle(.secondary) }
+                let activeID = surplus.effectiveChoice?.id ?? Surplus.defaultModelID
+                let activeName = surplus.effectiveChoice?.name ?? Surplus.defaultModelID
+                let activeModel = surplus.models?.first { $0.id == activeID }
+                let freshness = CloudModelFreshnessStore.shared.badge(provider: "surplus", modelID: activeID, inlineCreatedAt: activeModel?.createdAt)
+                let matches = CloudModelServingPlanner.findPrivateMatches(
+                    for: activeID,
+                    excludingProviderID: "surplus",
+                    candidates: CloudPickerProvider.privateRoutePoolForCurrentApp()
+                )
+                let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+                    providerID: "surplus",
+                    providerTitle: "Surplus",
+                    modelID: activeID,
+                    modelName: activeName,
+                    torEnabled: settings.tokenTor,
+                    zdrEnabled: settings.surplusRequireZDR,
+                    surplusZDRAvailable: surplus.providerCatalog?.zdrRoutingAvailable == true,
+                    privateMatches: matches
+                ))
+                LabeledContent("Model") {
+                    HStack(spacing: 5) {
+                        Text(activeName).foregroundStyle(.secondary)
+                        if let freshness { CloudModelNewBadge(badge: freshness, compact: true) }
+                        if let privacy { CloudModelPrivacyPill(badge: privacy, compact: true) }
+                    }
+                }
                 if let count = surplus.models?.count, count > 0 { StatusPill("\(count.formatted()) live", .ready).fixedSize() }
                 if running {
                     if surplus.reading > 0 { ProgressView().controlSize(.mini) }

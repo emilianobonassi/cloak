@@ -73,6 +73,10 @@ final class PhalaMode: NearKeyedMode {
         do throws(NearStop) {
             let live = try await near.phalaModels(route: route)
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
+            CloudModelFreshnessStore.shared.observe(
+                provider: "phala",
+                items: live.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             models = live
         } catch {
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }

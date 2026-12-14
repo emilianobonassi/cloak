@@ -852,10 +852,38 @@ struct VeniceFundsSections: View {
                 let selectedID = Binding<String>(
                     get: { venice.effectiveChoice?.id ?? offered[0].id },
                     set: { id in if let m = offered.first(where: { $0.id == id }) { settings.veniceModel = VeniceChoice(id: m.id, name: m.name, tier: m.tier) } })
-                let label: (VeniceModel) -> String = { "\($0.name) [\($0.tier.name)] · \(Money.price($0.input)) | \(Money.price($0.output))" }
+                let label: (VeniceModel) -> String = { m in
+                    let isNew = CloudModelFreshnessStore.shared.badge(provider: "venice", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
+                    let prefix = isNew ? "[New] " : ""
+                    return "\(prefix)\(m.name) [\(m.tier.name)] · \(Money.price(m.input)) | \(Money.price(m.output))"
+                }
                 SettingsMenuRow("Model", value: offered.first { $0.id == selectedID.wrappedValue }.map(label) ?? selectedID.wrappedValue, selection: selectedID) {
                     ForEach(offered) { m in Text(label(m)).tag(m.id) }
                 }.tip("Prices per million tokens (in | out). Only Private and TEE models are listed by default.")
+                if let active = offered.first(where: { $0.id == selectedID.wrappedValue }) {
+                    let freshness = CloudModelFreshnessStore.shared.badge(provider: "venice", modelID: active.id, inlineCreatedAt: active.createdAt)
+                    let matches = CloudModelServingPlanner.findPrivateMatches(
+                        for: active.id,
+                        excludingProviderID: "venice",
+                        candidates: CloudPickerProvider.privateRoutePoolForCurrentApp()
+                    )
+                    let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+                        providerID: "venice",
+                        providerTitle: "Venice",
+                        modelID: active.id,
+                        modelName: active.name,
+                        veniceTier: active.tier,
+                        torEnabled: settings.tokenTor,
+                        privateMatches: matches
+                    ))
+                    if freshness != nil || privacy != nil {
+                        HStack(spacing: 6) {
+                            if let freshness { CloudModelNewBadge(badge: freshness) }
+                            if let privacy { CloudModelPrivacyPill(badge: privacy) }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
             } else if let stop = venice.listStop {
                 HStack { Text("Couldn't load Venice models (\(stop.kind.title)).").foregroundStyle(.secondary); Spacer(); Button(venice.working > 0 ? "Retrying…" : "Try Again") { Task { await venice.refreshModels() } }.disabled(venice.working > 0) }
             } else if running {
@@ -1198,15 +1226,41 @@ private struct Models: View {
     @Bindable var wallet: Wallet
     var body: some View {
         let models = (wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }
-        let selectedLabel = models.first { $0.id == wallet.model }.map { "\($0.id): \(Money.price($0.pricing.input)) | \(Money.price($0.pricing.output))" }
+        let selectedModel = models.first { $0.id == wallet.model }
+        let selectedLabel = selectedModel.map { m in
+            let isNew = CloudModelFreshnessStore.shared.badge(provider: "boundless", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
+            return "\(isNew ? "[New] " : "")\(m.id): \(Money.price(m.pricing.input)) | \(Money.price(m.pricing.output))"
+        }
         Section {
             SettingsMenuRow("Model", value: selectedLabel ?? wallet.model, selection: $wallet.model) {
                 if selectedLabel == nil { Text(wallet.model).tag(wallet.model) }
                 ForEach(models) { m in
+                    let isNew = CloudModelFreshnessStore.shared.badge(provider: "boundless", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
                     let i = Money.price(m.pricing.input), o = Money.price(m.pricing.output)
-                    Text("\(m.id): \(i) | \(o)").accessibilityLabel("\(m.id), \(i) in, \(o) out").tag(m.id)
+                    Text("\(isNew ? "[New] " : "")\(m.id): \(i) | \(o)").accessibilityLabel("\(isNew ? "New, " : "")\(m.id), \(i) in, \(o) out").tag(m.id)
                 }
             }.tip("Prices per million tokens: in | out.").accessibilityHint("Prices per million tokens, in and out.")
+            let freshness = CloudModelFreshnessStore.shared.badge(provider: "boundless", modelID: wallet.model, inlineCreatedAt: selectedModel?.createdAt)
+            let matches = CloudModelServingPlanner.findPrivateMatches(
+                for: wallet.model,
+                excludingProviderID: "boundless",
+                candidates: CloudPickerProvider.privateRoutePoolForCurrentApp()
+            )
+            let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
+                providerID: "boundless",
+                providerTitle: "Boundless",
+                modelID: wallet.model,
+                modelName: Chat.shortModelName(wallet.model),
+                torEnabled: wallet.settings.tokenTor,
+                privateMatches: matches
+            ))
+            if freshness != nil || privacy != nil {
+                HStack(spacing: 6) {
+                    if let freshness { CloudModelNewBadge(badge: freshness) }
+                    if let privacy { CloudModelPrivacyPill(badge: privacy) }
+                    Spacer(minLength: 0)
+                }
+            }
         } footer: {
             Text("Powered by [Boundless](https://boundless.network) on [Tempo](https://tempo.xyz) via [MPP](https://mpp.dev) ([GitHub](https://github.com/tempoxyz/mpp-rs)).").foregroundStyle(.secondary)
         }

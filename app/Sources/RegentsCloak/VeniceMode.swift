@@ -188,6 +188,10 @@ final class VeniceMode: EVMWalletMode {
         do throws(VeniceStop) {
             let list = try await read { () async throws(VeniceStop) in try await Venice.models(transport: self.transport(self.listIdentity)) }
             guard modelsGeneration == gen, !Task.isCancelled else { return }
+            CloudModelFreshnessStore.shared.observe(
+                provider: "venice",
+                items: list.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
+            )
             models = list; modelsFetchedAt = .now; listStop = nil
             if let pick = offered.first(where: { !$0.offline }) ?? offered.first,
                !(settings.veniceModel.map { s in offered.contains { $0.id == s.id && $0.tier == s.tier } } ?? false) {
