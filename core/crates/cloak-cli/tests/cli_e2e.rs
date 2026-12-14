@@ -172,7 +172,11 @@ fn binary_trust_status_and_verify_mac_0613_receipt_bundle_end_to_end() {
     assert_eq!((verify_bad.status.code(), &serde_json::from_slice::<serde_json::Value>(&verify_bad.stdout).unwrap()["outcome"]), (Some(2), &serde_json::json!("altered")));
 
     let posture_json = run_ok_json(bin, &["posture", "--config", cfg_path.to_str().unwrap(), "--json"], "posture");
-    assert!(!posture_json["workerSandboxPosture"].as_str().unwrap_or_default().is_empty() && posture_json["formalVerification"]["tlaModelCount"] == 19);
+    assert!(
+        !posture_json["workerSandboxPosture"].as_str().unwrap_or_default().is_empty()
+            && posture_json["formalVerification"]["tlaModelCount"] == expected_catalog.tla_model_count
+            && posture_json["formalVerification"]["tlaConfigCount"] == expected_catalog.tla_config_count
+    );
 
     // 5. `cloak verify-release` requires real Ed25519 Minisign verification (CRS-11) and fails closed on forgery or tampering.
     let fake_exe = dir.path().join("Regents.Cloak_0.7.3_x64-setup.exe");
