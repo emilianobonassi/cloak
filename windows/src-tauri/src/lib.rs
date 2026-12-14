@@ -3138,7 +3138,16 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
     }
 }
 #[tauri::command]
-async fn arkhai_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+async fn arkhai_action(
+    action: String,
+    params: Value,
+    window: WebviewWindow,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::InvalidInput("Open Arkhai SCM in the main window.".into()));
+    }
     run_arkhai_action_with_app(&runtime, Some(&app), &action, params).await
 }
 pub(crate) async fn run_arkhai_action_with_app(rt: &CloakRuntime, app: Option<&AppHandle>, action: &str, params: Value) -> Result<Value, AppError> {
@@ -3571,9 +3580,16 @@ fn taskmarket_snapshot_json(c: &cloak_core::TaskmarketController) -> Result<Valu
 
 fn is_owner_auth_unavailable_error(msg: &str) -> bool {
     let l = msg.to_ascii_lowercase();
-    ["isn't set up", "isn't installed", "no authentication agent", "couldn't show an authentication prompt", "requires os owner re-authentication"]
-        .iter()
-        .any(|needle| l.contains(needle))
+    [
+        "isn't set up",
+        "isn't installed",
+        "is not installed",
+        "no authentication agent",
+        "no polkit authentication agent",
+        "requires os owner re-authentication",
+    ]
+    .iter()
+    .any(|needle| l.contains(needle))
 }
 
 #[derive(serde::Deserialize)]
@@ -5561,5 +5577,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(settled["stage"], json!("settled"));
+
+        // Genuine OS-auth unavailability vs Polkit denial fail-closed classification.
+        assert!(is_owner_auth_unavailable_error("Windows Hello isn't set up on this PC."));
+        assert!(is_owner_auth_unavailable_error("Linux Polkit (pkcheck) isn't installed on this PC."));
+        assert!(is_owner_auth_unavailable_error("Cloak's Polkit policy (sh.regents.cloak.authorize-tx) is not installed on this Linux system."));
+        assert!(is_owner_auth_unavailable_error("No Polkit authentication agent is running on this Linux desktop."));
+        assert!(!is_owner_auth_unavailable_error("Linux Polkit denied authorization, so the transaction was not sent."));
+        assert!(!is_owner_auth_unavailable_error("Your Linux desktop couldn't show an authentication prompt."));
+        assert!(!is_owner_auth_unavailable_error("OS owner authentication was cancelled."));
     }
 }

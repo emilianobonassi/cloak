@@ -57,6 +57,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   });
   const [settings, setSettings] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [confirmingJournal, setConfirmingJournal] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
   const [pasteRejected, setPasteRejected] = useState(false);
   const [notice, setNotice] = useState("");
@@ -104,7 +105,10 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
       if (refreshSnap) setSnapshot(await cloakIpc.arkhaiAction<ArkhaiSnapshotDto>("snapshot"));
     } catch (e) {
       const msg = errText(e);
-      if (action === "approve_step_b" && /isn't set up|isn't installed|no authentication agent/i.test(msg)) {
+      if (
+        action === "approve_step_b" &&
+        /isn't set up|isn't installed|is not installed|no (?:polkit )?authentication agent|requires os owner re-authentication/i.test(msg)
+      ) {
         setFallbackAuthDealId(String(params.dealId ?? ""));
       }
       setActionErr(msg);
@@ -197,7 +201,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
           <span className="text-sec">{postureText} · Alkahest contract unpinned (zero on-chain spend)</span>
         </div>
         <button className="cloak-btn-secondary inline-flex items-center gap-1.5" aria-expanded={settings}
-          onClick={() => { setSettings(!settings); setConfirming(false); setPasteRejected(false); setNotice(""); }}>
+          onClick={() => { setSettings(!settings); setConfirming(false); setConfirmingJournal(false); setPasteRejected(false); setNotice(""); }}>
           <Settings aria-hidden="true" size={14} />{settings ? "Done" : "Settings"}
         </button>
       </div>
@@ -223,12 +227,23 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
                 }}>Clear local draft</button>
               </div>
             </SubtlePanel> : <button className="cloak-btn-danger" onClick={() => setConfirming(true)}>Clear local draft…</button>}
-            <button className="cloak-btn-danger" disabled={busy || (deals.length === 0 && (snapshot?.proposals.length ?? 0) === 0)}
-              onClick={() => void runAction("clear_journal", {}, () => {
-                setEphemeralSpec(null);
-                setFundingPlan(null);
-                setNotice("Local Alkahest simulation journal cleared.");
-              }, true)}>Clear simulation journal</button>
+            {deals.length === 0 && (snapshot?.proposals.length ?? 0) === 0 ? null : confirmingJournal ? (
+              <SubtlePanel className="space-y-2">
+                <p dir="auto">Clear all staged simulation deals and pending agent proposals on this device?</p>
+                <div className="flex flex-wrap gap-2">
+                  <button className="cloak-btn-secondary" disabled={busy} onClick={() => setConfirmingJournal(false)}>Cancel</button>
+                  <button className="cloak-btn-danger" disabled={busy} onClick={() => void runAction("clear_journal", {}, () => {
+                    setConfirmingJournal(false);
+                    setEphemeralSpec(null);
+                    setFundingPlan(null);
+                    setNotice("Local Alkahest simulation journal cleared.");
+                    onAnnounce("Local Alkahest simulation journal cleared.");
+                  }, true)}>Clear simulation journal</button>
+                </div>
+              </SubtlePanel>
+            ) : (
+              <button className="cloak-btn-danger" disabled={busy} onClick={() => setConfirmingJournal(true)}>Clear simulation journal…</button>
+            )}
           </div>
         </SectionCard>
       ) : saved.unreadable ? null : <>
