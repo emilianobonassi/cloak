@@ -115,10 +115,11 @@ export function ShieldedWalletView({
   const vaultName = sb?.backingLabel || secretBackingName(platform), acctLabel = vaultDegraded ? vaultName : secretAccountLabel(platform);
 
   const phase2Act = useGuardedAsync(async (isCurrent) => {
+    const stealthPromise: Promise<StealthAddressInfoDto | null> = import.meta.env.DEV ? shieldedWalletIpc.stealthAddress() : Promise.resolve(null);
     const { values: [pool, notes, activity, chains, st, adv], errors } = await settleAll([
       ["Pool stats", shieldedWalletIpc.poolStats()], ["Notes", shieldedWalletIpc.notesAndUtxos()],
       ["Activity", shieldedWalletIpc.activityHistory()], ["Chains", shieldedWalletIpc.supportedChains()],
-      ["Stealth", Promise.resolve().then(() => (import.meta.env.DEV ? shieldedWalletIpc.stealthAddress() : null))], ["Advisory", shieldedWalletIpc.bn254Advisory()],
+      ["Stealth", stealthPromise], ["Advisory", shieldedWalletIpc.bn254Advisory()],
     ] as const);
     if (!isCurrent()) return;
     setPhase2((p) => ({ pool: pool ?? p.pool, notes: notes ?? p.notes, activity: activity ?? p.activity, chains: chains ?? p.chains }));
