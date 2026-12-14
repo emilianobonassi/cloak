@@ -107,24 +107,63 @@ public final class RuntimePackManager {
         case .direct, .offline, .torRequiredUnavailable, .torUnixSocket: nil
         }
     }
-    public nonisolated static func makeSession(for transport: PackDownloadTransport, protocolClasses: [AnyClass]? = nil) throws(Failure) -> (session: URLSession, cleanup: @Sendable () -> Void) {
-        let cfg = URLSessionConfiguration.ephemeral; cfg.waitsForConnectivity = false; cfg.timeoutIntervalForRequest = 45; cfg.timeoutIntervalForResource = 3600
-        if let protocolClasses { cfg.protocolClasses = protocolClasses }
+    public nonisolated static func makeSession(
+        for transport: PackDownloadTransport,
+        protocolClasses: [AnyClass]? = nil,
+        delegate: (any URLSessionDelegate & Sendable)? = nil
+    ) throws(Failure) -> (session: URLSession, cleanup: @Sendable () -> Void) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 3600
+        if let protocolClasses {
+            cfg.protocolClasses = protocolClasses
+        }
         switch transport {
-        case .offline: throw Failure(.partMissing, "Local only blocks runtime pack downloads. Saved data remains available offline.")
-        case .torRequiredUnavailable(let reason): throw Failure(.partMissing, reason)
-        case .torSocks5, .torHTTPConnectProxy: cfg.connectionProxyDictionary = proxyDictionary(for: transport); let s = URLSession(configuration: cfg); return (s, { s.finishTasksAndInvalidate() })
-        case .torUnixSocket(let path): let relay = try LoopbackUnixRelay(unixSocketPath: path); cfg.connectionProxyDictionary = proxyDictionary(for: .torSocks5(host: "127.0.0.1", port: relay.port)); let s = URLSession(configuration: cfg); return (s, { s.finishTasksAndInvalidate(); relay.stop() })
-        case .direct: let s = URLSession(configuration: cfg); return (s, { s.finishTasksAndInvalidate() })
+        case .offline:
+            throw Failure(.partMissing, "Local only blocks runtime pack downloads. Saved data remains available offline.")
+        case .torRequiredUnavailable(let reason):
+            throw Failure(.partMissing, reason)
+        case .torSocks5, .torHTTPConnectProxy:
+            cfg.connectionProxyDictionary = proxyDictionary(for: transport)
+            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            return (s, { s.finishTasksAndInvalidate() })
+        case .torUnixSocket(let path):
+            let relay = try LoopbackUnixRelay(unixSocketPath: path)
+            cfg.connectionProxyDictionary = proxyDictionary(for: .torSocks5(host: "127.0.0.1", port: relay.port))
+            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            return (s, {
+                s.finishTasksAndInvalidate()
+                relay.stop()
+            })
+        case .direct:
+            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            return (s, { s.finishTasksAndInvalidate() })
         }
     }
-    public nonisolated static func makeSessionAsync(for transport: PackDownloadTransport, protocolClasses: [AnyClass]? = nil) async throws(Failure) -> (session: URLSession, cleanup: @Sendable () -> Void) {
+
+    public nonisolated static func makeSessionAsync(
+        for transport: PackDownloadTransport,
+        protocolClasses: [AnyClass]? = nil,
+        delegate: (any URLSessionDelegate & Sendable)? = nil
+    ) async throws(Failure) -> (session: URLSession, cleanup: @Sendable () -> Void) {
         if case .torUnixSocket(let path) = transport {
             let relay = try await LoopbackUnixRelay.startAsync(unixSocketPath: path)
-            let built = try makeSession(for: .torSocks5(host: "127.0.0.1", port: relay.port), protocolClasses: protocolClasses)
-            return (built.session, { built.cleanup(); relay.stop() })
+            let built = try makeSession(
+                for: .torSocks5(host: "127.0.0.1", port: relay.port),
+                protocolClasses: protocolClasses,
+                delegate: delegate
+            )
+            return (built.session, {
+                built.cleanup()
+                relay.stop()
+            })
         }
-        return try makeSession(for: transport, protocolClasses: protocolClasses)
+        return try makeSession(for: transport, protocolClasses: protocolClasses, delegate: delegate)
     }
     public func state(for id: Manifest.RuntimePackID) -> PackState { states[id] ?? computeLocalState(for: id) }
     public var activeDownload: (pack: Manifest.RuntimePack, state: PackState)? {

@@ -92,9 +92,9 @@ public enum AztecBrokerPolicy {
         return labels.allSatisfy { label in
             guard !label.isEmpty else { return false }
             if label.hasPrefix("0x") {
-                return label.count > 2 && label.dropFirst(2).allSatisfy(\.isHexDigit)
+                return label.count > 2 && label.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
             }
-            return label.allSatisfy(\.isNumber)
+            return label.allSatisfy { $0.isASCII && $0.isNumber }
         }
     }
 
@@ -178,6 +178,89 @@ public struct AztecBrokerReply: Codable, Equatable, Sendable {
     }
 }
 
+public enum AztecBrokerHTTP {
+    public static let blockedRequestHeaders: Set<String> = [
+        "host",
+        "cookie",
+        "proxy-authorization",
+        "proxy-connection",
+    ]
+    public static let maxResponseBytes = 12 << 20
+
+    /// Ephemeral, proxy-bypassing loopback `URLSession` with `CloakNoRedirectDelegate.shared`.
+    public static func makeSandboxLoopbackSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
+        URLSession.cloakEphemeralNoRedirect(
+            requestTimeout: 30,
+            resourceTimeout: 60,
+            bypassProxies: true
+        ) { cfg in
+            if let protocolClasses {
+                cfg.protocolClasses = protocolClasses
+            }
+        }
+    }
+
+    /// Executes an already-allowlisted broker HTTP request over a redirect-blocking `URLSession`.
+    public static func perform(
+        _ req: AztecBrokerRequest,
+        url: URL,
+        session: URLSession,
+        maxBytes: Int = maxResponseBytes
+    ) async -> AztecBrokerReply {
+        let method = req.method.uppercased()
+        guard AztecBrokerRequest.allowedMethods.contains(method) else {
+            return .failure(id: req.id, code: "disallowed_method", message: "Disallowed broker HTTP method.")
+        }
+        var urlReq = URLRequest(url: url)
+        urlReq.httpMethod = method
+        urlReq.timeoutInterval = 30
+        urlReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        urlReq.httpShouldHandleCookies = false
+        for (k, v) in req.resolvedHeaders where !blockedRequestHeaders.contains(k.lowercased()) {
+            urlReq.setValue(v, forHTTPHeaderField: k)
+        }
+        if let b64 = req.bodyBase64 {
+            guard let body = Data(base64Encoded: b64) else {
+                return .failure(
+                    id: req.id,
+                    code: "invalid_body",
+                    message: "Broker request bodyBase64 was invalid."
+                )
+            }
+            urlReq.httpBody = body
+        }
+        do {
+            let (data, http) = try await session.cloakBoundedData(
+                for: urlReq,
+                maxBytes: maxBytes,
+                validateResponse: { response in
+                    if (300...399).contains(response.statusCode) {
+                        throw AztecWalletError.worker(
+                            code: "redirect_blocked",
+                            message: "Blocked HTTP \(response.statusCode) redirect from Aztec broker endpoint."
+                        )
+                    }
+                }
+            )
+            let code = UInt16(clamping: max(0, http.statusCode))
+            return .success(id: req.id, status: code, body: data)
+        } catch let walletErr as AztecWalletError {
+            if case .worker(let code, let message) = walletErr {
+                return .failure(id: req.id, code: code, message: message)
+            }
+            return .failure(id: req.id, code: "broker_http_error", message: walletErr.localizedDescription)
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            return .failure(
+                id: req.id,
+                code: "response_too_large",
+                message: "Broker response exceeded 12 MiB cap."
+            )
+        } catch {
+            return .failure(id: req.id, code: "broker_http_error", message: error.localizedDescription)
+        }
+    }
+}
+
 public enum AztecApprovalToken {
     /// Computes HMAC-SHA256 `v1:<expiresAt>:<hex>` matching `cloak-aztec-helper/src/ipc.rs`.
     public static func compute(hmacKey: Data, reviewId: String, proposalDigest: String, expiresAt: Int64) -> String {
@@ -223,7 +306,7 @@ public struct AztecWalletVault: Sendable {
 
 public enum AztecRPCOp: String, Codable, Sendable, CaseIterable {
     case Capabilities, CreateAccount, RestoreBackup, OpenAccount, LockAccount, SyncState, Balances
-    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile, Disconnect
+    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile, ExportBackup, Disconnect
 }
 
 public struct AztecAccountSummary: Codable, Equatable, Sendable {
@@ -291,6 +374,9 @@ public struct AztecTransport: Sendable {
     private struct OwnedReaderHandles: @unchecked Sendable {
         let stdout: FileHandle
         let wakeRead: FileHandle
+    }
+    private struct UncheckedProcessBox: @unchecked Sendable {
+        let process: Process
     }
     private final class PipeResources: @unchecked Sendable {
         let process: Process
@@ -360,7 +446,16 @@ public struct AztecTransport: Sendable {
             _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
             try? wakeWrite.close()
             try? stdin.close()
-            if process.isRunning { process.terminate() }
+            if process.isRunning {
+                process.terminate()
+                let box = UncheckedProcessBox(process: process)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) {
+                    let pid = box.process.processIdentifier
+                    if box.process.isRunning && pid > 0 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                }
+            }
         }
         deinit { terminate() }
     }
@@ -562,6 +657,36 @@ public actor AztecWalletEngine {
         guard keyHex.count == 64 else { throw AztecWalletError.stopped }
         struct Params: Encodable { let dbPath, dbKeyHex, approvalKeyHex: String }
         let res: AztecAccountSummary = try await call(create ? .CreateAccount : .OpenAccount, params: Params(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: keyHex))
+        walletId = res.walletId
+        if let gen = res.sessionGeneration { sessionGeneration = gen }
+        return res
+    }
+    public func restoreBackup(
+        dbPath: String,
+        dbKeyHex: String,
+        envelopeBase64: String,
+        passphrase: String
+    ) async throws -> AztecAccountSummary {
+        guard !stopped else { throw AztecWalletError.stopped }
+        let keyHex = approvalKeyHex
+        guard keyHex.count == 64 else { throw AztecWalletError.stopped }
+        struct Params: Encodable {
+            let dbPath: String
+            let dbKeyHex: String
+            let envelopeBase64: String
+            let passphrase: String
+            let approvalKeyHex: String
+        }
+        let res: AztecAccountSummary = try await call(
+            .RestoreBackup,
+            params: Params(
+                dbPath: dbPath,
+                dbKeyHex: dbKeyHex,
+                envelopeBase64: envelopeBase64,
+                passphrase: passphrase,
+                approvalKeyHex: keyHex
+            )
+        )
         walletId = res.walletId
         if let gen = res.sessionGeneration { sessionGeneration = gen }
         return res

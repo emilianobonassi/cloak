@@ -2,6 +2,7 @@
 import CloakControl
 @testable import CloakSupervisor
 import CryptoKit
+import Darwin
 import Foundation
 import os
 import Security
@@ -329,6 +330,527 @@ struct AztecWalletTests {
         }
         #expect(Manifest.RuntimePackID.aztec.isDirectoryPack)
         #expect(Manifest.RuntimePackID.aztec.isFundsPack)
+    }
+
+    @Test("AztecWalletEngine restoreBackup passes approvalKeyHex and ExportBackup round-trips")
+    func restoreBackupPassesApprovalKeyAndExportBackupWorks() async throws {
+        let capturedApprovalHex = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let capturedPassphrase = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        let transport = AztecTransport(sendRequest: { line, activeOpId, _ in
+            let reqObj = (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
+            let op = reqObj["op"] as? String ?? ""
+            let opId = reqObj["opId"] as? String ?? ""
+            let params = reqObj["params"] as? [String: Any] ?? [:]
+            #expect(opId == activeOpId)
+
+            switch op {
+            case "RestoreBackup":
+                let keyHex = params["approvalKeyHex"] as? String
+                let pass = params["passphrase"] as? String
+                capturedApprovalHex.withLock { $0 = keyHex }
+                capturedPassphrase.withLock { $0 = pass }
+                return try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": [
+                        "walletId": "azw_restored",
+                        "network": "testnet",
+                        "accountAddress": "0x" + String(repeating: "c", count: 64),
+                        "status": "reconciling",
+                        "sessionGeneration": 4,
+                    ],
+                ])
+            case "ExportBackup":
+                return try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": [
+                        "format": "regents-cloak-aztec-recovery",
+                        "version": 1,
+                        "envelopeBase64": "eyJmb3JtYXQiOiJyZWdlbnRzLWNsb2FrLWF6dGVjLXJlY292ZXJ5In0=",
+                    ],
+                ])
+            case "AuthorizePayment":
+                let tok = params["approvalToken"] as? String ?? ""
+                #expect(tok.hasPrefix("v1:"))
+                return try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": ["reviewId": "rev-restored", "authorized": true],
+                ])
+            case "SignAndPersist":
+                return try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": [
+                        "reviewId": "rev-restored",
+                        "txHash": "0x" + String(repeating: "d", count: 64),
+                        "durablyPersisted": true,
+                    ],
+                ])
+            default:
+                return try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": ["ok": true],
+                ])
+            }
+        })
+
+        let engine = try AztecWalletEngine(
+            transport: transport,
+            network: .testnet,
+            broker: { req in .failure(id: req.id, code: "offline", message: "offline") }
+        )
+
+        let restored = try await engine.restoreBackup(
+            dbPath: "/tmp/restored.sqlite",
+            dbKeyHex: String(repeating: "2", count: 64),
+            envelopeBase64: "ZHVtbXk=",
+            passphrase: "correct-horse-battery-staple"
+        )
+        #expect(restored.walletId == "azw_restored")
+        #expect(restored.status == "reconciling")
+        #expect(await engine.walletId == "azw_restored")
+        #expect(await engine.sessionGeneration == 4)
+        #expect(capturedApprovalHex.withLock { $0 } == (await engine.approvalKeyHex))
+        #expect(capturedPassphrase.withLock { $0 } == "correct-horse-battery-staple")
+
+        struct ExportParams: Encodable { let passphrase: String }
+        struct ExportReply: Decodable {
+            let format: String
+            let version: UInt32
+            let envelopeBase64: String
+        }
+        let exported: ExportReply = try await engine.call(
+            .ExportBackup,
+            params: ExportParams(passphrase: "correct-horse-battery-staple")
+        )
+        #expect(exported.format == "regents-cloak-aztec-recovery")
+        #expect(exported.version == 1)
+
+        let signed = try await engine.authorizeAndSign(reviewId: "rev-restored", proposalDigest: "feedface")
+        #expect(signed.durablyPersisted)
+    }
+
+    @Test("Real DM-1 sandbox-exec + PipeActor enforces zero-network, write confinement, multi-chunk broker_http, and fail-closed guards")
+    func realSandboxedSeatbeltPipeActorBrokerAndConfinement() async throws {
+        let root = URL(filePath: "/tmp/cloak-aztec-real-\(UUID().uuidString)")
+        let outsideProbe = URL(filePath: "/private/tmp/cloak-aztec-outside-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outsideProbe)
+        }
+        let binDir = root.appending(path: "bin")
+        let dataDir = root.appending(path: "data")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let scriptURL = binDir.appending(path: "mock-aztec-helper.py")
+        let scriptSource = """
+        #!/usr/bin/python3
+        import base64, hashlib, json, os, socket, sys
+
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            op = req.get("op")
+            op_id = req.get("opId")
+            params = req.get("params", {})
+
+            if op == "SyncState":
+                bad_role = {
+                    "type": "broker_http",
+                    "id": 1,
+                    "role": "clearnet_evil",
+                    "opId": op_id,
+                    "method": "POST",
+                    "url": "https://testnet-node.aztec.network",
+                }
+                sys.stdout.write(json.dumps(bad_role) + "\\n")
+                sys.stdout.flush()
+                r1 = json.loads(sys.stdin.readline())
+
+                bad_op = {
+                    "type": "broker_http",
+                    "id": 2,
+                    "role": "aztec_sync",
+                    "opId": "forged-op-id",
+                    "method": "GET",
+                    "url": "https://testnet-node.aztec.network",
+                }
+                sys.stdout.write(json.dumps(bad_op) + "\\n")
+                sys.stdout.flush()
+                r2 = json.loads(sys.stdin.readline())
+
+                good_req = {
+                    "type": "broker_http",
+                    "id": 3,
+                    "role": "aztec_sync",
+                    "opId": op_id,
+                    "method": "POST",
+                    "url": "https://testnet-node.aztec.network",
+                    "headers": {"content-type": "application/json"},
+                }
+                sys.stdout.write(json.dumps(good_req) + "\\n")
+                sys.stdout.flush()
+                r3 = json.loads(sys.stdin.readline())
+                ok3 = r3.get("ok") or {}
+                body = base64.b64decode(ok3.get("bodyBase64", ""))
+                digest_ok = hashlib.sha256(body).hexdigest() == ok3.get("sha256Hex")
+                resp = {
+                    "schemaVersion": 1,
+                    "opId": op_id,
+                    "ok": True,
+                    "result": {
+                        "badRoleCode": (r1.get("error") or {}).get("code", ""),
+                        "badOpCode": (r2.get("error") or {}).get("code", ""),
+                        "verifiedBytes": len(body),
+                        "digestMatches": digest_ok,
+                        "echoPad": "z" * 73728,
+                    },
+                }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            elif op == "Capabilities":
+                inside_path = os.path.join(os.environ["CLOAK_AZTEC_DATA_DIR"], "inside.txt")
+                outside_path = params["outsidePath"]
+                try:
+                    with open(inside_path, "w") as fp:
+                        fp.write("confined-ok")
+                    inside_status = "ok"
+                except Exception as exc:
+                    inside_status = type(exc).__name__
+                try:
+                    with open(outside_path, "w") as fp:
+                        fp.write("escape-bug")
+                    outside_status = "ALLOWED"
+                except PermissionError:
+                    outside_status = "EPERM"
+                except Exception as exc:
+                    outside_status = type(exc).__name__
+                try:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(1.0)
+                    sock.connect(("1.1.1.1", 443))
+                    sock.close()
+                    net_status = "ALLOWED"
+                except PermissionError:
+                    net_status = "EPERM"
+                except OSError as exc:
+                    net_status = f"OSERR:{exc.errno}"
+                resp = {
+                    "schemaVersion": 1,
+                    "opId": op_id,
+                    "ok": True,
+                    "result": {
+                        "insideWrite": inside_status,
+                        "outsideWrite": outside_status,
+                        "networkBlocked": net_status,
+                    },
+                }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+        """
+        let scriptData = Data(scriptSource.utf8)
+        try scriptData.write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        let sha256 = SHA256.hash(data: scriptData).map { String(format: "%02x", $0) }.joined()
+
+        let brokerCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let largePayload = Data(repeating: 0x5A, count: 98_304)
+
+        let transport = try AztecTransport.sandboxed(
+            binaryURL: scriptURL,
+            expectedSHA256: sha256,
+            dataDirectory: dataDir
+        )
+        let engine = try AztecWalletEngine(
+            transport: transport,
+            network: .testnet,
+            broker: { req in
+                brokerCalls.withLock { $0 += 1 }
+                return .success(id: req.id, status: 200, body: largePayload)
+            }
+        )
+        defer { Task { await engine.stop() } }
+
+        struct BrokerProbeResult: Decodable {
+            let badRoleCode: String
+            let badOpCode: String
+            let verifiedBytes: Int
+            let digestMatches: Bool
+            let echoPad: String
+        }
+        let brokerProbe: BrokerProbeResult = try await engine.call(
+            .SyncState,
+            params: AztecWalletEngine.EmptyParams()
+        )
+        #expect(brokerProbe.badRoleCode == "disallowed_role")
+        #expect(brokerProbe.badOpCode == "mismatched_op_id")
+        #expect(brokerProbe.verifiedBytes == 98_304)
+        #expect(brokerProbe.digestMatches)
+        #expect(brokerProbe.echoPad.count == 73_728)
+        #expect(brokerCalls.withLock { $0 } == 1)
+
+        struct SandboxParams: Encodable { let outsidePath: String }
+        struct SandboxProbeResult: Decodable {
+            let insideWrite: String
+            let outsideWrite: String
+            let networkBlocked: String
+        }
+        let sbProbe: SandboxProbeResult = try await engine.call(
+            .Capabilities,
+            params: SandboxParams(outsidePath: outsideProbe.path)
+        )
+        #expect(sbProbe.insideWrite == "ok")
+        #expect(sbProbe.outsideWrite == "EPERM")
+        #expect(sbProbe.networkBlocked == "EPERM")
+        #expect(!FileManager.default.fileExists(atPath: outsideProbe.path))
+
+        await engine.stop()
+        #expect(!(await engine.isRunning))
+    }
+
+    @Test("Real DM-1 PipeActor stop() and Task.cancel() return promptly and reap SIGTERM-ignoring children")
+    func realSandboxedStopAndTaskCancelNeverHangOnSigtermIgnoringChild() async throws {
+        let root = URL(filePath: "/tmp/cloak-aztec-hang-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let binDir = root.appending(path: "bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let scriptURL = binDir.appending(path: "hang-helper.py")
+        let scriptSource = """
+        #!/usr/bin/python3
+        import os, signal, sys, time
+
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _ = sys.stdin.readline()
+        pid_file = os.path.join(os.environ["CLOAK_AZTEC_DATA_DIR"], "child.pid")
+        with open(pid_file, "w") as fp:
+            fp.write(str(os.getpid()))
+            fp.flush()
+        time.sleep(30)
+        """
+        let scriptData = Data(scriptSource.utf8)
+        try scriptData.write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        let sha256 = SHA256.hash(data: scriptData).map { String(format: "%02x", $0) }.joined()
+
+        func waitForChildPID(in dir: URL) async throws -> pid_t {
+            let pidURL = dir.appending(path: "child.pid")
+            for _ in 0..<60 {
+                if let raw = try? String(contentsOf: pidURL, encoding: .utf8),
+                   let pid = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   pid > 0 {
+                    return pid
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            throw AztecWalletError.stopped
+        }
+
+        // Case 1: Explicit engine.stop() unblocks in-flight call immediately and SIGKILL-reaps child.
+        let dataDir1 = root.appending(path: "run1")
+        let transport1 = try AztecTransport.sandboxed(
+            binaryURL: scriptURL,
+            expectedSHA256: sha256,
+            dataDirectory: dataDir1
+        )
+        let engine1 = try AztecWalletEngine(
+            transport: transport1,
+            network: .testnet,
+            broker: { req in .failure(id: req.id, code: "offline", message: "offline") }
+        )
+        let callTask1 = Task {
+            let _: AztecAck = try await engine1.call(.SyncState, params: AztecWalletEngine.EmptyParams())
+        }
+        let pid1 = try await waitForChildPID(in: dataDir1)
+        let start1 = ContinuousClock.now
+        await engine1.stop()
+        let result1 = await callTask1.result
+        let elapsed1 = ContinuousClock.now - start1
+        #expect(elapsed1 < .seconds(2))
+        if case .success = result1 { Issue.record("Expected in-flight call to fail on stop()") }
+        #expect(!(await engine1.isRunning))
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(Darwin.kill(pid1, 0) != 0)
+
+        // Case 2: Task.cancel() unblocks in-flight call immediately and SIGKILL-reaps child.
+        let dataDir2 = root.appending(path: "run2")
+        let transport2 = try AztecTransport.sandboxed(
+            binaryURL: scriptURL,
+            expectedSHA256: sha256,
+            dataDirectory: dataDir2
+        )
+        let engine2 = try AztecWalletEngine(
+            transport: transport2,
+            network: .testnet,
+            broker: { req in .failure(id: req.id, code: "offline", message: "offline") }
+        )
+        let callTask2 = Task {
+            let _: AztecAck = try await engine2.call(.SyncState, params: AztecWalletEngine.EmptyParams())
+        }
+        let pid2 = try await waitForChildPID(in: dataDir2)
+        let start2 = ContinuousClock.now
+        callTask2.cancel()
+        let result2 = await callTask2.result
+        let elapsed2 = ContinuousClock.now - start2
+        #expect(elapsed2 < .seconds(2))
+        if case .success = result2 { Issue.record("Expected in-flight call to fail on Task.cancel()") }
+        #expect(!(await engine2.isRunning))
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(Darwin.kill(pid2, 0) != 0)
+    }
+
+    @Test("Aztec broker sandbox and Tor URLSessions attach CloakNoRedirectDelegate and never follow HTTP 302 redirects")
+    func brokerSessionsBlock302RedirectsOnSandboxAndTor() async throws {
+        let trapServer = try LoopbackHTTPFixtureServer(
+            response: "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nLEAKED"
+        )
+        defer { trapServer.stop() }
+
+        let redirectLocation = "http://127.0.0.1:\(trapServer.port)/escaped"
+        let redirectServer = try LoopbackHTTPFixtureServer(
+            response: "HTTP/1.1 302 Found\r\nLocation: \(redirectLocation)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        defer { redirectServer.stop() }
+
+        let redirectURL = try #require(URL(string: "http://127.0.0.1:\(redirectServer.port)/rpc"))
+        let brokerReq = AztecBrokerRequest(
+            type: "broker_http",
+            id: 42,
+            role: "aztec_sync",
+            opId: "op-302",
+            method: "POST",
+            url: redirectURL.absoluteString,
+            headers: ["content-type": "application/json"],
+            bodyBase64: Data("{}".utf8).base64EncodedString()
+        )
+
+        // 1. Sandbox loopback session: verifies CloakNoRedirectDelegate + empty proxy dict + zero 302 follow.
+        let sandboxSession = AztecBrokerHTTP.makeSandboxLoopbackSession()
+        defer { sandboxSession.invalidateAndCancel() }
+        #expect(sandboxSession.delegate is CloakNoRedirectDelegate)
+        #expect(sandboxSession.configuration.connectionProxyDictionary?.isEmpty == true)
+
+        let (_, rawSandboxResp) = try await sandboxSession.data(for: URLRequest(url: redirectURL))
+        #expect((rawSandboxResp as? HTTPURLResponse)?.statusCode == 302)
+        #expect(trapServer.requestCount == 0)
+
+        let sandboxReply = await AztecBrokerHTTP.perform(brokerReq, url: redirectURL, session: sandboxSession)
+        #expect(sandboxReply.ok == nil)
+        #expect(sandboxReply.error?.code == "redirect_blocked")
+        #expect(trapServer.requestCount == 0)
+
+        // 2. RuntimePackManager Tor SOCKS5 session: verifies delegate wiring + Tor proxy dict.
+        let torBuilt = try await RuntimePackManager.makeSessionAsync(
+            for: .torSocks5(host: "127.0.0.1", port: 9050),
+            delegate: CloakNoRedirectDelegate.shared
+        )
+        defer { torBuilt.cleanup() }
+        #expect(torBuilt.session.delegate is CloakNoRedirectDelegate)
+        #expect(torBuilt.session.configuration.connectionProxyDictionary?["SOCKSEnable"] as? Int == 1)
+
+        // 3. RuntimePackManager session with CloakNoRedirectDelegate refuses live HTTP 302 without following.
+        let directBuilt = try await RuntimePackManager.makeSessionAsync(
+            for: .direct,
+            delegate: CloakNoRedirectDelegate.shared
+        )
+        defer { directBuilt.cleanup() }
+        #expect(directBuilt.session.delegate is CloakNoRedirectDelegate)
+
+        let (_, rawBuiltResp) = try await directBuilt.session.data(for: URLRequest(url: redirectURL))
+        #expect((rawBuiltResp as? HTTPURLResponse)?.statusCode == 302)
+        #expect(trapServer.requestCount == 0)
+
+        let builtReply = await AztecBrokerHTTP.perform(brokerReq, url: redirectURL, session: directBuilt.session)
+        #expect(builtReply.ok == nil)
+        #expect(builtReply.error?.code == "redirect_blocked")
+        #expect(trapServer.requestCount == 0)
+        #expect(redirectServer.requestCount == 4)
+    }
+}
+
+private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
+    let port: UInt16
+    private let state = OSAllocatedUnfairLock<(stopped: Bool, hits: Int)>(initialState: (false, 0))
+
+    init(response: String) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw AztecWalletError.stopped }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        addr.sin_port = 0
+        let boundOK = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard boundOK, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw AztecWalletError.stopped
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard gotName else {
+            Darwin.close(fd)
+            throw AztecWalletError.stopped
+        }
+        self.port = UInt16(bigEndian: bound.sin_port)
+        let sharedState = self.state
+        let responseBytes = Array(response.utf8)
+        DispatchQueue(label: "sh.regents.cloak.aztec.test.http.\(self.port)").async {
+            defer { Darwin.close(fd) }
+            while !sharedState.withLock({ $0.stopped }) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, 50)
+                if pr <= 0 { continue }
+                let clientFD = Darwin.accept(fd, nil, nil)
+                if clientFD < 0 { continue }
+                sharedState.withLock { $0.hits += 1 }
+                var reqBuf = [UInt8](repeating: 0, count: 4096)
+                var rpfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+                if Darwin.poll(&rpfd, 1, 500) > 0 {
+                    _ = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+                }
+                _ = responseBytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        return Darwin.write(clientFD, base, raw.count)
+                    }
+                    return 0
+                }
+                Darwin.close(clientFD)
+            }
+        }
+    }
+
+    var requestCount: Int {
+        state.withLock { $0.hits }
+    }
+
+    func stop() {
+        state.withLock { $0.stopped = true }
+    }
+
+    deinit {
+        stop()
     }
 }
 
