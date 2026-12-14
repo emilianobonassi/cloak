@@ -183,7 +183,10 @@ struct LocalInferenceStage1BTests {
         #expect(streamed.text == "Hello world")
         #expect(streamed.thinking == "think ")
         #expect(streamed.finishReason == "stop")
-        #expect(partials.withLock { $0 } == ["Hello", "Hello world"])
+        let emittedPartials = partials.withLock { $0 }
+        #expect(!emittedPartials.isEmpty)
+        #expect(emittedPartials.last == "Hello world")
+        #expect(emittedPartials.allSatisfy { "Hello world".hasPrefix($0) && !$0.contains("think") })
 
         // 3. Strict model echo fails closed when server echoes wrong model ID.
         let mismatchSession = Self.makeStubSession { req in

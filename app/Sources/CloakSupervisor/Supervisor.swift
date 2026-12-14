@@ -320,7 +320,13 @@ public final class Supervisor {
         }
         guard let request = LocalLlama.request(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON) else { throw .tooLong }
         _ = await settled(); guard !Task.isCancelled else { throw .stopped }
-        if managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting) {
+        let mlxNeedsStop: Bool
+        if managedMlxSnapshot != nil {
+            mlxNeedsStop = true
+        } else {
+            mlxNeedsStop = await managedMlxServe.isActiveOrStarting
+        }
+        if mlxNeedsStop {
             await managedMlxServe.stop()
             clearManagedMlxSnapshotLocally()
             guard !Task.isCancelled else { throw .stopped }
