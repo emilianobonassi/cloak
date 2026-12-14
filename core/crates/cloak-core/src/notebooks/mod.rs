@@ -90,7 +90,12 @@ pub struct NotebookCell {
 
 impl NotebookCell {
     fn new(id: &str, name: &str, cell_type: NotebookCellType, code: impl Into<String>) -> Self {
-        Self { cell_id: id.into(), name: name.into(), cell_type, code: code.into() }
+        Self {
+            cell_id: id.into(),
+            name: name.into(),
+            cell_type,
+            code: code.into(),
+        }
     }
 }
 
@@ -155,7 +160,9 @@ impl MarimoExportFormat {
             "markdown" | "md" => Ok(Self::Markdown),
             "wasm" | "wasmhtml" | "wasm_html" => Ok(Self::WasmHtml),
             "snapshot" | "sessionsnapshot" | "session_snapshot" => Ok(Self::SessionSnapshot),
-            other => Err(ScienceError::InvalidState(format!("unsupported export format '{other}'"))),
+            other => Err(ScienceError::InvalidState(format!(
+                "unsupported export format '{other}'"
+            ))),
         }
     }
 
@@ -182,21 +189,40 @@ pub struct WasmCompatibilityReport {
 }
 
 const WASM_UNSUPPORTED_PACKAGES: &[&str] = &[
-    "torch", "tensorflow", "jax", "cuda", "cupy", "multiprocessing",
-    "subprocess", "duckdb", "psycopg2", "ctypes", "mlx", "vllm",
+    "torch",
+    "tensorflow",
+    "jax",
+    "cuda",
+    "cupy",
+    "multiprocessing",
+    "subprocess",
+    "duckdb",
+    "psycopg2",
+    "ctypes",
+    "mlx",
+    "vllm",
 ];
 
-pub fn check_wasm_compatibility(dependencies: &[String], source_code: &str) -> WasmCompatibilityReport {
+pub fn check_wasm_compatibility(
+    dependencies: &[String],
+    source_code: &str,
+) -> WasmCompatibilityReport {
     let low_src = source_code.to_ascii_lowercase();
     let mut bad = Vec::new();
     for dep in dependencies {
-        let base = dep.split(['=', '>', '<', '~', '[', ' ']).next().unwrap_or(dep).trim().to_ascii_lowercase();
+        let base = dep
+            .split(['=', '>', '<', '~', '[', ' '])
+            .next()
+            .unwrap_or(dep)
+            .trim()
+            .to_ascii_lowercase();
         if WASM_UNSUPPORTED_PACKAGES.contains(&base.as_str()) && !bad.contains(&base) {
             bad.push(base);
         }
     }
     for pkg in WASM_UNSUPPORTED_PACKAGES {
-        if (low_src.contains(&format!("import {pkg}")) || low_src.contains(&format!("from {pkg} import")))
+        if (low_src.contains(&format!("import {pkg}"))
+            || low_src.contains(&format!("from {pkg} import")))
             && !bad.iter().any(|b| b == pkg)
         {
             bad.push((*pkg).into());
@@ -207,7 +233,10 @@ pub fn check_wasm_compatibility(dependencies: &[String], source_code: &str) -> W
         warnings.push("Host filesystem paths are unavailable inside Pyodide/WASM.".into());
     }
     if !bad.is_empty() {
-        warnings.push(format!("MW compatibility refusal: unsupported packages ({}).", bad.join(", ")));
+        warnings.push(format!(
+            "MW compatibility refusal: unsupported packages ({}).",
+            bad.join(", ")
+        ));
     }
     WasmCompatibilityReport {
         compatible: bad.is_empty(),
@@ -221,10 +250,18 @@ pub fn check_wasm_compatibility(dependencies: &[String], source_code: &str) -> W
 pub fn validate_dependency_spec(spec: &str) -> Result<String, ScienceError> {
     let clean = spec.trim();
     if clean.is_empty() || clean.len() > 200 {
-        return Err(ScienceError::InvalidState("dependency spec must be 1..=200 characters".into()));
+        return Err(ScienceError::InvalidState(
+            "dependency spec must be 1..=200 characters".into(),
+        ));
     }
-    if clean.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '\\' | '#' | ';') || !(c.is_ascii_graphic() || c == ' ')) {
-        return Err(ScienceError::InvalidState(format!("dependency spec contains forbidden characters: {clean:?}")));
+    if clean.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '\\' | '#' | ';')
+            || !(c.is_ascii_graphic() || c == ' ')
+    }) {
+        return Err(ScienceError::InvalidState(format!(
+            "dependency spec contains forbidden characters: {clean:?}"
+        )));
     }
     Ok(clean.into())
 }
@@ -232,15 +269,55 @@ pub fn validate_dependency_spec(spec: &str) -> Result<String, ScienceError> {
 fn is_python_keyword(ident: &str) -> bool {
     matches!(
         ident,
-        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
-            | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
-            | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
-            | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield"
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
     )
 }
 
 pub fn sanitize_python_ident(raw: &str, fallback_idx: usize) -> String {
-    let mut s: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if s.is_empty() || s.chars().all(|c| c == '_') {
         return format!("cell_{fallback_idx}");
     }
@@ -274,11 +351,21 @@ pub fn build_pep723_header(dependencies: &[String]) -> String {
             deps.push(clean);
         }
     }
-    let items = deps.iter().map(|d| format!("#   {},", py_string_literal(d))).collect::<Vec<_>>().join("\n");
-    format!("# /// script\n# requires-python = \">={PINNED_PYTHON_VERSION}\"\n# dependencies = [\n{items}\n# ]\n# ///\n")
+    let items = deps
+        .iter()
+        .map(|d| format!("#   {},", py_string_literal(d)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "# /// script\n# requires-python = \">={PINNED_PYTHON_VERSION}\"\n# dependencies = [\n{items}\n# ]\n# ///\n"
+    )
 }
 
-pub fn render_marimo_source(title: &str, dependencies: &[String], cells: &[NotebookCell]) -> String {
+pub fn render_marimo_source(
+    title: &str,
+    dependencies: &[String],
+    cells: &[NotebookCell],
+) -> String {
     let mut out = build_pep723_header(dependencies);
     out.push_str(&format!(
         "\nimport marimo\n\n__generated_with = \"{PINNED_MARIMO_VERSION}\"\napp = marimo.App(width=\"medium\", app_title={})\n\n",
@@ -295,8 +382,14 @@ pub fn render_marimo_source(title: &str, dependencies: &[String], cells: &[Noteb
         }
         out.push_str(&format!("@app.cell\ndef {fn_name}():\n"));
         match cell.cell_type {
-            NotebookCellType::Markdown => out.push_str(&format!("    import marimo as mo\n    mo.md({})\n    return\n\n", py_string_literal(&cell.code))),
-            NotebookCellType::Sql => out.push_str(&format!("    import marimo as mo\n    _df = mo.sql({})\n    _df\n    return\n\n", py_string_literal(&cell.code))),
+            NotebookCellType::Markdown => out.push_str(&format!(
+                "    import marimo as mo\n    mo.md({})\n    return\n\n",
+                py_string_literal(&cell.code)
+            )),
+            NotebookCellType::Sql => out.push_str(&format!(
+                "    import marimo as mo\n    _df = mo.sql({})\n    _df\n    return\n\n",
+                py_string_literal(&cell.code)
+            )),
             NotebookCellType::Python => {
                 for line in cell.code.lines() {
                     out.push_str(&format!("    {line}\n"));
@@ -312,15 +405,27 @@ pub fn render_marimo_source(title: &str, dependencies: &[String], cells: &[Noteb
     out
 }
 
-pub fn import_ipynb_bytes(title: &str, raw: &[u8]) -> Result<(Vec<NotebookCell>, Vec<String>), ScienceError> {
-    let val: Value = serde_json::from_slice(raw).map_err(|e| ScienceError::InvalidState(format!("invalid .ipynb: {e}")))?;
-    let raw_cells = val.get("cells").and_then(Value::as_array)
+pub fn import_ipynb_bytes(
+    title: &str,
+    raw: &[u8],
+) -> Result<(Vec<NotebookCell>, Vec<String>), ScienceError> {
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| ScienceError::InvalidState(format!("invalid .ipynb: {e}")))?;
+    let raw_cells = val
+        .get("cells")
+        .and_then(Value::as_array)
         .ok_or_else(|| ScienceError::InvalidState("ipynb missing 'cells'".into()))?;
     let (mut cells, mut warnings, mut stripped) = (Vec::new(), Vec::new(), 0usize);
     let mut assigned = HashSet::new();
     for (idx, item) in raw_cells.iter().enumerate() {
-        let kind = item.get("cell_type").and_then(Value::as_str).unwrap_or("code");
-        stripped += item.get("outputs").and_then(Value::as_array).map_or(0, Vec::len);
+        let kind = item
+            .get("cell_type")
+            .and_then(Value::as_str)
+            .unwrap_or("code");
+        stripped += item
+            .get("outputs")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         let code = match item.get("source") {
             Some(Value::Array(lines)) => lines.iter().filter_map(Value::as_str).collect::<String>(),
             Some(Value::String(s)) => s.clone(),
@@ -330,21 +435,38 @@ pub fn import_ipynb_bytes(title: &str, raw: &[u8]) -> Result<(Vec<NotebookCell>,
             for line in code.lines() {
                 let t = line.trim();
                 if t.starts_with('%') || t.starts_with('!') {
-                    warnings.push(format!("Cell {}: Jupyter magic/shell '{t}' needs manual refactor.", idx + 1));
+                    warnings.push(format!(
+                        "Cell {}: Jupyter magic/shell '{t}' needs manual refactor.",
+                        idx + 1
+                    ));
                 }
                 if let Some((lhs, _)) = t.split_once('=') {
                     let var = lhs.trim();
-                    if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !assigned.insert(var.to_string()) {
+                    if !var.is_empty()
+                        && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !assigned.insert(var.to_string())
+                    {
                         warnings.push(format!("Cell {}: Variable '{var}' reassigned across cells (forbidden in marimo).", idx + 1));
                     }
                 }
             }
         }
-        let ct = if kind == "markdown" { NotebookCellType::Markdown } else { NotebookCellType::Python };
-        cells.push(NotebookCell::new(&format!("cell-{}", idx + 1), &format!("cell_{}", idx + 1), ct, code));
+        let ct = if kind == "markdown" {
+            NotebookCellType::Markdown
+        } else {
+            NotebookCellType::Python
+        };
+        cells.push(NotebookCell::new(
+            &format!("cell-{}", idx + 1),
+            &format!("cell_{}", idx + 1),
+            ct,
+            code,
+        ));
     }
     if stripped > 0 {
-        warnings.push(format!("Stripped {stripped} stored output(s); '{title}' defaults to SourceOnly."));
+        warnings.push(format!(
+            "Stripped {stripped} stored output(s); '{title}' defaults to SourceOnly."
+        ));
     }
     Ok((cells, warnings))
 }
@@ -386,7 +508,9 @@ pub fn import_python_script_bytes(
                         deps.push(valid);
                     }
                 } else {
-                    warnings.push(format!("Skipped unsafe PEP 723 dependency spec '{cleaned}'."));
+                    warnings.push(format!(
+                        "Skipped unsafe PEP 723 dependency spec '{cleaned}'."
+                    ));
                 }
             }
         }
@@ -397,19 +521,20 @@ pub fn import_python_script_bytes(
     if has_percent {
         let mut cur_type = NotebookCellType::Python;
         let mut cur_lines: Vec<String> = Vec::new();
-        let flush = |cells: &mut Vec<NotebookCell>, ct: NotebookCellType, lines: &mut Vec<String>| {
-            let body = lines.join("\n").trim().to_string();
-            lines.clear();
-            if !body.is_empty() {
-                let idx = cells.len() + 1;
-                cells.push(NotebookCell::new(
-                    &format!("cell-{idx}"),
-                    &format!("cell_{idx}"),
-                    ct,
-                    body,
-                ));
-            }
-        };
+        let flush =
+            |cells: &mut Vec<NotebookCell>, ct: NotebookCellType, lines: &mut Vec<String>| {
+                let body = lines.join("\n").trim().to_string();
+                lines.clear();
+                if !body.is_empty() {
+                    let idx = cells.len() + 1;
+                    cells.push(NotebookCell::new(
+                        &format!("cell-{idx}"),
+                        &format!("cell_{idx}"),
+                        ct,
+                        body,
+                    ));
+                }
+            };
         for line in text.lines() {
             let trimmed = line.trim_start();
             if let Some(hdr) = trimmed.strip_prefix("# %%") {
@@ -420,7 +545,12 @@ pub fn import_python_script_bytes(
                     NotebookCellType::Python
                 };
             } else if cur_type == NotebookCellType::Markdown {
-                cur_lines.push(line.strip_prefix("# ").or_else(|| line.strip_prefix('#')).unwrap_or(line).to_string());
+                cur_lines.push(
+                    line.strip_prefix("# ")
+                        .or_else(|| line.strip_prefix('#'))
+                        .unwrap_or(line)
+                        .to_string(),
+                );
             } else {
                 cur_lines.push(line.to_string());
             }
@@ -484,7 +614,11 @@ pub struct NotebookDocument {
 
 impl NotebookDocument {
     pub fn capability_fingerprint(&self) -> String {
-        let files: Vec<String> = self.file_grants.iter().map(|g| format!("{}:ro={}", g.path, g.read_only)).collect();
+        let files: Vec<String> = self
+            .file_grants
+            .iter()
+            .map(|g| format!("{}:ro={}", g.path, g.read_only))
+            .collect();
         compute_capability_fingerprint(&self.dependencies, &files, &self.network_policy)
     }
 
@@ -538,7 +672,8 @@ impl NotebookService {
     pub fn open(data_dir: &Path) -> Result<Self, ScienceError> {
         let path = data_dir.join("notebooks").join("index.json");
         let mut docs: Vec<NotebookDocument> = match fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?,
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(ScienceError::JournalPersistence(e.to_string())),
         };
@@ -547,14 +682,21 @@ impl NotebookService {
         for doc in &mut docs {
             if let Some(run_id) = doc.active_run_id.take() {
                 doc.dirty_transient_outputs_lost = true;
-                if let Some(rec) = doc.execution_history.iter_mut().find(|r| r.record_id == run_id) {
+                if let Some(rec) = doc
+                    .execution_history
+                    .iter_mut()
+                    .find(|r| r.record_id == run_id)
+                {
                     rec.ended_at = Some(now);
                     rec.exit_status = "interrupted_recovered".into();
                 }
                 changed = true;
             }
         }
-        let svc = Self { data_dir: data_dir.to_path_buf(), docs };
+        let svc = Self {
+            data_dir: data_dir.to_path_buf(),
+            docs,
+        };
         if changed {
             svc.persist()?;
         }
@@ -575,12 +717,16 @@ impl NotebookService {
     }
 
     pub fn get(&self, doc_id: &str) -> Result<&NotebookDocument, ScienceError> {
-        self.docs.iter().find(|d| d.document_id == doc_id)
+        self.docs
+            .iter()
+            .find(|d| d.document_id == doc_id)
             .ok_or_else(|| ScienceError::InvalidState(format!("notebook '{doc_id}' not found")))
     }
 
     fn get_mut(&mut self, doc_id: &str) -> Result<&mut NotebookDocument, ScienceError> {
-        self.docs.iter_mut().find(|d| d.document_id == doc_id)
+        self.docs
+            .iter_mut()
+            .find(|d| d.document_id == doc_id)
             .ok_or_else(|| ScienceError::InvalidState(format!("notebook '{doc_id}' not found")))
     }
 
@@ -594,14 +740,22 @@ impl NotebookService {
         let mut clean_deps = Vec::with_capacity(dependencies.len());
         for d in dependencies {
             let valid = validate_dependency_spec(&d)?;
-            if !clean_deps.iter().any(|x: &String| x.eq_ignore_ascii_case(&valid)) {
+            if !clean_deps
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(&valid))
+            {
                 clean_deps.push(valid);
             }
         }
-        let clean_title = if title.trim().is_empty() { "Untitled Notebook" } else { title.trim() };
+        let clean_title = if title.trim().is_empty() {
+            "Untitled Notebook"
+        } else {
+            title.trim()
+        };
         let doc_id = format!("nb-{}", Uuid::new_v4().simple());
         let ws_dir = self.workspace_dir(&doc_id);
-        storage::make_owner_only_dir(&ws_dir).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        storage::make_owner_only_dir(&ws_dir)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         let cell_list = cells.unwrap_or_else(|| {
             vec![
                 NotebookCell::new("cell-1", "intro", NotebookCellType::Markdown, format!("# {clean_title}\n\nLocal-first reactive marimo notebook managed by Regents Cloak.")),
@@ -620,7 +774,11 @@ impl NotebookService {
             dependencies: clean_deps,
             file_grants: Vec::new(),
             permission: NotebookPermission::from_preset(NotebookAgentPolicyPreset::Inspect, None),
-            provenance: NotebookProvenance { origin, marimo_version: PINNED_MARIMO_VERSION.into(), python_version: PINNED_PYTHON_VERSION.into() },
+            provenance: NotebookProvenance {
+                origin,
+                marimo_version: PINNED_MARIMO_VERSION.into(),
+                python_version: PINNED_PYTHON_VERSION.into(),
+            },
             local_document_revision: 1,
             cells: cell_list,
             proposed_edits: Vec::new(),
@@ -640,38 +798,95 @@ impl NotebookService {
         Ok(doc)
     }
 
-    pub fn create_bio_analysis(&mut self, title: &str, context_summary: &str, citations: Vec<String>) -> Result<NotebookDocument, ScienceError> {
+    pub fn create_bio_analysis(
+        &mut self,
+        title: &str,
+        context_summary: &str,
+        citations: Vec<String>,
+    ) -> Result<NotebookDocument, ScienceError> {
         let cite_md = if citations.is_empty() {
             "- Grant read-only datasets explicitly in Inspector → Access.".into()
         } else {
-            citations.iter().map(|c| format!("- `{c}`")).collect::<Vec<_>>().join("\n")
+            citations
+                .iter()
+                .map(|c| format!("- `{c}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let citations_py = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
         let cells = vec![
-            NotebookCell::new("cell-1", "intro", NotebookCellType::Markdown, format!("# {title}\n\n{context_summary}\n\n### Provenance & Sources\n{cite_md}\n\n> Literature & benign analysis only. Network starts **Off**; zero wallet or Cloak secrets exposed.")),
-            NotebookCell::new("cell-2", "evidence_summary", NotebookCellType::Python, format!("import marimo as mo\ncitations = {citations_py}\nmo.md(f\"Loaded **{{len(citations)}}** provenance reference(s).\")\nreturn (citations, mo)")),
+            NotebookCell::new(
+                "cell-1",
+                "intro",
+                NotebookCellType::Markdown,
+                format!(
+                    "# {title}\n\n{context_summary}\n\n### Provenance & Sources\n{cite_md}\n\n> Literature & benign analysis only. Network starts **Off**; zero wallet or Cloak secrets exposed."
+                ),
+            ),
+            NotebookCell::new(
+                "cell-2",
+                "evidence_summary",
+                NotebookCellType::Python,
+                format!(
+                    "import marimo as mo\ncitations = {citations_py}\nmo.md(f\"Loaded **{{len(citations)}}** provenance reference(s).\")\nreturn (citations, mo)"
+                ),
+            ),
         ];
         self.create(title, NotebookConsumerOrigin::Bio, vec![], Some(cells))
     }
 
     /// Public-release BioEmu2-MLX starter notebook for benign Apple Silicon Metal conformational sampling & MD.
-    pub fn create_bioemu2_analysis(&mut self, title: Option<&str>) -> Result<NotebookDocument, ScienceError> {
-        let nb_title = title.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("BioEmu2-MLX Local Conformational Sampling & MD");
+    pub fn create_bioemu2_analysis(
+        &mut self,
+        title: Option<&str>,
+    ) -> Result<NotebookDocument, ScienceError> {
+        let nb_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("BioEmu2-MLX Local Conformational Sampling & MD");
         let cells = vec![
-            NotebookCell::new("cell-1", "bioemu2_overview", NotebookCellType::Markdown, "# BioEmu2-MLX · Local Apple Silicon Metal Conformational Sampling & MD\n\n- **Model:** `bios-labs/BioEmu2-MLX` (MIT · ~2 GB weights · Apple Silicon Metal/MLX)\n- **Reported upstream benchmarks (@biosdiscovery):** 9.9–14.5× faster than PyTorch-MPS, 20 ubiquitin structures in 12.7 s, 50 µs adenylate kinase trajectory in 64 min.\n- **Privacy guarantee:** Supply a local alignment (`.a3m`/`.fasta`) via **Inspector → Access** so unpublished sequences never leave your Mac. Network starts **Off**."),
-            NotebookCell::new("cell-2", "local_mlx_env_check", NotebookCellType::Python, "import importlib.util, platform\nimport marimo as mo\nis_apple_silicon = platform.system() == 'Darwin' and platform.machine() == 'arm64'\nhas_mlx = importlib.util.find_spec('mlx') is not None\nhas_bioemu = importlib.util.find_spec('bioemu') is not None\nmo.md(f'Apple Silicon: **{is_apple_silicon}** · MLX: **{has_mlx}** · bioemu: **{has_bioemu}**')\nreturn (has_bioemu, has_mlx, is_apple_silicon, mo)"),
-            NotebookCell::new("cell-3", "local_alignment_scaffold", NotebookCellType::Python, "import marimo as mo\nalignment_path = mo.ui.text(label='Local MSA alignment path (read-only grant)', placeholder='/path/to/local_ubiquitin.a3m')\nnum_samples = mo.ui.slider(5, 100, value=20, label='Equilibrium conformations')\nmo.vstack([alignment_path, num_samples])\nreturn (alignment_path, num_samples)"),
+            NotebookCell::new(
+                "cell-1",
+                "bioemu2_overview",
+                NotebookCellType::Markdown,
+                "# BioEmu2-MLX · Local Apple Silicon Metal Conformational Sampling & MD\n\n- **Model:** `bios-labs/BioEmu2-MLX` (MIT · ~2 GB weights · Apple Silicon Metal/MLX)\n- **Reported upstream benchmarks (@biosdiscovery):** 9.9–14.5× faster than PyTorch-MPS, 20 ubiquitin structures in 12.7 s, 50 µs adenylate kinase trajectory in 64 min.\n- **Privacy guarantee:** Supply a local alignment (`.a3m`/`.fasta`) via **Inspector → Access** so unpublished sequences never leave your Mac. Network starts **Off**.",
+            ),
+            NotebookCell::new(
+                "cell-2",
+                "local_mlx_env_check",
+                NotebookCellType::Python,
+                "import importlib.util, platform\nimport marimo as mo\nis_apple_silicon = platform.system() == 'Darwin' and platform.machine() == 'arm64'\nhas_mlx = importlib.util.find_spec('mlx') is not None\nhas_bioemu = importlib.util.find_spec('bioemu') is not None\nmo.md(f'Apple Silicon: **{is_apple_silicon}** · MLX: **{has_mlx}** · bioemu: **{has_bioemu}**')\nreturn (has_bioemu, has_mlx, is_apple_silicon, mo)",
+            ),
+            NotebookCell::new(
+                "cell-3",
+                "local_alignment_scaffold",
+                NotebookCellType::Python,
+                "import marimo as mo\nalignment_path = mo.ui.text(label='Local MSA alignment path (read-only grant)', placeholder='/path/to/local_ubiquitin.a3m')\nnum_samples = mo.ui.slider(5, 100, value=20, label='Equilibrium conformations')\nmo.vstack([alignment_path, num_samples])\nreturn (alignment_path, num_samples)",
+            ),
         ];
-        self.create(nb_title, NotebookConsumerOrigin::Bio, vec!["mlx".into()], Some(cells))
+        self.create(
+            nb_title,
+            NotebookConsumerOrigin::Bio,
+            vec!["mlx".into()],
+            Some(cells),
+        )
     }
 
-    pub fn import_ipynb(&mut self, title: &str, raw_ipynb: &[u8]) -> Result<NotebookDocument, ScienceError> {
+    pub fn import_ipynb(
+        &mut self,
+        title: &str,
+        raw_ipynb: &[u8],
+    ) -> Result<NotebookDocument, ScienceError> {
         let (cells, warnings) = import_ipynb_bytes(title, raw_ipynb)?;
         let mut doc = self.create(title, NotebookConsumerOrigin::Import, vec![], Some(cells))?;
         doc.format = NotebookFormat::IpynbImport;
         doc.trust_state = NotebookTrustLevel::SourceOnly;
         doc.conversion_warnings = warnings;
-        if let Some(slot) = self.docs.iter_mut().find(|d| d.document_id == doc.document_id) {
+        if let Some(slot) = self
+            .docs
+            .iter_mut()
+            .find(|d| d.document_id == doc.document_id)
+        {
             *slot = doc.clone();
         }
         self.persist()?;
@@ -688,7 +903,11 @@ impl NotebookService {
         doc.format = NotebookFormat::ScriptImport;
         doc.trust_state = NotebookTrustLevel::SourceOnly;
         doc.conversion_warnings = warnings;
-        if let Some(slot) = self.docs.iter_mut().find(|d| d.document_id == doc.document_id) {
+        if let Some(slot) = self
+            .docs
+            .iter_mut()
+            .find(|d| d.document_id == doc.document_id)
+        {
             *slot = doc.clone();
         }
         self.persist()?;
@@ -726,7 +945,13 @@ impl NotebookService {
         token_ttl_secs: u32,
         raw_token: Option<&str>,
     ) -> Result<MarimoHubConfig, ScienceError> {
-        configure_hub(&self.data_dir, hub_url, default_project, token_ttl_secs, raw_token)
+        configure_hub(
+            &self.data_dir,
+            hub_url,
+            default_project,
+            token_ttl_secs,
+            raw_token,
+        )
     }
 
     pub fn clear_hub_token(&self) -> Result<MarimoHubConfig, ScienceError> {
@@ -812,7 +1037,8 @@ impl NotebookService {
             let perm = &self.get(doc_id)?.permission;
             if !perm.publish || !perm.read_source {
                 return Err(ScienceError::ApprovalRequired(
-                    "Publishing a notebook requires separate publish and readSource permissions.".into(),
+                    "Publishing a notebook requires separate publish and readSource permissions."
+                        .into(),
                 ));
             }
         }
@@ -846,7 +1072,9 @@ impl NotebookService {
             },
             status: NotebookPublishStatus::Prepared,
             disclosure,
-            transport_note: "Awaiting human review of exact files, exclusions, and SHA-256 before Hub transfer.".into(),
+            transport_note:
+                "Awaiting human review of exact files, exclusions, and SHA-256 before Hub transfer."
+                    .into(),
             created_at: Utc::now(),
             resolved_at: None,
         };
@@ -879,7 +1107,9 @@ impl NotebookService {
                 .iter()
                 .find(|p| p.proposal_id == proposal_id)
                 .ok_or_else(|| {
-                    ScienceError::InvalidState(format!("publish proposal '{proposal_id}' not found"))
+                    ScienceError::InvalidState(format!(
+                        "publish proposal '{proposal_id}' not found"
+                    ))
                 })?;
             if prop.status != NotebookPublishStatus::Prepared {
                 return Err(ScienceError::InvalidState(format!(
@@ -892,12 +1122,19 @@ impl NotebookService {
                     "Publish proposal failed disclosure check.".into(),
                 ));
             }
-            if !prop.payload_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
+            if !prop
+                .payload_sha256
+                .eq_ignore_ascii_case(expected_sha256.trim())
+            {
                 return Err(ScienceError::ApprovalRequired(
                     "Publish proposal SHA-256 mismatch; re-review before approving.".into(),
                 ));
             }
-            (prop.clone(), doc.remote_etag.clone(), doc.local_document_revision)
+            (
+                prop.clone(),
+                doc.remote_etag.clone(),
+                doc.local_document_revision,
+            )
         };
         let fresh = self.preview_hub_publish(
             doc_id,
@@ -910,7 +1147,8 @@ impl NotebookService {
         )?;
         if !fresh.ready_for_publish {
             return Err(ScienceError::DisclosureBlocked(
-                "Notebook failed live Two-Way Disclosure check; resolve findings before approving.".into(),
+                "Notebook failed live Two-Way Disclosure check; resolve findings before approving."
+                    .into(),
             ));
         }
         if local_rev != proposal_snapshot.local_document_revision
@@ -991,12 +1229,17 @@ impl NotebookService {
     ) -> Result<NotebookDocument, ScienceError> {
         network_policy.validate_for_profile(security_profile, offline_enforced)?;
         if trust != NotebookTrustLevel::SourceOnly && !trust_allows_runtime(trust, runtime_kind) {
-            return Err(ScienceError::ApprovalRequired(format!("Trust {trust:?} does not allow {runtime_kind:?}.")));
+            return Err(ScienceError::ApprovalRequired(format!(
+                "Trust {trust:?} does not allow {runtime_kind:?}."
+            )));
         }
         let doc = self.get_mut(doc_id)?;
         if doc.trust_state != trust || doc.runtime_kind != runtime_kind {
             if let Some(run_id) = doc.active_run_id.take()
-                && let Some(rec) = doc.execution_history.iter_mut().find(|r| r.record_id == run_id)
+                && let Some(rec) = doc
+                    .execution_history
+                    .iter_mut()
+                    .find(|r| r.record_id == run_id)
             {
                 rec.ended_at = Some(Utc::now());
                 rec.exit_status = "interrupted_by_policy_change".into();
@@ -1014,9 +1257,14 @@ impl NotebookService {
         Ok(cloned)
     }
 
-    pub fn set_agent_permission(&mut self, doc_id: &str, mut perm: NotebookPermission) -> Result<NotebookDocument, ScienceError> {
+    pub fn set_agent_permission(
+        &mut self,
+        doc_id: &str,
+        mut perm: NotebookPermission,
+    ) -> Result<NotebookDocument, ScienceError> {
         let doc = self.get_mut(doc_id)?;
-        perm.authorized_capability_fingerprint = perm.run_cells.then(|| doc.capability_fingerprint());
+        perm.authorized_capability_fingerprint =
+            perm.run_cells.then(|| doc.capability_fingerprint());
         doc.permission = perm;
         let cloned = doc.clone();
         self.persist()?;
@@ -1033,8 +1281,16 @@ impl NotebookService {
     ) -> Result<MarimoServerLaunchSpec, ScienceError> {
         let doc = self.get(doc_id)?;
         MarimoServerLaunchSpec::build(
-            doc_id, &doc.source_path, &self.workspace_dir(doc_id), doc.trust_state, doc.runtime_kind,
-            &doc.network_policy, security_profile, offline_enforced, port, read_only_app,
+            doc_id,
+            &doc.source_path,
+            &self.workspace_dir(doc_id),
+            doc.trust_state,
+            doc.runtime_kind,
+            &doc.network_policy,
+            security_profile,
+            offline_enforced,
+            port,
+            read_only_app,
         )
     }
 
@@ -1048,12 +1304,21 @@ impl NotebookService {
         enforce_agent_perm: bool,
     ) -> Result<ProposedCellEdit, ScienceError> {
         let clean_cid = cell_id.trim();
-        if clean_cid.is_empty() || clean_cid.len() > 120 || clean_cid.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0')) {
-            return Err(ScienceError::InvalidState("cellId must be a non-empty single-line identifier".into()));
+        if clean_cid.is_empty()
+            || clean_cid.len() > 120
+            || clean_cid
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err(ScienceError::InvalidState(
+                "cellId must be a non-empty single-line identifier".into(),
+            ));
         }
         let doc = self.get_mut(doc_id)?;
         if enforce_agent_perm && !doc.permission.propose_edits {
-            return Err(ScienceError::ApprovalRequired("Agent lacks proposeEdits permission.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "Agent lacks proposeEdits permission.".into(),
+            ));
         }
         let prop = ProposedCellEdit {
             proposal_id: format!("prop-{}", Uuid::new_v4().simple()),
@@ -1068,15 +1333,29 @@ impl NotebookService {
         Ok(prop)
     }
 
-    pub fn commit_cell_edits(&mut self, doc_id: &str, proposal_id: &str, enforce_agent_perm: bool) -> Result<NotebookDocument, ScienceError> {
+    pub fn commit_cell_edits(
+        &mut self,
+        doc_id: &str,
+        proposal_id: &str,
+        enforce_agent_perm: bool,
+    ) -> Result<NotebookDocument, ScienceError> {
         let doc = self.get_mut(doc_id)?;
         if enforce_agent_perm && !doc.permission.commit_edits {
-            return Err(ScienceError::ApprovalRequired("Agent lacks commitEdits permission.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "Agent lacks commitEdits permission.".into(),
+            ));
         }
-        let prop = doc.proposed_edits.iter_mut().find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| ScienceError::InvalidState(format!("proposal '{proposal_id}' not found")))?;
+        let prop = doc
+            .proposed_edits
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| {
+                ScienceError::InvalidState(format!("proposal '{proposal_id}' not found"))
+            })?;
         if prop.committed {
-            return Err(ScienceError::InvalidState(format!("proposal '{proposal_id}' already committed")));
+            return Err(ScienceError::InvalidState(format!(
+                "proposal '{proposal_id}' already committed"
+            )));
         }
         let (cid, new_code) = (prop.cell_id.clone(), prop.proposed_code.clone());
         prop.committed = true;
@@ -1084,7 +1363,12 @@ impl NotebookService {
             cell.code = new_code;
         } else {
             let safe_name = sanitize_python_ident(&cid, doc.cells.len() + 1);
-            doc.cells.push(NotebookCell::new(&cid, &safe_name, NotebookCellType::Python, new_code));
+            doc.cells.push(NotebookCell::new(
+                &cid,
+                &safe_name,
+                NotebookCellType::Python,
+                new_code,
+            ));
         }
         doc.rewrite_source(true)?;
         let cloned = doc.clone();
@@ -1092,25 +1376,43 @@ impl NotebookService {
         Ok(cloned)
     }
 
-    pub fn dismiss_cell_edit(&mut self, doc_id: &str, proposal_id: &str) -> Result<NotebookDocument, ScienceError> {
+    pub fn dismiss_cell_edit(
+        &mut self,
+        doc_id: &str,
+        proposal_id: &str,
+    ) -> Result<NotebookDocument, ScienceError> {
         let doc = self.get_mut(doc_id)?;
         let before = doc.proposed_edits.len();
-        doc.proposed_edits.retain(|p| p.proposal_id != proposal_id || p.committed);
+        doc.proposed_edits
+            .retain(|p| p.proposal_id != proposal_id || p.committed);
         if doc.proposed_edits.len() == before {
-            return Err(ScienceError::InvalidState(format!("pending proposal '{proposal_id}' not found")));
+            return Err(ScienceError::InvalidState(format!(
+                "pending proposal '{proposal_id}' not found"
+            )));
         }
         let cloned = doc.clone();
         self.persist()?;
         Ok(cloned)
     }
 
-    pub fn add_dependency(&mut self, doc_id: &str, package_spec: &str, enforce_agent_perm: bool) -> Result<NotebookDocument, ScienceError> {
+    pub fn add_dependency(
+        &mut self,
+        doc_id: &str,
+        package_spec: &str,
+        enforce_agent_perm: bool,
+    ) -> Result<NotebookDocument, ScienceError> {
         let pkg = validate_dependency_spec(package_spec)?;
         let doc = self.get_mut(doc_id)?;
         if enforce_agent_perm && !doc.permission.install_packages {
-            return Err(ScienceError::ApprovalRequired("Adding dependencies requires separate installPackages permission.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "Adding dependencies requires separate installPackages permission.".into(),
+            ));
         }
-        if !doc.dependencies.iter().any(|d| d.eq_ignore_ascii_case(&pkg)) {
+        if !doc
+            .dependencies
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&pkg))
+        {
             doc.dependencies.push(pkg);
         }
         doc.permission.authorized_capability_fingerprint = None;
@@ -1130,7 +1432,9 @@ impl NotebookService {
         enforce_agent_perm: bool,
     ) -> Result<NotebookFileGrant, ScienceError> {
         if is_remote {
-            return Err(ScienceError::RemoteHostPathForbidden("Remote agents cannot attach host paths.".into()));
+            return Err(ScienceError::RemoteHostPathForbidden(
+                "Remote agents cannot attach host paths.".into(),
+            ));
         }
         if enforce_agent_perm && !read_only {
             return Err(ScienceError::ApprovalRequired("MCP agents may only attach read-only file grants; writable grants require human approval in Cloak.".into()));
@@ -1138,17 +1442,28 @@ impl NotebookService {
         if enforce_agent_perm {
             let perm = self.get(doc_id)?.permission.clone();
             if !(perm.read_granted_files || perm.propose_edits) {
-                return Err(ScienceError::ApprovalRequired("Agent lacks readGrantedFiles or proposeEdits permission to attach files.".into()));
+                return Err(ScienceError::ApprovalRequired(
+                    "Agent lacks readGrantedFiles or proposeEdits permission to attach files."
+                        .into(),
+                ));
             }
         }
         reject_any_symlink_in_path(host_path)?;
-        let safe = is_safe_mcp_staging_path(&self.data_dir, host_path)
-            .ok_or_else(|| ScienceError::UnsafePath(format!("sensitive path refused: {}", host_path.display())))?;
+        let safe = is_safe_mcp_staging_path(&self.data_dir, host_path).ok_or_else(|| {
+            ScienceError::UnsafePath(format!("sensitive path refused: {}", host_path.display()))
+        })?;
         let doc = self.get_mut(doc_id)?;
         let grant = NotebookFileGrant {
             grant_id: format!("grant-{}", Uuid::new_v4().simple()),
             path: safe.to_string_lossy().into_owned(),
-            label: if label.trim().is_empty() { safe.file_name().and_then(|s| s.to_str()).unwrap_or("file").into() } else { label.trim().into() },
+            label: if label.trim().is_empty() {
+                safe.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .into()
+            } else {
+                label.trim().into()
+            },
             read_only: if enforce_agent_perm { true } else { read_only },
         };
         doc.file_grants.push(grant.clone());
@@ -1167,24 +1482,37 @@ impl NotebookService {
     ) -> Result<NotebookExecutionRecord, ScienceError> {
         let doc = self.get_mut(doc_id)?;
         if doc.trust_state == NotebookTrustLevel::SourceOnly {
-            return Err(ScienceError::ApprovalRequired("Untrusted SourceOnly notebook cannot run.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "Untrusted SourceOnly notebook cannot run.".into(),
+            ));
         }
         if !trust_allows_runtime(doc.trust_state, doc.runtime_kind) {
-            return Err(ScienceError::ApprovalRequired(format!("Trust {:?} forbids {:?}.", doc.trust_state, doc.runtime_kind)));
+            return Err(ScienceError::ApprovalRequired(format!(
+                "Trust {:?} forbids {:?}.",
+                doc.trust_state, doc.runtime_kind
+            )));
         }
-        doc.network_policy.validate_for_profile(security_profile, offline_enforced)?;
+        doc.network_policy
+            .validate_for_profile(security_profile, offline_enforced)?;
         let fp = doc.capability_fingerprint();
         if enforce_agent_perm && !doc.permission.is_run_authorized(&fp) {
-            return Err(ScienceError::ApprovalRequired("Agent run authorization missing or invalidated.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "Agent run authorization missing or invalidated.".into(),
+            ));
         }
         if let Some(ref existing) = doc.active_run_id {
-            return Err(ScienceError::InvalidState(format!("active run '{existing}' already in progress; interrupt first")));
+            return Err(ScienceError::InvalidState(format!(
+                "active run '{existing}' already in progress; interrupt first"
+            )));
         }
         if doc.runtime_kind == NotebookRuntimeKind::Wasm {
             let src = fs::read_to_string(&doc.source_path).unwrap_or_default();
             let rep = check_wasm_compatibility(&doc.dependencies, &src);
             if !rep.compatible {
-                return Err(ScienceError::InvalidState(format!("WASM refused: {}", rep.incompatible_packages.join(", "))));
+                return Err(ScienceError::InvalidState(format!(
+                    "WASM refused: {}",
+                    rep.incompatible_packages.join(", ")
+                )));
             }
         }
         let rec_id = format!("run-{}", Uuid::new_v4().simple());
@@ -1206,7 +1534,10 @@ impl NotebookService {
     pub fn interrupt(&mut self, doc_id: &str) -> Result<NotebookDocument, ScienceError> {
         let doc = self.get_mut(doc_id)?;
         if let Some(run_id) = doc.active_run_id.take()
-            && let Some(rec) = doc.execution_history.iter_mut().find(|r| r.record_id == run_id)
+            && let Some(rec) = doc
+                .execution_history
+                .iter_mut()
+                .find(|r| r.record_id == run_id)
         {
             rec.ended_at = Some(Utc::now());
             rec.exit_status = "interrupted_by_user".into();
@@ -1218,13 +1549,21 @@ impl NotebookService {
         Ok(cloned)
     }
 
-    pub fn export(&self, doc_id: &str, format: MarimoExportFormat) -> Result<NotebookExportOutcome, ScienceError> {
+    pub fn export(
+        &self,
+        doc_id: &str,
+        format: MarimoExportFormat,
+    ) -> Result<NotebookExportOutcome, ScienceError> {
         let doc = self.get(doc_id)?;
-        let src = fs::read_to_string(&doc.source_path).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        let src = fs::read_to_string(&doc.source_path)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         let wasm_report = if format == MarimoExportFormat::WasmHtml {
             let r = check_wasm_compatibility(&doc.dependencies, &src);
             if !r.compatible {
-                return Err(ScienceError::InvalidState(format!("WASM export refused: {}", r.warnings.join("; "))));
+                return Err(ScienceError::InvalidState(format!(
+                    "WASM export refused: {}",
+                    r.warnings.join("; ")
+                )));
             }
             Some(r)
         } else {
@@ -1233,27 +1572,46 @@ impl NotebookService {
         let bytes = render_export_bytes(doc, &src, format);
         let sha256 = sha256_hex_bytes(&bytes);
         let out_dir = self.data_dir.join("notebooks").join("exports");
-        storage::make_owner_only_dir(&out_dir).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        storage::make_owner_only_dir(&out_dir)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         let suffix = match format {
             MarimoExportFormat::WasmHtml => "wasm.html",
             MarimoExportFormat::SessionSnapshot => "snapshot.json",
             _ => format.extension(),
         };
         let output_path = out_dir.join(format!("{}.{suffix}", doc.document_id));
-        storage::write_owner_only_atomically(&output_path, &bytes).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        Ok(NotebookExportOutcome { document_id: doc.document_id.clone(), format, output_path, byte_len: bytes.len(), sha256, wasm_report })
+        storage::write_owner_only_atomically(&output_path, &bytes)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        Ok(NotebookExportOutcome {
+            document_id: doc.document_id.clone(),
+            format,
+            output_path,
+            byte_len: bytes.len(),
+            sha256,
+            wasm_report,
+        })
     }
 
     fn workspace_dir(&self, doc_id: &str) -> PathBuf {
-        self.data_dir.join("notebooks").join("workspaces").join(doc_id)
+        self.data_dir
+            .join("notebooks")
+            .join("workspaces")
+            .join(doc_id)
     }
 
     fn persist(&self) -> Result<(), ScienceError> {
-        save_json_atomic(&self.data_dir.join("notebooks").join("index.json"), &self.docs)
+        save_json_atomic(
+            &self.data_dir.join("notebooks").join("index.json"),
+            &self.docs,
+        )
     }
 }
 
-fn render_export_bytes(doc: &NotebookDocument, source_py: &str, format: MarimoExportFormat) -> Vec<u8> {
+fn render_export_bytes(
+    doc: &NotebookDocument,
+    source_py: &str,
+    format: MarimoExportFormat,
+) -> Vec<u8> {
     match format {
         MarimoExportFormat::Script => source_py.as_bytes().to_vec(),
         MarimoExportFormat::Markdown => {
@@ -1290,16 +1648,59 @@ fn render_export_bytes(doc: &NotebookDocument, source_py: &str, format: MarimoEx
 
 pub fn notebook_mcp_tool_definitions() -> Vec<Value> {
     let simple: &[(&str, &str, &[&str], &[&str])] = &[
-        ("cloak_notebook_list", "List Cloak marimo notebooks.", &[], &[]),
-        ("cloak_notebook_get", "Inspect one notebook document.", &["documentId"], &["documentId"]),
-        ("cloak_notebook_get_cells", "Inspect cells of a notebook.", &["documentId"], &["documentId"]),
-        ("cloak_notebook_propose_cell_edit", "Propose a cell diff (requires proposeEdits).", &["documentId", "cellId", "code", "rationale"], &["documentId", "cellId", "code"]),
-        ("cloak_notebook_commit_cell_edits", "Commit proposed cell edit (requires commitEdits).", &["documentId", "proposalId"], &["documentId", "proposalId"]),
-        ("cloak_notebook_interrupt", "Interrupt active notebook run.", &["documentId"], &["documentId"]),
-        ("cloak_notebook_get_outputs", "Inspect execution records and outputs.", &["documentId"], &["documentId"]),
-        ("cloak_notebook_add_dependency", "Add PEP 723 dependency (requires installPackages).", &["documentId", "packageSpec"], &["documentId", "packageSpec"]),
+        (
+            "cloak_notebook_list",
+            "List Cloak marimo notebooks.",
+            &[],
+            &[],
+        ),
+        (
+            "cloak_notebook_get",
+            "Inspect one notebook document.",
+            &["documentId"],
+            &["documentId"],
+        ),
+        (
+            "cloak_notebook_get_cells",
+            "Inspect cells of a notebook.",
+            &["documentId"],
+            &["documentId"],
+        ),
+        (
+            "cloak_notebook_propose_cell_edit",
+            "Propose a cell diff (requires proposeEdits).",
+            &["documentId", "cellId", "code", "rationale"],
+            &["documentId", "cellId", "code"],
+        ),
+        (
+            "cloak_notebook_commit_cell_edits",
+            "Commit proposed cell edit (requires commitEdits).",
+            &["documentId", "proposalId"],
+            &["documentId", "proposalId"],
+        ),
+        (
+            "cloak_notebook_interrupt",
+            "Interrupt active notebook run.",
+            &["documentId"],
+            &["documentId"],
+        ),
+        (
+            "cloak_notebook_get_outputs",
+            "Inspect execution records and outputs.",
+            &["documentId"],
+            &["documentId"],
+        ),
+        (
+            "cloak_notebook_add_dependency",
+            "Add PEP 723 dependency (requires installPackages).",
+            &["documentId", "packageSpec"],
+            &["documentId", "packageSpec"],
+        ),
     ];
-    let mut out: Vec<Value> = simple.iter().map(|(n, d, p, r)| mcp_tool_def(n, d, build_string_props(p), r)).collect();
+    let mut out: Vec<Value> = simple
+        .iter()
+        .map(|(n, d, p, r)| mcp_tool_def(n, d, build_string_props(p), r))
+        .collect();
     out.extend([
         mcp_tool_def("cloak_notebook_create", "Create a new SourceOnly marimo .py notebook.", json!({"title":{"type":"string"},"origin":{"type":"string"},"dependencies":{"type":"array","items":{"type":"string"}}}), &["title"]),
         mcp_tool_def("cloak_notebook_run_cells", "Execute approved cells (requires runCells).", json!({"documentId":{"type":"string"},"cellIds":{"type":"array","items":{"type":"string"}}}), &["documentId"]),
@@ -1320,33 +1721,51 @@ pub fn dispatch_notebook_mcp_tool_with_context(
     let opt = |k: &str| args.get(k).and_then(Value::as_str);
     let req = |k: &str| mcp_req_str(args, k);
     let str_vec = |k: &str| -> Vec<String> {
-        args.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+        args.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     let mut svc = NotebookService::open(data_dir).map_err(err)?;
     let profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
     let offline = ctx.offline_session_enforced.unwrap_or(false);
     let out = match name {
         "cloak_notebook_list" => {
-            let summaries: Vec<Value> = svc.list().iter().map(|d| json!({
-                "documentId": d.document_id,
-                "title": d.title,
-                "format": d.format,
-                "trustState": d.trust_state,
-                "runtimeKind": d.runtime_kind,
-                "networkPolicy": d.network_policy,
-                "provenance": d.provenance,
-                "localDocumentRevision": d.local_document_revision,
-                "cellCount": d.cells.len(),
-                "proposedEditCount": d.proposed_edits.len(),
-                "sourceReadable": d.permission.read_source,
-                "permission": d.permission,
-            })).collect();
+            let summaries: Vec<Value> = svc
+                .list()
+                .iter()
+                .map(|d| {
+                    json!({
+                        "documentId": d.document_id,
+                        "title": d.title,
+                        "format": d.format,
+                        "trustState": d.trust_state,
+                        "runtimeKind": d.runtime_kind,
+                        "networkPolicy": d.network_policy,
+                        "provenance": d.provenance,
+                        "localDocumentRevision": d.local_document_revision,
+                        "cellCount": d.cells.len(),
+                        "proposedEditCount": d.proposed_edits.len(),
+                        "sourceReadable": d.permission.read_source,
+                        "permission": d.permission,
+                    })
+                })
+                .collect();
             json!({"notebooks": summaries})
         }
         "cloak_notebook_get" => {
             let doc = svc.get(req("documentId")?).map_err(err)?;
             if !doc.permission.read_source {
-                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+                return Err((
+                    403,
+                    "approval_required",
+                    "Agent lacks readSource permission.".into(),
+                ));
             }
             json!({"notebook": doc})
         }
@@ -1364,31 +1783,56 @@ pub fn dispatch_notebook_mcp_tool_with_context(
         "cloak_notebook_get_cells" => {
             let doc = svc.get(req("documentId")?).map_err(err)?;
             if !doc.permission.read_source {
-                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+                return Err((
+                    403,
+                    "approval_required",
+                    "Agent lacks readSource permission.".into(),
+                ));
             }
             json!({"cells": doc.cells})
         }
-        "cloak_notebook_propose_cell_edit" => json!({"proposal": svc.propose_cell_edit(req("documentId")?, req("cellId")?, req("code")?, opt("rationale").unwrap_or("Agent edit proposal"), ctx.caller_label.as_deref().unwrap_or("mcp-agent"), true).map_err(err)?}),
-        "cloak_notebook_commit_cell_edits" => json!({"notebook": svc.commit_cell_edits(req("documentId")?, req("proposalId")?, true).map_err(err)?}),
-        "cloak_notebook_run_cells" => json!({"execution": svc.run_cells(req("documentId")?, str_vec("cellIds"), profile, offline, true).map_err(err)?}),
-        "cloak_notebook_interrupt" => json!({"notebook": svc.interrupt(req("documentId")?).map_err(err)?}),
+        "cloak_notebook_propose_cell_edit" => {
+            json!({"proposal": svc.propose_cell_edit(req("documentId")?, req("cellId")?, req("code")?, opt("rationale").unwrap_or("Agent edit proposal"), ctx.caller_label.as_deref().unwrap_or("mcp-agent"), true).map_err(err)?})
+        }
+        "cloak_notebook_commit_cell_edits" => {
+            json!({"notebook": svc.commit_cell_edits(req("documentId")?, req("proposalId")?, true).map_err(err)?})
+        }
+        "cloak_notebook_run_cells" => {
+            json!({"execution": svc.run_cells(req("documentId")?, str_vec("cellIds"), profile, offline, true).map_err(err)?})
+        }
+        "cloak_notebook_interrupt" => {
+            json!({"notebook": svc.interrupt(req("documentId")?).map_err(err)?})
+        }
         "cloak_notebook_get_outputs" => {
             let doc = svc.get(req("documentId")?).map_err(err)?;
             if !doc.permission.read_source {
-                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+                return Err((
+                    403,
+                    "approval_required",
+                    "Agent lacks readSource permission.".into(),
+                ));
             }
             json!({"documentId": doc.document_id, "dirtyTransientOutputsLost": doc.dirty_transient_outputs_lost, "executions": doc.execution_history, "cells": doc.cells})
         }
-        "cloak_notebook_add_dependency" => json!({"notebook": svc.add_dependency(req("documentId")?, req("packageSpec")?, true).map_err(err)?}),
+        "cloak_notebook_add_dependency" => {
+            json!({"notebook": svc.add_dependency(req("documentId")?, req("packageSpec")?, true).map_err(err)?})
+        }
         "cloak_notebook_attach_file" => {
-            let read_only = args.get("readOnly").and_then(Value::as_bool).unwrap_or(true);
+            let read_only = args
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             json!({"grant": svc.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), read_only, ctx.is_remote, true).map_err(err)?})
         }
         "cloak_notebook_export" => {
             let doc_id = req("documentId")?;
             let doc = svc.get(doc_id).map_err(err)?;
             if !doc.permission.read_source {
-                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+                return Err((
+                    403,
+                    "approval_required",
+                    "Agent lacks readSource permission.".into(),
+                ));
             }
             let fmt = MarimoExportFormat::parse(req("format")?).map_err(err)?;
             json!({"export": svc.export(doc_id, fmt).map_err(err)?})
@@ -1412,7 +1856,13 @@ pub fn dispatch_notebook_mcp_tool_with_context(
                 .map_err(err)?;
             json!({"proposal": prop})
         }
-        _ => return Err((400, "unknown_tool", format!("Unknown notebook MCP tool '{name}'"))),
+        _ => {
+            return Err((
+                400,
+                "unknown_tool",
+                format!("Unknown notebook MCP tool '{name}'"),
+            ));
+        }
     };
     Ok(sanitize_mcp_json(out))
 }
