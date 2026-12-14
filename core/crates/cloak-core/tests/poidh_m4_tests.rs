@@ -298,7 +298,14 @@ async fn m4_creation_direct_accept_vs_voting_deadline_and_refund_guards() {
                                 } else if data.starts_with(&sel_hex("claims(uint256)")) {
                                     format!("0x{}", hex::encode(encode_claim_tuple(9, other_addr, 285, &g.bounty_issuer, "Sign", "Clear photo", g.claim_accepted)))
                                 } else if data.starts_with(&sel_hex("getClaimsByBountyId(uint256,uint256)")) {
-                                    let c1 = encode_claim_tuple(9, other_addr, 285, &g.bounty_issuer, "Sign", "Clear photo", g.claim_accepted);
+                                    let offset = data
+                                        .strip_prefix("0x")
+                                        .and_then(|h| hex::decode(h).ok())
+                                        .filter(|b| b.len() >= 68)
+                                        .map(|b| u64::from_be_bytes(b[60..68].try_into().unwrap()))
+                                        .unwrap_or(0);
+                                    let claim_id = if offset == 0 { 9 } else { 19 };
+                                    let c1 = encode_claim_tuple(claim_id, other_addr, 285, &g.bounty_issuer, "Sign", "Clear photo", g.claim_accepted);
                                     let empty = encode_claim_tuple(0, ZERO_ADDR, 0, ZERO_ADDR, "", "", false);
                                     format!("0x{}", hex::encode(encode_claims_array(&[c1, empty])))
                                 } else {
@@ -339,6 +346,11 @@ async fn m4_creation_direct_accept_vs_voting_deadline_and_refund_guards() {
         .unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].id, 9);
+    let claims_page_2 = query_bounty_claims_on_chain(&cid, 10, &policy)
+        .await
+        .unwrap();
+    assert_eq!(claims_page_2.len(), 1);
+    assert_eq!(claims_page_2[0].id, 19);
 
     // 2. CreateOpenBounty disclosure scan blocks private term BEFORE any RPC call; MIN_BOUNTY_AMOUNT enforced; valid prepare succeeds.
     let hits_before = rpc_hits.load(Ordering::SeqCst);

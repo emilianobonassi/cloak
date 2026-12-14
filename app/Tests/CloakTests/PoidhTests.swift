@@ -599,4 +599,341 @@ struct PoidhTests {
         #expect(createObj["kind"] as? String == "createOpenBounty")
         #expect(createObj["network"] as? String == "arbitrum")
     }
+
+    private func makeClaimDTO(id: UInt64, bountyId: UInt64 = 285) -> PoidhOnChainClaimDTO {
+        PoidhOnChainClaimDTO(
+            id: id,
+            issuer: "0x2222222222222222222222222222222222222222",
+            bountyId: bountyId,
+            bountyIssuer: "0x1111111111111111111111111111111111111111",
+            name: "Claim #\(id)",
+            description: "Proof \(id)",
+            createdAt: 1_760_000_000 + id,
+            accepted: false
+        )
+    }
+
+    private func makePreparedOpDTO(opId: String = "op-auth-1") throws -> PoidhOpRecordDTO {
+        let json = """
+        {
+          "opId": "\(opId)",
+          "status": "prepared",
+          "actionKind": "createClaim",
+          "actionLabel": "Submit proof claim",
+          "network": "base",
+          "chainId": 8453,
+          "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+          "payerAddress": "0x1111111111111111111111111111111111111111",
+          "canonicalBountyUrl": "https://poidh.xyz/base/bounty/1271",
+          "selector": "0x12345678",
+          "calldataHex": "0x12345678",
+          "valueWei": "0",
+          "valueEth": "0 ETH",
+          "nonce": 1,
+          "gasLimit": 210000,
+          "maxPriorityFeePerGasWei": "1000000",
+          "maxFeePerGasWei": "2001000000",
+          "estimatedMaxFeeWei": "420210000000000",
+          "estimatedMaxFeeEth": "0.00042021 ETH",
+          "summaryLines": ["Bounty: Base #1271 (v3 #285)"],
+          "reviewedIntentHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": false,
+          "createdAtUtc": "2026-12-14T18:00:00Z",
+          "expiresAtUtc": "2026-12-14T18:15:00Z",
+          "updatedAtUtc": "2026-12-14T18:00:00Z",
+          "txHash": null,
+          "blockNumber": null,
+          "lastError": null
+        }
+        """.data(using: .utf8)!
+        return try JSONDecoder().decode(PoidhOpRecordDTO.self, from: json)
+    }
+
+    @Test("B13: POIDH on-chain claims paginate by offset, deduplicate stably, cancel on bounty change, and separate loaded count from unknown total")
+    @MainActor
+    func b13ClaimsPaginationDedupCancellationAndUnknownTotal() async throws {
+        let baseID = try PoidhID(link: "https://poidh.xyz/base/bounty/1271")
+        let arbID = try PoidhID(link: "https://poidh.xyz/arbitrum/bounty/181")
+        let openPolicy = PoidhPolicyContext(
+            securityProfile: .privateCloud,
+            offlineSessionEnforced: false,
+            preferTor: false
+        )
+        let store = PoidhStore()
+        store.connect(.direct)
+        store.focus = baseID
+
+        let requestedOffsets = Mutex<[UInt64]>([])
+        let page0 = (UInt64(1)...UInt64(10)).map { makeClaimDTO(id: $0) }
+        let page1WithDuplicates = [
+            makeClaimDTO(id: 9),
+            makeClaimDTO(id: 10),
+            makeClaimDTO(id: 11),
+            makeClaimDTO(id: 12),
+            makeClaimDTO(id: 13),
+        ]
+
+        // Page 0 (full 10-item page -> hasMore == true, totalKnown == false, heading distinguishes loaded vs unknown total).
+        await store.loadOnChainClaims(for: baseID, policy: openPolicy) { _, offset, _ in
+            requestedOffsets.withLock { $0.append(offset) }
+            return page0
+        }
+        let state0 = try #require(store.claimPages[baseID])
+        #expect(state0.items.map(\.id) == Array(UInt64(1)...UInt64(10)))
+        #expect(state0.nextOffset == 10)
+        #expect(state0.hasMore)
+        #expect(!state0.totalKnown)
+        #expect(state0.headingLabel.contains("10 loaded"))
+        #expect(state0.headingLabel.contains("total unknown"))
+        #expect(requestedOffsets.withLock { $0 } == [0])
+
+        // Load-more error preserves page 0 and records inline error for retry.
+        struct SampleErr: Error {}
+        await store.loadOnChainClaims(for: baseID, policy: openPolicy, loadMore: true) { _, offset, _ in
+            requestedOffsets.withLock { $0.append(offset) }
+            throw SampleErr()
+        }
+        let afterErr = try #require(store.claimPages[baseID])
+        #expect(afterErr.items.count == 10)
+        #expect(afterErr.hasMore)
+        #expect(afterErr.lastError != nil)
+
+        // Page 1 (offset 10, overlapping duplicates + 3 new claims -> stable dedup, end of pages reached).
+        await store.loadOnChainClaims(for: baseID, policy: openPolicy, loadMore: true) { _, offset, _ in
+            requestedOffsets.withLock { $0.append(offset) }
+            return page1WithDuplicates
+        }
+        let state1 = try #require(store.claimPages[baseID])
+        #expect(state1.items.map(\.id) == Array(UInt64(1)...UInt64(13)))
+        #expect(!state1.hasMore)
+        #expect(!state1.totalKnown)
+        #expect(state1.lastError == nil)
+        #expect(state1.headingLabel == "On-chain claims (13 loaded)")
+        #expect(requestedOffsets.withLock { $0 } == [0, 10, 10])
+
+        // Upstream duplicate-loop protection: full 10-item page containing only seen IDs stops pagination.
+        await store.loadOnChainClaims(for: baseID, policy: openPolicy) { _, _, _ in page0 }
+        #expect(store.claimPages[baseID]?.hasMore == true)
+        await store.loadOnChainClaims(for: baseID, policy: openPolicy, loadMore: true) { _, _, _ in page0 }
+        let afterLoop = try #require(store.claimPages[baseID])
+        #expect(afterLoop.items.count == 10)
+        #expect(!afterLoop.hasMore)
+
+        // Bounty change cancels in-flight claims load and discards late completion.
+        store.focus = arbID
+        struct GateState: Sendable {
+            var continuation: CheckedContinuation<[PoidhOnChainClaimDTO], Never>?
+            var cancelled = false
+        }
+        let gate = Mutex<GateState>(GateState())
+        let staleClaim = PoidhOnChainClaimDTO(
+            id: 99,
+            issuer: "0x2222222222222222222222222222222222222222",
+            bountyId: 1,
+            bountyIssuer: "0x1111111111111111111111111111111111111111",
+            name: "Stale",
+            description: "Late",
+            createdAt: 1,
+            accepted: false
+        )
+        let loadTask = Task {
+            await store.loadOnChainClaims(for: arbID, policy: openPolicy) { _, _, _ in
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        let alreadyCancelled: Bool = gate.withLock { state in
+                            if state.cancelled { return true }
+                            state.continuation = cont
+                            return false
+                        }
+                        if alreadyCancelled {
+                            cont.resume(returning: [staleClaim])
+                        }
+                    }
+                } onCancel: {
+                    let pending: CheckedContinuation<[PoidhOnChainClaimDTO], Never>? = gate.withLock { state in
+                        state.cancelled = true
+                        let c = state.continuation
+                        state.continuation = nil
+                        return c
+                    }
+                    pending?.resume(returning: [staleClaim])
+                }
+            }
+        }
+        // Wait briefly until continuation is installed and load is active.
+        for _ in 0..<50 {
+            if gate.withLock({ $0.continuation != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(store.loadingClaimsIDs.contains(arbID))
+        // Switch bounty focus away from arbID -> cancels in-flight load immediately.
+        store.focus = baseID
+        #expect(!store.loadingClaimsIDs.contains(arbID))
+        await loadTask.value
+        #expect(gate.withLock { $0.cancelled })
+        #expect(store.claimPages[arbID] == nil)
+    }
+
+    @Test("§3 Audit: executePreparedTransaction re-reads live policy, offline, Tor, and prepared-op revocation after async Touch ID")
+    @MainActor
+    func section3PostOwnerAuthPolicyChangeAndRevocationFailClosed() async throws {
+        let store = PoidhStore()
+        store.connect(.direct)
+        let prepared = try makePreparedOpDTO(opId: "op-policy-check")
+        let basePolicy = PoidhPolicyContext(
+            dataDir: "/tmp/poidh-test",
+            securityProfile: .privateCloud,
+            offlineSessionEnforced: false,
+            preferTor: false,
+            torSocksProxy: nil
+        )
+
+        var liveContext = PoidhLiveAuthContext(connection: .direct, policy: basePolicy)
+        let provider: PoidhStore.LiveAuthContextProvider = { liveContext }
+
+        func seedPrepared() async throws -> PoidhOpRecordDTO {
+            let op = await store.prepareTransaction(
+                .withdraw(network: .base),
+                policy: basePolicy,
+                policyProvider: provider,
+                preparer: { _ in prepared }
+            )
+            return try #require(op)
+        }
+
+        // 1. Offline toggled ON during async Touch ID -> MUST abort before execute_tx.
+        let op1 = try await seedPrepared()
+        let execCalls1 = Mutex<Int>(0)
+        let res1 = await store.executePreparedTransaction(
+            op1,
+            policy: basePolicy,
+            policyProvider: provider,
+            authenticate: { _ in
+                liveContext = PoidhLiveAuthContext(
+                    connection: .blocked(offline: true, disallowed: false, service: "POIDH"),
+                    policy: PoidhPolicyContext(
+                        dataDir: "/tmp/poidh-test",
+                        securityProfile: .privateCloud,
+                        offlineSessionEnforced: true,
+                        preferTor: false
+                    )
+                )
+            },
+            executor: { _ in
+                execCalls1.withLock { $0 += 1 }
+                return prepared
+            }
+        )
+        #expect(res1 == nil)
+        #expect(execCalls1.withLock { $0 } == 0)
+        #expect(store.txError != nil)
+
+        // 2. SecurityProfile downgraded to .localOnly during async Touch ID (even without store.connect) -> MUST abort.
+        liveContext = PoidhLiveAuthContext(connection: .direct, policy: basePolicy)
+        let op2 = try await seedPrepared()
+        let execCalls2 = Mutex<Int>(0)
+        let res2 = await store.executePreparedTransaction(
+            op2,
+            policy: basePolicy,
+            policyProvider: provider,
+            authenticate: { _ in
+                liveContext = PoidhLiveAuthContext(
+                    connection: .direct,
+                    policy: PoidhPolicyContext(
+                        dataDir: "/tmp/poidh-test",
+                        securityProfile: .localOnly,
+                        offlineSessionEnforced: false,
+                        preferTor: false
+                    )
+                )
+            },
+            executor: { _ in
+                execCalls2.withLock { $0 += 1 }
+                return prepared
+            }
+        )
+        #expect(res2 == nil)
+        #expect(execCalls2.withLock { $0 } == 0)
+        #expect(store.txError?.contains("Security Profile") == true)
+
+        // 3. Tor enabled without running socket during async Touch ID -> MUST abort.
+        liveContext = PoidhLiveAuthContext(connection: .direct, policy: basePolicy)
+        let op3 = try await seedPrepared()
+        let execCalls3 = Mutex<Int>(0)
+        let res3 = await store.executePreparedTransaction(
+            op3,
+            policy: basePolicy,
+            policyProvider: provider,
+            authenticate: { _ in
+                liveContext = PoidhLiveAuthContext(
+                    connection: .needsTor,
+                    policy: PoidhPolicyContext(
+                        dataDir: "/tmp/poidh-test",
+                        securityProfile: .privateCloud,
+                        offlineSessionEnforced: false,
+                        preferTor: true,
+                        torSocksProxy: nil
+                    )
+                )
+            },
+            executor: { _ in
+                execCalls3.withLock { $0 += 1 }
+                return prepared
+            }
+        )
+        #expect(res3 == nil)
+        #expect(execCalls3.withLock { $0 } == 0)
+
+        // 4. Prepared op revoked/cleared during async Touch ID -> MUST abort.
+        liveContext = PoidhLiveAuthContext(connection: .direct, policy: basePolicy)
+        let op4 = try await seedPrepared()
+        let execCalls4 = Mutex<Int>(0)
+        let res4 = await store.executePreparedTransaction(
+            op4,
+            policy: basePolicy,
+            policyProvider: provider,
+            authenticate: { _ in
+                store.clearPreparedTransaction()
+            },
+            executor: { _ in
+                execCalls4.withLock { $0 += 1 }
+                return prepared
+            }
+        )
+        #expect(res4 == nil)
+        #expect(execCalls4.withLock { $0 } == 0)
+        #expect(store.txError?.contains("cancelled or replaced") == true)
+
+        // 5. Tor enabled AND connected during async Touch ID -> executes using FRESH post-auth policy, not stale pre-auth policy.
+        liveContext = PoidhLiveAuthContext(connection: .direct, policy: basePolicy)
+        let op5 = try await seedPrepared()
+        let capturedParams = Mutex<PoidhExecuteTxParams?>(nil)
+        let res5 = await store.executePreparedTransaction(
+            op5,
+            policy: basePolicy,
+            policyProvider: provider,
+            authenticate: { _ in
+                liveContext = PoidhLiveAuthContext(
+                    connection: .tor("/tmp/poidh-live-tor.sock"),
+                    policy: PoidhPolicyContext(
+                        dataDir: "/tmp/poidh-test",
+                        securityProfile: .privateCloud,
+                        offlineSessionEnforced: false,
+                        preferTor: true,
+                        torSocksProxy: "/tmp/poidh-live-tor.sock"
+                    )
+                )
+            },
+            executor: { params in
+                capturedParams.withLock { $0 = params }
+                return prepared
+            }
+        )
+        #expect(res5 != nil)
+        let sent = try #require(capturedParams.withLock { $0 })
+        #expect(sent.preferTor == true)
+        #expect(sent.torSocksProxy == "/tmp/poidh-live-tor.sock")
+        #expect(sent.humanApproved == true)
+    }
 }

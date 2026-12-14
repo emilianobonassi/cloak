@@ -241,6 +241,86 @@ public struct PoidhPolicyContext: Equatable, Sendable {
         self.projectName = projectName
         self.projectNotes = projectNotes
     }
+
+    public var egressBlockReason: String? {
+        if offlineSessionEnforced {
+            return "Strict Offline Session is enabled; transaction was not signed."
+        }
+        if !securityProfile.allowsCloudIntegrations {
+            return "Security Profile blocks POIDH network access; transaction was not signed."
+        }
+        if preferTor && (torSocksProxy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            return "Tor is required but unavailable; transaction was not signed."
+        }
+        return nil
+    }
+
+    public var allowsEgress: Bool { egressBlockReason == nil }
+}
+
+public struct PoidhLiveAuthContext: Equatable, Sendable {
+    public let connection: WorkReadConnection
+    public let policy: PoidhPolicyContext
+
+    public init(connection: WorkReadConnection, policy: PoidhPolicyContext) {
+        self.connection = connection
+        self.policy = policy
+    }
+}
+
+public struct PoidhPrepareTxParams: Encodable, Equatable, Sendable {
+    public let action: PoidhTxActionRequest
+    public let dataDir, torSocksProxy: String?
+    public let securityProfile: String
+    public let offlineSessionEnforced, preferTor: Bool
+    public let privateTerms: [String]
+    public let privateCorpus: [[String]]
+
+    public init(
+        action: PoidhTxActionRequest,
+        dataDir: String?,
+        torSocksProxy: String?,
+        securityProfile: String,
+        offlineSessionEnforced: Bool,
+        preferTor: Bool,
+        privateTerms: [String],
+        privateCorpus: [[String]]
+    ) {
+        self.action = action
+        self.dataDir = dataDir
+        self.torSocksProxy = torSocksProxy
+        self.securityProfile = securityProfile
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.preferTor = preferTor
+        self.privateTerms = privateTerms
+        self.privateCorpus = privateCorpus
+    }
+}
+
+public struct PoidhExecuteTxParams: Encodable, Equatable, Sendable {
+    public let opId, reviewedIntentHash, securityProfile: String
+    public let humanApproved, offlineSessionEnforced, preferTor: Bool
+    public let dataDir, torSocksProxy: String?
+
+    public init(
+        opId: String,
+        reviewedIntentHash: String,
+        securityProfile: String,
+        humanApproved: Bool,
+        offlineSessionEnforced: Bool,
+        preferTor: Bool,
+        dataDir: String?,
+        torSocksProxy: String?
+    ) {
+        self.opId = opId
+        self.reviewedIntentHash = reviewedIntentHash
+        self.securityProfile = securityProfile
+        self.humanApproved = humanApproved
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.preferTor = preferTor
+        self.dataDir = dataDir
+        self.torSocksProxy = torSocksProxy
+    }
 }
 
 public struct PoidhVoteTrackerDTO: Codable, Equatable, Sendable {
@@ -268,6 +348,74 @@ public struct PoidhOnChainClaimDTO: Codable, Equatable, Identifiable, Sendable {
     public let bountyIssuer, name, description: String
     public let createdAt: UInt64
     public let accepted: Bool
+
+    public init(
+        id: UInt64,
+        issuer: String,
+        bountyId: UInt64,
+        bountyIssuer: String,
+        name: String,
+        description: String,
+        createdAt: UInt64,
+        accepted: Bool
+    ) {
+        self.id = id
+        self.issuer = issuer
+        self.bountyId = bountyId
+        self.bountyIssuer = bountyIssuer
+        self.name = name
+        self.description = description
+        self.createdAt = createdAt
+        self.accepted = accepted
+    }
+}
+
+public struct PoidhClaimsPageState: Equatable, Sendable {
+    public static let pageSize: UInt64 = 10
+    public static let maxPaginationOffset: UInt64 = 10_000
+
+    public var items: [PoidhOnChainClaimDTO]
+    public var nextOffset: UInt64
+    public var hasMore: Bool
+    public var totalKnown: Bool
+    public var lastError: String?
+
+    public init(
+        items: [PoidhOnChainClaimDTO] = [],
+        nextOffset: UInt64 = 0,
+        hasMore: Bool = false,
+        totalKnown: Bool = false,
+        lastError: String? = nil
+    ) {
+        self.items = items
+        self.nextOffset = nextOffset
+        self.hasMore = hasMore
+        self.totalKnown = totalKnown
+        self.lastError = lastError
+    }
+
+    public var headingLabel: String {
+        if items.isEmpty {
+            return "On-chain claims (0 loaded)"
+        }
+        if hasMore && !totalKnown {
+            return "On-chain claims (\(items.count.formatted()) loaded · total unknown)"
+        }
+        if !totalKnown {
+            return "On-chain claims (\(items.count.formatted()) loaded)"
+        }
+        return "On-chain claims (\(items.count.formatted()))"
+    }
+
+    public var statusCaption: String {
+        if items.isEmpty {
+            return "No claims recorded on the POIDH v3 contract yet."
+        }
+        if hasMore {
+            return "Loaded \(items.count.formatted()) on-chain claims; total count is unknown until all pages are read."
+        }
+        return "Loaded \(items.count.formatted()) on-chain claims; reached the end of available pages (contract does not report a separate total)."
+    }
 }
 
 public struct PoidhLocalDraftDTO: Codable, Equatable, Identifiable, Sendable {

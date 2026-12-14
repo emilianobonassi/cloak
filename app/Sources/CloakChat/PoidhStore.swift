@@ -99,6 +99,13 @@ public struct PoidhPendingRead: Hashable, Sendable {
 
 @MainActor @Observable
 public final class PoidhStore {
+    public typealias ClaimsFetcher = @Sendable (PoidhID, UInt64, PoidhPolicyContext) async throws -> [PoidhOnChainClaimDTO]
+    public typealias OwnerAuthenticator = @MainActor (String) async throws -> Void
+    public typealias TxPreparer = @Sendable (PoidhPrepareTxParams) async throws -> PoidhOpRecordDTO
+    public typealias TxExecutor = @Sendable (PoidhExecuteTxParams) async throws -> PoidhOpRecordDTO
+    public typealias LiveAuthContextProvider = @MainActor () -> PoidhLiveAuthContext
+
+    @ObservationIgnored public var liveContextProvider: LiveAuthContextProvider?
     public private(set) var page: PoidhPage?
     public var failure: (read: PoidhRead, reason: PoidhError)?
     public private(set) var pending: PoidhPendingRead?
@@ -116,8 +123,18 @@ public final class PoidhStore {
     private var connection: WorkReadConnection = .hidden
     private var activeSession: URLSession?
     public private(set) var removedPin: PoidhID?
-    public var pin: PoidhID? { didSet { removedPin = nil } }
-    public var focus: PoidhID? { didSet { if focus != nil { removedPin = nil } } }
+    public var pin: PoidhID? {
+        didSet {
+            removedPin = nil
+            if pin != oldValue { cancelClaimsLoads(keeping: activeReviewIDs) }
+        }
+    }
+    public var focus: PoidhID? {
+        didSet {
+            if focus != nil { removedPin = nil }
+            if focus != oldValue { cancelClaimsLoads(keeping: activeReviewIDs) }
+        }
+    }
     public private(set) var verifications: [PoidhID: PoidhChainVerificationDTO] = [:]
     public private(set) var verifyingIDs: Set<PoidhID> = []
     public var verificationErrors: [PoidhID: String] = [:]
@@ -139,7 +156,8 @@ public final class PoidhStore {
     public private(set) var preparingTx = false
     public private(set) var executingTx = false
     public private(set) var reconcilingOpIDs: Set<String> = []
-    public private(set) var onChainClaims: [PoidhID: [PoidhOnChainClaimDTO]] = [:]
+    public private(set) var claimPages: [PoidhID: PoidhClaimsPageState] = [:]
+    public var onChainClaims: [PoidhID: [PoidhOnChainClaimDTO]] { claimPages.mapValues(\.items) }
     public private(set) var loadingClaimsIDs: Set<PoidhID> = []
     public private(set) var drafts: [PoidhLocalDraftDTO] = []
     public var txError: String?
@@ -148,6 +166,7 @@ public final class PoidhStore {
     private var proofToken: UUID?
     private var balanceTokens: [PoidhID.Network: UUID] = [:]
     private var claimsTokens: [PoidhID: UUID] = [:]
+    @ObservationIgnored private var claimsTasks: [PoidhID: Task<Void, Never>] = [:]
     private var prepareToken: UUID?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
@@ -184,14 +203,46 @@ public final class PoidhStore {
             checkingWithdrawal = false
             balanceTokens.removeAll()
             loadingBalanceNetworks.removeAll()
-            claimsTokens.removeAll()
-            loadingClaimsIDs.removeAll()
+            cancelAllClaimsLoads()
             prepareToken = nil
             preparingTx = false
             reconcilingOpIDs.removeAll()
         }
         activeSession?.invalidateAndCancel()
         activeSession = next.session(.ephemeral)
+    }
+
+    private var activeReviewIDs: Set<PoidhID> {
+        Set([focus, pin].compactMap { $0 })
+    }
+
+    public func cancelClaimsLoad(for bountyID: PoidhID) {
+        claimsTokens[bountyID] = nil
+        claimsTasks.removeValue(forKey: bountyID)?.cancel()
+        loadingClaimsIDs.remove(bountyID)
+    }
+
+    private func cancelClaimsLoads(keeping keep: Set<PoidhID>) {
+        let staleIDs = Set(claimsTokens.keys).union(claimsTasks.keys).union(loadingClaimsIDs).subtracting(keep)
+        for id in staleIDs {
+            cancelClaimsLoad(for: id)
+        }
+    }
+
+    private func cancelAllClaimsLoads() {
+        let allIDs = Set(claimsTokens.keys).union(claimsTasks.keys).union(loadingClaimsIDs)
+        for id in allIDs {
+            cancelClaimsLoad(for: id)
+        }
+    }
+
+    private func resolveLiveAuthContext(
+        fallbackPolicy: PoidhPolicyContext,
+        provider: LiveAuthContextProvider?
+    ) -> PoidhLiveAuthContext {
+        if let provider { return provider() }
+        if let liveContextProvider { return liveContextProvider() }
+        return PoidhLiveAuthContext(connection: connection, policy: fallbackPolicy)
     }
 
     public var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -245,9 +296,8 @@ public final class PoidhStore {
                 verifyingIDs.remove(bounty.id)
                 verifications[bounty.id] = nil
                 verificationErrors[bounty.id] = nil
-                claimsTokens[bounty.id] = nil
-                loadingClaimsIDs.remove(bounty.id)
-                onChainClaims[bounty.id] = nil
+                cancelClaimsLoad(for: bounty.id)
+                claimPages[bounty.id] = nil
                 if page == nil { page = PoidhPage() }
                 if let index = page?.rows.firstIndex(where: { $0.id == bounty.id }) {
                     page?.rows[index] = bounty
@@ -472,10 +522,17 @@ public final class PoidhStore {
     @discardableResult
     public func prepareTransaction(
         _ action: PoidhTxActionRequest,
-        policy: PoidhPolicyContext
+        policy: PoidhPolicyContext,
+        policyProvider: LiveAuthContextProvider? = nil,
+        preparer: TxPreparer? = nil
     ) async -> PoidhOpRecordDTO? {
-        guard connection.canRead else {
+        let pre = resolveLiveAuthContext(fallbackPolicy: policy, provider: policyProvider)
+        guard connection.canRead, pre.connection.canRead else {
             txError = "Connect to POIDH before preparing an on-chain transaction."
+            return nil
+        }
+        if let reason = pre.policy.egressBlockReason {
+            txError = reason
             return nil
         }
         let token = UUID()
@@ -493,16 +550,17 @@ public final class PoidhStore {
         default:
             nil
         }
-        let corpus: [[String]] = if let probeText {
+        let corpus: [[String]] = if let probeText, preparer == nil {
+            let corpusPolicy = pre.policy
             await Task.detached(priority: .userInitiated) {
-                let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
+                let mem = corpusPolicy.useMemory ? LocalMemoryStore().load(syncHermes: corpusPolicy.syncHermesMemory) : .init()
                 return LocalFolderRAGIndex.shared.buildPrivateCorpus(
                     probeText: probeText,
                     userMarkdown: mem.user,
                     memoryMarkdown: mem.memory,
-                    projectName: policy.projectName,
-                    projectNotes: policy.projectNotes,
-                    folders: policy.approvedFolders
+                    projectName: corpusPolicy.projectName,
+                    projectNotes: corpusPolicy.projectNotes,
+                    folders: corpusPolicy.approvedFolders
                 )
             }.value
         } else {
@@ -510,26 +568,33 @@ public final class PoidhStore {
         }
         guard prepareToken == token else { return nil }
 
-        struct Req: Encodable, Sendable {
-            let action: PoidhTxActionRequest
-            let dataDir, torSocksProxy: String?
-            let securityProfile: String
-            let offlineSessionEnforced, preferTor: Bool
-            let privateTerms: [String]
-            let privateCorpus: [[String]]
+        let live = resolveLiveAuthContext(fallbackPolicy: policy, provider: policyProvider)
+        guard connection.canRead, live.connection.canRead else {
+            txError = "Connection changed while preparing transaction; quote cancelled."
+            preparingTx = false
+            return nil
         }
-        let req = Req(
+        if let reason = live.policy.egressBlockReason {
+            txError = reason
+            preparingTx = false
+            return nil
+        }
+
+        let req = PoidhPrepareTxParams(
             action: action,
-            dataDir: policy.dataDir,
-            torSocksProxy: policy.torSocksProxy,
-            securityProfile: policy.securityProfile.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            privateTerms: policy.privateTerms,
+            dataDir: live.policy.dataDir,
+            torSocksProxy: live.policy.torSocksProxy,
+            securityProfile: live.policy.securityProfile.rawValue,
+            offlineSessionEnforced: live.policy.offlineSessionEnforced,
+            preferTor: live.policy.preferTor,
+            privateTerms: live.policy.privateTerms,
             privateCorpus: corpus
         )
+        let runPrepare: TxPreparer = preparer ?? { params in
+            try await CloakFFI.invokeDetached("poidh.prepare_tx", params: params)
+        }
         do {
-            let op: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.prepare_tx", params: req)
+            let op = try await runPrepare(req)
             guard prepareToken == token else { return nil }
             preparedOp = op
             upsertOp(op)
@@ -546,22 +611,34 @@ public final class PoidhStore {
     @discardableResult
     public func executePreparedTransaction(
         _ op: PoidhOpRecordDTO,
-        policy: PoidhPolicyContext
+        policy: PoidhPolicyContext,
+        policyProvider: LiveAuthContextProvider? = nil,
+        authenticate: OwnerAuthenticator? = nil,
+        executor: TxExecutor? = nil
     ) async -> PoidhOpRecordDTO? {
-        guard connection.canRead else {
+        guard !executingTx else { return nil }
+        let pre = resolveLiveAuthContext(fallbackPolicy: policy, provider: policyProvider)
+        guard connection.canRead, pre.connection.canRead else {
             txError = "Connection is unavailable; transaction was not signed."
             return nil
         }
-        guard !executingTx else { return nil }
+        if let reason = pre.policy.egressBlockReason {
+            txError = reason
+            return nil
+        }
+        guard preparedOp?.opId == op.opId, preparedOp?.reviewedIntentHash == op.reviewedIntentHash else {
+            txError = "Prepared transaction is no longer active; prepare a fresh quote."
+            return nil
+        }
         executingTx = true
         txError = nil
         defer { executingTx = false }
 
+        let auth: OwnerAuthenticator = authenticate ?? { reason in
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+        }
         do {
-            try await OwnerAuth.authenticateForSigning(
-                reason: "Approve POIDH \(op.actionLabel.lowercased()) on \(op.network.capitalized).",
-                bypassGrace: true
-            )
+            try await auth("Approve POIDH \(op.actionLabel.lowercased()) on \(op.network.capitalized).")
         } catch OwnerAuth.Failure.cancelled {
             return nil
         } catch OwnerAuth.Failure.unavailable(let detail) {
@@ -572,29 +649,48 @@ public final class PoidhStore {
             return nil
         }
 
-        struct Req: Encodable, Sendable {
-            let opId, reviewedIntentHash, securityProfile: String
-            let humanApproved, offlineSessionEnforced, preferTor: Bool
-            let dataDir, torSocksProxy: String?
+        // Re-read authoritative posture, offline, Tor, dataDir, and prepared-op state AFTER async owner-auth.
+        let post = resolveLiveAuthContext(fallbackPolicy: policy, provider: policyProvider)
+        guard connection.canRead, post.connection.canRead else {
+            txError = "Connection or security policy changed during approval; transaction was not signed."
+            return nil
         }
-        let req = Req(
+        if let reason = post.policy.egressBlockReason {
+            txError = reason
+            return nil
+        }
+        guard post.policy.dataDir == pre.policy.dataDir else {
+            txError = "Active profile changed during approval; transaction was not signed."
+            return nil
+        }
+        guard preparedOp?.opId == op.opId, preparedOp?.reviewedIntentHash == op.reviewedIntentHash else {
+            txError = "Prepared transaction was cancelled or replaced during approval; transaction was not signed."
+            return nil
+        }
+
+        let req = PoidhExecuteTxParams(
             opId: op.opId,
             reviewedIntentHash: op.reviewedIntentHash,
-            securityProfile: policy.securityProfile.rawValue,
+            securityProfile: post.policy.securityProfile.rawValue,
             humanApproved: true,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            dataDir: policy.dataDir,
-            torSocksProxy: policy.torSocksProxy
+            offlineSessionEnforced: post.policy.offlineSessionEnforced,
+            preferTor: post.policy.preferTor,
+            dataDir: post.policy.dataDir,
+            torSocksProxy: post.policy.torSocksProxy
         )
+        let runExecute: TxExecutor = executor ?? { params in
+            try await CloakFFI.invokeDetached("poidh.execute_tx", params: params)
+        }
         do {
-            let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.execute_tx", params: req)
+            let updated = try await runExecute(req)
             upsertOp(updated)
             preparedOp = nil
             return updated
         } catch {
             txError = Self.ffiErrorMessage(error)
-            await refreshOps(policy: policy)
+            if executor == nil {
+                await refreshOps(policy: post.policy)
+            }
             return nil
         }
     }
@@ -638,37 +734,110 @@ public final class PoidhStore {
         }
     }
 
-    public func loadOnChainClaims(for bountyID: PoidhID, policy: PoidhPolicyContext) async {
-        guard connection.canRead else { return }
+    public func loadOnChainClaims(
+        for bountyID: PoidhID,
+        policy: PoidhPolicyContext,
+        loadMore: Bool = false,
+        fetcher: ClaimsFetcher? = nil
+    ) async {
+        guard connection.canRead, policy.allowsEgress else { return }
+        let requestOffset: UInt64
+        if loadMore {
+            guard !loadingClaimsIDs.contains(bountyID),
+                  let existing = claimPages[bountyID],
+                  existing.hasMore,
+                  existing.nextOffset < PoidhClaimsPageState.maxPaginationOffset else { return }
+            requestOffset = existing.nextOffset
+        } else {
+            cancelClaimsLoad(for: bountyID)
+            requestOffset = 0
+        }
+
         let token = UUID()
         claimsTokens[bountyID] = token
         loadingClaimsIDs.insert(bountyID)
+        if loadMore {
+            claimPages[bountyID]?.lastError = nil
+        }
+
+        let resolvedFetcher: ClaimsFetcher = fetcher ?? { id, offset, pol in
+            struct Req: Encodable, Sendable {
+                let url, securityProfile: String
+                let offset: UInt64
+                let offlineSessionEnforced, preferTor: Bool
+                let torSocksProxy: String?
+            }
+            let req = Req(
+                url: id.url.absoluteString,
+                securityProfile: pol.securityProfile.rawValue,
+                offset: offset,
+                offlineSessionEnforced: pol.offlineSessionEnforced,
+                preferTor: pol.preferTor,
+                torSocksProxy: pol.torSocksProxy
+            )
+            return try await CloakFFI.invokeDetached("poidh.bounty_claims", params: req)
+        }
+
+        let task = Task { [weak self] in
+            await self?.runClaimsLoad(
+                for: bountyID,
+                offset: requestOffset,
+                loadMore: loadMore,
+                token: token,
+                policy: policy,
+                fetcher: resolvedFetcher
+            )
+        }
+        claimsTasks[bountyID] = task
+        await task.value
+    }
+
+    private func runClaimsLoad(
+        for bountyID: PoidhID,
+        offset: UInt64,
+        loadMore: Bool,
+        token: UUID,
+        policy: PoidhPolicyContext,
+        fetcher: ClaimsFetcher
+    ) async {
         defer {
             if claimsTokens[bountyID] == token {
+                claimsTokens[bountyID] = nil
+                claimsTasks[bountyID] = nil
                 loadingClaimsIDs.remove(bountyID)
             }
         }
-        struct Req: Encodable, Sendable {
-            let url, securityProfile: String
-            let offset: UInt64
-            let offlineSessionEnforced, preferTor: Bool
-            let torSocksProxy: String?
-        }
-        let req = Req(
-            url: bountyID.url.absoluteString,
-            securityProfile: policy.securityProfile.rawValue,
-            offset: 0,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
-        )
         do {
-            let loaded: [PoidhOnChainClaimDTO] = try await CloakFFI.invokeDetached("poidh.bounty_claims", params: req)
-            guard claimsTokens[bountyID] == token else { return }
-            onChainClaims[bountyID] = loaded
+            let loaded = try await fetcher(bountyID, offset, policy)
+            guard !Task.isCancelled, claimsTokens[bountyID] == token, connection.canRead else { return }
+            var merged: [PoidhOnChainClaimDTO] = loadMore ? (claimPages[bountyID]?.items ?? []) : []
+            var seen = Set(merged.map(\.id))
+            var addedNew = 0
+            for claim in loaded {
+                if seen.insert(claim.id).inserted {
+                    merged.append(claim)
+                    addedNew += 1
+                }
+            }
+            let (advanced, overflow) = offset.addingReportingOverflow(UInt64(loaded.count))
+            let nextOffset = overflow ? PoidhClaimsPageState.maxPaginationOffset : min(advanced, PoidhClaimsPageState.maxPaginationOffset)
+            let pageFull = UInt64(loaded.count) >= PoidhClaimsPageState.pageSize
+            let canContinue = pageFull && (!loadMore || addedNew > 0) && nextOffset < PoidhClaimsPageState.maxPaginationOffset
+            claimPages[bountyID] = PoidhClaimsPageState(
+                items: merged,
+                nextOffset: nextOffset,
+                hasMore: canContinue,
+                totalKnown: false,
+                lastError: nil
+            )
         } catch {
-            guard claimsTokens[bountyID] == token else { return }
-            verificationErrors[bountyID] = Self.ffiErrorMessage(error)
+            guard !Task.isCancelled, !(error is CancellationError), claimsTokens[bountyID] == token else { return }
+            let message = Self.ffiErrorMessage(error)
+            if loadMore || claimPages[bountyID] != nil {
+                claimPages[bountyID]?.lastError = message
+            } else {
+                verificationErrors[bountyID] = message
+            }
         }
     }
 

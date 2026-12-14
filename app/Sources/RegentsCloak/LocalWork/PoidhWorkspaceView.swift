@@ -6,6 +6,7 @@ struct PoidhWorkspaceView: View {
     let store: PoidhStore
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
+    let readLiveContext: @MainActor () -> PoidhLiveAuthContext
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
@@ -21,12 +22,16 @@ struct PoidhWorkspaceView: View {
             store: store,
             connection: connection,
             policy: policy,
+            readLiveContext: readLiveContext,
             networkNotice: networkNotice,
             chatAvailable: chatAvailable,
             onExternalURL: onExternalURL,
             openChat: openChat
         )
-            .onChange(of: connection, initial: true) { _, next in store.connect(next) }
+            .onChange(of: connection, initial: true) { _, next in
+                store.liveContextProvider = readLiveContext
+                store.connect(next)
+            }
             .task(id: activeRead) {
                 if let activeRead { await store.load(activeRead) }
             }
@@ -41,6 +46,7 @@ struct PoidhBrowser: View {
     @Bindable var store: PoidhStore
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
+    let readLiveContext: @MainActor () -> PoidhLiveAuthContext
     let networkNotice: String?
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
@@ -107,7 +113,8 @@ struct PoidhBrowser: View {
                 store: store,
                 mode: sheetMode,
                 policy: policy,
-                connection: connection
+                connection: connection,
+                readLiveContext: readLiveContext
             )
         }
     }
@@ -364,8 +371,12 @@ struct PoidhBrowser: View {
                     Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") { Task { await store.verifyOnChain(bounty, policy: policy) } }
                         .controlSize(.small).disabled(busy || store.verifyingIDs.contains(bounty.id)).fixedSize()
                         .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
-                    Button(store.loadingClaimsIDs.contains(bounty.id) ? "Loading claims…" : "On-chain claims") {
-                        Task { await store.loadOnChainClaims(for: bounty.id, policy: policy) }
+                    Button(
+                        store.loadingClaimsIDs.contains(bounty.id)
+                            ? "Loading claims…"
+                            : (store.claimPages[bounty.id] == nil ? "On-chain claims" : "Refresh claims")
+                    ) {
+                        Task { await store.loadOnChainClaims(for: bounty.id, policy: readLiveContext().policy) }
                     }
                     .controlSize(.small)
                     .disabled(busy || store.loadingClaimsIDs.contains(bounty.id))
@@ -400,8 +411,8 @@ struct PoidhBrowser: View {
                         ForEach(Array(bounty.issuerNotes.prefix(noteLimit).enumerated()), id: \.offset) { i, note in clampedBody(note, key: "note:\(bounty.id.label):\(i)", limit: 1_200) }
                         PagedListFooter(total: bounty.issuerNotes.count, visible: noteLimitBinding, step: 20, noun: "comments")
                     }
-                    if let claims = store.onChainClaims[bounty.id] {
-                        onChainClaimsSection(bounty, claims: claims)
+                    if let claimsPage = store.claimPages[bounty.id] {
+                        onChainClaimsSection(bounty, page: claimsPage)
                     }
                     Divider()
                     Text(PoidhBounty.mediaNote).font(.callout)
@@ -567,16 +578,24 @@ struct PoidhBrowser: View {
     }
 
     @ViewBuilder
-    private func onChainClaimsSection(_ bounty: PoidhBounty, claims: [PoidhOnChainClaimDTO]) -> some View {
+    private func onChainClaimsSection(_ bounty: PoidhBounty, page: PoidhClaimsPageState) -> some View {
+        let claims = page.items
         let isIssuer = isPoidhIssuerWallet(bounty)
         let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
+        let loadingClaims = store.loadingClaimsIDs.contains(bounty.id)
         Divider()
-        Text("On-chain claims (\(claims.count.formatted()))").font(.headline)
-        if claims.isEmpty {
-            Text("No claims recorded on the POIDH v3 contract yet.")
+        Text(page.headingLabel).font(.headline).monospacedDigit()
+        Text(page.statusCaption)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if let err = page.lastError {
+            Text(verbatim: "Claims load error: \(err)")
                 .font(.caption)
-                .foregroundStyle(.secondary)
-        } else {
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !claims.isEmpty {
             ForEach(claims) { claim in
                 AdaptiveSplitRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -630,6 +649,14 @@ struct PoidhBrowser: View {
                         }
                     }
                 }
+            }
+            if page.hasMore && networkNotice == nil {
+                Button(loadingClaims ? "Loading more…" : "Load more claims") {
+                    Task { await store.loadOnChainClaims(for: bounty.id, policy: readLiveContext().policy, loadMore: true) }
+                }
+                .controlSize(.small)
+                .disabled(busy || loadingClaims)
+                .fixedSize()
             }
         }
     }

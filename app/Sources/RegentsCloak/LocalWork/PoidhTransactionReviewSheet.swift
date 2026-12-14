@@ -44,6 +44,7 @@ struct PoidhTransactionReviewSheet: View {
     let mode: PoidhActionSheetMode
     let policy: PoidhPolicyContext
     let connection: WorkReadConnection
+    let readLiveContext: @MainActor () -> PoidhLiveAuthContext
     @Environment(\.dismiss) private var dismiss
 
     @State private var claimTitle = ""
@@ -347,7 +348,7 @@ struct PoidhTransactionReviewSheet: View {
                 HStack {
                     Spacer()
                     Button(store.reconcilingOpIDs.contains(liveOp.opId) ? "Checking…" : "Refresh Status") {
-                        Task { await store.reconcileOp(liveOp.opId, policy: policy) }
+                        Task { await store.reconcileOp(liveOp.opId, policy: readLiveContext().policy) }
                     }
                     .disabled(store.reconcilingOpIDs.contains(liveOp.opId))
                     .fixedSize()
@@ -377,7 +378,12 @@ struct PoidhTransactionReviewSheet: View {
                 .fixedSize()
             Button(store.executingTx ? "Signing…" : "Approve & Sign") {
                 Task {
-                    if let result = await store.executePreparedTransaction(prepared, policy: policy) {
+                    let live = readLiveContext()
+                    if let result = await store.executePreparedTransaction(
+                        prepared,
+                        policy: live.policy,
+                        policyProvider: readLiveContext
+                    ) {
                         submittedOp = result
                     }
                 }
@@ -445,7 +451,10 @@ struct PoidhTransactionReviewSheet: View {
         case .governanceAction(_, _, _, _, let govAction):
             action = govAction
         }
-        Task { _ = await store.prepareTransaction(action, policy: policy) }
+        Task {
+            let live = readLiveContext()
+            _ = await store.prepareTransaction(action, policy: live.policy, policyProvider: readLiveContext)
+        }
     }
 
     private func copyableRow(_ title: String, value: String, secondary: Bool) -> some View {
