@@ -9,6 +9,7 @@ public struct PoidhID: Hashable, Sendable {
             switch self { case .ethereum: "Ethereum"; case .base: "Base"; case .arbitrum: "Arbitrum" }
         }
         public var slug: String { self == .ethereum ? "mainnet" : name.lowercased() }
+        public var rpcKey: String { name.lowercased() }
         public var legacyCount: Int {
             switch self { case .ethereum: 0; case .base: 986; case .arbitrum: 180 }
         }
@@ -298,4 +299,92 @@ public struct PoidhProofPreflightResponseDTO: Codable, Equatable, Sendable {
     public let urlReport: PoidhProofUrlReportDTO?
     public let fileReport: PoidhProofFileReportDTO?
     public let uploaded: Bool
+}
+
+public struct PoidhWalletStatusDTO: Codable, Equatable, Sendable {
+    public let configured: Bool
+    public let walletAddress: String?
+    public let keyStoredInVault: Bool
+    public let secretBacking: String
+    public let secretBackingOsManaged: Bool
+}
+
+public struct PoidhChainBalanceDTO: Codable, Equatable, Sendable {
+    public let network, address, balanceWei, balanceEth: String
+    public let pendingWithdrawalWei, pendingWithdrawalEth, rpcEndpoint, checkedAtUtc: String
+    public let chainId: UInt64
+    public let hasWithdrawable, isEoa, verifiedViaTor: Bool
+}
+
+public enum PoidhOpStatusDTO: String, Codable, Equatable, Sendable {
+    case prepared
+    case dispatching
+    case submitted
+    case confirmed
+    case reverted
+    case failedPreSend
+
+    public var label: String {
+        switch self {
+        case .prepared: "Ready to sign"
+        case .dispatching: "Sending…"
+        case .submitted: "Submitted"
+        case .confirmed: "Confirmed"
+        case .reverted: "Reverted"
+        case .failedPreSend: "Rejected"
+        }
+    }
+
+    public var needsReconciliation: Bool {
+        self == .dispatching || self == .submitted
+    }
+}
+
+public struct PoidhOpRecordDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { opId }
+    public let opId: String
+    public let status: PoidhOpStatusDTO
+    public let actionKind, actionLabel, network, contractAddress, payerAddress: String
+    public let selector, calldataHex: String
+    public let chainId, nonce, gasLimit: UInt64
+    public let canonicalBountyUrl: String?
+    public let valueWei, valueEth: String
+    public let maxPriorityFeePerGasWei, maxFeePerGasWei: String
+    public let estimatedMaxFeeWei, estimatedMaxFeeEth: String
+    public let summaryLines: [String]
+    public let reviewedIntentHash, rpcEndpoint: String
+    public let verifiedViaTor: Bool
+    public let createdAtUtc, expiresAtUtc, updatedAtUtc: String
+    public let txHash: String?
+    public let blockNumber: UInt64?
+    public let lastError: String?
+}
+
+public enum PoidhTxActionRequest: Encodable, Equatable, Sendable {
+    case createClaim(bountyUrl: String, name: String, description: String, proofUrl: String)
+    case joinOpenBounty(bountyUrl: String, amountWei: String)
+    case withdraw(network: PoidhID.Network)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, bountyUrl, name, description, proofUrl, amountWei, network
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .createClaim(let bountyUrl, let name, let description, let proofUrl):
+            try c.encode("createClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(proofUrl, forKey: .proofUrl)
+        case .joinOpenBounty(let bountyUrl, let amountWei):
+            try c.encode("joinOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .withdraw(let network):
+            try c.encode("withdraw", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+        }
+    }
 }

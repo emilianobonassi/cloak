@@ -22,7 +22,7 @@ use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 pub const MAX_RPC_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_ABI_STRING_BYTES: usize = 64 * 1024;
-const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+pub(crate) const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,7 +180,7 @@ pub fn encode_address_call(signature: &str, address: &str) -> Result<String, Poi
     Ok(format!("0x{}", hex::encode(data)))
 }
 
-fn u256_be_to_decimal(word: &[u8]) -> String {
+pub(crate) fn u256_be_to_decimal(word: &[u8]) -> String {
     let mut digits: Vec<u8> = vec![0];
     for &byte in word {
         let mut carry = u16::from(byte);
@@ -224,7 +224,7 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
-fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
+pub(crate) fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
     let stripped = raw.trim().strip_prefix("0x").ok_or_else(|| PoidhError::RpcDecode("RPC result missing 0x prefix.".into()))?;
     if stripped.len() % 2 != 0 {
         return Err(PoidhError::RpcDecode("RPC hex result has odd length.".into()));
@@ -232,7 +232,7 @@ fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
     hex::decode(stripped).map_err(|_| PoidhError::RpcDecode("RPC result is not valid hex.".into()))
 }
 
-fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
+pub(crate) fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
     if word.len() != 32 || word[..24].iter().any(|&b| b != 0) {
         return Err(PoidhError::RpcDecode("ABI uint256 overflows u64.".into()));
     }
@@ -241,7 +241,7 @@ fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
     Ok(u64::from_be_bytes(tail))
 }
 
-fn word_to_address(word: &[u8]) -> Result<String, PoidhError> {
+pub(crate) fn word_to_address(word: &[u8]) -> Result<String, PoidhError> {
     if word.len() != 32 || word[..12].iter().any(|&b| b != 0) {
         return Err(PoidhError::RpcDecode("ABI address word has non-zero padding.".into()));
     }
@@ -314,7 +314,7 @@ fn resolve_rpc_endpoint(network: PoidhNetwork, policy: &PoidhRpcPolicy) -> Resul
     Ok(parsed.as_str().to_string())
 }
 
-async fn send_rpc_batch(
+pub(crate) async fn send_rpc_batch(
     network: PoidhNetwork,
     policy: &PoidhRpcPolicy,
     batch: Vec<Value>,
@@ -359,7 +359,7 @@ async fn send_rpc_batch(
     Ok((endpoint, decision.use_tor, by_id))
 }
 
-fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Result<String, PoidhError> {
+pub(crate) fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Result<String, PoidhError> {
     let entry = by_id.get(&id).ok_or_else(|| PoidhError::RpcDecode(format!("Missing JSON-RPC response for {label}.")))?;
     if let Some(err) = entry.get("error") {
         let msg = err.get("message").and_then(Value::as_str).unwrap_or("RPC error");
@@ -369,7 +369,7 @@ fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Resu
         .ok_or_else(|| PoidhError::RpcDecode(format!("Missing hex result for {label}.")))
 }
 
-fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(), PoidhError> {
+pub(crate) fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(), PoidhError> {
     let hex_chain = extract_result_hex(by_id, 1, "eth_chainId")?;
     let trimmed = hex_chain.trim().strip_prefix("0x").ok_or_else(|| PoidhError::RpcDecode("Invalid eth_chainId hex.".into()))?;
     let actual = u64::from_str_radix(trimmed, 16).map_err(|_| PoidhError::RpcDecode("Unparseable eth_chainId.".into()))?;
@@ -379,7 +379,7 @@ fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(),
     Ok(())
 }
 
-fn opt_hex_bytes(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Option<Vec<u8>> {
+pub(crate) fn opt_hex_bytes(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Option<Vec<u8>> {
     extract_result_hex(by_id, id, label).ok().and_then(|h| decode_hex_result(&h).ok())
 }
 

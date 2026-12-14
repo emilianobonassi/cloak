@@ -129,9 +129,21 @@ public final class PoidhStore {
     public private(set) var proofSourcePath: String?
     public private(set) var checkingProof = false
     public var proofError: String?
+    public private(set) var walletStatus: PoidhWalletStatusDTO?
+    public private(set) var walletBalances: [PoidhID.Network: PoidhChainBalanceDTO] = [:]
+    public private(set) var loadingWallet = false
+    public var walletError: String?
+    public private(set) var ops: [PoidhOpRecordDTO] = []
+    public private(set) var preparedOp: PoidhOpRecordDTO?
+    public private(set) var preparingTx = false
+    public private(set) var executingTx = false
+    public private(set) var reconcilingOpIDs: Set<String> = []
+    public var txError: String?
     private var verifyTokens: [PoidhID: UUID] = [:]
     private var withdrawalToken: UUID?
     private var proofToken: UUID?
+    private var balanceTokens: [PoidhID.Network: UUID] = [:]
+    private var prepareToken: UUID?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     public func applyBreakUIFixture(
@@ -165,6 +177,10 @@ public final class PoidhStore {
             verifyingIDs.removeAll()
             withdrawalToken = nil
             checkingWithdrawal = false
+            balanceTokens.removeAll()
+            prepareToken = nil
+            preparingTx = false
+            reconcilingOpIDs.removeAll()
         }
         activeSession?.invalidateAndCancel()
         activeSession = next.session(.ephemeral)
@@ -363,5 +379,237 @@ public final class PoidhStore {
             proofError = Self.ffiErrorMessage(error)
         }
         if proofToken == token { checkingProof = false }
+    }
+
+    private struct DirReq: Encodable, Sendable { let dataDir: String? }
+
+    public func refreshWalletStatus(policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        do {
+            walletStatus = try await CloakFFI.invokeDetached("poidh.wallet_status", params: DirReq(dataDir: policy.dataDir))
+            walletError = nil
+        } catch {
+            walletError = Self.ffiErrorMessage(error)
+        }
+        await refreshOps(policy: policy)
+    }
+
+    public func createWallet(policy: PoidhPolicyContext) async {
+        guard !loadingWallet else { return }
+        loadingWallet = true
+        walletError = nil
+        defer { loadingWallet = false }
+        do {
+            walletStatus = try await CloakFFI.invokeDetached("poidh.wallet_create", params: DirReq(dataDir: policy.dataDir))
+        } catch {
+            walletError = Self.ffiErrorMessage(error)
+        }
+    }
+
+    public func refreshWalletBalance(network: PoidhID.Network, policy: PoidhPolicyContext) async {
+        guard connection.canRead else { return }
+        let token = UUID()
+        balanceTokens[network] = token
+        loadingWallet = true
+        walletError = nil
+        struct Req: Encodable, Sendable {
+            let network, securityProfile: String
+            let dataDir, torSocksProxy: String?
+            let offlineSessionEnforced, preferTor: Bool
+        }
+        let req = Req(
+            network: network.rpcKey,
+            securityProfile: policy.securityProfile.rawValue,
+            dataDir: policy.dataDir,
+            torSocksProxy: policy.torSocksProxy,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor
+        )
+        do {
+            let bal: PoidhChainBalanceDTO = try await CloakFFI.invokeDetached("poidh.wallet_balance", params: req)
+            guard balanceTokens[network] == token else { return }
+            walletBalances[network] = bal
+        } catch {
+            guard balanceTokens[network] == token else { return }
+            walletError = Self.ffiErrorMessage(error)
+        }
+        if balanceTokens[network] == token { loadingWallet = false }
+    }
+
+    public func refreshOps(policy: PoidhPolicyContext) async {
+        do {
+            ops = try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: policy.dataDir))
+        } catch {
+            txError = Self.ffiErrorMessage(error)
+        }
+    }
+
+    public func clearPreparedTransaction() {
+        prepareToken = nil
+        preparingTx = false
+        preparedOp = nil
+        txError = nil
+    }
+
+    @discardableResult
+    public func prepareTransaction(
+        _ action: PoidhTxActionRequest,
+        policy: PoidhPolicyContext
+    ) async -> PoidhOpRecordDTO? {
+        guard connection.canRead else {
+            txError = "Connect to POIDH before preparing an on-chain transaction."
+            return nil
+        }
+        let token = UUID()
+        prepareToken = token
+        preparingTx = true
+        txError = nil
+        preparedOp = nil
+
+        let corpus: [[String]] = if case .createClaim(_, let name, let description, let proofUrl) = action {
+            await Task.detached(priority: .userInitiated) {
+                let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
+                return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                    probeText: String("\(name)\n\(description)\n\(proofUrl)".prefix(8_000)),
+                    userMarkdown: mem.user,
+                    memoryMarkdown: mem.memory,
+                    projectName: policy.projectName,
+                    projectNotes: policy.projectNotes,
+                    folders: policy.approvedFolders
+                )
+            }.value
+        } else {
+            []
+        }
+        guard prepareToken == token else { return nil }
+
+        struct Req: Encodable, Sendable {
+            let action: PoidhTxActionRequest
+            let dataDir, torSocksProxy: String?
+            let securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        let req = Req(
+            action: action,
+            dataDir: policy.dataDir,
+            torSocksProxy: policy.torSocksProxy,
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            privateTerms: policy.privateTerms,
+            privateCorpus: corpus
+        )
+        do {
+            let op: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.prepare_tx", params: req)
+            guard prepareToken == token else { return nil }
+            preparedOp = op
+            upsertOp(op)
+            preparingTx = false
+            return op
+        } catch {
+            guard prepareToken == token else { return nil }
+            txError = Self.ffiErrorMessage(error)
+            preparingTx = false
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func executePreparedTransaction(
+        _ op: PoidhOpRecordDTO,
+        policy: PoidhPolicyContext
+    ) async -> PoidhOpRecordDTO? {
+        guard connection.canRead else {
+            txError = "Connection is unavailable; transaction was not signed."
+            return nil
+        }
+        guard !executingTx else { return nil }
+        executingTx = true
+        txError = nil
+        defer { executingTx = false }
+
+        do {
+            try await OwnerAuth.authenticateForSigning(
+                reason: "Approve POIDH \(op.actionLabel.lowercased()) on \(op.network.capitalized).",
+                bypassGrace: true
+            )
+        } catch OwnerAuth.Failure.cancelled {
+            return nil
+        } catch OwnerAuth.Failure.unavailable(let detail) {
+            txError = "Device authentication is unavailable: \(detail)"
+            return nil
+        } catch {
+            txError = "Device authentication failed."
+            return nil
+        }
+
+        struct Req: Encodable, Sendable {
+            let opId, reviewedIntentHash, securityProfile: String
+            let humanApproved, offlineSessionEnforced, preferTor: Bool
+            let dataDir, torSocksProxy: String?
+        }
+        let req = Req(
+            opId: op.opId,
+            reviewedIntentHash: op.reviewedIntentHash,
+            securityProfile: policy.securityProfile.rawValue,
+            humanApproved: true,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            dataDir: policy.dataDir,
+            torSocksProxy: policy.torSocksProxy
+        )
+        do {
+            let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.execute_tx", params: req)
+            upsertOp(updated)
+            preparedOp = nil
+            return updated
+        } catch {
+            txError = Self.ffiErrorMessage(error)
+            await refreshOps(policy: policy)
+            return nil
+        }
+    }
+
+    public func reconcileOp(_ opID: String, policy: PoidhPolicyContext) async {
+        guard connection.canRead, !reconcilingOpIDs.contains(opID) else { return }
+        reconcilingOpIDs.insert(opID)
+        defer { reconcilingOpIDs.remove(opID) }
+
+        struct Req: Encodable, Sendable {
+            let opId, securityProfile: String
+            let dataDir, torSocksProxy: String?
+            let offlineSessionEnforced, preferTor: Bool
+        }
+        let req = Req(
+            opId: opID,
+            securityProfile: policy.securityProfile.rawValue,
+            dataDir: policy.dataDir,
+            torSocksProxy: policy.torSocksProxy,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor
+        )
+        do {
+            let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.reconcile_op", params: req)
+            upsertOp(updated)
+            if updated.status == .confirmed,
+               let net = PoidhID.Network.allCases.first(where: { $0.rpcKey == updated.network.lowercased() })
+            {
+                await refreshWalletBalance(network: net, policy: policy)
+            }
+        } catch {
+            txError = Self.ffiErrorMessage(error)
+        }
+    }
+
+    private func upsertOp(_ op: PoidhOpRecordDTO) {
+        if let idx = ops.firstIndex(where: { $0.opId == op.opId }) {
+            ops[idx] = op
+        } else {
+            ops.insert(op, at: 0)
+        }
     }
 }

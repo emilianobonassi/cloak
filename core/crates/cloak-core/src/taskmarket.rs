@@ -2810,6 +2810,11 @@ pub fn is_blocked_sensitive_path(data_dir: &Path, candidate: &Path) -> bool {
         let ws = tm_dir.join("workspaces");
         if candidate.starts_with(&tm_dir) && !candidate.starts_with(&ws) { return true; }
     }
+    if let Ok(poidh_dir) = std::fs::canonicalize(data_dir.join("poidh"))
+        && candidate.starts_with(&poidh_dir)
+    {
+        return true;
+    }
     let low = candidate.to_string_lossy().to_ascii_lowercase();
     let fname = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     const BLOCKED: &[&str] = &["wallet.seal", "legal-receipts.seal", "pending-pay-", "spend-ledger", "credentials", ".cloakvault", "cli-wallet", "/.ssh/", "\\.ssh\\", "/.aws/", "\\.aws\\", "/.gnupg/", "\\.gnupg\\", "keychain"];

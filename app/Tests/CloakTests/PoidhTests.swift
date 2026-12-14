@@ -430,4 +430,106 @@ struct PoidhTests {
         let decodedPreflight = try JSONDecoder().decode(PoidhProofPreflightResponseDTO.self, from: preflightJSON)
         #expect(decodedPreflight.fileReport?.ready == true && decodedPreflight.fileReport?.metadataReport.removedFields == ["eXIf"] && !decodedPreflight.uploaded)
     }
+
+    @Test("POIDH M3 wallet, balance, op record DTOs, action request encoding, and WalletKind.poidh")
+    func m3DtosActionEncodingAndWalletKind() throws {
+        #expect(WalletRecoveryVault.WalletKind.allCases.contains(.poidh))
+        #expect(WalletRecoveryVault.WalletKind.poidh.rawValue == "poidh")
+        #expect(WalletRecoveryVault.WalletKind.poidh.title == "POIDH Work Wallet")
+        #expect(WalletRecoveryVault.WalletKind.poidh.chainID == 8453)
+        #expect(PoidhID.Network.ethereum.rpcKey == "ethereum")
+        #expect(PoidhID.Network.base.rpcKey == "base")
+        #expect(PoidhID.Network.arbitrum.rpcKey == "arbitrum")
+
+        #expect(Ether.wei(eth: "0.01") == "10000000000000000")
+        #expect(Ether.wei(eth: "1.5") == "1500000000000000000")
+        #expect(Ether.wei(eth: "0") == nil)
+
+        let enc = JSONEncoder()
+        let claimData = try enc.encode(
+            PoidhTxActionRequest.createClaim(
+                bountyUrl: "https://poidh.xyz/base/bounty/1271",
+                name: "Sign",
+                description: "Daylight photo",
+                proofUrl: "https://example.org/p.png"
+            )
+        )
+        let claimObj = try #require(try JSONSerialization.jsonObject(with: claimData) as? [String: Any])
+        #expect(claimObj["kind"] as? String == "createClaim")
+        #expect(claimObj["bountyUrl"] as? String == "https://poidh.xyz/base/bounty/1271")
+        #expect(claimObj["proofUrl"] as? String == "https://example.org/p.png")
+
+        let withdrawData = try enc.encode(PoidhTxActionRequest.withdraw(network: .ethereum))
+        let withdrawObj = try #require(try JSONSerialization.jsonObject(with: withdrawData) as? [String: Any])
+        #expect(withdrawObj["kind"] as? String == "withdraw")
+        #expect(withdrawObj["network"] as? String == "ethereum")
+
+        let walletJSON = #"""
+        {
+          "configured": true,
+          "walletAddress": "0x1111111111111111111111111111111111111111",
+          "keyStoredInVault": true,
+          "secretBacking": "macOS Keychain",
+          "secretBackingOsManaged": true
+        }
+        """#.data(using: .utf8)!
+        let wallet = try JSONDecoder().decode(PoidhWalletStatusDTO.self, from: walletJSON)
+        #expect(wallet.configured && wallet.keyStoredInVault && wallet.secretBackingOsManaged)
+
+        let balJSON = #"""
+        {
+          "network": "base",
+          "chainId": 8453,
+          "address": "0x1111111111111111111111111111111111111111",
+          "balanceWei": "1000000000000000000",
+          "balanceEth": "1 ETH",
+          "pendingWithdrawalWei": "250000000000000000",
+          "pendingWithdrawalEth": "0.25 ETH",
+          "hasWithdrawable": true,
+          "isEoa": true,
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": true,
+          "checkedAtUtc": "2026-12-14T18:00:00Z"
+        }
+        """#.data(using: .utf8)!
+        let bal = try JSONDecoder().decode(PoidhChainBalanceDTO.self, from: balJSON)
+        #expect(bal.isEoa && bal.hasWithdrawable && bal.balanceEth == "1 ETH")
+
+        let opJSON = #"""
+        {
+          "opId": "op-123",
+          "status": "dispatching",
+          "actionKind": "createClaim",
+          "actionLabel": "Submit proof claim",
+          "network": "base",
+          "chainId": 8453,
+          "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+          "payerAddress": "0x1111111111111111111111111111111111111111",
+          "canonicalBountyUrl": "https://poidh.xyz/base/bounty/1271",
+          "selector": "0x12345678",
+          "calldataHex": "0x12345678",
+          "valueWei": "0",
+          "valueEth": "0 ETH",
+          "nonce": 7,
+          "gasLimit": 240000,
+          "maxPriorityFeePerGasWei": "1000000",
+          "maxFeePerGasWei": "2001000000",
+          "estimatedMaxFeeWei": "480240000000000",
+          "estimatedMaxFeeEth": "0.00048024 ETH",
+          "summaryLines": ["Bounty: Base #1271 (v3 #285)"],
+          "reviewedIntentHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": true,
+          "createdAtUtc": "2026-12-14T18:00:00Z",
+          "expiresAtUtc": "2026-12-14T18:15:00Z",
+          "updatedAtUtc": "2026-12-14T18:01:00Z",
+          "txHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "blockNumber": null,
+          "lastError": null
+        }
+        """#.data(using: .utf8)!
+        let op = try JSONDecoder().decode(PoidhOpRecordDTO.self, from: opJSON)
+        #expect(op.status == .dispatching && op.status.needsReconciliation && op.status.label == "Sending…")
+        #expect(op.nonce == 7 && op.verifiedViaTor)
+    }
 }

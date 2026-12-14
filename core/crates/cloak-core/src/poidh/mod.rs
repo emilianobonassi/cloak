@@ -1,12 +1,15 @@
 //! Shared cross-platform POIDH v3 core: canonical v3 contract registry (Ethereum, Base, Arbitrum),
 //! live `eth_call` on-chain verification & read-only `pendingWithdrawals` lookup (`rpc`),
-//! local EXIF/metadata & disclosure preflight for proof artifacts, and read-only `cloak_poidh_*` MCP (`mcp`).
+//! local EXIF/metadata & disclosure preflight for proof artifacts, strictly read-only
+//! `cloak_poidh_*` MCP (`mcp`), and human-supervised EOA wallet + transaction prepare/sign/reconcile (`tx`).
 //!
-//! Strictly read-only & zero-custody: never signs transactions, never embeds third-party upload secrets,
-//! and enforces fail-closed `SecurityProfile` / `Strict Offline Session` / Tor egress rules.
+//! Security boundary: MCP remains strictly read-only (`canSign: false`, `canSubmit: false`);
+//! on-chain signing is restricted to explicit human-approved foreground flows with EOA checks,
+//! simulation, JCS intent binding, and `0600` pre-dispatch op journaling.
 
 pub mod mcp;
 pub mod rpc;
+pub mod tx;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -34,6 +37,15 @@ pub use rpc::{
     encode_empty_call, encode_uint256_call, evaluate_poidh_egress, format_wei_exact,
     function_selector, query_pending_withdrawals, verify_bounty_on_chain,
 };
+pub use tx::{
+    PoidhChainBalance, PoidhExecuteTxRequest, PoidhOpRecord, PoidhOpStatus,
+    PoidhPrepareTxRequest, PoidhTxAction, PoidhWalletStatus, SIG_CREATE_CLAIM,
+    SIG_JOIN_OPEN_BOUNTY, SIG_WITHDRAW, create_poidh_wallet, encode_create_claim_calldata,
+    encode_join_open_bounty_calldata, encode_withdraw_calldata, execute_prepared_poidh_tx,
+    export_poidh_wallet_entry, import_poidh_wallet, import_poidh_wallet_entry,
+    is_allowed_m3_selector, list_poidh_ops, poidh_wallet_status, prepare_poidh_tx,
+    query_poidh_wallet_balance, reconcile_poidh_op,
+};
 
 pub const MAX_PROOF_PREFLIGHT_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_PROOF_URL_CHARS: usize = 2048;
@@ -41,8 +53,10 @@ pub const MAX_PROOF_URL_CHARS: usize = 2048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PoidhNetwork {
+    #[serde(alias = "mainnet", alias = "eth")]
     Ethereum,
     Base,
+    #[serde(alias = "arb")]
     Arbitrum,
 }
 
@@ -170,6 +184,14 @@ pub enum PoidhError {
     RpcUnavailable(String),
     #[error("{0}")]
     RpcDecode(String),
+    #[error("{0}")]
+    Wallet(String),
+    #[error("{0}")]
+    TxRejected(String),
+    #[error("{0}")]
+    IntentMismatch(String),
+    #[error("{0}")]
+    Journal(String),
 }
 
 impl PoidhError {
@@ -186,6 +208,10 @@ impl PoidhError {
             Self::OversizedFile => "poidh_oversized_file",
             Self::RpcUnavailable(_) => "poidh_rpc_unavailable",
             Self::RpcDecode(_) => "poidh_rpc_decode",
+            Self::Wallet(_) => "poidh_wallet",
+            Self::TxRejected(_) => "poidh_tx_rejected",
+            Self::IntentMismatch(_) => "poidh_intent_mismatch",
+            Self::Journal(_) => "poidh_journal",
         }
     }
 }

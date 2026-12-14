@@ -1,0 +1,608 @@
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use axum::{Router, extract::Json, http::StatusCode, routing::post};
+use cloak_core::SecurityProfile;
+use cloak_core::credentials::EncryptedCredentialStore;
+use cloak_core::poidh::{
+    PoidhError, PoidhExecuteTxRequest, PoidhMcpContext, PoidhNetwork, PoidhOpStatus,
+    PoidhPrepareTxRequest, PoidhRpcPolicy, PoidhTxAction, SIG_CREATE_CLAIM, SIG_JOIN_OPEN_BOUNTY,
+    SIG_WITHDRAW, create_poidh_wallet, dispatch_poidh_mcp_tool, encode_create_claim_calldata,
+    encode_empty_call, encode_join_open_bounty_calldata, encode_withdraw_calldata,
+    execute_prepared_poidh_tx, export_poidh_wallet_entry, function_selector, import_poidh_wallet,
+    is_allowed_m3_selector, list_poidh_ops, poidh_mcp_tool_definitions, poidh_wallet_status,
+    prepare_poidh_tx, query_poidh_wallet_balance, reconcile_poidh_op,
+};
+use cloak_core::storage::SecretStore;
+use cloak_core::taskmarket::is_blocked_sensitive_path;
+use cloak_core::vault::{VaultEntry, WalletKind, WalletRecoveryVault};
+use serde_json::{Value, json};
+
+fn pad_u64(v: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..32].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+fn pad_address(addr: &str) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    let raw = hex::decode(addr.trim_start_matches("0x")).unwrap();
+    w[12..32].copy_from_slice(&raw);
+    w
+}
+
+fn encode_abi_string_tail(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let padded_len = bytes.len().div_ceil(32) * 32;
+    let mut out = Vec::with_capacity(32 + padded_len);
+    out.extend_from_slice(&pad_u64(bytes.len() as u64));
+    out.extend_from_slice(bytes);
+    out.resize(32 + padded_len, 0);
+    out
+}
+
+fn encode_open_bounty_tuple(id: u64, issuer: &str, amount_u64: u64) -> Vec<u8> {
+    let name_tail = encode_abi_string_tail("Trailhead Sign");
+    let desc_tail = encode_abi_string_tail("Clear daylight photo");
+    let name_offset = 8u64 * 32;
+    let desc_offset = name_offset + name_tail.len() as u64;
+    let mut out = Vec::new();
+    out.extend_from_slice(&pad_u64(id));
+    out.extend_from_slice(&pad_address(issuer));
+    out.extend_from_slice(&pad_u64(name_offset));
+    out.extend_from_slice(&pad_u64(desc_offset));
+    out.extend_from_slice(&pad_u64(amount_u64));
+    out.extend_from_slice(&pad_address("0x0000000000000000000000000000000000000000"));
+    out.extend_from_slice(&pad_u64(1_760_000_000));
+    out.extend_from_slice(&pad_u64(0));
+    out.extend_from_slice(&name_tail);
+    out.extend_from_slice(&desc_tail);
+    out
+}
+
+fn encode_participants(addrs: &[&str]) -> Vec<u8> {
+    let offset_addrs = 64u64;
+    let addrs_block_len = 32 + addrs.len() * 32;
+    let offset_amts = offset_addrs + addrs_block_len as u64;
+    let mut out = Vec::new();
+    out.extend_from_slice(&pad_u64(offset_addrs));
+    out.extend_from_slice(&pad_u64(offset_amts));
+    out.extend_from_slice(&pad_u64(addrs.len() as u64));
+    for a in addrs {
+        out.extend_from_slice(&pad_address(a));
+    }
+    out.extend_from_slice(&pad_u64(addrs.len() as u64));
+    for _ in addrs {
+        out.extend_from_slice(&pad_u64(1_000_000_000_000_000));
+    }
+    out
+}
+
+#[derive(Clone)]
+struct MockRpcState {
+    code_hex: String,
+    balance_hex: String,
+    pending_withdrawal_u64: u64,
+    participants: Vec<String>,
+    simulate_revert_selector: Option<[u8; 4]>,
+    send_http_500: bool,
+    receipt_status: Option<String>,
+    broadcasted_raw_txs: Vec<String>,
+}
+
+impl Default for MockRpcState {
+    fn default() -> Self {
+        Self {
+            code_hex: "0x".to_string(),
+            balance_hex: "0xde0b6b3a7640000".to_string(), // 1 ETH
+            pending_withdrawal_u64: 250_000_000_000_000_000,
+            participants: vec!["0x1111111111111111111111111111111111111111".to_string()],
+            simulate_revert_selector: None,
+            send_http_500: false,
+            receipt_status: Some("0x1".to_string()),
+            broadcasted_raw_txs: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn poidh_wallet_create_idempotent_import_refuses_overwrite_and_cloakvault_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = poidh_wallet_status(dir.path());
+    assert!(
+        !initial.configured && !initial.key_stored_in_vault && initial.wallet_address.is_none()
+    );
+
+    let created = create_poidh_wallet(dir.path()).unwrap();
+    let addr = created
+        .wallet_address
+        .clone()
+        .expect("created wallet address");
+    assert!(created.configured && created.key_stored_in_vault);
+
+    // Idempotent second call keeps the same address and never overwrites wallet.seal.
+    let created_again = create_poidh_wallet(dir.path()).unwrap();
+    assert_eq!(created_again.wallet_address.as_deref(), Some(addr.as_str()));
+
+    // Refuses replacing an existing POIDH wallet with a different private key.
+    let other_key = "0x0000000000000000000000000000000000000000000000000000000000000002";
+    let err = import_poidh_wallet(dir.path(), other_key).unwrap_err();
+    assert!(matches!(err, PoidhError::Wallet(_)));
+
+    // Sensitive path defense blocks staging data_dir/poidh/wallet.seal and ops.json.
+    let seal_path = dir.path().join("poidh/wallet.seal");
+    assert!(seal_path.is_file());
+    assert!(is_blocked_sensitive_path(dir.path(), &seal_path));
+    assert!(is_blocked_sensitive_path(
+        dir.path(),
+        &dir.path().join("poidh/ops.json")
+    ));
+
+    // WalletKind::Poidh accepts Ethereum (1), Base (8453), Arbitrum (42161) only.
+    assert!(WalletKind::Poidh.accepts_chain_id(1));
+    assert!(WalletKind::Poidh.accepts_chain_id(8453));
+    assert!(WalletKind::Poidh.accepts_chain_id(42161));
+    assert!(!WalletKind::Poidh.accepts_chain_id(10));
+
+    // Export and restore through EncryptedCredentialStore `.cloakvault` roundtrip.
+    let cred_path = dir.path().join("credentials.enc");
+    let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(dir.path())).unwrap();
+    let vault_file = dir.path().join("poidh-recovery.cloakvault");
+    let pass = "poidh-strong-recovery-passphrase";
+    let exported = store
+        .export_cloakvault_with_rounds(pass, &vault_file, 100_000)
+        .unwrap();
+    assert_eq!(exported.entry_count, 1);
+
+    let opened = WalletRecoveryVault::open(&std::fs::read(&vault_file).unwrap(), pass).unwrap();
+    assert_eq!(opened.entries.len(), 1);
+    assert_eq!(opened.entries[0].kind, WalletKind::Poidh);
+    assert_eq!(opened.entries[0].address, addr);
+
+    // Export entry directly and verify idempotent import into same dir and fresh restore into dir2.
+    let entry: VaultEntry = export_poidh_wallet_entry(dir.path()).unwrap().unwrap();
+    assert_eq!(entry.address, addr);
+    assert_eq!(
+        import_poidh_wallet(dir.path(), &entry.private_key_hex)
+            .unwrap()
+            .wallet_address
+            .as_deref(),
+        Some(addr.as_str())
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut store2 = EncryptedCredentialStore::open(
+        dir2.path().join("credentials.enc"),
+        SecretStore::new(dir2.path()),
+    )
+    .unwrap();
+    let imported = store2.import_cloakvault(&vault_file, pass).unwrap();
+    assert_eq!(imported.imported_count, 1);
+    assert_eq!(
+        poidh_wallet_status(dir2.path()).wallet_address.as_deref(),
+        Some(addr.as_str())
+    );
+}
+
+#[test]
+fn abi_calldata_selectors_and_allowlist_match_poidh_v3_sol() {
+    let sel_claim = function_selector(SIG_CREATE_CLAIM);
+    let sel_join = function_selector(SIG_JOIN_OPEN_BOUNTY);
+    let sel_withdraw = function_selector(SIG_WITHDRAW);
+
+    assert!(is_allowed_m3_selector(sel_claim));
+    assert!(is_allowed_m3_selector(sel_join));
+    assert!(is_allowed_m3_selector(sel_withdraw));
+
+    // Non-M3 or arbitrary token selectors must be rejected.
+    for blocked_sig in [
+        "transfer(address,uint256)",
+        "approve(address,uint256)",
+        "cancelSoloBounty(uint256)",
+        "voteClaim(uint256,bool)",
+        "withdrawTo(address)",
+    ] {
+        assert!(
+            !is_allowed_m3_selector(function_selector(blocked_sig)),
+            "selector for {blocked_sig} must not be on M3 allowlist"
+        );
+    }
+
+    let claim_data =
+        encode_create_claim_calldata(285, "Sign", "Clear photo", "https://example.org/p.png");
+    assert_eq!(&claim_data[..4], &sel_claim);
+    assert_eq!(&claim_data[4..36], &pad_u64(285));
+    // Dynamic head offsets after 4-byte selector: 4*32 = 128, then +64 ("Sign"), then +64 ("Clear photo").
+    assert_eq!(&claim_data[36..68], &pad_u64(128));
+    assert_eq!(&claim_data[68..100], &pad_u64(192));
+    assert_eq!(&claim_data[100..132], &pad_u64(256));
+
+    let join_data = encode_join_open_bounty_calldata(285);
+    assert_eq!(join_data.len(), 36);
+    assert_eq!(&join_data[..4], &sel_join);
+    assert_eq!(&join_data[4..36], &pad_u64(285));
+
+    let withdraw_data = encode_withdraw_calldata();
+    assert_eq!(withdraw_data, sel_withdraw.to_vec());
+}
+
+#[tokio::test]
+async fn prepare_execute_reconcile_full_lifecycle_and_safety_gates() {
+    let issuer = "0x1111111111111111111111111111111111111111";
+    let bounty_hex = format!(
+        "0x{}",
+        hex::encode(encode_open_bounty_tuple(
+            285,
+            issuer,
+            1_000_000_000_000_000_000
+        ))
+    );
+    let zero_word = format!("0x{}", hex::encode(pad_u64(0)));
+    let min_contrib = format!("0x{}", hex::encode(pad_u64(10_000_000_000_000)));
+
+    let state = Arc::new(Mutex::new(MockRpcState::default()));
+    let state_clone = Arc::clone(&state);
+    let rpc_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&rpc_hits);
+
+    let app = Router::new().route(
+        "/rpc",
+        post(move |Json(reqs): Json<Vec<Value>>| {
+            let st = Arc::clone(&state_clone);
+            let hits = Arc::clone(&hits_clone);
+            let bounty_hex = bounty_hex.clone();
+            let zero_word = zero_word.clone();
+            let min_contrib = min_contrib.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut guard = st.lock().unwrap();
+                if reqs.iter().any(|r| r["method"].as_str() == Some("eth_sendRawTransaction"))
+                    && guard.send_http_500
+                {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!([])));
+                }
+                let mut out = Vec::new();
+                for req in reqs {
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let entry = match method {
+                        "eth_chainId" => json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"}),
+                        "eth_getCode" => json!({"jsonrpc": "2.0", "id": id, "result": guard.code_hex}),
+                        "eth_getBalance" => json!({"jsonrpc": "2.0", "id": id, "result": guard.balance_hex}),
+                        "eth_getTransactionCount" => json!({"jsonrpc": "2.0", "id": id, "result": "0x7"}),
+                        "eth_getBlockByNumber" => json!({"jsonrpc": "2.0", "id": id, "result": {"baseFeePerGas": "0x3b9aca00"}}),
+                        "eth_maxPriorityFeePerGas" => json!({"jsonrpc": "2.0", "id": id, "result": "0xf4240"}),
+                        "eth_estimateGas" => json!({"jsonrpc": "2.0", "id": id, "result": "0x30d40"}),
+                        "eth_sendRawTransaction" => {
+                            let raw = req["params"][0].as_str().unwrap_or("").to_string();
+                            guard.broadcasted_raw_txs.push(raw);
+                            json!({"jsonrpc": "2.0", "id": id, "result": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                        }
+                        "eth_getTransactionReceipt" => {
+                            if let Some(ref status_hex) = guard.receipt_status {
+                                json!({"jsonrpc": "2.0", "id": id, "result": {"status": status_hex, "blockNumber": "0x10"}})
+                            } else {
+                                json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
+                            }
+                        }
+                        "eth_getTransactionByHash" => json!({"jsonrpc": "2.0", "id": id, "result": Value::Null}),
+                        "eth_call" => {
+                            let data = req["params"][0]["data"].as_str().unwrap_or("");
+                            let is_write_sim = req["params"][0].get("from").is_some();
+                            if is_write_sim {
+                                if let Some(sel) = guard.simulate_revert_selector {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {"code": 3, "message": "execution reverted", "data": format!("0x{}", hex::encode(sel))}
+                                    })
+                                } else {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x"})
+                                }
+                            } else if data.starts_with(&encode_empty_call("MIN_CONTRIBUTION()")) {
+                                json!({"jsonrpc": "2.0", "id": id, "result": min_contrib})
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("pendingWithdrawals(address)")))) {
+                                let pw = format!("0x{}", hex::encode(pad_u64(guard.pending_withdrawal_u64)));
+                                json!({"jsonrpc": "2.0", "id": id, "result": pw})
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("bountyCurrentVotingClaim(uint256)")))) {
+                                json!({"jsonrpc": "2.0", "id": id, "result": zero_word})
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("getParticipants(uint256)")))) {
+                                let refs: Vec<&str> = guard.participants.iter().map(String::as_str).collect();
+                                let enc = format!("0x{}", hex::encode(encode_participants(&refs)));
+                                json!({"jsonrpc": "2.0", "id": id, "result": enc})
+                            } else {
+                                json!({"jsonrpc": "2.0", "id": id, "result": bounty_hex})
+                            }
+                        }
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": "0x"}),
+                    };
+                    out.push(entry);
+                }
+                (StatusCode::OK, Json(Value::Array(out)))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let wallet = create_poidh_wallet(data_dir).unwrap();
+    let payer = wallet.wallet_address.clone().unwrap();
+
+    let policy = PoidhRpcPolicy {
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        rpc_url_override: Some(format!("http://{addr}/rpc")),
+        allow_loopback_rpc_for_test: true,
+    };
+
+    // 1. Live wallet balance read confirms EOA & pending withdrawals.
+    let bal = query_poidh_wallet_balance(PoidhNetwork::Base, &payer, &policy)
+        .await
+        .unwrap();
+    assert!(
+        bal.is_eoa
+            && bal.has_withdrawable
+            && bal.balance_eth == "1 ETH"
+            && bal.pending_withdrawal_eth == "0.25 ETH"
+    );
+
+    // 2. Disclosure & SSRF checks reject locally BEFORE any RPC call.
+    let hits_before = rpc_hits.load(Ordering::SeqCst);
+    let private_terms = vec!["ProjectOrion".to_string()];
+    let leaky_req = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::CreateClaim {
+            bounty_url: "https://poidh.xyz/base/bounty/1271".into(),
+            name: "Proof for ProjectOrion".into(),
+            description: "Clean photo".into(),
+            proof_url: "https://example.org/proof.png".into(),
+        },
+        policy: &policy,
+        private_terms: &private_terms,
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&leaky_req).await,
+        Err(PoidhError::Blocked(_))
+    ));
+
+    let ssrf_req = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::CreateClaim {
+            bounty_url: "https://poidh.xyz/base/bounty/1271".into(),
+            name: "Proof".into(),
+            description: "Clean photo".into(),
+            proof_url: "https://127.0.0.1/internal.png".into(),
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&ssrf_req).await,
+        Err(PoidhError::UnsafeProofUrl(_))
+    ));
+    assert_eq!(rpc_hits.load(Ordering::SeqCst), hits_before);
+
+    // 3. Contract wallet (non-empty eth_getCode) is rejected.
+    state.lock().unwrap().code_hex = "0x60806040".to_string();
+    let claim_req = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::CreateClaim {
+            bounty_url: "https://poidh.xyz/base/bounty/1271".into(),
+            name: "Trailhead Sign".into(),
+            description: "Daylight photo proof".into(),
+            proof_url: "https://example.org/proof.png".into(),
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&claim_req).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+    state.lock().unwrap().code_hex = "0x".to_string();
+
+    // 4. JoinOpenBounty enforces MIN_CONTRIBUTION and open-bounty participants > 0.
+    let low_join = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::JoinOpenBounty {
+            bounty_url: "https://poidh.xyz/base/bounty/1271".into(),
+            amount_wei: "100".into(),
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&low_join).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+
+    state.lock().unwrap().participants.clear();
+    let solo_join = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::JoinOpenBounty {
+            bounty_url: "https://poidh.xyz/base/bounty/1271".into(),
+            amount_wei: "100000000000000".into(),
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&solo_join).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+    state.lock().unwrap().participants = vec![issuer.to_string()];
+
+    // 5. Simulation revert blocks preparation with decoded error message.
+    state.lock().unwrap().simulate_revert_selector = Some(function_selector("IssuerCannotClaim()"));
+    let rev_err = prepare_poidh_tx(&claim_req).await.unwrap_err();
+    assert!(
+        matches!(rev_err, PoidhError::TxRejected(ref m) if m.contains("bounty issuer cannot submit a claim"))
+    );
+    state.lock().unwrap().simulate_revert_selector = None;
+
+    // 6. Zero withdrawable balance blocks Withdraw preparation.
+    state.lock().unwrap().pending_withdrawal_u64 = 0;
+    let withdraw_req = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::Withdraw {
+            network: PoidhNetwork::Base,
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&withdraw_req).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+    state.lock().unwrap().pending_withdrawal_u64 = 250_000_000_000_000_000;
+
+    // 7. Happy-path Prepare -> Human gate & intent hash mismatch checks -> Execute -> Reconcile.
+    let prepared = prepare_poidh_tx(&claim_req).await.unwrap();
+    assert_eq!(prepared.status, PoidhOpStatus::Prepared);
+    assert!(prepared.reviewed_intent_hash.starts_with("0x"));
+    assert_eq!(prepared.nonce, 7);
+
+    // Must fail without humanApproved == true.
+    let no_human = PoidhExecuteTxRequest {
+        data_dir,
+        op_id: &prepared.op_id,
+        reviewed_intent_hash: &prepared.reviewed_intent_hash,
+        human_approved: false,
+        policy: &policy,
+    };
+    assert!(matches!(
+        execute_prepared_poidh_tx(&no_human).await,
+        Err(PoidhError::Blocked(_))
+    ));
+
+    // Must fail if reviewedIntentHash is tampered.
+    let bad_hash = PoidhExecuteTxRequest {
+        data_dir,
+        op_id: &prepared.op_id,
+        reviewed_intent_hash: "0x0000000000000000000000000000000000000000000000000000000000000000",
+        human_approved: true,
+        policy: &policy,
+    };
+    assert!(matches!(
+        execute_prepared_poidh_tx(&bad_hash).await,
+        Err(PoidhError::IntentMismatch(_))
+    ));
+
+    // Valid execution broadcasts signed EIP-1559 0x02 tx and records Submitted.
+    let ok_exec = PoidhExecuteTxRequest {
+        data_dir,
+        op_id: &prepared.op_id,
+        reviewed_intent_hash: &prepared.reviewed_intent_hash,
+        human_approved: true,
+        policy: &policy,
+    };
+    let submitted = execute_prepared_poidh_tx(&ok_exec).await.unwrap();
+    assert_eq!(submitted.status, PoidhOpStatus::Submitted);
+    assert!(submitted.tx_hash.is_some());
+    assert!(state.lock().unwrap().broadcasted_raw_txs[0].starts_with("0x02"));
+
+    // Replay / double-execute on the same op_id must be refused.
+    assert!(matches!(
+        execute_prepared_poidh_tx(&ok_exec).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+
+    // Read-only reconciliation transitions Submitted -> Confirmed with block number.
+    let confirmed = reconcile_poidh_op(data_dir, &prepared.op_id, &policy)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status, PoidhOpStatus::Confirmed);
+    assert_eq!(confirmed.block_number, Some(16));
+
+    // 8. Transport failure during eth_sendRawTransaction leaves op in Dispatching with pre-committed tx_hash,
+    // refuses re-signing, and reconciles cleanly to Reverted when receipt returns 0x0.
+    let prep_w = prepare_poidh_tx(&withdraw_req).await.unwrap();
+    state.lock().unwrap().send_http_500 = true;
+    let exec_w = PoidhExecuteTxRequest {
+        data_dir,
+        op_id: &prep_w.op_id,
+        reviewed_intent_hash: &prep_w.reviewed_intent_hash,
+        human_approved: true,
+        policy: &policy,
+    };
+    assert!(matches!(
+        execute_prepared_poidh_tx(&exec_w).await,
+        Err(PoidhError::RpcUnavailable(_))
+    ));
+
+    let listed = list_poidh_ops(data_dir).unwrap();
+    let in_flight = listed.iter().find(|o| o.op_id == prep_w.op_id).unwrap();
+    assert_eq!(in_flight.status, PoidhOpStatus::Dispatching);
+    assert!(in_flight.tx_hash.is_some());
+
+    // Cannot re-sign a Dispatching op!
+    assert!(matches!(
+        execute_prepared_poidh_tx(&exec_w).await,
+        Err(PoidhError::TxRejected(_))
+    ));
+
+    state.lock().unwrap().send_http_500 = false;
+    state.lock().unwrap().receipt_status = Some("0x0".to_string());
+    let reverted = reconcile_poidh_op(data_dir, &prep_w.op_id, &policy)
+        .await
+        .unwrap();
+    assert_eq!(reverted.status, PoidhOpStatus::Reverted);
+
+    // 9. LocalOnly, AnonCloud, and Offline block prepare & balance reads fail-closed.
+    for (prof, off) in [
+        (SecurityProfile::LocalOnly, false),
+        (SecurityProfile::AnonCloud, false),
+        (SecurityProfile::PrivateCloud, true),
+    ] {
+        let mut blocked_pol = policy.clone();
+        blocked_pol.profile = prof;
+        blocked_pol.offline = off;
+        assert!(matches!(
+            query_poidh_wallet_balance(PoidhNetwork::Base, &payer, &blocked_pol).await,
+            Err(PoidhError::Blocked(_))
+        ));
+    }
+
+    // 10. MCP surface remains strictly read-only (zero signing tools).
+    let defs = poidh_mcp_tool_definitions();
+    assert_eq!(defs.len(), 4);
+    assert!(
+        !defs
+            .iter()
+            .any(|d| d["name"].as_str().unwrap_or("").contains("sign")
+                || d["name"].as_str().unwrap_or("").contains("execute")
+                || d["name"].as_str().unwrap_or("").contains("submit"))
+    );
+    let mcp_ctx = PoidhMcpContext {
+        data_dir,
+        is_remote: false,
+        security_profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    let status = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &mcp_ctx)
+        .await
+        .unwrap();
+    assert_eq!(status["readOnly"], json!(true));
+    assert_eq!(status["canSign"], json!(false));
+    assert_eq!(status["canSubmit"], json!(false));
+
+    server.abort();
+}
