@@ -44,15 +44,18 @@ struct ActionSheetChrome<HeaderTrailing: View, Content: View, Footer: View>: Vie
     @ViewBuilder var headerTrailing: () -> HeaderTrailing; @ViewBuilder var content: () -> Content; @ViewBuilder var footer: () -> Footer
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 10) {
-                if let symbol { Image(systemName: symbol).font(.title2).foregroundStyle(symbolTint).accessibilityHidden(true) }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(title)
-                    if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(minWidth: 0, alignment: .leading)
-                Spacer(minLength: 8); headerTrailing().fixedSize()
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, trailingWrap: .trailing) {
+                HStack(alignment: .top, spacing: 10) {
+                    if let symbol { Image(systemName: symbol).font(.title2).foregroundStyle(symbolTint).accessibilityHidden(true) }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: title).font(.headline).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(title)
+                        if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(verbatim: subtitle).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.frame(minWidth: 0, alignment: .leading)
+                }
+            } trailing: {
+                headerTrailing().fixedSize()
             }.padding(.horizontal, 18).padding(.vertical, 14)
             Divider(); content(); Divider()
             HStack(spacing: 10) { footer() }.padding(.horizontal, 18).padding(.vertical, 12)
@@ -199,7 +202,7 @@ struct CopyableAddressRow: View {
     var body: some View {
         HStack(alignment: wrap ? .top : .firstTextBaseline, spacing: 8) {
             if let label { Text(label).font(.caption).foregroundStyle(.secondary).frame(width: labelWidth, alignment: .leading) }
-            Text(value).font(.system(.caption, design: .monospaced)).lineLimit(wrap ? nil : 1).truncationMode(.middle).fixedSize(horizontal: false, vertical: wrap).textSelection(.enabled).help(value)
+            Text(verbatim: value).font(.system(.caption, design: .monospaced)).lineLimit(wrap ? nil : 1).truncationMode(.middle).fixedSize(horizontal: false, vertical: wrap).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(value)
             Spacer(minLength: 4)
             if let onCopy {
                 Button {
@@ -302,7 +305,7 @@ struct DisclosureHeader<Trailing: View>: View {
     var body: some View {
         Button { withAnimation(reduceMotion ? nil : Motion.settle) { isExpanded.toggle() } } label: {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).rotationEffect(.degrees(isExpanded ? 90 : 0)).frame(width: chevronWidth).accessibilityHidden(true)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).flipsForRightToLeftLayoutDirection(true).rotationEffect(.degrees(isExpanded ? 90 : 0)).frame(width: chevronWidth).accessibilityHidden(true)
                 Text(title).font(secondaryTitle ? .callout : .body).foregroundStyle(secondaryTitle ? .secondary : .primary); Spacer(minLength: 0); trailing()
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
         }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.99, hoverOpacity: 0.08, outset: 4)).accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
@@ -326,12 +329,16 @@ struct MetricPill: View {
 struct BannerBox<Trailing: View>: View {
     let symbol: String; var tint: Color = .orange; var title: String? = nil; let detail: String; @ViewBuilder var trailing: () -> Trailing
     var body: some View {
-        HStack(alignment: title == nil ? .center : .top, spacing: 8) {
-            Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                if let title { Text(title).font(.callout.weight(.medium)) }
-                Text(detail).font(.caption).foregroundStyle(title == nil ? .primary : .secondary).fixedSize(horizontal: false, vertical: true)
-            }; Spacer(minLength: 4); trailing()
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .trailing) {
+            HStack(alignment: title == nil ? .center : .top, spacing: 8) {
+                Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let title { Text(verbatim: title).font(.callout.weight(.medium)) }
+                    Text(verbatim: detail).font(.caption).foregroundStyle(title == nil ? .primary : .secondary).fixedSize(horizontal: false, vertical: true)
+                }.frame(minWidth: 0, alignment: .leading)
+            }
+        } trailing: {
+            trailing()
         }.padding(.vertical, 2)
     }
 }
@@ -386,16 +393,26 @@ struct PagedListFooter: View {
     var step = 50
     var verb = "Show"
     var noun: String? = nil
+    var singularNoun: String? = nil
     var suffix = "remaining"
     var style: Style = .standard
     var controlSize: ControlSize = .small
+    private func resolvedNoun(for shown: Int) -> String? {
+        guard let noun else { return nil }
+        guard shown == 1 else { return noun }
+        if let singularNoun { return singularNoun }
+        if noun.hasSuffix("ies") && noun.count > 3 { return String(noun.dropLast(3)) + "y" }
+        if noun.hasSuffix("s") && !noun.hasSuffix("ss") && noun.count > 1 { return String(noun.dropLast()) }
+        return noun
+    }
     var body: some View {
         let rem = total - visible
         if rem > 0 {
-            let label = "\(verb) \(min(step, rem).formatted()) more\(noun.map { " \($0)" } ?? "") (\(rem.formatted()) \(suffix))"
+            let shown = min(step, rem)
+            let label = "\(verb) \(shown.formatted()) more\(resolvedNoun(for: shown).map { " \($0)" } ?? "") (\(rem.formatted()) \(suffix))"
             switch style {
-            case .standard: Button(label) { visible += step }.controlSize(controlSize).monospacedDigit().fixedSize()
-            case .push: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(controlSize).monospacedDigit().fixedSize()
+            case .standard: Button(label) { visible += step }.controlSize(controlSize).monospacedDigit()
+            case .push: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(controlSize).monospacedDigit()
             case .pushFullWidth: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(controlSize).monospacedDigit().frame(maxWidth: .infinity)
             case .link: Button(label) { visible += step }.buttonStyle(.link).font(.caption).monospacedDigit()
             case .borderless: Button(label) { visible += step }.buttonStyle(.borderless).font(.caption2).monospacedDigit()

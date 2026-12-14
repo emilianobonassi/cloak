@@ -112,7 +112,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if BreakUIStore.shared.isActive { return }
         #endif
-        let dir = dataDir, profile = settings.effectiveSecurityProfile.rawValue, port = UInt16(torPortText.trimmingCharacters(in: .whitespaces)), torUnix = supervisor.torSocket
+        let dir = dataDir, profile = settings.effectiveSecurityProfile.rawValue, port = UInt16(torPortText.trimmingCharacters(in: .whitespacesAndNewlines)), torUnix = supervisor.torSocket
         await runFFI(background: background) { struct P: Encodable { let dataDir, securityProfile: String; let torSocksPort: UInt16?; let torSocksUnixPath: String? }; return try CloakFFI.invoke("taskmarket.update_config", params: P(dataDir: dir, securityProfile: profile, torSocksPort: port, torSocksUnixPath: torUnix)) as TMSnapshot } onSuccess: { s in
             applySnapshot(s); await discoverExistingCloakBaseWallets(); await refreshMcpHarnesses()
             if s.networkGate.allowed {
@@ -202,6 +202,14 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         } onSuccess: { applySnapshot($0); notice = "Saved Taskmarket configuration."; ok = true }
         return ok
     }
+    func applyTorConfig(requireTor: Bool? = nil) async {
+        let raw = torPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed: UInt16?
+        if raw.isEmpty { parsed = nil }
+        else if let p = UInt16(raw), p > 0 { parsed = p }
+        else { errorText = "Tor SOCKS5 port must be an integer between 1 and 65535 (or blank for auto)."; return }
+        await patchConfig(requireTor: requireTor, torSocksPort: requireTor == false ? nil : .some(parsed), torSocksUnixPath: .some(supervisor.torSocket))
+    }
     private func syncField(_ key: String, _ field: inout String, incoming: String) {
         if lastSyncedFields[key] == nil || field == lastSyncedFields[key] { field = incoming }
         lastSyncedFields[key] = incoming
@@ -213,12 +221,12 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         syncField("cliPath", &cliPathText, incoming: s.config.bundledCliPath ?? "")
         syncField("cliWalletDir", &cliWalletDirText, incoming: s.config.bundledCliWalletDir ?? "")
         syncField("disclosureRule", &disclosureRuleText, incoming: s.config.disclosureReviewRule ?? "")
-        syncField("feeCap", &feeCapUSD, incoming: String(format: "%.2f", Double(s.config.grant.rollingFeeAllowanceMicroUsd) / 1_000_000))
+        syncField("feeCap", &feeCapUSD, incoming: ArcUSDC(microUnits: s.config.grant.rollingFeeAllowanceMicroUsd).plainUSDString)
         syncField("grantCategories", &grantCategoriesText, incoming: s.config.grant.allowedCategories.sorted().joined(separator: ", "))
         // Hydrate grant expiry preset/hours only when persisted expiresAt changed so background sync never clobbers unsaved custom edits.
         if lastSyncedGrantExpiresAt == nil || lastSyncedGrantExpiresAt! != s.config.grant.expiresAt {
             lastSyncedGrantExpiresAt = .some(s.config.grant.expiresAt)
-            if let expISO = s.config.grant.expiresAt, let expDate = ISO8601DateFormatter().date(from: expISO) {
+            if let expISO = s.config.grant.expiresAt, let expDate = CloakISO8601.parse(expISO) {
                 let remHrs = max(1, Int((expDate.timeIntervalSinceNow / 3600).rounded()))
                 if abs(remHrs - 24) <= 1 { grantExpiryPreset = .h24; grantExpiryHours = "24" }
                 else if abs(remHrs - 168) <= 2 { grantExpiryPreset = .d7; grantExpiryHours = "168" }
@@ -299,7 +307,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     func pinWithdrawal(chainID: UInt64) async {
         struct P: Encodable, Sendable { let dataDir, address: String; let chainId: UInt64 }
-        await invokeWithSnapshot("taskmarket.pin_withdrawal", params: P(dataDir: dataDir, address: pinAddressText.trimmingCharacters(in: .whitespaces), chainId: chainID), as: TMPin.self) { _, _ in
+        await invokeWithSnapshot("taskmarket.pin_withdrawal", params: P(dataDir: dataDir, address: pinAddressText.trimmingCharacters(in: .whitespacesAndNewlines), chainId: chainID), as: TMPin.self) { _, _ in
             notice = "Pinned withdrawal address locally for chain \(chainID)."
         }
     }
@@ -608,7 +616,8 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let effTags = tags.isEmpty ? ["general"] : tags
         let firstLine = desc.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Taskmarket Request"
         let title = String(firstLine.trimmingCharacters(in: CharacterSet(charactersIn: "# ").union(.whitespaces)).prefix(120))
-        let threshold = max(1, min(100, Int(holdoutThresholdPct.trimmingCharacters(in: .whitespaces)) ?? 100))
+        let thrRaw = holdoutThresholdPct.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let threshold = thrRaw.isEmpty ? 100 : Int(thrRaw), (1...100).contains(threshold) else { errorText = "Holdout pass threshold must be an integer between 1 and 100."; return }
         let corpus = await buildLocalPrivateCorpus(probeText: String(desc.prefix(8_000)))
         var draftPayload: [String: Any] = [
             "dataDir": dataDir, "title": title.isEmpty ? "Taskmarket Request" : title, "description": desc,
@@ -652,12 +661,12 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     func openReviewSubmissions(taskID: String, rewardMicro: UInt64?) {
         resetReview(); reviewTaskID = taskID
-        if let r = rewardMicro, r > 0 { reviewEscrowUSD = String(format: "%.2f", Double(r) / 1_000_000) }
+        if let r = rewardMicro, r > 0 { reviewEscrowUSD = ArcUSDC(microUnits: r).plainUSDString }
         activeSheet = .reviewSubmissions
-        if !taskID.trimmingCharacters(in: .whitespaces).isEmpty { Task { await loadSubmissions() } }
+        if !taskID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { Task { await loadSubmissions() } }
     }
     func loadSubmissions() async {
-        let dir = dataDir, tid = reviewTaskID.trimmingCharacters(in: .whitespaces)
+        let dir = dataDir, tid = reviewTaskID.trimmingCharacters(in: .whitespacesAndNewlines)
         reviewList = nil; selectedSubmission = nil; reviewedManifest = nil; quarantinedReport = nil; clearPreview()
         guard !tid.isEmpty else { return }
         let version = reviewVersion
@@ -672,7 +681,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func loadSubmissionManifest(taskID: String, submissionID: String) async {
-        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespaces)
+        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard reviewList?.taskId == tid, selectedSubmission?.submissionId == submissionID else { return }
         let version = reviewVersion
         await runFFI {
@@ -684,7 +693,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func inspectSubmissionQuarantined(taskID: String, submissionID: String) async {
-        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespaces)
+        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard reviewList?.taskId == tid, selectedSubmission?.submissionId == submissionID, !submissionID.isEmpty else { return }
         quarantinedReport = nil; clearPreview()
         let version = reviewVersion
@@ -694,8 +703,8 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             guard reviewVersion == version else { return }
             guard rep.taskId == tid, rep.submissionId == submissionID else { errorText = "The inspection does not match this submission."; return }
             quarantinedReport = rep
-            if let hr = rep.holdoutReport { notice = "Quarantined inspect complete · Private Holdout \(hr.passedCount)/\(hr.totalCount) (\(hr.scorePct)%)." }
-            else { notice = "Quarantined inspect complete (\(rep.files.count) file(s))." }
+            if let hr = rep.holdoutReport { notice = "Quarantined inspect complete · Private Holdout \(TaskmarketHelpers.formatCount(hr.passedCount))/\(TaskmarketHelpers.formatCount(hr.totalCount)) (\(hr.scorePct)%)." }
+            else { notice = "Quarantined inspect complete (\(TaskmarketHelpers.plural(rep.files.count, "file")))." }
         }
     }
     func pickReintegrationProjectFolder() async {
@@ -705,7 +714,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         if res == .OK, let url = panel.url { deabstractProjectRoot = url.path }
     }
     func deabstractReviewedSubmission(taskID: String, submissionID: String) async {
-        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespaces)
+        let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
         let root = deabstractProjectRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard reviewList?.taskId == tid, selectedSubmission?.submissionId == submissionID, !submissionID.isEmpty else { return }
         clearPreview()
@@ -716,7 +725,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         } onSuccess: { res in
             guard reviewVersion == version else { return }
             deabstractResult = res
-            notice = res.stagedDiffManifest != nil ? "De-abstracted (\(res.totalRestored) term(s) restored) and staged drift-guarded diff preview." : "De-abstracted \(res.files.count) file(s) (\(res.totalRestored) term(s) restored)."
+            notice = res.stagedDiffManifest != nil ? "De-abstracted (\(TaskmarketHelpers.plural(res.totalRestored, "term")) restored) and staged drift-guarded diff preview." : "De-abstracted \(TaskmarketHelpers.plural(res.files.count, "file")) (\(TaskmarketHelpers.plural(res.totalRestored, "term")) restored)."
         }
     }
     func applyCleanRoomReintegration() async {
@@ -728,7 +737,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         } onSuccess: { out in
             guard deabstractResult?.stagedSessionId == sess else { return }
             reintegrationOutcome = out
-            notice = "Applied de-abstracted diff to \(out.appliedPaths.count) file(s) with drift protection."
+            notice = "Applied de-abstracted diff to \(TaskmarketHelpers.plural(out.appliedPaths.count, "file")) with drift protection."
         }
     }
     func pickAndStageArtifact(initialDirectory: URL? = nil) async {
@@ -738,7 +747,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         if let initialDirectory { panel.directoryURL = initialDirectory }
         let response: NSApplication.ModalResponse = if let win = NSApp.keyWindow { await panel.beginSheetModal(for: win) } else { await panel.begin() }
         guard response == .OK, let url = panel.url else { return }
-        let checkJSON = TaskmarketHelpers.checkSpecJSON(for: stageCheckKind); let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"; let dir = dataDir, tid = stageTaskID.trimmingCharacters(in: .whitespaces); let src = url.path, name = url.lastPathComponent, role = stageRole.rawValue, scrubMeta = stageScrubMetadata
+        let checkJSON = TaskmarketHelpers.checkSpecJSON(for: stageCheckKind); let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"; let dir = dataDir, tid = stageTaskID.trimmingCharacters(in: .whitespacesAndNewlines); let src = url.path, name = url.lastPathComponent, role = stageRole.rawValue, scrubMeta = stageScrubMetadata
         let probe = (try? Data(contentsOf: url, options: [.mappedIfSafe])).flatMap { String(data: $0.prefix(8_000), encoding: .utf8) } ?? ""
         let corpus = await buildLocalPrivateCorpus(probeText: probe)
         struct P: Encodable, Sendable { let dataDir, taskId, sourcePath, fileName, mimeType, role: String; let checks: CloakFFIRawValue; let scrubMetadata: Bool; let privateCorpus: [[String]] }
@@ -857,8 +866,8 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             notice = "Cancelled operation \(opID.prefix(8))."
         }
     }
-    func pollEvents() async { let dir = dataDir, tids = Array(Set((snap?.operations ?? []).compactMap(\.taskId))); await runFFI { struct P: Encodable { let dataDir: String; let trackedTaskIds: [String] }; return try CloakFFI.invoke("taskmarket.poll_events", params: P(dataDir: dir, trackedTaskIds: tids)) as TMPollRes } onSuccess: { applySnapshot($0.snapshot); notice = "Polled HTTP event feed: \($0.added.count) new event(s)." } }
-    func ackNotifications() async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir: String; let ids: [String] }; return try CloakFFI.invoke("taskmarket.ack_notifications", params: P(dataDir: dir, ids: [])) as TMAckNotifsRes } onSuccess: { applySnapshot($0.snapshot); notice = "Cleared \($0.cleared) queued notification(s)." } }
+    func pollEvents() async { let dir = dataDir, tids = Array(Set((snap?.operations ?? []).compactMap(\.taskId))); await runFFI { struct P: Encodable { let dataDir: String; let trackedTaskIds: [String] }; return try CloakFFI.invoke("taskmarket.poll_events", params: P(dataDir: dir, trackedTaskIds: tids)) as TMPollRes } onSuccess: { applySnapshot($0.snapshot); notice = "Polled HTTP event feed: \(TaskmarketHelpers.plural($0.added.count, "new event"))." } }
+    func ackNotifications() async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir: String; let ids: [String] }; return try CloakFFI.invoke("taskmarket.ack_notifications", params: P(dataDir: dir, ids: [])) as TMAckNotifsRes } onSuccess: { applySnapshot($0.snapshot); notice = "Cleared \(TaskmarketHelpers.plural($0.cleared, "queued notification"))." } }
     func loadActionQueue() async {
         let dir = dataDir, cid = activeChainID, addr = walletAddr, token = beginRead("actionQueue")
         defer { endRead("actionQueue", token) }
@@ -869,8 +878,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     func recordOutcome() async {
         struct P: Encodable, Sendable { let dataDir, taskId, category, modelId, winningNotes: String; let tags: [String]; let adapterId: String?; let accepted: Bool; let rating: Int; let netRewardMicroUsd, bonusMicroUsd, cloudSpendMicroUsd, feesMicroUsd, computeSecs: UInt64 }
+        let rRaw = outcomeRating.trimmingCharacters(in: .whitespacesAndNewlines), sRaw = outcomeSecs.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rating = Int(rRaw), (0...100).contains(rating) else { errorText = "Outcome rating must be an integer between 0 and 100."; return }
+        guard let secs = sRaw.isEmpty ? 0 : UInt64(sRaw) else { errorText = "Compute seconds must be a non-negative integer."; return }
         let tags = outcomeTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let params = P(dataDir: dataDir, taskId: outcomeTaskID.trimmingCharacters(in: .whitespaces), category: outcomeCategory.trimmingCharacters(in: .whitespaces), modelId: outcomeModelID.trimmingCharacters(in: .whitespaces), winningNotes: outcomeNotes, tags: tags, adapterId: TaskmarketHelpers.nonEmpty(outcomeAdapterID), accepted: outcomeAccepted, rating: min(100, max(0, Int(outcomeRating) ?? 0)), netRewardMicroUsd: TaskmarketHelpers.parseMicro(outcomeNetUSD), bonusMicroUsd: TaskmarketHelpers.parseMicro(outcomeBonusUSD), cloudSpendMicroUsd: TaskmarketHelpers.parseMicro(outcomeCloudUSD), feesMicroUsd: TaskmarketHelpers.parseMicro(outcomeFeesUSD), computeSecs: UInt64(outcomeSecs.trimmingCharacters(in: .whitespaces)) ?? 0)
+        let params = P(dataDir: dataDir, taskId: outcomeTaskID.trimmingCharacters(in: .whitespacesAndNewlines), category: outcomeCategory.trimmingCharacters(in: .whitespacesAndNewlines), modelId: outcomeModelID.trimmingCharacters(in: .whitespacesAndNewlines), winningNotes: outcomeNotes, tags: tags, adapterId: TaskmarketHelpers.nonEmpty(outcomeAdapterID), accepted: outcomeAccepted, rating: rating, netRewardMicroUsd: TaskmarketHelpers.parseMicro(outcomeNetUSD), bonusMicroUsd: TaskmarketHelpers.parseMicro(outcomeBonusUSD), cloudSpendMicroUsd: TaskmarketHelpers.parseMicro(outcomeCloudUSD), feesMicroUsd: TaskmarketHelpers.parseMicro(outcomeFeesUSD), computeSecs: secs)
         await invokeWithSnapshot("taskmarket.record_outcome", params: params, as: TMRecordOutcomeRes.self) { _, _ in
             outcomeTaskID = ""; outcomeNotes = ""; notice = "Recorded outcome in local Taskmarket playbook."
         }
@@ -894,23 +906,23 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         await invokeWithSnapshot("taskmarket.prepare_lora_flywheel", params: P(dataDir: dataDir, category: cat, baseModelId: base?.isEmpty == true ? nil : base, hostRamBytes: ProcessInfo.processInfo.physicalMemory), as: TMLoraFlywheelPrep.self) { rep, _ in
             loraPrepReport = rep; promoteCategory = rep.category; promoteBaseModel = rep.baseModelId
             if promoteAdapterID.isEmpty { promoteAdapterID = "\(rep.category)-lora-v1" }
-            notice = "Prepared scrubbed LoRA dataset (\(rep.dataset.rowCount) rows) & Apple Silicon RAM plan for \(rep.category)."
+            notice = "Prepared scrubbed LoRA dataset (\(TaskmarketHelpers.plural(rep.dataset.rowCount, "row"))) & Apple Silicon RAM plan for \(rep.category)."
         }
     }
     func promoteSpecialistAdapter() async {
         let cat = promoteCategory.trimmingCharacters(in: .whitespacesAndNewlines), base = promoteBaseModel.trimmingCharacters(in: .whitespacesAndNewlines), adp = promoteAdapterID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cat.isEmpty, !base.isEmpty, !adp.isEmpty else { errorText = "Category, base model ID, and LoRA adapter ID are required."; return }
-        guard let bp = Double(promoteBasePass.trimmingCharacters(in: .whitespaces)), bp.isFinite, (0...100).contains(bp),
-              let ap = Double(promoteAdapterPass.trimmingCharacters(in: .whitespaces)), ap.isFinite, (0...100).contains(ap),
-              let bt = Double(promoteBaseTps.trimmingCharacters(in: .whitespaces)), bt.isFinite, bt > 0,
-              let at = Double(promoteAdapterTps.trimmingCharacters(in: .whitespaces)), at.isFinite, at > 0 else {
+        guard let bp = Double(promoteBasePass.trimmingCharacters(in: .whitespacesAndNewlines)), bp.isFinite, (0...100).contains(bp),
+              let ap = Double(promoteAdapterPass.trimmingCharacters(in: .whitespacesAndNewlines)), ap.isFinite, (0...100).contains(ap),
+              let bt = Double(promoteBaseTps.trimmingCharacters(in: .whitespacesAndNewlines)), bt.isFinite, bt > 0,
+              let at = Double(promoteAdapterTps.trimmingCharacters(in: .whitespacesAndNewlines)), at.isFinite, at > 0 else {
             errorText = "Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s."; return
         }
         struct P: Encodable, Sendable { let dataDir, category, baseModelId, adapterId: String; let datasetSha256: String?; let basePassPct, adapterPassPct, baseTps, adapterTps: Double }
         let dsSha = loraPrepReport?.category == cat ? loraPrepReport?.dataset.datasetSha256 : nil
         await invokeWithSnapshot("taskmarket.promote_specialist_adapter", params: P(dataDir: dataDir, category: cat, baseModelId: base, adapterId: adp, datasetSha256: dsSha, basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at), as: TMPromoteAdapterRes.self) { res, _ in
             lastPromotionSummary = res.decision.summary
-            notice = res.decision.promoteRecommended ? "Promoted specialist LoRA \(adp) for \(cat) (+\(String(format: "%.1f", res.decision.qualityDeltaPct))%)." : "Promotion blocked (fail-closed): \(res.decision.summary)"
+            notice = res.decision.promoteRecommended ? "Promoted specialist LoRA \(adp) for \(cat) (\(TaskmarketHelpers.formatPct(res.decision.qualityDeltaPct, signed: true, decimals: 1)))." : "Promotion blocked (fail-closed): \(res.decision.summary)"
         }
     }
     func rollbackSpecialistAdapter(category: String) async {
@@ -925,8 +937,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let sc = deadEndScope.trimmingCharacters(in: .whitespacesAndNewlines), ti = deadEndTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let ap = deadEndApproach.trimmingCharacters(in: .whitespacesAndNewlines), sy = deadEndSymptom.trimmingCharacters(in: .whitespacesAndNewlines), ru = deadEndRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sc.isEmpty, !ti.isEmpty, !ru.isEmpty else { errorText = "Scope, title, and avoidance rule are required to record a dead-end."; return }
-        struct P: Encodable, Sendable { let dataDir, scope, title, attemptedApproach, failureSymptom, avoidanceRule, callerLabel: String; let tags: [String] }
         let tags = deadEndTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if sc.count > 80 || ti.count > 140 || ap.count > 800 || sy.count > 800 || ru.count > 600 || tags.count > 12 || tags.contains(where: { $0.count > 40 }) {
+            errorText = "Dead-end exceeds limits (scope ≤ 80, title ≤ 140, approach/symptom ≤ 800, rule ≤ 600, ≤ 12 tags of ≤ 40 chars)."; return
+        }
+        struct P: Encodable, Sendable { let dataDir, scope, title, attemptedApproach, failureSymptom, avoidanceRule, callerLabel: String; let tags: [String] }
         await invokeWithSnapshot("taskmarket.record_dead_end", params: P(dataDir: dataDir, scope: sc, title: ti, attemptedApproach: ap, failureSymptom: sy, avoidanceRule: ru, callerLabel: "desktop-owner", tags: tags), as: TMDeadEnd.self) { _, _ in
             deadEndTitle = ""; deadEndApproach = ""; deadEndSymptom = ""; deadEndRule = ""; deadEndTags = ""
             notice = "Recorded cross-harness dead-end (secrets scrubbed; auto-injected into future workspaces)."
@@ -993,12 +1008,9 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     ) {
         guard let ov else {
             if let s = savedBreakUILive {
-                walletBalance = s.bal
-                actionQueue = s.aq
-                errorText = s.err
-                postDescription = s.desc
-                postTags = s.tags
+                walletBalance = s.bal; actionQueue = s.aq; errorText = s.err; postDescription = s.desc; postTags = s.tags
                 savedBreakUILive = nil
+                if snap == nil { Task { await syncProfileAndLoad() } }
             }
             return
         }

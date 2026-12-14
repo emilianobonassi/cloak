@@ -362,17 +362,27 @@ pub fn preflight_proof_bytes(
     let scrubbed_sha256 = sha256_hex_bytes(&scrubbed);
     let leak_scan = scan_for_disclosure(&scrubbed, private_terms, private_corpus);
     let mut blockers = Vec::new();
+    let fmt_n = |n: usize| -> String {
+        let s = n.to_string();
+        let mut out = String::with_capacity(s.len() + s.len() / 3);
+        for (i, ch) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+            out.push(ch);
+        }
+        out
+    };
+    let plural = |n: usize, one: &str, many: &str| format!("{} {}", fmt_n(n), if n == 1 { one } else { many });
     if leak_scan.secret_count > 0 {
-        blockers.push(format!("Blocked: {} secret finding(s) detected.", leak_scan.secret_count));
+        blockers.push(format!("Blocked: {} detected.", plural(leak_scan.secret_count, "secret finding", "secret findings")));
     }
     if leak_scan.pii_count > 0 {
-        blockers.push(format!("Blocked: {} PII finding(s) detected.", leak_scan.pii_count));
+        blockers.push(format!("Blocked: {} detected.", plural(leak_scan.pii_count, "PII finding", "PII findings")));
     }
     if !leak_scan.private_term_hits.is_empty() {
-        blockers.push(format!("Blocked: {} private project term(s) matched.", leak_scan.private_term_hits.len()));
+        blockers.push(format!("Blocked: {} matched.", plural(leak_scan.private_term_hits.len(), "private project term", "private project terms")));
     }
     if !leak_scan.corpus_overlap_hits.is_empty() {
-        blockers.push(format!("Blocked: {} verbatim overlap(s) with local private context.", leak_scan.corpus_overlap_hits.len()));
+        blockers.push(format!("Blocked: {} with local private context.", plural(leak_scan.corpus_overlap_hits.len(), "verbatim overlap", "verbatim overlaps")));
     }
     if let Some(ref warn) = metadata_report.warning {
         blockers.push(format!("Metadata scrub warning: {warn}"));

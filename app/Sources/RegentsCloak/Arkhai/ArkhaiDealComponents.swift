@@ -4,7 +4,7 @@ import CloakSupervisor
 import SwiftUI
 
 func arkhaiVerbatimNote(_ text: String, font: Font = .caption, color: Color = .secondary) -> some View {
-    Text(verbatim: text).font(font).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+    Text(verbatim: text).font(font).monospacedDigit().foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
 }
 
 func arkhaiVerbatimBanner(_ text: String, color: Color, symbol: String) -> some View {
@@ -14,16 +14,21 @@ func arkhaiVerbatimBanner(_ text: String, color: Color, symbol: String) -> some 
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 }
 
+private struct ArkhaiCodeEditorModifier: ViewModifier {
+    let font: Font; let minHeight: CGFloat; let maxHeight: CGFloat; let label: String
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 100
+    func body(content: Content) -> some View {
+        let factor = max(1, scale / 100)
+        content.font(font).scrollContentBackground(.hidden).padding(6)
+            .frame(minHeight: minHeight * factor, maxHeight: maxHeight * factor)
+            .autocorrectionDisabled().cloakTextWell(cornerRadius: 6)
+            .environment(\.layoutDirection, .leftToRight).accessibilityLabel(label)
+    }
+}
+
 extension View {
     func arkhaiCodeEditorBox(font: Font, minHeight: CGFloat, maxHeight: CGFloat, label: String) -> some View {
-        self.font(font)
-            .scrollContentBackground(.hidden)
-            .padding(6)
-            .frame(minHeight: minHeight, maxHeight: maxHeight)
-            .autocorrectionDisabled()
-            .cloakTextWell(cornerRadius: 6)
-            .environment(\.layoutDirection, .leftToRight)
-            .accessibilityLabel(label)
+        modifier(ArkhaiCodeEditorModifier(font: font, minHeight: minHeight, maxHeight: maxHeight, label: label))
     }
 }
 
@@ -188,7 +193,9 @@ struct HardwareTruthScorecard: View {
                 arkhaiVerbatimNote("+ \(ArkhaiDraft.plural(hiddenReasons, singular: "more failure reason"))", color: .red)
             }
             if let receipt {
-                Text(verbatim: "JCS Receipt: \(receipt.receiptSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                CopyableAddressRow("JCS Receipt", value: receipt.receiptSha256, copyTitle: "Copy Receipt SHA-256") {
+                    onCopyReceiptHash(receipt.receiptSha256)
+                }
                 TMFlowLayout(spacing: 8) {
                     Button("Copy Redacted Keyfleet Proof") { onCopyProof(receipt.shareableMarkdown) }.buttonStyle(.cloakPush).controlSize(.small)
                     Button("Copy Receipt SHA-256") { onCopyReceiptHash(receipt.receiptSha256) }.buttonStyle(.cloakPush).controlSize(.small)
@@ -236,9 +243,10 @@ struct LocalVsBurstRouterCard: View {
                         TMFlowLayout(spacing: 6) {
                             arkhaiVerbatimNote(rail.title, font: .caption.weight(.semibold), color: .primary)
                             if rail.recommended { StatusPill("Recommended", .ready, symbol: "sparkles") }
-                            StatusPill(rail.estimatedTotalCents == 0 ? "$0" : ArkhaiDraft.usd(Int(clamping: rail.estimatedTotalCents)), rail.eligible ? .off : .attention)
+                            StatusPill(rail.estimatedTotalCents == 0 ? "$0" : ArkhaiDraft.usd(Int(clamping: rail.estimatedTotalCents)), rail.eligible ? .off : .attention, truncatable: false)
                         }
-                        arkhaiVerbatimNote("\(rail.privacyPosture) · \(rail.summary)", font: .caption2)
+                        let railMeta = [ArkhaiDraft.cleanDisplay(rail.privacyPosture), ArkhaiDraft.cleanDisplay(rail.summary)].compactMap { $0 }.joined(separator: " · ")
+                        if !railMeta.isEmpty { arkhaiVerbatimNote(railMeta, font: .caption2) }
                         if let block = rail.blockReason { arkhaiVerbatimNote(block, font: .caption2, color: .orange) }
                     }.padding(.vertical, 2)
                 }
@@ -246,7 +254,7 @@ struct LocalVsBurstRouterCard: View {
                     let gpu: ArkhaiDraft.GPU = requiredVramGb > 141 ? .B200 : (requiredVramGb > 80 ? .H200 : .H100)
                     let perGpu = gpu == .B200 ? 180 : (gpu == .H200 ? 141 : 80)
                     let count = max(1, (requiredVramGb + perGpu - 1) / perGpu)
-                    Button("Fill Request: \(count) × \(gpu.rawValue)") { onApplyRecommended(gpu, count) }.buttonStyle(.cloakProminent).controlSize(.small)
+                    Button("Fill Request: \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue)") { onApplyRecommended(gpu, count) }.buttonStyle(.cloakProminent).controlSize(.small).monospacedDigit()
                 }
             }
         }
@@ -262,11 +270,19 @@ struct ArkhaiEscrowSheet: View {
     let onClose: () -> Void
 
     private var stepADone: Bool { deal.stepAApprovedAtUtc != nil }
+    private var arbiterLabel: String {
+        switch deal.arbiterKind {
+        case "hardwareTruthProbe": "Hardware truth probe"
+        case "signedSshBenchmark": "Signed SSH benchmark"
+        case "manualOwnerRelease": "Manual owner release"
+        default: ArkhaiDraft.cleanDisplay(deal.arbiterKind) ?? "Unspecified"
+        }
+    }
 
     var body: some View {
         ActionSheetChrome(
             title: "Alkahest Escrow Approval",
-            subtitle: "\(deal.dealId) · Two-Step Local Simulation",
+            subtitle: [ArkhaiDraft.cleanDisplay(deal.dealId), "Two-Step Local Simulation"].compactMap { $0 }.joined(separator: " · "),
             symbol: "lock.shield.fill",
             symbolTint: .accentColor,
             width: 560,
@@ -288,7 +304,7 @@ struct ArkhaiEscrowSheet: View {
                 Section("Step A · Demand & Arbiter (Zero Funds)") {
                     row("Reference", ArkhaiDraft.cleanDisplay(deal.reference).map { "\u{2068}\($0)\u{2069}" } ?? "Unspecified")
                     row("Hardware", "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu) · \(ArkhaiDraft.grouped(Int(deal.hours))) h · No renewal")
-                    row("Arbiter", "\(deal.arbiterKind) · \(stepADone ? "Approved" : "Pending")")
+                    row("Arbiter", "\(arbiterLabel) · \(stepADone ? "Approved" : "Pending")")
                     digest("Step A JCS Digest", deal.approvalDigestA)
                     if !stepADone {
                         Button("Approve Step A Demand (Zero Funds)", action: onApproveStepA).buttonStyle(.cloakPush).disabled(isBusy)
@@ -307,16 +323,16 @@ struct ArkhaiEscrowSheet: View {
                 }
             }.formStyle(.grouped)
         } footer: {
-            if isBusy { ProgressView().controlSize(.small) }
-            Spacer(minLength: 0)
-            Button("Close") { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy)
-            Button(action: onAuthenticateStepB) {
-                Label("Touch ID & Lock Escrow", systemImage: "touchid")
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4, trailingWrap: .flow) {
+                if isBusy { ProgressView().controlSize(.small) } else { EmptyView() }
+            } trailing: {
+                TMFlowLayout(spacing: 8) {
+                    Button("Close") { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
+                    Button(action: onAuthenticateStepB) { Label("Touch ID & Lock Escrow", systemImage: "touchid") }
+                        .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!stepADone || isBusy).fixedSize()
+                        .accessibilityLabel("Authenticate with Touch ID and lock simulated escrow")
+                }
             }
-            .buttonStyle(.cloakProminent)
-            .keyboardShortcut(.defaultAction)
-            .disabled(!stepADone || isBusy)
-            .accessibilityLabel("Authenticate with Touch ID and lock simulated escrow")
         }.modalEditingGuard(isBusy)
     }
 
@@ -336,6 +352,7 @@ struct ArkhaiEscrowSheet: View {
         VStack(alignment: .leading, spacing: 2) {
             arkhaiVerbatimNote(title)
             Text(verbatim: value).font(.caption2.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .environment(\.layoutDirection, .leftToRight)
         }
     }
 }

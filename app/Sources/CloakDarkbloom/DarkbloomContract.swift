@@ -132,6 +132,7 @@ public struct DarkbloomSnapshot: Decodable, Equatable, Sendable {
             self.description = description; self.contextLength = contextLength; self.downloaded = downloaded; self.serving = serving
             self.loaded = loaded; self.eligible = eligible; self.network = network; self.registration = registration
         }
+        public var resolvedDisplayName: String { let s = displayName.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? id : s }
     }
 
     public struct Operation: Decodable, Equatable, Sendable {
@@ -176,13 +177,14 @@ public struct DarkbloomCloudEarnings: Decodable, Equatable, Sendable {
     }
 
     public static func formatMicroUSD(_ micro: UInt64) -> String {
-        if micro == 0 { return "$0.00" }
-        let dollars = micro / 1_000_000, remainder = micro % 1_000_000
-        if dollars > 0 || remainder >= 100_000 { let cents = (remainder + 5_000) / 10_000; return String(format: "$%llu.%02llu", dollars + cents / 100, cents % 100) }
-        let tenThousandths = (remainder + 50) / 100
-        if tenThousandths == 0 { return "<$0.0001" }
-        var frac = String(format: "%04llu", tenThousandths); while frac.count > 2, frac.hasSuffix("0") { frac.removeLast() }
-        return "$0.\(frac)"
+        let style = Decimal.FormatStyle.Currency(code: "USD")
+        if micro == 0 { return Decimal.zero.formatted(style.precision(.fractionLength(2))) }
+        if micro < 50 { return "<$0.0001" }
+        if micro >= 100_000 {
+            let cents = (micro / 10_000) + ((micro % 10_000) >= 5_000 ? 1 : 0)
+            return (Decimal(cents) / 100).formatted(style.precision(.fractionLength(2)))
+        }
+        return (Decimal((micro + 50) / 100) / 10_000).formatted(style.precision(.fractionLength(2...4)))
     }
 }
 

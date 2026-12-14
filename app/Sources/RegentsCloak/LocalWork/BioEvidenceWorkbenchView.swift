@@ -21,6 +21,9 @@ struct BioEvidenceWorkbenchView: View {
     @State private var showUnverifiedSynthesis = true
     @State private var evidenceFilter = "all"
     @State private var selectedNodeID: String?
+    @State private var researchLimit = 20
+    @State private var studiesLimit = 20
+    @ScaledMetric(relativeTo: .body) private var graphHeight: CGFloat = 230
 
     private var graphNodes: [EvidenceGraphNode] {
         var nodes: [EvidenceGraphNode] = []
@@ -76,46 +79,49 @@ struct BioEvidenceWorkbenchView: View {
     }
 
     private var queryWorkbenchBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        let queryPicker = Picker("Query Kind", selection: $store.researchQueryKind) {
+            Text("Papers").tag("papers")
+            Text("Patents").tag("patents")
+            Text("Clinical Trials").tag("clinicalTrials")
+            Text("Public Database").tag("publicDatabase")
+            Text("Evidence Synthesis").tag("evidenceSynthesis")
+        }.labelsHidden().controlSize(.small).frame(maxWidth: 170)
+        let queryField = TextField("Ask a literature, patent, or clinical-trial evidence question…", text: $store.researchQuestion)
+            .textFieldStyle(.roundedBorder).onSubmit { Task { await store.previewLiteratureResearch() } }
+        let previewBtn = Button("Disclosure Preview") { Task { await store.previewLiteratureResearch() } }
+            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+            .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+        return VStack(alignment: .leading, spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Text("Literature & Evidence Workbench").font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Toggle("Show unverified synthesis", isOn: $showUnverifiedSynthesis)
-                    .toggleStyle(.switch).controlSize(.mini)
+            } trailing: {
+                Toggle("Show unverified synthesis", isOn: $showUnverifiedSynthesis).toggleStyle(.switch).controlSize(.mini)
             }
-            TMFlowLayout(spacing: 8) {
-                Picker("Query Kind", selection: $store.researchQueryKind) {
-                    Text("Papers").tag("papers")
-                    Text("Patents").tag("patents")
-                    Text("Clinical Trials").tag("clinicalTrials")
-                    Text("Public Database").tag("publicDatabase")
-                    Text("Evidence Synthesis").tag("evidenceSynthesis")
-                }.labelsHidden().controlSize(.small).fixedSize()
-                TextField("Ask a literature, patent, or clinical-trial evidence question…", text: $store.researchQuestion)
-                    .textFieldStyle(.roundedBorder).frame(minWidth: 220, maxWidth: .infinity)
-                    .onSubmit { Task { await store.previewLiteratureResearch() } }
-                Button("Disclosure Preview") { Task { await store.previewLiteratureResearch() } }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
-                    .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { queryPicker; queryField.frame(minWidth: 200); previewBtn }
+                VStack(alignment: .leading, spacing: 8) {
+                    queryField
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) { queryPicker } trailing: { previewBtn }
+                }
             }
             ScienceUI.wrappedNote("Literature & benign evidence synthesis only. Binder design, sequence optimization, wet-lab protocols, and pathogen engineering are permanently blocked.")
-        }
-        .padding(14)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        }.bioCard(pad: 14, radius: 12, fill: 0.03)
     }
 
     private func disclosurePreviewCard(_ prev: BioResearchPreviewResponseDTO) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
                 StatusPill(prev.mode, .ready, symbol: "checkmark.shield")
-                StatusPill("SHA-256 \(prev.disclosurePreview.payloadSha256.prefix(12))…", .working)
                 StatusPill(prev.disclosurePreview.reversible ? "Reversible" : "Non-reversible if dispatched", .attention)
             }
-            Text(verbatim: prev.disclosurePreview.exactPreview)
-                .font(.caption.monospaced()).padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+            Text(verbatim: "SHA-256 \(prev.disclosurePreview.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(prev.disclosurePreview.payloadSha256)
+            ScrollView(.vertical) {
+                Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
             ScienceUI.wrappedNote(prev.note)
         }
         .padding(12)
@@ -127,16 +133,16 @@ struct BioEvidenceWorkbenchView: View {
         let items = activeSnap?.cachedResearch ?? []
         let projects = activeSnap?.openlabs ?? []
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 Text("Structured Claims & Citations").font(.subheadline.weight(.semibold))
-                Spacer()
+            } trailing: {
                 Text(verbatim: "\(ScienceUI.plural(items.count, "synthesis", "syntheses")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
             if items.isEmpty && projects.isEmpty {
                 ScienceUI.wrappedNote("No cached syntheses or OpenLabs studies loaded yet.")
             } else {
-                ForEach(items.prefix(12)) { item in
+                ForEach(items.prefix(researchLimit)) { item in
                     EvidenceClaimCard(
                         title: ScienceUI.nonEmpty(item.question, "Untitled Query"),
                         synthesis: showUnverifiedSynthesis ? item.synthesisMarkdown : nil,
@@ -158,7 +164,8 @@ struct BioEvidenceWorkbenchView: View {
                         }
                     )
                 }
-                ForEach(projects.prefix(12)) { proj in
+                BioPagedFooter(total: items.count, limit: $researchLimit, step: 20, noun: "syntheses")
+                ForEach(projects.prefix(studiesLimit)) { proj in
                     EvidenceStudyCard(
                         project: proj,
                         isSelected: selectedNode?.id == "ol:\(proj.projectId)",
@@ -176,6 +183,7 @@ struct BioEvidenceWorkbenchView: View {
                         onExternalURL: onExternalURL
                     )
                 }
+                BioPagedFooter(total: projects.count, limit: $studiesLimit, step: 20, noun: "studies")
             }
         }
     }
@@ -183,15 +191,15 @@ struct BioEvidenceWorkbenchView: View {
     private var citationGraphPane: some View {
         let nodes = graphNodes
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Text("Citation & Evidence Graph").font(.subheadline.weight(.semibold))
-                Spacer()
+            } trailing: {
                 Picker("Filter", selection: $evidenceFilter) {
                     Text("All").tag("all")
                     Text("Live").tag("liveVerified")
                     Text("Observed").tag("sourceObserved")
                     Text("Documented").tag("documented")
-                }.labelsHidden().controlSize(.mini).fixedSize()
+                }.labelsHidden().controlSize(.mini).frame(maxWidth: 140)
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -201,53 +209,66 @@ struct BioEvidenceWorkbenchView: View {
                     ScienceUI.wrappedNote("No nodes match this evidence filter.")
                 } else {
                     GeometryReader { geo in
-                        let positions = Self.layoutPositions(count: nodes.count, in: geo.size)
-                        Canvas { ctx, _ in
-                            guard let center = positions.first else { return }
-                            for i in 1..<positions.count {
-                                var p = Path()
-                                p.move(to: center)
-                                let mid = CGPoint(x: (center.x + positions[i].x) * 0.5, y: (center.y + positions[i].y) * 0.5 - 12)
-                                p.addQuadCurve(to: positions[i], control: mid)
-                                ctx.stroke(p, with: .color(Color.primary.opacity(0.16)), lineWidth: 1.2)
+                        if geo.size.width < 480 || nodes.count > 8 {
+                            ScrollView(.vertical) {
+                                LazyVStack(alignment: .leading, spacing: 4) {
+                                    ForEach(nodes) { node in
+                                        let isSel = selectedNode?.id == node.id
+                                        Button { selectedNodeID = node.id } label: {
+                                            HStack(spacing: 6) {
+                                                Circle().fill(isSel ? Color.accentColor : (node.isHub ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.45))).frame(width: 8, height: 8)
+                                                Text(verbatim: node.label).font(.caption.weight(isSel ? .semibold : .regular)).lineLimit(1).truncationMode(.tail)
+                                                    .foregroundStyle(isSel ? .primary : .secondary).frame(maxWidth: .infinity, alignment: .leading)
+                                            }.padding(.horizontal, 8).padding(.vertical, 5)
+                                                .background(isSel ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                        }.buttonStyle(.plain).help(node.label).accessibilityLabel("Evidence node \(node.label)")
+                                    }
+                                }.padding(6)
                             }
-                        }
-                        ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
-                            let pos = positions[idx]
-                            let isSel = selectedNode?.id == node.id
-                            Button { selectedNodeID = node.id } label: {
-                                VStack(spacing: 2) {
-                                    Circle()
-                                        .fill(isSel ? Color.accentColor : (node.isHub ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.45)))
-                                        .frame(width: node.isHub ? 18 : 13, height: node.isHub ? 18 : 13)
-                                        .overlay(Circle().strokeBorder(Color.accentColor.opacity(isSel ? 0.5 : 0), lineWidth: 3).frame(width: 24, height: 24))
-                                    Text(verbatim: String(node.label.prefix(16)))
-                                        .font(.system(size: 9.5, weight: isSel ? .semibold : .regular))
-                                        .lineLimit(1)
-                                        .foregroundStyle(isSel ? .primary : .secondary)
+                        } else {
+                            let positions = Self.layoutPositions(count: nodes.count, in: geo.size)
+                            Canvas { ctx, _ in
+                                guard let center = positions.first else { return }
+                                for i in 1..<positions.count {
+                                    var p = Path(); p.move(to: center)
+                                    p.addQuadCurve(to: positions[i], control: CGPoint(x: (center.x + positions[i].x) * 0.5, y: (center.y + positions[i].y) * 0.5 - 12))
+                                    ctx.stroke(p, with: .color(Color.primary.opacity(0.16)), lineWidth: 1.2)
                                 }
                             }
-                            .buttonStyle(.plain)
-                            .position(pos)
-                            .help(node.label)
-                            .accessibilityLabel("Evidence node \(node.label)")
+                            ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
+                                let isSel = selectedNode?.id == node.id
+                                Button { selectedNodeID = node.id } label: {
+                                    VStack(spacing: 2) {
+                                        Circle().fill(isSel ? Color.accentColor : (node.isHub ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.45)))
+                                            .frame(width: node.isHub ? 18 : 13, height: node.isHub ? 18 : 13)
+                                            .overlay(Circle().strokeBorder(Color.accentColor.opacity(isSel ? 0.5 : 0), lineWidth: 3).frame(width: 24, height: 24))
+                                        Text(verbatim: node.label).font(.caption2.weight(isSel ? .semibold : .regular))
+                                            .lineLimit(1).truncationMode(.tail).frame(maxWidth: 96).foregroundStyle(isSel ? .primary : .secondary)
+                                    }
+                                }.buttonStyle(.plain).position(positions[idx]).help(node.label).accessibilityLabel("Evidence node \(node.label)")
+                            }
                         }
                     }
                 }
             }
-            .frame(height: 230)
+            .frame(height: graphHeight).clipped()
 
             if let node = selectedNode {
+                let sub = ScienceUI.nonEmpty(node.subtitle, "")
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: node.label).font(.callout.weight(.semibold)).lineLimit(2)
-                    ScienceUI.wrappedNote(node.subtitle, lineLimit: 4)
+                    Text(verbatim: node.label).font(.callout.weight(.semibold)).lineLimit(2).help(node.label)
+                    if !sub.isEmpty { ScienceUI.wrappedNote(sub, lineLimit: 4).help(sub) }
                     TMFlowLayout(spacing: 4) {
-                        ForEach(node.citations.prefix(4), id: \.self) { cite in
+                        ForEach(Array(node.citations.prefix(4).enumerated()), id: \.offset) { _, cite in
                             Text(verbatim: cite)
                                 .font(.caption2.monospaced())
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
-                                .lineLimit(1).truncationMode(.middle)
+                                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(cite)
+                        }
+                        if node.citations.count > 4 {
+                            Text(verbatim: "+ \((node.citations.count - 4).formatted()) more")
+                                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                         }
                     }
                     TMFlowLayout(spacing: 6) {
@@ -270,9 +291,7 @@ struct BioEvidenceWorkbenchView: View {
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
-        .padding(12)
-        .background(Color.primary.opacity(0.02), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .bioCard(pad: 12, radius: 12, fill: 0.02)
     }
 
     private static func layoutPositions(count: Int, in size: CGSize) -> [CGPoint] {
@@ -303,14 +322,16 @@ private struct EvidenceClaimCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
+            AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
                 Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2)
-                Spacer()
+                    .frame(minWidth: 0, alignment: .leading).help(title)
+            } trailing: {
                 Text(verbatim: ScienceUI.plural(citations.count, "source", "sources"))
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit().fixedSize()
             }
             if let synthesis {
-                ScienceUI.wrappedNote(synthesis, color: .primary, lineLimit: 5)
+                let cleanSynth = ScienceUI.nonEmpty(synthesis, "")
+                if !cleanSynth.isEmpty { ScienceUI.wrappedNote(cleanSynth, color: .primary, lineLimit: 5).help(cleanSynth) }
             } else {
                 ScienceUI.wrappedNote("Unverified synthesis hidden — displaying verified citation provenance only.")
             }
@@ -338,14 +359,16 @@ private struct EvidenceStudyCard: View {
     @State private var isHovered = false
 
     var body: some View {
+        let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
+        let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
         VStack(alignment: .leading, spacing: 5) {
             TMFlowLayout(spacing: 6) {
-                Text(verbatim: ScienceUI.nonEmpty(project.title, "Untitled Project")).font(.callout.weight(.semibold))
+                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
                 StatusPill(project.evidenceState == "liveVerified" ? "Live-verified" : (project.evidenceState == "sourceObserved" ? "Source-observed" : "Documented"), project.evidenceState == "liveVerified" ? .ready : .off)
                 Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
-            ScienceUI.wrappedNote(project.hypothesisSummary, lineLimit: 4)
+            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 4).help(summary) }
             TMFlowLayout(spacing: 6) {
                 Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
                 Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)

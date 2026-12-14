@@ -5,7 +5,7 @@ import SwiftUI
 struct AntseedServeSection: View {
     let mode: AntseedMode; let confirm: (AntseedConfirm) -> Void
     @State private var modelID: String?; @State private var payments: Bool?; @State private var input = "0"; @State private var output = "0"
-    @State private var listLimit = 20
+    @State private var listLimit = 20; @State private var otherLimit = 20; @State private var healthLimit = 20
     private var saving: Bool { mode.sellerUpdate != nil }
     @State private var check: Task<Void, Never>?
     @State private var checkFailure: AntseedFailure?
@@ -45,7 +45,7 @@ struct AntseedServeSection: View {
                 }.disabled(saving)
                 if let chosen {
                     Text(verbatim: "\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .environment(\.layoutDirection, .leftToRight).fixedSize(horizontal: false, vertical: true)
                 }
             }
             if mode.restoredSeller {
@@ -66,7 +66,7 @@ struct AntseedServeSection: View {
             if mode.savingPlugin || mode.sellerConfig?.providers?["local-llm"] == nil {
                 Text("The Antseed command installs its local model plugin when you save. Cloak cannot verify the package separately.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                DownloadSourceLink(url: Self.plugin)
+                DownloadSourceLink(url: Self.plugin).environment(\.layoutDirection, .leftToRight)
             }
             HStack {
                 if mode.sellerUpdate != nil {
@@ -91,7 +91,8 @@ struct AntseedServeSection: View {
         .onDisappear { check?.cancel(); check = nil }
         if !otherServices.isEmpty {
             Section("Other configured services") {
-                Text(verbatim: otherServices.joined(separator: "\n")).fixedSize(horizontal: false, vertical: true)
+                ForEach(otherServices.prefix(otherLimit), id: \.self) { Text(verbatim: $0).fixedSize(horizontal: false, vertical: true) }
+                AntseedMoreButton(total: otherServices.count, limit: $otherLimit)
             }
         }
         if !listed.isEmpty {
@@ -134,26 +135,28 @@ struct AntseedServeSection: View {
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let status = mode.sellerStatus, mode.seller == .on || mode.seller == .outside {
-                LabeledContent("State") { Text(verbatim: status.state?.capitalized ?? "—") }
+                let rawState = status.state?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                LabeledContent("State") { Text(verbatim: rawState.isEmpty ? "—" : rawState.replacingOccurrences(of: "_", with: " ").capitalized) }
                 LabeledContent("Peers") { Text(verbatim: status.peerCount?.formatted() ?? "—").monospacedDigit() }
                 LabeledContent("Earned today") { Text(verbatim: status.earningsToday.flatMap(Double.init).map(AntseedFormat.usd) ?? "—").monospacedDigit() }
                 LabeledContent("Tokens today") { Text(verbatim: status.tokensToday?.formatted() ?? "—").monospacedDigit() }
                 LabeledContent("Channels") { Text(verbatim: status.activeChannels?.formatted() ?? "—").monospacedDigit() }
-                ForEach(Array((status.health?.models ?? []).enumerated()), id: \.offset) { _, model in
+                let healthModels = status.health?.models ?? []
+                ForEach(Array(healthModels.prefix(healthLimit).enumerated()), id: \.offset) { _, model in
+                    let rawSvc = model.service?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", title = rawSvc.isEmpty ? "Model" : rawSvc
                     VStack(alignment: .leading, spacing: 3) {
                         AntseedAdaptiveRow {
-                            Text(verbatim: model.service ?? "Model").lineLimit(2).truncationMode(.middle).help(model.service ?? "Model")
-                        } trailing: {
-                            health(model.status)
-                        }
+                            Text(verbatim: title).lineLimit(2).truncationMode(.middle).help(title)
+                        } trailing: { health(model.status) }
                         if let reason = model.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
                             Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
+                AntseedMoreButton(total: healthModels.count, limit: $healthLimit)
             }
             if mode.servingActive && mode.sellerStatus?.health?.running == true {
-                LabeledContent("Dashboard") { Link(destination: Self.sellerPage) { Text(verbatim: Self.sellerPage.absoluteString).monospaced() } }
+                LabeledContent("Dashboard") { Link(destination: Self.sellerPage) { Text(verbatim: Self.sellerPage.absoluteString).monospaced() }.environment(\.layoutDirection, .leftToRight) }
             }
             AntseedLog(lines: mode.log[.seller] ?? [])
         }
@@ -164,8 +167,11 @@ struct AntseedServeSection: View {
             let health = mode.sellerStatus?.health, chain = mode.sellerStatus?.onChain
             LabeledContent("Gas") {
                 if health?.gas?.depleted == true { StatusPill("Empty", .blocked) }
-                else if let eth = health?.gas?.balanceEth { StatusPill("\(eth.formatted(.number.precision(.fractionLength(0...5)))) ETH", .ready) }
-                else { StatusPill("Unknown", .off) }
+                else if let eth = health?.gas?.balanceEth, eth.isFinite, eth >= 0 {
+                    if eth == 0 { StatusPill("0 ETH", .attention) }
+                    else if eth < 0.00001 { StatusPill("<0.00001 ETH", .attention) }
+                    else { StatusPill("\(eth.formatted(.number.precision(.fractionLength(0...5)))) ETH", .ready) }
+                } else { StatusPill("Unknown", .off) }
             }
             LabeledContent("Registration") { flag(chain?.registryBound, yes: "Registered", no: "Not registered") }
             LabeledContent("Eligibility") { flag(chain?.eligible, yes: "Eligible", no: "Not eligible") }
@@ -233,9 +239,13 @@ struct AntseedServeSection: View {
     }
 
     private func price(_ title: String, _ value: Binding<String>) -> some View {
-        let field = HStack(spacing: 6) {
-            Text("$").foregroundStyle(.secondary)
-            TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing).frame(minWidth: 70, idealWidth: 92, maxWidth: 110)
+        let field = TMFlowLayout(spacing: 6) {
+            HStack(spacing: 4) {
+                Text("$").foregroundStyle(.secondary)
+                TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing)
+                    .monospacedDigit().environment(\.layoutDirection, .leftToRight)
+                    .frame(minWidth: 70, idealWidth: 110, maxWidth: 180)
+            }
             Text("per 1M tokens").foregroundStyle(.secondary).fixedSize()
         }
         return ViewThatFits(in: .horizontal) {

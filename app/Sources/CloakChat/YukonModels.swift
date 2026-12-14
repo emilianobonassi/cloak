@@ -39,6 +39,7 @@ public struct YukonTrack: Codable, Identifiable, Equatable, Sendable {
     public var labinius: Bool { pilot == "arm" || pilot == "x86" }
     public var isArmPilot: Bool { pilot == "arm" }
     public var deadline: Date? { closesAt.flatMap(yukonDate) }
+    public var displayTitle: String { let t = title.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? "Untitled" : t }
 
     public var host: Host {
         if linuxRequired { return .linux }
@@ -81,6 +82,7 @@ public struct YukonReceipt: Codable, Identifiable, Equatable, Sendable {
     public let isAccepted: Bool?
     public let submittedRev, evaluatedRev, promotedRev: String?
     public let details: [YukonDetailLine]
+    public var displaySolver: String { let s = solver.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? "Unknown solver" : s }
 
     public func matches(_ query: String) -> Bool {
         if query.isEmpty { return true }
@@ -325,5 +327,5 @@ public enum YukonExportKind: String, Sendable {
 public func yukonDate(_ value: String) -> Date? {
     let parsed = (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
         ?? (try? Date(value, strategy: .iso8601))
-    return parsed.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+    return parsed.flatMap { $0.timeIntervalSince1970 >= 1_577_836_800 ? $0 : nil }
 }

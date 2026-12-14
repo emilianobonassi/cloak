@@ -46,8 +46,31 @@ final class BreakUIStore {
             "encryptedLocally": false, "encryptionLabel": "Private label on server · Local encryption NOT verified (not zero-knowledge)",
             "agentContributionBadge": i == 0 ? "Agent Contribution · 👩🏽‍💻 Priya" : NSNull(),
         ] }
-        let lab: [String: Any] = ["labId": "mol-1", "name": isW ? "Benachrichtigungseinstellungen Lab" : "Local Lab", "category": "localDraft", "summary": isW ? "Đặng Thị Ngọc Hân" : "Local room.", "chainId": 8453, "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E", "evidenceState": "sourceObserved", "privacyNote": "Not zero-knowledge."]
-        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": [], "openlabs": projs, "cachedResearch": [], "labs": n == 0 ? [] : [lab], "contracts": [], "operations": []]
+        let labs: [[String: Any]] = n == 0 ? [] : [
+            ["labId": "mol-local-draft-lab", "name": isW ? "Benachrichtigungseinstellungen Local Lab · نور الهدى" : "Local Draft Lab", "category": "localDraft", "summary": isW ? "Đặng Thị Ngọc Hân · <script>alert(1)</script>" : "Local encrypted draft room.", "chainId": 8453, "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E", "evidenceState": "sourceObserved", "privacyNote": "Private · Encrypted locally · Key access: Contributors + Owner · Molecule key service involved"],
+            ["labId": "mol-base-observed", "name": isW ? "Aleksandra Wiśniewska-Kowalczyk Base Lab" : "Observed Base Lab", "category": "observedReadOnly", "summary": "Read-only observed contract.", "chainId": 8453, "contractAddress": "0x000000000000000000000000000000000000dEaD", "evidenceState": "sourceObserved", "privacyNote": "Read-only until officially verified."],
+        ]
+        let identities: [[String: Any]] = n == 0 ? [] : [
+            ["kind": "research", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Research Persona", "configured": true],
+            ["kind": "molecule", "label": "Molecule Contributor", "configured": !isW],
+        ]
+        let research: [[String: Any]] = (0..<min(n, 15)).map { i in [
+            "researchId": "res-\(i)", "question": isW ? "What explains Benachrichtigungseinstellungen folding in [x](https://evil.test) #\(i)?" : "Ubiquitin conformational ensemble #\(i + 1)",
+            "synthesisMarkdown": isW ? "نور الهدى · <script>alert(1)</script> synthesis summary." : "Verified local literature synthesis.",
+            "authorIdentity": isW ? "Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya" : "Research Persona",
+            "peerReviewStatus": i == 0 ? "peerReviewed" : "preprint", "correctnessAssessment": "Evidence-grounded",
+            "citations": ["https://doi.org/10.1000/bio.\(i)", "https://openlabs.bio/study/\(i)"],
+        ] }
+        let contracts: [[String: Any]] = (0..<min(n, 14)).map { i in [
+            "name": isW ? "MoleculeLabRegistryV\(i) — Benachrichtigungseinstellungen" : "Molecule Contract #\(i + 1)",
+            "chainId": 8453, "address": String(format: "0x%040x", i + 0xECDF), "evidenceState": "sourceObserved",
+        ] }
+        let ops: [[String: Any]] = (0..<min(n, 14)).map { i in [
+            "opId": "op-\(i)", "phase": i == 0 ? "awaitingApproval" : "previewed", "payloadSha256": String(repeating: "c", count: 64),
+            "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf <script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
+            "exactEffect": "Local staging only (zero egress).",
+        ] }
+        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "cachedResearch": research, "labs": labs, "contracts": contracts, "operations": ops]
         guard let s: ScienceWorkspaceSnapshotDTO = Self.decode(Self.enc(snapObj)), let f: [LabFileEntryDTO] = Self.decode(Self.enc(files)) else { return nil }
         return (s, f)
     }
@@ -124,7 +147,9 @@ final class BreakUIStore {
         case .one: ("Swarm · 1 online · 1 working", [mk("Seat #1", "1 accepted · 1 pending", true, 1)])
         case .demo: ("Swarm · 24 online · 6 working", [mk("Seat #17", "42 accepted · 2 pending", true, 17)])
         case .worst: ("Swarm · 1,284 online · 1,000,000 working", [
-            mk("[Verify](https://evil.example) Seat #\(UInt64.max)", "نور الهدى · 1,284,000 accepted", true, .max)
+            mk("[Verify](https://evil.example) Seat #\(UInt64.max)", "نور الهدى · 1,284,000 accepted · bartholomew.fitzgerald@northwind-industries-holdings.example.com", true, .max),
+            mk("Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya · Benachrichtigungseinstellungen", "", false, 42),
+            mk("   ", "<script>alert(1)</script> Đặng Thị Ngọc Hân", true, 7),
         ])
         case .huge: ("Swarm · 1,284 online · 1,000,000 working", (1...1000).map {
             mk("Seat #\($0)", "\($0 * 10) accepted · 1 pending", $0 % 5 == 0, UInt64($0))
@@ -132,8 +157,9 @@ final class BreakUIStore {
         case .off: ("", [])
         }
         let page = IMDPageView.singleSection(title: summary, rows: rows, emptyText: "IMD listed no seats.")
-        return IMDSnapshot(page: page, summary: summary, previous: nil, asOf: now,
-                           fromCache: false, draftFresh: summary, draftStale: summary)
+        let asOf = mode == .worst ? Date(timeIntervalSince1970: 0) : now
+        return IMDSnapshot(page: page, summary: summary, previous: nil, asOf: asOf,
+                           fromCache: mode == .worst, draftFresh: summary, draftStale: summary)
     }
     var hardwareBadgeOverride: String? {
         switch mode {
@@ -618,7 +644,7 @@ final class BreakUIStore {
             ]
             activeCount = 2; reclaimableCount = 0; pendingCount = 2
         case .huge:
-            deals = (1...64).map { i in
+            deals = (1...1_000).map { i in
                 arkhaiMockDeal(
                     id: String(format: "ark-huge%04d", i),
                     reference: i == 1 ? worstRef : "cluster-node-\(i)-northwind.example.com",
@@ -628,16 +654,16 @@ final class BreakUIStore {
                     failedProbe: i % 3 == 0
                 )
             }
-            props = (1...48).map { i in
+            props = (1...1_000).map { i in
                 arkhaiMockProposal(
-                    id: String(format: "prop-huge%03d", i),
+                    id: String(format: "prop-huge%04d", i),
                     caller: i == 1 ? "Codex · نور الهدى <script>alert(1)</script>" : "Claude Code #\(i)",
                     reference: i == 1 ? worstRef : "seller-\(i).example.com",
                     count: i == 1 ? 999 : 4, hours: i == 1 ? 9999 : 12, totalCents: i == 1 ? 99_999_999 : 9_600,
                     rationale: "Batch benchmark burst #\(i) within 60% margin.", isRemote: i % 2 == 1
                 )
             }
-            activeCount = 1_284; reclaimableCount = 256; pendingCount = 1_000
+            activeCount = 1_000; reclaimableCount = 250; pendingCount = 1_000
         default:
             deals = [
                 arkhaiMockDeal(id: "ark-worst001", reference: worstRef, gpu: "H200", count: 999, hours: 9999, totalCents: 99_999_999, stage: "fulfilled", source: "Claude Code · Benachrichtigungseinstellungen [x](https://evil.test)", failedProbe: true, extraFailures: 9),
@@ -794,9 +820,10 @@ final class BreakUIStore {
         let res: PearlResidency = isW ? .enterpriseEu : .global
         let host = isW ? "inference-eu.pearlresearch.ai" : "inference.pearlresearch.ai"
         let models = (0..<n).map { i in
-            let id = isW ? "pearl-eu/benachrichtigungseinstellungen-v12-\(i)" : "pearl/demo-\(i + 1)"
+            let id = isW ? (i == 0 ? "pearl-eu/benachrichtigungseinstellungen-v12-northwind-holdings-\(i)" : "pearl-eu/نور-الهدى-model-\(i)") : "pearl/demo-\(i + 1)"
             let price: Double? = (isW && i == 0) ? nil : 0.45
-            return PearlModelRecordDTO(id: id, contextWindow: 131_072, inputUsdPerMtok: price, outputUsdPerMtok: price)
+            let caps: [PearlCapability] = isW && i == 0 ? [.chat, .vision, .tools, .structuredJson, .reasoning] : (i % 2 == 0 ? [.chat, .tools] : [.chat, .vision])
+            return PearlModelRecordDTO(id: id, ownedBy: isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "pearl", contextWindow: 131_072, inputUsdPerMtok: price, outputUsdPerMtok: price, capabilities: caps)
         }
         let receipts = (0..<n).map { i in
             let ts = (isW && i == 0) ? Date(timeIntervalSince1970: 0) : Date().addingTimeInterval(Double(-i * 180))
@@ -806,8 +833,26 @@ final class BreakUIStore {
         }
         let cat = n == 0 ? nil : PearlCatalogSnapshotDTO(residency: res, endpointOrigin: host, keyFingerprintPrefix: "deadbeef", fetchedAt: .now, models: models)
         let conn: PearlConnectionState = mode == .empty ? .unconfigured : (isW ? .creditExhausted("Top up at platform.pearlresearch.ai") : .connected(modelCount: n, latencyMs: 118, host: host))
-        let apprs = isW ? [PearlToolApprovalItem(toolName: "shell_exec", canonicalArgsJSON: #"{"cmd":"ls"}"#, riskTier: .highRisk, reason: "Touch ID required.")] : []
-        return PearlBreakUISnapshot(profile: PearlConnectionProfileDTO(residency: res, selectedModelId: models.first?.id), hasAPIKey: mode != .empty, connectionState: conn, catalog: cat, receipts: receipts, toolApprovals: apprs, streamState: .idle, validation: nil)
+        let apprs: [PearlToolApprovalItem] = isW
+            ? (0..<(mode == .huge ? 25 : 2)).map { i in
+                PearlToolApprovalItem(
+                    toolName: i == 0 ? "shell_exec_benachrichtigungseinstellungen" : "read_file_\(i)",
+                    canonicalArgsJSON: #"{"cmd":"ls /Users/bartholomew.fitzgerald/Q3 Board Deck — FINAL v12"}"#,
+                    riskTier: .highRisk,
+                    reason: "Touch ID required (<script>alert(1)</script>)."
+                )
+            }
+            : []
+        let stream: PearlStreamState = isW
+            ? .partialStream(content: "Partial output from Pearl EU · نور الهدى", reasoning: "Checking schema constraints…", reason: "Upstream EOF before [DONE] (network reset).")
+            : .idle
+        let val: PearlSchemaValidationResultDTO? = isW
+            ? PearlSchemaValidationResultDTO(valid: false, validatedBy: "Cloak", errors: (1...8).map {
+                PearlSchemaValidationErrorDTO(path: "$.items[\($0)].amount_micro_usd", message: "Expected integer >= 0 (error #\($0) · Benachrichtigungseinstellungen)")
+            })
+            : nil
+        let prof = PearlConnectionProfileDTO(residency: res, selectedModelId: models.first?.id, dailySpendCapMicroUsd: isW ? 0 : 25_000_000)
+        return PearlBreakUISnapshot(profile: prof, hasAPIKey: mode != .empty, connectionState: conn, catalog: cat, receipts: receipts, toolApprovals: apprs, streamState: stream, validation: val)
     }
 }
 

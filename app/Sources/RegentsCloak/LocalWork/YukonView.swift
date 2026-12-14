@@ -92,13 +92,9 @@ struct YukonView: View {
                 YukonLine(text: "Preferred agent · \(settings.yukonRunnerConfig.agentCLI)")
                 StatusPill("Trace unknown", .attention).fixedSize()
             }
-            let picker = Picker("Yukon section", selection: $store.page) {
+            AdaptiveSegmentedPicker(title: "Yukon section", selection: $store.page) {
                 ForEach(YukonStore.Page.allCases, id: \.self) { Text($0.rawValue) }
-            }.labelsHidden().accessibilityIdentifier("cloak.yukon.sections")
-            ViewThatFits(in: .horizontal) {
-                picker.pickerStyle(.segmented).fixedSize()
-                picker.pickerStyle(.menu)
-            }
+            }.accessibilityIdentifier("cloak.yukon.sections")
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading).background(.bar).focusSection()
@@ -112,12 +108,9 @@ struct YukonView: View {
 
     private func banner(icon: String, text: String, tint: Color? = nil, button: String, action: @escaping () -> Void) -> some View {
         Section {
-            HStack(alignment: .top, spacing: 8) {
-                Label { YukonLine(text: text) } icon: { Image(systemName: icon) }
-                    .foregroundStyle(tint ?? .primary)
-                Spacer(minLength: 8)
-                Button(button, action: action).controlSize(.small).fixedSize()
-            }
+            AdaptiveSplitRow(alignment: .top) {
+                Label { YukonLine(text: text) } icon: { Image(systemName: icon) }.foregroundStyle(tint ?? .primary)
+            } trailing: { Button(button, action: action).controlSize(.small).fixedSize() }
         }
     }
 
@@ -157,7 +150,7 @@ struct YukonView: View {
                     Button(results ? "Refresh results" : "Refresh challenges") { store.refresh(results: results) }
                         .disabled(!online || missing || store.isBusy || store.isRateLimited(at: now)).fixedSize()
                     if let date {
-                        YukonLine(text: store.cacheNeedsSave ? "Fetched \(date.formatted())" : "Saved \(date.formatted())", secondary: true, digits: true)
+                        YukonLine(text: "\(store.cacheNeedsSave ? "Fetched" : "Saved") \(validTimestamp(date)?.formatted() ?? "Time unknown")", secondary: true, digits: true)
                         if !online || now.timeIntervalSince(date) > 300 { StatusPill("May be stale", .attention).fixedSize() }
                     }
                     if let until = store.retryAfter, until > now {
@@ -200,7 +193,7 @@ struct YukonView: View {
             Section {
                 Button { store.select(track) } label: {
                     VStack(alignment: .leading, spacing: 4) {
-                        YukonLine(text: track.title, headline: true)
+                        YukonLine(text: track.displayTitle, headline: true)
                         YukonLine(text: "\(track.state(at: now)) · \(track.host.rawValue) · \(track.measure)", secondary: true)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityHint("Show requirements and results").accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -231,7 +224,7 @@ struct YukonView: View {
             if let desc = track.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                 let expanded = expandedDescriptions.contains(track.id)
                 Text(verbatim: desc).lineLimit(expanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
-                if desc.count > 240 {
+                if desc.count > 240 || desc.split(separator: "\n", omittingEmptySubsequences: false).count > 4 {
                     Button(expanded ? "Show less" : "Show full description") {
                         if expanded { expandedDescriptions.remove(track.id) } else { expandedDescriptions.insert(track.id) }
                     }.controlSize(.small)
@@ -275,7 +268,7 @@ struct YukonView: View {
     @ViewBuilder private var selection: some View {
         Section {
             if let track = store.cache.selected {
-                YukonLine(text: track.title, headline: true)
+                YukonLine(text: track.displayTitle, headline: true)
                 if !store.selectedInCatalog {
                     YukonLine(text: "Track missing from the current catalog. Availability unknown.", secondary: true)
                 }
@@ -324,7 +317,7 @@ struct YukonView: View {
                 YukonInventory(current: current, previous: store.trackState.candidates.dropFirst().first, maxBytes: track.maxSubmissionBytes).id(current.date)
                 Section("Local review") {
                     if let reviewed = current.reviewedAt {
-                        YukonLine(text: "Past inventory review · \(reviewed.formatted(date: .abbreviated, time: .standard)). Inspect again to check for later edits.")
+                        YukonLine(text: "Past inventory review · \(validTimestamp(reviewed)?.formatted(date: .abbreviated, time: .standard) ?? "Time unknown"). Inspect again to check for later edits.", digits: true)
                         Button("Withdraw review") { store.withdrawReview() }.disabled(store.isBusy || store.pickingFolder)
                     } else if current.isManifestVerified && store.canInspect {
                         YukonLine(text: "Review the file list, then choose the checkout again. Only matching files can be marked reviewed.")
@@ -363,12 +356,12 @@ struct YukonView: View {
                 let saved = pinned.receipt
                 Section("Saved receipt") {
                     receiptRows(saved, showID: true)
-                    if pinned.lastSeenAt > .distantPast { YukonLine(text: "Last seen · \(pinned.lastSeenAt.formatted())", secondary: true, digits: true) }
+                    if let seen = validTimestamp(pinned.lastSeenAt) { YukonLine(text: "Last seen · \(seen.formatted())", secondary: true, digits: true) }
                     if state.history?.submissions.contains(where: { $0.id == saved.id }) == true {
                         if store.savedReceiptChanged { Text("The history shows a different version of this receipt.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                         Button("Find in history") { store.resultQuery = saved.id.uuidString }
                     } else if let missing = pinned.missingSince ?? state.resultsDate {
-                        YukonLine(text: "Missing from results dated \(missing.formatted()). Showing the last saved copy.", secondary: true)
+                        YukonLine(text: "Missing from results dated \(validTimestamp(missing)?.formatted() ?? "unknown time"). Showing the last saved copy.", secondary: true, digits: true)
                     }
                 }
             }
@@ -387,10 +380,11 @@ struct YukonView: View {
                         YukonLine(text: reason)
                     } else {
                         YukonLine(text: "Best accepted score per solver · up to ten · \(track.measure)", secondary: true)
+                        if board.leaders.isEmpty { YukonLine(text: "No ranked leaders in this snapshot.", secondary: true) }
                         ForEach(Array(board.leaders.enumerated()), id: \.element.id) { idx, row in
                             VStack(alignment: .leading, spacing: 3) {
-                                YukonLine(text: "#\(idx + 1) · \(row.solver)", headline: true)
-                                YukonLine(text: "\(row.score ?? "Unscored")\(track.labinius ? " ms" : "") · Promotion · \(row.promotionStatus ?? "Unreported")", secondary: true, digits: true)
+                                YukonLine(text: "#\(idx + 1) · \(row.displaySolver)", headline: true, digits: true)
+                                YukonLine(text: "\(row.score.map { "\($0)\(track.labinius ? " ms" : "")" } ?? "Unscored") · Promotion · \(row.promotionStatus ?? "Unreported")", secondary: true, digits: true)
                             }
                         }
                     }
@@ -399,7 +393,10 @@ struct YukonView: View {
                     TextField("Solver or receipt ID", text: $store.resultQuery).textFieldStyle(.roundedBorder)
                     let q = store.resultQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                     let rows = history.submissions.filter { $0.matches(q) }
-                    if rows.isEmpty { YukonLine(text: q.isEmpty ? "No public submissions returned." : "No match. Clear the search to see all results.") }
+                    if rows.isEmpty {
+                        YukonLine(text: q.isEmpty ? "No public submissions returned." : "No match. Clear the search to see all results.")
+                        if !q.isEmpty { Button("Clear search") { store.resultQuery = "" }.controlSize(.small) }
+                    }
                     ForEach(rows.prefix(store.limit)) { row in
                         DisclosureGroup {
                             YukonLine(text: row.id.uuidString, mono: true)
@@ -437,8 +434,8 @@ struct YukonView: View {
             YukonLine(text: "Solver and CLI version unverified. Public browsing needs no sign-in.")
             Group {
                 if let tools {
-                    YukonLine(text: "Yukon CLI · \(tools.yukonPath ?? "Not found")")
-                    YukonLine(text: "Regents CLI · \(tools.regentsPath ?? "Not found")")
+                    YukonLine(text: "Yukon CLI · \(tools.yukonPath ?? "Not found")", ltr: tools.yukonPath != nil)
+                    YukonLine(text: "Regents CLI · \(tools.regentsPath ?? "Not found")", ltr: tools.regentsPath != nil)
                     Button("Recheck paths") { toolCheckToken &+= 1 }.controlSize(.small)
                 } else {
                     YukonLine(text: "Checking CLI locations…", secondary: true)
@@ -478,18 +475,20 @@ struct YukonView: View {
             }
         }
         Section("Saved preferences") {
-            TextField("Benchmark", text: $settings.yukonRunnerConfig.benchmark)
+            TextField("Benchmark", text: $settings.yukonRunnerConfig.benchmark).environment(\.layoutDirection, .leftToRight)
+                .onChange(of: settings.yukonRunnerConfig.benchmark) { _, v in if v.count > 200 { settings.yukonRunnerConfig.benchmark = String(v.prefix(200)) } }
             Picker("Agent", selection: $settings.yukonRunnerConfig.agentCLI) { ForEach(YukonRunnerConfig.supportedAgents, id: \.self) { Text($0) } }
             Picker("MLX research lens", selection: $settings.yukonRunnerConfig.lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
             Toggle("Pause on battery or Low Power Mode", isOn: $settings.yukonRunnerConfig.pauseOnBattery)
             Toggle("Pause when the Mac runs hot", isOn: $settings.yukonRunnerConfig.pauseOnHighThermal)
             Toggle("Limit hours", isOn: $settings.yukonRunnerConfig.overnightOnly)
             if settings.yukonRunnerConfig.overnightOnly {
-                Stepper("Start hour · \(settings.yukonRunnerConfig.windowStartHour)", value: $settings.yukonRunnerConfig.windowStartHour, in: 0...23)
-                Stepper("End hour · \(settings.yukonRunnerConfig.windowEndHour)", value: $settings.yukonRunnerConfig.windowEndHour, in: 0...23)
+                Stepper("Start hour · \(String(format: "%02d:00", settings.yukonRunnerConfig.windowStartHour))", value: $settings.yukonRunnerConfig.windowStartHour, in: 0...23).monospacedDigit()
+                Stepper("End hour · \(String(format: "%02d:00", settings.yukonRunnerConfig.windowEndHour))", value: $settings.yukonRunnerConfig.windowEndHour, in: 0...23).monospacedDigit()
                 YukonLine(text: "Local time, 24-hour clock. Matching hours allow the full day.", secondary: true)
             }
-            TextField("Optional Keyfleet ID", text: $settings.yukonRunnerConfig.fleetID)
+            TextField("Optional Keyfleet ID", text: $settings.yukonRunnerConfig.fleetID).environment(\.layoutDirection, .leftToRight)
+                .onChange(of: settings.yukonRunnerConfig.fleetID) { _, v in if v.count > 128 { settings.yukonRunnerConfig.fleetID = String(v.prefix(128)) } }
             if online { externalLink("Personal fleets", url: URL(string: "https://regents.sh/keyfleet/personal")!) }
             YukonLine(text: "Scheduling, fleet sharing and publication are unavailable. Saved preferences grant no permission.", secondary: true)
         }
@@ -503,7 +502,7 @@ struct YukonView: View {
 
     @ViewBuilder private func receiptRows(_ receipt: YukonReceipt, showID: Bool) -> some View {
         if showID { YukonLine(text: receipt.id.uuidString, mono: true) }
-        YukonLine(text: "\(receipt.solver) · \(receipt.decision)", headline: !showID)
+        YukonLine(text: "\(receipt.displaySolver) · \(receipt.decision)", headline: !showID)
         YukonLine(text: "Official score · \(receipt.score ?? "Unavailable") · Promotion · \(receipt.promotionStatus ?? "Unreported")", digits: true)
     }
 
@@ -525,19 +524,17 @@ struct YukonView: View {
     }
 }
 
+private func validTimestamp(_ d: Date) -> Date? { d.timeIntervalSince1970 >= 1_577_836_800 ? d : nil }
+
 private struct YukonLine: View {
     let text: String
-    var headline = false
-    var mono = false
-    var secondary = false
-    var digits = false
-
+    var headline = false, mono = false, secondary = false, digits = false, ltr = false
+    @Environment(\.layoutDirection) private var dir
     var body: some View {
-        let base = Text(verbatim: text)
-            .font(headline ? .headline : mono ? .callout.monospaced() : .body)
-            .foregroundStyle(secondary ? .secondary : .primary)
-            .fixedSize(horizontal: false, vertical: true)
-        if digits { base.monospacedDigit() } else { base }
+        let base = Text(verbatim: text).font(headline ? .headline : mono ? .callout.monospaced() : .body)
+            .foregroundStyle(secondary ? .secondary : .primary).fixedSize(horizontal: false, vertical: true)
+        Group { if digits { base.monospacedDigit() } else { base } }
+            .environment(\.layoutDirection, (mono || ltr) ? .leftToRight : dir)
     }
 }
 
@@ -551,15 +548,15 @@ private struct YukonInventory: View {
 
     var body: some View {
         let binaryCount = current.files.filter(\.binary).count
-        Section("Local inspection · \(current.date.formatted(date: .abbreviated, time: .standard))") {
-            YukonLine(text: "\(current.folder)/ · \(current.files.count.formatted()) \(current.files.count == 1 ? "file" : "files") · \(binaryCount.formatted()) binary", digits: true)
+        Section("Local inspection · \(validTimestamp(current.date)?.formatted(date: .abbreviated, time: .standard) ?? "Time unknown")") {
+            YukonLine(text: "\(current.folder)/ · \(current.files.count.formatted()) \(current.files.count == 1 ? "file" : "files") · \(binaryCount.formatted()) binary", digits: true, ltr: true)
             YukonScopePreflightCard(current: current, previous: previous, maxBytes: maxBytes)
             YukonLine(text: "No local score. The source revision and Yukon upload contents are unverified. This inspection cannot authorize publication.", secondary: true)
             if let previous {
                 let old = Dictionary(previous.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let diffRows = current.files.filter { old[$0.id] != $0 }.map { ($0.id, "\(old[$0.id] == nil ? "Added" : "Changed") · \($0.id)") }
                     + Set(old.keys).subtracting(current.files.map(\.id)).sorted().map { ("del:\($0)", "Removed · \($0)") }
-                DisclosureGroup("Changes since \(previous.date.formatted(date: .abbreviated, time: .standard))") {
+                DisclosureGroup("Changes since \(validTimestamp(previous.date)?.formatted(date: .abbreviated, time: .standard) ?? "prior inspection")") {
                     if previous.files.first?.executable == nil {
                         YukonLine(text: "Earlier inspections omitted executable flags. Recording them counts as a change.", secondary: true)
                     }
@@ -572,9 +569,13 @@ private struct YukonInventory: View {
             }
             DisclosureGroup("File list and SHA-256") {
                 YukonLine(text: current.isManifestVerified ? "benchmark.json · \(current.manifest)" : "Manifest · Unpinned (local editablePaths pre-flight only)", mono: true)
-                TextField("Filter by path", text: $filter).onChange(of: filter) { _, _ in fileLimit = 50 }
+                TextField("Filter by path", text: $filter).environment(\.layoutDirection, .leftToRight)
+                    .onChange(of: filter) { _, v in if v.count > 256 { filter = String(v.prefix(256)) }; fileLimit = 50 }
                 let matches = current.files.filter { filter.isEmpty || $0.id.localizedCaseInsensitiveContains(filter) }
-                if matches.isEmpty { YukonLine(text: "No matching files. Clear the path filter.") }
+                if matches.isEmpty {
+                    YukonLine(text: "No matching files. Clear the path filter.")
+                    if !filter.isEmpty { Button("Clear filter") { filter = "" }.controlSize(.small) }
+                }
                 LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(matches.prefix(fileLimit)) { file in
                         VStack(alignment: .leading, spacing: 2) {

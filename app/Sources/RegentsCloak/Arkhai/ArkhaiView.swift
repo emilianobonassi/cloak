@@ -203,8 +203,8 @@ private struct ArkhaiPlanner: View {
                 let rows = value.compare(at: now)
                 Form {
                     if let notice { InlineNoticeBanner(notice.text, tone: notice.tone, onDismiss: { self.notice = nil }) }
-                    if let err = store.errorMessage { arkhaiVerbatimBanner(err, color: .red, symbol: "xmark.octagon.fill") }
-                    else if let msg = store.statusMessage { arkhaiVerbatimBanner(msg, color: .green, symbol: "checkmark.shield.fill") }
+                    if let err = store.errorMessage { InlineNoticeBanner(err, tone: .blocked, symbol: "xmark.octagon.fill", onDismiss: { store.errorMessage = nil }) }
+                    else if let msg = store.statusMessage { InlineNoticeBanner(msg, tone: .ready, symbol: "checkmark.shield.fill", onDismiss: { store.statusMessage = nil }) }
                     if showSettings { settingsSection }
                     else if storage == .corrupt { corruptSection }
                     else {
@@ -229,6 +229,7 @@ private struct ArkhaiPlanner: View {
                 onAuthenticateStepB: { Task { await store.authenticateAndApproveStepB(deal: deal) } },
                 onClose: { store.signingDeal = nil }
             )
+            .applyBreakUILayoutDirection()
         }
         .task(id: [parent.settings.effectiveSecurityProfile.rawValue, "\(parent.settings.offlineSessionEnforced)", parent.supervisor?.torSocket ?? ""]) {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -300,7 +301,7 @@ private struct ArkhaiPlanner: View {
         let isEmpty = storage == .empty
         let hasDeals = !(activeSnapshot?.deals.isEmpty ?? true) || !(activeSnapshot?.proposals.isEmpty ?? true)
         return Section("Draft & simulation storage") {
-            arkhaiVerbatimNote(parent.settings.activeProjectProfile?.name ?? "No project", font: .body.weight(.medium), color: .primary)
+            arkhaiVerbatimNote(ArkhaiDraft.cleanDisplay(parent.settings.activeProjectProfile?.name) ?? "No project", font: .body.weight(.medium), color: .primary)
             arkhaiVerbatimNote("Cloak saves requests, quotes, reviews, and the 0o600 Alkahest simulation journal on this Mac. Enter public terms only.", font: .callout)
             arkhaiVerbatimNote("No live Alkahest contract is pinned yet; live writes fail closed. Coding agents access Arkhai through PermissionCenter.", font: .callout)
             if let url = URL(string: "https://arkhai.io"), let openURL = parent.onExternalURL {

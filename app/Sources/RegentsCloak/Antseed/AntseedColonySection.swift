@@ -45,8 +45,9 @@ struct AntseedColonySection: View {
                 if !mode.localModels.contains(session.model) {
                     note("Model missing. Stop sharing, restart your model server and refresh.", warning: true)
                 }
-                if let share = session.share, worker.phase == .sharing {
-                    LabeledContent("Worker share") { Text(verbatim: "\(share)% reported by pool").monospacedDigit() }
+                if let share = session.share?.trimmingCharacters(in: .whitespacesAndNewlines), !share.isEmpty, worker.phase == .sharing {
+                    let pct = Double(share).flatMap { $0.isFinite ? min(max($0, 0), 100).formatted(.number.precision(.fractionLength(0...2))) : nil } ?? share
+                    AntseedKeyValueRow(title: "Worker share", value: "\(pct)% reported by pool").monospacedDigit()
                 }
                 if worker.phase == .retrying { note("The worker is retrying. Stop to edit the pool address.") }
             }
@@ -126,7 +127,7 @@ struct AntseedColonySection: View {
             if let issue = worker.installation {
                 if let detail = issue.detail { note(detail) }
                 AntseedCopyable(text: Antseed.colonyInstall)
-                DownloadSourceLink(url: Antseed.colonyPackage)
+                DownloadSourceLink(url: Antseed.colonyPackage).environment(\.layoutDirection, .leftToRight)
             }
         }
     }
@@ -196,8 +197,13 @@ struct AntseedColonySection: View {
                 Text("Base Sepolia").tag(ColonyPlan.Chain.test)
             }
             Stepper(value: $worker.plan.freePerHour, in: 0...10_000) {
-                LabeledContent("Free requests") {
-                    Text(worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour").monospacedDigit()
+                let value = Text(worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour").monospacedDigit()
+                ViewThatFits(in: .horizontal) {
+                    LabeledContent("Free requests") { value }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Free requests")
+                        value.font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }.accessibilityIdentifier("colony.free")
             note(worker.plan.freePerHour == 0 ? "Free requests are off — free pools need a limit > 0 to accept work. The worker takes one request at a time and resets on restart." : "The worker takes one request at a time. Limit resets on restart. Checks can still run.", warning: worker.plan.freePerHour == 0)
@@ -217,7 +223,7 @@ struct AntseedColonySection: View {
                 LabeledContent("Request starts") { Text(verbatim: counts).monospacedDigit() }
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Request starts")
-                    Text(verbatim: counts).font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    Text(verbatim: counts).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             note("The worker reports starts only. It does not report completions, token counts or GPU usage.")
@@ -228,7 +234,7 @@ struct AntseedColonySection: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(session.events) { event in
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(event.date, format: .dateTime.hour().minute().second())
+                                Text(verbatim: AntseedFormat.timestamp(event.date, seconds: true))
                                     .monospacedDigit().foregroundStyle(.secondary).fixedSize()
                                 Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)

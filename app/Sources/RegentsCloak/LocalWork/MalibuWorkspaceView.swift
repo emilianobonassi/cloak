@@ -11,12 +11,19 @@ struct MalibuWorkspaceView: View {
 
     @State private var inviteInput = ""
     @State private var inviteFeedback: String?
+    @State private var visibleModels = 20
     @State private var showScriptPreview = false
     @State private var confirmDryRunScript = false
     @State private var confirmExecuteScript = false
+    @ScaledMetric(relativeTo: .caption) private var disclosureLabelWidth: CGFloat = 124
+    @ScaledMetric(relativeTo: .caption) private var logBoxHeight: CGFloat = 160
 
     private static let msFormatter: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(0))
     private static let oneDecimalFormatter: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(1))
+    private static func shortSHA(_ hex: String) -> String {
+        let t = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count > 16 ? "\(t.prefix(8))…\(t.suffix(8))" : (t.isEmpty ? "unknown" : t)
+    }
 
     var body: some View {
         let allowed = store.canUseNetwork(settings: settings)
@@ -42,9 +49,9 @@ struct MalibuWorkspaceView: View {
                 verifiedInstallerCard(allowed: allowed)
             }
             .padding(20)
-            .frame(maxWidth: 960, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: 960, alignment: .leading).frame(maxWidth: .infinity)
         }
+        .textSelection(.enabled)
         .task(id: "\(isVisible)|\(settings.effectiveSecurityProfile.rawValue)|\(settings.offlineSessionEnforced)") {
             await store.refreshKeychainPresence()
             await store.refreshLocalHostProbe()
@@ -65,7 +72,7 @@ struct MalibuWorkspaceView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             if let script = store.stagedScript {
-                Text(verbatim: "Running --dry-run executes the inspected script (\(String(script.sha256Hex.prefix(16)))…) via verified stdin on your Mac. Review the script preview above before proceeding.")
+                Text(verbatim: "Running --dry-run executes the inspected script (\(Self.shortSHA(script.sha256Hex))) via verified stdin on your Mac. Review the script preview above before proceeding.")
             }
         }
         .confirmationDialog(
@@ -82,7 +89,7 @@ struct MalibuWorkspaceView: View {
                 let inviteNote = (script.kind == .install && store.hasInviteKey)
                     ? " Your saved Keychain invite will be passed via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroized immediately on exit."
                     : ""
-                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s under a stripped environment.\(inviteNote)")
+                Text(verbatim: "Cloak will re-verify SHA-256 \(Self.shortSHA(script.sha256Hex)) via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s under a stripped environment.\(inviteNote)")
             }
         }
     }
@@ -99,51 +106,32 @@ struct MalibuWorkspaceView: View {
                         .frame(width: 34, height: 34)
                         .background((store.hostDaemonRunning ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Malibu")
-                                .font(.title2.bold())
-                            if store.hostDaemonRunning {
-                                StatusPill("Host running", .ready)
-                            } else if let badge = AppPostureSupport.privateCloudOnly.badge(
-                                for: settings.effectiveSecurityProfile,
-                                offline: settings.offlineSessionEnforced
-                            ) {
-                                StatusPill(badge.title, badge.tone)
+                        TMFlowLayout(spacing: 6) {
+                            Text("Malibu").font(.title2.bold())
+                            if store.hostDaemonRunning { StatusPill("Host running", .ready, truncatable: false) }
+                            else if let badge = AppPostureSupport.privateCloudOnly.badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced) {
+                                StatusPill(badge.title, badge.tone, truncatable: false)
                             }
-                            if store.rateLimitGate.isLimited() {
-                                StatusPill("429 backoff (\(store.rateLimitGate.remainingSeconds())s)", .attention)
+                            if store.rateLimitGate.retryAfter != nil {
+                                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                                    if store.rateLimitGate.isLimited(at: ctx.date) {
+                                        StatusPill("429 backoff (\(store.rateLimitGate.remainingSeconds(at: ctx.date).formatted())s)", .attention, truncatable: false)
+                                    }
+                                }
                             }
                         }
                         Text("Apple Silicon MLX provider network (Work host) & OpenAI-compatible client pool (1M free tokens/day on GLM 5.3 Flash Uncensored).")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } trailing: {
                 TMFlowLayout(spacing: 8) {
-                    Button {
-                        store.refreshPublicTelemetry(settings: settings)
-                    } label: {
-                        Label(store.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .controlSize(.small)
-                    .disabled(!allowed || store.isRefreshing)
-
-                    Button {
-                        onOpenCloudSettings()
-                    } label: {
-                        Label(store.hasApiKey ? "Cloud API Ready" : "Set Up Cloud API", systemImage: "cloud")
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-
-                    Button {
-                        onExternalURL(MalibuEndpoints.hostPortalURL)
-                    } label: {
-                        Label("malibu.tech/host", systemImage: "arrow.up.right")
-                    }
-                    .controlSize(.small)
+                    Button { store.refreshPublicTelemetry(settings: settings) } label: { Label(store.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise") }
+                        .controlSize(.small).fixedSize().disabled(!allowed || store.isRefreshing)
+                    Button { onOpenCloudSettings() } label: { Label(store.hasApiKey ? "Cloud API Ready" : "Set Up Cloud API", systemImage: "cloud") }
+                        .controlSize(.small).buttonStyle(.borderedProminent).fixedSize()
+                    Button { onExternalURL(MalibuEndpoints.hostPortalURL) } label: { Label("malibu.tech/host", systemImage: "arrow.up.right").environment(\.layoutDirection, .leftToRight) }
+                        .controlSize(.small).fixedSize()
                 }
             }
         }
@@ -153,15 +141,10 @@ struct MalibuWorkspaceView: View {
 
     private var disclosuresCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Protocol & Economics Honesty", systemImage: "checkmark.shield")
-                    .font(.headline)
-                Spacer()
-                Button("Read skill.md") {
-                    onExternalURL(MalibuEndpoints.skillDocsURL)
-                }
-                .buttonStyle(.link)
-                .font(.caption)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                Label("Protocol & Economics Honesty", systemImage: "checkmark.shield").font(.headline)
+            } trailing: {
+                Button("Read skill.md") { onExternalURL(MalibuEndpoints.skillDocsURL) }.buttonStyle(.link).font(.caption).fixedSize()
             }
 
             disclosureRow(label: "Weight Hashes", value: store.disclosures.weightHashStatus, tone: .secondary)
@@ -176,15 +159,11 @@ struct MalibuWorkspaceView: View {
     }
 
     private func disclosureRow(label: String, value: String, tone: Color) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(verbatim: label)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 124, alignment: .leading)
-            Text(verbatim: value)
-                .font(.caption)
-                .foregroundStyle(tone)
-                .fixedSize(horizontal: false, vertical: true)
+        let heading = Text(verbatim: label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        let body = Text(verbatim: value).font(.caption).foregroundStyle(tone).fixedSize(horizontal: false, vertical: true)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 8) { heading.frame(width: min(disclosureLabelWidth, 180), alignment: .leading); body.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading) }
+            VStack(alignment: .leading, spacing: 2) { heading; body }
         }
     }
 
@@ -192,43 +171,42 @@ struct MalibuWorkspaceView: View {
 
     private func poolTelemetryCard(allowed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Live Network Pool (api.malibu.tech)", systemImage: "waveform.path.ecg")
-                    .font(.headline)
-                Spacer()
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                Label("Live Network Pool (api.malibu.tech)", systemImage: "waveform.path.ecg").font(.headline)
+            } trailing: {
                 if let updated = store.lastUpdated {
-                    Text(verbatim: "Updated \(updated.formatted(date: .omitted, time: .shortened))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    let sameDay = Calendar.current.isDateInToday(updated)
+                    Text(verbatim: "Updated \(updated.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened))")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 }
             }
 
             if let err = store.networkError {
-                Text(verbatim: err)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
 
             if let status = store.status {
+                let rawState = status.status.trimmingCharacters(in: .whitespacesAndNewlines), poolState = rawState.isEmpty ? "Unknown" : rawState
                 TMFlowLayout(spacing: 10) {
-                    metricChip(title: "Pool", value: status.degraded ? "\(status.status) (degraded)" : status.status)
-                    metricChip(title: "Ready Hosts", value: "\(status.pool.ready)/\(status.pool.totalProviders)")
-                    metricChip(title: "Busy", value: "\(status.pool.busy)")
-                    metricChip(title: "Degraded", value: "\(status.pool.degraded)")
+                    metricChip(title: "Pool", value: status.degraded ? "\(poolState) (degraded)" : poolState)
+                    metricChip(title: "Ready Hosts", value: "\(status.pool.ready.formatted())/\(status.pool.totalProviders.formatted())")
+                    metricChip(title: "Busy", value: status.pool.busy.formatted())
+                    metricChip(title: "Degraded", value: status.pool.degraded.formatted())
                 }
 
-                if !status.models.isEmpty {
+                if status.models.isEmpty {
+                    Text("No models reported in this pool snapshot.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(status.models) { model in
+                        ForEach(status.models.prefix(visibleModels)) { model in
                             modelTelemetryRow(model: model, stats: store.statsByModel[model.id])
                         }
+                        PagedListFooter(total: status.models.count, visible: $visibleModels, step: 20, noun: "models")
                     }
                 }
             } else if allowed {
                 Text(store.isRefreshing ? "Loading live pool capacity from api.malibu.tech…" : "Press Refresh to inspect live Malibu pool capacity and 24h latency stats.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
@@ -249,35 +227,24 @@ struct MalibuWorkspaceView: View {
     }
 
     private func modelTelemetryRow(model: MalibuStatusModel, stats: MalibuModelStatRow?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(verbatim: model.id)
-                    .font(.callout.monospaced().weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                StatusPill(
-                    model.available ? "\(model.slotsFree)/\(model.totalSlots) slots free" : "Unavailable",
-                    model.available ? .ready : .attention
-                )
+        let rawID = model.id.trimmingCharacters(in: .whitespacesAndNewlines), displayID = rawID.isEmpty ? "Unknown model" : rawID
+        let total = max(0, model.totalSlots), free = min(max(0, model.slotsFree), total)
+        let ready = max(0, model.readyProviderCount), providers = max(0, model.providerCount)
+        return VStack(alignment: .leading, spacing: 4) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                Text(verbatim: displayID).font(.callout.monospaced().weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    .frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight).help(displayID)
+            } trailing: {
+                StatusPill(model.available ? "\(free.formatted())/\(total.formatted()) \(total == 1 ? "slot" : "slots") free" : "Unavailable", model.available ? .ready : .attention, truncatable: false)
             }
-            HStack(spacing: 12) {
-                Text(verbatim: "Hosts: \(model.readyProviderCount)/\(model.providerCount)")
-                if let ctx = model.maxContextTokens {
-                    Text(verbatim: "Ctx: \(ctx.formatted())")
-                }
-                if let ttft = stats?.ttftP50Ms {
-                    Text(verbatim: "TTFT p50: \(ttft.formatted(Self.msFormatter)) ms")
-                }
-                if let tok = stats?.decodeTokPerSP50 {
-                    Text(verbatim: "\(tok.formatted(Self.oneDecimalFormatter)) tok/s")
-                }
-                if let up = stats?.uptime24hPct {
-                    Text(verbatim: "24h uptime: \(up.formatted(Self.oneDecimalFormatter))%")
-                }
+            TMFlowLayout(spacing: 12, lineSpacing: 4) {
+                Text(verbatim: "Hosts: \(ready.formatted())/\(providers.formatted())")
+                if let ctx = model.maxContextTokens, ctx > 0 { Text(verbatim: "Ctx: \(ctx.formatted())") }
+                if let ttft = stats?.ttftP50Ms, ttft.isFinite, ttft >= 0 { Text(verbatim: "TTFT p50: \(ttft.formatted(Self.msFormatter)) ms") }
+                if let tok = stats?.decodeTokPerSP50, tok.isFinite, tok >= 0 { Text(verbatim: "\(tok.formatted(Self.oneDecimalFormatter)) tok/s") }
+                if let up = stats?.uptime24hPct, up.isFinite { Text(verbatim: "24h uptime: \(min(max(up, 0), 100).formatted(Self.oneDecimalFormatter))%") }
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(10)
         .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -287,14 +254,12 @@ struct MalibuWorkspaceView: View {
 
     private func hostWorkbenchCard(allowed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Apple Silicon Provider Host", systemImage: "desktopcomputer")
-                    .font(.headline)
-                Spacer()
-                if let version = store.cliVersion {
-                    Text(verbatim: version)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                Label("Apple Silicon Provider Host", systemImage: "desktopcomputer").font(.headline)
+            } trailing: {
+                if let version = store.cliVersion?.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+                    Text(verbatim: version).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(version)
                 }
             }
 
@@ -318,38 +283,30 @@ struct MalibuWorkspaceView: View {
                 Text("Provider Invite Key (macOS Keychain Only)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
                     SecureField("Paste malibu.tech/j#/MAL1-… or MAL1-… key", text: $inviteInput)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Save to Keychain") {
-                        let raw = inviteInput
-                        inviteInput = ""
-                        Task {
-                            switch await store.saveInviteKey(raw) {
-                            case .success:
-                                inviteFeedback = "Invite saved to macOS Keychain (never logged or echoed)."
-                            case .failure(let err):
-                                inviteFeedback = err.localizedDescription
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if store.hasInviteKey {
-                        Button("Remove", role: .destructive) {
+                        .textFieldStyle(.roundedBorder).frame(minWidth: 160).environment(\.layoutDirection, .leftToRight)
+                } trailing: {
+                    TMFlowLayout(spacing: 8) {
+                        Button("Save to Keychain") {
+                            let raw = inviteInput; inviteInput = ""
                             Task {
-                                await store.removeInviteKey()
-                                inviteFeedback = "Removed invite key from macOS Keychain."
+                                switch await store.saveInviteKey(raw) {
+                                case .success: inviteFeedback = "Invite saved to macOS Keychain (never logged or echoed)."
+                                case .failure(let err): inviteFeedback = err.localizedDescription
+                                }
                             }
                         }
-                        .controlSize(.small)
+                        .controlSize(.small).fixedSize().disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if store.hasInviteKey {
+                            Button("Remove", role: .destructive) {
+                                Task { await store.removeInviteKey(); inviteFeedback = "Removed invite key from macOS Keychain." }
+                            }.controlSize(.small).fixedSize()
+                        }
                     }
                 }
                 if let inviteFeedback {
-                    Text(verbatim: inviteFeedback)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(verbatim: inviteFeedback).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else if store.hasInviteKey {
                     Text("Saved in macOS Keychain. When you run the verified installer below, Cloak hands it off via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroizes it immediately on exit.")
                         .font(.caption)
@@ -384,13 +341,10 @@ struct MalibuWorkspaceView: View {
                             Spacer()
                         }
                         ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: store.lastCLIOutput)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim: store.lastCLIOutput).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 160)
-                        .padding(8)
+                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
+                        .frame(maxHeight: min(logBoxHeight, 320)).padding(8)
                         .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
@@ -435,11 +389,9 @@ struct MalibuWorkspaceView: View {
 
             if let classification = store.lastInstallClassification {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        StatusPill("exit \(classification.exitCode) · \(classification.category)", .attention)
-                        if classification.retryable {
-                            StatusPill("Retryable", .ready)
-                        }
+                    TMFlowLayout(spacing: 6) {
+                        StatusPill("exit \(classification.exitCode) · \(classification.category.replacingOccurrences(of: "_", with: " ").capitalized)", .attention)
+                        if classification.retryable { StatusPill("Retryable", .ready) }
                     }
                     Text(verbatim: classification.userMessage)
                         .font(.caption.weight(.medium))
@@ -462,49 +414,40 @@ struct MalibuWorkspaceView: View {
 
             if let script = store.stagedScript {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(verbatim: script.kind.title)
-                            .font(.callout.weight(.semibold))
-                        StatusPill(script.syntaxCheckPassed ? "bash -n passed" : "bash -n failed", script.syntaxCheckPassed ? .ready : .attention)
-                        Spacer()
-                        Text(verbatim: "\(script.byteCount.formatted()) bytes")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    let bytes = max(0, script.byteCount), sha = script.sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines)
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
+                        TMFlowLayout(spacing: 6) {
+                            Text(verbatim: script.kind.title).font(.callout.weight(.semibold))
+                            StatusPill(script.syntaxCheckPassed ? "bash -n passed" : "bash -n failed", script.syntaxCheckPassed ? .ready : .attention, truncatable: false)
+                        }
+                    } trailing: {
+                        Text(verbatim: bytes == 1 ? "1 byte" : "\(bytes.formatted()) bytes").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }
-                    Text(verbatim: "SHA-256: \(script.sha256Hex)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        Text(verbatim: "SHA-256: \(sha.isEmpty ? "Unknown" : sha)").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight).help(sha)
+                        if !sha.isEmpty { CopyButton("Copy SHA-256", text: sha) }
+                    }
 
                     if let dryRun = script.dryRunOutput {
-                        Text("Dry-Run Output:")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        Text("Dry-Run Output:").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: dryRun)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim: dryRun).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 120)
-                        .padding(8)
+                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
+                        .frame(maxHeight: min(logBoxHeight * 0.85, 280)).padding(8)
                         .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else {
                         Text("Script has NOT been executed yet (bash -n is parse-only). Review the preview and SHA-256, then optionally approve --dry-run or full execution.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
 
                     DisclosureGroup("Inspect Script Preview (first 40 lines)", isExpanded: $showScriptPreview) {
                         ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: script.previewLines)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim: script.previewLines).font(.system(.caption2, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 150)
-                        .padding(8)
+                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
+                        .frame(maxHeight: min(logBoxHeight, 320)).padding(8)
                         .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .font(.caption)

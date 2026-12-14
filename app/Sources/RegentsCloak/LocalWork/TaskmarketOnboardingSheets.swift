@@ -5,10 +5,10 @@ import SwiftUI
 
 /// In-app combined Taskmarket Terms of Service document (all 4 SHA-256 verified policies in one reader, with offline cache + upgrade notice).
 struct CombinedLegalTosView: View {
-    private enum LegalLineKind { case divider, h1(String), h2(String), h3(String), body(AttributedString) }
+    private enum LegalLineKind { case divider, h1(String), h2(String), h3(String), code(String), body(AttributedString) }
     private struct ParsedLegalLine: Identifiable { let id: Int; let kind: LegalLineKind }
 
-    @Bindable var store: TaskmarketStore; var showAcceptControls = true
+    @Bindable var store: TaskmarketStore; var showAcceptControls = true; var onExternalURL: ((URL) -> Void)? = nil
     @State private var selectedSectionKey = "__all__"
     @State private var parsedLines: [ParsedLegalLine] = []
     @State private var linesLimit = 200
@@ -25,33 +25,34 @@ struct CombinedLegalTosView: View {
 
     var body: some View {
         let st = store.legalStatus, doc = store.combinedLegalDoc, isDraft = (doc?.isDraftNotRequired == true) || (st?.isDraftNotRequired == true)
-        let version = doc?.bundleVersion ?? st?.currentBundleVersion ?? "2026-10-draft-5", digest = doc?.bundleDigest ?? st?.currentBundleDigest ?? "—"
+        let version = TaskmarketHelpers.nonEmpty(doc?.bundleVersion) ?? TaskmarketHelpers.nonEmpty(st?.currentBundleVersion)
+        let digest = TaskmarketHelpers.nonEmpty(doc?.bundleDigest) ?? TaskmarketHelpers.nonEmpty(st?.currentBundleDigest) ?? "—"
         let sections = doc?.sections ?? [], allVerified = !sections.isEmpty && sections.allSatisfy(\.sha256Verified)
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
+            AdaptiveSplitRow(alignment: .top, trailingWrap: .trailing) {
                 TMFlowLayout(spacing: 6) {
-                    Text(verbatim: "Version \(version)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(version)
+                    if let version { Text(verbatim: "Version \(version)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(version) }
                     if isDraft { StatusPill("Draft · Counsel Review", .off) }
                     else if st?.accepted == true { StatusPill("Accepted", .ready) }
                     else { StatusPill("Signature Required", .attention) }
                     if allVerified { StatusPill("SHA-256 Verified", .ready, symbol: "checkmark.shield") }
                     if doc?.fromCache == true { StatusPill("Offline Cache", .off) }
                 }
-                Spacer(minLength: 8)
+            } trailing: {
                 if store.loadingLegalDoc { ProgressView().controlSize(.small).fixedSize() }
                 else { Button("Refresh") { Task { await store.loadLegalStatus(); await store.loadCombinedLegalDocument() } }.controlSize(.small).disabled(store.isBusy).fixedSize() }
             }
             if doc?.versionChangedSinceCache == true || doc?.enforcementActivatedSinceCache == true || st?.versionChanged == true || st?.enforcementActivated == true {
-                Label { Text(verbatim: "Taskmarket updated its legal bundle to \(version)\(doc?.enforcementEnabled == true || st?.isEnforcementEnabled == true ? " and activated signing enforcement" : ""). Review the updated terms below.") } icon: { Image(systemName: "bell.badge.fill") }
+                Label { Text(verbatim: "Taskmarket updated its legal bundle to \(version ?? "—")\(doc?.enforcementEnabled == true || st?.isEnforcementEnabled == true ? " and activated signing enforcement" : ""). Review the updated terms below.") } icon: { Image(systemName: "bell.badge.fill") }
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if isDraft {
-                Label { Text(verbatim: "Preview Draft — Taskmarket is finalizing counsel review on \(version). Signing is not required yet and activates automatically once published.") } icon: { Image(systemName: "info.circle.fill") }
+                Label { Text(verbatim: "Preview Draft — Taskmarket is finalizing counsel review on \(version ?? "—"). Signing is not required yet and activates automatically once published.") } icon: { Image(systemName: "info.circle.fill") }
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if !sections.isEmpty {
                 let picker = Picker("Policy Section", selection: $selectedSectionKey) {
-                    Text("All (\(TaskmarketHelpers.formatCount(sections.count)))").tag("__all__")
+                    Text("All (\(TaskmarketHelpers.formatCount(sections.count)))").monospacedDigit().tag("__all__")
                     ForEach(sections) { Text(shortTitle($0.title)).tag($0.key) }
                 }
                 let menuPicker = HStack(spacing: 8) {
@@ -71,16 +72,17 @@ struct CombinedLegalTosView: View {
             if store.loadingLegalDoc && doc == nil {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Fetching & SHA-256 verifying all 4 legal documents over Tor…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Fetching & SHA-256 verifying legal documents…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.frame(maxWidth: .infinity, minHeight: 160)
             } else if let doc, !doc.combinedMarkdown.isEmpty {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(parsedLines.prefix(linesLimit)) { item in
                         switch item.kind {
                         case .divider: Divider().padding(.vertical, 4)
-                        case .h1(let s): Text(s).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
-                        case .h2(let s): Text(s).font(.headline).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-                        case .h3(let s): Text(s).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                        case .h1(let s): Text(verbatim: s).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
+                        case .h2(let s): Text(verbatim: s).font(.headline).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+                        case .h3(let s): Text(verbatim: s).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                        case .code(let s): Text(verbatim: s).font(.caption.monospaced()).foregroundStyle(.secondary).environment(\.layoutDirection, .leftToRight).fixedSize(horizontal: false, vertical: true)
                         case .body(let attr): Text(attr).font(.callout).foregroundStyle(.primary.opacity(0.90)).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -90,6 +92,10 @@ struct CombinedLegalTosView: View {
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 .textSelection(.enabled)
+                .environment(\.openURL, OpenURLAction { url in
+                    if let onExternalURL, let safe = TaskmarketHelpers.safeHttpsURL(url.absoluteString) { onExternalURL(safe) }
+                    return .handled
+                })
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Combined Terms of Service unavailable while offline (no cached SHA-256 bundle yet).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -98,7 +104,7 @@ struct CombinedLegalTosView: View {
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Text(verbatim: "Bundle digest: \(digest)").font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(digest)
+            Text(verbatim: "Bundle digest: \(digest)").font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(digest)
             if showAcceptControls && !isDraft {
                 Toggle(isOn: $store.legalHumanConfirmed) {
                     Text(doc?.acceptanceStatement ?? st?.acceptanceStatement ?? "I have read and agree to the combined Taskmarket Terms of Service, Acceptable Use Policy, Risk Disclosure, and Privacy Policy.")
@@ -112,19 +118,26 @@ struct CombinedLegalTosView: View {
 
     private func rebuildParsedLines() {
         linesLimit = 200
+        if selectedSectionKey != "__all__", !(store.combinedLegalDoc?.sections.contains(where: { $0.key == selectedSectionKey }) ?? false) {
+            selectedSectionKey = "__all__"
+        }
         let raw = activeMarkdown
         guard !raw.isEmpty else { parsedLines = []; return }
-        var out: [ParsedLegalLine] = []
+        var out: [ParsedLegalLine] = [], inFence = false
         let lines = raw.components(separatedBy: .newlines)
         out.reserveCapacity(lines.count)
         for (idx, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("```") { inFence.toggle(); continue }
+            if inFence { out.append(.init(id: idx, kind: .code(line))); continue }
             if t == "---" { out.append(.init(id: idx, kind: .divider)) }
             else if t.hasPrefix("# ") { out.append(.init(id: idx, kind: .h1(String(t.dropFirst(2))))) }
             else if t.hasPrefix("## ") { out.append(.init(id: idx, kind: .h2(String(t.dropFirst(3))))) }
             else if t.hasPrefix("### ") { out.append(.init(id: idx, kind: .h3(String(t.dropFirst(4))))) }
+            else if t.hasPrefix("#### ") { out.append(.init(id: idx, kind: .h3(String(t.dropFirst(5))))) }
             else if !t.isEmpty {
-                let attr = (try? AttributedString(markdown: t, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(t)
+                let cleaned = (t.hasPrefix("- ") || t.hasPrefix("* ")) ? "• " + t.dropFirst(2) : t
+                let attr = (try? AttributedString(markdown: cleaned, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(cleaned)
                 out.append(.init(id: idx, kind: .body(attr)))
             }
         }
@@ -136,8 +149,9 @@ struct CombinedLegalTosView: View {
 
 /// Single-modal First-Time Taskmarket Setup Tour: Welcome & Work↔Cloud↔Private flow → Base Wallet → Network & Enable → Combined Legal ToS.
 struct TaskmarketTourSheet: View {
-    @Bindable var store: TaskmarketStore; @State private var step = 0; @State private var showKeyImport = false
+    @Bindable var store: TaskmarketStore; var onExternalURL: ((URL) -> Void)? = nil; @State private var step = 0; @State private var showKeyImport = false
     @ScaledMetric(relativeTo: .caption2) private var stepBadgeSize: CGFloat = 18
+    @ScaledMetric(relativeTo: .title3) private var tourIconWidth: CGFloat = 24
     private let stepTitles = ["Welcome", "Base Wallet", "Network", "Legal Terms"]
     private var tourBusyOrDirty: Bool { store.isBusy || !store.importKeyHex.isEmpty }
 
@@ -155,7 +169,7 @@ struct TaskmarketTourSheet: View {
                                 Text("\(idx + 1)").font(.caption2.weight(.bold).monospacedDigit()).frame(width: stepBadgeSize, height: stepBadgeSize)
                                     .background(idx <= step ? Color.accentColor : Color.primary.opacity(0.12), in: Circle())
                                     .foregroundStyle(idx <= step ? Color.white : Color.secondary)
-                                Text(stepTitles[idx]).font(.caption.weight(idx == step ? .semibold : .regular)).foregroundStyle(idx == step ? .primary : .secondary).lineLimit(1)
+                                Text(stepTitles[idx]).font(.caption.weight(idx == step ? .semibold : .regular)).foregroundStyle(idx == step ? .primary : .secondary).lineLimit(1).help(stepTitles[idx])
                             }.padding(.horizontal, 8).padding(.vertical, 4).background(idx == step ? Color.accentColor.opacity(0.10) : Color.clear, in: Capsule())
                         }.buttonStyle(.plain)
                     }
@@ -172,7 +186,7 @@ struct TaskmarketTourSheet: View {
                             if !isDraftOrAccepted && !store.vaultWalletSealed {
                                 InlineNoticeBanner("Create or select a Base wallet in Step 2 before signing legal terms.", tone: .attention)
                             }
-                            CombinedLegalTosView(store: store, showAcceptControls: true)
+                            CombinedLegalTosView(store: store, showAcceptControls: true, onExternalURL: onExternalURL)
                         }
                     }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -222,17 +236,19 @@ struct TaskmarketTourSheet: View {
     private var walletStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let addr = store.walletAddr, store.vaultWalletSealed {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Base Wallet Ready").font(.subheadline.weight(.semibold))
-                        HStack(spacing: 4) {
-                            Text(addr).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(addr)
-                            CopyButton(side: 20, text: addr)
-                        }
+                AdaptiveSplitRow(alignment: .top, trailingWrap: .trailing) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Base Wallet Ready").font(.subheadline.weight(.semibold))
+                            HStack(spacing: 4) {
+                                Text(verbatim: addr).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(addr)
+                                CopyButton(side: 20, text: addr)
+                            }
+                        }.frame(minWidth: 0, alignment: .leading)
                     }
-                    Spacer(minLength: 8)
-                    StatusPill(store.snap?.walletStatus?.secretBacking ?? "Keychain", .ready).fixedSize()
+                } trailing: {
+                    StatusPill(store.snap?.walletStatus?.secretBacking ?? "Keychain", .ready)
                 }.padding(12).background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
                 Text("Choose a Base wallet for Taskmarket").font(.headline).fixedSize(horizontal: false, vertical: true)
@@ -248,12 +264,12 @@ struct TaskmarketTourSheet: View {
                     Text("Privacy note: sharing a Cloud wallet links Taskmarket payouts and Cloud top-ups on-chain. Create a dedicated wallet to keep them separate.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ForEach(store.existingCloakBaseWallets) { cand in
                         let isActive = store.walletAddr?.caseInsensitiveCompare(cand.address) == .orderedSame
-                        HStack(spacing: 8) {
+                        AdaptiveSplitRow(trailingWrap: .trailing) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(cand.label).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(cand.label)
-                                Text(cand.address).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(cand.address)
-                            }
-                            Spacer(minLength: 8)
+                                Text(verbatim: cand.label).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(cand.label)
+                                Text(verbatim: cand.address).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(cand.address)
+                            }.frame(minWidth: 0, alignment: .leading)
+                        } trailing: {
                             if isActive { StatusPill("Selected", .ready).fixedSize() }
                             else { Button("Use This Wallet") { Task { await store.reuseExistingCloakBaseWallet(cand) } }.controlSize(.small).disabled(store.isBusy).fixedSize() }
                         }.padding(10).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -264,9 +280,10 @@ struct TaskmarketTourSheet: View {
                 HStack(alignment: .top, spacing: 8) { Image(systemName: "lock.shield").foregroundStyle(.secondary).padding(.top, 1); Text("Private Funds detected (\(ShieldedWalletAddress.short(pub))). Cloak keeps your public Taskmarket identity separate from your Private seed, and guides you through a 2-step deposit (public staging transfer → shield into pool).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }.padding(10).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if showKeyImport {
-                HStack(spacing: 8) {
-                    SecureField("Base private key", text: $store.importKeyHex, prompt: Text("0x… 64-hex private key")).labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder)
-                    Button("Import & Seal") { Task { await store.importDedicatedWallet() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.importKeyHex.trimmingCharacters(in: .whitespaces).isEmpty || store.isBusy).fixedSize()
+                AdaptiveSplitRow(leadingMinWidth: 160, trailingWrap: .trailing) {
+                    SecureField("Base private key", text: $store.importKeyHex, prompt: Text("0x… 64-hex private key")).labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder).environment(\.layoutDirection, .leftToRight)
+                } trailing: {
+                    Button("Import & Seal") { Task { await store.importDedicatedWallet() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(TaskmarketHelpers.nonEmpty(store.importKeyHex) == nil || store.isBusy).fixedSize()
                 }
             }
         }
@@ -275,10 +292,10 @@ struct TaskmarketTourSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Network & Activation").font(.headline)
             if store.settings.effectiveSecurityProfile != .privateCloud {
-                HStack(alignment: .top, spacing: 10) {
+                AdaptiveSplitRow(alignment: .top, spacing: 10, trailingWrap: .trailing) {
                     Label("Taskmarket requires All modes in Settings → General (currently \(store.settings.effectiveSecurityProfile.title)).", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
+                } trailing: {
                     Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
                 }.padding(10).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
@@ -289,7 +306,7 @@ struct TaskmarketTourSheet: View {
     }
     private func tourCard(_ symbol: String, _ tint: Color, _ title: String, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: symbol).font(.title3).foregroundStyle(tint).frame(width: 24).padding(.top, 1)
+            Image(systemName: symbol).font(.title3).foregroundStyle(tint).frame(width: tourIconWidth).padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                 Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

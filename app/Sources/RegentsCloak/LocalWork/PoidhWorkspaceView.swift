@@ -44,7 +44,13 @@ struct PoidhBrowser: View {
     let openChat: (PoidhID, String?) -> Void
     @State private var withdrawalAddress = ""
     @State private var withdrawalNetwork: PoidhID.Network = .base
+    @State private var visibleLimit = 50
+    @State private var compactCompareIndex = 0
+    @State private var noteLimits: [PoidhID: Int] = [:]
+    @State private var expandedBodies: Set<String> = []
     private var busy: Bool { store.request != nil }
+    private var validWithdrawalAddress: Bool { withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /0x[0-9A-Fa-f]{40}/) != nil }
+    private func validDate(_ d: Date) -> Date? { d.timeIntervalSince1970 >= 1_577_836_800 ? d : nil }
 
     private func scheduleDates(review: [PoidhBounty]) -> [Date] {
         let now = Date.now
@@ -71,13 +77,10 @@ struct PoidhBrowser: View {
                     if review.isEmpty {
                         discovery(compact: compact, now: tick.date)
                     } else if compact && review.count == 2 {
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 0) {
-                                ForEach(review) { bounty in
-                                    inspector(bounty, now: tick.date).containerRelativeFrame(.horizontal)
-                                }
-                            }
-                        }.scrollTargetBehavior(.paging)
+                        Picker("Compare bounty", selection: $compactCompareIndex) {
+                            Text("Pinned").tag(0); Text("Focused").tag(1)
+                        }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.vertical, 8)
+                        inspector(review[min(compactCompareIndex, 1)], now: tick.date)
                     } else {
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(review) { bounty in
@@ -90,27 +93,33 @@ struct PoidhBrowser: View {
             }
         }
         .buttonStyle(.cloakPush)
+        .onChange(of: store.query) { _, _ in visibleLimit = 50 }
+        .onChange(of: store.network) { _, _ in visibleLimit = 50 }
+        .onChange(of: store.focus) { _, _ in compactCompareIndex = 0 }
     }
 
     private func header(_ review: [PoidhBounty], compact: Bool, now: Date) -> some View {
         let count = review.count
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                if count > 0 {
-                    Button { store.focus = nil; store.failure = nil } label: { Label("Back", systemImage: "chevron.left") }
-                        .keyboardShortcut(.escape, modifiers: [])
-                        .disabled(busy)
+            AdaptiveSplitRow(spacing: 10) {
+                HStack(spacing: 10) {
+                    if count > 0 {
+                        Button { store.focus = nil; store.failure = nil } label: { Label("Back", systemImage: "chevron.backward") }
+                            .keyboardShortcut(.escape, modifiers: []).disabled(busy).fixedSize()
+                    }
+                    Text(count == 2 ? "Compare requirements" : count == 0 ? "Proof bounties" : "Proof requirements")
+                        .font(.headline).accessibilityAddTraits(.isHeader)
+                    if !compact { provenance(now: now, review: review) }
                 }
-                Text(count == 2 ? "Compare requirements" : count == 0 ? "Proof bounties" : "Proof requirements")
-                    .font(.headline).accessibilityAddTraits(.isHeader)
-                if !compact { provenance(now: now, review: review) }
-                Spacer()
-                if busy {
-                    ProgressView().controlSize(.small)
-                    Button("Cancel") { store.cancel() }
-                } else if count == 0 && networkNotice == nil && !store.isLink {
-                    Button(store.page == nil ? "Load bounties" : "Refresh list") { store.start(.recent) }
-                        .accessibilityIdentifier("cloak.poidh.load")
+            } trailing: {
+                HStack(spacing: 8) {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel") { store.cancel() }.fixedSize()
+                    } else if count == 0 && networkNotice == nil && !store.isLink {
+                        Button(store.page == nil ? "Load bounties" : "Refresh list") { store.start(.recent) }
+                            .fixedSize().accessibilityIdentifier("cloak.poidh.load")
+                    }
                 }
             }
             if compact { provenance(now: now, review: review) }
@@ -120,23 +129,23 @@ struct PoidhBrowser: View {
                 WorkBlockedBanner(offline: offline, disallowed: disallowed, message: reason, compact: compact)
             } else if let read = store.request {
                 Text(verbatim: "Reading \(read.url.absoluteString)…").textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
             } else if let failure = store.failure {
-                rowLayout(compact) {
+                AdaptiveSplitRow(alignment: .top) {
                     Label("\(failure.read.label) · \(failure.reason.rawValue)", systemImage: "exclamationmark.triangle")
-                    HStack {
-                        if failure.reason != .oversized {
-                            Button("Retry") { store.start(failure.read) }
-                        }
-                        Button("Dismiss") { store.failure = nil }
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    HStack(spacing: 6) {
+                        if failure.reason != .oversized { Button("Retry") { store.start(failure.read) }.fixedSize() }
+                        Button("Dismiss") { store.failure = nil }.fixedSize()
                     }.controlSize(.small)
                 }
             } else {
                 Text(count == 0
                      ? "Load up to 100 listings from poidh.xyz. Search and comparison stay on this Mac."
                      : "Loading details shares the ID with poidh.xyz. Briefs open in a fresh isolated local Chat draft. Nothing is sent automatically.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if compact && count == 2 { Text("Scroll sideways to compare.").font(.caption) }
         }
         .font(.callout).padding(.horizontal, 16).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading).background(.bar)
@@ -150,7 +159,8 @@ struct PoidhBrowser: View {
             StatusPill("Indexed", .working, symbol: "list.bullet").fixedSize()
             connection.statusPill.fixedSize()
             if let page = store.page, networkNotice != nil || store.failure != nil || now.timeIntervalSince(page.received) >= 600 {
-                StatusPill("Last known · \(page.received.formatted(date: .omitted, time: .shortened))", .attention).fixedSize()
+                let stamp = validDate(page.received).map { "Last known · \($0.formatted(date: .omitted, time: .shortened))" } ?? "Last known"
+                StatusPill(stamp, .attention).fixedSize()
             }
             if allVerified {
                 StatusPill("Chain-verified", .ready, symbol: "checkmark.shield").fixedSize()
@@ -162,67 +172,58 @@ struct PoidhBrowser: View {
         }
     }
 
-    private func rowLayout<Content: View>(_ compact: Bool, @ViewBuilder content: () -> Content) -> some View {
-        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-        return layout { content() }
-    }
-
     @ViewBuilder private func pinSummary(compact: Bool) -> some View {
         if let pin = store.pinned {
-            Text(verbatim: pin.title)
-                .font(compact ? .callout : .body)
-                .lineLimit(compact ? 2 : 1)
-                .help(pin.title)
+            Text(verbatim: pin.displayTitle).font(compact ? .callout : .body)
+                .lineLimit(compact ? 2 : 1).help(pin.displayTitle)
         } else {
-            Text("Reload the list to compare.")
-                .font(compact ? .callout : .body)
-                .foregroundStyle(.secondary)
+            Text("Reload the list to compare.").font(compact ? .callout : .body).foregroundStyle(.secondary)
         }
     }
 
     private func discovery(compact: Bool, now: Date) -> some View {
         VStack(spacing: 0) {
-            rowLayout(compact) {
+            AdaptiveSplitRow(minSpacer: nil) {
                 TextField(compact ? "Search or paste a POIDH link" : "Search loaded titles and requirements or paste a POIDH link", text: $store.query)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("cloak.poidh.search")
-                if !store.search.isEmpty {
-                    Button("Clear") { store.query = ""; store.failure = nil }
-                }
-                if store.isLink {
-                    if case .success(let id) = store.lookup, networkNotice == nil {
-                        Button("Look up \(id.label)") { store.start(.detail(id)) }.buttonStyle(.cloakProminent)
+            } trailing: {
+                HStack(spacing: 8) {
+                    if !store.search.isEmpty { Button("Clear") { store.query = ""; store.failure = nil }.fixedSize() }
+                    if store.isLink {
+                        if case .success(let id) = store.lookup, networkNotice == nil {
+                            Button("Look up \(id.label)") { store.start(.detail(id)) }.buttonStyle(.cloakProminent).fixedSize()
+                        }
+                    } else {
+                        Picker("Network", selection: $store.network) {
+                            Text("All networks").tag(PoidhID.Network?.none)
+                            ForEach(PoidhID.Network.allCases) { network in Text(network.name).tag(Optional(network)) }
+                        }.labelsHidden().fixedSize()
                     }
-                } else {
-                    Picker("Network", selection: $store.network) {
-                        Text("All networks").tag(PoidhID.Network?.none)
-                        ForEach(PoidhID.Network.allCases) { network in Text(network.name).tag(Optional(network)) }
-                    }.labelsHidden().fixedSize()
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .disabled(busy || (networkNotice != nil && store.page == nil))
             if let id = store.pin {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Label(id.label, systemImage: "pin.fill").fontWeight(.medium).fixedSize()
-                        if !compact { pinSummary(compact: false) }
-                        Spacer(minLength: 8)
-                        Button("Unpin") { store.pin = nil }.disabled(busy).fixedSize()
-                    }
+                    AdaptiveSplitRow(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Label(id.label, systemImage: "pin.fill").fontWeight(.medium).monospacedDigit().lineLimit(1)
+                            if !compact { pinSummary(compact: false) }
+                        }
+                    } trailing: { Button("Unpin") { store.pin = nil }.disabled(busy).fixedSize() }
                     if compact { pinSummary(compact: true) }
                     if store.pinHiddenByFilter {
                         Text("\(id.label) is outside the current filters and stays pinned for comparison.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 8)
             } else if let id = store.removedPin {
-                rowLayout(compact) {
+                AdaptiveSplitRow(alignment: .top) {
                     Text(verbatim: "\(id.label) was unpinned because it’s missing from these open results. To check its status, look up \(id.url.absoluteString)")
-                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                    if networkNotice == nil {
-                        Button("Look up \(id.label)") { store.start(.detail(id)) }.controlSize(.small).disabled(busy).fixedSize()
-                    }
+                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    if networkNotice == nil { Button("Look up \(id.label)") { store.start(.detail(id)) }.controlSize(.small).disabled(busy).fixedSize() }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 8)
             }
@@ -233,13 +234,14 @@ struct PoidhBrowser: View {
                 let results = store.results
                 Form {
                     if !page.exclusions.isEmpty {
-                        Label("Skipped \(page.exclusions)", systemImage: "info.circle").foregroundStyle(.secondary)
+                        Label("Skipped \(page.exclusions)", systemImage: "info.circle")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     if results.isEmpty {
                         if page.rows.isEmpty {
-                            Text("No v3 bounties to show. Refresh later or paste a POIDH link.")
+                            Text("No v3 bounties to show. Refresh later or paste a POIDH link.").fixedSize(horizontal: false, vertical: true)
                         } else {
-                            Text("No matches in these listings. Try another term or network.")
+                            Text("No matches in these listings. Try another term or network.").fixedSize(horizontal: false, vertical: true)
                             Button("Clear filters") { store.query = ""; store.network = nil }.disabled(busy)
                         }
                     } else {
@@ -247,7 +249,8 @@ struct PoidhBrowser: View {
                             ? (page.rows.count == 1 ? "1 listing" : "\(page.rows.count.formatted()) listings")
                             : "\(results.count.formatted()) of \(page.rows.count.formatted()) listings"
                         Section(countTitle) {
-                            ForEach(results) { bounty in listing(bounty, compact: compact, now: now) }
+                            ForEach(results.prefix(visibleLimit)) { bounty in listing(bounty, compact: compact, now: now) }
+                            PagedListFooter(total: results.count, visible: $visibleLimit, step: 50, noun: "listings")
                         }
                     }
                     Section { withdrawalDisclosure(compact: compact) }
@@ -285,19 +288,20 @@ struct PoidhBrowser: View {
             VStack(alignment: .leading, spacing: 5) {
                 TMFlowLayout(spacing: 8, lineSpacing: 4) {
                     stage(bounty, now: now)
-                    Text(bounty.id.label)
-                    Text(bounty.reward).monospacedDigit().fontWeight(.semibold)
+                    Text(bounty.id.label).monospacedDigit()
+                    Text(bounty.compactReward).monospacedDigit().fontWeight(.semibold).help(bounty.reward)
                     Text(bounty.kind)
-                    Text(bounty.submissions)
+                    Text(bounty.submissions).monospacedDigit()
                 }.font(.caption)
-                Text(verbatim: bounty.title).font(.headline).lineLimit(2)
-                Text(verbatim: bounty.requirements.isEmpty ? "No proof description listed." : bounty.requirements)
-                    .lineLimit(2).foregroundStyle(.secondary)
+                Text(verbatim: bounty.displayTitle).font(.headline).lineLimit(2).help(bounty.displayTitle)
+                let preview = bounty.requirementsPreview
+                Text(verbatim: preview.isEmpty ? "No proof description listed." : preview)
+                    .lineLimit(2).foregroundStyle(.secondary).help(bounty.requirements)
                 if bounty.detailUnavailable {
-                    Text("Details unavailable. Reload before drafting.").font(.caption)
+                    Text("Details unavailable. Reload before drafting.").font(.caption).fixedSize(horizontal: false, vertical: true)
                 } else if bounty.claimCount != nil {
-                    Text("Details from \(bounty.received.formatted()) · Refresh separately")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(validDate(bounty.received).map { "Details from \($0.formatted()) · Refresh separately" } ?? "Details loaded · Refresh separately")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 12) {
@@ -328,52 +332,47 @@ struct PoidhBrowser: View {
     }
 
     private func inspector(_ bounty: PoidhBounty, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let receivedText = validDate(bounty.received)?.formatted() ?? "Time unknown", noteLimit = noteLimits[bounty.id] ?? 20
+        let noteLimitBinding = Binding(get: { noteLimits[bounty.id] ?? 20 }, set: { noteLimits[bounty.id] = $0 })
+        return VStack(alignment: .leading, spacing: 10) {
             TMFlowLayout(spacing: 8) {
                 stage(bounty, now: now)
-                Text(bounty.id.label).fontWeight(.semibold).fixedSize()
+                Text(bounty.id.label).fontWeight(.semibold).monospacedDigit().fixedSize()
                 if networkNotice == nil {
-                    Button(bounty.claimCount == nil && !bounty.detailUnavailable ? "Load details" : "Refresh details") {
-                        store.start(.detail(bounty.id))
-                    }.controlSize(.small).disabled(busy).fixedSize().accessibilityLabel("Read details for \(bounty.id.label) from POIDH")
-                    Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") {
-                        Task { await store.verifyOnChain(bounty, policy: policy) }
-                    }
-                    .controlSize(.small)
-                    .disabled(busy || store.verifyingIDs.contains(bounty.id))
-                    .fixedSize()
-                    .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
+                    Button(bounty.claimCount == nil && !bounty.detailUnavailable ? "Load details" : "Refresh details") { store.start(.detail(bounty.id)) }
+                        .controlSize(.small).disabled(busy).fixedSize().accessibilityLabel("Read details for \(bounty.id.label) from POIDH")
+                    Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") { Task { await store.verifyOnChain(bounty, policy: policy) } }
+                        .controlSize(.small).disabled(busy || store.verifyingIDs.contains(bounty.id)).fixedSize()
+                        .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
                 }
             }
-            if let verification = store.verifications[bounty.id] {
-                chainVerificationBanner(verification)
-            } else if let err = store.verificationErrors[bounty.id] {
-                Text(verbatim: "Chain check failed: \(err)").font(.caption).foregroundStyle(.secondary)
-            }
-            TMFlowLayout(spacing: 8, lineSpacing: 4) {
-                Text(bounty.reward).fontWeight(.semibold).monospacedDigit().textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(bounty.kind).foregroundStyle(.secondary)
-            }
-            Text("\(bounty.submissions) · Chain \(String(bounty.id.network.rawValue)) · v3 #\(String(bounty.id.contractID))")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(bounty.claimCount == nil
-                 ? "Feed only · \(bounty.received.formatted()). Check for issuer updates."
-                 : "Details · \(bounty.received.formatted()). The website may list corrections.")
-                .font(.caption).foregroundStyle(.secondary)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(verbatim: bounty.title).font(.title3.weight(.semibold))
-                    if !bounty.detailUnavailable {
-                        Text(bounty.decision).font(.callout).foregroundStyle(.secondary)
+                    if let verification = store.verifications[bounty.id] { chainVerificationBanner(verification) }
+                    else if let err = store.verificationErrors[bounty.id] {
+                        Text(verbatim: "Chain check failed: \(err)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if !bounty.requirements.isEmpty {
-                        Text(verbatim: bounty.requirements).fixedSize(horizontal: false, vertical: true)
+                    if store.proofBountyID == bounty.id {
+                        if let report = store.proofPreflight { proofPreflightBanner(report, bountyID: bounty.id) }
+                        else if let err = store.proofError { Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        TMFlowLayout(spacing: 8, lineSpacing: 4) {
+                            Text(bounty.reward).fontWeight(.semibold).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                            Text(bounty.kind).foregroundStyle(.secondary)
+                        }
+                        Text("\(bounty.submissions) · Chain \(String(bounty.id.network.rawValue)) · v3 #\(String(bounty.id.contractID))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        Text(bounty.claimCount == nil ? "Feed only · \(receivedText). Check for issuer updates." : "Details · \(receivedText). The website may list corrections.").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    Text(verbatim: bounty.displayTitle).font(.title3.weight(.semibold))
+                    if !bounty.detailUnavailable { Text(bounty.decision).font(.callout).monospacedDigit().foregroundStyle(.secondary) }
+                    if !bounty.requirements.isEmpty { clampedBody(bounty.requirements, key: "req:\(bounty.id.label)", limit: 2_000) }
                     if !bounty.issuerNotes.isEmpty {
                         Text("Issuer comments").font(.headline)
-                        ForEach(bounty.issuerNotes.indices, id: \.self) { i in Text(verbatim: bounty.issuerNotes[i]) }
+                        ForEach(Array(bounty.issuerNotes.prefix(noteLimit).enumerated()), id: \.offset) { i, note in clampedBody(note, key: "note:\(bounty.id.label):\(i)", limit: 1_200) }
+                        PagedListFooter(total: bounty.issuerNotes.count, visible: noteLimitBinding, step: 20, noun: "comments")
                     }
                     Divider()
                     Text(PoidhBounty.mediaNote).font(.callout)
@@ -392,10 +391,8 @@ struct PoidhBrowser: View {
                     .contextMenu { Button("Copy Link") { Clipboard.copy(bounty.id.url.absoluteString) } }
                     .environment(\.layoutDirection, .leftToRight)
                 }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.bottom, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+                .frame(maxWidth: 760, alignment: .leading).padding(.bottom, 8)
+                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }
             .scrollIndicators(.visible)
             Divider()
@@ -424,15 +421,16 @@ struct PoidhBrowser: View {
                 Text(bounty.stage == .open ? "No proof description listed." : "Closed to new submissions.")
                     .foregroundStyle(.secondary)
             }
-            if store.proofBountyID == bounty.id {
-                if let report = store.proofPreflight {
-                    proofPreflightBanner(report, bountyID: bounty.id)
-                } else if let err = store.proofError {
-                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
-                }
-            }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private func clampedBody(_ text: String, key: String, limit: Int) -> some View {
+        let expanded = expandedBodies.contains(key)
+        Text(verbatim: (!expanded && text.count > limit) ? "\(text.prefix(limit))…" : text).fixedSize(horizontal: false, vertical: true)
+        if text.count > limit {
+            Button(expanded ? "Show less" : "Show more") { if expanded { expandedBodies.remove(key) } else { expandedBodies.insert(key) } }.controlSize(.small)
+        }
     }
 
     @ViewBuilder
@@ -443,36 +441,40 @@ struct PoidhBrowser: View {
             TMFlowLayout(spacing: 6) {
                 StatusPill(label, tone, symbol: v.status == "verified" ? "checkmark.shield" : "exclamationmark.triangle").fixedSize()
                 Text(verbatim: "\(v.verifiedViaTor ? "Tor" : "Direct HTTPS") · v3 \(v.contractAddress.prefix(10))…")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).help(v.contractAddress)
+                    .environment(\.layoutDirection, .leftToRight)
             }
             if let stage = v.onChainStage, let eth = v.onChainAmountEth {
-                Text(verbatim: "On-chain: \(stage) · \(eth)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Text(verbatim: "On-chain: \(stage.capitalized) · \(eth)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
-            ForEach(v.mismatches, id: \.self) { msg in
-                Text(verbatim: msg).font(.caption).foregroundStyle(.red)
+            ForEach(Array(v.mismatches.enumerated()), id: \.offset) { _, msg in
+                Text(verbatim: msg).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func withdrawalDisclosure(compact: Bool) -> some View {
-        DisclosureGroup("Check withdrawable ETH (v3 pull-payment)") {
+        let addrBinding = Binding(get: { withdrawalAddress }, set: { withdrawalAddress = String($0.prefix(64)) })
+        return DisclosureGroup("Check withdrawable ETH (v3 pull-payment)") {
             VStack(alignment: .leading, spacing: 8) {
-                rowLayout(compact) {
-                    TextField("0x EVM address", text: $withdrawalAddress).textFieldStyle(.roundedBorder)
-                    Picker("Chain", selection: $withdrawalNetwork) {
-                        ForEach(PoidhID.Network.allCases) { net in Text(net.name).tag(net) }
-                    }.labelsHidden().fixedSize()
-                    Button(store.checkingWithdrawal ? "Checking…" : "Check") {
-                        Task { await store.checkPendingWithdrawals(network: withdrawalNetwork, address: withdrawalAddress, policy: policy) }
+                AdaptiveSplitRow(minSpacer: nil) {
+                    TextField("0x EVM address", text: addrBinding).textFieldStyle(.roundedBorder).environment(\.layoutDirection, .leftToRight)
+                } trailing: {
+                    HStack(spacing: 8) {
+                        Picker("Chain", selection: $withdrawalNetwork) { ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) } }.labelsHidden().fixedSize()
+                        Button(store.checkingWithdrawal ? "Checking…" : "Check") {
+                            Task { await store.checkPendingWithdrawals(network: withdrawalNetwork, address: withdrawalAddress, policy: policy) }
+                        }.disabled(store.checkingWithdrawal || networkNotice != nil || !validWithdrawalAddress).fixedSize()
                     }
-                    .disabled(store.checkingWithdrawal || networkNotice != nil || withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .fixedSize()
+                }
+                if !withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validWithdrawalAddress {
+                    Text("Enter a valid 42-character 0x EVM address.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let check = store.withdrawalCheck {
-                    Text(verbatim: "\(check.network.capitalized) pendingWithdrawals: \(check.amountEth) (\(check.verifiedViaTor ? "Tor" : "Direct HTTPS"))")
-                        .font(.caption).monospacedDigit()
+                    Text(verbatim: "\(check.network.capitalized) Withdrawable ETH: \(check.amountEth) (\(check.verifiedViaTor ? "Tor" : "Direct HTTPS"))")
+                        .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 } else if let err = store.withdrawalError {
-                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -480,25 +482,32 @@ struct PoidhBrowser: View {
 
     @ViewBuilder
     private func proofPreflightBanner(_ report: PoidhProofFileReportDTO, bountyID: PoidhID) -> some View {
+        let fields = report.metadataReport.removedFields
         VStack(alignment: .leading, spacing: 4) {
             TMFlowLayout(spacing: 6) {
                 StatusPill(report.ready ? "Proof clean" : "Disclosure blocked", report.ready ? .ready : .blocked).fixedSize()
-                Text(verbatim: "\(report.fileName) (\(report.format)) · SHA-256 \(report.scrubbedSha256.prefix(12))…")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: "\(report.fileName) (\(report.format))")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .help(report.fileName).environment(\.layoutDirection, .leftToRight)
+                Text(verbatim: "SHA-256 \(report.scrubbedSha256.prefix(12))…")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .help(report.scrubbedSha256).environment(\.layoutDirection, .leftToRight)
                 if report.ready, let src = store.proofSourcePath {
                     Button("Save Scrubbed Copy…") { saveScrubbedProofCopy(for: bountyID, sourcePath: src, suggestedName: report.fileName) }
                         .controlSize(.small).fixedSize()
                 }
             }
-            if !report.metadataReport.removedFields.isEmpty {
-                Text(verbatim: "Stripped metadata: \(report.metadataReport.removedFields.joined(separator: ", "))")
-                    .font(.caption).foregroundStyle(.secondary)
+            if !fields.isEmpty {
+                let extra = fields.count > 8 ? " +\((fields.count - 8).formatted()) more" : ""
+                Text(verbatim: "Stripped metadata: \(fields.prefix(8).joined(separator: ", "))\(extra)")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let exported = report.exportedPath {
                 Text(verbatim: "Saved scrubbed copy: \(exported)").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
             }
-            ForEach(report.blockers, id: \.self) { blocker in
-                Text(verbatim: blocker).font(.caption).foregroundStyle(.red)
+            ForEach(Array(report.blockers.enumerated()), id: \.offset) { _, blocker in
+                Text(verbatim: blocker).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

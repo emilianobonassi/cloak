@@ -1,0 +1,448 @@
+#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+import CloakChat
+import CloakControl
+#if DARKBLOOM
+import CloakDarkbloom
+#endif
+import Foundation
+import SwiftUI
+
+struct BreakUIWorkShellOverride {
+    let darkbloomRunning: Bool
+    let antseedRunning: Bool
+    let malibuRunning: Bool
+    let pendingCounts: [LocalWorkTab: Int]
+}
+
+@MainActor
+private final class WorkBreakUICache {
+    static let shared = WorkBreakUICache()
+    private var key: BreakUIDatasetMode?
+    var malibu: MalibuStore?
+    #if DARKBLOOM
+    var darkbloom: DarkbloomMode?
+    #endif
+    var poidh: PoidhStore?
+    var yukon: YukonStore?
+
+    func sync(_ mode: BreakUIDatasetMode) {
+        guard key != mode else { return }
+        key = mode
+        malibu = nil
+        #if DARKBLOOM
+        darkbloom = nil
+        #endif
+        poidh = nil
+        yukon = nil
+    }
+}
+
+extension BreakUIStore {
+    private static func decodeWork<T: Decodable>(_ obj: Any) -> T? {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    var workShellOverride: BreakUIWorkShellOverride? {
+        switch mode {
+        case .off: nil
+        case .empty:
+            BreakUIWorkShellOverride(
+                darkbloomRunning: false, antseedRunning: false, malibuRunning: false, pendingCounts: [:]
+            )
+        case .one:
+            BreakUIWorkShellOverride(
+                darkbloomRunning: true, antseedRunning: false, malibuRunning: false,
+                pendingCounts: [.taskmarket: 1]
+            )
+        case .demo:
+            BreakUIWorkShellOverride(
+                darkbloomRunning: true, antseedRunning: false, malibuRunning: true,
+                pendingCounts: [.taskmarket: 3, .arkhai: 2]
+            )
+        case .worst:
+            BreakUIWorkShellOverride(
+                darkbloomRunning: true, antseedRunning: true, malibuRunning: true,
+                pendingCounts: [.taskmarket: 1_284, .arkhai: 128, .bio: 1, .poidh: 99, .yukon: 1_000]
+            )
+        case .huge:
+            BreakUIWorkShellOverride(
+                darkbloomRunning: true, antseedRunning: true, malibuRunning: true,
+                pendingCounts: [.taskmarket: 1_000, .arkhai: 1_000, .bio: 1_000, .poidh: 1_000]
+            )
+        }
+    }
+
+    var malibuStore: MalibuStore? {
+        let cache = WorkBreakUICache.shared
+        cache.sync(mode)
+        guard mode != .off else { return nil }
+        if let existing = cache.malibu { return existing }
+        let store = MalibuStore(breakUIFixture: true)
+        let isW = mode == .worst || mode == .huge
+        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 6 : 2)))
+        let worstID = "bartholomew-fitzgerald/Qwen3.8-235B-A22B-Instruct-UD-Q4_K_XL-FINAL-v12-Benachrichtigungseinstellungen"
+        let modelsArr: [[String: Any]] = (0..<count).map { i in
+            let id = isW && i == 0 ? worstID : (isW && i == 1 ? "نور-الهدى/model-<script>alert(1)</script>" : "malibu/glm-5.3-flash-\(i + 1)")
+            return [
+                "id": id,
+                "provider_count": mode == .one ? 1 : (isW ? 999_999 : 24 + i),
+                "ready_provider_count": mode == .one ? 1 : (isW && i == 0 ? 0 : 18 + i),
+                "total_slots": mode == .one ? 1 : (isW ? 1_284_000 : 96),
+                "slots_free": mode == .one ? 1 : (isW && i == 0 ? 0 : 42),
+                "max_context_tokens": isW ? 2_000_000 : 131_072,
+                "available": !(isW && i == 0),
+            ]
+        }
+        let statusObj: [String: Any] = [
+            "status": mode == .empty ? "offline" : (isW ? "degraded" : "ok"),
+            "degraded": isW,
+            "pool": [
+                "total_providers": mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 999_999 : 48)),
+                "ready": mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 12_345 : 36)),
+                "busy": mode == .empty ? 0 : (mode == .one ? 0 : (isW ? 888_888 : 10)),
+                "degraded": isW ? 98_766 : 2,
+                "draining": isW ? 420 : 0,
+                "unavailable": isW ? 12 : 0,
+            ],
+            "models": modelsArr,
+        ]
+        let status: MalibuStatusResponse? = mode == .empty ? nil : Self.decodeWork(statusObj)
+        var stats: [String: MalibuModelStatRow] = [:]
+        for (i, m) in (status?.models ?? []).prefix(25).enumerated() {
+            let rowObj: [String: Any] = [
+                "model": m.id,
+                "ttft_p50_ms": isW && i == 0 ? 999_999.4 : 240.0 + Double(i * 10),
+                "ttft_p95_ms": isW && i == 0 ? -42.0 : 510.0,
+                "decode_tok_per_s_p50": isW && i == 0 ? -5.4 : 84.6,
+                "uptime_24h_pct": isW && i == 0 ? 142.3 : 99.8,
+                "cache_hit_rate_pct": isW && i == 0 ? -12.5 : 74.2,
+                "sample_count_24h": mode == .one ? 1 : (isW ? 1_284_000 : 1_420),
+            ]
+            if let row: MalibuModelStatRow = Self.decodeWork(rowObj) { stats[m.id] = row }
+        }
+        let catalog: MalibuModelsResponse? = mode == .empty ? nil : Self.decodeWork([
+            "data": [["id": modelsArr.first?["id"] ?? "glm-5.3-flash"]],
+            "hash_verification": ["status": isW ? "partial_mismatch" : "all_verified", "verified_count": 1, "total_count": max(1, count)],
+            "compute_integrity": ["status": "unavailable"],
+            "relay_blind_request_encryption": ["status": "required_unavailable"],
+        ])
+        let staged: MalibuStagedScript? = mode == .empty ? nil : MalibuStagedScript(
+            kind: .install,
+            sourceURL: MalibuEndpoints.installScriptURL,
+            stagedPath: "/Users/bartholomew.fitzgerald/Library/Application Support/Cloak/malibu-staging/install.sh",
+            byteCount: mode == .one ? 1 : (isW ? 987_654 : 18_420),
+            sha256Hex: String(repeating: "a9", count: 32),
+            syntaxCheckPassed: !isW,
+            syntaxCheckOutput: isW ? "bash: line 42: syntax error near unexpected token `<script>alert(1)</script>`" : "",
+            dryRunOutput: isW ? String(repeating: "DRY-RUN checking /Users/bartholomew.fitzgerald/macprovider/very/deep/unbreakable/path...\n", count: 14) : "Would install macprovider-cli to ~/macprovider",
+            previewLines: isW ? "#!/bin/bash\n# نور الهدى · Benachrichtigungseinstellungen\nset -euo pipefail\necho 'install'" : "#!/bin/bash\nset -euo pipefail\necho 'Malibu host installer'"
+        )
+        let probe = MalibuStore.LocalHostProbe(
+            binaryProbe: .notFound,
+            launchAgentInstalled: mode != .empty,
+            configInstalled: mode != .empty,
+            installDirPresent: mode != .empty,
+            installManifestPresent: mode != .empty,
+            controlSocketPresent: mode == .demo || isW,
+            checkedAt: .now
+        )
+        store.applyBreakUIFixture(
+            status: status,
+            statsByModel: stats,
+            modelsCatalog: catalog,
+            disclosures: MalibuDisclosureSummary.evaluate(from: catalog),
+            lastUpdated: mode == .empty ? nil : (isW ? Date(timeIntervalSince1970: 0) : .now),
+            networkError: isW ? "HTTP 429 rate limited — bartholomew.fitzgerald@northwind-industries-holdings.example.com (<script>alert(1)</script>)" : nil,
+            rateLimitRetryAfter: isW ? "120" : nil,
+            localProbe: probe,
+            hasInviteKey: mode != .empty,
+            hasApiKey: mode == .demo || isW,
+            lastCLIAction: mode == .empty ? nil : .statusJSON,
+            lastCLIOutput: isW ? String(repeating: #"{"status":"degraded","host":"northwind-holdings-01.example.com","err":"نور الهدى <script>alert(1)</script>"}"# + "\n", count: 12) : (mode == .empty ? "" : #"{"running":true,"status":"ready"}"#),
+            lastCLIExitCode: mode == .empty ? nil : (isW ? 124 : 0),
+            cliVersion: mode == .empty ? nil : (isW ? "macprovider-cli 0.9.99-rc12+Benachrichtigungseinstellungen" : "macprovider-cli 0.4.2"),
+            hostDaemonRunning: mode == .demo || isW,
+            stagedScript: staged,
+            installerMessage: isW ? "Fetched script failed bash -n syntax check — execution disabled." : (mode == .one ? "1 byte staged." : nil)
+        )
+        cache.malibu = store
+        return store
+    }
+
+    #if DARKBLOOM
+    var darkbloomMode: DarkbloomMode? {
+        let cache = WorkBreakUICache.shared
+        cache.sync(mode)
+        guard mode != .off else { return nil }
+        if let existing = cache.darkbloom { return existing }
+        let m = DarkbloomMode(parts: DarkbloomMode.Parts(
+            systemFits: { true },
+            cloakMemory: { 4_294_967_296 },
+            loadChosenModel: { nil },
+            saveChosenModel: { _ in }
+        ))
+        let isW = mode == .worst || mode == .huge
+        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 6 : 3)))
+        let models: [DarkbloomSnapshot.Model] = (0..<count).map { i in
+            DarkbloomSnapshot.Model(
+                id: isW && i == 0 ? "bartholomew-fitzgerald/Qwen3.8-235B-A22B-UD-Q4_K_XL-FINAL-v12" : "darkbloom/qwen3-\(i + 1)",
+                displayName: isW && i == 0 ? "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen <script>alert(1)</script>" : (isW && i == 1 ? "نور الهدى · 👩🏽‍💻 Priya" : "Qwen3 8B MLX #\(i + 1)"),
+                sizeGb: isW && i == 0 ? 24.5 : 4.8,
+                memoryGb: isW && i == 0 ? 28.0 : 6.2,
+                quantization: "Q4_K_M",
+                description: isW ? "Long unbreakable https://darkbloom.example/models/a/very/long/path/without/spaces/2026/12/14/weights.safetensors" : "Fast Apple Silicon model.",
+                contextLength: 131_072,
+                downloaded: i == 0 || i == 2,
+                serving: i == 0 && mode != .empty,
+                loaded: i == 0 && mode != .empty,
+                eligible: true,
+                network: true,
+                registration: i == 0 ? "routable" : nil
+            )
+        }
+        let ops: [DarkbloomSnapshot.Operation] = isW && count >= 2 ? [
+            DarkbloomSnapshot.Operation(id: "op-dl-1", action: "download", state: "running", message: "Downloading shard 16/16", cancellable: true, model: models[1].id, progress: 1.42),
+        ] : []
+        let snap = DarkbloomSnapshot(
+            version: "0.10.19",
+            linked: mode != .empty,
+            state: mode == .empty ? "stopped" : "running",
+            providerStatus: mode == .empty ? "offline" : "online",
+            models: models,
+            operations: ops,
+            memory: DarkbloomSnapshot.Memory(totalGb: 48, pinBudgetGb: 36),
+            endpoint: mode == .empty ? nil : DarkbloomSnapshot.Endpoint(baseUrl: "http://127.0.0.1:41234/v1", authenticated: true),
+            account: mode == .empty ? nil : DarkbloomSnapshot.Account(
+                signedIn: true,
+                email: isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "researcher@regents.sh",
+                displayName: isW ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى" : "Sean"
+            ),
+            machine: DarkbloomSnapshot.Machine(name: isW ? "Mac-Studio-Benachrichtigungseinstellungen-01.local" : "MacBook Pro"),
+            activity: mode == .empty ? nil : DarkbloomSnapshot.Activity(
+                startedAt: Date.now.timeIntervalSince1970 - (isW ? 86_400 : 1_800),
+                requests: mode == .one ? 1 : (isW ? 1_284_000 : 42),
+                processedTokens: mode == .one ? 1 : (isW ? 987_654_321 : 128_400),
+                earningsMicroUsd: mode == .one ? 100 : (isW ? 12_345_678_900_000 : 4_250_000)
+            ),
+            metrics: mode == .empty ? nil : DarkbloomSnapshot.Metrics(
+                tokensPerSecond: isW ? 1_284.5 : 74.2,
+                requestsServed: mode == .one ? 1 : (isW ? 1_284_000 : 42),
+                activeRequests: mode == .one ? 1 : (isW ? 999 : 2),
+                uptimeSeconds: mode == .one ? 1 : (isW ? 999_999 : 3_600)
+            )
+        )
+        let prices = DarkbloomPricing(prices: models.prefix(10).map {
+            DarkbloomPricing.Price(model: $0.id, inputPrice: isW ? 99_999_000 : 150_000, outputPrice: isW ? 199_999_000 : 450_000)
+        })
+        let earnings: DarkbloomCloudEarnings? = mode == .empty ? nil : DarkbloomCloudEarnings(
+            linked: true,
+            balanceMicroUsd: mode == .one ? 100 : (isW ? 12_345_678_900_000 : 14_820_000),
+            lifetimeMicroUsd: mode == .one ? 100 : (isW ? 99_999_999_990_000 : 84_500_000),
+            weekMicroUsd: mode == .one ? 100 : (isW ? 1_234_567_890_000 : 9_120_000),
+            localDayMicroUsd: mode == .one ? 100 : (isW ? 987_654_321_000 : 2_100_000),
+            settledRecords: mode == .one ? 1 : (isW ? 1_284_000 : 38),
+            earningsComplete: !isW,
+            error: isW ? "Partial cloud ledger sync (<script>alert(1)</script>)" : nil
+        )
+        let setup = DarkbloomSetup(
+            job: mode == .empty ? nil : DarkbloomSetup.Job(
+                mode: isW ? .network : .both,
+                bind: isW ? "0.0.0.0" : "127.0.0.1",
+                models: models.first.map { [$0.id] } ?? [],
+                loaded: true, running: true, runsAtLoad: true,
+                allowWhileInUse: true, meFirstIdleMinutes: 5, computePercent: 75
+            ),
+            listens: isW ? "0.0.0.0:41234" : "127.0.0.1:41234",
+            route: isW ? "darkbloom-cloud" : "this-mac"
+        )
+        let found = Darkbloom.Found(
+            binary: URL(filePath: "/Users/sean/.darkbloom/bin/darkbloom"),
+            version: "0.10.19",
+            flags: ["--me-first", "--compute-percent"]
+        )
+        m.applyBreakUIFixture(
+            found: found,
+            snapshot: snap,
+            pricing: mode == .empty ? nil : prices,
+            cloudEarnings: earnings,
+            setup: setup,
+            alsoServe: mode != .empty,
+            lastHeartbeat: isW ? Date.now.addingTimeInterval(-7_200) : .now,
+            connectedSince: mode == .empty ? nil : Date.now.addingTimeInterval(-3_600),
+            diagnosticTitle: isW ? "darkbloom doctor" : nil,
+            diagnosticOutput: isW ? String(repeating: "CHECK OK · Benachrichtigungseinstellungen · 0x71C7656EC7ab88b098defB751B7401B5f6d8976F\n", count: 16) : nil
+        )
+        cache.darkbloom = m
+        return m
+    }
+    #endif
+
+    var poidhStore: PoidhStore? {
+        let cache = WorkBreakUICache.shared
+        cache.sync(mode)
+        guard mode != .off else { return nil }
+        if let existing = cache.poidh { return existing }
+        let store = PoidhStore()
+        let isW = mode == .worst || mode == .huge
+        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 5 : 3)))
+        var items: [[String: Any]] = (0..<count).map { i in
+            let num = 1_200 + i
+            let onChain = num - 986
+            let title: String
+            let desc: String
+            let wei: String
+            if isW && i == 0 {
+                title = "Aleksandra Wiśniewska-Kowalczyk · [Claim](https://evil.example) <script>alert(1)</script> نور الهدى · Benachrichtigungseinstellungen"
+                desc = "Deliver verified proof to bartholomew.fitzgerald@northwind-industries-holdings.example.com — https://poidh.example/very/long/unbreakable/url/path/without/any/spaces/at/all/2026/12/14/bounty.json · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya"
+                wei = "123456789000000000000000000"
+            } else if isW && i == 1 {
+                title = "Compare target #2 — 👩🏽‍💻 Priya · Multi-contributor Base bounty with very long title"
+                desc = "Second side-by-side bounty in Compare mode with empty lines and trailing unicode."
+                wei = "1"
+            } else {
+                title = "POIDH Base Bounty #\(i + 1)"
+                desc = "Submit clear photo or video proof satisfying issuer checklist."
+                wei = mode == .one ? "1" : "250000000000000000"
+            }
+            return [
+                "id": num, "chainId": 8453, "onChainId": onChain,
+                "url": "https://poidh.xyz/base/bounty/\(num)",
+                "title": title, "description": desc, "amount": wei,
+                "issuer": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                "inProgress": true, "isCanceled": false, "isVoting": false,
+                "isMultiplayer": i % 2 == 1, "hasClaims": i % 2 == 0, "hasParticipants": i % 2 == 1,
+            ]
+        }
+        if isW {
+            items.append(["url": "https://poidh.xyz/degen/bounty/42"])
+            items.append(["url": "https://poidh.xyz/base/bounty/1999", "title": ""])
+        }
+        let page: PoidhPage = (mode == .empty ? PoidhPage() : Self.decodeWork(["items": items])) ?? PoidhPage()
+        let pinID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[0].id : nil
+        let focusID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[1].id : nil
+        store.applyBreakUIFixture(
+            page: page,
+            pin: pinID,
+            focus: focusID,
+            withdrawalError: isW ? "RPC quorum failed on Base (8453) for 0x71C7656EC7ab88b098defB751B7401B5f6d8976F — <script>alert(1)</script>" : nil,
+            proofError: isW ? "1 secret finding(s) detected in Q3 Board Deck — FINAL v12 [approved by legal].pdf" : nil
+        )
+        cache.poidh = store
+        return store
+    }
+
+    var yukonStore: YukonStore? {
+        let cache = WorkBreakUICache.shared
+        cache.sync(mode)
+        guard mode != .off else { return nil }
+        if let existing = cache.yukon { return existing }
+        let store = YukonStore()
+        let isW = mode == .worst || mode == .huge
+        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 4 : 2)))
+        let tracksArr: [[String: Any]] = (0..<count).map { i in
+            let id = UUID().uuidString
+            let pareto = isW && i == 0
+            return [
+                "id": id,
+                "name": isW && i == 0 ? "northwind/benachrichtigungseinstellungen-pareto-v12" : "regents/kernel-bench-\(i + 1)",
+                "status": i == 2 ? "paused" : "open",
+                "title": isW && i == 0 ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى <script>alert(1)</script> [Pareto](https://evil.test)" : "Metal FlashAttention Benchmark #\(i + 1)",
+                "requirements": isW ? "Apple Silicon Metal 4 + 48 GB unified RAM · bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Apple Silicon arm64",
+                "measure": pareto ? "Pareto latency vs accuracy" : "Median latency (ms)",
+                "evalKey": "eval-v1",
+                "page": "bench-\(i + 1)",
+                "pilot": i % 2 == 0 ? "arm" : "inkling",
+                "description": isW && i == 0 ? "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10 short lines under 240 chars" : "Optimize Metal kernel dispatch and KV cache stride.",
+                "sourceUrl": "https://yukon.org/bench-\(i + 1)",
+                "closesAt": isW && i == 1 ? "1970-01-01T00:00:01Z" : "2028-01-01T00:00:00Z",
+                "crypto": i % 3 == 0,
+                "linuxRequired": i % 4 == 3,
+                "canInspect": true,
+                "editablePaths": ["solution-arm/kernel.metal"],
+                "objectives": pareto ? [["name": "Latency (ms)", "direction": "minimize"], ["name": "Recall", "direction": "maximize"]] : NSNull(),
+                "maxSubmissionBytes": 16_777_216,
+                "bestScoreValue": isW && i == 0 ? 12.345 : 18.4,
+                "higherIsBetter": false,
+                "summaryLines": [isW ? "Best verified: 12.345 ms · 1,284 submissions" : "Best verified: 18.4 ms"],
+                "ruleLines": [["text": "Deterministic output required.", "mono": false]],
+            ]
+        }
+        let tracks: [YukonTrack] = Self.decodeWork(tracksArr) ?? []
+        var byTrack: [UUID: YukonTrackState] = [:]
+        if let first = tracks.first {
+            let subCount = mode == .huge ? 1_000 : (mode == .one ? 1 : (isW ? 12 : 3))
+            let subsArr: [[String: Any]] = (0..<subCount).map { i in
+                let subID = UUID().uuidString
+                return [
+                    "id": subID, "benchmarkId": first.id.uuidString,
+                    "solver": isW && i == 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com · 👩🏽‍💻 Priya" : "solver-\(i + 1)",
+                    "decision": i == 0 ? "accepted" : "pending",
+                    "createdAt": "2026-12-14T08:00:00Z",
+                    "promotionStatus": i == 0 ? "promoted" : NSNull(),
+                    "score": isW && i == 1 ? NSNull() : "\(12 + i).4 ms",
+                    "scoreValue": isW && i == 1 ? NSNull() : Double(12 + i) + 0.4,
+                    "isAccepted": i == 0,
+                    "details": [["text": "commit abcdef0123456789", "mono": true]],
+                ]
+            }
+            let subs: [YukonReceipt] = Self.decodeWork(subsArr) ?? []
+            let frontier = subs.prefix(6).enumerated().compactMap { idx, r -> YukonFrontierPoint? in
+                guard let v = r.scoreValue else { return nil }
+                return YukonFrontierPoint(id: r.id, solver: r.solver, createdAt: r.createdAt, scoreText: r.score ?? "—", scoreValue: v, isRecord: idx == 0, promoted: idx == 0)
+            }
+            let pareto: [YukonParetoPoint] = isW ? [
+                YukonParetoPoint(id: subs.first?.id ?? UUID(), solver: "northwind-extreme", x: 1e100, y: -1e100, onFrontier: true, promoted: true),
+            ] : []
+            let board = YukonLeaderboard(leaderIds: subs.prefix(3).map(\.id), evalKey: first.evalKey, frontier: frontier, paretoPoints: pareto)
+            let expCount = mode == .one ? 1 : (isW ? 25 : 2)
+            let exps = (0..<expCount).map { i in
+                YukonExperiment(
+                    lens: YukonLens.allCases[i % YukonLens.allCases.count],
+                    hypothesis: isW && i == 0 ? "Benachrichtigungseinstellungen — <script>alert(1)</script> نور الهدى · fuse QKV projection" : "Experiment #\(i + 1): reduce ARC churn",
+                    targetFile: "solution-arm/kernel.metal",
+                    baselineMs: 24.0,
+                    trialsMs: mode == .one ? [18.4] : [18.4, 18.1, 18.2, 18.0, 18.3],
+                    observedModel: "qwen3.5-4b",
+                    observedRoute: "Local",
+                    observedSpendMicroUSD: isW ? 12_345_678_900 : 0,
+                    status: i == 0 ? .win : .planned
+                )
+            }
+            let findingCount = mode == .one ? 1 : (isW ? 30 : 0)
+            let findings = (0..<findingCount).map { i in
+                ["path": "solution-arm/secret_\(i).metal", "line": i + 1, "kind": "API Key"] as [String: Any]
+            }
+            let candObj: [String: Any] = [
+                "date": Date.now.timeIntervalSinceReferenceDate,
+                "files": [["id": "solution-arm/kernel.metal", "digest": String(repeating: "f", count: 64), "bytes": 4_096, "binary": false, "executable": false]],
+                "manifest": YukonCandidate.supportedManifest,
+                "folder": "solution-arm",
+                "preflightFindings": findings,
+                "manifestVerified": true,
+            ]
+            let cands: [YukonCandidate] = (Self.decodeWork(candObj) as YukonCandidate?).map { [$0] } ?? []
+            byTrack[first.id] = YukonTrackState(
+                candidates: cands,
+                history: YukonHistory(submissions: subs, leaderboard: board),
+                resultsDate: .now,
+                experiments: exps
+            )
+        }
+        let file = YukonCacheFile(
+            tracks: tracks,
+            catalogDate: mode == .empty ? nil : .now,
+            selected: tracks.first,
+            byTrack: byTrack
+        )
+        store.applyBreakUIFixture(
+            cache: file,
+            notice: isW ? "1 secrets blocked in solution-arm/kernel.metal — bartholomew.fitzgerald@northwind-industries-holdings.example.com" : nil,
+            retryAfter: isW ? Date.now.addingTimeInterval(90) : nil,
+            cacheNeedsSave: isW
+        )
+        cache.yukon = store
+        return store
+    }
+}
+#endif

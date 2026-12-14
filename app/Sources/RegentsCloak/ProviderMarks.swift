@@ -248,11 +248,13 @@ struct DarkbloomBrandHeader: View {
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    BrandMark.darkbloomMark.fill(eigenBlue).frame(width: 21, height: 24).accessibilityHidden(true)
-                    BrandMark.darkbloomWordmark.fill(.primary, style: FillStyle(eoFill: true)).frame(width: 136, height: 20).accessibilityLabel("Darkbloom")
-                    Spacer()
-                    HStack(spacing: 6) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8) {
+                    HStack(spacing: 10) {
+                        BrandMark.darkbloomMark.fill(eigenBlue).frame(width: 21, height: 24).accessibilityHidden(true)
+                        BrandMark.darkbloomWordmark.fill(.primary, style: FillStyle(eoFill: true)).frame(width: 136, height: 20).accessibilityLabel("Darkbloom")
+                    }
+                } trailing: {
+                    TMFlowLayout(spacing: 6) {
                         ExternalPillLink(title: "Eigen Labs", url: URL(string: "https://darkbloom.dev")!, tip: "Open darkbloom.dev") { BrandMark.darkbloomMark.fill(.secondary).frame(width: 10, height: 12).accessibilityHidden(true) }
                         ExternalPillLink(title: "GitHub", url: URL(string: "https://github.com/Layr-Labs/d-inference")!, tip: "Open Layr-Labs/d-inference on GitHub") { EmptyView() }
                     }

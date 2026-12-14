@@ -12,8 +12,8 @@ struct AntseedAntsSection: View {
     @State private var lock: Lock?; @State private var leaving: Int?; @State private var acceptBurn = false
 
     @State private var previewID: UUID?
-    @State private var positionLimit = 20
-    @State private var poolLimit = 20
+    @State private var positionLimit = 20; @State private var poolLimit = 20; @State private var noticeLimit = 10
+    @ScaledMetric(relativeTo: .caption) private var previewMaxHeight: CGFloat = 160
 
     private var epochs: ClosedRange<Int> {
         let low = max(1, mode.positions?.config?.minStakeEpochs ?? 1), high = min(104, mode.positions?.config?.maxStakeEpochs ?? 104)
@@ -43,9 +43,10 @@ struct AntseedAntsSection: View {
                 if let epoch = ants.epoch?.current {
                     LabeledContent("Epoch") {
                         let boundary: String? = ants.epoch?.secondsToBoundary.map { secs in
-                            secs > 0
-                                ? "next in \(Duration.seconds(secs).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 2)))"
-                                : "boundary reached"
+                            if secs <= 0 { return "boundary reached" }
+                            let units: Duration.UnitsFormatStyle.Unit = secs < 60 ? .seconds : .minutes
+                            let allowed: Set<Duration.UnitsFormatStyle.Unit> = secs < 60 ? [units] : [.days, .hours, .minutes]
+                            return "next in \(Duration.seconds(secs).formatted(.units(allowed: allowed, width: .abbreviated, maximumUnitCount: 2)))"
                         }
                         Text(verbatim: boundary.map { "\(epoch.formatted()) · \($0)" } ?? epoch.formatted()).monospacedDigit()
                     }
@@ -54,9 +55,11 @@ struct AntseedAntsSection: View {
                 if ants.wallet?.canTransfer == false {
                     Text("ANTS transfers aren't open yet.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                ForEach(Array((ants.notices ?? []).enumerated()), id: \.offset) { _, notice in
+                let notices = (ants.notices ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                ForEach(Array(notices.prefix(noticeLimit).enumerated()), id: \.offset) { _, notice in
                     Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                AntseedMoreButton(total: notices.count, limit: $noticeLimit, step: 10)
             } else if mode.canUseWallet && mode.antsFailure == nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).accessibilityLabel("Loading ANTS")
             }
@@ -81,10 +84,14 @@ struct AntseedAntsSection: View {
                 Button("Refresh") { Task { await mode.refreshAnts() } }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || mode.loadingAnts)
             }
         }
-        if let positions = mode.positions?.positions, !positions.isEmpty {
+        if let positions = mode.positions?.positions {
             Section("Positions") {
-                ForEach(positions.prefix(positionLimit)) { row($0) }
-                AntseedMoreButton(total: positions.count, limit: $positionLimit)
+                if positions.isEmpty {
+                    Text("No staked positions yet.").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ForEach(positions.prefix(positionLimit)) { row($0) }
+                    AntseedMoreButton(total: positions.count, limit: $positionLimit)
+                }
             }
         }
         if mode.canUseWallet {
@@ -122,17 +129,19 @@ struct AntseedAntsSection: View {
         .onChange(of: mode.pools) { lock = nil }
         .onChange(of: mode.ants?.wallet) { lock = nil; leaving = nil; previewID = nil; acceptBurn = false }
         .onChange(of: mode.canUseWallet) { if !mode.canUseWallet { lock = nil; leaving = nil; previewID = nil; acceptBurn = false } }
-        .sheet(item: $lock) { AntseedLockSheet(lock: $0, epochs: epochs, epochSeconds: mode.ants?.epoch?.epochDuration, mode: mode) }
+        .sheet(item: $lock) { AntseedLockSheet(lock: $0, epochs: epochs, epochSeconds: mode.ants?.epoch?.epochDuration, mode: mode).applyBreakUILayoutDirection() }
     }
 
     private func row(_ position: AntseedPositions.Position) -> some View {
         let previewing = leaving == position.id && mode.activity.contains { $0.id == previewID && $0.state == .running }
         return VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 8) {
-                Text(verbatim: "#\(position.id)").monospaced()
-                if let agent = position.agentId { Text(verbatim: "Seller #\(agent)").foregroundStyle(.secondary) }
+                Text(verbatim: "#\(position.id)").monospaced().monospacedDigit()
+                if let agent = position.agentId { Text(verbatim: "Seller #\(agent)").foregroundStyle(.secondary).monospacedDigit() }
                 tokenText(position.amount, "ANTS")
-                if let state = position.state { StatusPill(state.capitalized, state.lowercased() == "active" ? .ready : .off) }
+                if let s = position.state?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, s.lowercased() == "active" ? .ready : .off)
+                }
                 if position.maxLocked == true { StatusPill("Max Lock", .ready) }
                 if let left = position.epochsRemaining {
                     if left > 0 {
@@ -168,7 +177,7 @@ struct AntseedAntsSection: View {
                 Text(verbatim: check.lines.joined(separator: "\n")).font(.caption.monospaced())
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollIndicators(.visible).frame(maxHeight: 160)
+            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(previewMaxHeight, 320))
             .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         if !reviewed {
@@ -235,58 +244,59 @@ private struct AntseedLockSheet: View {
             if case .stake = lock { return valid != nil && !exceedsBalance }
             return true
         }()
-        VStack(alignment: .leading, spacing: 14) {
-            switch lock {
-            case .stake(let pool):
-                Text("Stake ANTS").font(.headline)
-                LabeledContent("Seller") {
-                    Text(verbatim: sellerName(pool)).lineLimit(2).truncationMode(.middle).help(sellerName(pool))
-                }
-                LabeledContent("Amount") {
-                    HStack(spacing: 6) {
-                        TextField("Amount", text: $amount, prompt: Text("100")).labelsHidden().textFieldStyle(.roundedBorder)
-                            .frame(minWidth: 110, idealWidth: 150, maxWidth: 180)
-                        Text("ANTS").foregroundStyle(.secondary).fixedSize()
-                    }
-                }
-                if exceedsBalance {
-                    Text(verbatim: "Amount exceeds available balance (\(AntseedFormat.token(mode.ants?.wallet?.ants, "ANTS"))).")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-            case .extend(let position):
-                Text(verbatim: "Extend #\(position.id)").font(.headline)
-            }
-            Stepper(value: Binding(get: { clamped }, set: { self.count = $0 }), in: epochs) { Text(verbatim: length(clamped)).monospacedDigit() }
-            Text(verbatim: consequence(clamped, valid)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            let hint: Text? = if !mode.canUseWallet {
-                Text("Wallet unavailable").font(.caption).foregroundStyle(.orange)
-            } else if case .stake = lock, valid == nil {
-                Text("Enter an ANTS amount").font(.caption).foregroundStyle(.secondary)
-            } else { nil }
-            let cancelBtn = Button("Cancel", role: .cancel) { dismiss() }.fixedSize()
-            let submitBtn = Button(buttonTitle()) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
                 switch lock {
                 case .stake(let pool):
-                    guard let valid, !exceedsBalance, mode.canUseWallet else { return }
-                    Task { await mode.press(.stake(ants: valid, agent: pool.agentId, epochs: clamped), title: "Stake \(valid) ANTS", reason: "Authenticate to stake \(valid) ANTS for \(clamped) \(clamped == 1 ? "epoch" : "epochs").") }
+                    Text("Stake ANTS").font(.headline)
+                    LabeledContent("Seller") {
+                        Text(verbatim: sellerName(pool)).lineLimit(2).truncationMode(.middle).help(sellerName(pool))
+                    }
+                    LabeledContent("Amount") {
+                        HStack(spacing: 6) {
+                            TextField("Amount", text: $amount, prompt: Text("100")).labelsHidden().textFieldStyle(.roundedBorder)
+                                .monospacedDigit().environment(\.layoutDirection, .leftToRight).frame(minWidth: 110, idealWidth: 150, maxWidth: 180)
+                            Text("ANTS").foregroundStyle(.secondary).fixedSize()
+                        }
+                    }
+                    if exceedsBalance {
+                        Text(verbatim: "Amount exceeds available balance (\(AntseedFormat.token(mode.ants?.wallet?.ants, "ANTS"))).")
+                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 case .extend(let position):
-                    guard mode.canUseWallet else { return }
-                    Task { await mode.press(.extend(position: position.id, epochs: clamped), title: "Extend #\(position.id)", reason: "Authenticate to extend ANTS position \(position.id).") }
+                    Text(verbatim: "Extend #\(position.id)").font(.headline)
                 }
-                dismiss()
-            }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize().disabled(!canSubmit)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { Spacer(); hint; cancelBtn; submitBtn }
-                TMFlowLayout(spacing: 8) { hint; cancelBtn; submitBtn }
-            }
-        }
-        .padding(20).frame(minWidth: 360, idealWidth: 420, maxWidth: 480)
+                Stepper(value: Binding(get: { clamped }, set: { self.count = $0 }), in: epochs) { Text(verbatim: length(clamped)).monospacedDigit() }
+                Text(verbatim: consequence(clamped, valid)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                let hint: Text? = if !mode.canUseWallet {
+                    Text("Wallet unavailable").font(.caption).foregroundStyle(.orange)
+                } else if case .stake = lock, valid == nil {
+                    Text("Enter an ANTS amount").font(.caption).foregroundStyle(.secondary)
+                } else { nil }
+                let cancelBtn = Button("Cancel", role: .cancel) { dismiss() }.fixedSize()
+                let submitBtn = Button(buttonTitle()) {
+                    switch lock {
+                    case .stake(let pool):
+                        guard let valid, !exceedsBalance, mode.canUseWallet else { return }
+                        Task { await mode.press(.stake(ants: valid, agent: pool.agentId, epochs: clamped), title: "Stake \(valid) ANTS", reason: "Authenticate to stake \(valid) ANTS for \(clamped) \(clamped == 1 ? "epoch" : "epochs").") }
+                    case .extend(let position):
+                        guard mode.canUseWallet else { return }
+                        Task { await mode.press(.extend(position: position.id, epochs: clamped), title: "Extend #\(position.id)", reason: "Authenticate to extend ANTS position \(position.id).") }
+                    }
+                    dismiss()
+                }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize().disabled(!canSubmit)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { Spacer(); hint; cancelBtn; submitBtn }
+                    TMFlowLayout(spacing: 8) { hint; cancelBtn; submitBtn }
+                }
+            }.padding(20)
+        }.frame(minWidth: 320, idealWidth: 420, maxWidth: 480)
     }
 
     private func length(_ count: Int) -> String {
-        let label = count == 1 ? "1 epoch" : "\(count) epochs"
+        let label = count == 1 ? "1 epoch" : "\(count.formatted()) epochs"
         guard let epochSeconds, epochSeconds > 0, epochSeconds <= Int.max / count else { return label }
-        return "\(label) · about \(Duration.seconds(count * epochSeconds).formatted(.units(allowed: [.weeks, .days], width: .wide, maximumUnitCount: 1)))"
+        return "\(label) · about \(Duration.seconds(count * epochSeconds).formatted(.units(allowed: [.weeks, .days, .hours, .minutes], width: .wide, maximumUnitCount: 1)))"
     }
 
     private func consequence(_ count: Int, _ valid: String?) -> String {

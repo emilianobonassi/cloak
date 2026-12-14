@@ -128,17 +128,34 @@ public struct PoidhBounty: Identifiable, Sendable {
         hasClaims = row.hasClaims
     }
 
-    public static func groupedETH(_ exact: String) -> String {
-        let parts = exact.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
-        let whole = Array(parts[0])
-        guard whole.count > 3 else { return exact }
-        var grouped = ""
-        grouped.reserveCapacity(whole.count + whole.count / 3)
-        for (i, ch) in whole.enumerated() {
-            if i > 0 && (whole.count - i) % 3 == 0 { grouped.append(",") }
-            grouped.append(ch)
+    private static func groupDigits(_ digits: Substring, sep: String) -> String {
+        guard digits.count > 3 else { return String(digits) }
+        var out = ""
+        out.reserveCapacity(digits.count + digits.count / 3)
+        for (i, ch) in digits.enumerated() {
+            if i > 0 && (digits.count - i) % 3 == 0 { out.append(sep) }
+            out.append(ch)
         }
-        return parts.count == 2 ? "\(grouped).\(parts[1])" : grouped
+        return out
+    }
+
+    public static func groupedETH(_ exact: String) -> String {
+        let p = exact.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let whole = groupDigits(p[0], sep: ",")
+        return p.count == 2 ? "\(whole).\(p[1])" : whole
+    }
+
+    public var displayTitle: String { let t = title.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? "Untitled" : t }
+    public var requirementsPreview: String { requirements.replacing(/\s+/, with: " ") }
+    public var compactReward: String {
+        guard let exact = Ether.exact(wei: amountWei) else { return reward }
+        let p = exact.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let whole = Self.groupDigits(p[0], sep: Locale.current.groupingSeparator ?? ",")
+        guard p.count == 2 else { return "\(whole) ETH" }
+        let dec = Locale.current.decimalSeparator ?? ".", maxF = p[0].count >= 4 ? 4 : 6
+        let frac = String(p[1].prefix(maxF)).replacing(/0+$/, with: "")
+        if whole == "0" && frac.isEmpty { return "<0\(dec)\(String(repeating: "0", count: maxF - 1))1 ETH" }
+        return frac.isEmpty ? "\(whole) ETH" : "\(whole)\(dec)\(frac) ETH"
     }
 
     public var kind: String { multiplayer ? "Open funding" : "Solo" }

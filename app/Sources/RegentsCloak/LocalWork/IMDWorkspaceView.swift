@@ -1,4 +1,3 @@
-import AppKit
 import CloakChat
 import CloakSupervisor
 import SwiftUI
@@ -17,6 +16,10 @@ struct IMDWorkspaceView: View {
     @State private var requestKind = "report"
     @State private var requestBrief = ""
     @State private var requestSourceURL = ""
+    @State private var settingsWatchLimit = 25
+    @State private var findingsLimit = 25
+    @ScaledMetric(relativeTo: .body) private var actionButtonCap: CGFloat = 200
+    @Environment(\.layoutDirection) private var layoutDirection
 
     private var policyContext: IMDStore.PolicyContext {
         IMDStore.PolicyContext(
@@ -38,9 +41,20 @@ struct IMDWorkspaceView: View {
         TimelineView(.explicit(dates)) { context in
             screen(at: context.date)
         }
-        .onChange(of: connection, initial: true) { _, new in store.connect(new, policy: policyContext) }
-        .onChange(of: policyContext) { _, next in store.connect(connection, policy: next) }
+        .onChange(of: connection, initial: true) { _, new in
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.isActive { return }
+            #endif
+            store.connect(new, policy: policyContext)
+        }
+        .onChange(of: policyContext) { _, next in
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.isActive { return }
+            #endif
+            store.connect(connection, policy: next)
+        }
         .onChange(of: store.route) { _, _ in input = "" }
+        .onChange(of: store.draftCheck) { _, _ in findingsLimit = 25 }
         .onDisappear { store.connect(.hidden, policy: policyContext) }
     }
 
@@ -91,14 +105,14 @@ struct IMDWorkspaceView: View {
             Section {
                 let time = date.formatted(date: .omitted, time: .standard)
                 Label {
-                    Text(verbatim: "IMD paused reads until \(time).")
+                    Text(verbatim: "IMD paused reads until \(time).").fixedSize(horizontal: false, vertical: true)
                 } icon: { Image(systemName: "clock") }
                 .monospacedDigit()
             }
         } else if let failure = store.failure, !store.loading {
             Section {
                 Label {
-                    Text(verbatim: failure)
+                    Text(verbatim: failure).fixedSize(horizontal: false, vertical: true)
                 } icon: { Image(systemName: "exclamationmark.triangle") }
                 .foregroundStyle(.secondary)
             }
@@ -122,10 +136,14 @@ struct IMDWorkspaceView: View {
                 if let stalePill { stalePill }
             }
         }
-        let controls = HStack(spacing: 8) {
+        let controls = TMFlowLayout(spacing: 8) {
             if let snap = activeSnapshot {
-                Text(snap.asOf, format: .dateTime.year().month().day().hour().minute().second())
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                if snap.asOf.timeIntervalSince1970 >= 1_577_836_800 {
+                    Text(snap.asOf, format: .dateTime.year().month().day().hour().minute().second())
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                } else {
+                    Text("Time unknown").font(.caption).foregroundStyle(.secondary)
+                }
             }
             if store.loading {
                 ProgressView().controlSize(.small)
@@ -137,13 +155,8 @@ struct IMDWorkspaceView: View {
                     .accessibilityIdentifier("cloak.imd.refresh")
             }
         }
-        let sections = ViewThatFits(in: .horizontal) {
-            Picker("IMD section", selection: $store.section) {
-                ForEach(IMDSection.allCases) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().fixedSize()
-            Picker("IMD section", selection: $store.section) {
-                ForEach(IMDSection.allCases) { Text($0.shortTitle).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
+        let sections = AdaptiveSegmentedPicker(title: "IMD section", selection: $store.section) {
+            ForEach(IMDSection.allCases) { Text($0.title).tag($0) }
         }.accessibilityIdentifier("cloak.imd.section")
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -154,10 +167,11 @@ struct IMDWorkspaceView: View {
                     HStack(spacing: 6) {
                         Button(action: store.back) {
                             Label {
-                                Text(verbatim: parent.title)
+                                Text(verbatim: parent.title).lineLimit(1).truncationMode(.middle)
                             } icon: { Image(systemName: "chevron.backward") }
                         }
-                        .buttonStyle(.cloakPush).fixedSize()
+                        .buttonStyle(.cloakPush).frame(maxWidth: actionButtonCap)
+                        .help(Text(verbatim: parent.title))
                         .keyboardShortcut("[", modifiers: .command)
                         .accessibilityLabel(Text(verbatim: "Back to \(parent.title)"))
                         Text(verbatim: store.route.title)
@@ -169,7 +183,7 @@ struct IMDWorkspaceView: View {
                 sections
             }
         }
-        .frame(maxWidth: 748, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
@@ -179,7 +193,8 @@ struct IMDWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func watchedListRows(at now: Date, limit: Int, subtitleSuffix: String) -> some View {
+    private func watchedListRows(at now: Date, route: IMDRoute, section: String, subtitleSuffix: String) -> some View {
+        let limit = store.limit(for: route, section: section)
         ForEach(store.watchlist.prefix(limit)) { item in
             let title = item.label ?? (item.kind == "seat" ? "Seat #\(item.value)" : item.value)
             let kindLabel = item.kind == "wallet" ? "Watched wallet" : "Watched seat"
@@ -188,7 +203,7 @@ struct IMDWorkspaceView: View {
                 at: now, middleTruncateTitle: item.kind == "wallet"
             )
         }
-        showMoreButton(shown: min(limit, store.watchlist.count), total: store.watchlist.count)
+        PagedListFooter(total: store.watchlist.count, visible: limitBinding(for: route, section: section), step: 25, noun: "targets")
     }
 
     @ViewBuilder
@@ -202,15 +217,12 @@ struct IMDWorkspaceView: View {
                     Button("Hire the swarm") { store.section = .request }
                         .buttonStyle(.cloakProminent).fixedSize()
                 }
-                Text(
-                    "No wallet key needed to watch and no worker NFT needed to hire. " +
-                    "Remote workers reserve 0 local RAM."
-                )
-                .font(.caption).foregroundStyle(.secondary)
+                Text("No wallet key needed to watch and no worker NFT needed to hire. Remote workers reserve 0 local RAM.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if !store.watchlist.isEmpty {
                 Section {
-                    watchedListRows(at: now, limit: store.limit(for: .workers), subtitleSuffix: "0 local RAM")
+                    watchedListRows(at: now, route: .workers, section: "__watched__", subtitleSuffix: "0 local RAM")
                 } header: {
                     Text(verbatim: "Watched (\(store.watchlist.count.formatted()))").monospacedDigit()
                 }
@@ -224,9 +236,9 @@ struct IMDWorkspaceView: View {
     private func activityTab(at now: Date) -> some View {
         if store.path.count == 1 {
             Section {
-                Picker("Activity filter", selection: $store.activityFilter) {
+                AdaptiveSegmentedPicker(title: "Activity filter", selection: $store.activityFilter) {
                     ForEach(IMDActivityFilter.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden()
+                }
             }
             lookup(at: now).disabled(!store.canInspect(at: now))
         }
@@ -235,32 +247,34 @@ struct IMDWorkspaceView: View {
 
     @ViewBuilder
     private var requestTab: some View {
-        let handoffURL = store.draftCheck.flatMap {
-            $0.disclosureScan.passed ? URL(string: $0.browserHandoffUrl) : nil
-        }
+        let handoffURL = store.draftCheck.flatMap { $0.disclosureScan.passed ? URL(string: $0.browserHandoffUrl) : nil }
+        let overLimit = requestBrief.count > 8_000
+        let urlBind = Binding(get: { requestSourceURL }, set: { requestSourceURL = String($0.prefix(1_024)) })
+        let briefBind = Binding(get: { requestBrief }, set: { requestBrief = String($0.prefix(8_192)) })
         Section("Prepare an IMD request") {
             Picker("Output type", selection: $requestKind) {
                 Text("Sourced report").tag("report")
                 Text("Website").tag("website")
                 Text("Bounded research goal (research-only)").tag("research_goal")
             }
-            TextField("Public source URL (optional https://)", text: $requestSourceURL)
-                .textFieldStyle(.roundedBorder)
-            TextEditor(text: $requestBrief)
-                .font(.body).frame(minHeight: 110)
-                .cloakTextWell(cornerRadius: 6)
-                .accessibilityLabel("Request brief")
+            TextField("Public source URL (optional https://)", text: urlBind)
+                .textFieldStyle(.roundedBorder).environment(\.layoutDirection, .leftToRight)
+            VStack(alignment: .trailing, spacing: 3) {
+                TextEditor(text: briefBind)
+                    .font(.body).frame(minHeight: 110, maxHeight: 280)
+                    .cloakTextWell(cornerRadius: 6).accessibilityLabel("Request brief")
+                Text(verbatim: "\(requestBrief.count.formatted()) / 8,000")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(overLimit ? .red : .secondary)
+            }
             AdaptiveSplitRow(minSpacer: nil) {
                 Button("Run Disclosure Check") {
                     store.runDraftDisclosureCheck(
-                        outputKind: requestKind,
-                        brief: requestBrief,
-                        publicSourceURL: requestSourceURL,
-                        settings: settings
+                        outputKind: requestKind, brief: requestBrief,
+                        publicSourceURL: requestSourceURL, settings: settings
                     )
                 }
                 .buttonStyle(.cloakProminent).fixedSize()
-                .disabled(requestBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(requestBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || overLimit)
             } trailing: {
                 if let handoffURL {
                     Button("Open on explorer.imd.fun…") { onExternalURL(handoffURL) }
@@ -268,7 +282,7 @@ struct IMDWorkspaceView: View {
                 }
             }
             if let err = store.draftError {
-                Label { Text(verbatim: err) } icon: { Image(systemName: "exclamationmark.triangle") }
+                Label { Text(verbatim: err).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.triangle") }
                     .foregroundStyle(.red)
             }
             if let check = store.draftCheck {
@@ -278,25 +292,25 @@ struct IMDWorkspaceView: View {
                     check.disclosureScan.passed ? .ready : .blocked
                 )
                 Text(verbatim: check.boundaryNotice).font(.caption).foregroundStyle(.secondary)
-                ForEach(Array(check.disclosureScan.findings.enumerated()), id: \.offset) { _, finding in
-                    Text(verbatim: "• \(finding)")
-                        .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(Array(check.disclosureScan.findings.prefix(findingsLimit).enumerated()), id: \.offset) { _, finding in
+                    Text(verbatim: "• \(finding)").font(.caption).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                PagedListFooter(total: check.disclosureScan.findings.count, visible: $findingsLimit, step: 25, noun: "findings")
             }
-            Text(
-                "Phase 1–2 runs Cloak's local Two-Way Disclosure Firewall and hands off to explorer.imd.fun. " +
-                "Native paid HTTP checkout (eip155:1 IMD Permit2 + QuoteApproval) arrives in PR 4–5."
-            )
-            .font(.caption).foregroundStyle(.secondary)
+            Text("Phase 1–2 runs Cloak's local Two-Way Disclosure Firewall and hands off to explorer.imd.fun. Native paid HTTP checkout (eip155:1 IMD Permit2 + QuoteApproval) arrives in PR 4–5.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
     private var settingsTab: some View {
+        let watchBind = Binding(get: { watchInput }, set: { watchInput = String($0.prefix(256)) })
         Section("Watched wallets & seats (no key required)") {
             AdaptiveSplitRow(minSpacer: nil) {
-                TextField("0x address or #seat", text: $watchInput).textFieldStyle(.roundedBorder)
+                TextField("0x address or #seat", text: watchBind).textFieldStyle(.roundedBorder)
+                    .environment(\.layoutDirection, .leftToRight)
             } trailing: {
                 Button("Watch") {
                     let trimmed = watchInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -307,51 +321,48 @@ struct IMDWorkspaceView: View {
                 .disabled(IMDRoute.lookup(watchInput) == nil)
             }
             if store.watchlist.isEmpty {
-                Text("No saved wallets or seats yet.").foregroundStyle(.secondary)
+                Text("No saved wallets or seats yet.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(store.watchlist) { entry in
-                    HStack {
+                ForEach(store.watchlist.prefix(settingsWatchLimit)) { entry in
+                    let rawVal = entry.kind == "seat" ? "Seat #\(entry.value)" : entry.value
+                    AdaptiveSplitRow(leadingMinWidth: 160) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: entry.kind == "seat" ? "Seat #\(entry.value)" : entry.value)
-                                .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                                .textSelection(.enabled)
+                            if let lbl = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines), !lbl.isEmpty {
+                                Text(verbatim: lbl).font(.callout.weight(.medium)).lineLimit(1).help(lbl)
+                            }
+                            Text(verbatim: rawVal).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                .textSelection(.enabled).help(entry.value).environment(\.layoutDirection, .leftToRight)
                             Text("Public watch · 0 keys · 0 local RAM")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
+                    } trailing: {
                         Button("Remove") { store.removeWatchTarget(entry) }
                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                 }
+                PagedListFooter(total: store.watchlist.count, visible: $settingsWatchLimit, step: 25, noun: "targets")
             }
         }
         Section("Four IMD identities") {
-            kvRow("1. Watched targets", "\(store.watchlist.count.formatted()) saved · public only")
+            kvRow("1. Watched targets", "\(store.watchlist.count.formatted()) saved · public only", monospacedDigits: true)
             kvRow("2. Owner-control app (P-256)", "Gated until upstream IMD confirms third-party app-links")
-            kvRow(
-                "3. Paid requester (eip155:1 IMD)",
-                "Planned in PR 4–5 (dedicated recoverable WalletKind::Imd + U256 atomic caps)"
-            )
-            kvRow(
-                "4. Local worker runtime (Ed25519)",
-                "Blocked until written license clears IMD UNLICENSED package"
-            )
+            kvRow("3. Paid requester (eip155:1 IMD)", "Planned in PR 4–5 (dedicated recoverable WalletKind::Imd + U256 atomic caps)")
+            kvRow("4. Local worker runtime (Ed25519)", "Blocked until written license clears IMD UNLICENSED package")
         }
         Section("Protocol & capability diagnostics") {
-            kvRow("API host", "api.imd.fun (fixed, redirects disabled)")
+            kvRow("API host", "api.imd.fun (fixed, redirects disabled)", ltr: true)
             if let proto = store.versionProtocol {
                 let commit = store.versionCommit.map { String($0.prefix(12)) } ?? "Build unknown"
-                kvRow("Protocol", "\(proto) · \(commit)")
+                kvRow("Protocol", "\(proto) · \(commit)", monospacedDigits: true, ltr: true)
             }
             kvRow("Advertised actions", store.capabilities?.summary ?? "Unavailable")
             if let unknown = store.capabilities?.unknownServerActions, !unknown.isEmpty {
-                kvRow("Ignored unknown actions", unknown.joined(separator: ", "))
+                let extra = unknown.count > 8 ? " +\((unknown.count - 8).formatted()) more" : ""
+                kvRow("Ignored unknown actions", unknown.prefix(8).joined(separator: ", ") + extra)
             }
-            Text(
-                "IMD reports public activity. Cloak does not verify ownership, " +
-                "admission, runtime access, payment or transaction finality."
-            )
-            .font(.caption).foregroundStyle(.secondary)
+            Text("IMD reports public activity. Cloak does not verify ownership, admission, runtime access, payment or transaction finality.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -363,9 +374,10 @@ struct IMDWorkspaceView: View {
         } else if store.loading {
             Section {
                 Text(verbatim: "Reading \(store.route.title) from IMD…").foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } else if store.failure == nil {
-            Section { Text("No snapshot yet.").foregroundStyle(.secondary) }
+            Section { Text("No snapshot yet.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
     }
 
@@ -378,25 +390,16 @@ struct IMDWorkspaceView: View {
             AdaptiveSplitRow(minSpacer: nil) {
                 TextField(hint, text: clamped, prompt: Text(hint))
                     .labelsHidden().textFieldStyle(.roundedBorder)
+                    .environment(\.layoutDirection, .leftToRight)
                     .accessibilityIdentifier("cloak.imd.lookup")
                     .onSubmit {
-                        if store.canInspect(at: now), let next {
-                            input = ""
-                            store.show(next)
-                        }
+                        if store.canInspect(at: now), let next { input = ""; store.show(next) }
                     }
             } trailing: {
                 HStack(spacing: 8) {
-                    if !input.isEmpty {
-                        Button("Clear") { input = "" }.controlSize(.small).fixedSize()
-                    }
-                    Button(workers ? "Inspect" : "View") {
-                        if let next {
-                            input = ""
-                            store.show(next)
-                        }
-                    }
-                    .buttonStyle(.cloakProminent).fixedSize().disabled(next == nil)
+                    if !input.isEmpty { Button("Clear") { input = "" }.controlSize(.small).fixedSize() }
+                    Button(workers ? "Inspect" : "View") { if let next { input = ""; store.show(next) } }
+                        .buttonStyle(.cloakProminent).fixedSize().disabled(next == nil)
                 }
             }
             Text(
@@ -404,37 +407,37 @@ struct IMDWorkspaceView: View {
                     ? "Enter a seat #, 42-char 0x address, job UUID, or canonical explorer.imd.fun link."
                     : "Public lookups go to api.imd.fun and auto-route without a wallet connection."
             )
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func review(_ snapshot: IMDSnapshot, at now: Date) -> some View {
-        Section {
-            AdaptiveSplitRow(alignment: .top, spacing: 10) {
+        let summaryText = localizeTimestamps(snapshot.summary)
+        return Section {
+            ResponsiveActionRow(alignment: .top, minWidth: 180) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: snapshot.summary)
-                        .font(.callout.weight(.medium)).monospacedDigit()
+                    Text(verbatim: summaryText).font(.callout.weight(.medium)).monospacedDigit()
                         .fixedSize(horizontal: false, vertical: true)
+                        .help(summaryText == snapshot.summary ? "" : snapshot.summary)
                     if let previous = snapshot.previous {
-                        Text(verbatim: "Previously · \(previous)")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        let prevText = localizeTimestamps(previous)
+                        Text(verbatim: "Previously · \(prevText)").font(.caption).monospacedDigit()
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .help(prevText == previous ? "" : previous)
                     }
                 }
-            } trailing: {
-                Button("Draft in Chat") {
-                    openDraft(snapshot.draft(stale: isStale(snapshot, at: now)))
-                }
-                .buttonStyle(.cloakPush).fixedSize()
-                .help("Opens an isolated unsent status review in local Chat without public text or identifiers.")
-                .accessibilityIdentifier("cloak.imd.draft")
+            } actions: {
+                Button("Draft in Chat") { openDraft(snapshot.draft(stale: isStale(snapshot, at: now))) }
+                    .buttonStyle(.cloakPush).fixedSize()
+                    .help("Opens an isolated unsent status review in local Chat without public text or identifiers.")
+                    .accessibilityIdentifier("cloak.imd.draft")
             }
             if !chatAvailable {
-                HStack(spacing: 6) {
-                    Text("Chat will open automatically when drafting.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Open Chat") { AppDelegate.current?.showChat() }
-                        .buttonStyle(.link).font(.caption)
+                AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
+                    Text("Chat will open automatically when drafting.").font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Open Chat") { AppDelegate.current?.showChat() }.buttonStyle(.link).font(.caption).fixedSize()
                 }
             }
         }
@@ -442,43 +445,39 @@ struct IMDWorkspaceView: View {
 
     @ViewBuilder
     private func renderPage(_ page: IMDPageView, at now: Date) -> some View {
-        let curLimit = store.limit(for: store.route)
         if store.route == .activity && store.activityFilter == .mine {
             Section("My paid orders") {
                 Text("No linked paid orders yet (native paid checkout arrives in PR 4–5).")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } else if store.route == .activity && store.activityFilter == .watching {
             if store.watchlist.isEmpty {
                 Section("Watched activity") {
                     Text("Add a watched wallet or seat in Wallet & Settings to inspect watched targets.")
-                        .foregroundStyle(.secondary)
-                    Button("Open Wallet & Settings") { store.section = .settings }
-                        .buttonStyle(.cloakPush).fixedSize()
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Button("Open Wallet & Settings") { store.section = .settings }.buttonStyle(.cloakPush).fixedSize()
                 }
             } else {
                 Section {
-                    watchedListRows(at: now, limit: curLimit, subtitleSuffix: "inspect recent work")
-                    Text(
-                        "Public IMD /jobs rows do not list seat or wallet IDs. " +
-                        "Inspect a watched target above to review its recent work."
-                    )
-                    .font(.caption).foregroundStyle(.secondary)
+                    watchedListRows(at: now, route: store.route, section: "__watching__", subtitleSuffix: "inspect recent work")
+                    Text("Public IMD /jobs rows do not list seat or wallet IDs. Inspect a watched target above to review its recent work.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } header: {
                     Text(verbatim: "Watched targets (\(store.watchlist.count.formatted()))").monospacedDigit()
                 }
             }
         } else {
-            ForEach(Array(page.sections.enumerated()), id: \.offset) { _, sec in
+            ForEach(Array(page.sections.enumerated()), id: \.offset) { idx, sec in
+                let key = "\(idx):\(sec.title)"
                 if sec.collapsible {
                     Section {
                         DisclosureGroup {
-                            sectionBody(sec, at: now, limit: curLimit)
+                            sectionBody(sec, at: now, sectionKey: key)
                         } label: { Text(verbatim: sec.title).monospacedDigit() }
                     }
                 } else {
                     Section {
-                        sectionBody(sec, at: now, limit: curLimit)
+                        sectionBody(sec, at: now, sectionKey: key)
                     } header: { Text(verbatim: sec.title).monospacedDigit() }
                 }
             }
@@ -486,24 +485,30 @@ struct IMDWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func sectionBody(_ sec: IMDPageSection, at now: Date, limit: Int) -> some View {
+    private func sectionBody(_ sec: IMDPageSection, at now: Date, sectionKey: String) -> some View {
+        let limit = store.limit(for: store.route, section: sectionKey)
         if let headline = sec.headline {
-            Text(verbatim: headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            let loc = localizeTimestamps(headline)
+            Text(verbatim: loc).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .help(loc == headline ? "" : headline)
         }
-        if let progress = sec.progress {
-            progressBar(progress)
-        }
+        if let progress = sec.progress { progressBar(progress) }
         ForEach(Array(sec.facts.enumerated()), id: \.offset) { _, fact in
             if let tone = fact.tone {
-                LabeledContent { StatusPill(fact.value, tone.tone) } label: { Text(verbatim: fact.label) }
+                AdaptiveSplitRow {
+                    Text(verbatim: fact.label).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    StatusPill(fact.value, tone.tone)
+                }
             } else if fact.copyable {
                 copyableRow(fact.label, fact.value, copyable: true)
             } else {
-                kvRow(fact.label, fact.value, monospacedDigits: true)
+                let loc = localizeTimestamps(fact.value)
+                kvRow(fact.label, loc, monospacedDigits: true, tooltip: loc == fact.value ? nil : fact.value)
             }
         }
         if sec.rows.isEmpty, let empty = sec.emptyText {
-            Text(verbatim: empty).foregroundStyle(.secondary)
+            Text(verbatim: empty).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             ForEach(Array(sec.rows.prefix(limit).enumerated()), id: \.offset) { _, item in
                 VStack(alignment: .leading, spacing: 3) {
@@ -516,48 +521,45 @@ struct IMDWorkspaceView: View {
                     }
                 }
             }
-            showMoreButton(shown: min(limit, sec.rows.count), total: sec.rows.count)
+            PagedListFooter(total: sec.rows.count, visible: limitBinding(for: store.route, section: sectionKey), step: 25)
         }
         if let footer = sec.footer {
-            Text(verbatim: footer).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: footer).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
     private func progressBar(_ p: IMDProgress) -> some View {
         if p.total > 0 {
-            let clamped = min(p.accepted, p.total)
+            let clamped = min(p.accepted, p.total), over = p.accepted > p.total
             ProgressView(value: Double(clamped), total: Double(p.total)) {
                 Text(verbatim: "\(p.unit.capitalized) accepted")
             } currentValueLabel: {
-                Text(verbatim: "\(p.accepted.formatted()) of \(p.total.formatted())").monospacedDigit()
+                Text(verbatim: "\(p.accepted.formatted()) of \(p.total.formatted())\(over ? " (over target)" : "")")
+                    .monospacedDigit().foregroundStyle(over ? .orange : .secondary)
             }
+            .tint(over ? .orange : .accentColor)
         }
     }
 
-    @ViewBuilder
-    private func showMoreButton(shown: Int, total: Int) -> some View {
-        if total > shown {
-            let nextBatch = min(25, total - shown)
-            Button {
-                store.showMore(for: store.route)
-            } label: {
-                let text = "Show \(nextBatch.formatted()) more (\(shown.formatted()) of \(total.formatted()) shown)"
-                Text(verbatim: text).monospacedDigit()
-            }
+    private func limitBinding(for route: IMDRoute, section: String) -> Binding<Int> {
+        Binding(get: { store.limit(for: route, section: section) }, set: { store.setLimit($0, for: route, section: section) })
+    }
+
+    private func localizeTimestamps(_ text: String) -> String {
+        guard text.contains(" UTC") else { return text }
+        return text.replacing(/\b(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\b/) { m in
+            imdDate("\(m.1)T\(m.2)Z")?.formatted(date: .abbreviated, time: .shortened) ?? String(m.0)
         }
     }
 
-    private func kvRow(_ label: String, _ value: String, monospacedDigits: Bool = false) -> some View {
+    private func kvRow(_ label: String, _ value: String, monospacedDigits: Bool = false, ltr: Bool = false, tooltip: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
-            Group {
-                if monospacedDigits { Text(verbatim: value).monospacedDigit() }
-                else { Text(verbatim: value) }
-            }
-            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.vertical, 1)
+            Group { if monospacedDigits { Text(verbatim: value).monospacedDigit() } else { Text(verbatim: value) } }
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .help(tooltip ?? "").environment(\.layoutDirection, ltr ? .leftToRight : layoutDirection)
+        }.padding(.vertical, 1)
     }
 
     private func copyableRow(_ label: String, _ value: String, copyable: Bool = true) -> some View {
@@ -565,47 +567,44 @@ struct IMDWorkspaceView: View {
             HStack {
                 Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if copyable {
-                    Button("Copy") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(value, forType: .string)
-                    }
-                    .buttonStyle(.link).font(.caption).fixedSize()
-                }
+                if copyable { CopyButton("Copy \(label)", side: 22, text: value) }
             }
-            Text(verbatim: value)
-                .font(.caption.monospaced()).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.vertical, 1)
+            Text(verbatim: value).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+        }.padding(.vertical, 1)
     }
 
     private func row(
         _ title: String, _ detail: String, _ status: String, _ tone: Tone, _ target: IMDRoute?,
         at now: Date, fullTitle: Bool = false, middleTruncateTitle: Bool = false
     ) -> some View {
-        AdaptiveSplitRow(alignment: .firstTextBaseline) {
+        let displayTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled" : title
+        let detailText = localizeTimestamps(detail)
+        return ResponsiveActionRow(alignment: .firstTextBaseline, minWidth: 180) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title)
+                Text(verbatim: displayTitle)
                     .lineLimit(fullTitle ? nil : (middleTruncateTitle ? 1 : 2))
                     .truncationMode(middleTruncateTitle ? .middle : .tail)
-                    .help(Text(verbatim: title))
-                Text(verbatim: detail).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: fullTitle)
+                    .environment(\.layoutDirection, middleTruncateTitle ? .leftToRight : layoutDirection)
+                    .help(Text(verbatim: displayTitle))
+                Text(verbatim: detailText).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).help(detailText == detail ? "" : detail)
             }
-        } trailing: {
+        } actions: {
             AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
-                StatusPill(status, tone).fixedSize()
+                StatusPill(status, tone)
             } trailing: {
                 if let target {
-                    let label = title == target.title ? "Inspect" : target.title
+                    let label = displayTitle == target.title ? "Inspect" : target.title
                     Button { store.show(target) } label: {
                         Text(verbatim: label).lineLimit(1).truncationMode(.middle)
                     }
                     .buttonStyle(.cloakPush).controlSize(.small)
-                    .frame(maxWidth: 160).fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 0, maxWidth: actionButtonCap).fixedSize(horizontal: false, vertical: true)
                     .disabled(!store.canInspect(at: now))
                     .help(Text(verbatim: "Inspect \(target.title)"))
-                    .accessibilityLabel(Text(verbatim: "Inspect \(target.title) · \(title)"))
+                    .accessibilityLabel(Text(verbatim: "Inspect \(target.title) · \(displayTitle)"))
                 }
             }
         }

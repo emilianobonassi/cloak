@@ -132,6 +132,17 @@ public final class PoidhStore {
     private var verifyTokens: [PoidhID: UUID] = [:]
     private var withdrawalToken: UUID?
     private var proofToken: UUID?
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var isBreakUIFixture = false
+    public func applyBreakUIFixture(
+        page: PoidhPage?, pin: PoidhID?, focus: PoidhID?,
+        withdrawalError: String?, proofError: String?
+    ) {
+        isBreakUIFixture = true
+        self.page = page; self.pin = pin; self.focus = focus
+        self.withdrawalError = withdrawalError; self.proofError = proofError
+    }
+    #endif
 
     public init() {}
 
@@ -143,6 +154,9 @@ public final class PoidhStore {
     public func cancel() { pending = nil }
 
     public func connect(_ next: WorkReadConnection) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         guard connection != next else { return }
         connection = next
         pending = nil
@@ -178,6 +192,9 @@ public final class PoidhStore {
     }
 
     public func load(_ item: PoidhPendingRead, using session: URLSession? = nil) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { pending = nil; return }
+        #endif
         let read = item.read
         guard !Task.isCancelled, pending == item else { return }
         guard let resolved = session ?? activeSession else { pending = nil; return }

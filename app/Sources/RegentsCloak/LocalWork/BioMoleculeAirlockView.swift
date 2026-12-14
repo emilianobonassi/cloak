@@ -15,6 +15,8 @@ struct BioMoleculeAirlockView: View {
     @State private var roleMemberID = ""
     @State private var roleTarget = "contributor"
     @State private var labFilesLimit = 25
+    @ScaledMetric(relativeTo: .caption) private var draftMinH: CGFloat = 88
+    @ScaledMetric(relativeTo: .caption) private var draftMaxH: CGFloat = 168
 
     private var labs: [MoleculeLabDTO] { activeSnap?.labs ?? [] }
     private var activeLab: MoleculeLabDTO? {
@@ -41,10 +43,10 @@ struct BioMoleculeAirlockView: View {
 
     private var macAirlockColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Label("On Your Mac · IP X-Ray Airlock", systemImage: "viewfinder")
                     .font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
+            } trailing: {
                 StatusPill("Stays Local Until Approved", .ready, symbol: "lock.shield")
             }
 
@@ -69,7 +71,9 @@ struct BioMoleculeAirlockView: View {
             .background(isDropTargeted ? Color.accentColor.opacity(0.09) : Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(isDropTargeted ? Color.accentColor : Color.primary.opacity(0.14), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleFileDrop(providers)
+                FileDropHelper.handleFileURLs(providers, firstOnly: true) { urls in
+                    if let url = urls.first, url.isFileURL { Task { await store.stageLabFile(at: url) } }
+                }
             }
 
             HStack(spacing: 6) {
@@ -79,29 +83,29 @@ struct BioMoleculeAirlockView: View {
             }
 
             if showInlineComposer {
+                let draftBytes = store.inlineDraftText.utf8.count
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                         TextField("Draft filename", text: $store.inlineDraftName)
                             .textFieldStyle(.roundedBorder).font(.caption).frame(maxWidth: 200)
-                        Spacer()
+                    } trailing: {
                         Button("Run X-Ray Scan") { Task { await store.stageInlineDraft() } }
-                            .buttonStyle(.cloakProminent).controlSize(.small)
+                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             .disabled(store.inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                     }
                     TextEditor(text: $store.inlineDraftText)
                         .font(.system(.caption, design: .monospaced))
-                        .frame(height: 88)
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+                        .scrollContentBackground(.hidden).autocorrectionDisabled()
+                        .frame(minHeight: draftMinH, maxHeight: draftMaxH)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .cloakTextWell(cornerRadius: 6)
+                    Text(verbatim: "\(ScienceUI.fileSize(UInt64(draftBytes))) / 2 MiB")
+                        .font(.caption2).foregroundStyle(draftBytes > 2 * 1024 * 1024 ? .red : .secondary).monospacedDigit()
                 }
             }
 
-            if let staged = store.stagedPayload {
-                xrayReportCard(staged)
-            }
-        }
-        .padding(14)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+            if let staged = store.stagedPayload { xrayReportCard(staged) }
+        }.bioCard(pad: 14, radius: 12, fill: 0.025)
     }
 
     private func xrayReportCard(_ staged: StagedSciencePayloadDTO) -> some View {
@@ -112,19 +116,21 @@ struct BioMoleculeAirlockView: View {
             TMFlowLayout(spacing: 6) {
                 StatusPill(passed ? "X-Ray Clear" : "X-Ray Blocked", passed ? .ready : .blocked, symbol: passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                 Text(verbatim: staged.fileName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight).help(staged.fileName)
                 Text(verbatim: ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes))))
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
 
-            HStack(spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
                 xrayCounter("Secrets", count: scan?.secretCount ?? 0, alertWhenNonZero: true)
                 xrayCounter("PII", count: scan?.piiCount ?? 0, alertWhenNonZero: true)
                 xrayCounter("Private Hits", count: scan?.privateTermHits.count ?? 0, alertWhenNonZero: true)
                 xrayCounter("Meta Stripped", count: scrub?.removedFields.count ?? 0, alertWhenNonZero: false)
             }
 
-            Text(verbatim: "Frozen SHA-256: \(staged.frozenSha256.prefix(24))…")
-                .font(.caption2.monospaced()).foregroundStyle(.secondary).help(staged.frozenSha256)
+            Text(verbatim: "Frozen SHA-256: \(staged.frozenSha256)")
+                .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .environment(\.layoutDirection, .leftToRight).help(staged.frozenSha256)
 
             let allFindings = (scan?.findings ?? [])
                 + (scan?.privateTermHits.map { "Private term matched: \($0)" } ?? [])
@@ -133,6 +139,9 @@ struct BioMoleculeAirlockView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(allFindings.prefix(8).enumerated()), id: \.offset) { _, finding in
                         ScienceUI.wrappedNote("• \(finding)", color: .red)
+                    }
+                    if allFindings.count > 8 {
+                        ScienceUI.wrappedNote("+ \((allFindings.count - 8).formatted()) more", color: .red).monospacedDigit()
                     }
                 }
                 .padding(8)
@@ -143,21 +152,21 @@ struct BioMoleculeAirlockView: View {
             if let preview = staged.disclosure?.exactPreview, !preview.isEmpty {
                 Text(verbatim: String(preview.prefix(600)))
                     .font(.system(.caption2, design: .monospaced))
-                    .lineLimit(6)
-                    .padding(8)
+                    .lineLimit(6).padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.layoutDirection, .leftToRight)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
             }
 
-            HStack(spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Picker("Visibility", selection: $store.stageVisibility) {
                     Text("Local Confidential (Default)").tag("localConfidential")
                     Text("Private · Client-Encrypted (Not ZK)").tag("privateEncryptedLocally")
                     Text("Public").tag("public")
-                }.labelsHidden().controlSize(.small)
-                Spacer()
+                }.labelsHidden().controlSize(.small).frame(maxWidth: 220)
+            } trailing: {
                 Button("Queue for Lab Approval") { Task { await store.proposeStagedUpload() } }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
+                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                     .disabled(!passed || store.isBusy)
             }
         }
@@ -169,9 +178,9 @@ struct BioMoleculeAirlockView: View {
     private func xrayCounter(_ title: String, count: Int, alertWhenNonZero: Bool) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(verbatim: count.formatted())
-                .font(.callout.weight(.semibold)).monospacedDigit()
+                .font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
                 .foregroundStyle(alertWhenNonZero && count > 0 ? Color.red : Color.primary)
-            Text(verbatim: title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(verbatim: title).font(.caption2).foregroundStyle(.secondary).lineLimit(2).minimumScaleFactor(0.85)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -182,29 +191,30 @@ struct BioMoleculeAirlockView: View {
 
     private var moleculeRoomColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Label("Molecule Lab Data Room", systemImage: "folder.badge.person.crop")
                     .font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
+            } trailing: {
                 if !labs.isEmpty {
                     Picker("Lab", selection: $store.selectedLabID) {
                         ForEach(labs) { lab in
                             Text(verbatim: ScienceUI.nonEmpty(lab.name, lab.labId)).tag(lab.labId)
                         }
                     }
-                    .labelsHidden().controlSize(.small).fixedSize()
+                    .labelsHidden().controlSize(.small).frame(maxWidth: 220)
                     .onChange(of: store.selectedLabID) { _, id in Task { await store.selectLab(id) } }
                 }
             }
 
             if let lab = activeLab {
+                let labSummary = ScienceUI.nonEmpty(lab.summary, "")
                 VStack(alignment: .leading, spacing: 6) {
                     TMFlowLayout(spacing: 6) {
                         StatusPill(lab.evidenceState == "liveVerified" ? "Live-verified" : (lab.evidenceState == "sourceObserved" ? "Source-observed (Read-Only)" : "Documented"), lab.evidenceState == "liveVerified" ? .ready : .attention)
                         StatusPill("Chain \(lab.chainId)", .off)
                         StatusPill(activeSnap?.envelopeVerified == true ? "Envelope Verified" : "Envelope Unverified · Fail-Closed", .attention)
                     }
-                    ScienceUI.wrappedNote(lab.summary, color: .primary, lineLimit: 3)
+                    if !labSummary.isEmpty { ScienceUI.wrappedNote(labSummary, color: .primary, lineLimit: 3).help(labSummary) }
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "key.horizontal").font(.caption).foregroundStyle(.orange)
                         ScienceUI.wrappedNote("Key access map: Private files are encrypted locally with Contributors + Owner + Molecule key service (NOT zero-knowledge). Unknown visibility defaults to Local Confidential.", color: .orange)
@@ -225,23 +235,26 @@ struct BioMoleculeAirlockView: View {
                         }.buttonStyle(.cloakPush).controlSize(.small)
                     }
                     if showRoleComposer {
+                        let memberField = TextField("Member handle or 0x address", text: $roleMemberID)
+                            .textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
+                        let rolePicker = Picker("Role", selection: $roleTarget) {
+                            Text("Contributor").tag("contributor")
+                            Text("Viewer").tag("viewer")
+                            Text("Agent Contributor").tag("agentContributor")
+                        }.labelsHidden().controlSize(.small).frame(maxWidth: 160)
+                        let queueBtn = Button("Queue") {
+                            let member = roleMemberID; let role = roleTarget; roleMemberID = ""
+                            Task { await store.proposeRoleChange(memberID: member, role: role) }
+                        }
+                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        .disabled(roleMemberID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                TextField("Member handle or 0x address", text: $roleMemberID)
-                                    .textFieldStyle(.roundedBorder).font(.caption)
-                                Picker("Role", selection: $roleTarget) {
-                                    Text("Contributor").tag("contributor")
-                                    Text("Viewer").tag("viewer")
-                                    Text("Agent Contributor").tag("agentContributor")
-                                }.labelsHidden().controlSize(.small).fixedSize()
-                                Button("Queue") {
-                                    let member = roleMemberID
-                                    let role = roleTarget
-                                    roleMemberID = ""
-                                    Task { await store.proposeRoleChange(memberID: member, role: role) }
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 6) { memberField.frame(minWidth: 150); rolePicker; queueBtn }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    memberField
+                                    AdaptiveSplitRow(spacing: 6, verticalSpacing: 6) { rolePicker } trailing: { queueBtn }
                                 }
-                                .buttonStyle(.cloakProminent).controlSize(.small)
-                                .disabled(roleMemberID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                             }
                             Text("Owner role changes are blocked in automation and require direct human action.")
                                 .font(.caption2).foregroundStyle(.secondary)
@@ -255,39 +268,37 @@ struct BioMoleculeAirlockView: View {
                 .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            if activeLabFiles.isEmpty {
+            if activeLab == nil {
+                ScienceUI.wrappedNote("No Molecule Lab selected or loaded.")
+            } else if activeLabFiles.isEmpty {
                 ScienceUI.wrappedNote("No files in this Molecule Lab yet.")
             } else {
                 ForEach(activeLabFiles.prefix(labFilesLimit)) { file in
                     MoleculeFileLineageCard(file: file)
                 }
-                if activeLabFiles.count > labFilesLimit {
-                    Button("Show more files (\(labFilesLimit.formatted()) of \(activeLabFiles.count.formatted()))") { labFilesLimit += 25 }
-                        .buttonStyle(.cloakPush).controlSize(.small)
-                }
+                BioPagedFooter(total: activeLabFiles.count, limit: $labFilesLimit, step: 25, noun: "files")
             }
-        }
-        .padding(14)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        }.bioCard(pad: 14, radius: 12, fill: 0.025)
     }
 
     private var legalAndContractsCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        let contracts = activeSnap?.contracts ?? []
+        return VStack(alignment: .leading, spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Text(verbatim: activeSnap?.rightsInterpretation ?? "Rights interpretation: Not computed by Cloak")
-                    .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                    .font(.callout.weight(.semibold)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("cloak.bio.rightsNotComputed")
-                Spacer()
+            } trailing: {
                 StatusPill("Owner Role: Human Only", .working, symbol: "person.badge.shield.checkmark")
             }
             ScienceUI.wrappedNote("Holding a LabNFT or IP Token does not establish legal patent ownership. Base Labs contracts stay read-only until verified against an official Molecule deployment registry.")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 8)], spacing: 8) {
-                ForEach((activeSnap?.contracts ?? []).prefix(10)) { c in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], spacing: 8) {
+                ForEach(contracts.prefix(10)) { c in
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: "\(c.name) · Chain \(c.chainId)").font(.caption.weight(.medium)).monospacedDigit()
-                            Text(verbatim: c.address).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(c.address)
+                            Text(verbatim: c.address).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(c.address)
                         }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         StatusPill(c.evidenceState == "liveVerified" ? "Verified" : (c.evidenceState == "sourceObserved" ? "Observed" : "Docs"), c.evidenceState == "liveVerified" ? .ready : .attention)
                     }
@@ -295,28 +306,11 @@ struct BioMoleculeAirlockView: View {
                     .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
                 }
             }
-        }
-        .padding(14)
-        .background(Color.primary.opacity(0.02), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
-    }
-
-    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL? = if let data = item as? Data {
-                URL(dataRepresentation: data, relativeTo: nil)
-            } else if let u = item as? URL {
-                u
-            } else {
-                nil
+            if contracts.count > 10 {
+                Text(verbatim: "+ \(ScienceUI.plural(contracts.count - 10, "more contract", "more contracts"))")
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
-            guard let url, url.isFileURL else { return }
-            Task { @MainActor in await store.stageLabFile(at: url) }
-        }
-        return true
+        }.bioCard(pad: 14, radius: 12, fill: 0.02)
     }
 }
 
@@ -325,27 +319,29 @@ private struct MoleculeFileLineageCard: View {
     @State private var isHovered = false
 
     var body: some View {
+        let displayPath = ScienceUI.nonEmpty(file.path, file.fileId)
+        let badge = file.agentContributionBadge.map { ScienceUI.nonEmpty($0, "") } ?? ""
         VStack(alignment: .leading, spacing: 4) {
             TMFlowLayout(spacing: 6) {
                 Image(systemName: file.encryptedLocally ? "lock.doc" : "doc.text")
                     .font(.caption).foregroundStyle(file.encryptedLocally ? Color.accentColor : .orange)
-                Text(verbatim: ScienceUI.nonEmpty(file.path, file.fileId))
-                    .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(file.path)
+                Text(verbatim: displayPath)
+                    .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight).help(displayPath)
                 StatusPill("v\(file.version.formatted())", .off)
-                if let badge = file.agentContributionBadge, !badge.isEmpty {
+                if !badge.isEmpty {
                     StatusPill(badge, .working, symbol: "cpu")
                 } else {
                     StatusPill("Human Author", .off, symbol: "person")
                 }
             }
             ScienceUI.wrappedNote(file.encryptionLabel, color: file.encryptedLocally ? .secondary : .orange)
-            Text(verbatim: "SHA-256 \(file.contentSha256.prefix(18))… · \(ScienceUI.fileSize(file.sizeBytes)) · Zero-Knowledge: No")
-                .font(.caption2.monospaced().monospacedDigit()).foregroundStyle(.secondary)
+            Text(verbatim: "SHA-256 \(file.contentSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(file.contentSha256)
+            Text(verbatim: "\(ScienceUI.fileSize(file.sizeBytes)) · Zero-Knowledge: No")
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(isHovered ? 0.045 : 0.02), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75))
+        .bioCard(pad: 9, radius: 8, fill: isHovered ? 0.045 : 0.02, stroke: 0.07)
         .onHover { isHovered = $0 }
     }
 }

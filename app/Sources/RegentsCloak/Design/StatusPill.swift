@@ -35,12 +35,12 @@ enum Tone: Sendable {
 
 /// Compact state pill with automatic differentiate-without-color symbol fallback.
 struct StatusPill: View {
-    private let text: String; private let tone: Tone; private let symbol: String?
+    private let text: String; private let tone: Tone; private let symbol: String?; private let truncatable: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityDifferentiateWithoutColor) private var withoutColor
 
-    init(_ text: String, _ tone: Tone, symbol: String? = nil) {
-        self.text = text; self.tone = tone; self.symbol = symbol
+    init(_ text: String, _ tone: Tone, symbol: String? = nil, truncatable: Bool = true) {
+        self.text = text; self.tone = tone; self.symbol = symbol; self.truncatable = truncatable
     }
 
     var body: some View {
@@ -54,7 +54,7 @@ struct StatusPill: View {
         .foregroundStyle(tone.ink(in: scheme))
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(tone.color.opacity(scheme == .dark ? 0.22 : 0.14), in: Capsule())
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize(horizontal: !truncatable, vertical: true)
         .help(text)
         .accessibilityElement(children: .combine)
     }

@@ -32,7 +32,7 @@ struct SphereGallerySearchBar: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField(placeholder, text: $text).textFieldStyle(.plain).font(.callout).frame(width: width)
+            TextField(placeholder, text: $text).textFieldStyle(.plain).font(.callout).frame(minWidth: 110, idealWidth: width, maxWidth: 220)
             if !text.isEmpty {
                 Button { text = "" } label: {
                     Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
@@ -55,13 +55,14 @@ struct SphereFilterPill: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 if let symbol { Image(systemName: symbol).font(.caption2) }
-                Text(verbatim: title)
+                Text(verbatim: title).lineLimit(1)
             }
             .font(.caption.weight(active ? .semibold : .medium))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(active ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
             .foregroundStyle(active ? Color.white : Color.primary)
+            .fixedSize()
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -72,13 +73,14 @@ struct PinToggleButton: View {
     let pinned: Bool
     let title: String
     let action: () -> Void
+    @ScaledMetric(relativeTo: .caption2) private var side: CGFloat = 22
 
     var body: some View {
         Button(action: action) {
             Image(systemName: pinned ? "pin.fill" : "pin")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(pinned ? Color.accentColor : Color.secondary)
-                .frame(width: 22, height: 22)
+                .frame(width: side, height: side)
                 .background(
                     (pinned ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055)),
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)

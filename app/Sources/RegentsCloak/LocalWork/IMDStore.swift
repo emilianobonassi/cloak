@@ -45,7 +45,8 @@ final class IMDStore {
     private(set) var capabilities: IMDCapabilityMatrix?
     private(set) var watchlist: [IMDWatchEntry] = []
     private(set) var retryAfter: Date?
-    private(set) var listLimits: [IMDRoute: Int] = [:]
+    struct ListLimitKey: Hashable, Sendable { let route: IMDRoute; let section: String }
+    private(set) var listLimits: [ListLimitKey: Int] = [:]
     private(set) var draftCheck: IMDDraftCheckReply?
     private(set) var draftError: String?
     private(set) var loading = false
@@ -64,8 +65,9 @@ final class IMDStore {
 
     func canRead(at now: Date) -> Bool { available && (retryAfter ?? .distantPast) <= now }
     func canInspect(at now: Date) -> Bool { canRead(at: now) && protocolFailure == nil }
-    func limit(for route: IMDRoute) -> Int { listLimits[route] ?? 25 }
-    func showMore(for route: IMDRoute) { listLimits[route] = limit(for: route) + 25 }
+    func limit(for route: IMDRoute, section: String = "") -> Int { listLimits[ListLimitKey(route: route, section: section)] ?? 25 }
+    func setLimit(_ value: Int, for route: IMDRoute, section: String = "") { listLimits[ListLimitKey(route: route, section: section)] = max(25, value) }
+    func showMore(for route: IMDRoute, section: String = "") { setLimit(limit(for: route, section: section) + 25, for: route, section: section) }
 
     /// Silent cancellation without stamping false `"Refresh cancelled."` error (SM-2).
     private func abortPending(markInterruptedRefresh: Bool) {
@@ -122,7 +124,7 @@ final class IMDStore {
             }
             section = next.section
         }
-        listLimits[next] = 25
+        listLimits = listLimits.filter { $0.key.route != next }
         snapshots = snapshots.filter {
             $0.key == .workers || $0.key == .activity || path.contains($0.key)
         }

@@ -58,6 +58,29 @@ final class MalibuStore {
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var isBreakUIFixture = false
+    init(breakUIFixture: Bool) { self.isBreakUIFixture = breakUIFixture }
+    func applyBreakUIFixture(
+        status: MalibuStatusResponse?, statsByModel: [String: MalibuModelStatRow],
+        modelsCatalog: MalibuModelsResponse?, disclosures: MalibuDisclosureSummary,
+        lastUpdated: Date?, networkError: String?, rateLimitRetryAfter: String?,
+        localProbe: LocalHostProbe, hasInviteKey: Bool, hasApiKey: Bool,
+        lastCLIAction: MalibuCLIAction?, lastCLIOutput: String, lastCLIExitCode: Int32?,
+        cliVersion: String?, hostDaemonRunning: Bool,
+        stagedScript: MalibuStagedScript?, installerMessage: String?
+    ) {
+        self.status = status; self.statsByModel = statsByModel; self.modelsCatalog = modelsCatalog
+        self.disclosures = disclosures; self.lastUpdated = lastUpdated; self.networkError = networkError
+        if let retry = rateLimitRetryAfter {
+            _ = MalibuPostureGate.applyRateLimitIfNeeded(statusCode: 429, retryAfterHeader: retry, gate: &rateLimitGate)
+        }
+        self.localProbe = localProbe; self.hasInviteKey = hasInviteKey; self.hasApiKey = hasApiKey
+        self.lastCLIAction = lastCLIAction; self.lastCLIOutput = lastCLIOutput; self.lastCLIExitCode = lastCLIExitCode
+        self.cliVersion = cliVersion; self.hostDaemonRunning = hostDaemonRunning
+        self.stagedScript = stagedScript; self.installerMessage = installerMessage
+    }
+    #endif
 
     private static let directSession = URLSession.cloakEphemeralNoRedirect(
         requestTimeout: 15,
@@ -84,6 +107,9 @@ final class MalibuStore {
     }
 
     func refreshKeychainPresence() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         let invitePresent = (try? await ProviderKeychain.malibuInvite.has()) ?? false
         let apiPresent = (try? await ProviderKeychain.malibu.has()) ?? false
         hasInviteKey = invitePresent
@@ -112,6 +138,9 @@ final class MalibuStore {
 
     /// Offloads local filesystem checks off `@MainActor` with monotonic generation guarding.
     func refreshLocalHostProbe() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         probeGeneration &+= 1
         let gen = probeGeneration
         let probed = await Task.detached(priority: .utility) {
@@ -143,6 +172,9 @@ final class MalibuStore {
     }
 
     func refreshPublicTelemetry(settings: AppSettings) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         refreshTask?.cancel()
         guard canUseNetwork(settings: settings) else {
             networkError = blockMessage(settings: settings)
@@ -181,25 +213,21 @@ final class MalibuStore {
                 }
 
                 let decoder = JSONDecoder()
-                if (200..<300).contains(stRes.statusCode) {
-                    self.status = try? decoder.decode(MalibuStatusResponse.self, from: stRes.data)
+                var anyOK = false, errors: [String] = []
+                func decode<T: Decodable>(_ type: T.Type, _ res: FetchResult, _ name: String) -> T? {
+                    guard (200..<300).contains(res.statusCode) else { errors.append("\(name) HTTP \(res.statusCode)"); return nil }
+                    guard let value = try? decoder.decode(type, from: res.data) else { errors.append("\(name) decode failed"); return nil }
+                    anyOK = true; return value
                 }
-                if (200..<300).contains(statsRes.statusCode),
-                   let decodedStats = try? decoder.decode(MalibuModelStatsResponse.self, from: statsRes.data)
-                {
-                    var map: [String: MalibuModelStatRow] = [:]
-                    for row in decodedStats.models {
-                        map[row.model] = row
-                    }
-                    self.statsByModel = map
+                if let s = decode(MalibuStatusResponse.self, stRes, "status") { self.status = s }
+                if let stats = decode(MalibuModelStatsResponse.self, statsRes, "stats") {
+                    self.statsByModel = Dictionary(stats.models.map { ($0.model, $0) }, uniquingKeysWith: { _, latest in latest })
                 }
-                if (200..<300).contains(modRes.statusCode),
-                   let decodedModels = try? decoder.decode(MalibuModelsResponse.self, from: modRes.data)
-                {
-                    self.modelsCatalog = decodedModels
-                    self.disclosures = MalibuDisclosureSummary.evaluate(from: decodedModels)
+                if let mods = decode(MalibuModelsResponse.self, modRes, "models") {
+                    self.modelsCatalog = mods; self.disclosures = MalibuDisclosureSummary.evaluate(from: mods)
                 }
-                self.lastUpdated = .now
+                if anyOK { self.lastUpdated = .now }
+                if !errors.isEmpty { self.networkError = "Malibu telemetry incomplete: \(errors.joined(separator: ", "))." }
             } catch is CancellationError {
                 return
             } catch {
@@ -240,9 +268,9 @@ final class MalibuStore {
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput.isEmpty ? "(no output)" : result.combinedOutput
 
-        if action == .version, result.exitCode == 0 {
-            let trimmed = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { cliVersion = trimmed }
+        if action == .version, result.exitCode == 0,
+           let line = result.combinedOutput.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+            cliVersion = line
         }
         if action == .statusJSON, result.exitCode == 0 {
             let lower = result.combinedOutput.lowercased()
@@ -458,6 +486,9 @@ final class MalibuStore {
     }
 
     func clearForPostureChange() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false

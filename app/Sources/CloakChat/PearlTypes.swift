@@ -472,14 +472,14 @@ public enum PearlFormatting {
 
     public static func formatContextWindow(_ tokens: UInt64?) -> String? {
         guard let tokens, tokens > 0 else { return nil }
-        if tokens >= 1_000_000 { return String(format: "%.1fM ctx", Double(tokens) / 1_000_000.0) }
+        if tokens >= 1_000_000 { return "\((Decimal(tokens) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M ctx" }
         if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K ctx" }
         return "\(tokens.formatted(.number)) ctx"
     }
 
     public static func formatMaxOutputTokens(_ tokens: UInt64?) -> String? {
         guard let tokens, tokens > 0 else { return nil }
-        if tokens >= 1_000_000 { return String(format: "%.1fM out", Double(tokens) / 1_000_000.0) }
+        if tokens >= 1_000_000 { return "\((Decimal(tokens) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M out" }
         if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K out" }
         return "\(tokens.formatted(.number)) out"
     }

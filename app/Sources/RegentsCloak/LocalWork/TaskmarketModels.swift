@@ -101,7 +101,7 @@ struct TMCleanRoomAbstractResult: Codable, Sendable { let cleanRoomId, abstracte
 struct TMStagedFileDiff: Codable, Identifiable, Sendable { let relativePath, kind, previewDiff: String; let baselineSha256, stagedSha256: String?; var id: String { relativePath } }
 struct TMStagedDiffManifest: Codable, Sendable { let sessionId, manifestSha256: String; let changes: [TMStagedFileDiff] }
 struct TMStagedApplyOutcome: Codable, Sendable { let appliedPaths, deletedPaths: [String]; let manifestSha256: String }
-struct TMCleanRoomDeabstractFile: Codable, Identifiable, Sendable { let fileName, targetRelativePath, deabstractedContent: String; let replacementsRestored: Int; let safety: TMBriefSafety; var id: String { fileName } }
+struct TMCleanRoomDeabstractFile: Codable, Identifiable, Sendable { let fileName, targetRelativePath, deabstractedContent: String; let replacementsRestored: Int; let safety: TMBriefSafety; var id: String { targetRelativePath.isEmpty ? fileName : targetRelativePath } }
 struct TMCleanRoomDeabstractResult: Codable, Sendable { let cleanRoomId: String; let files: [TMCleanRoomDeabstractFile]; let totalRestored: Int; let safetyRiskLevel: String; let safetyReasons: [String]; let stagedSessionId: String?; let stagedDiffManifest: TMStagedDiffManifest?; let untrustedDataWarning: String }
 struct TMHoldoutSuiteSummary: Codable, Identifiable, Sendable { let suiteId: String; let draftId, taskId: String?; let checkCount, passThresholdPct: Int; let createdAt: String; var id: String { suiteId } }
 struct TMHoldoutCheckResult: Codable, Identifiable, Sendable { let id, label, status, detail: String; let fileName: String?; let weight: Int }
@@ -152,7 +152,7 @@ struct TMWalletStatus: Codable, Sendable {
     }
 }
 struct TMConfig: Codable, Sendable { let enabled, paused, requireTor, requireBiometricOnFinancialOps: Bool; let workerPaused, agentRequesterEnabled: Bool?; let maxAgentProposedEscrowMicroUsd: UInt64?; let workerMarginCapBps: UInt16?; let disclosureReviewRule, defaultAgentHarness: String?; let adapter, baseUrl, securityProfile, computePolicy: String; let chainId: UInt64; let torSocksPort: UInt16?; let torSocksUnixPath: String?; let wallet: TMWallet; let grant: TMGrant; let withdrawalPins: [String: TMPin]; let bundledCliPath, bundledCliWalletDir: String? }
-struct TMSubmissionSummary: Codable, Identifiable, Sendable { let submissionId, workerAddress, status, rejectedAt, submittedAt: String?; let isRejected: Bool?; let artifactCount: Int?; var id: String { submissionId ?? "\(workerAddress ?? "sub")-\(submittedAt ?? "")" }; var rejected: Bool { isRejected == true || rejectedAt != nil || status == "rejected" } }
+struct TMSubmissionSummary: Codable, Identifiable, Sendable { let submissionId, workerAddress, status, rejectedAt, submittedAt: String?; let isRejected: Bool?; let artifactCount: Int?; var id: String { submissionId ?? "\(workerAddress ?? "sub")-\(submittedAt ?? "")-\(artifactCount ?? 0)" }; var rejected: Bool { isRejected == true || rejectedAt != nil || status == "rejected" } }
 struct TMSubmissionsRes: Codable, Sendable { let taskId: String; let count: Int; let submissions: [TMSubmissionSummary] }
 struct TMManifestArtifact: Codable, Identifiable, Sendable { let key, fileName, mimeType, role, kind, sha256, keccak256: String?; let sizeBytes: UInt64?; let hasSha256: Bool; var id: String { "\(key ?? "")|\(fileName ?? "")|\(sha256 ?? "")|\(sizeBytes ?? 0)" } }
 struct TMSubmissionManifest: Codable, Sendable { let taskId, submissionId: String; let artifacts: [TMManifestArtifact]; let allArtifactsHaveSha256: Bool; let deliverableHash, computedManifestHash, hashFunction, submitTxHash, verificationLevel: String?; let commitmentVerified: Bool? }
@@ -172,9 +172,9 @@ struct TMOp: Codable, Identifiable, Sendable {
         return desc
     }
 }
-struct TMCheckResult: Codable, Identifiable, Sendable { let check, status, detail: String; var id: String { "\(check)-\(detail)" } }
+struct TMCheckResult: Codable, Identifiable, Sendable { let check, status, detail: String; var id: String { "\(check)-\(status)-\(detail)" } }
 struct TMCheckReport: Codable, Sendable { let passed, hasUnsupported: Bool; let results: [TMCheckResult] }
-struct TMCorpusOverlapHit: Codable, Identifiable, Sendable { let sourceLabel: String; let matchedWords: Int; let snippet: String; var id: String { "\(sourceLabel)-\(matchedWords)-\(snippet.prefix(24))" } }
+struct TMCorpusOverlapHit: Codable, Identifiable, Sendable { let sourceLabel: String; let matchedWords: Int; let snippet: String; var id: String { "\(sourceLabel)-\(matchedWords)-\(snippet.prefix(48))" } }
 struct TMLeakScan: Codable, Sendable { let passed: Bool; let secretCount, piiCount: Int; let binaryUnscanned: Bool?; let privateTermHits: [String]?; let corpusOverlapHits: [TMCorpusOverlapHit]?; let advisoryDisclaimer: String?; let findings: [String]; var isBinaryUnscanned: Bool { binaryUnscanned == true } }
 struct TMMetadataScrubReport: Codable, Sendable { let scrubbed: Bool; let format: String; let removedFields: [String]; let warning: String? }
 struct TMArtifact: Codable, Identifiable, Sendable { let artifactId, taskId, fileName, mimeType, role, frozenSha256, verificationLevel: String; let stagedPath, frozenKeccak256: String?; let sizeBytes: UInt64; let checkReport: TMCheckReport; let leakScan: TMLeakScan; let metadataScrubbed: TMMetadataScrubReport?; let uploadedKey: String?; var id: String { artifactId } }
@@ -193,7 +193,7 @@ struct TMLegalStatus: Codable, Sendable {
 }
 struct TMActionQueueItem: Codable, Identifiable, Sendable {
     let taskId, command, action, priority, reason, safeKind: String?
-    var id: String { "\(taskId ?? "item")-\(command ?? action ?? "")-\(reason ?? "")" }
+    var id: String { "\(taskId ?? "item")-\(command ?? action ?? "")-\(priority ?? "")-\(reason ?? "")" }
     var resolvedOpKind: String? {
         let raw = (safeKind ?? command ?? action ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw.contains("refund") { return "refundExpired" }
@@ -214,7 +214,7 @@ struct TMEligibility: Codable, Sendable { let eligible: Bool; let reasons: [Stri
 struct TMSettlement: Codable, Sendable { let requester, requesterDisplayName, requesterActorType, rejectOutcome, escrowTxHash: String?; let evaluator, reviewDeadline, decisionDeadline: String?; let reviewWindowSecs, decisionWindowSecs, maxRevisions, rejectFeeBps, releaseGraceBps: UInt64?; let releaseAllowed: Bool?; let webUrl: String }
 struct TMRichTaskSummary: Codable, Identifiable, Sendable {
     var network: TaskmarketNetwork? { chainId.flatMap(TaskmarketNetwork.init(rawValue:)) }
-    var displayTitle: String { TaskmarketHelpers.nonEmpty(title) ?? TaskmarketHelpers.nonEmpty(referenceCode ?? "") ?? id }
+    var displayTitle: String { TaskmarketHelpers.nonEmpty(title) ?? TaskmarketHelpers.nonEmpty(referenceCode) ?? id }
     var isOpenClaim: Bool { mode == "claim" && status == "open" && claimedBy == nil && (expiryRemainingSecs.map { $0 > 0 } ?? true) }
     let id: String; let referenceCode, category, mode, status, phase, claimedBy: String?; let title, descriptionPreview: String; let chainId: UInt64?; let tags: [String]; let rewardMicroUsd, netRewardMicroUsd, platformFeeBps, evaluatorFeeBps: UInt64; let netRewardUnknown: Bool?; let estimatedWorkerUsdBonus, estimatedWorkerDreamsBonus: UInt64
     let hasSponsoredRewards: Bool; let submissionCount, pitchCount, auctionBidCount, awardCount: UInt64; let currentAuctionPrice: UInt64?; let submissionWindowOpen: Bool; let expiryRemainingSecs: Int64?; let eligibility: TMEligibility; let settlement: TMSettlement; let briefSafety: TMBriefSafety
@@ -336,7 +336,7 @@ enum TaskmarketHelpers {
         guard let clean = code?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return nil }
         let addr = resp["withdrawalAddress"] as? String; return (clean, addr)
     }
-    static func nonEmpty(_ s: String) -> String? { let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines); return trimmed.isEmpty ? nil : trimmed }
+    static func nonEmpty(_ s: String?) -> String? { guard let trimmed = s?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }; return trimmed }
     /// Safe USD decimal parser (never traps `UInt64(Double)` on negative, NaN, Inf, or overflow).
     static func parseMicro(_ s: String) -> UInt64 { ArcUSDC.parseUSD(s)?.microUnits ?? 0 }
     /// Safe positive duration hours -> seconds parser (`60s` min, `87,600h` max; never traps).
@@ -353,10 +353,10 @@ enum TaskmarketHelpers {
         else { return nil }
         return url
     }
-    static func formatCount(_ n: UInt64) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
-    static func formatCount(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+    static func formatCount(_ n: UInt64) -> String { n.formatted(.number.locale(.autoupdatingCurrent)) }
+    static func formatCount(_ n: Int) -> String { n.formatted(.number.locale(.autoupdatingCurrent)) }
     static func formatCompactCount(_ n: UInt64) -> String {
-        n < 1_000 ? String(n) : n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(Locale(identifier: "en_US")))
+        n < 1_000 ? String(n) : n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(.autoupdatingCurrent))
     }
     static func formatMicro(_ v: UInt64) -> String {
         if v == 0 { return "$0.00" }
@@ -377,10 +377,25 @@ enum TaskmarketHelpers {
     static func formatSignedMicro(_ v: Int64) -> String { (v < 0 ? "-" : "") + formatMicro(UInt64(v.magnitude)) }
     static func formatSignedMicroPlus(_ v: Int64) -> String { (v < 0 ? "−" : "+") + formatMicro(UInt64(v.magnitude)) }
     static func formatSignedUsdPerHour(_ v: Double) -> String {
-        guard v.isFinite else { return "$0.00/hr" }
+        guard v.isFinite else { return "—" }
         let sign = v < 0 ? "-" : ""
         let mag = abs(v).formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "en_US")))
         return "\(sign)$\(mag)/hr"
+    }
+    static func formatPct(_ v: Double, signed: Bool = false, decimals: Int = 0) -> String {
+        guard v.isFinite else { return "—" }
+        let val = signed ? abs(v) : min(100, max(0, v))
+        return "\(signed ? (v < 0 ? "−" : "+") : "")\(String(format: "%.\(decimals)f", val))%"
+    }
+    static func formatRating(_ v: Double) -> String { v.isFinite ? formatCount(Int(min(100, max(0, v)).rounded())) : "—" }
+    static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 { let (s, ov) = a.addingReportingOverflow(b); return ov ? (b < 0 ? .min : .max) : s }
+    static func netMicro(reward: UInt64, cloud: UInt64, fee: UInt64) -> Int64 {
+        let (cost, ov) = cloud.addingReportingOverflow(fee); let total = ov ? UInt64.max : cost
+        return reward >= total ? Int64(clamping: reward - total) : -Int64(clamping: total - reward)
+    }
+    static func shortMiddle(_ s: String, head: Int = 8, tail: Int = 6) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count > head + tail + 1 ? "\(t.prefix(head))…\(t.suffix(tail))" : t
     }
     static func formatWei(_ wei: String) -> String {
         let digits = wei.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -394,24 +409,31 @@ enum TaskmarketHelpers {
     }
     static func formatExpiry(_ secs: Int64) -> String { guard secs > 0 else { return "Expired" }; let h = secs / 3600, m = (secs % 3600) / 60; return h >= 24 ? "\(formatCount(UInt64(h / 24)))d \(h % 24)h left" : (h > 0 ? "\(h)h \(m)m left" : "\(max(1, m))m left") }
     static func formatIsoShort(_ iso: String?) -> String {
-        guard let raw = iso?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "Never" }
-        guard let date = CloakISO8601.parse(raw) else { return raw }
-        return date.formatted(.dateTime.month(.abbreviated).day().year().hour().minute().locale(Locale(identifier: "en_US")))
+        guard let raw = nonEmpty(iso) else { return "Never" }
+        guard let date = CloakISO8601.parse(raw) else { return "Invalid date" }
+        guard date.timeIntervalSince1970 > 0 else { return "—" }
+        return date.formatted(.dateTime.month(.abbreviated).day().year().hour().minute().locale(.autoupdatingCurrent))
     }
     static func formatReviewWindow(_ secs: UInt64) -> String {
-        secs < 3600 ? "\(max(1, (secs + 30) / 60))m" : "\(max(1, (secs + 1800) / 3600))h"
+        if secs < 3600 { return "\(max(1, (secs + 30) / 60))m" }
+        let (sum, ov) = secs.addingReportingOverflow(1800)
+        let hrs = max(1, (ov ? UInt64.max : sum) / 3600)
+        return hrs >= 24 ? "\(formatCount(hrs / 24))d \(hrs % 24)h" : "\(formatCount(hrs))h"
     }
-    static func settlementSummaryText(_ s: TMSettlement) -> String {
-        var parts: [String] = []
-        if let n = nonEmpty(s.requesterDisplayName ?? "") ?? nonEmpty(s.requester ?? "") {
-            let clean = (n.hasPrefix("0x") && n.count == 42) ? "\(n.prefix(6))…\(n.suffix(4))" : n
-            parts.append("Req: \(clean)")
+    static func settlementParts(_ s: TMSettlement) -> (requester: String?, terms: String) {
+        let req = (nonEmpty(s.requesterDisplayName) ?? nonEmpty(s.requester)).map { n in
+            "Req: " + ((n.hasPrefix("0x") && n.count == 42) ? "\(n.prefix(6))…\(n.suffix(4))" : n)
         }
+        var parts: [String] = []
         if let rw = s.reviewWindowSecs, rw > 0 { parts.append("Review: \(formatReviewWindow(rw))") }
         if let mr = s.maxRevisions { parts.append("Rev: \(formatCount(mr))") }
         if let rel = s.releaseAllowed { parts.append(rel ? "Release OK" : "No release") }
-        if s.evaluator != nil { parts.append("Evaluator") }
-        return parts.joined(separator: " · ")
+        if nonEmpty(s.evaluator) != nil { parts.append("Evaluator") }
+        return (req, parts.joined(separator: " · "))
+    }
+    static func settlementSummaryText(_ s: TMSettlement) -> String {
+        let p = settlementParts(s)
+        return [p.requester, nonEmpty(p.terms)].compactMap { $0 }.joined(separator: " · ")
     }
     static func jsonString(_ s: String) -> String { (try? String(data: JSONEncoder().encode(s), encoding: .utf8)) ?? "\"\"" }
 }

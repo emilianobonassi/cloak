@@ -31,7 +31,9 @@ extension AntseedMarket.Offering {
     var chat: Bool { protocols.contains("openai-chat-completions") }
     var marketTitle: String {
         let name = serviceDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? service : name
+        if !name.isEmpty { return name }
+        let svc = service.trimmingCharacters(in: .whitespacesAndNewlines)
+        return svc.isEmpty ? "Unknown model" : svc
     }
     var marketSeller: String {
         let name = sellerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,7 +67,7 @@ fileprivate struct Filter: Equatable {
         if free && !offer.free || spare && !offer.spare { return false }
         if !provider.isEmpty && provider != offer.sellerAddress { return false }
         if !service.isEmpty && service != offer.service { return false }
-        if !category.isEmpty && !offer.categories.contains(category) { return false }
+        if !category.isEmpty && !offer.categories.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == category }) { return false }
         let terms = query.split(whereSeparator: \.isWhitespace)
         if terms.isEmpty { return true }
         let fields = [offer.service, offer.marketTitle, offer.marketSeller, offer.provider, offer.sellerAddress, offer.peerId]
@@ -94,6 +96,7 @@ struct AntseedMarketSection: View {
 
     @FocusState private var searchFocused: Bool
     @State private var expandedTagOffers: Set<Offer.Key> = []
+    @ScaledMetric(relativeTo: .body) private var iconSide: CGFloat = 24
 
     var body: some View {
         Section {
@@ -138,7 +141,7 @@ struct AntseedMarketSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Prices and load are advertised by peers. A free slot doesn’t guarantee a reply.")
                         .fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Antseed.marketEndpoint)
+                    DownloadSourceLink(url: Antseed.marketEndpoint).environment(\.layoutDirection, .leftToRight)
                 }
             }
         }
@@ -167,7 +170,7 @@ struct AntseedMarketSection: View {
             let spareText = Text(verbatim: "\(spare.formatted()) with spare capacity").monospacedDigit()
             ViewThatFits(in: .horizontal) {
                 HStack { spareText; Spacer(); freshness(date) }
-                VStack(alignment: .leading, spacing: 4) { spareText; freshness(date) }
+                VStack(alignment: .leading, spacing: 4) { spareText.fixedSize(horizontal: false, vertical: true); freshness(date) }
             }.font(.caption).foregroundStyle(.secondary)
             if offers.count < market.totals.activeOfferings {
                 let total = market.totals.activeOfferings
@@ -193,9 +196,9 @@ struct AntseedMarketSection: View {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
                     if let date {
-                        Text(stale ? "Last known" : "Snapshot")
-                        Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit()
-                    } else { Text("Time unknown") }
+                        Text(stale ? "Last known" : "Snapshot").fixedSize(horizontal: false, vertical: true)
+                        Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    } else { Text("Time unknown").fixedSize(horizontal: false, vertical: true) }
                 }
                 if stale { StatusPill("Stale", .attention) }
             }
@@ -203,10 +206,11 @@ struct AntseedMarketSection: View {
     }
 
     private func metric(_ label: String, _ value: Int, _ icon: String, _ tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let shown = value >= 100_000 ? value.formatted(.number.notation(.compactName)) : value.formatted()
+        return VStack(alignment: .leading, spacing: 3) {
             Label(label, systemImage: icon).font(.caption).foregroundStyle(.secondary)
-            Text(value, format: .number).font(.system(.title2, design: .rounded, weight: .semibold))
-                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(tint)
+            Text(verbatim: shown).font(.system(.title2, design: .rounded, weight: .semibold))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(tint).help(value.formatted())
         }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
     }
 
@@ -221,11 +225,11 @@ struct AntseedMarketSection: View {
                 Grid(alignment: .leading, verticalSpacing: 8) {
                     GridRow {
                         Text("Input tokens")
-                        TextField("Input tokens", value: $browser.load.input, format: .number).labelsHidden()
+                        TextField("Input tokens", value: $browser.load.input, format: .number).labelsHidden().monospacedDigit().environment(\.layoutDirection, .leftToRight)
                     }
                     GridRow {
                         Text("Output tokens")
-                        TextField("Output tokens", value: $browser.load.output, format: .number).labelsHidden()
+                        TextField("Output tokens", value: $browser.load.output, format: .number).labelsHidden().monospacedDigit().environment(\.layoutDirection, .leftToRight)
                     }
                     GridRow {
                         Text("Cached input")
@@ -247,7 +251,7 @@ struct AntseedMarketSection: View {
                 .font(.callout).monospacedDigit().foregroundStyle(.secondary)
             ViewThatFits(in: .horizontal) {
                 HStack { title; Spacer(); terms }
-                VStack(alignment: .leading, spacing: 2) { title; terms }
+                VStack(alignment: .leading, spacing: 2) { title; terms.fixedSize(horizontal: false, vertical: true) }
             }
         }
     }
@@ -289,7 +293,7 @@ struct AntseedMarketSection: View {
                         }.fixedSize(horizontal: false, vertical: true)
                     }.buttonStyle(.link).multilineTextAlignment(.leading)
                     let remove = Button { browser.comparison.removeAll { $0 == offer.key } } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: iconSide, height: iconSide).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Remove \(offer.marketTitle) from \(offer.sellerRoute)")
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .top) { label; Spacer(); price(offer); remove }
@@ -313,7 +317,7 @@ struct AntseedMarketSection: View {
     }
 
     private func controls(_ market: AntseedMarket) -> some View {
-        let categories = Set(market.offerings.flatMap(\.categories)).sorted()
+        let categories = Set(market.offerings.flatMap(\.categories).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }).sorted()
         let browsePicker = Picker("Browse", selection: $browser.page) {
             ForEach(NetworkPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
@@ -367,14 +371,14 @@ struct AntseedMarketSection: View {
     private func menus(_ categories: [String]) -> some View {
         let cap = Picker("Capability", selection: $browser.filter.category) {
             Text("All capabilities").tag("")
-            ForEach(categories, id: \.self) { Text(verbatim: $0).tag($0) }
+            ForEach(categories, id: \.self) { Text(verbatim: $0).lineLimit(1).truncationMode(.tail).tag($0) }
         }.labelsHidden()
         let sort = Picker("Sort", selection: $browser.sort) {
             ForEach(NetworkSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }.labelsHidden()
         return ViewThatFits(in: .horizontal) {
-            HStack { cap; sort }.frame(maxWidth: 320)
-            VStack(alignment: .leading, spacing: 6) { cap; sort }
+            HStack { cap.frame(minWidth: 0, maxWidth: 180); sort.fixedSize() }.frame(maxWidth: 320)
+            VStack(alignment: .leading, spacing: 6) { cap.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading); sort }
         }
     }
 
@@ -433,7 +437,7 @@ struct AntseedMarketSection: View {
                     let info = VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(title)
                         Text(verbatim: sub).monospacedDigit().foregroundStyle(.secondary).font(.caption)
-                    }
+                    }.fixedSize(horizontal: false, vertical: true)
                     let chevron = Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true)
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .top, spacing: 8) { info; Spacer(minLength: 8); price(offer); chevron }
@@ -456,7 +460,7 @@ struct AntseedMarketSection: View {
     @ViewBuilder private func price(_ offer: Offer) -> some View {
         if offer.free { StatusPill("Free", .ready) }
         else if offer.hasPricedUnits { StatusPill("Per item", .off) }
-        else if let cost = browser.load.cost(offer) { Text(verbatim: AntseedFormat.usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75) }
+        else if let cost = browser.load.cost(offer) { Text(verbatim: AntseedFormat.usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75).fixedSize() }
         else { Text("—").accessibilityLabel("No estimate") }
     }
 
@@ -484,7 +488,7 @@ struct AntseedMarketSection: View {
                             indicator
                             names
                             Spacer(minLength: 8)
-                            VStack(alignment: .trailing, spacing: 4) { price(offer); capacity }
+                            VStack(alignment: .trailing, spacing: 4) { price(offer); capacity.multilineTextAlignment(.trailing) }
                         }
                         HStack(alignment: .top, spacing: 8) {
                             indicator
@@ -500,7 +504,7 @@ struct AntseedMarketSection: View {
                 Button {
                     if pinned { browser.comparison.removeAll { $0 == offer.key } } else { browser.comparison.append(offer.key) }
                 } label: {
-                    Image(systemName: pinned ? "pin.fill" : "pin").frame(width: 24, height: 24)
+                    Image(systemName: pinned ? "pin.fill" : "pin").frame(width: iconSide, height: iconSide)
                 }.buttonStyle(.borderless).disabled(!pinned && browser.comparison.count >= 3)
                     .accessibilityLabel("\(pinned ? "Unpin" : "Compare") \(offer.marketTitle) from \(offer.sellerRoute)")
                     .help(pinned ? "Remove from comparison" : browser.comparison.count >= 3 ? "Unpin an offer first" : "Compare up to three offers")
@@ -517,8 +521,9 @@ struct AntseedMarketSection: View {
             return r.isEmpty || r.lowercased() == "unknown" ? nil : r
         }()
         let units = (offer.unitPrices ?? [:]).sorted { $0.key < $1.key }
+        let tags = offer.categories.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let showAllTags = expandedTagOffers.contains(offer.key)
-        let visibleTags = showAllTags ? offer.categories : Array(offer.categories.prefix(6))
+        let visibleTags = showAllTags ? tags : Array(tags.prefix(6))
 
         return VStack(alignment: .leading, spacing: 8) {
             if !offer.hasPricedUnits {
@@ -547,10 +552,9 @@ struct AntseedMarketSection: View {
                 let score = (trust?.score ?? offer.sellerOnChainReputationScore).flatMap { $0.isFinite ? $0 : nil }
                 Text(verbatim: score?.formatted(.number.precision(.fractionLength(0...2))) ?? "Unrated").monospacedDigit()
             }
-            if let ver = trust?.verification, (ver.sameCount ?? 0) > 0 || (ver.diffCount ?? 0) > 0 {
-                LabeledContent("Verification") {
-                    Text(verbatim: "\((ver.sameCount ?? 0).formatted()) matched · \((ver.diffCount ?? 0).formatted()) differed").monospacedDigit()
-                }
+            if let ver = trust?.verification {
+                let same = max(0, ver.sameCount ?? 0), diff = max(0, ver.diffCount ?? 0)
+                if same > 0 || diff > 0 { AntseedKeyValueRow(title: "Verification", value: "\(same.formatted()) matched · \(diff.formatted()) differed").monospacedDigit() }
             }
             if let stake = trust?.poolStakeAnts, stake.isFinite, stake > 0 {
                 LabeledContent("Pool stake") {
@@ -579,7 +583,7 @@ struct AntseedMarketSection: View {
                     browser.expanded = nil
                 }.buttonStyle(.link)
             }
-            if !offer.categories.isEmpty {
+            if !tags.isEmpty {
                 TMFlowLayout(spacing: 6) {
                     ForEach(Array(visibleTags.enumerated()), id: \.offset) { _, tag in
                         Text(verbatim: tag).font(.caption).lineLimit(1).truncationMode(.tail)
@@ -587,10 +591,10 @@ struct AntseedMarketSection: View {
                             .background(.quaternary.opacity(0.7), in: Capsule())
                             .help(tag)
                     }
-                    if offer.categories.count > 6 {
-                        Button(showAllTags ? "Show fewer" : "+\(offer.categories.count - 6) more") {
+                    if tags.count > 6 {
+                        Button(showAllTags ? "Show fewer" : "+\((tags.count - 6).formatted()) more") {
                             if showAllTags { expandedTagOffers.remove(offer.key) } else { expandedTagOffers.insert(offer.key) }
-                        }.buttonStyle(.link).font(.caption).fixedSize()
+                        }.buttonStyle(.link).font(.caption).monospacedDigit().fixedSize()
                     }
                 }
             }

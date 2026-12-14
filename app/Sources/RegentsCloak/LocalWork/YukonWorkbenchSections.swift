@@ -8,19 +8,18 @@ struct YukonScopePreflightCard: View {
     let current: YukonCandidate
     let previous: YukonCandidate?
     let maxBytes: UInt64?
+    @State private var findingLimit = 25
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             StatusPill(
                 current.isManifestVerified ? "Pinned manifest verified" : "Unpinned local pre-flight · revision unverified",
                 current.isManifestVerified ? .ready : .attention
-            ).fixedSize()
+            )
             if let limit = maxBytes, limit > 0 {
                 let ratio = min(Double(current.totalBytes) / Double(limit), 1.0)
                 let over = UInt64(current.totalBytes) > limit
-                HStack {
-                    Text("Upload byte budget").font(.caption.weight(.medium))
-                    Spacer(minLength: 8)
+                AdaptiveSplitRow { Text("Upload byte budget").font(.caption.weight(.medium)) } trailing: {
                     Text(verbatim: "\(current.totalBytes.formatted()) / \(limit.formatted()) bytes")
                         .font(.caption.monospacedDigit()).foregroundStyle(over ? .red : .secondary)
                 }
@@ -30,28 +29,27 @@ struct YukonScopePreflightCard: View {
             }
             if let previous {
                 let d = YukonCandidate.diffSummary(current: current, previous: previous)
-                Text(verbatim: "Delta vs prior inspection · +\(d.added) added · ~\(d.changed) changed · -\(d.removed) removed · \(d.byteDelta >= 0 ? "+" : "")\(d.byteDelta.formatted()) bytes")
+                Text(verbatim: "Delta vs prior inspection · +\(d.added.formatted()) added · ~\(d.changed.formatted()) changed · -\(d.removed.formatted()) removed · \(d.byteDelta >= 0 ? "+" : "")\(d.byteDelta.formatted()) bytes")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let findings = current.preflightFindings {
                 if findings.isEmpty {
                     Label("Privacy Shield pre-flight: 0 secrets detected in editable text files.", systemImage: "checkmark.shield")
-                        .font(.caption).foregroundStyle(.green)
+                        .font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                 } else {
                     DisclosureGroup {
-                        ForEach(findings.prefix(25)) { hit in
-                            Text(verbatim: "\(hit.path):\(hit.line) · \(hit.kind)")
-                                .font(.caption.monospaced()).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        ForEach(findings.prefix(findingLimit)) { hit in
+                            Text(verbatim: "\(hit.path):\(hit.line) · \(hit.kind)").font(.caption.monospaced()).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
                         }
+                        PagedListFooter(total: findings.count, visible: $findingLimit, step: 25, noun: "findings")
                     } label: {
-                        Label { Text(verbatim: "Privacy Shield flagged \(findings.count) potential secret\(findings.count == 1 ? "" : "s") before submission").font(.caption.weight(.medium)) }
-                            icon: { Image(systemName: "exclamationmark.shield") }
-                            .foregroundStyle(.orange)
+                        Label { Text(verbatim: "Privacy Shield flagged \(findings.count.formatted()) potential secret\(findings.count == 1 ? "" : "s") before submission").font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.shield") }.foregroundStyle(.orange)
                     }
                 }
             } else {
                 Text("Privacy Shield pre-flight not recorded for this inventory. Re-inspect to scan.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -75,6 +73,7 @@ struct YukonExperimentLedgerSection: View {
     @State private var targetFile = ""
     @State private var baselineText = ""
     @State private var trialInputs: [UUID: String] = [:]
+    @State private var experimentLimit = 20
 
     private var filteredList: [YukonExperiment] {
         store.trackState.experiments.filter { exp in
@@ -91,38 +90,37 @@ struct YukonExperimentLedgerSection: View {
         let unit = track.labinius ? " ms" : ""
         Section("Research ledger & local trials") {
             YukonTrialStripView(
-                trialsMs: store.trackState.experiments.first?.trialsMs ?? [],
+                trialsMs: store.bestLocalExperiment?.trialsMs ?? [],
                 officialBest: track.bestScoreValue,
                 higherWins: track.higherIsBetter == true,
                 unitSuffix: unit
             )
-            HStack(spacing: 8) {
-                Picker("Show", selection: $filter) { ForEach(LedgerFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
-                Spacer(minLength: 4)
+            AdaptiveSplitRow {
+                AdaptiveSegmentedPicker(title: "Show", selection: $filter) { ForEach(LedgerFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+            } trailing: {
                 Button("Copy Track Brief") {
-                    Task { @MainActor in
-                        await copyOrDraftYukonExport(
-                            store: store, kind: .trackBrief, track: track,
-                            attribution: attribution, privateTerms: privateTerms
-                        )
-                    }
-                }.controlSize(.small)
-            }
+                    Task { @MainActor in await copyOrDraftYukonExport(store: store, kind: .trackBrief, track: track, attribution: attribution, privateTerms: privateTerms) }
+                }.controlSize(.small).fixedSize()
+            }.onChange(of: filter) { _, _ in experimentLimit = 20 }
             Picker("Lens", selection: $lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
-            TextField("Hypothesis", text: $hypothesis, prompt: Text("One falsifiable mechanism or optimization"))
-                .textFieldStyle(.roundedBorder)
-            HStack(spacing: 8) {
-                TextField("Target path", text: $targetFile, prompt: Text(verbatim: track.editablePaths?.first ?? "solution/"))
-                    .textFieldStyle(.roundedBorder)
-                TextField("Baseline (ms)", text: $baselineText, prompt: Text("Optional"))
-                    .textFieldStyle(.roundedBorder).frame(width: 110)
-                Button("Add") {
-                    store.addExperiment(lens: lens, hypothesis: hypothesis, targetFile: targetFile, baselineMs: Double(baselineText))
-                    hypothesis = ""
-                    targetFile = ""
-                    baselineText = ""
-                }.disabled(hypothesis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).fixedSize()
+            VStack(alignment: .trailing, spacing: 2) {
+                TextField("Hypothesis", text: clamped($hypothesis, 240), prompt: Text("One falsifiable mechanism or optimization")).textFieldStyle(.roundedBorder)
+                Text(verbatim: "\(hypothesis.count.formatted()) / 240").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            AdaptiveSplitRow(minSpacer: nil) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    TextField("Target path", text: clamped($targetFile, 160), prompt: Text(verbatim: track.editablePaths?.first ?? "solution/"))
+                        .textFieldStyle(.roundedBorder).environment(\.layoutDirection, .leftToRight)
+                    if !targetFile.isEmpty { Text(verbatim: "\(targetFile.count.formatted()) / 160").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                }
+            } trailing: {
+                HStack(spacing: 8) {
+                    TextField("Baseline (ms)", text: clamped($baselineText, 32), prompt: Text("Optional")).textFieldStyle(.roundedBorder).frame(minWidth: 80, maxWidth: 130)
+                    Button("Add") {
+                        store.addExperiment(lens: lens, hypothesis: hypothesis, targetFile: targetFile, baselineMs: Double(baselineText))
+                        hypothesis = ""; targetFile = ""; baselineText = ""
+                    }.disabled(hypothesis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).fixedSize()
+                }
             }
             let list = filteredList
             if list.isEmpty {
@@ -131,11 +129,11 @@ struct YukonExperimentLedgerSection: View {
                     : "No experiments match this filter.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(list.prefix(20)) { exp in
+                ForEach(list.prefix(experimentLimit)) { exp in
                     YukonExperimentRow(
                         exp: exp, unitSuffix: unit,
-                        trialText: Binding(get: { trialInputs[exp.id] ?? "" }, set: { trialInputs[exp.id] = $0 }),
-                        notesBinding: Binding(get: { exp.notes }, set: { store.updateExperimentNotes($0, for: exp.id) }),
+                        trialText: Binding(get: { trialInputs[exp.id] ?? "" }, set: { trialInputs[exp.id] = String($0.prefix(32)) }),
+                        notesBinding: Binding(get: { exp.notes }, set: { store.updateExperimentNotes(String($0.prefix(600)), for: exp.id) }),
                         chatAvailable: chatAvailable,
                         onRecordTrial: { raw in
                             if let val = Double(raw), val.isFinite, val > 0 {
@@ -155,6 +153,7 @@ struct YukonExperimentLedgerSection: View {
                         onDelete: { store.deleteExperiment(exp.id) }
                     )
                 }
+                PagedListFooter(total: list.count, visible: $experimentLimit, step: 20, noun: "experiments")
             }
         }
     }
@@ -183,10 +182,12 @@ private struct YukonExperimentRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                StatusPill(exp.status.rawValue, statusTone).fixedSize()
-                Text(verbatim: exp.lens.title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Spacer(minLength: 8)
+            AdaptiveSplitRow {
+                TMFlowLayout(spacing: 6) {
+                    StatusPill(exp.status.rawValue, statusTone)
+                    Text(verbatim: exp.lens.title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+            } trailing: {
                 Menu("Status") {
                     ForEach(YukonExperiment.Status.allCases, id: \.self) { st in Button(st.rawValue) { onStatus(st) } }
                     Divider()
@@ -194,24 +195,30 @@ private struct YukonExperimentRow: View {
                 }.menuStyle(.borderlessButton).fixedSize()
             }
             Text(verbatim: exp.hypothesis).fixedSize(horizontal: false, vertical: true)
-            if !exp.targetFile.isEmpty { Text(verbatim: exp.targetFile).font(.caption.monospaced()).foregroundStyle(.secondary) }
+            if !exp.targetFile.isEmpty {
+                Text(verbatim: exp.targetFile).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+            }
             if let med = exp.medianMs {
-                Text(verbatim: String(format: "Local p50 · %.2f%@ (%d trials · unverified)", med, unitSuffix, exp.validTrialsMs.count))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.orange)
+                let n = exp.validTrialsMs.count
+                Text(verbatim: "Local p50 · \(med.formatted(.number.precision(.fractionLength(2))))\(unitSuffix) (\(n == 1 ? "1 trial" : "\(n.formatted()) trials") · unverified)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let model = exp.observedModel {
                 Text(verbatim: "Observed · \(model) · \(exp.observedRoute ?? "Incognito") · \(ArcUSDC(microUnits: exp.observedSpendMicroUSD).formattedUSD)")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            TextField("Notes", text: $notesBinding, prompt: Text("Dead-end takeaway or profiler note (scrubbed on export)"))
-                .textFieldStyle(.roundedBorder).font(.caption)
-            HStack(spacing: 8) {
-                TextField("Trial (ms)", text: $trialText).textFieldStyle(.roundedBorder).frame(width: 96)
-                Button("+ Trial") { onRecordTrial(trialText) }.controlSize(.small)
-                    .disabled(Double(trialText).map { !$0.isFinite || $0 <= 0 } ?? true)
-                Spacer(minLength: 4)
-                Button("Copy Discussion") { onExport(false) }.controlSize(.small)
-                Button("Draft in Chat") { onExport(true) }.controlSize(.small).disabled(!chatAvailable)
+            VStack(alignment: .trailing, spacing: 2) {
+                TextField("Notes", text: $notesBinding, prompt: Text("Dead-end takeaway or profiler note (scrubbed on export)")).textFieldStyle(.roundedBorder).font(.caption)
+                if !notesBinding.isEmpty { Text(verbatim: "\(notesBinding.count.formatted()) / 600").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+            }
+            AdaptiveSplitRow(trailingWrap: .flow) {
+                HStack(spacing: 8) {
+                    TextField("Trial (ms)", text: $trialText).textFieldStyle(.roundedBorder).frame(minWidth: 76, maxWidth: 110)
+                    Button("+ Trial") { onRecordTrial(trialText) }.controlSize(.small).fixedSize().disabled(Double(trialText).map { !$0.isFinite || $0 <= 0 } ?? true)
+                }
+            } trailing: {
+                Button("Copy Discussion") { onExport(false) }.controlSize(.small).fixedSize()
+                Button("Draft in Chat") { onExport(true) }.controlSize(.small).fixedSize().disabled(!chatAvailable)
             }
         }
         .padding(10)
@@ -252,11 +259,12 @@ struct YukonCrossCloakStackSection: View {
             LabeledContent("Preferred agent", value: agentName)
             if attribution.hasTraffic {
                 let usd = ArcUSDC(microUnits: attribution.chargedMicroUSD).formattedUSD
-                LabeledContent("Observed model (this session)", value: attribution.modelSummary)
-                LabeledContent("Observed route", value: attribution.routeSummary)
-                LabeledContent("Session traffic", value: "\(attribution.requestCount) req · \((attribution.promptTokens + attribution.completionTokens).formatted()) tok · \(usd)")
+                yukonKV("Observed model (this session)", attribution.modelSummary)
+                yukonKV("Observed route", attribution.routeSummary)
+                LabeledContent("Session traffic", value: "\(attribution.requestCount.formatted()) req · \((attribution.promptTokens + attribution.completionTokens).formatted()) tok · \(usd)").monospacedDigit()
                 if attribution.teeVerifiedCount > 0 || attribution.secretsBlockedCount > 0 {
-                    LabeledContent("Protections", value: "\(attribution.teeVerifiedCount) TEE/OHTTP · \(attribution.secretsBlockedCount) secrets blocked")
+                    let sec = attribution.secretsBlockedCount
+                    LabeledContent("Protections", value: "\(attribution.teeVerifiedCount.formatted()) TEE/OHTTP · \(sec == 1 ? "1 secret blocked" : "\(sec.formatted()) secrets blocked")").monospacedDigit()
                 }
             } else {
                 LabeledContent("Actual solver model", value: "Unknown")
@@ -265,17 +273,17 @@ struct YukonCrossCloakStackSection: View {
             }
             if let app = singleApp, let route {
                 LabeledContent("Matching app", value: app.policy.isPaused ? "Paused" : "Registered · \(route.providerName)")
-                LabeledContent("Model override", value: app.policy.modelOverride ?? (settings.doorModel.isEmpty ? "None" : settings.doorModel))
+                yukonKV("Model override", app.policy.modelOverride ?? (settings.doorModel.isEmpty ? "None" : settings.doorModel))
             } else {
-                Text("No unique matching app. Review the connection and model in Connected Apps.").font(.caption).foregroundStyle(.secondary)
+                Text("No unique matching app. Review the connection and model in Connected Apps.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             LabeledContent("Gateway", value: gatewayOpen ? "Open" : "Unavailable")
             if let cap = dailyCap {
-                LabeledContent("Shared daily cap", value: "\(cap.formattedUSD) · no per-run allowance granted")
+                LabeledContent("Shared daily cap", value: "\(cap.formattedUSD) · no per-run allowance granted").monospacedDigit()
             } else {
-                Text("Set a daily spend cap in Connected Apps.").font(.caption).foregroundStyle(.secondary)
+                Text("Set a daily spend cap in Connected Apps.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if door.spendSnapshot.corruption != nil { Text("Spend history needs attention in Connected Apps.").foregroundStyle(.orange) }
+            if door.spendSnapshot.corruption != nil { Text("Spend history needs attention in Connected Apps.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         }
 
         Section("Cross-Cloak research stack") {
@@ -308,8 +316,10 @@ struct YukonCrossCloakStackSection: View {
                     isOn: planBinding(\.syncKeyfleet), onOpen: { AppDelegate.current?.showMain(sphere: .regents) }
                 )
             }
-            HStack(spacing: 10) {
-                TextField("Campaign cap (USD)", text: planBinding(\.budgetCapUSD)).textFieldStyle(.roundedBorder).frame(width: 150)
+            AdaptiveSplitRow(minSpacer: nil) {
+                TextField("Campaign cap (USD)", text: clamped(planBinding(\.budgetCapUSD), 32))
+                    .textFieldStyle(.roundedBorder).frame(minWidth: 100, maxWidth: 160)
+            } trailing: {
                 Picker("Funding rail", selection: planBinding(\.fundingRail)) {
                     ForEach(YukonCampaignPlan.FundingRail.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
@@ -340,18 +350,16 @@ private struct YukonStackCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol).foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                Text(verbatim: title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                StatusPill(status, tone).fixedSize()
-            }
+            AdaptiveSplitRow(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: symbol).foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Text(verbatim: title).font(.subheadline.weight(.semibold)).lineLimit(1).help(title)
+                }
+            } trailing: { StatusPill(status, tone) }
             Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
+            AdaptiveSplitRow(spacing: 6) {
                 if let toggleTitle, let isOn { Toggle(toggleTitle, isOn: isOn).toggleStyle(.checkbox).font(.caption) }
-                Spacer(minLength: 4)
-                Button(actionTitle, action: onOpen).controlSize(.small)
-            }
+            } trailing: { Button(actionTitle, action: onOpen).controlSize(.small).fixedSize() }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(isHovered ? 0.055 : 0.025), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -369,23 +377,34 @@ struct YukonReceiptProvenanceView: View {
         VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
                 stepChip("Submitted", value: receipt.submittedRev.map { String($0.prefix(8)) }, ok: receipt.submittedRev != nil)
-                Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: "arrow.forward").font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
                 stepChip("Evaluated", value: receipt.evaluatedRev.map { String($0.prefix(8)) }, ok: receipt.evaluatedRev != nil)
-                Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: "arrow.forward").font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
                 stepChip(receipt.decision, value: receipt.promotedRev.map { String($0.prefix(8)) } ?? receipt.promotionStatus, ok: receipt.isAccepted == true)
             }
             if let claimed = receipt.claimedScoreText {
-                Text(verbatim: "Claimed \(claimed) vs Official \(receipt.score ?? "Unavailable")").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(verbatim: "Claimed \(claimed) vs Official \(receipt.score ?? "Unavailable")")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Button("Copy scrubbed submission note", action: onCopyNote).controlSize(.small)
         }.padding(.vertical, 2)
     }
 
     private func stepChip(_ label: String, value: String?, ok: Bool) -> some View {
-        Text(verbatim: value.map { "\(label) · \($0)" } ?? label)
-            .font(.caption2.monospaced()).padding(.horizontal, 7).padding(.vertical, 3)
+        let text = value.map { "\(label) · \($0)" } ?? label
+        return Text(verbatim: text).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle).help(text)
+            .padding(.horizontal, 7).padding(.vertical, 3)
             .background((ok ? Color.accentColor : Color.primary).opacity(0.1), in: Capsule())
+            .environment(\.layoutDirection, .leftToRight)
     }
+}
+
+private func clamped(_ b: Binding<String>, _ max: Int) -> Binding<String> { Binding(get: { b.wrappedValue }, set: { b.wrappedValue = String($0.prefix(max)) }) }
+private func yukonKV(_ label: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
+        Text(verbatim: value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }.padding(.vertical, 1)
 }
 
 @MainActor

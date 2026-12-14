@@ -108,6 +108,21 @@ public final class DarkbloomMode {
     @ObservationIgnored private var lastSetupReadAt: Date?; @ObservationIgnored private var lastCloakActionAt: Date?; @ObservationIgnored private var lastEarningsAt: Date?
     @ObservationIgnored private var startGeneration: UInt64 = 0; @ObservationIgnored private var followGeneration: UInt64 = 0
     @ObservationIgnored private var earningsGeneration: UInt64 = 0
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var isBreakUIFixture = false
+    public func applyBreakUIFixture(
+        found: Darkbloom.Found?, snapshot: DarkbloomSnapshot?, pricing: DarkbloomPricing?,
+        cloudEarnings: DarkbloomCloudEarnings?, setup: DarkbloomSetup, alsoServe: Bool,
+        lastHeartbeat: Date?, connectedSince: Date?,
+        diagnosticTitle: String?, diagnosticOutput: String?
+    ) {
+        isBreakUIFixture = true; runtime = .connected
+        self.found = found; self.snapshot = snapshot; self.pricing = pricing
+        self.cloudEarnings = cloudEarnings; self.setup = setup; self.alsoServe = alsoServe
+        self.lastHeartbeat = lastHeartbeat; self.connectedSince = connectedSince
+        self.diagnosticTitle = diagnosticTitle; self.diagnosticOutput = diagnosticOutput
+    }
+    #endif
 
     public init(parts: Parts) { self.parts = parts; self.chosenModelID = parts.loadChosenModel() }
 
@@ -228,6 +243,9 @@ public final class DarkbloomMode {
     // MARK: Actions
 
     public func open() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { isWindowOpen = true; return }
+        #endif
         guard parts.systemFits() else { return }
         isWindowOpen = true
         refreshPricing()
@@ -285,6 +303,9 @@ public final class DarkbloomMode {
     public func signInAccount() { failure = nil; ask(.accountSignIn, failing: "Couldn't sign in") }
 
     public func close() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { isWindowOpen = false; return }
+        #endif
         isWindowOpen = false
         isFollowing = false
         refreshingModels = false

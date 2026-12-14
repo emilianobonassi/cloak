@@ -21,8 +21,11 @@ struct ArkhaiSmartExtractSection: View {
                 }
             }
             arkhaiVerbatimNote("Paste messy Slack, Telegram, Discord, or JSON quotes — Cloak extracts & disclosure-scrubs them locally.")
+            let rawBytes = rawPaste.utf8.count
             TextEditor(text: $rawPaste)
                 .arkhaiCodeEditorBox(font: .callout.monospaced(), minHeight: 58, maxHeight: 104, label: "Raw unstructured quotes to extract and scrub")
+            Text(verbatim: "\(ArkhaiDraft.grouped(rawBytes)) / \(ArkhaiDraft.grouped(16_384)) B")
+                .font(.caption).foregroundStyle(rawBytes > 16_384 ? .red : (rawBytes >= 14_745 ? .orange : .secondary)).monospacedDigit()
             TMFlowLayout(spacing: 8) {
                 Button(action: onExtractAndScrub) { Label("Extract & Scrub Locally", systemImage: "wand.and.stars") }
                     .buttonStyle(.cloakProminent).controlSize(.small)
@@ -32,10 +35,14 @@ struct ArkhaiSmartExtractSection: View {
                 }.buttonStyle(.cloakPush).controlSize(.small)
             }
             if let ex = extraction {
+                let capped: ([String]) -> String = { items in
+                    let shown = items.prefix(8).joined(separator: "; ")
+                    return items.count > 8 ? "\(shown) (+ \(ArkhaiDraft.grouped(items.count - 8)) more)" : shown
+                }
                 if ex.injectionFlagged {
-                    arkhaiVerbatimBanner("Prompt injection blocked: \(ex.injectionReasons.joined(separator: "; "))", color: .red, symbol: "xmark.octagon.fill")
+                    arkhaiVerbatimBanner("Prompt injection blocked: \(capped(ex.injectionReasons))", color: .red, symbol: "xmark.octagon.fill")
                 } else if ex.disclosureBlocked {
-                    arkhaiVerbatimBanner("Disclosure Firewall blocked sensitive data: \(ex.disclosureFindings.joined(separator: "; "))", color: .red, symbol: "hand.raised.fill")
+                    arkhaiVerbatimBanner("Disclosure Firewall blocked sensitive data: \(capped(ex.disclosureFindings))", color: .red, symbol: "hand.raised.fill")
                 }
             }
         }
@@ -51,6 +58,8 @@ struct ArkhaiAlkahestDealsSection: View {
     let onCopyText: (String, String) -> Void
     let onNotice: (String, Tone) -> Void
     @State private var dealsLimit = 20
+    @State private var expandedDeals: Set<String> = []
+    @State private var expandedProbes: Set<String> = []
 
     var body: some View {
         let visibleDeals = Array(deals.prefix(dealsLimit))
@@ -65,49 +74,40 @@ struct ArkhaiAlkahestDealsSection: View {
                 arkhaiVerbatimNote("No staged Alkahest deals yet. Compare a quote in Market and click “Stage Alkahest Deal” to run the 5-track lifecycle.", font: .callout)
             } else {
                 ForEach(visibleDeals) { dealCard($0) }
-                if deals.count > 20 {
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                        arkhaiVerbatimNote("Showing \(ArkhaiDraft.grouped(visibleDeals.count)) of \(ArkhaiDraft.plural(deals.count, singular: "deal"))")
-                    } trailing: {
-                        TMFlowLayout(spacing: 8) {
-                            if visibleDeals.count < deals.count {
-                                Button("Show 20 more") { dealsLimit = min(deals.count, dealsLimit + 20) }
-                                    .buttonStyle(.cloakPush).controlSize(.small)
-                            }
-                            if dealsLimit > 20 {
-                                Button("Show fewer") { dealsLimit = 20 }
-                                    .buttonStyle(.cloakPush).controlSize(.small)
-                            }
-                        }
-                    }
-                }
+                arkhaiPagedRow(shown: visibleDeals.count, total: deals.count, limit: $dealsLimit, singular: "deal")
             }
             if let spec = activeSpec {
+                let engineTag = ArkhaiDraft.cleanDisplay(spec.engine).map { " (\($0.uppercased()))" } ?? ""
                 let specDealSuffix = (ephemeralSpecOverride == nil ? ArkhaiDraft.cleanDisplay(store.ephemeralSpecDealId) : nil).map { " · \($0)" } ?? ""
-                let teardownSuffix = ArkhaiDraft.cleanDisplay(spec.leaseExpiresUtc).map { " · Auto-teardown \($0)" } ?? ""
+                let transportLine = [ArkhaiDraft.cleanDisplay(spec.transport), ArkhaiDraft.cleanDisplay(spec.leaseExpiresUtc).map { "Auto-teardown \($0)" }].compactMap { $0 }.joined(separator: " · ")
                 VStack(alignment: .leading, spacing: 5) {
                     TMFlowLayout(spacing: 6) {
-                        arkhaiVerbatimNote("Ephemeral Private Cloud Node (\(spec.engine.uppercased()))\(specDealSuffix)", font: .callout.weight(.semibold), color: .primary)
+                        arkhaiVerbatimNote("Ephemeral Private Cloud Node\(engineTag)\(specDealSuffix)", font: .callout.weight(.semibold), color: .primary)
                         StatusPill(spec.allowed ? "Lease-Bounded" : "Blocked by Posture", spec.allowed ? .ready : .blocked)
                     }
-                    arkhaiVerbatimNote("\(spec.transport)\(teardownSuffix)")
+                    if !transportLine.isEmpty { arkhaiVerbatimNote(transportLine) }
                     if let reason = spec.blockReason {
                         arkhaiVerbatimBanner(reason, color: .red, symbol: "hand.raised.fill")
                     } else {
-                        Text(verbatim: spec.launchCommand).font(.caption2.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        ScrollView(.vertical) {
+                            Text(verbatim: spec.launchCommand).font(.caption2.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: 96).environment(\.layoutDirection, .leftToRight)
                         Button("Copy Launch Command") { onCopyText(spec.launchCommand, "Launch command copied") }.buttonStyle(.cloakPush).controlSize(.small)
                     }
                 }.padding(.vertical, 3)
             }
             if let plan = activePlan {
                 let planDealSuffix = (fundingPlanOverride == nil ? ArkhaiDraft.cleanDisplay(store.fundingPlanDealId) : nil).map { " · \($0)" } ?? ""
+                let planMeta = [ArkhaiDraft.cleanDisplay(plan.privacyRail), ArkhaiDraft.cleanDisplay(plan.ephemeralBuyerNote)].compactMap { $0 }.joined(separator: " · ")
                 VStack(alignment: .leading, spacing: 5) {
                     TMFlowLayout(spacing: 6) {
                         arkhaiVerbatimNote("Shielded Escrow Funding Plan\(planDealSuffix)", font: .callout.weight(.semibold), color: .primary)
                         StatusPill("Zero Dust ($0.00)", .ready, symbol: "lock.shield")
                     }
-                    arkhaiVerbatimNote("\(plan.privacyRail) · \(plan.ephemeralBuyerNote)")
-                    Text(verbatim: "Exact U256: \(plan.exactU256Hex)").font(.caption2.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    if !planMeta.isEmpty { arkhaiVerbatimNote(planMeta) }
+                    CopyableAddressRow("Exact U256", value: plan.exactU256Hex) { onCopyText(plan.exactU256Hex, "Exact U256 copied") }
                 }.padding(.vertical, 3)
             }
         }
@@ -115,7 +115,10 @@ struct ArkhaiAlkahestDealsSection: View {
 
     private func dealCard(_ deal: AlkahestDealDTO) -> some View {
         let probe = Binding<String>(get: { probeTextByDeal[deal.dealId] ?? "" }, set: { probeTextByDeal[deal.dealId] = $0 })
-        let heading = ArkhaiDraft.cleanDisplay(deal.reference).map { "\(deal.dealId) · \u{2068}\($0)\u{2069}" } ?? deal.dealId
+        let probeOpen = Binding<Bool>(get: { expandedProbes.contains(deal.dealId) }, set: { if $0 { expandedProbes.insert(deal.dealId) } else { expandedProbes.remove(deal.dealId) } })
+        let isExpanded = expandedDeals.contains(deal.dealId)
+        let ref = ArkhaiDraft.cleanDisplay(deal.reference)
+        let heading = [ArkhaiDraft.cleanDisplay(deal.dealId), ref.map { "\u{2068}\($0)\u{2069}" }].compactMap { $0 }.joined(separator: " · ")
         let metaParts = [
             "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)",
             "\(ArkhaiDraft.grouped(Int(deal.hours))) h",
@@ -123,23 +126,21 @@ struct ArkhaiAlkahestDealsSection: View {
         ].compactMap { $0 }
         return VStack(alignment: .leading, spacing: 7) {
             TMFlowLayout(spacing: 6) {
-                Text(verbatim: heading)
-                    .font(.callout.weight(.semibold))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                StatusPill(ArkhaiDraft.usd(Int(clamping: deal.totalCents)), .off, symbol: "dollarsign.circle")
+                Text(verbatim: heading.isEmpty ? "Deal" : heading)
+                    .font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
+                    .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
+                StatusPill(ArkhaiDraft.usd(Int(clamping: deal.totalCents)), .off, symbol: "dollarsign.circle", truncatable: false)
                 if let src = ArkhaiDraft.cleanDisplay(deal.proposalSource) {
                     let badgeSrc = src.count > 32 ? "\(src.prefix(31))…" : src
                     Text(verbatim: "Agent · \u{2068}\(badgeSrc)\u{2069}")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .help("Proposed by \(src)")
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule()).help("Proposed by \(src)")
                 }
+            }
+            if (ref?.count ?? 0) > 160 {
+                Button(isExpanded ? "Show less" : "Show full reference") { if isExpanded { expandedDeals.remove(deal.dealId) } else { expandedDeals.insert(deal.dealId) } }
+                    .buttonStyle(.link).font(.caption2)
             }
             arkhaiVerbatimNote(metaParts.joined(separator: " · "))
             AlkahestLifecycleRail(stage: deal.stage)
@@ -159,21 +160,24 @@ struct ArkhaiAlkahestDealsSection: View {
                 Button("Shielded Funding Plan") { Task { await store.loadShieldedFundingPlan(dealId: deal.dealId) } }.buttonStyle(.cloakPush).controlSize(.small)
             }
             if ["escrowLocked", "arbiterCheck", "disputed"].contains(deal.stage) {
-                arkhaiVerbatimNote("Hardware probe (nvidia-smi CSV, one GPU per line):")
-                TextEditor(text: probe)
-                    .arkhaiCodeEditorBox(font: .caption.monospaced(), minHeight: 52, maxHeight: 104, label: "Hardware probe nvidia-smi CSV for \(deal.dealId)")
-                TMFlowLayout(spacing: 8) {
-                    Button("Verify Hardware") { Task { await store.verifyHardware(dealId: deal.dealId, rawText: probe.wrappedValue) } }
-                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || probe.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("Sample Matching Probe") {
-                        let sample = ArkhaiDraft.sampleHardwareProbe(gpu: deal.gpu, count: Int(deal.gpuCount))
-                        probe.wrappedValue = sample.text
-                        if sample.truncated {
-                            onNotice("Sample capped at 16 lines to keep editing responsive; paste full nvidia-smi output for larger clusters.", .off)
+                DisclosureGroup("Hardware probe (nvidia-smi CSV)", isExpanded: probeOpen) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextEditor(text: probe)
+                            .arkhaiCodeEditorBox(font: .caption.monospaced(), minHeight: 52, maxHeight: 104, label: "Hardware probe nvidia-smi CSV for \(deal.dealId)")
+                        TMFlowLayout(spacing: 8) {
+                            Button("Verify Hardware") { Task { await store.verifyHardware(dealId: deal.dealId, rawText: probe.wrappedValue) } }
+                                .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || probe.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Sample Matching Probe") {
+                                let sample = ArkhaiDraft.sampleHardwareProbe(gpu: deal.gpu, count: Int(deal.gpuCount))
+                                probe.wrappedValue = sample.text
+                                if sample.truncated {
+                                    onNotice("Sample capped at 16 lines to keep editing responsive; paste full nvidia-smi output for larger clusters.", .off)
+                                }
+                            }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Sample Spoofed GPU") { probe.wrappedValue = "NVIDIA L40S, 48 GiB, ECC Off" }.buttonStyle(.cloakPush).controlSize(.small)
                         }
-                    }.buttonStyle(.cloakPush).controlSize(.small)
-                    Button("Sample Spoofed GPU") { probe.wrappedValue = "NVIDIA L40S, 48 GiB, ECC Off" }.buttonStyle(.cloakPush).controlSize(.small)
-                }
+                    }.padding(.top, 4)
+                }.font(.caption)
             }
             if let report = deal.hardwareReport {
                 HardwareTruthScorecard(
@@ -197,6 +201,8 @@ struct ArkhaiAgentsFabricSection: View {
     let onNavigateSphere: ((CloakSphere) -> Void)?
     let onOpenWorkTab: ((LocalWorkTab) -> Void)?
     @State private var proposalsLimit = 20
+    @State private var expandedProposals: Set<String> = []
+    @Environment(\.layoutDirection) private var layoutDirection
 
     private static let mcpTools = [
         "cloak_arkhai_compare_quotes", "cloak_arkhai_route_intent", "cloak_arkhai_propose_deal",
@@ -213,10 +219,15 @@ struct ArkhaiAgentsFabricSection: View {
                 StatusPill("Zero Autonomous Spend", .ready, symbol: "touchid")
                 StatusPill("Zero Wallet Balance Access", .off, symbol: "eye.slash")
             }
-            arkhaiVerbatimNote("Claude Code, Codex, OpenCode, and Hermes drive Arkhai via Cloak Context MCP (http://127.0.0.1:\(doorPort)/v1/context/mcp). Proposals always pause for Touch ID.")
+            arkhaiVerbatimNote("Claude Code, Codex, OpenCode, and Hermes drive Arkhai via Cloak Context MCP. Proposals always pause for Touch ID.")
+            Text(verbatim: "http://127.0.0.1:\(doorPort)/v1/context/mcp")
+                .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help("http://127.0.0.1:\(doorPort)/v1/context/mcp")
             TMFlowLayout(spacing: 6) {
                 ForEach(Self.mcpTools, id: \.self) { tool in
-                    Text(verbatim: tool).font(.caption2.monospaced()).padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.06), in: Capsule())
+                    Text(verbatim: tool).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.06), in: Capsule())
+                        .environment(\.layoutDirection, .leftToRight).help(tool)
                 }
             }
             TMFlowLayout(spacing: 8) {
@@ -229,29 +240,31 @@ struct ArkhaiAgentsFabricSection: View {
                 }
             }
         }
-        Section("Pending Agent Proposals (\(ArkhaiDraft.grouped(pending.count)))") {
+        Section {
             if pending.isEmpty {
                 arkhaiVerbatimNote("No pending agent proposals. Calls to cloak_arkhai_propose_deal queue here with JCS digests for Touch ID review.")
             } else {
+                let arrow = layoutDirection == .rightToLeft ? "←" : "→"
                 ForEach(visiblePending) { prop in
                     let caller = ArkhaiDraft.cleanDisplay(prop.callerLabel) ?? "Connected Agent"
                     let ref = ArkhaiDraft.cleanDisplay(prop.reference)
-                    let propTitle = ref.map { "\u{2068}\(caller)\u{2069} → \u{2068}\($0)\u{2069}" } ?? "\u{2068}\(caller)\u{2069}"
-                    let propMeta = [
-                        "\(ArkhaiDraft.grouped(Int(prop.gpuCount))) × \(prop.gpu)",
-                        "\(ArkhaiDraft.grouped(Int(prop.hours))) h",
-                        ArkhaiDraft.cleanDisplay(prop.rationale),
-                    ].compactMap { $0 }.joined(separator: " · ")
+                    let propTitle = ref.map { "\u{2068}\(caller)\u{2069} \(arrow) \u{2068}\($0)\u{2069}" } ?? "\u{2068}\(caller)\u{2069}"
+                    let rationale = ArkhaiDraft.cleanDisplay(prop.rationale)
+                    let isExpanded = expandedProposals.contains(prop.proposalId)
+                    let propMeta = ["\(ArkhaiDraft.grouped(Int(prop.gpuCount))) × \(prop.gpu)", "\(ArkhaiDraft.grouped(Int(prop.hours))) h", rationale].compactMap { $0 }.joined(separator: " · ")
                     VStack(alignment: .leading, spacing: 5) {
                         TMFlowLayout(spacing: 6) {
-                            Text(verbatim: propTitle)
-                                .font(.callout.weight(.semibold))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                            StatusPill(ArkhaiDraft.usd(Int(clamping: prop.totalCents)), .attention)
+                            Text(verbatim: propTitle).font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
+                                .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
+                            StatusPill(ArkhaiDraft.usd(Int(clamping: prop.totalCents)), .attention, truncatable: false)
                             if prop.isRemote { StatusPill("Remote Lease", .working) }
                         }
-                        arkhaiVerbatimNote(propMeta)
+                        Text(verbatim: propMeta).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
+                        if (rationale?.count ?? 0) > 160 || (ref?.count ?? 0) > 160 {
+                            Button(isExpanded ? "Show less" : "Show more") { if isExpanded { expandedProposals.remove(prop.proposalId) } else { expandedProposals.insert(prop.proposalId) } }
+                                .buttonStyle(.link).font(.caption2)
+                        }
                         TMFlowLayout(spacing: 8) {
                             Button("Stage for Touch ID") { Task { await store.resolveProposal(proposalId: prop.proposalId, approve: true) } }
                                 .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
@@ -260,23 +273,10 @@ struct ArkhaiAgentsFabricSection: View {
                         }
                     }.padding(.vertical, 2)
                 }
-                if pending.count > 20 {
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                        arkhaiVerbatimNote("Showing \(ArkhaiDraft.grouped(visiblePending.count)) of \(ArkhaiDraft.plural(pending.count, singular: "proposal"))")
-                    } trailing: {
-                        TMFlowLayout(spacing: 8) {
-                            if visiblePending.count < pending.count {
-                                Button("Show 20 more") { proposalsLimit = min(pending.count, proposalsLimit + 20) }
-                                    .buttonStyle(.cloakPush).controlSize(.small)
-                            }
-                            if proposalsLimit > 20 {
-                                Button("Show fewer") { proposalsLimit = 20 }
-                                    .buttonStyle(.cloakPush).controlSize(.small)
-                            }
-                        }
-                    }
-                }
+                arkhaiPagedRow(shown: visiblePending.count, total: pending.count, limit: $proposalsLimit, singular: "proposal")
             }
+        } header: {
+            Text(verbatim: "Pending Agent Proposals (\(ArkhaiDraft.grouped(pending.count)))").monospacedDigit()
         }
         Section("Cross-Cloak Sovereign Compute Fabric") {
             arkhaiVerbatimNote("Bounty-Coupled Compute Margin Guardrail (60% max compute share)", font: .callout.weight(.medium), color: .primary)
@@ -304,6 +304,20 @@ struct ArkhaiAgentsFabricSection: View {
                     }
                     if let onOpenWorkTab { Button("Taskmarket") { onOpenWorkTab(.taskmarket) }.buttonStyle(.cloakPush).controlSize(.small) }
                 }
+            }
+        }
+    }
+}
+
+@MainActor @ViewBuilder
+private func arkhaiPagedRow(shown: Int, total: Int, limit: Binding<Int>, singular: String) -> some View {
+    if total > 20 {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+            arkhaiVerbatimNote("Showing \(ArkhaiDraft.grouped(shown)) of \(ArkhaiDraft.plural(total, singular: singular))")
+        } trailing: {
+            TMFlowLayout(spacing: 8) {
+                PagedListFooter(total: total, visible: limit, step: 20, style: .push)
+                if limit.wrappedValue > 20 { Button("Show fewer") { limit.wrappedValue = 20 }.buttonStyle(.cloakPush).controlSize(.small) }
             }
         }
     }

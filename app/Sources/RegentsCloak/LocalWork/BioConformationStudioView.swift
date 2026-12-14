@@ -13,6 +13,7 @@ struct BioHardwareGaugeStrip: View {
     let openNotebook: @MainActor (String) -> Void
     let onExternalURL: (URL) -> Void
     @State private var copiedSetup = false
+    @ScaledMetric(relativeTo: .caption2) private var ringSize: CGFloat = 44
 
     private var hardware: MacHardwareProfile { .current }
     private var gpuName: String { MTLCreateSystemDefaultDevice()?.name ?? hardware.brandString }
@@ -26,9 +27,9 @@ struct BioHardwareGaugeStrip: View {
         VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 12) {
-                    hardwareCard(memFraction: memFraction)
-                    modelCard
-                    runtimeCard(setupCmd: setupCmd)
+                    hardwareCard(memFraction: memFraction).frame(minWidth: 220, maxWidth: .infinity)
+                    modelCard.frame(minWidth: 220, maxWidth: .infinity)
+                    runtimeCard(setupCmd: setupCmd).frame(minWidth: 220, maxWidth: .infinity)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     hardwareCard(memFraction: memFraction)
@@ -47,29 +48,27 @@ struct BioHardwareGaugeStrip: View {
                     .trim(from: 0, to: max(0.08, memFraction))
                     .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text(verbatim: "\(hardware.memoryGiB)G")
-                    .font(.caption2.weight(.semibold)).monospacedDigit()
+                Text(verbatim: "\(hardware.memoryGiB.formatted())G")
+                    .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
             }
-            .frame(width: 44, height: 44)
+            .frame(width: ringSize, height: ringSize)
             .accessibilityLabel("Unified memory \(hardware.memoryGiB) gigabytes, BioEmu2 footprint about 2 gigabytes")
             VStack(alignment: .leading, spacing: 3) {
                 Text("Apple Silicon Metal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(verbatim: gpuName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail)
-                Text(verbatim: "\(hardware.memoryGiB) GB unified · ~2 GB BioEmu2-MLX")
+                Text(verbatim: gpuName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(gpuName)
+                Text(verbatim: "\(hardware.memoryGiB.formatted()) GB unified · ~2 GB BioEmu2-MLX")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .bioCard(pad: 12, radius: 10, fill: 0.03)
     }
 
     private var modelCard: some View {
         let model = scienceModel
+        let modelName = model?.name ?? "BioEmu2-MLX"
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(verbatim: model?.name ?? "BioEmu2-MLX").font(.callout.weight(.semibold)).lineLimit(1)
+            TMFlowLayout(spacing: 6) {
+                Text(verbatim: modelName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(modelName)
                 StatusPill("Recommended for Science", .ready, symbol: "atom")
             }
             Text(verbatim: "9.9–14.5× vs PyTorch-MPS · MIT · local alignment stays on Mac")
@@ -84,10 +83,7 @@ struct BioHardwareGaugeStrip: View {
                 }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .bioCard(pad: 12, radius: 10, fill: 0.03)
     }
 
     private func runtimeCard(setupCmd: String) -> some View {
@@ -115,10 +111,7 @@ struct BioHardwareGaugeStrip: View {
             .buttonStyle(.cloakPush).controlSize(.mini)
             .help(setupCmd)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .bioCard(pad: 12, radius: 10, fill: 0.03)
     }
 
     private static func chipTier(_ tier: MacHardwareProfile.ChipTier) -> LocalChipTier {
@@ -136,6 +129,7 @@ struct BioConformationStudioView: View {
     let isLocalOnly: Bool
     let openBioEmu2Notebook: (URL?, String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var preset: BioTrajectoryPreset = .ubiquitin
     @State private var loadedPDB: ParsedPDBBackbone?
     @State private var progress: Double = 0.25
@@ -166,34 +160,53 @@ struct BioConformationStudioView: View {
     private var activeSubtitle: String {
         guard let pdb = loadedPDB else { return "Preview trajectory: \(preset.benchmarkCaption)" }
         let frameLabel = pdb.isTrajectory
-            ? "\(pdb.frameCount) MODEL frames\(pdb.truncatedFrames ? "+" : "")"
+            ? "\(pdb.frameCount.formatted()) MODEL frames\(pdb.truncatedFrames ? "+" : "")"
             : "1 conformation"
-        return "Loaded local PDB: \(pdb.fileName) · \(pdb.coords.count) Cα · \(frameLabel)"
+        return "Loaded local PDB: \(pdb.fileName) · \(pdb.coords.count.formatted()) Cα · \(frameLabel)"
     }
 
     var body: some View {
+        let playBtn = Button {
+            if !reduceMotion && canScrub { isPlaying.toggle() }
+        } label: {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill").frame(width: 16, height: 16)
+        }
+        .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+        .disabled(reduceMotion || !canScrub)
+        .accessibilityLabel(isPlaying ? "Pause trajectory playback" : "Play trajectory preview")
+        .help(reduceMotion ? "Reduce Motion is enabled; scrub slider manually." : (canScrub ? "Play conformational trajectory" : "Single-frame PDB (load multi-MODEL .pdb to scrub)"))
+        let slider = Slider(value: $progress, in: 0...1).disabled(!canScrub).accessibilityLabel("Conformational trajectory position")
+        let readoutText: String = {
+            if let pdb = loadedPDB {
+                return pdb.isTrajectory ? "Model \((frameIndex + 1).formatted())/\(pdb.frameCount.formatted()) · PDB" : "Static PDB (1 model)"
+            }
+            let elapsed = (progress * Double(totalFrames)).formatted(.number.precision(.fractionLength(1)))
+            return "Frame \((frameIndex + 1).formatted())/\(totalFrames.formatted()) (\(elapsed) \(preset.unitSuffix))"
+        }()
+        let readout = Text(verbatim: readoutText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+            AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    TMFlowLayout(spacing: 6) {
                         Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
                         StatusPill(isLocalOnly ? "Local Metal · 0 B egress" : "Local Metal Render", .ready, symbol: "cpu")
                     }
-                    Text(verbatim: activeSubtitle)
-                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                }
-                Spacer(minLength: 8)
+                    Text(verbatim: activeSubtitle).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                        .lineLimit(2).truncationMode(.middle).help(activeSubtitle)
+                }.frame(minWidth: 0, alignment: .leading)
+            } trailing: {
                 TMFlowLayout(spacing: 6) {
                     Picker("Preset", selection: $preset) {
                         ForEach(BioTrajectoryPreset.allCases) { Text(verbatim: $0.rawValue).tag($0) }
                     }
-                    .labelsHidden().controlSize(.small).fixedSize()
+                    .labelsHidden().controlSize(.small).frame(maxWidth: 200)
                     .onChange(of: preset) { _, _ in pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
                     Button { pickLocalPDB() } label: { Label("Load Local .pdb…", systemImage: "cube") }
-                        .buttonStyle(.cloakPush).controlSize(.small)
+                        .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     if loadedPDB != nil {
                         Button("Reset Preset") { pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
-                            .buttonStyle(.cloakPush).controlSize(.small)
+                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                 }
             }
@@ -204,8 +217,8 @@ struct BioConformationStudioView: View {
 
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 12) {
-                    viewport3D.frame(minHeight: 260, maxHeight: 300)
-                    metricsColumn.frame(width: 240)
+                    viewport3D.frame(minWidth: 300, minHeight: 260, maxHeight: 300)
+                    metricsColumn.frame(minWidth: 240, maxWidth: 280)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     viewport3D.frame(height: 250)
@@ -213,36 +226,12 @@ struct BioConformationStudioView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    if !reduceMotion && canScrub { isPlaying.toggle() }
-                } label: {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .frame(width: 16, height: 16)
-                }
-                .buttonStyle(.cloakPush).controlSize(.small)
-                .disabled(reduceMotion || !canScrub)
-                .accessibilityLabel(isPlaying ? "Pause trajectory playback" : "Play trajectory preview")
-                .help(reduceMotion ? "Reduce Motion is enabled; scrub slider manually." : (canScrub ? "Play conformational trajectory" : "Single-frame PDB (load multi-MODEL .pdb to scrub)"))
-
-                Slider(value: $progress, in: 0...1)
-                    .disabled(!canScrub)
-                    .accessibilityLabel("Conformational trajectory position")
-
-                Text(verbatim: {
-                    if let pdb = loadedPDB {
-                        return pdb.isTrajectory
-                            ? "Model \(frameIndex + 1)/\(pdb.frameCount) · PDB"
-                            : "Static PDB (1 model)"
-                    }
-                    return "Frame \(frameIndex + 1)/\(totalFrames) (\(String(format: "%.1f", progress * Double(totalFrames))) \(preset.unitSuffix))"
-                }())
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 145, alignment: .trailing)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { playBtn; slider.frame(minWidth: 120); readout.fixedSize() }
+                VStack(alignment: .leading, spacing: 6) { HStack(spacing: 10) { playBtn; slider }; readout }
             }
         }
-        .padding(14)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .bioCard(pad: 14, radius: 12, fill: 0.03)
         .task(id: isPlaying) {
             guard isPlaying, !reduceMotion, canScrub else { return }
             while !Task.isCancelled && isPlaying && canScrub {
@@ -263,7 +252,7 @@ struct BioConformationStudioView: View {
                 )
             HStack(spacing: 6) {
                 let count = loadedPDB?.frame(atProgress: progress).coords.count ?? preset.residueCount
-                Text(verbatim: isDropTargeted ? "Drop local .pdb to inspect in Metal…" : "\(count) Cα · Drag to orbit · Drop .pdb")
+                Text(verbatim: isDropTargeted ? "Drop local .pdb to inspect in Metal…" : "\(count.formatted()) Cα · Drag to orbit · Drop .pdb")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.86))
                     .padding(.horizontal, 8).padding(.vertical, 4)
@@ -272,7 +261,9 @@ struct BioConformationStudioView: View {
             .padding(8)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handlePDBDrop(providers)
+            FileDropHelper.handleFileURLs(providers, firstOnly: true) { urls in
+                if let url = urls.first, url.isFileURL { loadPDB(from: url) }
+            }
         }
     }
 
@@ -296,18 +287,21 @@ struct BioConformationStudioView: View {
                 }
             }
             if series.count > 1 {
-                rmsdChart
-                    .frame(height: 92)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                        guard canScrub else { return }
-                        progress = min(1, max(0, g.location.x / 220.0))
-                    })
-                    .accessibilityLabel("RMSD trajectory curve")
+                GeometryReader { geo in
+                    rmsdChart
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                            guard canScrub else { return }
+                            let raw = min(1, max(0, g.location.x / max(1, geo.size.width)))
+                            progress = layoutDirection == .rightToLeft ? 1 - raw : raw
+                        })
+                }
+                .frame(height: 92)
+                .accessibilityLabel("RMSD trajectory curve")
             } else if let frame = activeFrame {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Single Conformation Metrics").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(verbatim: "Cα count: \(frame.coords.count) · Radius of gyration: \(String(format: "%.2f Å", frame.rgAngstrom))")
+                    Text(verbatim: "Cα count: \(frame.coords.count.formatted()) · Radius of gyration: \(frame.rgAngstrom.formatted(.number.precision(.fractionLength(2)))) Å")
                         .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                     Text("Load a multi-MODEL BioEmu2-MLX .pdb to plot real per-frame Cα-RMSD.")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -318,7 +312,7 @@ struct BioConformationStudioView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("Secondary Structure Key").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                HStack(spacing: 10) {
+                TMFlowLayout(spacing: 10) {
                     legendDot("α-Helix", color: Color(red: 0.16, green: 0.62, blue: 0.58))
                     legendDot("β-Sheet", color: Color(red: 0.36, green: 0.48, blue: 0.78))
                     legendDot("Loop", color: Color.secondary)
@@ -327,18 +321,18 @@ struct BioConformationStudioView: View {
             Divider()
             ScienceUI.wrappedNote("Benign conformational inspection only. Supply a local .a3m/.fasta alignment in marimo to keep unpublished sequences on this Mac.")
             if let pdb = loadedPDB, let path = pdb.sourcePath {
-                Button("Analyze \(pdb.fileName) in marimo") {
+                Button {
                     openBioEmu2Notebook(URL(fileURLWithPath: path), activeSubtitle)
+                } label: {
+                    Text(verbatim: "Analyze \(pdb.fileName) in marimo").lineLimit(1).truncationMode(.middle)
                 }
-                .buttonStyle(.cloakProminent).controlSize(.small)
+                .buttonStyle(.cloakProminent).controlSize(.small).help(pdb.fileName)
             } else {
                 Button("Run Full Sampling in marimo") { openBioEmu2Notebook(nil, nil) }
                     .buttonStyle(.cloakProminent).controlSize(.small)
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75))
+        .bioCard(pad: 10, radius: 9, fill: 0.025, stroke: 0.07)
     }
 
     private func legendDot(_ label: String, color: Color) -> some View {
@@ -351,6 +345,7 @@ struct BioConformationStudioView: View {
     private var rmsdChart: some View {
         let series = rmsdSeries
         let prog = progress
+        let isRTL = layoutDirection == .rightToLeft
         return Canvas { ctx, size in
             guard series.count > 1, size.width > 4, size.height > 4 else { return }
             let minV = (series.min() ?? 0) * 0.85
@@ -358,7 +353,8 @@ struct BioConformationStudioView: View {
             var line = Path()
             var fill = Path()
             for (i, val) in series.enumerated() {
-                let x = size.width * CGFloat(i) / CGFloat(series.count - 1)
+                let t = CGFloat(i) / CGFloat(series.count - 1)
+                let x = size.width * (isRTL ? 1 - t : t)
                 let y = size.height * (1.0 - CGFloat((val - minV) / (maxV - minV)))
                 if i == 0 {
                     line.move(to: CGPoint(x: x, y: y))
@@ -369,11 +365,11 @@ struct BioConformationStudioView: View {
                     fill.addLine(to: CGPoint(x: x, y: y))
                 }
             }
-            fill.addLine(to: CGPoint(x: size.width, y: size.height))
+            fill.addLine(to: CGPoint(x: isRTL ? 0 : size.width, y: size.height))
             fill.closeSubpath()
             ctx.fill(fill, with: .color(Color.accentColor.opacity(0.14)))
             ctx.stroke(line, with: .color(Color.accentColor), lineWidth: 1.75)
-            let playX = size.width * CGFloat(prog)
+            let playX = size.width * CGFloat(isRTL ? 1 - prog : prog)
             var cursor = Path()
             cursor.move(to: CGPoint(x: playX, y: 0))
             cursor.addLine(to: CGPoint(x: playX, y: size.height))
@@ -389,24 +385,6 @@ struct BioConformationStudioView: View {
         panel.prompt = "Load Local PDB"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         loadPDB(from: url)
-    }
-
-    private func handlePDBDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL? = if let data = item as? Data {
-                URL(dataRepresentation: data, relativeTo: nil)
-            } else if let u = item as? URL {
-                u
-            } else {
-                nil
-            }
-            guard let url, url.isFileURL else { return }
-            Task { @MainActor in loadPDB(from: url) }
-        }
-        return true
     }
 
     private func loadPDB(from url: URL) {

@@ -172,12 +172,12 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         return row.reason == nil ? .active(row) : .excluded(row)
     }
 
-    public static func usd(_ cents: Int) -> String {
-        (Decimal(cents) / 100).formatted(.currency(code: "USD").locale(enUS).presentation(.isoCode))
+    public static func usd(_ cents: Int, locale: Locale = .autoupdatingCurrent) -> String {
+        (Decimal(cents) / 100).formatted(.currency(code: "USD").locale(locale).presentation(.isoCode))
     }
 
-    public static func grouped(_ value: Int) -> String {
-        value.formatted(.number.locale(enUS))
+    public static func grouped(_ value: Int, locale: Locale = .autoupdatingCurrent) -> String {
+        value.formatted(.number.locale(locale))
     }
 
     public static func plural(_ count: Int, singular: String, plural: String? = nil) -> String {
@@ -370,10 +370,13 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         let terms = rows.compactMap { row -> String? in
             guard let total = row.total, row.reason == nil else { return nil }
             let tag = review == row.id ? " (under review)" : ""
-            return "Row \(row.id)\(tag) · \(Self.usd(total)) total · \(row.detail)"
+            let detail: String = if let r = row.rateCents, let t = row.termHours, let f = row.feeCents, let exp = row.expiryDate {
+                "\(Self.usd(r, locale: Self.enUS))/h × \(Self.grouped(t, locale: Self.enUS)) h + \(Self.usd(f, locale: Self.enUS)) fees · expires \(exp.ISO8601Format().dropLast(4))Z"
+            } else { row.detail }
+            return "Row \(row.id)\(tag) · \(Self.usd(total, locale: Self.enUS)) total · \(detail)"
         }
         return ([
-            "Review only. One fixed-term Arkhai SCM VM, \(reqCount) × \(gpu.rawValue), \(Self.grouped(reqHours)) h, no renewal. Limit \(Self.usd(limit)) including fees."
+            "Review only. One fixed-term Arkhai SCM VM, \(reqCount) × \(gpu.rawValue), \(Self.grouped(reqHours, locale: Self.enUS)) h, no renewal. Limit \(Self.usd(limit, locale: Self.enUS)) including fees."
         ] + terms + [
             "Check the math and flag missing evidence for fees, delivery, preemption and settlement. Use only supplied public data. Do not contact anyone, agree, pay or request access.",
             "Return up to three quotes, one per line. Use ? for unknowns, USD per whole VM and YYYY-MM-DDTHH:mmZ for expiry. Never invent quotes.",

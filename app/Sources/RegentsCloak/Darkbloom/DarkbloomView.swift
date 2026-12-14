@@ -10,7 +10,7 @@ struct DarkbloomView: View {
     static func window(_ mode: DarkbloomMode) -> NSWindow {
         let window = ClosingWindow(contentRect: NSRect(x: 0, y: 0, width: CloakWindowMinSize.darkbloomDefaultWidth, height: CloakWindowMinSize.darkbloomDefaultHeight), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "Darkbloom Earn"
-        let content = NSHostingController(rootView: DarkbloomView(mode: mode))
+        let content = NSHostingController(rootView: DarkbloomView(mode: mode).applyBreakUILayoutDirection())
         content.sizingOptions = []
         window.contentViewController = content
         window.enforceMinimumContentSize(NSSize(width: CloakWindowMinSize.darkbloomWidth, height: CloakWindowMinSize.darkbloomHeight))
@@ -40,7 +40,7 @@ struct DarkbloomView: View {
                     if Places.isDev {
                         Section {
                             Label("Cloak Dev shares your Mac's live Darkbloom service. Starting, stopping or switching models here changes it.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.callout).foregroundStyle(.orange)
+                                .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     DarkbloomBrandHeader()
@@ -64,7 +64,7 @@ struct DarkbloomView: View {
                         DarkbloomMonitorSection(mode: mode, idleMaxRAMGB: settings.servingIdleMaxRAMGB)
                         DarkbloomQoSSection(settings: settings, mode: mode)
                         if let endpoint = mode.snapshot?.endpoint { DarkbloomLocalAPISection(mode: mode, endpoint: endpoint) }
-                        DarkbloomDetailsSection(mode: mode, onRequestRemoveModel: { removingModel = $0 })
+                        DarkbloomDetailsSection(mode: mode, settings: settings, onRequestRemoveModel: { removingModel = $0 })
                     } else {
                         DarkbloomSetupSection(mode: mode)
                         DarkbloomResourceLimitsSection(settings: settings, mode: mode)
@@ -91,7 +91,7 @@ struct DarkbloomView: View {
             Button("Cancel Download", role: .destructive) { mode.cancelDownload(opID) }
             Button("Keep Downloading", role: .cancel) {}
         } message: { _ in Text("Darkbloom stops downloading the model.") }
-        .confirmationDialog("Remove \(removingModel?.displayName ?? "Model")", isPresented: Binding(get: { removingModel != nil }, set: { if !$0 { removingModel = nil } }), presenting: removingModel) { target in
+        .confirmationDialog("Remove \(removingModel?.resolvedDisplayName ?? "Model")", isPresented: Binding(get: { removingModel != nil }, set: { if !$0 { removingModel = nil } }), presenting: removingModel) { target in
             Button("Remove Model", role: .destructive) { mode.removeModel(target.id) }
         } message: { _ in Text("Darkbloom deletes it from this Mac. Serving it again means downloading it again.") }
     }
@@ -136,46 +136,42 @@ private struct DarkbloomSetupSection: View {
 
     var body: some View {
         Section("Setup") {
-            LabeledContent {
-                switch mode.state {
-                case .notSetUp:
-                    HStack(spacing: 8) {
-                        StatusPill("Not installed", .off)
-                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                case .needsUpdate(let version):
-                    HStack(spacing: 8) {
-                        StatusPill("Update needed", .attention).tip("Darkbloom \(version) is installed; Cloak requires 0.10.16 or later.")
-                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                case .notConnected:
-                    HStack(spacing: 6) {
-                        StatusPill("Not connected", .off)
-                        InfoButton("About Connect", hint: Self.connectBullets.joined(separator: " ")) { BulletNote(bullets: Self.connectBullets) }
-                        Button("Connect") { mode.connect() }.buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                case .failed(let failure):
-                    HStack(spacing: 2) {
-                        DarkbloomFailureBadge(failure: failure)
-                        SymbolButton("Try Again", symbol: "arrow.clockwise") { mode.open() }.overhanging()
-                    }
-                default: StatusPill("Checking", .working)
-                }
-            } label: {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
                 HStack(spacing: 2) {
                     Text("Runtime")
                     InfoButton("About Runtime", hint: Self.runtimeBullets.joined(separator: " ")) { BulletNote("Darkbloom Runtime", bullets: Self.runtimeBullets) }
+                }
+            } trailing: {
+                TMFlowLayout(spacing: 6) {
+                    switch mode.state {
+                    case .notSetUp:
+                        StatusPill("Not installed", .off)
+                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    case .needsUpdate(let version):
+                        let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
+                        StatusPill("Update needed", .attention).tip("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; Cloak requires 0.10.16 or later.")
+                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    case .notConnected:
+                        StatusPill("Not connected", .off)
+                        InfoButton("About Connect", hint: Self.connectBullets.joined(separator: " ")) { BulletNote(bullets: Self.connectBullets) }
+                        Button("Connect") { mode.connect() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    case .failed(let failure):
+                        DarkbloomFailureBadge(failure: failure)
+                        SymbolButton("Try Again", symbol: "arrow.clockwise") { mode.open() }.overhanging()
+                    default: StatusPill("Checking", .working)
+                    }
                 }
             }
             if case .notSetUp = mode.state {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL)
+                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
                 }
             } else if case .needsUpdate(let version) = mode.state {
+                let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Darkbloom \(version) is installed; download 0.10.16 or later manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL)
+                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; download 0.10.16 or later manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
                 }
             }
         }
@@ -253,25 +249,23 @@ private struct DarkbloomResourceLimitsSection: View {
                     if inUsePaused { StatusPill("Network paused", .off) }
                     else { Text(mode.supportsComputeCap ? "Up to \(settings.servingInUseComputePercent)% · \(effectiveInUseRAMGB) GB" : "Active · \(effectiveInUseRAMGB) GB RAM").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
                 }
-                LabeledContent(mode.supportsComputeCap ? "Max Compute" : "While Active") {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    Text(mode.supportsComputeCap ? "Max Compute" : "While Active")
+                } trailing: {
                     if mode.supportsComputeCap {
-                        Picker("In-Use Compute", selection: $settings.servingInUseComputePercent) { ForEach(Self.inUseComputeOptions, id: \.0) { Text($0.1).tag($0.0) } }
-                            .pickerStyle(.segmented).labelsHidden().frame(width: 248)
-                            .onChange(of: settings.servingInUseComputePercent) { _, v in if v > 0, settings.servingInUseMaxRAMGB == 0 { settings.servingInUseMaxRAMGB = effectiveInUseRAMGB }; mode.evaluateQoS() }
+                        AdaptiveSegmentedPicker(title: "In-Use Compute", selection: $settings.servingInUseComputePercent) {
+                            ForEach(Self.inUseComputeOptions, id: \.0) { Text($0.1).tag($0.0) }
+                        }.onChange(of: settings.servingInUseComputePercent) { _, v in if v > 0, settings.servingInUseMaxRAMGB == 0 { settings.servingInUseMaxRAMGB = effectiveInUseRAMGB }; mode.evaluateQoS() }
                     } else {
-                        Picker("In-Use Serving", selection: inUseBinaryBinding) { ForEach(Self.inUseBinaryOptions, id: \.0) { Text($0.1).tag($0.0) } }
-                            .pickerStyle(.segmented).labelsHidden().frame(width: 170)
-                    }
-                }
-                LabeledContent("Max RAM") {
-                    if inUsePaused { Text("0 GB, paused in use").font(.callout).foregroundStyle(.secondary).monospacedDigit() }
-                    else {
-                        HStack(spacing: 10) {
-                            Slider(value: inUseRAMBinding, in: 4...max(4, inUseUpper), step: 2).frame(width: 170).disabled(inUseUpper <= 4)
-                                .accessibilityLabel("Max RAM").accessibilityValue("\(effectiveInUseRAMGB) GB")
-                            Text("\(effectiveInUseRAMGB) / \(totalRAMGB) GB").font(.callout).foregroundStyle(.secondary).monospacedDigit().frame(minWidth: 74, alignment: .trailing)
+                        AdaptiveSegmentedPicker(title: "In-Use Serving", selection: inUseBinaryBinding) {
+                            ForEach(Self.inUseBinaryOptions, id: \.0) { Text($0.1).tag($0.0) }
                         }
                     }
+                }
+                if inUsePaused {
+                    LabeledContent("Max RAM") { Text("0 GB, paused in use").font(.callout).foregroundStyle(.secondary).monospacedDigit() }
+                } else {
+                    ramSliderRow(value: inUseRAMBinding, range: 4...max(4, inUseUpper), readout: "\(effectiveInUseRAMGB) / \(totalRAMGB) GB", disabled: inUseUpper <= 4)
                 }
                 if let modelGB = activeExceedsSelectedModel {
                     Label("The selected model needs \(modelGB.formatted(.number.precision(.fractionLength(1)))) GB, over your \(effectiveInUseRAMGB) GB limit in use, so Darkbloom pauses while you work and resumes when idle.", systemImage: "info.circle")
@@ -289,21 +283,15 @@ private struct DarkbloomResourceLimitsSection: View {
                     ForEach(Self.idleMinutesOptions, id: \.self) { Text("\($0) min").tag($0) }
                 }.onChange(of: settings.servingIdleAfterMinutes) { _, _ in mode.evaluateQoS() }
                 if mode.supportsComputeCap {
-                    LabeledContent("Max Compute") {
-                        Picker("Idle Compute", selection: $settings.servingIdleComputePercent) {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        Text("Max Compute")
+                    } trailing: {
+                        AdaptiveSegmentedPicker(title: "Idle Compute", selection: $settings.servingIdleComputePercent) {
                             ForEach(Self.idleComputeOptions, id: \.0) { Text($0.1).tag($0.0) }
-                        }.pickerStyle(.segmented).labelsHidden().frame(width: 248)
-                            .onChange(of: settings.servingIdleComputePercent) { _, _ in mode.evaluateQoS() }
+                        }.onChange(of: settings.servingIdleComputePercent) { _, _ in mode.evaluateQoS() }
                     }
                 }
-                LabeledContent("Max RAM") {
-                    HStack(spacing: 10) {
-                        Slider(value: idleRAMBinding, in: 4...idleUpper, step: 2).frame(width: 170)
-                            .accessibilityLabel("Max RAM").accessibilityValue("\(effectiveIdleRAMGB) GB")
-                        Text(settings.servingIdleMaxRAMGB == 0 ? "Auto (\(effectiveIdleRAMGB) GB)" : "\(effectiveIdleRAMGB) / \(totalRAMGB) GB")
-                            .font(.callout).foregroundStyle(.secondary).monospacedDigit().frame(minWidth: 88, alignment: .trailing)
-                    }
-                }
+                ramSliderRow(value: idleRAMBinding, range: 4...idleUpper, readout: settings.servingIdleMaxRAMGB == 0 ? "Auto (\(effectiveIdleRAMGB) GB)" : "\(effectiveIdleRAMGB) / \(totalRAMGB) GB")
             }.padding(.vertical, 2)
 
             if mode.resourcePolicyNeedsApply {
@@ -329,6 +317,15 @@ private struct DarkbloomResourceLimitsSection: View {
             Text(mode.supportsComputeCap ? "Idle Max RAM sets which models can run on your \(totalRAMGB) GB Mac. By default, serving pauses while you use the Mac." : "Idle Max RAM sets which models can run on your \(totalRAMGB) GB Mac. Darkbloom enforces RAM caps and in-use pausing (not fractional GPU % limits).").font(.caption).foregroundStyle(.secondary)
         }
     }
+
+    private func ramSliderRow(value: Binding<Double>, range: ClosedRange<Double>, readout: String, disabled: Bool = false) -> some View {
+        let slider = Slider(value: value, in: range, step: 2).disabled(disabled).accessibilityLabel("Max RAM").accessibilityValue("\(Int(value.wrappedValue)) GB")
+        let label = Text(readout).font(.callout).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+        return ViewThatFits(in: .horizontal) {
+            LabeledContent("Max RAM") { HStack(spacing: 10) { slider.frame(minWidth: 110, idealWidth: 170, maxWidth: 200); label } }
+            VStack(alignment: .leading, spacing: 4) { HStack { Text("Max RAM"); Spacer(minLength: 8); label }; slider }
+        }
+    }
 }
 
 private struct DarkbloomQoSSection: View {
@@ -341,10 +338,12 @@ private struct DarkbloomQoSSection: View {
             Toggle("Running Hot", isOn: $settings.servingPauseOnHighThermal).onChange(of: settings.servingPauseOnHighThermal) { _, _ in mode.evaluateQoS() }
             Toggle("Quiet Hours", isOn: $settings.servingQuietHoursEnabled).onChange(of: settings.servingQuietHoursEnabled) { _, _ in mode.evaluateQoS() }
             if settings.servingQuietHoursEnabled {
-                LabeledContent("Hours") {
-                    HStack(spacing: 6) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
+                    Text("Hours")
+                } trailing: {
+                    TMFlowLayout(spacing: 6) {
                         hourPicker("Start", selection: $settings.servingQuietStartHour)
-                        Text("to").foregroundStyle(.secondary)
+                        Text("to").foregroundStyle(.secondary).fixedSize()
                         hourPicker("End", selection: $settings.servingQuietEndHour)
                     }
                 }
@@ -354,10 +353,14 @@ private struct DarkbloomQoSSection: View {
         }
     }
 
+    private static func hourLabel(_ hour: Int) -> String {
+        (Calendar.current.date(from: DateComponents(hour: hour, minute: 0)) ?? .now).formatted(date: .omitted, time: .shortened)
+    }
+
     private func hourPicker(_ label: String, selection: Binding<Int>) -> some View {
         Picker(label, selection: selection) {
-            ForEach(0..<24, id: \.self) { h in Text("\(h % 12 == 0 ? 12 : h % 12):00 \(h >= 12 ? "PM" : "AM")").tag(h) }
-        }.labelsHidden().frame(width: 88).onChange(of: selection.wrappedValue) { _, _ in mode.evaluateQoS() }
+            ForEach(0..<24, id: \.self) { h in Text(Self.hourLabel(h)).monospacedDigit().tag(h) }
+        }.labelsHidden().monospacedDigit().fixedSize().onChange(of: selection.wrappedValue) { _, _ in mode.evaluateQoS() }
     }
 }
 
@@ -369,24 +372,28 @@ private struct DarkbloomNetworksSection: View {
         Section("Networks") {
             ForEach(ServingNetworkDescriptor.catalog) { network in
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(network.name).fontWeight(.medium)
-                        StatusPill(network.status.rawValue, network.status == .active ? .ready : .off)
-                        Spacer(minLength: 0)
-                        Text(network.settlement).font(.caption).foregroundStyle(.secondary)
-                        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                        if network.depositsToPrivateFunds {
-                            Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }
-                                .controlSize(.mini).tip("2-step deposit of \(network.name) earnings into Cloak Private Funds (Step 1: public staging transfer → Step 2: shield into pool over Tor).")
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
+                        HStack(spacing: 6) {
+                            Text(network.name).fontWeight(.medium)
+                            StatusPill(network.status.rawValue, network.status == .active ? .ready : .off, truncatable: false)
                         }
-                        #endif
+                    } trailing: {
+                        TMFlowLayout(spacing: 6) {
+                            Text(network.settlement).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                            if network.depositsToPrivateFunds {
+                                Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }
+                                    .controlSize(.mini).fixedSize().tip("2-step deposit of \(network.name) earnings into Cloak Private Funds (Step 1: public staging transfer → Step 2: shield into pool over Tor).")
+                            }
+                            #endif
+                        }
                     }
                     Text(network.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.vertical, 2)
             }
         }
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom) }
+        .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom).applyBreakUILayoutDirection() }
         #endif
     }
 }

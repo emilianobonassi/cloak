@@ -15,8 +15,14 @@ struct DarkbloomLocalAPISection: View {
 
     var body: some View {
         Section {
-            LabeledContent("Address") { Copyable(text: endpoint.baseUrl) }
-            LabeledContent("Key") {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Address") } trailing: {
+                HStack(spacing: 4) {
+                    Text(verbatim: endpoint.baseUrl).font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                        .frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(endpoint.baseUrl)
+                    CopyButton(text: endpoint.baseUrl).overhanging()
+                }
+            }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Key") } trailing: {
                 if endpoint.authenticated { key } else { Text("None needed").foregroundStyle(.secondary) }
             }
             LabeledContent { reach } label: {
@@ -38,7 +44,8 @@ struct DarkbloomLocalAPISection: View {
     private var key: some View {
         HStack(spacing: 4) {
             if let key = mode.shownKey {
-                Text(verbatim: key).font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: key).font(.body.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight)
                 SymbolButton("Hide Key", symbol: "eye.slash") { mode.hideKey() }.overhanging()
             } else {
                 Text("••••••••••••").foregroundStyle(.secondary).accessibilityLabel("Hidden")
@@ -77,8 +84,11 @@ struct DarkbloomLocalAPISection: View {
 /// Collapsible CLI tools, inline doctor/status diagnostics, downloaded model removal, and launchd persistence metadata.
 struct DarkbloomDetailsSection: View {
     let mode: DarkbloomMode
+    @Bindable var settings: AppSettings = .standard
     let onRequestRemoveModel: (DarkbloomSnapshot.Model) -> Void
     @State private var more = false
+    @State private var downloadedLimit = 20
+    @ScaledMetric(relativeTo: .body) private var diagnosticMaxHeight: CGFloat = 200
 
     private static let cliCommands: [(cmd: String, note: String)] = [
         ("darkbloom doctor", "Run hardware, RAM, port & coordinator diagnostics"),
@@ -98,53 +108,60 @@ struct DarkbloomDetailsSection: View {
         Section {
             DisclosureHeader("Troubleshooting", isExpanded: $more)
             if more {
-                LabeledContent("Diagnostics") {
-                    HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) { Text("Diagnostics") } trailing: {
+                    TMFlowLayout(spacing: 8) {
                         if mode.runningDiagnostic { ProgressView().controlSize(.small) }
-                        Button("Run Checks") { mode.runDiagnostic("doctor") }.controlSize(.small).disabled(mode.runningDiagnostic)
-                        Button("Show Status") { mode.runDiagnostic("status") }.controlSize(.small).disabled(mode.runningDiagnostic)
+                        Button("Run Checks") { mode.runDiagnostic("doctor") }.controlSize(.small).fixedSize().disabled(mode.runningDiagnostic)
+                        Button("Show Status") { mode.runDiagnostic("status") }.controlSize(.small).fixedSize().disabled(mode.runningDiagnostic)
                     }
                 }
                 if let output = mode.diagnosticOutput {
+                    let displayOutput = output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No output" : output
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(mode.diagnosticTitle ?? "Output").font(.caption.monospaced().weight(.semibold)).foregroundStyle(.secondary)
-                            Spacer()
-                            CopyButton(text: output)
-                            Button("Clear") { mode.clearDiagnostic() }.buttonStyle(.borderless).font(.caption).foregroundStyle(.secondary)
+                            Spacer(); CopyButton(text: output)
+                            Button("Clear") { mode.clearDiagnostic() }.buttonStyle(.borderless).font(.caption).foregroundStyle(.secondary).fixedSize()
                         }
-                        ScrollView { Text(verbatim: output).font(.system(.subheadline, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                            .frame(maxHeight: 200).padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                        ScrollView { Text(verbatim: displayOutput).font(.system(.subheadline, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
+                            .frame(maxHeight: min(diagnosticMaxHeight, 360)).padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                     }.padding(.vertical, 2)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Terminal Commands").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     ForEach(Self.cliCommands, id: \.cmd) { item in
-                        HStack(spacing: 8) {
-                            Text(item.cmd).font(.caption.monospaced()).textSelection(.enabled)
-                            Spacer(minLength: 8)
-                            Text(item.note).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                            CopyButton(text: item.cmd)
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).fixedSize().environment(\.layoutDirection, .leftToRight)
+                                CopyButton(text: item.cmd)
+                            }
+                        } trailing: {
+                            Text(verbatim: item.note).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true).help(item.note)
                         }
                     }
                 }.padding(.vertical, 2)
-                ForEach(downloadedModels) { entry in
-                    let inUse = mode.isModelServing(entry) || entry.loaded
-                    LabeledContent(entry.displayName) {
-                        HStack {
-                            if inUse { Text("Turn Off first").font(.callout).foregroundStyle(.secondary) }
+                ForEach(downloadedModels.prefix(downloadedLimit)) { entry in
+                    let inUse = mode.isModelServing(entry) || entry.loaded, label = entry.resolvedDisplayName
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                        Text(verbatim: label).lineLimit(2).truncationMode(.middle).frame(minWidth: 0, alignment: .leading).help(label)
+                    } trailing: {
+                        HStack(spacing: 6) {
+                            if inUse { Text("Turn Off first").font(.callout).foregroundStyle(.secondary).fixedSize() }
                             SymbolButton("Remove Model", symbol: "trash") { onRequestRemoveModel(entry) }.overhanging().disabled(inUse)
                         }
                     }
                 }
-                let qosGuarded = AppSettings.standard.servingPauseOnBattery || AppSettings.standard.servingPauseOnHighThermal || AppSettings.standard.servingQuietHoursEnabled
+                PagedListFooter(total: downloadedModels.count, visible: $downloadedLimit, step: 20, noun: "models")
+                let qosGuarded = settings.servingPauseOnBattery || settings.servingPauseOnHighThermal || settings.servingQuietHoursEnabled
                 Row("After Quit", note: qosGuarded ? "Because an Auto-Pause rule is on, quitting Cloak stops Darkbloom network serving so battery, thermal, and quiet-hours limits cannot be bypassed." : "All Auto-Pause rules are off, so Darkbloom's launchd service keeps serving after Cloak quits. Switching Serving Mode to Off stops it.") {
                     Text(mode.setup.job?.loaded == true ? (qosGuarded && mode.alsoServe ? "Stops on quit" : "Keeps serving") : "Nothing runs")
                 }
                 Row("At Login", note: "While Darkbloom is set to serve, its service starts at login; switching Serving Mode to Off turns that off too. Cloak adds no login item of its own.") {
                     Text(mode.setup.job.map { $0.loaded && $0.runsAtLoad } == true ? "Starts" : "Off")
                 }
-                LabeledContent("Version", value: mode.version ?? "Unknown")
+                let ver = mode.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                LabeledContent("Version") { Text(verbatim: ver.isEmpty ? "Unknown" : ver).environment(\.layoutDirection, .leftToRight) }
             }
         } footer: {
             Text("Cloak runs the same Darkbloom service as Terminal, so settings made there stay and show here.").foregroundStyle(.secondary)

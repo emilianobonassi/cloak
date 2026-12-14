@@ -36,12 +36,12 @@ struct DarkbloomServingSection: View {
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     HStack(spacing: 4) {
                         Text("Serving Mode").font(.headline)
                         InfoButton("About Serving Mode", hint: Self.networkBullets.joined(separator: " ")) { BulletNote("Darkbloom Serving Modes", bullets: Self.networkBullets) }
                     }
-                    Spacer(minLength: 8)
+                } trailing: {
                     ServingModeControl(selection: mode.servingMode, canServeNetwork: mode.canAlsoServe && networkServingAllowed, disabled: mode.state == .stopping, onSelect: onSelectMode)
                 }
                 Text(servingModeSubtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -84,30 +84,33 @@ struct DarkbloomServingSection: View {
             if mode.needsModelNotice {
                 BannerBox(symbol: "arrow.down.circle.fill", tint: .orange, detail: "Download a model below first to start serving.") {
                     if let target = mode.recommended {
-                        Button("Download \(target.displayName)") { mode.downloadModel(target.id) }.buttonStyle(.cloakProminent).controlSize(.small)
+                        Button("Download Model") { mode.downloadModel(target.id) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().help("Download \(target.resolvedDisplayName)")
                     }
                 }
             }
 
             if let snapshot = mode.snapshot {
                 if let link = mode.linking {
-                    LabeledContent("Sign-in Code") { Text(verbatim: link.code).font(.title3.monospaced()).textSelection(.enabled) }
-                    HStack { Spacer(); Button("Continue in Browser") { mode.continueInBrowser() }.buttonStyle(.cloakProminent).controlSize(.small) }
+                    LabeledContent("Sign-in Code") { Text(verbatim: link.code).font(.title3.monospaced()).textSelection(.enabled).environment(\.layoutDirection, .leftToRight) }
+                    HStack { Spacer(); Button("Continue in Browser") { mode.continueInBrowser() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
                 }
-                LabeledContent("Earning As") {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Earning As") } trailing: {
                     if let identity = snapshot.account?.identity {
                         VStack(alignment: .trailing, spacing: 1) {
-                            Label { Text(verbatim: identity) } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
-                            if let provider = snapshot.providerName, provider != identity { Text(verbatim: "Provider: \(provider)").font(.caption2.monospaced()).foregroundStyle(.secondary) }
-                        }
+                            Label { Text(verbatim: identity).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(identity) } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
+                            if let provider = snapshot.providerName, provider != identity {
+                                Text(verbatim: "Provider: \(provider)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(provider)
+                            }
+                        }.frame(minWidth: 0)
                     } else if snapshot.linked {
+                        let label = snapshot.providerName ?? "Linked"
                         VStack(alignment: .trailing, spacing: 1) {
-                            Label { Text(verbatim: snapshot.providerName ?? "Linked") } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
-                            Text("Linked · email shows in the Darkbloom console").font(.caption2).foregroundStyle(.secondary)
-                        }
+                            Label { Text(verbatim: label).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(label) } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
+                            Text("Linked · email shows in the Darkbloom console").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }.frame(minWidth: 0)
                     } else if snapshot.operations.contains(where: { $0.state == "running" && ($0.action == "link" || $0.action == "account-signin") }) {
-                        StatusPill("Signing in", .working)
-                    } else { StatusPill("Not linked", .off) }
+                        StatusPill("Signing in", .working, truncatable: false)
+                    } else { StatusPill("Not linked", .off, truncatable: false) }
                 }
                 if mode.alsoServe, snapshot.linked { LabeledContent("Network") { networkStatus(snapshot) } }
             }
@@ -132,7 +135,7 @@ struct DarkbloomServingSection: View {
                 if let lifetime = earnings.lifetimeMicroUsd {
                     LabeledContent("Settled Earnings") {
                         VStack(alignment: .trailing, spacing: 1) {
-                            let jobs = earnings.settledRecords.map { " · \($0.formatted()) jobs" } ?? ""
+                            let jobs = earnings.settledRecords.flatMap { $0 >= 0 ? " · \($0.formatted()) \($0 == 1 ? "job" : "jobs")" : nil } ?? ""
                             Text("\(DarkbloomCloudEarnings.formatMicroUSD(lifetime)) lifetime\(jobs)").font(.callout).monospacedDigit()
                             if let week = earnings.weekMicroUsd { Text("\(DarkbloomCloudEarnings.formatMicroUSD(week)) last 7d").font(.caption2).foregroundStyle(.secondary).monospacedDigit() }
                             if (earnings.balanceMicroUsd ?? 0) == 0, let caption = ServingQoS.earnToSpendCaption(microUSD: lifetime) { Text(caption).font(.caption2).foregroundStyle(.secondary) }
@@ -140,25 +143,17 @@ struct DarkbloomServingSection: View {
                     }
                 }
             } else if let err = mode.cloudEarningsError, mode.snapshot?.linked == true {
-                LabeledContent("Account Earnings") {
-                    HStack(spacing: 8) {
-                        Text(verbatim: err).font(.caption).foregroundStyle(.orange).lineLimit(1)
-                        Button("Sign In") { mode.signInAccount() }.controlSize(.small)
-                    }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Account Earnings")
+                        Text(verbatim: err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).help(err)
+                    }.frame(minWidth: 0, alignment: .leading)
+                } trailing: {
+                    Button("Sign In") { mode.signInAccount() }.controlSize(.small).fixedSize()
                 }
             }
 
-            LabeledContent {
-                HStack(spacing: 8) {
-                    if mode.snapshot?.linked == true, mode.snapshot?.account?.signedIn == false, mode.linking == nil {
-                        Button("Sign In") { mode.signInAccount() }.controlSize(.small).tip("Sign into your Darkbloom dashboard account to keep email and earnings synced.")
-                    }
-                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                    Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small)
-                    #endif
-                    Button { NSWorkspace.shared.open(Self.dashboard) } label: { Label("Dashboard & Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
-                }
-            } label: {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Earnings & Payouts")
                     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -166,11 +161,21 @@ struct DarkbloomServingSection: View {
                     #else
                     Text("Accrue to your linked console.darkbloom.dev account and are managed on the Darkbloom dashboard.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     #endif
+                }.frame(minWidth: 0, alignment: .leading)
+            } trailing: {
+                TMFlowLayout(spacing: 8) {
+                    if mode.snapshot?.linked == true, mode.snapshot?.account?.signedIn == false, mode.linking == nil {
+                        Button("Sign In") { mode.signInAccount() }.controlSize(.small).fixedSize().tip("Sign into your Darkbloom dashboard account to keep email and earnings synced.")
+                    }
+                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                    Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    #endif
+                    Button { NSWorkspace.shared.open(Self.dashboard) } label: { Label("Dashboard & Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
                 }
             }
         }
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom) }
+        .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom).applyBreakUILayoutDirection() }
         #endif
     }
 
@@ -181,7 +186,9 @@ struct DarkbloomServingSection: View {
         case .stopping: StatusPill("Stopping", .working)
         case .stopped: StatusPill("Stopped", .off)
         case .noModel: StatusPill("No model", .attention)
-        case .downloading(let p): StatusPill(p.map { "Downloading \($0.formatted(.percent.precision(.fractionLength(0))))" } ?? "Downloading", .working)
+        case .downloading(let p):
+            let pct = p.flatMap { $0.isFinite ? min(max($0, 0), 1).formatted(.percent.precision(.fractionLength(0))) : nil }
+            StatusPill(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
         case .failed(let f): DarkbloomFailureBadge(failure: f)
         case .unsupported, .looking, .notSetUp, .needsUpdate, .notConnected, .connecting: StatusPill("Connecting", .working)
         }
@@ -191,7 +198,7 @@ struct DarkbloomServingSection: View {
         if snapshot.state != "running" || mode.setup.job?.mode == .onlyMe { StatusPill("Off", .off) }
         else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention).tip("Darkbloom hasn't verified this Mac yet.") }
         else if snapshot.providerStatus == "offline" { StatusPill("Connecting", .working) }
-        else if let s = snapshot.providerStatus, !s.isEmpty, s != "online", s != "trusted" {
+        else if let s = snapshot.providerStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "online", s != "trusted" {
             StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention).tip("Darkbloom reports \"\(s)\". Run Checks under Troubleshooting if serving stays held.")
         } else if snapshot.models.contains(where: { $0.registration == "routable" }) { StatusPill("Serving", .ready) }
         else { StatusPill("Joining", .working) }
@@ -232,7 +239,7 @@ private struct ServingModeControl: View {
                 Button { if !optDisabled { onSelect(option) } } label: {
                     HStack(spacing: 5) {
                         if option == .network, isSelected { Circle().fill(Color.white).frame(width: 6, height: 6) }
-                        Text(option.label).font(.callout.weight(isSelected ? .semibold : .regular)).lineLimit(1)
+                        Text(option.label).font(.callout.weight(isSelected ? .semibold : .regular)).lineLimit(1).fixedSize()
                     }
                     .foregroundStyle(labelColor(option: option, isSelected: isSelected, optDisabled: optDisabled))
                     .padding(.horizontal, 10).padding(.vertical, 5)

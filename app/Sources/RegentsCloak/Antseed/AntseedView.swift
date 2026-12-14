@@ -190,12 +190,27 @@ enum AntseedFormat {
     }
 
     static func groupDecimalString(_ value: String) -> String {
-        let parts = value.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let neg = trimmed.hasPrefix("-"), unsigned = neg ? String(trimmed.dropFirst()) : trimmed
+        let parts = unsigned.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
         let intPart = String(parts[0])
-        let groupedInt: String = if let num = Decimal(string: intPart, locale: posixLocale) {
-            num.formatted(groupedIntStyle)
-        } else { intPart }
-        return parts.count == 2 ? "\(groupedInt).\(parts[1])" : groupedInt
+        let groupedInt = Decimal(string: intPart, locale: posixLocale)?.formatted(groupedIntStyle) ?? intPart
+        let sign = neg ? "-" : "", sep = Locale.current.decimalSeparator ?? "."
+        return parts.count == 2 ? "\(sign)\(groupedInt)\(sep)\(parts[1])" : "\(sign)\(groupedInt)"
+    }
+
+    static func usdDecimal(_ text: String?) -> String {
+        guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let dec = Decimal(string: raw, locale: posixLocale), !dec.isNaN else { return "—" }
+        if dec > 0, dec < Decimal(sign: .plus, exponent: -6, significand: 1) { return "<$0.000001" }
+        return dec.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+    }
+
+    static func timestamp(_ date: Date, seconds: Bool = false) -> String {
+        guard date.timeIntervalSince1970 >= 946_684_800 else { return "—" }
+        let today = Calendar.current.isDateInToday(date)
+        if seconds { return date.formatted(today ? .dateTime.hour().minute().second() : .dateTime.month().day().hour().minute().second()) }
+        return date.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
     }
 }
 
@@ -230,8 +245,8 @@ struct AntseedMoreButton: View {
     var body: some View {
         if total > limit {
             let remaining = total - limit
-            Button("Show \(min(remaining, step)) more (\(remaining.formatted()) left)") { limit += step }
-                .controlSize(.small)
+            Button("Show \(min(remaining, step).formatted()) more (\(remaining.formatted()) left)") { limit += step }
+                .controlSize(.small).monospacedDigit()
         }
     }
 }
@@ -282,7 +297,7 @@ private struct AntseedHeader: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8) {
                     Label("Antseed", systemImage: "leaf.fill").font(.title2.weight(.semibold)).tint(.green)
                 } trailing: {
-                    HStack(spacing: 6) {
+                    TMFlowLayout(spacing: 6) {
                         ExternalPillLink(title: "antseed.com", url: Antseed.site, tip: "Open antseed.com") { EmptyView() }
                         ExternalPillLink(title: "GitHub", url: Antseed.sourcePage, tip: "Open Antseed on GitHub") { EmptyView() }
                     }
@@ -331,7 +346,7 @@ struct AntseedSetupSection: View {
 
     @ViewBuilder private func install(_ command: String) -> some View {
         AntseedCopyable(text: command)
-        VStack(alignment: .leading, spacing: 4) { DownloadSourceLink(url: Antseed.packagePage); DownloadSourceLink(url: Antseed.sourcePage) }
+        VStack(alignment: .leading, spacing: 4) { DownloadSourceLink(url: Antseed.packagePage); DownloadSourceLink(url: Antseed.sourcePage) }.environment(\.layoutDirection, .leftToRight)
     }
 }
 
@@ -370,6 +385,7 @@ private struct AntseedWalletRows: View {
 private struct AntseedActivitySection: View {
     let entries: [AntseedMode.Entry]
     @State private var limit = 10
+    @ScaledMetric(relativeTo: .caption) private var logMaxHeight: CGFloat = 180
 
     var body: some View {
         Section("Activity") {
@@ -387,11 +403,11 @@ private struct AntseedActivitySection: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .scrollIndicators(.visible).frame(maxHeight: 180)
+                            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(logMaxHeight, 360))
                             .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         } label: { label(entry) }
                     }
-                    ForEach(entry.transactions, id: \.self) { DownloadSourceLink(url: $0) }
+                    ForEach(entry.transactions, id: \.self) { DownloadSourceLink(url: $0).environment(\.layoutDirection, .leftToRight) }
                 }
             }
             AntseedMoreButton(total: entries.count, limit: $limit, step: 10)
@@ -403,7 +419,7 @@ private struct AntseedActivitySection: View {
             Text(verbatim: entry.title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(entry.title)
         } trailing: {
             HStack(spacing: 8) {
-                Text(entry.startedAt, style: .time).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                Text(verbatim: AntseedFormat.timestamp(entry.startedAt)).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 StatusPill(entry.state)
             }
         }
@@ -481,6 +497,7 @@ struct AntseedFailureRow: View {
 struct AntseedLog: View {
     let lines: [String]
     @State private var open = false
+    @ScaledMetric(relativeTo: .caption) private var logMaxHeight: CGFloat = 180
     var body: some View {
         if !lines.isEmpty {
             DisclosureHeader(title: "Log", isExpanded: $open, secondaryTitle: true) { CopyButton("Copy Log", text: lines.joined(separator: "\n")) }
@@ -491,7 +508,7 @@ struct AntseedLog: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .scrollIndicators(.visible).frame(maxHeight: 180)
+                .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(logMaxHeight, 360))
                 .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }

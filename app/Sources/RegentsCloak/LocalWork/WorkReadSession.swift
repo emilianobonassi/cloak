@@ -20,20 +20,21 @@ struct WorkBlockedBanner: View {
     var compact: Bool = false
 
     var body: some View {
-        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
-        layout {
-            Label(message, systemImage: "network.slash")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if !compact { Spacer(minLength: 8) }
-            TMFlowLayout(spacing: 8) {
-                if disallowed {
-                    Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
-                }
-                if offline {
-                    Button("Open Local Models…") { AppDelegate.current?.openLocalModels() }.controlSize(.small).fixedSize()
-                }
+        let label = Label { Text(verbatim: message) } icon: { Image(systemName: "network.slash") }
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        let actions = TMFlowLayout(spacing: 8) {
+            if disallowed {
+                Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
             }
+            if offline {
+                Button("Open Local Models…") { AppDelegate.current?.openLocalModels() }.controlSize(.small).fixedSize()
+            }
+        }
+        if compact {
+            VStack(alignment: .leading, spacing: 6) { label; actions }
+        } else {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) { label } trailing: { actions }
         }
     }
 }

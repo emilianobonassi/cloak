@@ -10,6 +10,7 @@ struct AntseedUseSection: View {
     let refreshMarket: () -> Void
     let confirm: (AntseedConfirm) -> Void
     @State private var model = ""; @State private var prompt = ""; @State private var amount = ""
+    @ScaledMetric(relativeTo: .body) private var replyMaxHeight: CGFloat = 240
 
     private var running: Bool { mode.buyer == .on || mode.buyer == .outside }
     private var address: String? { if case .ready(let address) = mode.wallet { address } else { nil } }
@@ -109,7 +110,7 @@ struct AntseedUseSection: View {
                 }
                 .disabled(asking || mode.modelsUnavailable)
                 if let chosen = mode.models.first(where: { $0.id == model }) {
-                    Text(verbatim: label(chosen)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: label(chosen)).font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                     Text(verbatim: chosen.id).font(.caption.monospaced()).textSelection(.enabled)
                         .environment(\.layoutDirection, .leftToRight).fixedSize(horizontal: false, vertical: true)
                     Text("Ask sends the prompt to Antseed and may spend credits.")
@@ -137,10 +138,10 @@ struct AntseedUseSection: View {
                     Text("Cancelling stops the wait. A sent request may still incur charges.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 case .answer(let text):
-                    if text.count > 320 {
+                    if text.count > 320 || text.lazy.filter(\.isNewline).count > 8 {
                         ScrollView {
                             Text(verbatim: text).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                        }.scrollIndicators(.visible).frame(maxHeight: 240)
+                        }.scrollIndicators(.visible).frame(maxHeight: min(replyMaxHeight, 360))
                     } else {
                         Text(verbatim: text).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                     }
@@ -199,7 +200,7 @@ struct AntseedUseSection: View {
                 return Antseed.compareDecimal(valid, availRaw) == .orderedDescending
             }()
             let knownNoGas = Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false || mode.sellerStatus?.health?.gas?.depleted == true
-            TextField("USDC amount", text: $amount, prompt: Text("10.00")).textFieldStyle(.roundedBorder)
+            TextField("USDC amount", text: $amount, prompt: Text("10.00")).textFieldStyle(.roundedBorder).monospacedDigit().environment(\.layoutDirection, .leftToRight)
             AntseedAdaptiveRow {
                 if availState == nil {
                     Text("Refresh balance to check available credits.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -234,11 +235,13 @@ struct AntseedUseSection: View {
     }
 
     private func label(_ model: AntseedModel) -> String {
-        guard let input = model.price?.input, let output = model.price?.output else { return model.name ?? model.id }
-        return "\(model.name ?? model.id) · \(AntseedFormat.price(input, output))"
+        let n = model.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", id = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = n.isEmpty ? (id.isEmpty ? "Unknown model" : id) : n
+        guard let input = model.price?.input, let output = model.price?.output else { return title }
+        return "\(title) · \(AntseedFormat.price(input, output))"
     }
 
-    private func usdc(_ text: String?) -> String { text.flatMap(Double.init).map(AntseedFormat.usd) ?? "—" }
+    private func usdc(_ text: String?) -> String { AntseedFormat.usdDecimal(text) }
 
     private func depositPill(_ event: AntseedDeposits.Event) -> StatusPill {
         switch event.phase {

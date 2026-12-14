@@ -152,12 +152,12 @@ public final class YukonStore {
             }
         }
     }
-    public var query = "" { didSet { catalogLimit = 50 } }
+    public var query = "" { didSet { if query.count > 512 { query = String(query.prefix(512)) }; catalogLimit = 50 } }
     public var crypto = false { didSet { catalogLimit = 50 } }
     public var status = "All" { didSet { catalogLimit = 50 } }
     public var host: YukonTrack.Host? { didSet { catalogLimit = 50 } }
     public var catalogLimit = 50
-    public var resultQuery = "" { didSet { limit = 30 } }
+    public var resultQuery = "" { didSet { if resultQuery.count > 256 { resultQuery = String(resultQuery.prefix(256)) }; limit = 30 } }
     public var limit = 30
     public var confirmingClear = false
     public var pickingFolder = false
@@ -180,6 +180,16 @@ public final class YukonStore {
     private let writeSkill: WriteSkillHandler
     private let invokePreflight: PreflightHandler
     private var stateFile: URL { directory.appending(path: "state.json") }
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var isBreakUIFixture = false
+    public func applyBreakUIFixture(
+        cache: YukonCacheFile, notice: String?, retryAfter: Date?, cacheNeedsSave: Bool
+    ) {
+        isBreakUIFixture = true; restored = true
+        self.cache = cache; self.notice = notice
+        self.retryAfter = retryAfter; self.cacheNeedsSave = cacheNeedsSave
+    }
+    #endif
 
     public var hasUnsavedChanges: Bool { cacheNeedsSave || !pendingReceipts.isEmpty }
     public var selectedInCatalog: Bool { cache.selected.map { sel in cache.tracks.contains { $0.id == sel.id } } ?? false }
@@ -191,11 +201,12 @@ public final class YukonStore {
         canInspect || (selectedInCatalog && (cache.selected?.editablePaths?.isEmpty == false))
     }
 
-    public var bestLocalMedianMs: Double? {
-        let medians = trackState.experiments.compactMap(\.medianMs)
-        guard !medians.isEmpty else { return nil }
-        return cache.selected?.higherIsBetter == true ? medians.max() : medians.min()
+    public var bestLocalExperiment: YukonExperiment? {
+        let valid = trackState.experiments.filter { !$0.validTrialsMs.isEmpty }
+        let higher = cache.selected?.higherIsBetter == true
+        return valid.max { a, b in higher ? (a.medianMs ?? 0) < (b.medianMs ?? 0) : (a.medianMs ?? 0) > (b.medianMs ?? 0) }
     }
+    public var bestLocalMedianMs: Double? { bestLocalExperiment?.medianMs }
 
     public var savedReceiptChanged: Bool {
         guard let saved = trackState.savedReceipt?.receipt,
@@ -261,6 +272,9 @@ public final class YukonStore {
     }
 
     public func connect(_ policy: TransportPolicy) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { transport = policy; return }
+        #endif
         if transport != policy {
             transport = policy
             confirmingClear = false
@@ -462,8 +476,8 @@ public final class YukonStore {
             lines.append("- Hypothesis: \(exp.hypothesis)")
             if !exp.targetFile.isEmpty { lines.append("- Target path: `\(exp.targetFile)`") }
             if let med = exp.medianMs {
-                let unit = track.labinius ? " ms" : ""
-                lines.append(String(format: "- Local dev estimate (UNVERIFIED, %d trials): %.3f%@ p50", exp.validTrialsMs.count, med, unit))
+                let unit = track.labinius ? " ms" : "", n = exp.validTrialsMs.count
+                lines.append("- Local dev estimate (UNVERIFIED, \(n == 1 ? "1 trial" : "\(n.formatted()) trials")): \(med.formatted(.number.precision(.fractionLength(3))))\(unit) p50")
             }
             if !exp.notes.isEmpty { lines.append("- Notes: \(exp.notes)") }
         }
@@ -697,6 +711,9 @@ public final class YukonStore {
 
     @discardableResult
     private func persistCache() -> Bool {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return true }
+        #endif
         do {
             try writeState(JSONEncoder().encode(cache), stateFile)
             cacheNeedsSave = false

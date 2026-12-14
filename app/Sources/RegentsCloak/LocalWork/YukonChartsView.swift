@@ -16,38 +16,31 @@ struct YukonFrontierChartView: View {
         let subtitle: String = {
             if let idx = hoveredIndex, pts.indices.contains(idx) {
                 let pt = pts[idx]
-                return "\(pt.solver) · \(pt.scoreText)\(unitSuffix)\(pt.promoted ? " · Promoted" : pt.isRecord ? " · Record" : "")"
+                return "\(solverLabel(pt.solver)) · \(pt.scoreText)\(unitSuffix)\(pt.promoted ? " · Promoted" : pt.isRecord ? " · Record" : "")"
             }
-            return record.map { "Frontier · \($0.scoreText)\(unitSuffix) (\(pts.count) accepted)" } ?? ""
+            return record.map { "Frontier · \($0.scoreText)\(unitSuffix) (\(pts.count.formatted()) accepted)" } ?? ""
         }()
-        YukonChartCard(
-            title: "Frontier progression", subtitle: subtitle,
-            accessibilityLabel: "Frontier progression chart",
-            accessibilityValue: record.map { "Current record \($0.scoreText)\(unitSuffix) across \(pts.count) accepted submissions, \(higherWins ? "higher wins" : "lower wins")" } ?? "No accepted scores"
-        ) {
+        let a11yValue = record.map { "Current record \($0.scoreText)\(unitSuffix) across \(pts.count.formatted()) accepted \(pts.count == 1 ? "submission" : "submissions"), \(higherWins ? "higher wins" : "lower wins")" } ?? "No accepted scores"
+        YukonChartCard(title: "Frontier progression", subtitle: subtitle) {
             if pts.isEmpty {
                 Text("No comparable accepted scores to plot yet.").font(.caption).foregroundStyle(.secondary)
             } else {
-                let vals = pts.map(\.scoreValue) + (localEstimateMs.flatMap { $0.isFinite ? [$0] : nil } ?? [])
-                let rawLo = vals.min() ?? 0, rawHi = vals.max() ?? 1
-                let pad = max((rawHi - rawLo) * 0.14, abs(rawLo) * 0.02, 0.5)
-                let lo = rawLo - pad, span = max((rawHi + pad) - lo, 1e-9)
+                let bounds = axisBounds(pts.map(\.scoreValue) + (localEstimateMs.flatMap { $0.isFinite ? [$0] : nil } ?? []))
                 YukonInteractiveCanvas(
-                    hoveredIndex: $hoveredIndex,
+                    hoveredIndex: $hoveredIndex, accessibilityLabel: "Frontier progression chart", accessibilityValue: a11yValue,
                     coordsForSize: { size in
                         let w = max(size.width, 1), h = max(size.height, 1)
                         return pts.enumerated().map { idx, pt in
-                            CGPoint(
-                                x: pts.count <= 1 ? w / 2 : 10 + (w - 20) * CGFloat(idx) / CGFloat(pts.count - 1),
-                                y: h - CGFloat((pt.scoreValue - lo) / span) * (h - 16) - 8
-                            )
+                            let x: CGFloat = pts.count <= 1 ? w / 2 : 10 + (w - 20) * CGFloat(idx) / CGFloat(pts.count - 1)
+                            let y = h - (bounds.flatMap { norm(pt.scoreValue, $0) } ?? 0.5) * (h - 16) - 8
+                            return (x.isFinite && y.isFinite) ? CGPoint(x: x, y: y) : CGPoint(x: w / 2, y: h / 2)
                         }
                     },
                     onTap: { idx in if pts.indices.contains(idx) { onSelectReceipt(pts[idx].id) } }
                 ) { ctx, size, coords in
                     let h = max(size.height, 1)
-                    if let local = localEstimateMs, local.isFinite {
-                        let y = h - CGFloat((local - lo) / span) * (h - 16) - 8
+                    if let local = localEstimateMs, local.isFinite, let b = bounds, let t = norm(local, b) {
+                        let y = h - t * (h - 16) - 8
                         var dash = Path()
                         dash.move(to: CGPoint(x: 0, y: y))
                         dash.addLine(to: CGPoint(x: size.width, y: y))
@@ -83,7 +76,7 @@ struct YukonFrontierChartView: View {
                     legendDot(.green, "Promoted")
                     legendDot(.secondary.opacity(0.55), "Accepted")
                     if let local = localEstimateMs, local.isFinite {
-                        legendDot(.orange, String(format: "Local dev p50 · %.2f%@ (unverified)", local, unitSuffix))
+                        legendDot(.orange, "Local dev p50 · \(fmt2(local))\(unitSuffix) (unverified)")
                     }
                 }
                 YukonChartKeyboardControls(count: pts.count, hoveredIndex: $hoveredIndex) { idx in
@@ -109,33 +102,30 @@ struct YukonParetoChartView: View {
         let subtitle: String = {
             if let idx = hoveredIndex, pts.indices.contains(idx) {
                 let pt = pts[idx]
-                return "\(pt.solver) · (\(String(format: "%.3g", pt.x)), \(String(format: "%.3g", pt.y)))\(pt.onFrontier ? " · Frontier" : "")"
+                return "\(solverLabel(pt.solver)) · (\(fmtSig(pt.x)), \(fmtSig(pt.y)))\(pt.onFrontier ? " · Frontier" : "")"
             }
-            return "\(front.count) non-dominated of \(pts.count) · \(xLabel) vs \(yLabel)"
+            return "\(front.count.formatted()) non-dominated of \(pts.count.formatted()) · \(xLabel) vs \(yLabel)"
         }()
-        YukonChartCard(
-            title: "Pareto frontier", subtitle: subtitle,
-            accessibilityLabel: "Pareto frontier scatter plot",
-            accessibilityValue: "\(front.count) non-dominated solutions across \(pts.count) points"
-        ) {
+        let a11yValue = "\(front.count.formatted()) non-dominated \(front.count == 1 ? "solution" : "solutions") across \(pts.count.formatted()) \(pts.count == 1 ? "point" : "points")"
+        YukonChartCard(title: "Pareto frontier", subtitle: subtitle) {
             if pts.isEmpty {
                 Text("No multi-objective numeric coordinates returned for this track.").font(.caption).foregroundStyle(.secondary)
             } else {
-                let xLo = pts.map(\.x).min() ?? 0, xSpan = max((pts.map(\.x).max() ?? 1) - xLo, 1e-9)
-                let yLo = pts.map(\.y).min() ?? 0, ySpan = max((pts.map(\.y).max() ?? 1) - yLo, 1e-9)
+                let xb = axisBounds(pts.map(\.x)), yb = axisBounds(pts.map(\.y))
+                let mapPt: (Double, Double, CGSize) -> CGPoint = { vx, vy, size in
+                    let w = max(size.width, 1), h = max(size.height, 1)
+                    let x = 12 + (w - 24) * (xb.flatMap { norm(vx, $0) } ?? 0.5), y = h - 12 - (h - 24) * (yb.flatMap { norm(vy, $0) } ?? 0.5)
+                    return (x.isFinite && y.isFinite) ? CGPoint(x: x, y: y) : CGPoint(x: w / 2, y: h / 2)
+                }
                 YukonInteractiveCanvas(
-                    hoveredIndex: $hoveredIndex,
-                    coordsForSize: { size in
-                        let w = max(size.width, 1), h = max(size.height, 1)
-                        return pts.map { CGPoint(x: 12 + (w - 24) * CGFloat(($0.x - xLo) / xSpan), y: h - 12 - (h - 24) * CGFloat(($0.y - yLo) / ySpan)) }
-                    },
+                    hoveredIndex: $hoveredIndex, accessibilityLabel: "Pareto frontier scatter plot", accessibilityValue: a11yValue,
+                    coordsForSize: { size in pts.map { mapPt($0.x, $0.y, size) } },
                     onTap: { idx in if pts.indices.contains(idx) { onSelectReceipt(pts[idx].id) } }
                 ) { ctx, size, coords in
-                    let w = max(size.width, 1), h = max(size.height, 1)
                     if front.count >= 2 {
                         var line = Path()
                         for (i, pt) in front.enumerated() {
-                            let p = CGPoint(x: 12 + (w - 24) * CGFloat((pt.x - xLo) / xSpan), y: h - 12 - (h - 24) * CGFloat((pt.y - yLo) / ySpan))
+                            let p = mapPt(pt.x, pt.y, size)
                             if i == 0 { line.move(to: p) } else { line.addLine(to: p) }
                         }
                         ctx.stroke(line, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
@@ -179,43 +169,51 @@ struct YukonTrialStripView: View {
                 StatusPill(thermalLabel, ProcessInfo.processInfo.thermalState == .nominal ? .ready : .attention).fixedSize()
                 if ProcessInfo.processInfo.isLowPowerModeEnabled { StatusPill("Low Power Mode", .attention).fixedSize() }
             }
+            let trialsText = trialCountText(sorted.count)
             if let med = median, let lo = sorted.first, let hi = sorted.last {
                 TMFlowLayout(spacing: 12) {
-                    Text(verbatim: String(format: "p50 %.2f%@", med, unitSuffix)).font(.headline.monospacedDigit())
-                    Text(verbatim: String(format: "range %.2f–%.2f%@ (%d trials)", lo, hi, unitSuffix, sorted.count))
+                    Text(verbatim: "p50 \(fmt2(med))\(unitSuffix)").font(.headline.monospacedDigit())
+                    Text(verbatim: "range \(fmt2(lo))–\(fmt2(hi))\(unitSuffix) (\(trialsText))")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     if let off = officialBest, off.isFinite {
-                        let gap = higherWins ? (med - off) : (off - med)
-                        Text(verbatim: String(format: "%@%.2f%@ vs official", gap >= 0 ? "+" : "", gap, unitSuffix))
+                        let rawGap = higherWins ? (med - off) : (off - med)
+                        let gap = abs(rawGap) < 0.005 ? 0.0 : rawGap
+                        Text(verbatim: "\(gap >= 0 ? "+" : "")\(fmt2(gap))\(unitSuffix) vs official")
                             .font(.caption.monospacedDigit()).foregroundStyle(gap >= 0 ? .green : .secondary)
                     }
                 }
                 Canvas { ctx, size in
-                    let span = max(hi - lo, 0.001), y = size.height / 2
+                    let centered = sorted.count == 1 || hi == lo, half = max(hi / 2 - lo / 2, 1e-9), y = size.height / 2
+                    let pos: (Double) -> CGFloat = { centered ? size.width / 2 : 8 + (size.width - 16) * CGFloat(min(max(($0 / 2 - lo / 2) / half, 0), 1)) }
                     ctx.fill(Path(roundedRect: CGRect(x: 8, y: y - 1.5, width: max(size.width - 16, 1), height: 3), cornerRadius: 1.5), with: .color(.primary.opacity(0.12)))
                     for sample in sorted {
-                        let x = sorted.count == 1 ? size.width / 2 : 8 + (size.width - 16) * CGFloat((sample - lo) / span)
+                        let x = pos(sample)
                         ctx.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: y - 3.5, width: 7, height: 7)), with: .color(.secondary.opacity(0.75)))
                     }
-                    let mx = sorted.count == 1 ? size.width / 2 : 8 + (size.width - 16) * CGFloat((med - lo) / span)
+                    let mx = pos(med)
                     ctx.fill(Path(roundedRect: CGRect(x: mx - 2, y: 2, width: 4, height: size.height - 4), cornerRadius: 2), with: .color(.orange))
                 }.frame(height: 18)
             } else {
                 Text("Record local trials on any hypothesis card to compare your Mac estimate against official results.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Local trial distribution")
-        .accessibilityValue(median.map { String(format: "Unverified local median %.2f%@ across %d trials", $0, unitSuffix, sorted.count) } ?? "No local trials recorded")
+        .accessibilityValue(median.map { "Unverified local median \(fmt2($0))\(unitSuffix) across \(trialCountText(sorted.count))" } ?? "No local trials recorded")
     }
 }
 
 private struct YukonInteractiveCanvas: View {
     @Binding var hoveredIndex: Int?
+    let accessibilityLabel, accessibilityValue: String
     let coordsForSize: (CGSize) -> [CGPoint]
     let onTap: (Int) -> Void
     let draw: (inout GraphicsContext, CGSize, [CGPoint]) -> Void
+
+    private func nearest(to loc: CGPoint, in coords: [CGPoint]) -> Int? {
+        coords.enumerated().min { hypot($0.element.x - loc.x, $0.element.y - loc.y) < hypot($1.element.x - loc.x, $1.element.y - loc.y) }?.offset
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -229,37 +227,36 @@ private struct YukonInteractiveCanvas: View {
                 }
                 draw(&ctx, size, coords)
             }
+            .accessibilityElement(children: .ignore).accessibilityLabel(accessibilityLabel).accessibilityValue(accessibilityValue)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
-                switch phase {
-                case .active(let loc):
-                    hoveredIndex = coords.enumerated().min { hypot($0.element.x - loc.x, $0.element.y - loc.y) < hypot($1.element.x - loc.x, $1.element.y - loc.y) }?.offset
-                case .ended: hoveredIndex = nil
-                }
+                if case .active(let loc) = phase { hoveredIndex = nearest(to: loc, in: coords) } else { hoveredIndex = nil }
             }
-            .onTapGesture { if let idx = hoveredIndex { onTap(idx) } }
+            .gesture(SpatialTapGesture().onEnded { v in if let idx = nearest(to: v.location, in: coords) { hoveredIndex = idx; onTap(idx) } })
         }
         .frame(height: 124)
     }
 }
 
 private struct YukonChartCard<Content: View>: View {
-    let title, subtitle, accessibilityLabel, accessibilityValue: String
+    let title, subtitle: String
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveSplitRow(alignment: .firstTextBaseline) {
                 Text(verbatim: title).font(.subheadline.weight(.semibold))
-                Spacer(minLength: 8)
-                if !subtitle.isEmpty { Text(verbatim: subtitle).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1) }
+            } trailing: {
+                if !subtitle.isEmpty {
+                    Text(verbatim: subtitle).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail).help(subtitle)
+                }
             }
             content
         }
         .padding(12)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-        .accessibilityElement(children: .combine).accessibilityLabel(accessibilityLabel).accessibilityValue(accessibilityValue)
     }
 }
 
@@ -278,9 +275,9 @@ private struct YukonChartKeyboardControls: View {
     var body: some View {
         HStack(spacing: 6) {
             Spacer(minLength: 4)
-            Button { step(-1) } label: { Image(systemName: "chevron.left") }
+            Button { step(-1) } label: { Image(systemName: "chevron.backward") }
                 .controlSize(.small).accessibilityLabel("Previous plotted submission")
-            Button { step(1) } label: { Image(systemName: "chevron.right") }
+            Button { step(1) } label: { Image(systemName: "chevron.forward") }
                 .controlSize(.small).accessibilityLabel("Next plotted submission")
             if let idx = hoveredIndex, idx >= 0, idx < count {
                 Button("Inspect receipt") { onOpen(idx) }.controlSize(.small)
@@ -293,4 +290,20 @@ private struct YukonChartKeyboardControls: View {
         let cur = hoveredIndex ?? (delta > 0 ? -1 : count)
         hoveredIndex = (cur + delta + count) % count
     }
+}
+
+private func fmt2(_ v: Double) -> String { (abs(v) < 0.005 ? 0.0 : v).formatted(.number.precision(.fractionLength(2))) }
+private func fmtSig(_ v: Double) -> String { v.formatted(.number.precision(.significantDigits(1...3))) }
+private func trialCountText(_ n: Int) -> String { n == 1 ? "1 trial" : "\(n.formatted()) trials" }
+private func solverLabel(_ raw: String) -> String { let s = raw.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? "Unknown solver" : s }
+private func axisBounds(_ values: [Double]) -> (mid: Double, halfSpan: Double)? {
+    let finite = values.filter(\.isFinite)
+    guard let lo = finite.min(), let hi = finite.max() else { return nil }
+    let half = hi / 2 - lo / 2, mid = lo + half
+    guard mid.isFinite, half.isFinite else { return nil }
+    let pad = max(half * 0.28, abs(mid) * 0.02, 1e-6)
+    return (mid, max(half == 0 ? pad : ((half + pad).isFinite ? half + pad : half), 1e-9))
+}
+private func norm(_ v: Double, _ b: (mid: Double, halfSpan: Double)) -> CGFloat? {
+    let t = 0.5 + (v / 2 - b.mid / 2) / b.halfSpan; return t.isFinite ? CGFloat(min(max(t, 0), 1)) : nil
 }
