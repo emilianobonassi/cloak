@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 18);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 19);
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
         assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);
