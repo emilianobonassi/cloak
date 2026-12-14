@@ -448,15 +448,12 @@ final class PearlStore {
         }
         let extraParams = Self.buildExtraParams(controls: controls, outputMode: activeOutputMode)
         let sys = systemPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveSys: String = if activeOutputMode == .validatedJson {
-            let schemaInstruction = "Respond ONLY with a single valid JSON object matching this schema:\n\(schemaSnapshot)"
-            sys.isEmpty ? schemaInstruction : "\(sys)\n\n\(schemaInstruction)"
-        } else if activeOutputMode == .jsonObject {
-            let jsonInstruction = "Respond ONLY with a single valid JSON object."
-            sys.isEmpty ? jsonInstruction : "\(sys)\n\n\(jsonInstruction)"
-        } else {
-            sys
+        let modeInstruction: String? = switch activeOutputMode {
+        case .validatedJson: "Respond ONLY with a single valid JSON object matching this schema:\n\(schemaSnapshot)"
+        case .jsonObject: "Respond ONLY with a single valid JSON object."
+        case .text: nil
         }
+        let effectiveSys = [sys.isEmpty ? nil : sys, modeInstruction].compactMap { $0 }.joined(separator: "\n\n")
         let privacyPolicy = settings.doorPrivacyPolicy
         let neuralDetector: NeuralSpanDetector? = privacyPolicy.neuralPII ? NeuralPIIManager.shared.detector : nil
         let protected: (data: Data, map: RedactionMap, maskedCount: Int)
