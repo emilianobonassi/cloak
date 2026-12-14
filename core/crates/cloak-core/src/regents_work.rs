@@ -182,7 +182,7 @@ fn identity(agent: &SiwaAgentRecord, grants: &[SiwaActionGrant]) -> Item {
     let mut detail = format!("{}…{}", addr.get(..6).unwrap_or(""), addr.get(38..).unwrap_or(""));
     if agent.status == SiwaAgentStatus::Active { detail.push_str(" · Active"); }
     for grant in grants.iter().filter(|g| g.agent_id == agent.agent_id && g.is_active(Utc::now())) {
-        let actions = grant.allowed_actions.iter().map(|a| a.as_str().trim_start_matches("regents_").replace('_', " ")).collect::<Vec<_>>();
+        let actions = grant.allowed_actions.iter().map(|a| a.title()).collect::<Vec<_>>();
         detail.push_str(&format!("\n{} · {} · {} calls left", grant.service_audience, actions.join(", "), grant.max_calls.saturating_sub(grant.used_calls)));
     }
     Item { kind, op, input: agent.agent_id.to_string(), title: agent.name.clone(), detail, ..Item::default() }

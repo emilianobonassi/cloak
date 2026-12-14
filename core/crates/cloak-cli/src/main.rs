@@ -2137,6 +2137,15 @@ enum SiwaAction {
     },
     /// List Cloak-managed SIWA agent identities and custody labels.
     List,
+    /// List supported typed SIWA service actions across Regents, Techtree, Keyfleet, and Patchbay.
+    Actions,
+    /// List SIWA action grants (optionally filtered by agent_id).
+    Grants {
+        #[arg(long)]
+        agent_id: Option<String>,
+    },
+    /// Immediately revoke a SIWA action grant on this device.
+    RevokeGrant { grant_id: String },
     /// Pause local signing for an agent identity on this device.
     Pause { agent_id: String },
     /// Resume local signing for a paused agent identity.
@@ -2151,10 +2160,10 @@ enum SiwaAction {
         #[command(flatten)]
         net: SiwaNetArgs,
     },
-    /// Issue a scoped Cloak action grant restricting an agent caller to typed Regents actions.
+    /// Issue a scoped Cloak action grant restricting an agent caller to typed Regents/Techtree/Keyfleet/Patchbay actions.
     Grant {
         agent_id: String,
-        /// Comma-separated typed actions (e.g. regents_check_in,regents_list_assignments).
+        /// Comma-separated typed actions (run `cloak siwa actions` to list all supported actions).
         #[arg(long)]
         actions: String,
         #[arg(long)]
@@ -2222,6 +2231,33 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
                 for a in items {
                     println!("{}  {}  [{:?}]  {}\n  Custody: {}", a.agent_id, a.subject, a.status, a.name, a.custody_label);
                 }
+            }))
+        }
+        SiwaAction::Actions => {
+            let catalog = SiwaServiceAction::catalog();
+            Ok(emit_json_or(json, &catalog, |items| {
+                for a in items {
+                    let kind = if a.consequential { "consequential" } else { "read" };
+                    println!("{:<34} [{:<8}] [{:<13}] {} {} — {}", a.code, a.product_title, kind, a.method, a.path, a.title);
+                }
+            }))
+        }
+        SiwaAction::Grants { agent_id } => {
+            let filter = agent_id.as_deref().map(|raw| parse_uuid_arg(raw, "agent ")).transpose()?;
+            let grants = default_mgr().list_grants(filter).ctx("cloak siwa grants")?;
+            Ok(emit_json_or(json, &grants, |items| {
+                if items.is_empty() { println!("No SIWA action grants recorded."); }
+                for g in items {
+                    let state = if g.revoked_at.is_some() { "revoked" } else if g.is_active(chrono::Utc::now()) { "active" } else { "expired/exhausted" };
+                    println!("{}  agent={}  [{}]  calls={}/{}  actions={:?}", g.grant_id, g.agent_id, state, g.used_calls, g.max_calls, g.allowed_actions);
+                }
+            }))
+        }
+        SiwaAction::RevokeGrant { grant_id } => {
+            let gid = parse_uuid_arg(&grant_id, "grant ")?;
+            let grant = default_mgr().revoke_grant(gid).ctx("cloak siwa revoke-grant")?;
+            Ok(emit_json_or(json, &grant, |g| {
+                println!("Revoked SIWA action grant {} immediately on this device.", g.grant_id);
             }))
         }
         SiwaAction::Pause { ref agent_id } | SiwaAction::Resume { ref agent_id } | SiwaAction::Revoke { ref agent_id } => {
@@ -2572,8 +2608,11 @@ mod tests {
             &["cloak", "taskmarket", "op-status", "00000000-0000-0000-0000-000000000001"], &["cloak", "taskmarket", "legal-status"], &["cloak", "taskmarket", "agent-config"],
             &["cloak", "siwa", "create", "Project Assistant", "--json"],
             &["cloak", "siwa", "list", "--json"],
-            &["cloak", "siwa", "grant", "00000000-0000-0000-0000-000000000001", "--actions", "regents_check_in", "--max-calls", "5", "--json"],
-            &["cloak", "siwa", "exec", "00000000-0000-0000-0000-000000000001", "--grant", "00000000-0000-0000-0000-000000000002", "--action", "regents_check_in", "--json"],
+            &["cloak", "siwa", "actions", "--json"],
+            &["cloak", "siwa", "grants", "--agent-id", "00000000-0000-0000-0000-000000000001", "--json"],
+            &["cloak", "siwa", "revoke-grant", "00000000-0000-0000-0000-000000000002", "--json"],
+            &["cloak", "siwa", "grant", "00000000-0000-0000-0000-000000000001", "--actions", "regents_check_in,techtree_list_projects,keyfleet_read_profile,patchbay_read_inbox", "--max-calls", "5", "--json"],
+            &["cloak", "siwa", "exec", "00000000-0000-0000-0000-000000000001", "--grant", "00000000-0000-0000-0000-000000000002", "--action", "techtree_list_projects", "--json"],
             &["cloak", "siwa", "audit", "--limit", "10", "--json"],
             &["cloak", "bench", "run", "--suite", "speed-mem-v1", "--endpoint", "http://127.0.0.1:8742", "--model", "qwen4", "--quant", "4-bit", "--runtime", "MLX", "--adapter", "pi-lora-v1", "--out", "receipt.json"],
             &["cloak", "bench", "list", "--json"],

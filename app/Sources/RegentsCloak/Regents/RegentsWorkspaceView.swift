@@ -72,6 +72,7 @@ struct RegentsWorkspaceView: View {
     @State private var activeRequestID: String?
     @State private var problem: String?
     @State private var catalogFilter = ""
+    @State private var siwaSnapshot: SiwaSnapshotDTO?
     @FocusState private var focused: String?
     private var slug: String { session.slug }
     private var chosen: RegentsItem? { session.detail[slug]?.item }
@@ -109,9 +110,15 @@ struct RegentsWorkspaceView: View {
         .onChange(of: selection.sphere) { if selection.sphere != .regents { leave() } }
         .onChange(of: settings.activeProjectProfileID) { leave(); sheet = nil; prompt = ""; note = Note(); catalogFilter = ""; session = RegentsSession(); catalog() }
         .onChange(of: selection.activeSheet) { previous, _ in
-            if case .agents = previous, selection.sphere == .regents, slug == "siwa", session.pages[slug] != nil { load("identities", "") }
+            if case .agents = previous, selection.sphere == .regents, slug == "siwa" {
+                loadSiwaSnapshot()
+                if session.pages[slug] != nil { load("identities", "") }
+            }
         }
-        .onChange(of: slug) { leave() }
+        .onChange(of: slug) {
+            leave()
+            if slug == "siwa" { loadSiwaSnapshot() }
+        }
         .onChange(of: online) { cancel(); session.pages.removeAll(); session.detail.removeAll(); if sheet != .note { sheet = nil } }
         .sheet(item: $sheet) { item in
             switch item {
@@ -317,7 +324,7 @@ struct RegentsWorkspaceView: View {
         case "keyfleet": action("Load fleets", product.op)
         case "protocol": action("Load summary", product.op)
         case "chainagent": action("Load claims from chainagent.ai", product.op)
-        case "siwa": action("Check local identities", product.op)
+        case "siwa": siwaOverviewSection
         default: EmptyView()
         }
     }
@@ -385,6 +392,108 @@ struct RegentsWorkspaceView: View {
     }
     private func leave() { cancel(); session.pages["siwa"] = nil; session.detail["siwa"] = nil }
     private func clearResults() { cancel(); session.detail[slug] = nil; session.pages[slug] = nil }
+
+    private func loadSiwaSnapshot() {
+        let dir = Launch.layout.support.path
+        Task {
+            if let snap = try? await SiwaIdentityBridge.snapshot(dataDir: dir, auditLimit: 25) {
+                siwaSnapshot = snap
+            }
+        }
+    }
+
+    @ViewBuilder private var siwaOverviewSection: some View {
+        let snap = siwaSnapshot ?? .empty
+        let now = Date.now
+        let activeGrants = snap.grants.filter { $0.isActive(now: now) }
+        let signedCount = snap.auditEntries.filter { $0.decision == "allowed" }.count
+        let refusedCount = snap.auditEntries.filter(\.isRefusal).count
+        let recent = Array(snap.activityRows().prefix(5))
+
+        MetricHairlineStrip(items: [
+            MetricStripItem("Identities", value: "\(snap.agents.count)", detail: "Sealed locally"),
+            MetricStripItem("Active Grants", value: "\(activeGrants.count)", detail: "Typed Regents actions"),
+            MetricStripItem("Signed", value: "\(signedCount)", detail: "Recent allowed calls"),
+            MetricStripItem("Refused", value: "\(refusedCount)", detail: "Blocked by Cloak"),
+        ])
+
+        TMFlowLayout(spacing: 8) {
+            Button("Manage Agents & Approvals") {
+                selection.activeSheet = .agents(snap.agents.first?.agentId)
+            }
+            .buttonStyle(.cloakProminent)
+            .accessibilityIdentifier("cloak.siwa.workspace.manage")
+
+            Button("Refresh local identities") {
+                loadSiwaSnapshot()
+                load("identities", "")
+            }
+            .disabled(loading != nil)
+            .accessibilityIdentifier("cloak.regents.action.identities")
+        }
+
+        if snap.agents.isEmpty {
+            Text("No SIWA agent identities on this Mac yet. Create one offline in Agents, then pair it with Regents and approve scoped Techtree, Keyfleet, or Patchbay actions.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            SectionGroup("Local SIWA Identities", symbol: "person.badge.key") {
+                ForEach(snap.agents) { agent in
+                    let agentActiveGrants = activeGrants.filter { $0.agentId == agent.agentId }.count
+                    Button {
+                        selection.activeSheet = .agents(agent.agentId)
+                    } label: {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(agent.name).font(.callout.weight(.semibold)).foregroundStyle(.primary)
+                                    StatusPill(agent.statusDisplayLabel, agent.isActive ? .ready : agent.isPaused ? .attention : .blocked)
+                                    if agent.isPairedOnRegents {
+                                        StatusPill(SiwaHonestyCopy.pairedBadge, .working)
+                                    }
+                                }
+                                Text("\(agent.shortAddress) · \(agent.custodyLabel)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 6)
+                            Text("\(agentActiveGrants) \(agentActiveGrants == 1 ? "grant" : "grants")")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .cloakSurfaceCard(cornerRadius: 10)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        if !recent.isEmpty {
+            SectionGroup("Recent SIWA Activity", symbol: "clock.arrow.circlepath") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(recent) { item in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            StatusPill(item.badge, item.category == .signing ? .ready : item.category == .refusal ? .blocked : .off)
+                            Text(item.title).font(.caption.weight(.medium)).lineLimit(1)
+                            Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Text(SiwaDateParser.shortDisplay(item.recordedAt)).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cloakSurfaceCard(cornerRadius: 10)
+            }
+        }
+    }
 
     private func load(_ op: String, _ input: String, detail: Bool = false) {
         cancel()

@@ -1,5 +1,5 @@
 //! Native Cloak SIWA (Sign-in with Agent) identity creation, owner pairing,
-//! and grant-controlled typed service signing (Steps 1–2).
+//! lifecycle management, and grant-controlled typed service signing (Steps 1–4).
 //!
 //! Security & product invariants:
 //! 1. **Stable internal identity separate from keys**: Every Cloak agent has a
@@ -65,6 +65,9 @@ const SIWA_AUDIT_REL: &str = "siwa/audit.jsonl";
 const SIWA_KEYS_DIR_REL: &str = "siwa/keys";
 const MAX_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_RECEIPT_SKEW_SECS: i64 = 30;
+const MAX_LIFECYCLE_EVENTS: usize = 200;
+const MAX_GRANT_CALLS: u32 = 10_000;
+const MAX_GRANT_TTL_MINUTES: u64 = 30 * 24 * 60;
 
 #[derive(Debug, Error)]
 pub enum SiwaError {
@@ -163,49 +166,345 @@ pub struct SiwaAgentRecord {
 
 /// Strictly typed service actions that Cloak will construct and RFC 9421 sign.
 /// Cloak NEVER exposes a raw "sign any bytes" primitive to agents.
+///
+/// Every path and method matches live SIWA-authenticated (`:paired_agent`) routes
+/// on `https://regents.sh` (audience `"regents"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiwaServiceAction {
-    /// Check pairing without recording contact.
+    // ---- Regents Core ----
+    /// `GET /api/agents/v1/whoami` — check pairing without recording contact.
     RegentsWhoAmI,
     /// `GET /api/agents/v1/me` — check in and read permitted account/agent pairing state.
     RegentsCheckIn,
     /// `GET /api/agents/v1/assignments` — read permitted agent task assignments.
     RegentsListAssignments,
-    /// `POST /api/agents/v1/pair` — exchange a one-time owner pairing code.
+    /// `GET /api/agent/v1/account/overview` — read paired Regents account overview.
+    RegentsAccountOverview,
+    /// `GET /api/v1/account/points` — read paired Regents account Points balance.
+    RegentsAccountPoints,
+    /// `POST /api/agents/v1/pair` — exchange a one-time owner pairing code (owner-only; never grantable).
     RegentsPairWithCode,
     /// `POST /api/agents/v1/proposals` — consequential write: submit a proposal for review.
     RegentsPublishProposal,
     /// `POST /api/agents/v1/spend` — consequential financial write: request spend execution.
     RegentsSpendFunds,
+
+    // ---- Techtree (Step 4) ----
+    /// `GET /api/v1/techtree/account/projects` — list delivered Techtree projects for the paired account.
+    TechtreeListProjects,
+    /// `GET /api/v1/techtree/account/orders` — list Techtree Uplift Factory orders for the paired account.
+    TechtreeListOrders,
+    /// `GET /api/v1/techtree/model-climb/reports` — list private Model Climb proof reports.
+    TechtreeListModelClimbReports,
+    /// `POST /api/v1/techtree/account/orders` — consequential write: submit a Techtree Uplift Factory order.
+    TechtreeCreateOrder,
+    /// `POST /api/v1/techtree/publications` — consequential write: publish a Techtree experiment result.
+    TechtreePublishResult,
+
+    // ---- Keyfleet (Step 4) ----
+    /// `GET /api/v1/keyfleet/agent/profile` — read agent's Keyfleet profile and membership status.
+    KeyfleetReadProfile,
+    /// `GET /api/v1/keyfleet/agent/shards` — list Keyfleet shards assigned to this agent.
+    KeyfleetListShards,
+    /// `GET /api/v1/keyfleet/agent/personal-fleets` — list personal fleets on Keyfleet.
+    KeyfleetListPersonalFleets,
+    /// `POST /api/v1/keyfleet/agent/profile/update` — consequential write: update Keyfleet agent profile.
+    KeyfleetUpdateProfile,
+    /// `POST /api/v1/keyfleet/agent/personal-fleets` — consequential write: create a personal fleet on Keyfleet.
+    KeyfleetCreatePersonalFleet,
+
+    // ---- Patchbay (Step 4) ----
+    /// `POST /api/agent/v1/patchbay/forum/inbox` — read waiting items in the paired account's Patchbay inbox.
+    PatchbayReadInbox,
+    /// `GET /api/agent/v1/patchbay/forum/subscriptions` — list Patchbay thread subscriptions.
+    PatchbayListSubscriptions,
+    /// `POST /api/agent/v1/patchbay/forum/updates` — fetch recent Patchbay thread updates.
+    PatchbayReadUpdates,
+    /// `POST /api/agent/v1/patchbay/forum/threads` — consequential write: create a new Patchbay thread or question.
+    PatchbayCreateThread,
+    /// `POST /api/agent/v1/patchbay/forum/reports` — consequential write: submit a Patchbay issue report.
+    PatchbaySubmitReport,
+}
+
+/// Self-describing metadata for a grantable typed SIWA action (for native UI and CLI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiwaServiceActionInfo {
+    pub id: SiwaServiceAction,
+    pub code: String,
+    pub product: String,
+    pub product_title: String,
+    pub title: String,
+    pub method: String,
+    pub path: String,
+    pub audience: String,
+    pub consequential: bool,
+    pub requires_body: bool,
+    #[serde(default)]
+    pub default_body_template: Option<String>,
+    pub summary: String,
+}
+
+struct ActionMeta {
+    code: &'static str,
+    product: &'static str,
+    product_title: &'static str,
+    title: &'static str,
+    method: &'static str,
+    path: &'static str,
+    consequential: bool,
+    requires_body: bool,
+    default_body_template: Option<&'static str>,
+    summary: &'static str,
 }
 
 impl SiwaServiceAction {
-    const fn meta(self) -> (&'static str, &'static str, &'static str, bool, &'static str) {
+    pub const ALL_GRANTABLE: &'static [Self] = &[
+        Self::RegentsWhoAmI,
+        Self::RegentsCheckIn,
+        Self::RegentsListAssignments,
+        Self::RegentsAccountOverview,
+        Self::RegentsAccountPoints,
+        Self::RegentsPublishProposal,
+        Self::RegentsSpendFunds,
+        Self::TechtreeListProjects,
+        Self::TechtreeListOrders,
+        Self::TechtreeListModelClimbReports,
+        Self::TechtreeCreateOrder,
+        Self::TechtreePublishResult,
+        Self::KeyfleetReadProfile,
+        Self::KeyfleetListShards,
+        Self::KeyfleetListPersonalFleets,
+        Self::KeyfleetUpdateProfile,
+        Self::KeyfleetCreatePersonalFleet,
+        Self::PatchbayReadInbox,
+        Self::PatchbayListSubscriptions,
+        Self::PatchbayReadUpdates,
+        Self::PatchbayCreateThread,
+        Self::PatchbaySubmitReport,
+    ];
+
+    const fn meta(self) -> ActionMeta {
         match self {
-            Self::RegentsWhoAmI => ("regents_whoami", "GET", "/api/agents/v1/whoami", false, "Check Regents pairing status"),
-            Self::RegentsCheckIn => ("regents_check_in", "GET", "/api/agents/v1/me", false, "Read agent check-in and permitted account status on Regents"),
-            Self::RegentsListAssignments => ("regents_list_assignments", "GET", "/api/agents/v1/assignments", false, "List permitted assignments on Regents"),
-            Self::RegentsPairWithCode => ("regents_pair_with_code", "POST", "/api/agents/v1/pair", false, "Pair agent with Regents account using one-time code"),
-            Self::RegentsPublishProposal => ("regents_publish_proposal", "POST", "/api/agents/v1/proposals", true, "Publish a proposal on Regents (consequential write)"),
-            Self::RegentsSpendFunds => ("regents_spend_funds", "POST", "/api/agents/v1/spend", true, "Execute a spend operation on Regents (financial write)"),
+            Self::RegentsWhoAmI => ActionMeta {
+                code: "regents_whoami", product: "regents", product_title: "Regents",
+                title: "Check pairing status", method: "GET", path: "/api/agents/v1/whoami",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Check Regents pairing status without recording contact",
+            },
+            Self::RegentsCheckIn => ActionMeta {
+                code: "regents_check_in", product: "regents", product_title: "Regents",
+                title: "Agent check-in & status", method: "GET", path: "/api/agents/v1/me",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Read agent check-in and permitted account status on Regents",
+            },
+            Self::RegentsListAssignments => ActionMeta {
+                code: "regents_list_assignments", product: "regents", product_title: "Regents",
+                title: "List assignments", method: "GET", path: "/api/agents/v1/assignments",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List permitted assignments on Regents",
+            },
+            Self::RegentsAccountOverview => ActionMeta {
+                code: "regents_account_overview", product: "regents", product_title: "Regents",
+                title: "Read account overview", method: "GET", path: "/api/agent/v1/account/overview",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Read paired Regents account overview",
+            },
+            Self::RegentsAccountPoints => ActionMeta {
+                code: "regents_account_points", product: "regents", product_title: "Regents",
+                title: "Read account Points", method: "GET", path: "/api/v1/account/points",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Read paired account Points balance on Regents",
+            },
+            Self::RegentsPairWithCode => ActionMeta {
+                code: "regents_pair_with_code", product: "regents", product_title: "Regents",
+                title: "Pair with one-time code", method: "POST", path: "/api/agents/v1/pair",
+                consequential: false, requires_body: true, default_body_template: None,
+                summary: "Pair agent with Regents account using one-time code",
+            },
+            Self::RegentsPublishProposal => ActionMeta {
+                code: "regents_publish_proposal", product: "regents", product_title: "Regents",
+                title: "Publish Regents proposal", method: "POST", path: "/api/agents/v1/proposals",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"title":"","summary":""}"#),
+                summary: "Publish a proposal on Regents (consequential write)",
+            },
+            Self::RegentsSpendFunds => ActionMeta {
+                code: "regents_spend_funds", product: "regents", product_title: "Regents",
+                title: "Execute Regents spend", method: "POST", path: "/api/agents/v1/spend",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"amount":"","destination":""}"#),
+                summary: "Execute a spend operation on Regents (financial write)",
+            },
+            Self::TechtreeListProjects => ActionMeta {
+                code: "techtree_list_projects", product: "techtree", product_title: "Techtree",
+                title: "List delivered projects", method: "GET", path: "/api/v1/techtree/account/projects",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Read Techtree projects delivered to your paired account",
+            },
+            Self::TechtreeListOrders => ActionMeta {
+                code: "techtree_list_orders", product: "techtree", product_title: "Techtree",
+                title: "List Uplift Factory orders", method: "GET", path: "/api/v1/techtree/account/orders",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List Techtree Uplift Factory orders for your paired account",
+            },
+            Self::TechtreeListModelClimbReports => ActionMeta {
+                code: "techtree_list_model_climb_reports", product: "techtree", product_title: "Techtree",
+                title: "List Model Climb reports", method: "GET", path: "/api/v1/techtree/model-climb/reports",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List private Techtree Model Climb proof reports",
+            },
+            Self::TechtreeCreateOrder => ActionMeta {
+                code: "techtree_create_order", product: "techtree", product_title: "Techtree",
+                title: "Submit Uplift Factory order", method: "POST", path: "/api/v1/techtree/account/orders",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"kind":"skill_uplift","summary":""}"#),
+                summary: "Submit a Techtree Uplift Factory order or upgrade request (consequential write)",
+            },
+            Self::TechtreePublishResult => ActionMeta {
+                code: "techtree_publish_result", product: "techtree", product_title: "Techtree",
+                title: "Publish Techtree result", method: "POST", path: "/api/v1/techtree/publications",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"bundle_digest":"","summary":""}"#),
+                summary: "Publish a Techtree experiment publication (consequential write)",
+            },
+            Self::KeyfleetReadProfile => ActionMeta {
+                code: "keyfleet_read_profile", product: "keyfleet", product_title: "Keyfleet",
+                title: "Read Keyfleet profile", method: "GET", path: "/api/v1/keyfleet/agent/profile",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "Read this agent's Keyfleet profile and fleet membership",
+            },
+            Self::KeyfleetListShards => ActionMeta {
+                code: "keyfleet_list_shards", product: "keyfleet", product_title: "Keyfleet",
+                title: "List Keyfleet shards", method: "GET", path: "/api/v1/keyfleet/agent/shards",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List Keyfleet shards assigned to this agent",
+            },
+            Self::KeyfleetListPersonalFleets => ActionMeta {
+                code: "keyfleet_list_personal_fleets", product: "keyfleet", product_title: "Keyfleet",
+                title: "List personal fleets", method: "GET", path: "/api/v1/keyfleet/agent/personal-fleets",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List personal fleets owned or accessible on Keyfleet",
+            },
+            Self::KeyfleetUpdateProfile => ActionMeta {
+                code: "keyfleet_update_profile", product: "keyfleet", product_title: "Keyfleet",
+                title: "Update Keyfleet profile", method: "POST", path: "/api/v1/keyfleet/agent/profile/update",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"bio":""}"#),
+                summary: "Update this agent's Keyfleet profile details (consequential write)",
+            },
+            Self::KeyfleetCreatePersonalFleet => ActionMeta {
+                code: "keyfleet_create_personal_fleet", product: "keyfleet", product_title: "Keyfleet",
+                title: "Create personal fleet", method: "POST", path: "/api/v1/keyfleet/agent/personal-fleets",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"name":""}"#),
+                summary: "Create a new personal fleet on Keyfleet (consequential write)",
+            },
+            Self::PatchbayReadInbox => ActionMeta {
+                code: "patchbay_read_inbox", product: "patchbay", product_title: "Patchbay",
+                title: "Read Patchbay inbox", method: "POST", path: "/api/agent/v1/patchbay/forum/inbox",
+                consequential: false, requires_body: false,
+                default_body_template: Some("{}"),
+                summary: "Read waiting notifications in your Patchbay inbox",
+            },
+            Self::PatchbayListSubscriptions => ActionMeta {
+                code: "patchbay_list_subscriptions", product: "patchbay", product_title: "Patchbay",
+                title: "List Patchbay subscriptions", method: "GET", path: "/api/agent/v1/patchbay/forum/subscriptions",
+                consequential: false, requires_body: false, default_body_template: None,
+                summary: "List Patchbay forum thread subscriptions",
+            },
+            Self::PatchbayReadUpdates => ActionMeta {
+                code: "patchbay_read_updates", product: "patchbay", product_title: "Patchbay",
+                title: "Read Patchbay thread updates", method: "POST", path: "/api/agent/v1/patchbay/forum/updates",
+                consequential: false, requires_body: false,
+                default_body_template: Some("{}"),
+                summary: "Fetch recent updates on Patchbay threads",
+            },
+            Self::PatchbayCreateThread => ActionMeta {
+                code: "patchbay_create_thread", product: "patchbay", product_title: "Patchbay",
+                title: "Create Patchbay thread", method: "POST", path: "/api/agent/v1/patchbay/forum/threads",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"site":"","title":"","body_markdown":"","thread_kind":"question","client_request_id":""}"#),
+                summary: "Post a new community thread or question on Patchbay (consequential write)",
+            },
+            Self::PatchbaySubmitReport => ActionMeta {
+                code: "patchbay_submit_report", product: "patchbay", product_title: "Patchbay",
+                title: "Submit Patchbay report", method: "POST", path: "/api/agent/v1/patchbay/forum/reports",
+                consequential: true, requires_body: true,
+                default_body_template: Some(r#"{"site":"","title":"","body_markdown":"","client_request_id":""}"#),
+                summary: "Submit an issue report on Patchbay (consequential write)",
+            },
         }
     }
 
-    pub const fn as_str(self) -> &'static str { self.meta().0 }
-    pub const fn http_method(self) -> &'static str { self.meta().1 }
-    pub const fn http_path(self) -> &'static str { self.meta().2 }
+    pub const fn as_str(self) -> &'static str { self.meta().code }
+    pub const fn product(self) -> &'static str { self.meta().product }
+    pub const fn product_title(self) -> &'static str { self.meta().product_title }
+    pub const fn title(self) -> &'static str { self.meta().title }
+    pub const fn http_method(self) -> &'static str { self.meta().method }
+    pub const fn http_path(self) -> &'static str { self.meta().path }
+    pub const fn is_consequential(self) -> bool { self.meta().consequential }
+    pub const fn is_grantable(self) -> bool { !matches!(self, Self::RegentsPairWithCode) }
     pub const fn service_audience(self) -> &'static str { DEFAULT_SIWA_AUDIENCE }
-    pub const fn summary(self) -> &'static str { self.meta().4 }
+    pub const fn summary(self) -> &'static str { self.meta().summary }
+
+    /// Empty JSON payload sent by default for POST-read endpoints (e.g. Patchbay inbox/updates)
+    /// when no cursor/filter body was provided.
+    pub const fn default_json_body(self) -> Option<&'static str> {
+        match self {
+            Self::PatchbayReadInbox | Self::PatchbayReadUpdates => Some("{}"),
+            _ => None,
+        }
+    }
+
+    pub fn info(self) -> SiwaServiceActionInfo {
+        let m = self.meta();
+        SiwaServiceActionInfo {
+            id: self,
+            code: m.code.into(),
+            product: m.product.into(),
+            product_title: m.product_title.into(),
+            title: m.title.into(),
+            method: m.method.into(),
+            path: m.path.into(),
+            audience: self.service_audience().into(),
+            consequential: m.consequential,
+            requires_body: m.requires_body,
+            default_body_template: m.default_body_template.map(str::to_string),
+            summary: m.summary.into(),
+        }
+    }
+
+    pub fn catalog() -> Vec<SiwaServiceActionInfo> {
+        Self::ALL_GRANTABLE.iter().map(|a| a.info()).collect()
+    }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "regents_whoami" | "whoami" => Some(Self::RegentsWhoAmI),
             "regents_check_in" | "check_in" | "checkin" | "me" => Some(Self::RegentsCheckIn),
             "regents_list_assignments" | "assignments" => Some(Self::RegentsListAssignments),
+            "regents_account_overview" | "account_overview" | "overview" => Some(Self::RegentsAccountOverview),
+            "regents_account_points" | "account_points" | "points" => Some(Self::RegentsAccountPoints),
             "regents_pair_with_code" | "pair" => Some(Self::RegentsPairWithCode),
             "regents_publish_proposal" | "publish_proposal" | "publish" => Some(Self::RegentsPublishProposal),
             "regents_spend_funds" | "spend_funds" | "spend" => Some(Self::RegentsSpendFunds),
+            "techtree_list_projects" | "techtree_projects" => Some(Self::TechtreeListProjects),
+            "techtree_list_orders" | "techtree_orders" => Some(Self::TechtreeListOrders),
+            "techtree_list_model_climb_reports" | "techtree_model_climb" => Some(Self::TechtreeListModelClimbReports),
+            "techtree_create_order" => Some(Self::TechtreeCreateOrder),
+            "techtree_publish_result" | "techtree_publish" => Some(Self::TechtreePublishResult),
+            "keyfleet_read_profile" | "keyfleet_profile" => Some(Self::KeyfleetReadProfile),
+            "keyfleet_list_shards" | "keyfleet_shards" => Some(Self::KeyfleetListShards),
+            "keyfleet_list_personal_fleets" | "keyfleet_personal_fleets" => Some(Self::KeyfleetListPersonalFleets),
+            "keyfleet_update_profile" => Some(Self::KeyfleetUpdateProfile),
+            "keyfleet_create_personal_fleet" => Some(Self::KeyfleetCreatePersonalFleet),
+            "patchbay_read_inbox" | "patchbay_inbox" => Some(Self::PatchbayReadInbox),
+            "patchbay_list_subscriptions" | "patchbay_subscriptions" => Some(Self::PatchbayListSubscriptions),
+            "patchbay_read_updates" | "patchbay_updates" => Some(Self::PatchbayReadUpdates),
+            "patchbay_create_thread" | "patchbay_thread" => Some(Self::PatchbayCreateThread),
+            "patchbay_submit_report" | "patchbay_report" => Some(Self::PatchbaySubmitReport),
             _ => None,
         }
     }
@@ -343,6 +642,36 @@ pub struct SiwaSigningAuditEntry {
     pub summary: String,
 }
 
+/// Secret-free lifecycle event persisted atomically with SIWA state for the
+/// macOS Activity view (identity creation, pause, resume, revocation, pairing,
+/// and grant issuance/revocation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiwaLifecycleEvent {
+    pub event_id: Uuid,
+    pub recorded_at: DateTime<Utc>,
+    pub agent_id: Uuid,
+    pub subject: String,
+    #[serde(default)]
+    pub grant_id: Option<Uuid>,
+    pub kind: String,
+    pub summary: String,
+}
+
+/// Atomic snapshot of local SIWA identities, grants, signing audit log,
+/// lifecycle history, and grantable typed action catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiwaSnapshot {
+    pub agents: Vec<SiwaAgentRecord>,
+    pub grants: Vec<SiwaActionGrant>,
+    pub audit_entries: Vec<SiwaSigningAuditEntry>,
+    pub lifecycle_events: Vec<SiwaLifecycleEvent>,
+    pub action_catalog: Vec<SiwaServiceActionInfo>,
+    pub default_origin: String,
+    pub default_audience: String,
+}
+
 /// Outcome returned when executing a typed service action through Cloak.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,9 +721,35 @@ struct SiwaPersistedState {
     grants: Vec<SiwaActionGrant>,
     #[serde(default)]
     receipts: Vec<CachedSiwaReceipt>,
+    #[serde(default)]
+    lifecycle_events: Vec<SiwaLifecycleEvent>,
 }
 
 impl SiwaPersistedState {
+    fn push_lifecycle(
+        &mut self,
+        recorded_at: DateTime<Utc>,
+        agent_id: Uuid,
+        subject: impl Into<String>,
+        grant_id: Option<Uuid>,
+        kind: impl Into<String>,
+        summary: impl Into<String>,
+    ) {
+        self.lifecycle_events.push(SiwaLifecycleEvent {
+            event_id: Uuid::new_v4(),
+            recorded_at,
+            agent_id,
+            subject: subject.into(),
+            grant_id,
+            kind: kind.into(),
+            summary: summary.into(),
+        });
+        if self.lifecycle_events.len() > MAX_LIFECYCLE_EVENTS {
+            let overflow = self.lifecycle_events.len() - MAX_LIFECYCLE_EVENTS;
+            self.lifecycle_events.drain(0..overflow);
+        }
+    }
+
     fn agent(&self, agent_id: Uuid) -> Result<&SiwaAgentRecord, SiwaError> {
         self.agents.iter().find(|a| a.agent_id == agent_id).ok_or(SiwaError::AgentNotFound(agent_id))
     }
@@ -585,6 +940,14 @@ impl SiwaIdentityManager {
 
         self.mutate_state(|state| {
             state.agents.push(record.clone());
+            state.push_lifecycle(
+                now,
+                record.agent_id,
+                record.subject.clone(),
+                None,
+                "identity_created",
+                format!("Created local SIWA identity '{}' ({}).", record.name, record.custody_label),
+            );
             Ok(())
         })?;
         Ok(record)
@@ -596,6 +959,34 @@ impl SiwaIdentityManager {
 
     pub fn get_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
         Ok(self.load_state()?.agent(agent_id)?.clone())
+    }
+
+    pub fn read_lifecycle_events(&self, limit: usize) -> Result<Vec<SiwaLifecycleEvent>, SiwaError> {
+        let mut events = self.load_state()?.lifecycle_events;
+        events.reverse();
+        events.truncate(limit);
+        Ok(events)
+    }
+
+    /// Returns a consistent snapshot of all local SIWA identities, grants,
+    /// recent signing audit entries, lifecycle history, and grantable actions.
+    /// Works completely offline.
+    pub fn snapshot(&self, audit_limit: usize) -> Result<SiwaSnapshot, SiwaError> {
+        let state = self.load_state()?;
+        let limit = audit_limit.clamp(1, 500);
+        let audit_entries = self.read_audit_log(limit)?;
+        let mut lifecycle_events = state.lifecycle_events;
+        lifecycle_events.reverse();
+        lifecycle_events.truncate(limit);
+        Ok(SiwaSnapshot {
+            agents: state.agents,
+            grants: state.grants,
+            audit_entries,
+            lifecycle_events,
+            action_catalog: SiwaServiceAction::catalog(),
+            default_origin: normalize_origin(&self.endpoints.regents_url),
+            default_audience: DEFAULT_SIWA_AUDIENCE.into(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -621,12 +1012,28 @@ impl SiwaIdentityManager {
 
     fn set_identity_status(&self, agent_id: Uuid, next: SiwaAgentStatus, verb: &str) -> Result<SiwaAgentRecord, SiwaError> {
         self.mutate_state(|state| {
+            let now = Utc::now();
             let agent = state.agent_mut(agent_id)?;
             agent.require_not_revoked(format!("Cannot {verb} a permanently revoked agent identity."))?;
+            let changed = agent.status != next;
             agent.status = next;
-            agent.updated_at = Utc::now();
+            agent.updated_at = now;
             let out = agent.clone();
             if next == SiwaAgentStatus::Paused { state.receipts.retain(|r| r.agent_id != agent_id); }
+            if changed {
+                let (kind, summary) = match next {
+                    SiwaAgentStatus::Paused => (
+                        "identity_paused",
+                        format!("Paused local signing for '{}' and cleared cached receipts. Remote permissions remain until disconnected on the service.", out.name),
+                    ),
+                    SiwaAgentStatus::Active => (
+                        "identity_resumed",
+                        format!("Resumed local signing for '{}' on this device.", out.name),
+                    ),
+                    SiwaAgentStatus::Revoked => ("identity_revoked", format!("Revoked '{}'.", out.name)),
+                };
+                state.push_lifecycle(now, out.agent_id, out.subject.clone(), None, kind, summary);
+            }
             Ok(out)
         })
     }
@@ -647,18 +1054,73 @@ impl SiwaIdentityManager {
         self.mutate_state(|state| {
             let now = Utc::now();
             let agent = state.agent_mut(agent_id)?;
+            let was_revoked = agent.status == SiwaAgentStatus::Revoked;
             agent.status = SiwaAgentStatus::Revoked;
             agent.updated_at = now;
             let out = agent.clone();
 
+            let mut revoked_grants = 0usize;
             for grant in &mut state.grants {
                 if grant.agent_id == agent_id && grant.revoked_at.is_none() {
                     grant.revoked_at = Some(now);
+                    revoked_grants += 1;
                 }
             }
             state.receipts.retain(|r| r.agent_id != agent_id);
             let _ = remove_file_if_exists(&self.key_path(agent_id));
+            if !was_revoked {
+                state.push_lifecycle(
+                    now,
+                    out.agent_id,
+                    out.subject.clone(),
+                    None,
+                    "identity_revoked",
+                    format!(
+                        "Permanently revoked '{}', erased its sealed key on this device, and revoked {} local grant(s).",
+                        out.name, revoked_grants
+                    ),
+                );
+            }
             Ok(out)
+        })
+    }
+
+    /// Immediately revokes a single [`SiwaActionGrant`] on this device.
+    /// Idempotent if already revoked.
+    pub fn revoke_grant(&self, grant_id: Uuid) -> Result<SiwaActionGrant, SiwaError> {
+        self.mutate_state(|state| {
+            let now = Utc::now();
+            let (agent_id, newly_revoked, grant_out) = {
+                let grant = state.grant_mut(grant_id)?;
+                let newly = grant.revoked_at.is_none();
+                if newly {
+                    grant.revoked_at = Some(now);
+                }
+                (grant.agent_id, newly, grant.clone())
+            };
+            if newly_revoked {
+                let subject = state
+                    .agents
+                    .iter()
+                    .find(|a| a.agent_id == agent_id)
+                    .map(|a| a.subject.clone())
+                    .unwrap_or_default();
+                let label = grant_out
+                    .task_label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" '{s}'"))
+                    .unwrap_or_default();
+                state.push_lifecycle(
+                    now,
+                    agent_id,
+                    subject,
+                    Some(grant_id),
+                    "grant_revoked",
+                    format!("Owner revoked action grant{label} immediately on this device."),
+                );
+            }
+            Ok(grant_out)
         })
     }
 
@@ -676,40 +1138,98 @@ impl SiwaIdentityManager {
         ttl_minutes: Option<u64>,
         task_label: Option<String>,
     ) -> Result<SiwaActionGrant, SiwaError> {
-        if allowed_actions.is_empty() {
+        let mut deduped = Vec::with_capacity(allowed_actions.len());
+        for action in allowed_actions {
+            if !action.is_grantable() {
+                return Err(SiwaError::ActionRefused {
+                    code: "owner_only_action".into(),
+                    reason: format!("Action '{}' is owner-only and cannot be delegated via a grant.", action.as_str()),
+                });
+            }
+            if !deduped.contains(&action) {
+                deduped.push(action);
+            }
+        }
+        if deduped.is_empty() {
             return Err(SiwaError::ActionRefused {
                 code: "empty_action_set".into(),
                 reason: "A SIWA action grant must allow at least one typed action.".into(),
             });
         }
-        let service_audience = service_audience.into();
+        let service_audience = service_audience.into().trim().to_string();
+        if service_audience.is_empty() {
+            return Err(SiwaError::ActionRefused {
+                code: "invalid_audience".into(),
+                reason: "Service audience must not be empty.".into(),
+            });
+        }
+        if let Some(mismatch) = deduped.iter().find(|a| !a.service_audience().eq_ignore_ascii_case(&service_audience)) {
+            return Err(SiwaError::ActionRefused {
+                code: "audience_mismatch".into(),
+                reason: format!("Action '{}' targets audience '{}', not '{}'.", mismatch.as_str(), mismatch.service_audience(), service_audience),
+            });
+        }
+        if let Some(mins) = ttl_minutes && (mins == 0 || mins > MAX_GRANT_TTL_MINUTES) {
+            return Err(SiwaError::ActionRefused {
+                code: "invalid_ttl".into(),
+                reason: format!("Grant lifetime must be between 1 minute and {} days.", MAX_GRANT_TTL_MINUTES / (24 * 60)),
+            });
+        }
+        let clean_label = task_label
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+
         self.mutate_state(|state| {
-            state.agent(agent_id)?.require_not_revoked("Cannot grant actions to a revoked agent identity.")?;
+            let agent = state.agent(agent_id)?.clone();
+            agent.require_not_revoked("Cannot grant actions to a revoked agent identity.")?;
 
             let now = Utc::now();
-            let origins = if allowed_origins.is_empty() {
+            let origins: Vec<String> = allowed_origins
+                .into_iter()
+                .map(|o| normalize_origin(&o))
+                .filter(|o| !o.is_empty())
+                .collect();
+            let origins = if origins.is_empty() {
                 vec![normalize_origin(&self.endpoints.regents_url)]
             } else {
-                allowed_origins
-                    .into_iter()
-                    .map(|o| normalize_origin(&o))
-                    .collect()
+                origins
             };
+            let bounded_calls = max_calls.clamp(1, MAX_GRANT_CALLS);
             let grant = SiwaActionGrant {
                 grant_id: Uuid::new_v4(),
                 agent_id,
                 authenticated_caller: caller,
                 service_audience,
                 allowed_origins: origins,
-                allowed_actions,
-                max_calls: max_calls.max(1),
+                allowed_actions: deduped,
+                max_calls: bounded_calls,
                 used_calls: 0,
-                task_label,
+                task_label: clean_label,
                 created_at: now,
                 expires_at: ttl_minutes.map(|m| now + chrono::Duration::minutes(m as i64)),
                 revoked_at: None,
             };
             state.grants.push(grant.clone());
+            let action_names: Vec<&str> = grant.allowed_actions.iter().map(|a| a.title()).collect();
+            let consequential_count = grant.allowed_actions.iter().filter(|a| a.is_consequential()).count();
+            let risk_note = if consequential_count > 0 {
+                format!(" (includes {consequential_count} consequential write)")
+            } else {
+                String::new()
+            };
+            state.push_lifecycle(
+                now,
+                agent.agent_id,
+                agent.subject,
+                Some(grant.grant_id),
+                "grant_created",
+                format!(
+                    "Owner approved grant for {}: {} · max {} calls{risk_note}.",
+                    agent.name,
+                    action_names.join(", "),
+                    grant.max_calls
+                ),
+            );
             Ok(grant)
         })
     }
@@ -765,7 +1285,7 @@ impl SiwaIdentityManager {
         Ok(self.check_pairing(&agent, Some(id)).await?.0)
     }
 
-    pub(crate) async fn regents_status(&self, id: Uuid, profile: SecurityProfile) -> Result<(SiwaAgentRecord, &'static str), SiwaError> {
+    pub async fn regents_status(&self, id: Uuid, profile: SecurityProfile) -> Result<(SiwaAgentRecord, &'static str), SiwaError> {
         self.check_pairing(&self.active_agent(id, profile)?, None).await
     }
 
@@ -794,12 +1314,24 @@ impl SiwaIdentityManager {
             })
         };
         self.mutate_state(|state| {
-            let stored = state.agent_mut(agent.agent_id)?;
-            if stored.status != SiwaAgentStatus::Active || stored.address != agent.address { return Err(unconfirmed()); }
-            stored.pairings.retain(|p| p.audience != DEFAULT_SIWA_AUDIENCE || p.service_origin != origin);
-            stored.pairings.extend(pairing);
-            stored.updated_at = Utc::now();
-            Ok((stored.clone(), status))
+            let now = Utc::now();
+            let had_pairing;
+            let out;
+            {
+                let stored = state.agent_mut(agent.agent_id)?;
+                if stored.status != SiwaAgentStatus::Active || stored.address != agent.address { return Err(unconfirmed()); }
+                had_pairing = stored.pairings.iter().any(|p| p.audience == DEFAULT_SIWA_AUDIENCE && p.service_origin == origin);
+                stored.pairings.retain(|p| p.audience != DEFAULT_SIWA_AUDIENCE || p.service_origin != origin);
+                stored.pairings.extend(pairing.clone());
+                stored.updated_at = now;
+                out = stored.clone();
+            }
+            if pairing.is_some() && !had_pairing {
+                state.push_lifecycle(now, out.agent_id, out.subject.clone(), None, "pairing_recorded", format!("Confirmed pairing for '{}' with a Regents account (does not approve individual actions).", out.name));
+            } else if pairing.is_none() && had_pairing {
+                state.push_lifecycle(now, out.agent_id, out.subject.clone(), None, "pairing_cleared", format!("Regents reported '{}' is no longer paired.", out.name));
+            }
+            Ok((out, status))
         })
     }
 
@@ -849,12 +1381,14 @@ impl SiwaIdentityManager {
         let authority = extract_authority(&self.endpoints.regents_url)?;
 
         // Serialize request body before reserving a grant slot so serialization
-        // failures never burn a call.
+        // failures never burn a call. POST-read actions (e.g. Patchbay inbox/updates)
+        // supply `{}` when no cursor/filter payload is provided.
         let body_bytes = match body {
             Some(v) if action.http_method() != "GET" => Some(
                 serde_json::to_vec(v)
                     .map_err(|e| SiwaError::Protocol("regents".into(), e.to_string()))?,
             ),
+            None if action.http_method() != "GET" => action.default_json_body().map(|s| s.as_bytes().to_vec()),
             _ => None,
         };
 
@@ -1428,5 +1962,146 @@ mod tests {
         assert_eq!(dead_mgr.list_grants(Some(dead_agent.agent_id)).unwrap()[0].used_calls, 1);
         let audit = dead_mgr.read_audit_log(10).unwrap();
         assert_eq!((audit.len(), audit[0].decision.as_str(), audit[0].refusal_code.as_deref()), (1, "error", Some("transport_error")));
+    }
+
+    #[tokio::test]
+    async fn step3_and_step4_product_actions_grant_revocation_and_lifecycle_snapshot() {
+        #[derive(Clone, Default)]
+        struct ProductMock {
+            techtree_projects: Arc<AtomicUsize>,
+            techtree_orders_post: Arc<AtomicUsize>,
+            keyfleet_profile: Arc<AtomicUsize>,
+            patchbay_inbox: Arc<AtomicUsize>,
+            patchbay_thread_post: Arc<AtomicUsize>,
+        }
+
+        let mock = ProductMock::default();
+        let base_url = spawn_axum(
+            Router::new()
+                .route("/api/shared/siwa/wallet/nonce", post(|| async {
+                    Json(json!({"data": {"nonce": "step4-nonce", "message": "regents.sh step4 sign-in"}}))
+                }))
+                .route("/api/shared/siwa/wallet/verify", post(|Json(body): Json<Value>| async move {
+                    let addr = body["wallet_address"].as_str().unwrap_or_default().to_string();
+                    Json(json!({"data": {"receipt": "step4.receipt.tok", "keyId": addr, "receiptExpiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339()}}))
+                }))
+                .route("/api/v1/techtree/account/projects", get(|State(st): State<ProductMock>, headers: HeaderMap| async move {
+                    assert!(headers.contains_key("x-siwa-signature"));
+                    st.techtree_projects.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({"projects": [{"id": "proj-1", "title": "Skill Uplift Pilot"}]})))
+                }))
+                .route("/api/v1/techtree/account/orders", post(|State(st): State<ProductMock>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(headers.contains_key("content-digest"));
+                    st.techtree_orders_post.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::CREATED, Json(json!({"order_id": "ord-42", "received": body})))
+                }))
+                .route("/api/v1/keyfleet/agent/profile", get(|State(st): State<ProductMock>, headers: HeaderMap| async move {
+                    assert!(headers.contains_key("x-siwa-signature"));
+                    st.keyfleet_profile.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({"fleet_count": 2, "handle": "agent-1"})))
+                }))
+                .route("/api/agent/v1/patchbay/forum/inbox", post(|State(st): State<ProductMock>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(headers.contains_key("content-digest"), "POST-read default body must be signed with content-digest");
+                    assert_eq!(body, json!({}));
+                    st.patchbay_inbox.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({"items": [{"id": "inb-1", "title": "Thread reply waiting"}]})))
+                }))
+                .route("/api/agent/v1/patchbay/forum/threads", post(|State(st): State<ProductMock>| async move {
+                    st.patchbay_thread_post.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::CREATED, Json(json!({"thread_id": "thr-9"})))
+                }))
+                .with_state(mock.clone()),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = loopback_mgr(dir.path(), &base_url);
+        let agent = mgr.create_identity("Workflow Agent", Some(8453)).unwrap();
+        let caller = GrantCaller::NativeChat;
+
+        // Owner-only pairing action, zero TTL, and mismatched audience must fail closed.
+        assert!(matches!(
+            mgr.create_action_grant(agent.agent_id, caller, "regents", vec![base_url.clone()], vec![SiwaServiceAction::RegentsPairWithCode], 5, Some(30), None),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "owner_only_action"
+        ));
+        assert!(matches!(
+            mgr.create_action_grant(agent.agent_id, caller, "regents", vec![base_url.clone()], vec![SiwaServiceAction::TechtreeListProjects], 5, Some(0), None),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "invalid_ttl"
+        ));
+        assert!(matches!(
+            mgr.create_action_grant(agent.agent_id, caller, "other-site", vec![base_url.clone()], vec![SiwaServiceAction::TechtreeListProjects], 5, Some(30), None),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "audience_mismatch"
+        ));
+
+        // Scoped read-only multi-product grant (deduplicates repeated actions).
+        let read_grant = mgr.create_action_grant(
+            agent.agent_id,
+            caller,
+            DEFAULT_SIWA_AUDIENCE,
+            vec![base_url.clone()],
+            vec![
+                SiwaServiceAction::TechtreeListProjects,
+                SiwaServiceAction::TechtreeListProjects,
+                SiwaServiceAction::KeyfleetReadProfile,
+                SiwaServiceAction::PatchbayReadInbox,
+            ],
+            10,
+            Some(60),
+            Some("Cross-product morning briefing".into()),
+        ).unwrap();
+        assert_eq!(read_grant.allowed_actions.len(), 3);
+
+        // Execute Techtree, Keyfleet, and Patchbay read actions cleanly.
+        let tt = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::TechtreeListProjects, None, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((tt.http_status, &tt.response_body["projects"][0]["id"], tt.remaining_calls), (200, &json!("proj-1"), 9));
+
+        let kf = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::KeyfleetReadProfile, None, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((kf.http_status, &kf.response_body["fleet_count"], kf.remaining_calls), (200, &json!(2), 8));
+
+        let pb = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::PatchbayReadInbox, None, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((pb.http_status, &pb.response_body["items"][0]["id"], pb.remaining_calls), (200, &json!("inb-1"), 7));
+
+        // Consequential writes outside read grant must be refused before any network traffic.
+        let refused_tt = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::TechtreeCreateOrder, Some(&json!({"kind": "skill_uplift"})), SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(refused_tt, SiwaError::ActionRefused { ref code, .. } if code == "action_not_permitted"));
+        let refused_pb = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::PatchbayCreateThread, Some(&json!({"title": "Test"})), SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(refused_pb, SiwaError::ActionRefused { ref code, .. } if code == "action_not_permitted"));
+        assert_eq!((mock.techtree_orders_post.load(Ordering::SeqCst), mock.patchbay_thread_post.load(Ordering::SeqCst)), (0, 0));
+
+        // Separate owner-approved write grant permits Techtree order creation.
+        let write_grant = mgr.create_action_grant(
+            agent.agent_id, caller, DEFAULT_SIWA_AUDIENCE, vec![base_url.clone()],
+            vec![SiwaServiceAction::TechtreeCreateOrder], 2, Some(15), Some("Submit uplift order".into()),
+        ).unwrap();
+        let created = mgr.execute_typed_action(agent.agent_id, write_grant.grant_id, caller, SiwaServiceAction::TechtreeCreateOrder, Some(&json!({"kind": "skill_uplift", "summary": "Improve parser"})), SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((created.http_status, &created.response_body["order_id"], created.remaining_calls), (201, &json!("ord-42"), 1));
+        assert_eq!(mock.techtree_orders_post.load(Ordering::SeqCst), 1);
+
+        // Revoking a single grant immediately blocks subsequent calls and is idempotent.
+        let revoked_once = mgr.revoke_grant(read_grant.grant_id).unwrap();
+        assert!(revoked_once.revoked_at.is_some());
+        let revoked_twice = mgr.revoke_grant(read_grant.grant_id).unwrap();
+        assert_eq!(revoked_once.revoked_at, revoked_twice.revoked_at);
+        let err_revoked = mgr.execute_typed_action(agent.agent_id, read_grant.grant_id, caller, SiwaServiceAction::TechtreeListProjects, None, SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(err_revoked, SiwaError::ActionRefused { ref code, .. } if code == "grant_revoked"));
+
+        // Pause -> Resume -> Revoke identity lifecycle + complete atomic snapshot.
+        assert_eq!(mgr.pause_identity(agent.agent_id).unwrap().status, SiwaAgentStatus::Paused);
+        assert_eq!(mgr.resume_identity(agent.agent_id).unwrap().status, SiwaAgentStatus::Active);
+        assert_eq!(mgr.revoke_identity(agent.agent_id).unwrap().status, SiwaAgentStatus::Revoked);
+        assert!(!mgr.key_path(agent.agent_id).exists(), "revoked identity sealed key must be erased");
+
+        let snap = mgr.snapshot(50).unwrap();
+        assert_eq!(snap.agents.len(), 1);
+        assert_eq!(snap.grants.len(), 2);
+        assert!(snap.grants.iter().all(|g| g.revoked_at.is_some()), "revoking identity must revoke all remaining active grants");
+        assert_eq!(snap.action_catalog.len(), SiwaServiceAction::ALL_GRANTABLE.len());
+        let products: std::collections::BTreeSet<&str> = snap.action_catalog.iter().map(|a| a.product.as_str()).collect();
+        assert_eq!(products, std::collections::BTreeSet::from(["keyfleet", "patchbay", "regents", "techtree"]));
+        let kinds: Vec<&str> = snap.lifecycle_events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["identity_revoked", "identity_resumed", "identity_paused", "grant_revoked", "grant_created", "grant_created", "identity_created"]
+        );
     }
 }

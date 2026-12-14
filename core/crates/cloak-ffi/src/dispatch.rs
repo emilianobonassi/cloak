@@ -220,6 +220,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "poidh" => dispatch_poidh(op, params),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),
+        "siwa" => dispatch_siwa(op, params),
         "regents_agent" if op == "regents_agent.run" => {
             let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::AgentRequest);
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
@@ -2820,5 +2821,180 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported poidh op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_siwa(op: &str, params: Value) -> FfiResult {
+    use cloak_core::{
+        DEFAULT_REGENTS_SERVICE_URL, DEFAULT_SIWA_AUDIENCE, GrantCaller, SiwaEndpointConfig,
+        SiwaError, SiwaIdentityManager, SiwaServiceAction,
+    };
+
+    let map_err = |e: SiwaError| match e {
+        SiwaError::ProfileBlocked(msg) => FfiError::new("profile_blocked", msg),
+        SiwaError::AgentNotFound(id) => FfiError::new("agent_not_found", format!("SIWA agent '{id}' not found.")),
+        SiwaError::GrantNotFound(id) => FfiError::new("grant_not_found", format!("SIWA action grant '{id}' not found.")),
+        SiwaError::ActionRefused { code, reason } => FfiError::new(code, reason),
+        SiwaError::Network(_, _) => FfiError::new("network_error", e.to_string()),
+        SiwaError::Protocol(_, _) => FfiError::new("protocol_error", e.to_string()),
+        other => FfiError::failed("siwa_error", other),
+    };
+    let resolve_dir = |dir: Option<PathBuf>| dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(default_data_dir);
+    let parse_caller = |caller_app_id: Option<Uuid>| -> GrantCaller {
+        match caller_app_id {
+            Some(id) => GrantCaller::App(id),
+            None => GrantCaller::NativeChat,
+        }
+    };
+
+    match op {
+        "siwa.snapshot" => {
+            let p = ffi_params!(default params; data_dir: Option<PathBuf>, audit_limit: Option<usize>);
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.snapshot(p.audit_limit.unwrap_or(100)).map_err(map_err)?)
+        }
+        "siwa.create_identity" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, chain_id: Option<u64>);
+            let trimmed = p.name.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 80 {
+                return Err(FfiError::invalid("Enter an agent name between 1 and 80 characters."));
+            }
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.create_identity(trimmed, p.chain_id).map_err(map_err)?)
+        }
+        "siwa.pause_identity" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, agent_id: Uuid);
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.pause_identity(p.agent_id).map_err(map_err)?)
+        }
+        "siwa.resume_identity" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, agent_id: Uuid);
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.resume_identity(p.agent_id).map_err(map_err)?)
+        }
+        "siwa.revoke_identity" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, agent_id: Uuid);
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.revoke_identity(p.agent_id).map_err(map_err)?)
+        }
+        "siwa.create_grant" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                agent_id: Uuid,
+                caller_app_id: Option<Uuid>,
+                actions: Vec<String>,
+                max_calls: u32,
+                ttl_minutes: Option<u64>,
+                task_label: Option<String>,
+                origin: Option<String>,
+            );
+            let parsed_actions: Vec<SiwaServiceAction> = p
+                .actions
+                .iter()
+                .map(|raw| {
+                    SiwaServiceAction::parse(raw)
+                        .ok_or_else(|| FfiError::invalid(format!("Unknown typed SIWA action '{raw}'.")))
+                })
+                .collect::<Result<_, _>>()?;
+            let origin = p
+                .origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_REGENTS_SERVICE_URL)
+                .to_string();
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr
+                .create_action_grant(
+                    p.agent_id,
+                    parse_caller(p.caller_app_id),
+                    DEFAULT_SIWA_AUDIENCE,
+                    vec![origin],
+                    parsed_actions,
+                    p.max_calls,
+                    p.ttl_minutes,
+                    p.task_label,
+                )
+                .map_err(map_err)?)
+        }
+        "siwa.revoke_grant" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, grant_id: Uuid);
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default());
+            val(mgr.revoke_grant(p.grant_id).map_err(map_err)?)
+        }
+        "siwa.pair_with_regents" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                agent_id: Uuid,
+                code: String,
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                #[serde(default = "default_true")] via_tor: bool,
+                tor_socks_proxy: Option<String>,
+            );
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            if offline {
+                return Err(FfiError::new("offline_session", "Offline Session is on. Turn off Offline Session in All modes to pair an agent on Regents."));
+            }
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default())
+                .with_tor(p.via_tor, p.tor_socks_proxy);
+            val(ffi_runtime().block_on(mgr.pair_with_regents(p.agent_id, &p.code, profile)).map_err(map_err)?)
+        }
+        "siwa.regents_status" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                agent_id: Uuid,
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                #[serde(default = "default_true")] via_tor: bool,
+                tor_socks_proxy: Option<String>,
+            );
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            if offline {
+                return Err(FfiError::new("offline_session", "Offline Session is on. Turn off Offline Session in All modes to check pairing status on Regents."));
+            }
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default())
+                .with_tor(p.via_tor, p.tor_socks_proxy);
+            let (agent, status) = ffi_runtime().block_on(mgr.regents_status(p.agent_id, profile)).map_err(map_err)?;
+            Ok(json!({ "agent": agent, "status": status }))
+        }
+        "siwa.execute_action" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                agent_id: Uuid,
+                grant_id: Uuid,
+                caller_app_id: Option<Uuid>,
+                action: String,
+                body_json: Option<String>,
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                #[serde(default = "default_true")] via_tor: bool,
+                tor_socks_proxy: Option<String>,
+            );
+            let act = SiwaServiceAction::parse(&p.action)
+                .ok_or_else(|| FfiError::invalid(format!("Unknown typed SIWA action '{}'.", p.action)))?;
+            let body = match p.body_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(serde_json::from_str::<Value>(raw).map_err(|e| FfiError::invalid(format!("Invalid JSON payload: {e}")))?),
+                None => None,
+            };
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            if offline {
+                return Err(FfiError::new("offline_session", "Offline Session is on. Turn off Offline Session in All modes to execute signed SIWA actions."));
+            }
+            let mgr = SiwaIdentityManager::open(resolve_dir(p.data_dir), SiwaEndpointConfig::default())
+                .with_tor(p.via_tor, p.tor_socks_proxy);
+            val(ffi_runtime()
+                .block_on(mgr.execute_typed_action(
+                    p.agent_id,
+                    p.grant_id,
+                    parse_caller(p.caller_app_id),
+                    act,
+                    body.as_ref(),
+                    profile,
+                ))
+                .map_err(map_err)?)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported siwa op: {op}"))),
     }
 }

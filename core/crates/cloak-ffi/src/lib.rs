@@ -808,4 +808,75 @@ mod tests {
             assert_eq!(std::fs::metadata(&loose_key).unwrap().permissions().mode() & 0o777, 0o600);
         }
     }
+
+    #[test]
+    fn siwa_ffi_lifecycle_grants_step4_catalog_and_fail_closed_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap0 = call_ok("siwa.snapshot", json!({ "dataDir": dir.path() }));
+        assert_eq!(snap0["agents"].as_array().unwrap().len(), 0);
+        assert!(snap0["actionCatalog"].as_array().unwrap().len() >= 20);
+
+        // Name bounds enforced
+        assert_eq!(call_err("siwa.create_identity", json!({ "dataDir": dir.path(), "name": "   " }))["code"], "invalid_argument");
+
+        // Create offline works without network or profile
+        let agent = call_ok("siwa.create_identity", json!({ "dataDir": dir.path(), "name": "Step 3-4 Agent" }));
+        let aid = agent["agentId"].as_str().unwrap().to_string();
+        assert_eq!(agent["status"], "active");
+
+        // Owner-only pairing action cannot be granted
+        let owner_only = call_err("siwa.create_grant", json!({
+            "dataDir": dir.path(), "agentId": &aid, "actions": ["regents_pair_with_code"], "maxCalls": 5, "ttlMinutes": 30
+        }));
+        assert_eq!(owner_only["code"], "owner_only_action");
+
+        // Create multi-product Step 4 grant (Regents + Techtree + Keyfleet + Patchbay)
+        let grant = call_ok("siwa.create_grant", json!({
+            "dataDir": dir.path(),
+            "agentId": &aid,
+            "actions": ["regents_check_in", "techtree_list_projects", "keyfleet_read_profile", "patchbay_read_inbox"],
+            "maxCalls": 10,
+            "ttlMinutes": 60,
+            "taskLabel": "Morning sweep"
+        }));
+        let gid = grant["grantId"].as_str().unwrap().to_string();
+        assert_eq!(grant["allowedActions"].as_array().unwrap().len(), 4);
+
+        // Offline session and LocalOnly/AnonCloud must fail closed before network
+        let err_off = call_err("siwa.execute_action", json!({
+            "dataDir": dir.path(), "agentId": &aid, "grantId": &gid, "action": "techtree_list_projects",
+            "securityProfile": "privateCloud", "offlineSessionEnforced": true, "viaTor": false
+        }));
+        assert_eq!(err_off["code"], "offline_session");
+
+        let err_prof = call_err("siwa.execute_action", json!({
+            "dataDir": dir.path(), "agentId": &aid, "grantId": &gid, "action": "techtree_list_projects",
+            "securityProfile": "localOnly", "offlineSessionEnforced": false, "viaTor": false
+        }));
+        assert_eq!(err_prof["code"], "profile_blocked");
+
+        // Action outside grant is refused visibly and logged
+        let err_outside = call_err("siwa.execute_action", json!({
+            "dataDir": dir.path(), "agentId": &aid, "grantId": &gid, "action": "patchbay_create_thread",
+            "bodyJson": r#"{"title":"Unauthorized"}"#,
+            "securityProfile": "privateCloud", "offlineSessionEnforced": false, "viaTor": false
+        }));
+        assert_eq!(err_outside["code"], "action_not_permitted");
+
+        // Revoke single grant, pause, resume, revoke identity
+        let rev_g = call_ok("siwa.revoke_grant", json!({ "dataDir": dir.path(), "grantId": &gid }));
+        assert!(rev_g["revokedAt"].is_string());
+        let paused = call_ok("siwa.pause_identity", json!({ "dataDir": dir.path(), "agentId": &aid }));
+        assert_eq!(paused["status"], "paused");
+        let resumed = call_ok("siwa.resume_identity", json!({ "dataDir": dir.path(), "agentId": &aid }));
+        assert_eq!(resumed["status"], "active");
+        let revoked = call_ok("siwa.revoke_identity", json!({ "dataDir": dir.path(), "agentId": &aid }));
+        assert_eq!(revoked["status"], "revoked");
+
+        let snap = call_ok("siwa.snapshot", json!({ "dataDir": dir.path(), "auditLimit": 20 }));
+        assert_eq!(snap["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["grants"].as_array().unwrap().len(), 1);
+        assert!(snap["auditEntries"].as_array().unwrap().len() >= 2);
+        assert!(snap["lifecycleEvents"].as_array().unwrap().len() >= 6);
+    }
 }
