@@ -229,4 +229,68 @@ struct SurplusTests {
         let sortedAll = SurplusModel.sortByBestDiscount([nanModel, nilModel, c, bLower, b, bAltID, a])
         #expect(sortedAll.map(\.id) == ["a", "a-id", "b", "b-lower", "c", "nan-1", "nil-1"])
     }
+
+    @Test("Surplus.openStream enables true SSE streaming with stream_options and captures receipt headers before body reads")
+    func openStreamSendsStreamTrueAndCapturesReceiptHeaders() async throws {
+        let seenBody = Mutex<Data?>(nil)
+        let sse = "data: {\"id\":\"cmpl-1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2},\"buyer_cost_micro\":900}\n\ndata: [DONE]\n\n"
+        let transport: SurplusTransport = { req in
+            seenBody.withLock { $0 = req.body }
+            return SurplusResponse(
+                status: 200,
+                headers: [
+                    "content-type": "text/event-stream",
+                    "x-request-id": "req_door_stream_1",
+                    "x-si-served-by": "seller-beta",
+                    "x-si-provider-family": "anthropic",
+                    "x-si-privacy-level": "zero_retention",
+                    "x-si-buyer-cost-micro": "900",
+                ],
+                body: Self.stream(sse)
+            )
+        }
+        let client = Surplus(auth: .key("inf_test"), transport: transport)
+        let body = Data(#"{"model":"anthropic/claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        let (res, receipt) = try await client.openStream(
+            body: body,
+            chat: SurplusChat(model: "anthropic/claude-sonnet-4", pays: .key, privacyLevel: .zeroRetention, requireZDR: true)
+        )
+        #expect(receipt.requestID == "req_door_stream_1" && receipt.servedBy == "seller-beta" && receipt.privacyLevel == "zero_retention" && receipt.buyerCostMicro == 900)
+        let rawSentBody = try #require(seenBody.withLock { $0 })
+        let sentObj = try #require(try JSONSerialization.jsonObject(with: rawSentBody) as? [String: Any])
+        #expect(sentObj["stream"] as? Bool == true)
+        #expect((sentObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool == true)
+        #expect(sentObj["min_privacy"] as? String == "zero_retention")
+        var collected = Data()
+        for try await chunk in res.body { collected.append(chunk) }
+        #expect(String(decoding: collected, as: UTF8.self).contains("[DONE]"))
+    }
+
+    @Test("SurplusDoorSSEFilter restores split PII aliases in text and reasoning but never inside tool_calls")
+    func surplusDoorSSEFilterRestoresTextOnlyAndPreservesToolCalls() throws {
+        var map = RedactionMap()
+        let (masked, _) = map.mask("Contact Alice at alice@example.com", privateTerms: ["Alice"])
+        #expect(masked.contains("[ENTITY_1]") && masked.contains("[EMAIL_1]"))
+        var filter = SurplusDoorSSEFilter(redactionMap: map)
+        let part1 = Data("data: {\"id\":\"s1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello [ENTI\",\"reasoning_content\":\"Check [EM\"}}]}\n\n".utf8)
+        let part2 = Data("data: {\"id\":\"s1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"TY_1]!\",\"reasoning_content\":\"AIL_1]\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"name\\\":\\\"[ENTITY_1]\\\",\\\"email\\\":\\\"[EMAIL_1]\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5},\"buyer_cost_micro\":1400,\"list_cost_micro\":7000}\n\ndata: [DONE]\n\n".utf8)
+        let out1 = String(decoding: try filter.push(part1), as: UTF8.self)
+        let out2 = String(decoding: try filter.push(part2), as: UTF8.self)
+        let combined = out1 + out2
+        #expect(combined.contains("Hello ") && combined.contains("Alice!"))
+        #expect(combined.contains("Check ") && combined.contains("alice@example.com"))
+        #expect(combined.contains(#"\"name\":\"[ENTITY_1]\""#) && combined.contains(#"\"email\":\"[EMAIL_1]\""#))
+        #expect(filter.sawDone && filter.sawOutput && filter.restoredCount == 2 && filter.finishReason == "tool_calls")
+        #expect(filter.inlineBuyerCostMicro == 1400 && filter.inlineListCostMicro == 7000 && filter.usageJSON != nil)
+
+        // Trailing non-alias prefix must flush before [DONE], and oversized lines must throw lineTooLong.
+        var flushFilter = SurplusDoorSSEFilter(redactionMap: map)
+        let pendingPrefix = Data("data: {\"id\":\"s2\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"wait [EN\"}}]}\n\ndata: [DONE]\n\n".utf8)
+        let flushed = String(decoding: try flushFilter.push(pendingPrefix), as: UTF8.self)
+        #expect(flushed.contains("wait ") && flushed.contains("[EN") && flushed.contains("[DONE]"))
+        var oversized = SurplusDoorSSEFilter(redactionMap: nil)
+        #expect(throws: SurplusDoorSSEFilter.LimitError.lineTooLong) {
+            _ = try oversized.push(Data(repeating: 0x41, count: SurplusDoorSSEFilter.maxLineBytes + 1))
+        }
+    }
 }

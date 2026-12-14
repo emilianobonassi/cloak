@@ -1495,7 +1495,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     if route == DoorRoute::OrbioIncognito && streaming {
         return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
     }
-    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
+    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::Surplus | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         let mut rx = match state.upstream.complete_stream(route, outbound_bytes, &identity, map).await {

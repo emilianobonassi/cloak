@@ -353,6 +353,49 @@ final class SurplusMode: EVMWalletMode {
         }
     }
 
+    func streamForDoor(
+        body: Data,
+        identity: String,
+        onHeaders: @escaping @Sendable (SurplusTurnReceipt, Bool) async -> Void,
+        onChunk: @escaping @Sendable (Data) async throws -> Void,
+        onEOF: @escaping @Sendable () async throws -> Void
+    ) async throws -> SurplusTurnReceipt {
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { throw SurplusStop(.failed, sent: false, settings.effectiveSecurityProfile.refusalMessage(for: "Surplus")) }
+        let pays = settings.surplusPays
+        let (auth, locked, allowance, resolvedAddress) = try await acquirePaymentAuth(pays: pays, resolveFromKeychain: true, missingWalletDetail: "Create and fund your Surplus Base USDC wallet in Settings → Cloud → Surplus first.")
+        defer { if locked { walletSendInFlight = false } }
+        let beforeFunds = funds, walletAddr = resolvedAddress ?? presence.address, clientTransport = transport(identity)
+        let catalog: SurplusProviderCatalog? = if let existing = providerCatalog { existing } else { try? await Surplus.providers(transport: clientTransport) }
+        let chatConfig = SurplusChat(model: Surplus.defaultModelID, pays: pays, privacyLevel: settings.surplusPrivacyLevel,
+            requireZDR: settings.surplusRequireZDR, trustedOnly: settings.surplusTrustedOnly, routeObjective: settings.surplusRouteObjective)
+        var signedTerms: SurplusX402Terms?
+        do {
+            let (res, receipt) = try await Surplus(auth: auth, transport: clientTransport).openStream(
+                body: body, chat: chatConfig, providers: catalog, maxTurnCapMicroUSD: effectiveTurnCapMicroUSD(),
+                spendPolicy: AppSettings.spendPolicy(in: .standard), preferPermit2Upto: settings.surplusPreferExactUsage && allowance > 0, permit2AllowanceMicroUSD: allowance,
+                onSigning: { [weak self] terms in await MainActor.run { signedTerms = terms; self?.recordSignedPayment(address: walletAddr, beforeFunds: beforeFunds, terms: terms) } })
+            let isJSON = res.headers.first { $0.key.lowercased() == "content-type" }?.value.lowercased().hasPrefix("application/json") == true
+            await onHeaders(receipt, isJSON)
+            do {
+                for try await piece in res.body { try await onChunk(piece) }
+            } catch let stop as SurplusStop {
+                throw stop
+            } catch let f as CloakDoor.Failure {
+                throw f
+            } catch {
+                throw Task.isCancelled ? SurplusStop(.cancelled, sent: true, "cancelled while reading") : SurplusStop(.unreachable, sent: true, "the stream broke off")
+            }
+            try await onEOF()
+            if signedTerms != nil { setUncertainPayment(nil); Task { await refreshBalances() } }
+            return receipt
+        } catch let stop as SurplusStop {
+            if signedTerms != nil, Self.isDefinitivePreSettlementRejection(stop.kind) { setUncertainPayment(nil) }
+            throw stop
+        } catch {
+            throw error
+        }
+    }
+
     nonisolated static func effectiveTurnCapMicroUSD(surplusMaxTurnMicroUSD: UInt64, spendPolicy: SpendPolicy) -> UInt64 {
         spendPolicy.enabled ? min(surplusMaxTurnMicroUSD, spendPolicy.perCallLimitMicroUSD) : surplusMaxTurnMicroUSD
     }

@@ -491,6 +491,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     return try await mode.completeForDoor(body: body, identity: identity)
                 },
+                surplusStream: { [weak self] body, identity, onHeaders, onChunk, onEOF in
+                    guard let mode = await MainActor.run(body: { self?.madeChat?.surplusMode ?? self?.doorSurplusMode }) else {
+                        throw CloakDoor.Failure(503, "surplus_unavailable", "Surplus Intelligence is unavailable.")
+                    }
+                    return try await mode.streamForDoor(body: body, identity: identity, onHeaders: onHeaders, onChunk: onChunk, onEOF: onEOF)
+                },
                 preferredSurplusModel: {
                     UserDefaults.standard.data(forKey: AppSettings.Key.surplusModel.rawValue).flatMap { try? JSONDecoder().decode(SurplusChoice.self, from: $0) }?.id ?? Surplus.defaultModelID
                 },

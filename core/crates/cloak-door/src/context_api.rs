@@ -108,6 +108,8 @@ pub trait ContextBackend: Send + Sync {
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
+    fn private_terms(&self) -> Vec<String> { Vec::new() }
+    fn route_via_tor(&self) -> bool { false }
 }
 
 pub async fn authorize_scope_grant(
@@ -387,13 +389,15 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 .taskmarket_runtime_context()
                                 .unwrap_or((SecurityProfile::LocalOnly, None, None));
                             let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
+                            let private_terms = backend.private_terms();
+                            let via_tor = profile.enforces_tor_and_cover() || backend.route_via_tor();
                             let ctx = ImdMcpContext {
                                 data_dir: &backend.taskmarket_data_dir(),
                                 security_profile: profile,
                                 offline: backend.offline_session_enforced(),
-                                via_tor: true,
+                                via_tor,
                                 tor_proxy: tor_proxy.as_deref(),
-                                private_terms: &[],
+                                private_terms: &private_terms,
                                 private_corpus: &private_corpus,
                             };
                             dispatch_imd_mcp_tool(n, &args, &ctx)
@@ -892,5 +896,56 @@ mod tests {
         ).await;
         let scout_de_val: Value = serde_json::from_slice(&to_bytes(scout_de_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
         assert_eq!(scout_de_val["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+    }
+
+    #[tokio::test]
+    async fn imd_mcp_enforces_backend_private_terms_and_policy_derived_via_tor() {
+        struct ImdPolicyBackend { dir: PathBuf, profile: SecurityProfile, via_tor: bool, terms: Vec<String> }
+        impl ContextBackend for ImdPolicyBackend {
+            fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> PermissionCheckOutcome { PermissionCheckOutcome::NeedsPrompt }
+            fn prompt_user<'a>(&'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str) -> BoxFuture<'a, ContextPermissionDecision> {
+                Box::pin(async { ContextPermissionDecision { allowed: true, duration: None, allowed_profile_categories: vec![] } })
+            }
+            fn record_grant_and_consume(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &ContextPermissionDecision) -> Result<Vec<AiProfileCategory>, String> { Ok(vec![]) }
+            fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+            fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> { vec![] }
+            fn read_memory(&self) -> ContextMemorySnapshot { ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() } }
+            fn read_projects(&self) -> Vec<ProjectProfile> { vec![] }
+            fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
+            fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+            fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> { Some((self.profile, None, None)) }
+            fn private_terms(&self) -> Vec<String> { self.terms.clone() }
+            fn route_via_tor(&self) -> bool { self.via_tor }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let direct_backend: Arc<dyn ContextBackend> = Arc::new(ImdPolicyBackend {
+            dir: tmp.path().to_path_buf(), profile: SecurityProfile::PrivateCloud, via_tor: false, terms: vec!["Project Obsidian".into()],
+        });
+
+        // 1. Configured private_terms MUST block leaking drafts instead of silently passing `&[]`.
+        let blocked = call_mcp(&direct_backend, json!({"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"cloak_imd_draft_request","arguments":{
+            "outputKind":"report","brief":"Summarize findings from Project Obsidian benchmarks"
+        }}})).await;
+        assert_eq!(blocked["error"]["data"]["code"], json!("disclosure_blocked"));
+
+        // 2. Policy-derived via_tor=false under PrivateCloud allows direct public IMD reads even without Tor running.
+        let status_direct = &call_mcp(&direct_backend, json!({"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"cloak_imd_status","arguments":{}}})).await["result"]["structuredContent"];
+        assert_eq!(status_direct["capabilities"]["publicReadsAllowed"], json!(true));
+        assert!(status_direct["capabilities"]["blockedReason"].is_null());
+
+        // 3. Policy-derived via_tor=true without Tor fails closed asking to start Tor.
+        let tor_backend: Arc<dyn ContextBackend> = Arc::new(ImdPolicyBackend {
+            dir: tmp.path().to_path_buf(), profile: SecurityProfile::PrivateCloud, via_tor: true, terms: vec![],
+        });
+        let status_tor = &call_mcp(&tor_backend, json!({"jsonrpc":"2.0","id":303,"method":"tools/call","params":{"name":"cloak_imd_status","arguments":{}}})).await["result"]["structuredContent"];
+        assert_eq!(status_tor["capabilities"]["publicReadsAllowed"], json!(false));
+        assert!(status_tor["capabilities"]["blockedReason"].as_str().unwrap_or("").contains("Start Tor"));
+
+        // 4. AnonCloud still blocks public IMD reads fail-closed even when route_via_tor=false.
+        let anon_backend: Arc<dyn ContextBackend> = Arc::new(ImdPolicyBackend {
+            dir: tmp.path().to_path_buf(), profile: SecurityProfile::AnonCloud, via_tor: false, terms: vec![],
+        });
+        let status_anon = &call_mcp(&anon_backend, json!({"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"name":"cloak_imd_status","arguments":{}}})).await["result"]["structuredContent"];
+        assert_eq!(status_anon["capabilities"]["publicReadsAllowed"], json!(false));
     }
 }

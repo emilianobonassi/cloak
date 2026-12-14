@@ -296,19 +296,36 @@ public struct Surplus: Sendable {
         return try await Self.readStream(res, model: chat.model, now: now(), partial: partial)
     }
 
+    private static func prepareDoorBody(_ body: Data, chat: SurplusChat, stream: Bool) throws(SurplusStop) -> (data: Data, model: String) {
+        guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw SurplusStop(.failed, sent: false, "request body did not read as JSON") }
+        root["stream"] = stream
+        if stream, root["stream_options"] == nil { root["stream_options"] = ["include_usage": true] }
+        if chat.privacyLevel != .default { root["min_privacy"] = chat.privacyLevel.rawValue }
+        if let pin = chat.providerPin, !pin.isEmpty { root["provider"] = pin.count == 1 ? pin[0] : pin }
+        guard let outbound = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) else { throw SurplusStop(.failed, sent: false, "request body could not be encoded") }
+        return (outbound, (root["model"] as? String) ?? chat.model)
+    }
+
     public func complete(
         body: Data, chat: SurplusChat, providers: SurplusProviderCatalog? = nil, maxTurnCapMicroUSD: UInt64 = SurplusWallet.defaultMaxTurnMicroUSD,
         spendPolicy: SpendPolicy? = nil, preferPermit2Upto: Bool = false, permit2AllowanceMicroUSD: UInt64 = 0, onSigning: (@Sendable (SurplusX402Terms) async -> Void)? = nil
     ) async throws(SurplusStop) -> (data: Data, receipt: SurplusTurnReceipt) {
         try chat.check(in: nil, providers: providers)
-        guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw SurplusStop(.failed, sent: false, "request body did not read as JSON") }
-        root["stream"] = false
-        if chat.privacyLevel != .default { root["min_privacy"] = chat.privacyLevel.rawValue }
-        if let pin = chat.providerPin, !pin.isEmpty { root["provider"] = pin.count == 1 ? pin[0] : pin }
-        guard let outbound = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) else { throw SurplusStop(.failed, sent: false, "request body could not be encoded") }
+        let (outbound, model) = try Self.prepareDoorBody(body, chat: chat, stream: false)
         let res = try await sendInference(chat: chat, body: outbound, maxTurnCapMicroUSD: maxTurnCapMicroUSD, spendPolicy: spendPolicy, preferPermit2Upto: preferPermit2Upto,
                                           permit2AllowanceMicroUSD: permit2AllowanceMicroUSD, onSigning: onSigning)
-        return (try await Self.whole(res, maxBytes: 4 << 20), SurplusTurnReceipt.from(headers: res.headers, modelRequested: (root["model"] as? String) ?? chat.model, now: now()))
+        return (try await Self.whole(res, maxBytes: 4 << 20), SurplusTurnReceipt.from(headers: res.headers, modelRequested: model, now: now()))
+    }
+
+    public func openStream(
+        body: Data, chat: SurplusChat, providers: SurplusProviderCatalog? = nil, maxTurnCapMicroUSD: UInt64 = SurplusWallet.defaultMaxTurnMicroUSD,
+        spendPolicy: SpendPolicy? = nil, preferPermit2Upto: Bool = false, permit2AllowanceMicroUSD: UInt64 = 0, onSigning: (@Sendable (SurplusX402Terms) async -> Void)? = nil
+    ) async throws(SurplusStop) -> (response: SurplusResponse, receipt: SurplusTurnReceipt) {
+        try chat.check(in: nil, providers: providers)
+        let (outbound, model) = try Self.prepareDoorBody(body, chat: chat, stream: true)
+        let res = try await sendInference(chat: chat, body: outbound, maxTurnCapMicroUSD: maxTurnCapMicroUSD, spendPolicy: spendPolicy, preferPermit2Upto: preferPermit2Upto,
+                                          permit2AllowanceMicroUSD: permit2AllowanceMicroUSD, onSigning: onSigning)
+        return (res, SurplusTurnReceipt.from(headers: res.headers, modelRequested: model, now: now()))
     }
 
     public func probeRoute(
