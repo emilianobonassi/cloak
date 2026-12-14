@@ -173,7 +173,7 @@ fn read(path: &Path, powershell: Option<&Path>) -> Result<ChatAttachment, AppErr
 }
 
 fn decode(bytes: &[u8]) -> Option<String> {
-    let utf16 = |b: &[u8], f: fn([u8; 2]) -> u16| (b.len() % 2 == 0).then(|| String::from_utf16(&b.chunks_exact(2).map(|p| f([p[0], p[1]])).collect::<Vec<_>>()).ok()).flatten();
+    let utf16 = |b: &[u8], f: fn([u8; 2]) -> u16| (b.len() % 2 == 0).then(|| String::from_utf16(&b.as_chunks::<2>().0.iter().map(|&p| f(p)).collect::<Vec<_>>()).ok()).flatten();
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes), [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
         _ if bytes[..bytes.len().min(4096)].contains(&0) => None,

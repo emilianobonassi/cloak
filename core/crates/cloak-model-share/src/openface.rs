@@ -1058,7 +1058,7 @@ fn fold_balanced_merkle(nodes: &[[u8; 32]], pad_hash: [u8; 32]) -> [u8; 32] {
     layer.resize(target, pad_hash);
     while layer.len() > 1 {
         let mut next = Vec::with_capacity(layer.len() / 2);
-        for pair in layer.chunks_exact(2) {
+        for pair in layer.as_chunks::<2>().0 {
             next.push(sha256_pair(pair[0], pair[1]));
         }
         layer = next;

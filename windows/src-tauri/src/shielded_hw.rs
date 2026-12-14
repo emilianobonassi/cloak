@@ -5,9 +5,8 @@ use std::{fmt, fs, path::{Path, PathBuf}};
 use cloak_core::{make_owner_only_dir, write_owner_only_atomically};
 pub use cloak_core::hardware_policy::{
     HW_CUSTODY_MODEL, HW_DISCLOSURE_SUMMARY, HardwarePolicyError, HardwareTransport,
-    HardwareVendor, LEDGER_USB_VID, TREZOR_LEGACY_USB_VID, TREZOR_USB_VID,
-    hardware_challenge_message, hardware_derivation_path, hardware_minimum_versions_json,
-    has_reported_versions, identify_usb_hardware_wallet, parse_semver,
+    HardwareVendor, hardware_challenge_message, hardware_derivation_path,
+    hardware_minimum_versions_json, has_reported_versions, identify_usb_hardware_wallet,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -157,6 +156,7 @@ pub fn parse_windows_hid_instance_id(instance_key: &str, bus_hint: Option<&str>)
 #[cfg(windows)]
 fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use cloak_core::hardware_policy::{LEDGER_USB_VID, TREZOR_LEGACY_USB_VID, TREZOR_USB_VID};
     use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW}};
     let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\HID\0".encode_utf16().collect();
     let mut root: HKEY = std::ptr::null_mut();
@@ -206,6 +206,7 @@ pub fn validate_sweep_destination_is_0zk(destination: &str, expected_wallet_priv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cloak_core::hardware_policy::{LEDGER_USB_VID, TREZOR_USB_VID};
     use crate::wallet_vault::VaultProtector;
     const EIP55_ADDR: &str = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
 

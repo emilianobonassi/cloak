@@ -422,6 +422,6 @@ mod tests {
         let snap = mgr.download(|_| {}).await.expect("download supertonic-3");
         assert!(snap.state == OfflineVoiceState::Installed && snap.downloaded_bytes == SUPERTONIC_TOTAL_BYTES && mgr.verify_installed_pins());
         let wav = mgr.synthesize_wav("Cloak offline voice check passed.", SUPERTONIC_READ_ALOUD_SPEED).expect("synthesize WAV");
-        assert!(&wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE" && wav.len() > 20_000 && wav[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs()).max().unwrap_or(0) > 1000);
+        assert!(&wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE" && wav.len() > 20_000 && wav[44..].as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c).unsigned_abs()).max().unwrap_or(0) > 1000);
     }
 }

@@ -8,9 +8,11 @@ use cloak_core::{
     LoraJobStore, LoraTrainingJobSpec, RecipeConversationInput, RecipeTurnInput,
     adopt_local_weight_zero_copy, build_training_dataset, estimate_apple_silicon_lora_plan,
     evaluate_speculative_benchmark, import_external_agent_sessions, inspect_local_gguf_file,
-    inspect_local_mlx_dir, lora_job_config_path, render_mlx_lora_config_yaml,
-    run_extended_evaluation, scan_adoptable_local_weights, validate_lookup_city_temp_tool_call,
+    lora_job_config_path, render_mlx_lora_config_yaml, run_extended_evaluation,
+    scan_adoptable_local_weights, validate_lookup_city_temp_tool_call,
 };
+#[cfg(unix)]
+use cloak_core::inspect_local_mlx_dir;
 use serde_json::{Value, json};
 
 const MIN_SCAN_WEIGHT_BYTES: u64 = 52 * 1024 * 1024;
