@@ -1961,6 +1961,7 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
     use cloak_core::starfish;
+    use cloak_core::starfish_live;
     match op {
         "starfish.registry" => val(starfish::registry_snapshot()),
         "starfish.verify_archive" => {
@@ -1973,6 +1974,59 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
             let (title, content) =
                 starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;
             Ok(json!({ "title": title, "content": content }))
+        }
+        "starfish.live_status" => {
+            let p = ffi_params!(
+                params;
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                tor_socks_proxy: Option<String>,
+                request_id: Option<String>
+            );
+            let (profile, offline) =
+                effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            let snap = ffi_runtime()
+                .block_on(starfish_live::fetch_starfish_live_status(
+                    profile,
+                    offline,
+                    p.tor_socks_proxy.as_deref(),
+                    p.request_id.as_deref(),
+                ))
+                .map_err(|e| FfiError::new(e.code, e.message))?;
+            val(snap)
+        }
+        "starfish.pq_coverage" => {
+            let p = ffi_params!(
+                params;
+                security_profile: SecurityProfile,
+                offline_session_enforced: bool,
+                tor_socks_proxy: Option<String>,
+                account: String,
+                request_id: Option<String>
+            );
+            let (profile, offline) =
+                effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            let report = ffi_runtime()
+                .block_on(starfish_live::fetch_pq_coverage(
+                    profile,
+                    offline,
+                    p.tor_socks_proxy.as_deref(),
+                    &p.account,
+                    p.request_id.as_deref(),
+                ))
+                .map_err(|e| FfiError::new(e.code, e.message))?;
+            val(report)
+        }
+        "starfish.mine_vanity_batch" => {
+            let req: starfish_live::VanityMineRequest = serde_json::from_value(params)
+                .map_err(|e| FfiError::invalid(format!("invalid vanity mine params: {e}")))?;
+            let result = starfish_live::mine_vanity_batch(&req).map_err(FfiError::invalid)?;
+            val(result)
+        }
+        "starfish.cancel" => {
+            let p = ffi_params!(params; request_id: String);
+            starfish_live::cancel_live_request(&p.request_id);
+            Ok(json!({ "canceled": true }))
         }
         _ => Err(FfiError::new(
             "unknown_op",

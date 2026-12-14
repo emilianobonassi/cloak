@@ -30,9 +30,57 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
         let chk = invoke("starfish.review_checklist", json!({ "path": "STARFISH" }));
         assert_eq!(chk["ok"], true, "{chk}");
         assert!(has_tacit, "dev-private-funds catalog must expose tacit");
+
+        // Fail closed on LocalOnly / missing Tor
+        let live_blocked = invoke(
+            "starfish.live_status",
+            json!({
+                "securityProfile": "localOnly",
+                "offlineSessionEnforced": false,
+                "torSocksProxy": "socks5h://127.0.0.1:9050",
+                "requestId": "test-live-1"
+            }),
+        );
+        assert_eq!(live_blocked["ok"], false, "{live_blocked}");
+        assert_eq!(live_blocked["error"]["code"], "starfish_offline_blocked");
+
+        let pq_missing_tor = invoke(
+            "starfish.pq_coverage",
+            json!({
+                "securityProfile": "anonCloud",
+                "offlineSessionEnforced": false,
+                "torSocksProxy": null,
+                "account": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                "requestId": "test-pq-1"
+            }),
+        );
+        assert_eq!(pq_missing_tor["ok"], false, "{pq_missing_tor}");
+        assert_eq!(pq_missing_tor["error"]["code"], "starfish_needs_tor");
+
+        let vanity = invoke(
+            "starfish.mine_vanity_batch",
+            json!({
+                "scheme": "tacit_create3",
+                "startNonce": 0,
+                "iterations": 16
+            }),
+        );
+        assert_eq!(vanity["ok"], true, "{vanity}");
+
+        let cancel = invoke("starfish.cancel", json!({ "requestId": "test-live-1" }));
+        assert_eq!(cancel["ok"], true, "{cancel}");
     } else {
-        assert_eq!(reg["ok"], false, "{reg}");
-        assert_eq!(reg["error"]["code"], "unknown_op");
+        for op in [
+            "starfish.registry",
+            "starfish.live_status",
+            "starfish.pq_coverage",
+            "starfish.mine_vanity_batch",
+            "starfish.cancel",
+        ] {
+            let res = invoke(op, json!({}));
+            assert_eq!(res["ok"], false, "{op}: {res}");
+            assert_eq!(res["error"]["code"], "unknown_op", "{op}: {res}");
+        }
         assert!(!has_tacit, "release catalog must never expose tacit");
     }
 }
