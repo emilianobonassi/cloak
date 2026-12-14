@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   FALLBACK_SHIELDED_CHAINS,
   HARDWARE_TX_SIGNING_DISCLOSURE,
@@ -332,4 +334,19 @@ test("Windows/Linux clear-sign approval gate enforces mainnet opt-in, mutation g
     /changed after review/,
   );
   assert.match(HARDWARE_TX_SIGNING_DISCLOSURE, /NOT yet been independently verified on real hardware/);
+});
+
+test("Tier A-6 & Tier B-1: PROD builds hide unsweepable ERC-5564 stealth URI and dev-gated Allowances dead-end", () => {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const winView = readFileSync(resolve(repoRoot, "windows/src/views/ShieldedWalletView.tsx"), "utf8");
+  assert.match(winView, /Promise\.resolve\(\)\.then\(\(\)\s*=>\s*\(import\.meta\.env\.DEV\s*\?\s*shieldedWalletIpc\.stealthAddress\(\)\s*:\s*null\)\)/);
+  assert.match(winView, /import\.meta\.env\.DEV\s*&&\s*stealth\?\.stealthMetaAddressUri\s*\?\s*\["Stealth address"/);
+
+  const macShielded = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWalletView.swift"), "utf8");
+  assert.match(macShielded, /#if CLOAK_SHIELDED_WALLET_DEV \|\| CLOAK_DEV_PRIVATE_FUNDS\n\s*if let stealth = wallet\.stealthAddressInfo \{ responsiveAddressRow\("Stealth address"[\s\S]*?\n\s*#endif/);
+
+  const macWallet = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/WalletView.swift"), "utf8");
+  assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*case allowances\n\s*#endif/);
+  assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*case \.allowances:\n\s*WalletAllowanceView\(wallet: \.shared\)\n\s*#endif/);
+  assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*let allowBtn = Button \{ activeSheet = \.allowances \}[\s\S]*?\n\s*#endif/);
 });
