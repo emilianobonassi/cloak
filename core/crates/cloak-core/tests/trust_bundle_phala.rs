@@ -39,6 +39,7 @@ fn sample_phala_entry() -> TrustReceiptEntry {
         destination: "Phala · deepseek/deepseek-v3.2".into(),
         model_name: "deepseek/deepseek-v3.2".into(),
         near_signature: None,
+        observation_bounds: None,
         outgoing_text_sha256: sha256_hex(b"Explain [ORG 1] enclave proof"),
         phala: Some(sample_phala_summary()),
         prior_turn_count: 0,

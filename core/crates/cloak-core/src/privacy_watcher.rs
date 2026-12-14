@@ -21,7 +21,7 @@ pub struct PrivacyEvidenceSnapshot {
 #[serde(rename_all = "camelCase")]
 pub enum PrivacyWatchOutcome {
     /// Content matched baseline. Does NOT prove upstream non-retention or upgrade trust tier.
-    Unchanged { note: &'static str },
+    Unchanged { note: String },
     /// Change detected — requires human review before retaining or adjusting trust labels.
     ChangeAlert {
         provider_id: String,
@@ -40,7 +40,7 @@ pub fn evaluate_privacy_snapshot(
         && baseline.config_snapshot_hash == current.config_snapshot_hash
     {
         PrivacyWatchOutcome::Unchanged {
-            note: "No page/flag diff detected; unchanged terms do not prove upstream retention behavior or upgrade trust tier.",
+            note: "No page/flag diff detected; unchanged terms do not prove upstream retention behavior or upgrade trust tier.".into(),
         }
     } else {
         PrivacyWatchOutcome::ChangeAlert {

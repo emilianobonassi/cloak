@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 /// Exact redaction policy string written by Mac `CloudReceiptBundle` and Windows.
 pub const REDACTION_POLICY: &str =
-    "Redacted audit metadata only: raw PII originals, secrets, and plaintext prompts are omitted.";
+    "Redacted observation audit metadata only: raw PII originals, secrets, and plaintext prompts are omitted. Signed receipts prove record integrity, not upstream non-retention or absence of disclosure.";
 
 /// Current supported `CloudReceiptBundle.schemaVersion`.
 pub const RECEIPT_SCHEMA_VERSION: i64 = 1;
@@ -150,7 +150,26 @@ pub struct PhalaSummary {
     pub upstream_hosts: Vec<String>,
 }
 
-/// `CloudReceiptBundle.Entry` in exact `.sortedKeys` field order (including optional `phala` and `usage`).
+/// Mac `CloudReceiptBundle.ObservationBounds` in exact ASCII `.sortedKeys` byte order so
+/// canonical SHA-256 digests match Swift `JSONEncoder([.sortedKeys, .withoutEscapingSlashes])` byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationBoundsSummary {
+    pub confined_execution: bool,
+    pub coverage_caveat: String,
+    pub observed_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_reported_model: Option<String>,
+    pub requested_model: String,
+    pub retention_caveat: String,
+    pub scrubbing_detector_version: String,
+    pub scrubbing_limitations_note: String,
+    pub usage_provenance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_execution_scope: Option<String>,
+}
+
+/// `CloudReceiptBundle.Entry` in exact `.sortedKeys` field order (including optional `observationBounds`, `phala`, & `usage`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptEntry {
@@ -160,6 +179,8 @@ pub struct ReceiptEntry {
     pub model_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near_signature: Option<SignatureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_bounds: Option<ObservationBoundsSummary>,
     #[serde(rename = "outgoingTextSHA256")]
     pub outgoing_text_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,7 +473,7 @@ pub fn verify_receipt_bundle_bytes(bytes: &[u8]) -> ReceiptBundleCheck {
     let Ok(bundle) = serde_json::from_slice::<ReceiptBundle>(bytes) else {
         return ReceiptBundleCheck::Unreadable;
     };
-    if bundle.schema_version != RECEIPT_SCHEMA_VERSION {
+    if !(1..=2).contains(&bundle.schema_version) {
         return ReceiptBundleCheck::Unsupported { schema_version: bundle.schema_version };
     }
     match bundle.recompute_digest() {
@@ -544,7 +565,7 @@ mod tests {
     fn sample_entry_with_usage() -> ReceiptEntry {
         ReceiptEntry {
             degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),
-            near_signature: None, outgoing_text_sha256: sha256_hex(b"Summarize [PERSON 1]'s draft"), phala: None, prior_turn_count: 1,
+            near_signature: None, observation_bounds: None, outgoing_text_sha256: sha256_hex(b"Summarize [PERSON 1]'s draft"), phala: None, prior_turn_count: 1,
             provider_name: "Venice AI".into(), receipt_id: ReceiptId::parse("11111111-2222-4333-8444-55555555aaaa").unwrap(),
             replaced_kinds: vec!["PERSON".into()], replacement_count: 1, restored_placeholder_count: 1, rewritten_locally: true,
             sent_at: ReceiptTime::parse("2026-12-06T15:30:00Z").unwrap(), spending_detail: "0.0125 DIEM · Venice account".into(),
@@ -585,6 +606,36 @@ mod tests {
         ] {
             assert!(pretty_text.contains(from) && verify_receipt_bundle_bytes(pretty_text.replace(from, to).as_bytes()) == ReceiptBundleCheck::Altered);
         }
+    }
+    #[test]
+    fn observation_bounds_preserve_sorted_keys_and_detect_tampering() {
+        let mut entry = sample_entry_with_usage();
+        entry.observation_bounds = Some(ObservationBoundsSummary {
+            confined_execution: false,
+            coverage_caveat: "Covers only interfaces routed through Cloak.".into(),
+            observed_interfaces: vec!["cloak-chat".into()],
+            provider_reported_model: None,
+            requested_model: "llama-3.3-70b".into(),
+            retention_caveat: "Client flags do not prove upstream non-retention.".into(),
+            scrubbing_detector_version: "privacy-shield-v2".into(),
+            scrubbing_limitations_note: "No detected secret does not prove zero disclosure.".into(),
+            usage_provenance: "providerReported".into(),
+            verified_execution_scope: None,
+        });
+        let bundle = build_at(vec![entry], "2026-12-14T00:00:00Z");
+        let pretty = bundle.to_mac_pretty_json().unwrap();
+        let text = String::from_utf8(pretty.clone()).unwrap();
+        let keys = [
+            "\"observationBounds\" : {", "\"confinedExecution\"", "\"coverageCaveat\"",
+            "\"observedInterfaces\"", "\"requestedModel\"", "\"retentionCaveat\"",
+            "\"scrubbingDetectorVersion\"", "\"scrubbingLimitationsNote\"", "\"usageProvenance\"",
+            "\"outgoingTextSHA256\"",
+        ];
+        let pos: Vec<usize> = keys.iter().map(|k| text.find(k).unwrap()).collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "observationBounds keys must stay in ASCII .sortedKeys order");
+        assert!(verify_receipt_bundle_bytes(&pretty).is_intact());
+        let tampered = text.replace("\"confinedExecution\" : false", "\"confinedExecution\" : true");
+        assert_eq!(verify_receipt_bundle_bytes(tampered.as_bytes()), ReceiptBundleCheck::Altered);
     }
     #[test]
     fn legacy_mac_v1_bundle_hostile_inputs_catalog_and_minisign_verify() {

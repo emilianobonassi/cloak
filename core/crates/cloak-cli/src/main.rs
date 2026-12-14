@@ -586,18 +586,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> Result<(), String> {
+fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> CliRes {
     let cfg = config_path
         .as_deref()
-        .map(CloakConfig::load_from)
-        .unwrap_or_else(|| Ok(CloakConfig::default()))
+        .map(CloakConfig::load_or_default)
         .unwrap_or_default();
+    let profile = cfg.security_profile();
     let payload = json!({
         "schemaVersion": 1,
         "cliVersion": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "securityProfile": cfg.security_profile,
+        "securityProfile": profile,
         "approvalBindingVersion": cloak_core::APPROVAL_BINDING_SCHEMA_VERSION,
         "doorRoutes": DoorRoute::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
         "supportedCommands": [
@@ -616,23 +616,17 @@ fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> Result<(), 
         },
         "honestyNote": "Capability discovery reports locally supported CLI contracts; runtime network/egress remains gated by active SecurityProfile and owner approvals."
     });
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-        );
-    } else {
+    Ok(emit_json_or(json_out, &payload, |_| {
         println!(
             "cloak {} ({}/{}) · profile={:?} · routes={} · approvalBinding=v{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            cfg.security_profile,
+            profile,
             DoorRoute::ALL.len(),
             cloak_core::APPROVAL_BINDING_SCHEMA_VERSION
         );
-    }
-    Ok(())
+    }))
 }
 
 const OPEN_LIMIT: Duration = Duration::from_secs(30);

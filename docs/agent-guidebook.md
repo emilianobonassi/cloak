@@ -24,7 +24,7 @@
 Every coding agent working on Cloak MUST enforce these exact technical distinctions in code, UI copy, tests, and docs:
 
 1. **FFI Bridge (`core/crates/cloak-ffi/src/handles.rs`):** Describe and treat it as a **JSON C-ABI with synchronized stateful handles** (`Mutex` + `Condvar`), never "lock-free." Respect explicit deadlines, cancellation, and never block the main UI thread on synchronous FFI handle calls.
-2. **Provider Taxonomy (`reference/provider-catalog.v1.json`):** Distinguish **Door routes** (e.g., `19` route definitions including `local`), **cloud provider groups** (e.g., `16` cloud families), **modes**, and **per-platform runnable capabilities**. Never collapse these into one ambiguous number.
+2. **Provider Taxonomy (`reference/provider-catalog.v1.json`):** Distinguish **Door routes** (e.g., `19` route definitions = `1` local + `18` cloud routes), **cloud provider groups** (`17` cloud families in `capability-manifest.v1.json`, grouping `orbio_*` variants), **modes**, and **per-platform runnable capabilities**. Never collapse these into one ambiguous number.
 3. **Property-Matched Failover (Not Coarse "Attested" Tier):** Never auto-failover between providers simply because both display an `Attested` badge. For example, `provider-catalog.v1.json` distinguishes:
    - `near`: `enclaveAfterAttestedE2ee` + local TDX/GPU quote verification + contractual ZDR
    - `orbio_incognito`: `enclaveAfterAttestedE2ee` + local verification + account-linkage & key-custody caveats

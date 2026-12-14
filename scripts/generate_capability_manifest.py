@@ -94,6 +94,9 @@ def build_manifest() -> dict[str, object]:
     mac_ver = str(mac_release["release"])
     tauri_ver = str(tauri_conf["version"])
 
+    # Honesty rule (spec A19): reserve "enforced" strictly for gates wired into active
+    # runtime execution paths. Standalone or partially-wired contract modules MUST stay
+    # "implemented" until runtime callers and live tests verify end-to-end enforcement.
     capabilities = [
         {
             "id": "strict_offline_pauses_updates",
@@ -104,7 +107,7 @@ def build_manifest() -> dict[str, object]:
             "runtimePackDependency": None,
             "defaultState": "enabled_when_offline_session_active",
             "enforcementSite": "app/Sources/RegentsCloak/Updates.swift:profileAllowsClearnetUpdates",
-            "verificationEvidence": ["source_inspection", "scripts/generate_capability_manifest.py"],
+            "verificationEvidence": ["source_inspection", "scripts/test_capability_manifest.py"],
             "statusTier": "enforced" if strict_offline_pauses_updates_beta else "documented",
             "releaseDeltaNote": "0.10.x Stable README documented Strict Offline Session as separate from Sparkle updates; 0.11.0-beta explicitly pauses clearnet update checks while Strict Offline Session is enforced.",
         },
@@ -131,8 +134,8 @@ def build_manifest() -> dict[str, object]:
             "defaultState": "rust_jcs_authoritative",
             "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:PolicyDimensions::canonical_hash",
             "verificationEvidence": ["core/crates/cloak-core/src/jcs.rs", "reference/fixtures/jcs-policy-vectors.v1.json"],
-            "statusTier": "enforced" if (has_jcs_policy_hash and swift_consumes_authoritative) else "implemented",
-            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative authorization hashes; Swift consumes Rust hashes rather than relying on JSONEncoder(.sortedKeys) for authorization.",
+            "statusTier": "implemented" if (has_jcs_policy_hash and swift_consumes_authoritative) else "documented",
+            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative hashes; Swift AuthoritativePolicyHash & throwing localPreviewDigest() boundary is implemented and verified against shared fixtures (pending full live Rust/Swift build slot).",
         },
         {
             "id": "exact_effect_approval_binding_v3",
@@ -141,11 +144,11 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "required_for_consequential_actions",
+            "defaultState": "contract_implemented_pending_full_dispatch_cutover",
             "enforcementSite": "core/crates/cloak-core/src/approval_contract.rs",
-            "verificationEvidence": ["handoff/companion_test.go", "formal/models/PhoneCompanionBrokerAndLock.tla"],
-            "statusTier": "enforced" if approval_v3_exists else "documented",
-            "releaseDeltaNote": "Binds operation, stage (ClaimOrFund vs FinalPublish), destination, canonical digest, max cost, expiry, policyEpoch, postureHash, and approving device; revalidated at execution time.",
+            "verificationEvidence": ["handoff/companion_v3_test.go", "reference/fixtures/jcs-policy-vectors.v1.json"],
+            "statusTier": "implemented" if approval_v3_exists else "documented",
+            "releaseDeltaNote": "Contract implemented across Rust, Swift, Go handoff (decision-bound v3 verifier), iOS, and Android; desktop UI/caller cutover from v1/v2 to v3 execution-time revalidation is queued after compiled verification.",
         },
         {
             "id": "universal_memory_governor",
@@ -154,11 +157,11 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "enabled",
+            "defaultState": "heavy_and_auxiliary_admission_enforced_work_leases_implemented",
             "enforcementSite": "core/crates/cloak-core/src/memory_governor.rs",
             "verificationEvidence": ["core/crates/cloak-core/src/memory_governor.rs#tests"],
-            "statusTier": "enforced" if gov_unified_admission else "implemented",
-            "releaseDeltaNote": "Single admission authority across heavy models, KV growth, auxiliaries, provers, notebooks, VMs, and Work hosts under 5-tier priority.",
+            "statusTier": "implemented" if gov_unified_admission else "documented",
+            "releaseDeltaNote": "Closed auxiliary and heavy reacquire-resize bypasses in MemoryGovernor and implemented 5-tier LeasePriority, single-GPU WorkLeaseKind default, and ModelEvictionOwnershipRegistry; Work-host caller wiring and live compiled tests are queued.",
         },
         {
             "id": "property_matched_route_failover",
@@ -167,11 +170,11 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "opt_in_backup_provider",
+            "defaultState": "contract_implemented_pending_router_wiring",
             "enforcementSite": "core/crates/cloak-core/src/route_eligibility.rs",
-            "verificationEvidence": ["reference/provider-catalog.v1.json"],
-            "statusTier": "enforced" if route_elig_exists else "documented",
-            "releaseDeltaNote": "Filters eligible routes by explicit privacy/encryption/attestation/retention properties before optimizing latency/cost; prevents silent E2EE-to-gateway downgrade (e.g. NEAR -> Phala) and separates pre-accept vs post-accept retries.",
+            "verificationEvidence": ["reference/provider-catalog.v1.json", "core/crates/cloak-core/src/route_eligibility.rs#tests"],
+            "statusTier": "implemented" if route_elig_exists else "documented",
+            "releaseDeltaNote": "Two-stage property-matched eligibility & pre/post-accept retry engine implemented in cloak-core (preventing NEAR E2EE -> Phala gateway downgrade); runtime SmartPrivateRouter/cloak-door wiring is queued.",
         },
         {
             "id": "bounded_observation_receipts_v2",
@@ -180,11 +183,11 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "enabled",
+            "defaultState": "cross_platform_bounds_implemented",
             "enforcementSite": "app/Sources/CloakChat/CloudReceiptBundle.swift",
-            "verificationEvidence": ["core/crates/cloak-core/src/observation_receipt.rs"],
-            "statusTier": "enforced" if obs_receipt_exists else "implemented",
-            "releaseDeltaNote": "Explicitly separates requestedModel, providerReportedModel, verifiedExecutionEvidence (+ scope), usage provenance, scrubbing limitations, and recordingCoverage; never claims proof of upstream non-retention or zero disclosure.",
+            "verificationEvidence": ["core/crates/cloak-core/src/trust_bundle.rs", "core/crates/cloak-core/src/observation_receipt.rs"],
+            "statusTier": "implemented" if obs_receipt_exists else "documented",
+            "releaseDeltaNote": "Added bounded ObservationBounds across Swift CloudReceiptBundle and Rust trust_bundle.rs plus standalone ObservationReceiptV2 / hardware-probe / sanitized-media schemas; awaiting compiled cross-platform verification.",
         },
         {
             "id": "tuf_signed_attestation_pin_updates",
@@ -193,11 +196,11 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "rollback_and_freshness_enforced",
+            "defaultState": "metadata_validator_implemented_pending_crypto_root_wiring",
             "enforcementSite": "core/crates/cloak-core/src/pin_updates.rs",
             "verificationEvidence": ["core/crates/cloak-core/src/pin_updates.rs#tests"],
-            "statusTier": "enforced" if pin_updates_exists else "documented",
-            "releaseDeltaNote": "Version rollback protection, metadata expiry/freshness, root rotation, min verifier version, and append-only accepted measurement log.",
+            "statusTier": "implemented" if pin_updates_exists else "documented",
+            "releaseDeltaNote": "Metadata rollback, expiry/freshness, root-epoch rotation, min verifier version, and append-only measurement log validator implemented; cryptographic threshold signature verification awaits TUF root key provisioning.",
         },
         {
             "id": "local_server_discovery_read_only",

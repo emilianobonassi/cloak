@@ -62,6 +62,14 @@ func TestApprovalBindingV3MatchesSharedJcsVectors(t *testing.T) {
 		if !verifyApprovalBindingV3Signature(pubStr, sig, b, "approved") {
 			t.Fatal("expected valid ApprovalBindingV3 signature to verify")
 		}
+		// Decision-flip replay MUST fail: "approved" signature rejected for "rejected", and bare canon rejected.
+		if verifyApprovalBindingV3Signature(pubStr, sig, b, "rejected") {
+			t.Fatal("expected decision-flip replay to fail closed")
+		}
+		bareSig := "ed25519:" + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, canon))
+		if verifyApprovalBindingV3Signature(pubStr, bareSig, b, "approved") {
+			t.Fatal("expected bare canon signature without decision prefix to fail closed")
+		}
 		tamperedStage := b
 		tamperedStage.Stage = "finalPublish"
 		if verifyApprovalBindingV3Signature(pubStr, sig, tamperedStage, "approved") {

@@ -293,7 +293,10 @@ struct AntseedPostureImmutabilityTests {
         let snapB = PolicySnapshot(policyEpoch: 1, dimensions: dimsB)
         let snapC = PolicySnapshot(policyEpoch: 1, dimensions: dimsC)
         let snapD = PolicySnapshot(policyEpoch: 1, dimensions: dimsD)
-        #expect(snapA.postureHash.hasPrefix("sha256:"))
+        #expect(snapA.postureHash.hasPrefix("preview-sha256:"))
+        #expect(!snapA.isAuthoritativeHash)
+        let authSnap = PolicySnapshot(policyEpoch: 1, postureHash: "sha256:" + String(repeating: "a", count: 64), dimensions: dimsA)
+        #expect(authSnap.isAuthoritativeHash)
         #expect(Set([snapA.postureHash, snapB.postureHash, snapC.postureHash, snapD.postureHash]).count == 4)
 
         // 1. Local teardown (`networkRequirement == .none`) succeeds under LocalOnly and even when appsPaused == true.

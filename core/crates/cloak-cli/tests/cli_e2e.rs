@@ -134,7 +134,7 @@ fn binary_trust_status_and_verify_mac_0613_receipt_bundle_end_to_end() {
 
     let entry = cloak_core::TrustReceiptEntry {
         degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),
-        near_signature: None, outgoing_text_sha256: cloak_core::sha256_hex(b"Draft memo for [PERSON 1]"), phala: None, prior_turn_count: 1,
+        near_signature: None, observation_bounds: None, outgoing_text_sha256: cloak_core::sha256_hex(b"Draft memo for [PERSON 1]"), phala: None, prior_turn_count: 1,
         provider_name: "Venice AI".into(), receipt_id: cloak_core::ReceiptId::parse("11111111-2222-4333-8444-55555555aaaa").unwrap(),
         replaced_kinds: vec!["PERSON".into()], replacement_count: 1, restored_placeholder_count: 1, rewritten_locally: true,
         sent_at: cloak_core::ReceiptTime::parse("2026-12-06T16:00:00Z").unwrap(), spending_detail: "0.0150 DIEM · Venice account".into(),

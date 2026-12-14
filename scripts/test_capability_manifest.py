@@ -25,9 +25,17 @@ class CapabilityManifestTests(unittest.TestCase):
 
     def test_strict_offline_update_gate_is_detected_from_updates_swift(self) -> None:
         manifest = gcm.build_manifest()
-        cap = next(c for c in manifest["capabilities"] if c["id"] == "strict_offline_pauses_updates")
-        self.assertEqual(cap["statusTier"], "enforced")
-        self.assertIn("Updates.swift", cap["enforcementSite"])
+        by_id = {c["id"]: c for c in manifest["capabilities"]}
+        self.assertEqual(by_id["strict_offline_pauses_updates"]["statusTier"], "enforced")
+        self.assertIn("Updates.swift", by_id["strict_offline_pauses_updates"]["enforcementSite"])
+        # Unwired contract modules MUST report "implemented", never overstated "enforced".
+        for cap_id in (
+            "exact_effect_approval_binding_v3",
+            "property_matched_route_failover",
+            "tuf_signed_attestation_pin_updates",
+            "bounded_observation_receipts_v2",
+        ):
+            self.assertEqual(by_id[cap_id]["statusTier"], "implemented", f"{cap_id} must not claim enforced before runtime wiring")
 
     def test_near_orbio_and_phala_preserve_distinct_privacy_properties(self) -> None:
         manifest = gcm.build_manifest()

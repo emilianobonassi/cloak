@@ -422,9 +422,10 @@ func verifyApprovalBindingV3Signature(pubKeyStr, sigStr string, binding approval
 	if err != nil {
 		return false
 	}
-	// Accept either decision-prefixed canonical bytes ("v3|<decision>|<jcs>") or raw canonical JCS bytes.
+	// Strictly require decision-bound payload ("v3|<decision>|<jcs>") — never accept bare `canon`,
+	// which would allow replaying a "rejected" signature as "approved".
 	prefixed := append([]byte("v3|"+strings.ToLower(strings.TrimSpace(decision))+"|"), canon...)
-	return verifyPayloadWithPublicKey(pubKeyStr, sigStr, [][]byte{prefixed, canon})
+	return verifyPayloadWithPublicKey(pubKeyStr, sigStr, [][]byte{prefixed})
 }
 
 func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, decision string) bool {
