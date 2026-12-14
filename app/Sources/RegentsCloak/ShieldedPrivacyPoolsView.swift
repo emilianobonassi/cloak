@@ -170,7 +170,7 @@ enum ShieldedEphemeralVaultFormatter {
         return includePrefix ? "Live: \(core)" : core
     }
 
-    static func sweepOutcome(_ r: EphemeralVaultSweepReply, index: UInt32, step2: Bool) -> (text: String, tone: Tone) {
+    @MainActor static func sweepOutcome(_ r: SweepEphemeralResponse, index: UInt32, step2: Bool) -> (text: String, tone: Tone) {
         let proto = r.isPrivacyPoolsV2 ? "Privacy Pools v2" : (step2 ? "RAILGUN 0zk" : "your shielded 0zk pool")
         let amt = ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)
         if r.isReverted {
@@ -227,7 +227,7 @@ private enum ShieldedPrivacyPoolsFormat {
         return date.formatted(abbreviatedDateStyle)
     }
 
-    static func evaluateReport(
+    @MainActor static func evaluateReport(
         state: PrivacyPoolsLiveState?,
         wallet: ShieldedWallet,
         opened: ShieldedWalletOpened,

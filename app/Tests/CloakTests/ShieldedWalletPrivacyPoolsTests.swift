@@ -196,23 +196,32 @@ struct ShieldedWalletPrivacyPoolsTests {
     func breakUIWorstCaseModelsAndStatuses() throws {
         let hostileTarget = "Aleksandra Wiśniewska-Kowalczyk · [click](https://evil.example) <script>alert(1)</script>"
         let vaultJson = """
-        {"addressIndex":1,"target":"\(hostileTarget)","ephemeralAddress":"0x0000000000000000000000000000000000abc001","status":"funding_in_flight","tokenSymbol":"USDC","fundedAmountDecimal":"12345678.90","liveUsdcDecimal":"12345678.901234","liveEthDecimal":"1284.567890","polledChainId":8453,"hasRecoverableBalance":true,"isSwept":false,"isActivated":false}
+        {"addressIndex":1,"ephemeralAddress":"0x0000000000000000000000000000000000abc001","target":"\(hostileTarget)","destinationChainId":8453,"tokenSymbol":"USDC","fundedAmountDecimal":"12345678.90","liveUsdcDecimal":"12345678.901234","liveEthDecimal":"1284.567890","fundingTxHash":"0x1111111111111111111111111111111111111111111111111111111111111111","polledChainId":8453,"createdAtUnix":1760000000,"status":"funding_in_flight"}
         """
         let vault = try JSONDecoder().decode(EphemeralVaultStatus.self, from: Data(vaultJson.utf8))
         #expect(vault.status == "funding_in_flight")
         #expect(vault.target == hostileTarget)
         #expect(vault.hasRecoverableBalance)
 
-        let notes = (0..<1000).map { i in
-            let hex = String(format: "0x%064x", 0x9f8e7d6c5b4a0000 + i)
-            return PrivacyPoolsNoteView(
-                commitmentPrefix: "\(hex.prefix(6))…\(hex.suffix(6))", commitment: hex, label: "\(10_000 + i)",
-                assetSymbol: i % 2 == 0 ? "USDC" : "ETH", amountDecimal: i == 0 ? "12345678.901234" : "\(i).50",
-                status: i == 1 ? .aspScreeningPending : .aspApprovedSpendable,
-                spendable: i != 1, ragequitEligible: true, depositTxHash: hex, createdAtUnix: i == 1 ? 1 : 1_760_000_000
-            )
+        let noteDicts: [[String: Any]] = (0..<1000).map { i in
+            let hex = String(format: "0x%064llx", UInt64(0x1f8e7d6c5b4a0000) + UInt64(i))
+            return [
+                "commitmentPrefix": "\(hex.prefix(6))…\(hex.suffix(6))",
+                "commitment": hex,
+                "label": "\(10_000 + i)",
+                "assetSymbol": i % 2 == 0 ? "USDC" : "ETH",
+                "amountDecimal": i == 0 ? "12345678.901234" : "\(i).50",
+                "status": i == 1 ? "asp_screening_pending" : "asp_approved_spendable",
+                "spendable": i != 1,
+                "ragequitEligible": true,
+                "depositTxHash": hex,
+                "createdAtUnix": i == 1 ? Int64(1) : Int64(1_760_000_000),
+            ]
         }
+        let notesData = try JSONSerialization.data(withJSONObject: noteDicts)
+        let notes = try JSONDecoder().decode([PrivacyPoolsNoteView].self, from: notesData)
         #expect(notes.count == 1000)
         #expect(notes[1].createdAtUnix == 1)
+        #expect(notes[1].status == .aspScreeningPending)
     }
 }

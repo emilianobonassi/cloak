@@ -649,12 +649,7 @@ impl PrivacyPoolsLiveSession {
             (self.manifest.ragequit_verifier, self.manifest.ragequit_verifier_codehash),
         ];
         for (addr, codehash) in targets {
-            let res = self.call_worker("check_contract_codehash", json!({
-                "rpcUrl": self.rpc_url,
-                "address": addr,
-                "expectedCodehash": codehash,
-                "opId": op_id,
-            })).await?;
+            let res = self.call_worker("check_contract_codehash", codehash_params(&self.rpc_url, addr, codehash, op_id)).await?;
             if res["matches"] != Value::Bool(true) {
                 self.state.verifier_codehash_verified = false;
                 let _ = self.vault_store.save(&self.state);
