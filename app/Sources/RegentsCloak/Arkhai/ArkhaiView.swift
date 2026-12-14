@@ -1,5 +1,6 @@
 import CloakChat
 import CloakControl
+import CloakDoor
 import CloakSupervisor
 import SwiftUI
 
@@ -8,6 +9,7 @@ struct ArkhaiView: View {
     let chatAvailable: Bool
     var isVisible = true
     var supervisor: Supervisor? = nil
+    var door: Door? = nil
     var darkbloomRunning = false
     var antseedRunning = false
     var onExternalURL: ((URL) -> Void)? = nil
@@ -83,42 +85,18 @@ private struct ArkhaiPlanner: View {
     private var resolvedOverride: BreakUIArkhaiOverride? {
         parent.breakUIOverride ?? BreakUIStore.shared.arkhaiOverride
     }
+    private var activeSnapshot: ArkhaiSnapshotDTO? { resolvedOverride?.snapshot ?? store.snapshot }
+    private var activeRoute: ComputeRouteRecommendationDTO? { resolvedOverride?.route ?? store.routeRecommendation }
+    private var activeEphemeralSpec: EphemeralNodeSpecDTO? { resolvedOverride?.ephemeralNodeSpec }
+    private var activeFundingPlan: ShieldedFundingPlanDTO? { resolvedOverride?.shieldedFundingPlan }
+    private var activeBountyMargin: BountyMarginReportDTO? { resolvedOverride?.bountyMargin }
+    #else
+    private var activeSnapshot: ArkhaiSnapshotDTO? { store.snapshot }
+    private var activeRoute: ComputeRouteRecommendationDTO? { store.routeRecommendation }
+    private var activeEphemeralSpec: EphemeralNodeSpecDTO? { nil }
+    private var activeFundingPlan: ShieldedFundingPlanDTO? { nil }
+    private var activeBountyMargin: BountyMarginReportDTO? { nil }
     #endif
-
-    private var activeSnapshot: ArkhaiSnapshotDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let snap = resolvedOverride?.snapshot { return snap }
-        #endif
-        return store.snapshot
-    }
-
-    private var activeRoute: ComputeRouteRecommendationDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let route = resolvedOverride?.route { return route }
-        #endif
-        return store.routeRecommendation
-    }
-
-    private var activeEphemeralSpec: EphemeralNodeSpecDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let spec = resolvedOverride?.ephemeralNodeSpec { return spec }
-        #endif
-        return nil
-    }
-
-    private var activeFundingPlan: ShieldedFundingPlanDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let plan = resolvedOverride?.shieldedFundingPlan { return plan }
-        #endif
-        return nil
-    }
-
-    private var activeBountyMargin: BountyMarginReportDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let margin = resolvedOverride?.bountyMargin { return margin }
-        #endif
-        return nil
-    }
 
     private var storage: ArkhaiDraft.StorageState {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -305,7 +283,12 @@ private struct ArkhaiPlanner: View {
             arkhaiVerbatimNote("Cloak saves requests, quotes, reviews, and the 0o600 Alkahest simulation journal on this Mac. Enter public terms only.", font: .callout)
             arkhaiVerbatimNote("No live Alkahest contract is pinned yet; live writes fail closed. Coding agents access Arkhai through PermissionCenter.", font: .callout)
             if let url = URL(string: "https://arkhai.io"), let openURL = parent.onExternalURL {
-                Button("Open arkhai.io in Browser…") { openURL(url) }.buttonStyle(.cloakPush)
+                Button { openURL(url) } label: {
+                    HStack(spacing: 4) {
+                        Text(verbatim: "Open arkhai.io")
+                        Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
+                    }
+                }.buttonStyle(.cloakPush)
             }
             if isEmpty { arkhaiVerbatimNote("No draft saved in this mode.", font: .callout) }
             TMFlowLayout(spacing: 8) {
@@ -498,7 +481,8 @@ private struct ArkhaiPlanner: View {
             bountyComputeUSD: $bountyComputeUSD,
             onNotice: { postNotice($0, tone: $1) },
             onNavigateSphere: parent.onNavigateSphere,
-            onOpenWorkTab: parent.onOpenWorkTab
+            onOpenWorkTab: parent.onOpenWorkTab,
+            door: parent.door
         )
         Section("Isolated Local Chat review brief") {
             switch value.reviewState(in: rows) {

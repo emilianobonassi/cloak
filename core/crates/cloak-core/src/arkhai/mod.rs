@@ -3,8 +3,7 @@
 pub mod mcp;
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Duration, Utc};
@@ -14,12 +13,12 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::app_platform::{EgressTransport, OwnerOnlyJournal, evaluate_egress_policy};
 use crate::jcs::{MAX_JS_SAFE_INTEGER, sha256_prefixed_jcs};
 use crate::models::detect_system_memory_gib;
 use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 use crate::spend_guard::parse_usd_to_micro;
-use crate::storage;
 use crate::taskmarket::{scan_brief_for_prompt_injection, scan_for_disclosure};
 use crate::vault::is_valid_evm_address;
 
@@ -129,27 +128,20 @@ pub fn evaluate_arkhai_network_posture(
     offline_session_enforced: bool,
     has_tor_socket: bool,
 ) -> ArkhaiNetworkPosture {
-    let (allowed, via_tor, summary, reason) = if offline_session_enforced {
-        (false, false, "Offline Session · Local simulation", Some("Offline Session blocks Arkhai egress."))
+    let policy = evaluate_egress_policy(security_profile, offline_session_enforced, false, has_tor_socket, EgressTransport::HttpsTorCapable);
+    let summary = if offline_session_enforced {
+        "Offline Session · Local simulation"
     } else {
         match security_profile {
-            SecurityProfile::LocalOnly => (false, false, "Local-only · Zero outbound", Some("Local-only Mode blocks outbound egress. Local simulation stays available.")),
-            SecurityProfile::AnonCloud => (
-                has_tor_socket, true,
-                if has_tor_socket { "Anon Cloud · Tor-routed" } else { "Anon Cloud · Waiting for Tor" },
-                (!has_tor_socket).then_some("Anon Cloud requires Tor — clearnet blocked."),
-            ),
-            SecurityProfile::PrivateCloud => (
-                true, has_tor_socket,
-                if has_tor_socket { "Private Cloud · Tor-assisted" } else { "Private Cloud · Policy-gated" },
-                None,
-            ),
+            SecurityProfile::LocalOnly => "Local-only · Zero outbound",
+            SecurityProfile::AnonCloud if has_tor_socket => "Anon Cloud · Tor-routed",
+            SecurityProfile::AnonCloud => "Anon Cloud · Waiting for Tor",
+            SecurityProfile::PrivateCloud if has_tor_socket => "Private Cloud · Tor-assisted",
+            SecurityProfile::PrivateCloud => "Private Cloud · Policy-gated",
         }
     };
-    ArkhaiNetworkPosture {
-        security_profile, offline_session_enforced, allowed, via_tor,
-        summary: summary.into(), block_reason: reason.map(str::to_string),
-    }
+    let via_tor = !offline_session_enforced && (security_profile == SecurityProfile::AnonCloud || has_tor_socket || policy.use_tor);
+    ArkhaiNetworkPosture { security_profile, offline_session_enforced, allowed: policy.allowed, via_tor, summary: summary.into(), block_reason: policy.reason }
 }
 
 pub fn u128_to_be32(value: u128) -> [u8; 32] {
@@ -452,8 +444,9 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     } else {
         vm_blk.clone()
     };
+    let host_label = if cfg!(target_os = "macos") { "Mac" } else { "device" };
     let rails = [
-        (ComputeRailKind::LocalAppleSilicon, format!("This Mac ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), None),
+        (ComputeRailKind::LocalAppleSilicon, format!("This {host_label} ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), None),
         (ComputeRailKind::ArkhaiScm, format!("Arkhai SCM ({gpus} × {})", gpu.as_str()), ark_ok, ark_est, if posture.via_tor { "Dedicated VM · Tor" } else { "Dedicated VM" }, format!("Est. {} for {hrs} h + HW check.", format_usd_cents(ark_est)), ark_blk),
         (ComputeRailKind::PrivateCloudInference, "Private Cloud Inference".into(), cld_ok, cld_est, if posture.via_tor { "ZDR/TEE · Tor" } else { "ZDR/TEE API" }, format!("Token-metered (est. {}).", format_usd_cents(cld_est)), vm_blk),
         (ComputeRailKind::AntseedSwarm, "Antseed P2P Swarm".into(), swm_ok, swm_est, "Peer inference · Private Cloud", format!("Peer burst (est. {}).", format_usd_cents(swm_est)), swm_blk),
@@ -464,7 +457,7 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     })
     .collect();
     let (headline, rationale) = match rec {
-        ComputeRailKind::LocalAppleSilicon => (format!("Run locally on this {ram} GB Mac ($0)"), posture.block_reason.clone().unwrap_or_else(|| format!("{} GB fits local RAM at $0.", req.required_vram_gb))),
+        ComputeRailKind::LocalAppleSilicon => (format!("Run locally on this {ram} GB {host_label} ($0)"), posture.block_reason.clone().unwrap_or_else(|| format!("{} GB fits local RAM at $0.", req.required_vram_gb))),
         ComputeRailKind::ArkhaiScm => (format!("Burst to Arkhai SCM ({gpus} × {} · est. {})", gpu.as_str(), format_usd_cents(ark_est)), "Dedicated VRAM or private weights; Alkahest caps exposure with a reclaim deadline.".into()),
         ComputeRailKind::PrivateCloudInference => (format!("Route to Private Cloud (est. {})", format_usd_cents(cld_est)), "Fits ZDR cloud inference without VM provisioning.".into()),
         ComputeRailKind::AntseedSwarm => (format!("Route to Antseed Swarm (est. {})", format_usd_cents(swm_est)), "Public burst fits decentralized swarm pricing.".into()),
@@ -687,7 +680,14 @@ fn parse_smi(raw: &str) -> (String, u32, u32, Option<bool>, Option<u32>, Option<
             let num = || l.chars().filter(|x| x.is_ascii_digit()).collect::<String>().parse::<u32>().ok();
             if let Some(v) = l.strip_suffix("mib").and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v.div_ceil(1024)); }
             else if let Some(v) = l.strip_suffix("gib").or_else(|| l.strip_suffix("gb")).and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v); }
-            else if l.contains("ecc") { ecc = Some(l.contains("on") || l.contains("enabled") || l.contains("true")); }
+            else if l.contains("ecc") || l == "enabled" || l == "disabled" {
+                let on = l == "enabled" || (l.contains("ecc") && (l.contains("on") || l.contains("enabled") || l.contains("true")));
+                if !on {
+                    ecc = Some(false);
+                } else if ecc.is_none() {
+                    ecc = Some(true);
+                }
+            }
             else if l.contains("nvlink") { nvl = num().or(nvl); }
             else if l.contains("tflops") { tf = num().or(tf); }
         }
@@ -784,36 +784,52 @@ pub fn check_bounty_compute_margin(_bounty_id: &str, payout: u64, cost: u64) -> 
 }
 
 pub struct ArkhaiJournal {
-    path: PathBuf,
+    journal: OwnerOnlyJournal<JournalState>,
 }
 
 impl ArkhaiJournal {
     pub fn open(data_dir: &Path) -> Result<Self, ArkhaiError> {
-        storage::make_owner_only_dir(data_dir)?;
-        Ok(Self { path: data_dir.join(JOURNAL_FILE) })
+        Ok(Self {
+            journal: OwnerOnlyJournal::with_max_bytes(
+                data_dir.join(JOURNAL_FILE),
+                MAX_JOURNAL_BYTES,
+            ),
+        })
     }
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn path(&self) -> &Path { self.journal.path() }
 
-    fn load(&self) -> Result<JournalState, ArkhaiError> {
-        let meta = match fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JournalState::default()),
-            Err(e) => return Err(ArkhaiError::Io(e)),
-        };
-        ensure(!meta.file_type().is_symlink(), "invalid_input", "refusing symlinked Arkhai journal")?;
-        ensure(meta.len() <= MAX_JOURNAL_BYTES, "invalid_input", "Arkhai journal exceeds 4 MiB limit")?;
-        serde_json::from_slice(&fs::read(&self.path)?)
-            .map_err(|e| ArkhaiError::coded("serialization_error", format!("corrupt journal: {e}")))
+    fn map_io(e: std::io::Error) -> ArkhaiError {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return ArkhaiError::coded("invalid_input", format!("refusing symlinked Arkhai journal: {e}"));
+        }
+        let msg = e.to_string();
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
+                ArkhaiError::coded("invalid_input", msg)
+            }
+            std::io::ErrorKind::InvalidData if msg.contains("cap") => {
+                ArkhaiError::coded("invalid_input", msg)
+            }
+            std::io::ErrorKind::InvalidData => {
+                ArkhaiError::coded("serialization_error", format!("corrupt journal: {msg}"))
+            }
+            _ => ArkhaiError::Io(e),
+        }
     }
 
     fn mutate<T>(&self, f: impl FnOnce(&mut JournalState) -> Result<T, ArkhaiError>) -> Result<T, ArkhaiError> {
-        storage::with_file_lock(&self.path, || {
-            let mut st = self.load()?;
-            let out = f(&mut st)?;
-            let bytes = serde_json::to_vec_pretty(&st).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
-            storage::write_owner_only_atomically(&self.path, &bytes)?;
-            Ok(out)
-        })
+        let mut domain_err: Option<ArkhaiError> = None;
+        match self.journal.mutate(|st| match f(st) {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                domain_err = Some(e);
+                Err(std::io::Error::other("arkhai_domain_err"))
+            }
+        }) {
+            Ok(out) => Ok(out),
+            Err(io_err) => Err(domain_err.unwrap_or_else(|| Self::map_io(io_err))),
+        }
     }
 
     fn deal_mut<'a>(s: &'a mut JournalState, id: &str) -> Result<&'a mut AlkahestDeal, ArkhaiError> {
@@ -851,15 +867,7 @@ impl ArkhaiJournal {
     }
 
     pub fn snapshot(&self, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
-        let s = storage::with_file_lock(&self.path, || {
-            let mut st = self.load()?;
-            if Self::reconcile_st(&mut st, now) > 0 {
-                let bytes = serde_json::to_vec_pretty(&st)
-                    .map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
-                storage::write_owner_only_atomically(&self.path, &bytes)?;
-            }
-            Ok::<_, ArkhaiError>(st)
-        })?;
+        let (s, _) = self.journal.read_or_reconcile(|st| Self::reconcile_st(st, now) > 0).map_err(Self::map_io)?;
         let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
         Ok(ArkhaiSnapshot {
             evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
@@ -974,7 +982,7 @@ impl ArkhaiJournal {
     }
 
     pub fn get_deal(&self, deal_id: &str) -> Result<AlkahestDeal, ArkhaiError> {
-        let s = storage::with_file_lock(&self.path, || self.load())?;
+        let s = self.journal.load_read_only().map_err(Self::map_io)?;
         s.deals.into_iter().find(|d| d.deal_id == deal_id).ok_or_else(|| ArkhaiError::coded("not_found", deal_id))
     }
 
@@ -984,5 +992,72 @@ impl ArkhaiJournal {
             s.proposals.clear();
             Ok(())
         })
+    }
+}
+
+/// Shared cross-platform JSON action dispatcher used by macOS (`cloak-ffi`) and Windows/Linux (`src-tauri`).
+pub fn dispatch_arkhai_action(
+    data_dir: &Path, action: &str, params: Value,
+    security_profile: SecurityProfile, offline_session_enforced: bool, has_tor_socket: bool, now: DateTime<Utc>,
+) -> Result<Value, ArkhaiError> {
+    fn to_val<T: Serialize>(v: T) -> Result<Value, ArkhaiError> {
+        serde_json::to_value(v).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))
+    }
+    let opt = |k: &str| params.get(k).and_then(Value::as_str);
+    let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("{k} is required")));
+    let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let u = |k: &str| params.get(k).and_then(Value::as_u64);
+    let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
+    let j = || ArkhaiJournal::open(data_dir);
+    match action.strip_prefix("arkhai.").unwrap_or(action) {
+        "snapshot" => to_val(j()?.snapshot(posture, now)?),
+        "extract_quotes" => {
+            let gpu = opt("defaultGpu").and_then(ArkhaiGpu::parse_case_insensitive).unwrap_or(ArkhaiGpu::H200);
+            let terms: Vec<String> = params.get("privateTerms").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            to_val(extract_and_scrub_quotes(req("rawInput")?, gpu, u("defaultCount").unwrap_or(1).clamp(1, 999) as u32, u("defaultHours").unwrap_or(4).clamp(1, 9_999) as u32, now, &terms, &[])?)
+        }
+        "route_intent" => to_val(route_compute_intent(&ComputeIntentRequest {
+            workload_label: opt("workloadLabel").unwrap_or("Compute burst").into(),
+            required_vram_gb: u("requiredVramGb").unwrap_or(80).clamp(1, 2_048) as u32,
+            hours: u("hours").unwrap_or(4).clamp(1, 9_999) as u32,
+            max_budget_cents: u("maxBudgetCents").unwrap_or(0),
+            prefer_private_weights: b("preferPrivateWeights"),
+            needs_dedicated_vm: b("needsDedicatedVm"),
+            host_ram_gb_override: u("hostRamGb"),
+            security_profile, offline_session_enforced, has_tor_socket,
+        })),
+        "create_deal" => to_val(j()?.create_deal(serde_json::from_value(params).map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid parameters: {e}")))?, now)?),
+        "approve_step_a" => to_val(j()?.approve_step_a(req("dealId")?, req("expectedDigestA")?, now)?),
+        "approve_step_b" => to_val(j()?.approve_step_b(req("dealId")?, req("expectedDigestB")?, b("ownerAuthVerified"), b("liveBroadcast"), now)?),
+        "verify_hardware" => {
+            let id = req("dealId")?.to_string();
+            let probe: HardwareProbeInput = serde_json::from_value(params).map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid parameters: {e}")))?;
+            to_val(j()?.record_hardware_probe(&id, &probe, now)?)
+        }
+        "settle_or_reclaim" => to_val(j()?.settle_or_reclaim(req("dealId")?, req("action")?, now)?),
+        "resolve_proposal" => {
+            let (proposal, deal) = j()?.resolve_proposal(req("proposalId")?, b("approve"), now)?;
+            Ok(json!({ "proposal": proposal, "deal": deal }))
+        }
+        "reconcile" => Ok(json!({ "transitioned": j()?.reconcile(now)? })),
+        "clear_journal" => {
+            j()?.clear_journal()?;
+            Ok(json!({ "cleared": true }))
+        }
+        "ephemeral_node_spec" => to_val(build_ephemeral_node_spec(&j()?.get_deal(req("dealId")?)?, opt("modelId").unwrap_or("Qwen/Qwen3-32B-FP8"), opt("engine").unwrap_or("vllm"), &posture)),
+        "shielded_funding_plan" => to_val(build_shielded_funding_plan(&j()?.get_deal(req("dealId")?)?)?),
+        "check_bounty_margin" => to_val(check_bounty_compute_margin(
+            opt("bountyId").unwrap_or("bounty"),
+            u("bountyPayoutCents").ok_or_else(|| ArkhaiError::coded("invalid_input", "bountyPayoutCents is required"))?,
+            u("computeCostCents").ok_or_else(|| ArkhaiError::coded("invalid_input", "computeCostCents is required"))?,
+        )?),
+        "verify_contract" => to_val(verify_arkhai_contract(
+            u("chainId").ok_or_else(|| ArkhaiError::coded("invalid_input", "chainId is required"))?,
+            req("address")?,
+            b("requireWrite"),
+        )?),
+        "mcp_tools" => Ok(json!({ "tools": arkhai_mcp_tool_definitions() })),
+        _ => Err(ArkhaiError::coded("unknown_op", format!("unsupported arkhai op: {action}"))),
     }
 }

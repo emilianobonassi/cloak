@@ -448,3 +448,119 @@ fn hardware_truth_handles_real_h200_h100_mib_and_journal_guards() {
         assert_eq!(sym_j.snapshot(posture, now).unwrap_err().code(), "invalid_input");
     }
 }
+
+#[test]
+fn hardware_truth_bare_nvidia_smi_ecc_monotonic_zero_lock_snapshot_and_shared_dispatcher() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+
+    // Real `nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader` outputs bare Enabled/Disabled.
+    let real_pass = cloak_core::evaluate_hardware_probe(
+        ArkhaiGpu::H200,
+        2,
+        &HardwareProbeInput {
+            raw_text: Some(
+                "NVIDIA H200 SXM, 143771 MiB, Enabled\nNVIDIA H200 SXM, 143771 MiB, Enabled".into(),
+            ),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(real_pass.passed);
+    assert_eq!(real_pass.ecc_enabled, Some(true));
+    assert_eq!(real_pass.delivered_count, 2);
+
+    // Multi-GPU mixed ECC (Enabled on GPU 0, Disabled on GPU 1) MUST fail closed monotonically.
+    let mixed_ecc = cloak_core::evaluate_hardware_probe(
+        ArkhaiGpu::H200,
+        2,
+        &HardwareProbeInput {
+            raw_text: Some(
+                "NVIDIA H200 SXM, 143771 MiB, Enabled\nNVIDIA H200 SXM, 143771 MiB, Disabled".into(),
+            ),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(!mixed_ecc.passed);
+    assert_eq!(mixed_ecc.ecc_enabled, Some(false));
+
+    // Clean read-only snapshot MUST leave zero files (including zero `.lock` files) in an empty directory.
+    let clean_dir = tempdir().unwrap();
+    let clean_j = ArkhaiJournal::open(clean_dir.path()).unwrap();
+    let posture = evaluate_arkhai_network_posture(SecurityProfile::LocalOnly, false, false);
+    assert!(clean_j.snapshot(posture, now).unwrap().deals.is_empty());
+    assert_eq!(std::fs::read_dir(clean_dir.path()).unwrap().count(), 0);
+
+    // Shared `dispatch_arkhai_action` round-trip (macOS FFI + Windows/Linux Tauri).
+    let dir = tempdir().unwrap();
+    let deal = cloak_core::dispatch_arkhai_action(
+        dir.path(),
+        "arkhai.create_deal",
+        serde_json::json!({
+            "reference": "rack-dispatch-01",
+            "gpu": "H200",
+            "gpuCount": 1,
+            "hours": 2,
+            "hourlyVmCents": 350,
+            "feesCents": 50,
+            "liveBroadcast": false
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    )
+    .unwrap();
+    let deal_id = deal["dealId"].as_str().unwrap();
+    let digest_a = deal["approvalDigestA"].as_str().unwrap();
+    let digest_b = deal["approvalDigestB"].as_str().unwrap();
+
+    cloak_core::dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_a",
+        serde_json::json!({ "dealId": deal_id, "expectedDigestA": digest_a }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    )
+    .unwrap();
+
+    assert!(
+        cloak_core::dispatch_arkhai_action(
+            dir.path(),
+            "approve_step_b",
+            serde_json::json!({ "dealId": deal_id, "expectedDigestB": digest_b, "ownerAuthVerified": false }),
+            SecurityProfile::PrivateCloud,
+            false,
+            false,
+            now,
+        )
+        .is_err()
+    );
+
+    let locked = cloak_core::dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        serde_json::json!({ "dealId": deal_id, "expectedDigestB": digest_b, "ownerAuthVerified": true, "liveBroadcast": false }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    )
+    .unwrap();
+    assert_eq!(locked["stage"], serde_json::json!("escrowLocked"));
+
+    let verified = cloak_core::dispatch_arkhai_action(
+        dir.path(),
+        "verify_hardware",
+        serde_json::json!({ "dealId": deal_id, "rawText": "NVIDIA H200, 143771 MiB, Enabled" }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    )
+    .unwrap();
+    assert_eq!(verified["stage"], serde_json::json!("fulfilled"));
+    assert_eq!(verified["hardwareReport"]["passed"], serde_json::json!(true));
+}
