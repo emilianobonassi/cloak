@@ -253,7 +253,7 @@ struct AntseedPostureImmutabilityTests {
         #expect(AntseedCapabilityProvider.isForbiddenPostureMutation("cloak.modify_security_posture"))
 
         let release = descriptors.first { $0.opId == "antseed.release_reservation" }
-        #expect(release?.networkRequirement == .none)
+        #expect(release?.networkRequirement == NetworkRequirement.none)
         let propose = descriptors.first { $0.opId == "antseed.propose_action" }
         #expect(propose?.ownerAuthRequired == true)
         #expect(propose?.riskTier == .tier3CustodyOrIrreversible)
@@ -282,7 +282,7 @@ struct AntseedPostureImmutabilityTests {
         let releaseGrant = AgentGrant(principalId: principal.principalId, scopes: [.reserveDevice])
 
         // 0. PolicySnapshot default hash binds all 17 dimensions (distinct dimensions never collide).
-        var dimsA = PolicyDimensions(securityProfile: "privateCloud", requireTorForWork: false)
+        let dimsA = PolicyDimensions(securityProfile: "privateCloud", requireTorForWork: false)
         var dimsB = dimsA
         dimsB.appsPaused = true
         var dimsC = dimsA
