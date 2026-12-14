@@ -50,7 +50,7 @@ final class AppSettings {
         case paneDensity, sidebarBehavior, hiddenSpheres, pinnedSphereApps
         case notifySecurityAlerts, notifyModelDownloads, notifyChatReplies, notifyWorkUpdates, notifySound
         case remoteHosts, remoteSSHAgent
-        case primeTor, primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution
+        case primeTor, primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution, malibuAttribution
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
         case lastIMDSection
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
@@ -182,7 +182,7 @@ final class AppSettings {
         case .venice: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Venice")
         case .surplus: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Surplus")
         case .tempo: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Boundless")
-        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
+        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
             profile.allowsTokenInference ? nil : profile.refusalMessage(for: route.providerName)
         }
     }
@@ -209,6 +209,13 @@ final class AppSettings {
     var openrouterRequireZDR: Bool { get { bool(\.openrouterRequireZDR, .openrouterRequireZDR) } set { write(\.openrouterRequireZDR, .openrouterRequireZDR, newValue) } }
     var openrouterAllowedHosts: [String] { get { access(keyPath: \.openrouterAllowedHosts); return defaults.stringArray(forKey: Key.openrouterAllowedHosts.rawValue) ?? [] } set { write(\.openrouterAllowedHosts, .openrouterAllowedHosts, newValue) } }
     var openrouterAttribution: Bool { get { bool(\.openrouterAttribution, .openrouterAttribution) } set { write(\.openrouterAttribution, .openrouterAttribution, newValue) } }
+    var malibuAttribution: Bool {
+        get { read(\.malibuAttribution, Self.malibuAttribution(in:)) }
+        set { write(\.malibuAttribution, .malibuAttribution, securityProfile.allowsTokenInference ? newValue : false) }
+    }
+    nonisolated static func malibuAttribution(in defaults: UserDefaults) -> Bool {
+        effectiveSecurityProfile(in: defaults).allowsTokenInference && defaults.bool(forKey: Key.malibuAttribution.rawValue)
+    }
     var engyRequireZDR: Bool { get { bool(\.engyRequireZDR, .engyRequireZDR, default: true) } set { write(\.engyRequireZDR, .engyRequireZDR, newValue) } }
     var engyAllowedRegions: [String] { get { access(keyPath: \.engyAllowedRegions); return defaults.stringArray(forKey: Key.engyAllowedRegions.rawValue) ?? [] } set { write(\.engyAllowedRegions, .engyAllowedRegions, newValue) } }
     var engyRequestTOPLOC: Bool { get { bool(\.engyRequestTOPLOC, .engyRequestTOPLOC) } set { write(\.engyRequestTOPLOC, .engyRequestTOPLOC, newValue) } }
@@ -691,7 +698,7 @@ final class AppSettings {
             case .notifySecurityAlerts: reset(key, \.notifySecurityAlerts); case .notifyModelDownloads: reset(key, \.notifyModelDownloads); case .notifyChatReplies: reset(key, \.notifyChatReplies); case .notifyWorkUpdates: reset(key, \.notifyWorkUpdates); case .notifySound: reset(key, \.notifySound)
             case .remoteHosts: reset(key, \.remoteHosts); case .remoteSSHAgent: reset(key, \.remoteSSHAgent)
             case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
-            case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution)
+            case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution); case .malibuAttribution: reset(key, \.malibuAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
             case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
             case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .lastIMDSection, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
@@ -719,7 +726,7 @@ enum DoorPayment: String, CaseIterable, Identifiable, Sendable {
 enum PayProvider: String, CaseIterable, Identifiable, Sendable {
     case venice, surplus, boundless, phala
     case orbioIncognito, orbioGateway, openGradientPrivate, openGradientVerified
-    case primeInference, openRouter, engy, deepInfra, akashMl, chutes, pearl
+    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, pearl
     var id: Self { self }
     var isCompat: Bool { ![.venice, .surplus, .boundless, .phala].contains(self) }
     var usesOrbioTor: Bool { self == .orbioIncognito || self == .orbioGateway }
@@ -741,6 +748,7 @@ enum PayProvider: String, CaseIterable, Identifiable, Sendable {
         case .engy: (.engy, .engy, .engy, "meta-llama/Llama-3.3-70B-Instruct", "Engy", "Engy", "ZDR & TOPLOC toggles · API key")
         case .deepInfra: (.deepInfra, .deepInfra, .deepinfra, "deepseek-ai/DeepSeek-V3", "DeepInfra", "DeepInfra", "Direct OpenAI host · API key")
         case .akashMl: (.akashMl, .akashMl, .akashml, "Meta-Llama-3-3-70B-Instruct", "AkashML", "AkashML", "Direct AkashML host · API key")
+        case .malibu: (.malibu, .malibu, .malibu, "glm-5.3-flash-uncensored", "Malibu", "Malibu", "1M free tokens/day · API key")
         case .chutes: (.chutes, .chutes, .chutes, "deepseek-ai/DeepSeek-V3-0324", "Chutes", "Chutes", "HTTPS serving · API key")
         case .pearl: (.pearl, .pearl, .pearl, "", "Pearl Inference", "Pearl", "Prepaid USD · Dynamic /models")
         }

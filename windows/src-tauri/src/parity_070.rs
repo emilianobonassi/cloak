@@ -137,6 +137,7 @@ impl Parity070State {
             DoorRoute::Engy => ("Engy (SN53) account credits", Some(if cfg.engy_require_zdr { "ZDR required (fail-closed 503)" } else { "Standard Engy worker pool" }.into()), false),
             DoorRoute::DeepInfra => ("DeepInfra direct account", Some("Direct serving host (no gateway)".into()), false),
             DoorRoute::AkashMl => ("AkashML direct account", Some("Transient with up to 30-day error-log exception".into()), false),
+            DoorRoute::Malibu => ("Malibu API key (1M free tokens/day)", Some("Apple Silicon pool; hosts see plaintext, no compute integrity proofs".into()), false),
             DoorRoute::Chutes => ("Chutes (SN64) account", Some(cloak_door::CHUTES_STANDARD_HTTPS_WARNING.into()), false),
             DoorRoute::OrbioIncognito => ("Orbio account (Incognito)", Some("Attested E2EE private text · local spend cap".into()), false),
             DoorRoute::OrbioGateway => ("Orbio account (Standard Cloud)", Some("Standard cloud gateway · plaintext visible to gateway & host".into()), false),

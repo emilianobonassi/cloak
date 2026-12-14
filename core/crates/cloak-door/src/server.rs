@@ -518,7 +518,7 @@ fn unavailable_code(route: DoorRoute) -> &'static str {
         DoorRoute::Surplus => "surplus_unavailable", DoorRoute::Zkapi => "zkapi_unavailable",
         DoorRoute::PrimeInference => "prime_unavailable", DoorRoute::OpenRouter => "openrouter_unavailable",
         DoorRoute::Engy => "engy_unavailable", DoorRoute::DeepInfra => "deepinfra_unavailable",
-        DoorRoute::AkashMl => "akashml_unavailable", DoorRoute::Chutes => "chutes_unavailable",
+        DoorRoute::AkashMl => "akashml_unavailable", DoorRoute::Malibu => "malibu_unavailable", DoorRoute::Chutes => "chutes_unavailable",
         DoorRoute::OrbioIncognito => "orbio_incognito_unavailable", DoorRoute::OrbioGateway => "orbio_gateway_unavailable",
         DoorRoute::OpenGradientPrivate => "opengradient_private_unavailable",
         DoorRoute::OpenGradientVerified => "opengradient_verified_unavailable", DoorRoute::Phala => "phala_unavailable",
@@ -574,7 +574,7 @@ fn effective_model(route: DoorRoute, ordered: &[String], forced: Option<&str>, a
         DoorRoute::Venice => pick.ok_or_else(|| miss("venice_unavailable", "Venice lists no private models right now.")),
         DoorRoute::Surplus => pick.ok_or_else(|| miss("surplus_unavailable", "Surplus Intelligence lists no models right now.")),
         DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy
-        | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes
+        | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes
         | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
         | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala => {
             pick.ok_or_else(|| miss(unavailable_code(route), &format!("{} lists no models right now.", route.provider_name())))
@@ -1408,6 +1408,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 (DoorRoute::Engy, _) => (SpendFundingKind::AccountCredit, None, "engy", "Engy credits"),
                 (DoorRoute::DeepInfra, _) => (SpendFundingKind::AccountCredit, None, "deepinfra", "DeepInfra credits"),
                 (DoorRoute::AkashMl, _) => (SpendFundingKind::AccountCredit, None, "akashml", "AkashML credits"),
+                (DoorRoute::Malibu, _) => (SpendFundingKind::AccountCredit, None, "malibu", "Malibu quota"),
                 (DoorRoute::Chutes, _) => (SpendFundingKind::AccountCredit, None, "chutes", "Chutes credits"),
                 (DoorRoute::OrbioIncognito, _) => (SpendFundingKind::AccountCredit, None, "orbio_incognito", "Orbio USD"),
                 (DoorRoute::OrbioGateway, _) => (SpendFundingKind::AccountCredit, None, "orbio_gateway", "Orbio USD"),
@@ -1486,7 +1487,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     if route == DoorRoute::OrbioIncognito && streaming {
         return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
     }
-    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
+    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         let mut rx = match state.upstream.complete_stream(route, outbound_bytes, &identity, map).await {

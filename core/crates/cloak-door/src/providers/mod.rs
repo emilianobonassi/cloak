@@ -4,6 +4,7 @@ pub mod akashml;
 pub mod chutes;
 pub mod deepinfra;
 pub mod engy;
+pub mod malibu;
 pub mod opengradient;
 pub mod openrouter;
 pub mod orbio;
@@ -27,6 +28,7 @@ pub use chutes::{
 };
 pub use deepinfra::{DEEPINFRA_API_BASE, DeepInfraHooks};
 pub use engy::{ENGY_API_BASE, EngyHooks, TOPLOC_UNVERIFIED_NOTE, extract_toploc_evidence};
+pub use malibu::{MALIBU_API_BASE, MALIBU_DEFAULT_MODEL, MalibuHooks};
 pub use opengradient::{
     map_opengradient_error, opengradient_models_openai_json, shared_opengradient_service,
     shared_opengradient_service_existing_tor,
@@ -46,6 +48,7 @@ enum CompatProviderHooks {
     Engy(EngyHooks),
     DeepInfra(DeepInfraHooks),
     AkashMl(AkashMlHooks),
+    Malibu(MalibuHooks),
     Chutes(ChutesStandardHttpsHooks),
     OrbioGateway(OrbioGatewayHooks),
     Pearl(PearlHooks),
@@ -59,6 +62,11 @@ impl CompatProviderHooks {
             DoorRoute::Engy => Self::Engy(EngyHooks { require_zdr: s.engy_require_zdr, allowed_regions: s.engy_allowed_regions.clone(), request_toploc: s.engy_request_toploc }),
             DoorRoute::DeepInfra => Self::DeepInfra(DeepInfraHooks),
             DoorRoute::AkashMl => Self::AkashMl(AkashMlHooks),
+            DoorRoute::Malibu => Self::Malibu(MalibuHooks {
+                attribution_opt_in: s.malibu_attribution,
+                security_profile: s.security_profile,
+                conversation_id: None,
+            }),
             DoorRoute::Chutes => {
                 if for_inference && s.chutes_e2ee_enabled {
                     return Err(DoorFailure::new(
@@ -81,7 +89,7 @@ macro_rules! delegate_compat_hooks {
         match $self {
             Self::Prime(h) => h.$method($($arg),*), Self::OpenRouter(h) => h.$method($($arg),*),
             Self::Engy(h) => h.$method($($arg),*), Self::DeepInfra(h) => h.$method($($arg),*),
-            Self::AkashMl(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
+            Self::AkashMl(h) => h.$method($($arg),*), Self::Malibu(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
             Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
         }
     };

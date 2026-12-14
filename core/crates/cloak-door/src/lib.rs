@@ -32,6 +32,7 @@ pub use providers::{
     CHUTES_WINDOWS_UNSUPPORTED_NOTE, ChutesAttestationBundle, ChutesAttestationPolicy,
     ChutesAttestedE2eeSession, ChutesE2eeError, ChutesStandardHttpsHooks, DEEPINFRA_API_BASE,
     DeepInfraHooks, ENGY_API_BASE, EncryptedE2eeChunk, EncryptedE2eeRequest, EngyHooks,
+    MALIBU_API_BASE, MALIBU_DEFAULT_MODEL, MalibuHooks,
     OPENROUTER_API_BASE, OPENROUTER_AUTH_URL, OpenRouterHooks, OpenRouterPkceSession,
     OpenRouterZdrStatus, PearlHooks, PreparedCompatRequest, PrimeHooks, TOPLOC_UNVERIFIED_NOTE,
     compat_complete, compat_list_models, compat_postprocess, compat_postprocess_with_evidence,

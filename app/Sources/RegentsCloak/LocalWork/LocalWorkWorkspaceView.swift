@@ -65,6 +65,8 @@ struct LocalWorkWorkspaceView: View {
         guard let seed = activeAntseed else { return false }
         return seed.servingActive || seed.colony.active
     }
+    private var activeMalibu: MalibuStore? { AppDelegate.current?.madeMalibuStore }
+    private var malibuRunning: Bool { activeMalibu?.hostDaemonRunning == true }
     #if DARKBLOOM
     private var activeDarkbloom: DarkbloomMode? { AppDelegate.current?.madeDarkbloomMode }
     private var darkbloomRunning: Bool {
@@ -94,7 +96,8 @@ struct LocalWorkWorkspaceView: View {
                         settings: settings,
                         selection: $selection.localWorkTab,
                         darkbloomRunning: darkbloomRunning,
-                        antseedRunning: antseedRunning
+                        antseedRunning: antseedRunning,
+                        malibuRunning: malibuRunning
                     )
                     .frame(width: 196)
                     .background(.bar)
@@ -138,9 +141,26 @@ struct LocalWorkWorkspaceView: View {
                 settings: settings,
                 darkbloomRunning: darkbloomRunning,
                 antseedRunning: antseedRunning,
+                malibuRunning: malibuRunning,
                 onOpen: { selection.localWorkTab = $0 },
                 onExternalURL: { confirmExternalURL = $0 }
             )
+        case .malibu:
+            if let store = AppDelegate.current?.malibuStore {
+                MalibuWorkspaceView(
+                    settings: settings,
+                    store: store,
+                    isVisible: isVisible,
+                    onExternalURL: { confirmExternalURL = $0 },
+                    onOpenCloudSettings: {
+                        AppDelegate.current?.settingsSelection.cloudProvider = .malibu
+                        AppDelegate.current?.showMain(
+                            sphere: .cloudAndCredits,
+                            returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.malibu.rawValue, label: "Malibu")
+                        )
+                    }
+                )
+            }
         case .antseed:
             if isVisible {
                 let navBinding = Binding(
@@ -231,11 +251,14 @@ private struct LocalWorkSidebar: View {
     @Binding var selection: LocalWorkTab
     let darkbloomRunning: Bool
     let antseedRunning: Bool
+    let malibuRunning: Bool
     @State private var showAllApps = true
     @State private var proposals = UnifiedAgentProposalsStore.shared
 
     private func isLive(_ tab: LocalWorkTab) -> Bool {
-        (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+        (tab == .darkbloom && darkbloomRunning)
+            || (tab == .antseed && antseedRunning)
+            || (tab == .malibu && malibuRunning)
     }
 
     private func pendingCount(_ tab: LocalWorkTab) -> Int {
@@ -402,6 +425,7 @@ private struct WorkCatalogGalleryView: View {
     let settings: AppSettings
     let darkbloomRunning: Bool
     let antseedRunning: Bool
+    let malibuRunning: Bool
     let onOpen: (LocalWorkTab) -> Void
     let onExternalURL: (URL) -> Void
     @State private var selectedCategory: LocalWorkCategory?
@@ -471,7 +495,9 @@ private struct WorkCatalogGalleryView: View {
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
                         ForEach(filteredIntegrations) { tab in
-                            let live = (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+                            let live = (tab == .darkbloom && darkbloomRunning)
+                                || (tab == .antseed && antseedRunning)
+                                || (tab == .malibu && malibuRunning)
                             let pending = tab.proposalDomainID.map { proposals.count(forDomain: $0) } ?? 0
                             WorkIntegrationCard(
                                 tab: tab,

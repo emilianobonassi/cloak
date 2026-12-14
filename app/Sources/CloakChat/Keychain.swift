@@ -43,6 +43,8 @@ public struct ProviderKeychain: Sendable {
     public static let engy = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.engy"), account: "engy", label: "Regents Cloak Engy key")
     public static let deepinfra = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.deepinfra"), account: "deepinfra", label: "Regents Cloak DeepInfra key")
     public static let akashml = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.akashml"), account: "akashml", label: "Regents Cloak AkashML key")
+    public static let malibu = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.malibu"), account: "malibu", label: "Regents Cloak Malibu API key")
+    public static let malibuInvite = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.malibu.invite"), account: "malibu_invite", label: "Regents Cloak Malibu provider invite key")
     public static let phala = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.phala"), account: "phala", label: "Regents Cloak Phala key")
     public static let chutes = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.chutes"), account: "chutes", label: "Regents Cloak Chutes key")
     public static let pearl = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.pearl"), account: "pearl", label: "Regents Cloak Pearl Inference key")

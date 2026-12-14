@@ -1216,6 +1216,7 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
 struct CompatSettingsParams {
     prime_team_id: Option<String>, prime_show_gateway_models: bool,
     openrouter_require_zdr: bool, openrouter_allowed_hosts: Vec<String>, openrouter_attribution: bool,
+    malibu_attribution: bool,
     engy_require_zdr: bool, engy_allowed_regions: Vec<String>, engy_request_toploc: bool, chutes_e2ee_enabled: bool,
     security_profile: SecurityProfile,
     pearl_residency: cloak_core::PearlResidency,
@@ -1230,6 +1231,7 @@ impl Default for CompatSettingsParams {
             openrouter_require_zdr: false,
             openrouter_allowed_hosts: Vec::new(),
             openrouter_attribution: false,
+            malibu_attribution: false,
             engy_require_zdr: true,
             engy_allowed_regions: Vec::new(),
             engy_request_toploc: false,
@@ -1249,6 +1251,7 @@ impl CompatSettingsParams {
             openrouter_require_zdr: self.openrouter_require_zdr,
             openrouter_allowed_hosts: self.openrouter_allowed_hosts,
             openrouter_attribution: self.openrouter_attribution,
+            malibu_attribution: self.malibu_attribution,
             engy_require_zdr: self.engy_require_zdr,
             engy_allowed_regions: self.engy_allowed_regions,
             engy_request_toploc: self.engy_request_toploc,

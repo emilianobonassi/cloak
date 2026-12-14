@@ -18,7 +18,7 @@ pub const COMPILED_ALLOWED_ORIGINS: &[(&str, &[&str])] = &[
     ("surplus", &["https://api.surplusintelligence.ai"]), ("zkapi", &["https://zkapi.regents.sh"]),
     ("prime_inference", &["https://api.pinference.ai"]), ("openrouter", &["https://openrouter.ai"]),
     ("engy", &["https://api.engy.ai"]), ("deepinfra", &["https://api.deepinfra.com"]),
-    ("akashml", &["https://api.akashml.com"]), ("chutes", &["https://llm.chutes.ai"]),
+    ("akashml", &["https://api.akashml.com"]), ("malibu", &["https://api.malibu.tech"]), ("chutes", &["https://llm.chutes.ai"]),
     ("orbio_incognito", &["https://api.orbio.so", "https://www.orbio.so"]),
     ("orbio_gateway", &["https://api.orbio.so", "https://www.orbio.so"]),
     ("opengradient_private", &["https://chat-api.memchat.io", "https://chat-api.opengradient.ai", "https://ogevmdevnet.opengradient.ai", "https://chat.opengradient.ai", "https://www.dreamfort.ai"]),
@@ -31,7 +31,7 @@ pub const COMPILED_ALLOWED_ORIGINS: &[(&str, &[&str])] = &[
 #[serde(rename_all = "snake_case")]
 pub enum ProviderId {
     Local, Near, Venice, Tempo, Surplus, Zkapi,
-    PrimeInference, OpenRouter, Engy, DeepInfra, AkashMl, Chutes,
+    PrimeInference, OpenRouter, Engy, DeepInfra, AkashMl, Malibu, Chutes,
     OrbioIncognito, OrbioGateway,
     OpenGradientPrivate, OpenGradientVerified, Phala, Pearl,
     #[serde(untagged)] Custom(String),
@@ -43,7 +43,7 @@ impl ProviderId {
             Self::Local => "local", Self::Near => "near", Self::Venice => "venice", Self::Tempo => "tempo",
             Self::Surplus => "surplus", Self::Zkapi => "zkapi", Self::PrimeInference => "prime_inference",
             Self::OpenRouter => "openrouter", Self::Engy => "engy", Self::DeepInfra => "deepinfra",
-            Self::AkashMl => "akashml", Self::Chutes => "chutes",
+            Self::AkashMl => "akashml", Self::Malibu => "malibu", Self::Chutes => "chutes",
             Self::OrbioIncognito => "orbio_incognito", Self::OrbioGateway => "orbio_gateway",
             Self::OpenGradientPrivate => "opengradient_private",
             Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala", Self::Pearl => "pearl",
@@ -56,7 +56,7 @@ impl ProviderId {
             DoorRoute::Tempo => Self::Tempo, DoorRoute::Surplus => Self::Surplus, DoorRoute::Zkapi => Self::Zkapi,
             DoorRoute::PrimeInference => Self::PrimeInference, DoorRoute::OpenRouter => Self::OpenRouter,
             DoorRoute::Engy => Self::Engy, DoorRoute::DeepInfra => Self::DeepInfra,
-            DoorRoute::AkashMl => Self::AkashMl, DoorRoute::Chutes => Self::Chutes,
+            DoorRoute::AkashMl => Self::AkashMl, DoorRoute::Malibu => Self::Malibu, DoorRoute::Chutes => Self::Chutes,
             DoorRoute::OrbioIncognito => Self::OrbioIncognito, DoorRoute::OrbioGateway => Self::OrbioGateway,
             DoorRoute::OpenGradientPrivate => Self::OpenGradientPrivate,
             DoorRoute::OpenGradientVerified => Self::OpenGradientVerified, DoorRoute::Phala => Self::Phala, DoorRoute::Pearl => Self::Pearl,
@@ -68,7 +68,7 @@ impl ProviderId {
             Self::Tempo => DoorRoute::Tempo, Self::Surplus => DoorRoute::Surplus, Self::Zkapi => DoorRoute::Zkapi,
             Self::PrimeInference => DoorRoute::PrimeInference, Self::OpenRouter => DoorRoute::OpenRouter,
             Self::Engy => DoorRoute::Engy, Self::DeepInfra => DoorRoute::DeepInfra,
-            Self::AkashMl => DoorRoute::AkashMl, Self::Chutes => DoorRoute::Chutes,
+            Self::AkashMl => DoorRoute::AkashMl, Self::Malibu => DoorRoute::Malibu, Self::Chutes => DoorRoute::Chutes,
             Self::OrbioIncognito => DoorRoute::OrbioIncognito, Self::OrbioGateway => DoorRoute::OrbioGateway,
             Self::OpenGradientPrivate => DoorRoute::OpenGradientPrivate,
             Self::OpenGradientVerified => DoorRoute::OpenGradientVerified, Self::Phala => DoorRoute::Phala, Self::Pearl => DoorRoute::Pearl,
@@ -80,7 +80,7 @@ impl ProviderId {
             "local" => Self::Local, "near" => Self::Near, "venice" => Self::Venice, "tempo" | "boundless" => Self::Tempo,
             "surplus" => Self::Surplus, "zkapi" => Self::Zkapi, "prime" | "prime_inference" | "primeinference" => Self::PrimeInference,
             "openrouter" => Self::OpenRouter, "engy" => Self::Engy, "deepinfra" => Self::DeepInfra,
-            "akashml" => Self::AkashMl, "chutes" => Self::Chutes,
+            "akashml" => Self::AkashMl, "malibu" => Self::Malibu, "chutes" => Self::Chutes,
             "orbio_incognito" | "orbioincognito" => Self::OrbioIncognito,
             "orbio_gateway" | "orbiogateway" | "orbio" => Self::OrbioGateway,
             "opengradient" | "opengradient_private" | "opengradientprivate" | "og_ohttp" => Self::OpenGradientPrivate,
@@ -387,6 +387,7 @@ impl ProviderRegistry {
 
         items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, false, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
         items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, false, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));
+        items.push(entry("malibu_host", IntegrationSphere::Work, "Earn & Compute", "Malibu", "Host Apple Silicon MLX inference on Malibu (pre-beta credits) and monitor live pool capacity.", Some("https://malibu.tech/host"), true, false, MACOS_ONLY, &["malibu", "macprovider", "mlx", "host", "earn", "compute", "glm"]));
         items.push(entry("taskmarket", IntegrationSphere::Work, "Markets & Bounties", "Taskmarket", "Claim, execute, and post verifiable USDC agent tasks via Daydreams.", Some("https://daydreams.systems"), true, true, ALL_PLATFORMS, &["daydreams", "bounties", "usdc", "agents"]));
         items.push(entry("poidh", IntegrationSphere::Work, "Markets & Bounties", "POIDH", "Pics or it didn't happen on-chain bounties with isolated chat drafting.", Some("https://poidh.xyz"), true, true, MACOS_ONLY, &["bounty", "bounties", "proof", "poidh"]));
         items.push(entry("arkhai", IntegrationSphere::Work, "Markets & Bounties", "Arkhai SCM", "Escrowed software and task verification contracts with local review.", Some("https://arkhai.io"), true, false, ALL_PLATFORMS, &["escrow", "contracts", "scm", "arkhai"]));

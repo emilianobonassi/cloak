@@ -62,7 +62,7 @@ struct PrivateCloudPane: View {
                         #endif
                         case .near: nearSections
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
-                        case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes:
+                        case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
@@ -233,7 +233,7 @@ struct PrivateCloudPane: View {
         guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
-        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
+        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes: break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }
@@ -257,6 +257,7 @@ struct PrivateCloudPane: View {
         .engy: ("engy", .engy, .engy, "Independent Certified ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC checks model math, not TEE privacy."),
         .deepInfra: ("deepinfra", .deepinfra, .deepInfra, "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models."),
         .akashMl: ("akashml", .akashml, .akashMl, "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none."),
+        .malibu: ("malibu", .malibu, .malibu, "Apple Silicon provider network (1M free tokens/day on GLM 5.3 Flash Uncensored). Serving hosts see plaintext; weight hashes are verified, not compute integrity or TEE proofs."),
         .chutes: ("chutes", .chutes, .chutes, "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback."),
         .pearl: ("pearl", .pearl, .pearl, "Prepaid USD credits (HTTP 402 on exhaustion). Store prompts: Unknown / user declared — verify in platform.pearlresearch.ai. Dynamic GET /models with zero silent fallback."),
     ]
@@ -337,6 +338,29 @@ struct PrivateCloudPane: View {
         case "akashml":
             Section("Default Model") {
                 LabeledContent("Chat model") { Text(verbatim: settings.compatModel(for: .akashMl)).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+            }
+        case "malibu":
+            Section {
+                LabeledContent("Chat model") {
+                    Text(verbatim: settings.compatModel(for: .malibu))
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if let signupURL = URL(string: "https://api.malibu.tech/auth/github/start") {
+                    LabeledContent("Free API key") {
+                        Button("Get Malibu Key (GitHub)…") {
+                            pendingExternalURL = signupURL
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Toggle("Send Cloak attribution headers (optional)", isOn: $settings.malibuAttribution)
+            } header: {
+                Text("Default Model & Attribution")
+            } footer: {
+                Text("New Malibu accounts include 1M free tokens/day on GLM 5.3 Flash Uncensored. Attribution headers are off by default and disabled outside All modes.")
             }
         case "chutes":
             Section { Toggle("Require Attested ML-KEM-768 E2EE (fail-closed)", isOn: $settings.chutesE2EEEnabled) }

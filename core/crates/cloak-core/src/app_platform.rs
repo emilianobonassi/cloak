@@ -564,6 +564,7 @@ const LOCAL_AI_PROPOSE_TOOLS: &[&str] = &[
     "cloak_routines_manage",
 ];
 const REGENTS_READ_TOOLS: &[&str] = &["cloak_regents_describe", "cloak_regents_prepare"];
+const MALIBU_READ_TOOLS: &[&str] = &["cloak_malibu_describe", "cloak_malibu_host_status"];
 
 const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
     DomainMcpDescriptor {
@@ -689,6 +690,19 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "malibu",
+        display_name: "Malibu",
+        sphere: "localWork",
+        tab_id: "malibu",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_malibu_"],
+        read_tools: MALIBU_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -727,8 +741,162 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(notebook_mcp_tool_definitions());
     out.extend(arkhai_mcp_tool_definitions());
     out.extend(pearl_mcp_tool_definitions());
+    out.extend(malibu_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
+}
+
+pub fn malibu_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "cloak_malibu_describe",
+            "description": "Describe Malibu Apple Silicon host/client posture, honest weight-hash vs compute-integrity disclosures, and live egress allowance (read-only; cannot alter Security Profile).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "Optional caller note checked through Cloak's untrusted-text & secret guard." }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cloak_malibu_host_status",
+            "description": "Read-only local Malibu host inspection (CLI/LaunchAgent presence and owner-only journal summary; never returns secrets or executes shell commands).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MalibuHostProposal {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub exact_effect: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub proposed_by: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub policy_epoch: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MalibuHostJournal {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub last_cli_version: Option<String>,
+    #[serde(default)]
+    pub last_pool_status: Option<String>,
+    #[serde(default)]
+    pub last_observed_at: Option<String>,
+    #[serde(default)]
+    pub proposals: Vec<MalibuHostProposal>,
+}
+
+fn dispatch_malibu_mcp_tool(
+    data_dir: &Path,
+    home_dir: &Path,
+    name: &str,
+    args: &Value,
+    ctx: &DomainMcpCallContext,
+) -> Result<Value, (u16, &'static str, String)> {
+    let eff_profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
+    let egress = evaluate_egress_policy(
+        eff_profile,
+        ctx.offline_session_enforced,
+        false,
+        false,
+        EgressTransport::DirectPrivateCloudOnly,
+    );
+    match name {
+        "cloak_malibu_describe" => {
+            if let Some(raw) = args.get("note").and_then(Value::as_str)
+                && (raw.contains("MAL1-") || raw.contains("mp_"))
+            {
+                return Err((
+                    400,
+                    "disclosure_guard_blocked",
+                    "Malibu credentials (MAL1- / mp_) are blocked from MCP tool inputs.".into(),
+                ));
+            }
+            let note_verdict = args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(|raw| guard_untrusted_text(raw, DEFAULT_GUARD_MAX_BYTES, &[], &[]));
+            if let Some(ref v) = note_verdict
+                && !v.allowed
+            {
+                return Err((
+                    400,
+                    "disclosure_guard_blocked",
+                    v.findings
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Input blocked by Cloak disclosure guard.".into()),
+                ));
+            }
+            Ok(json!({
+                "domain": "malibu",
+                "postureSupport": "privateCloudOnly",
+                "securityProfile": eff_profile.as_str(),
+                "offlineSessionEnforced": ctx.offline_session_enforced,
+                "egress": egress,
+                "apiBase": "https://api.malibu.tech/v1",
+                "defaultModel": "glm-5.3-flash-uncensored",
+                "disclosures": {
+                    "creditsNotice": "Pre-beta credits only; USDC payouts are not live. No ROI or projected-earnings claims.",
+                    "plaintextBoundary": "Serving Apple Silicon hosts see request plaintext; relay-blind encryption is currently unavailable.",
+                    "verificationBoundary": "Weight hashes are verified (all_verified), which is NOT cryptographic compute-integrity proof or hardware TEE attestation."
+                },
+                "noteChecked": note_verdict.is_some(),
+            }))
+        }
+        "cloak_malibu_host_status" => {
+            let journal_path = data_dir.join("malibu").join("journal.json");
+            let journal = OwnerOnlyJournal::<MalibuHostJournal>::new(journal_path)
+                .load_read_only()
+                .map_err(|e| (500, "malibu_journal_error", e.to_string()))?;
+            let cli_path = home_dir.join(".local/bin/macprovider-cli");
+            let plist_path = home_dir.join("Library/LaunchAgents/live.malibu.provider.plist");
+            let config_path = home_dir.join(".config/macprovider/config.yaml");
+            let safe_exists = |p: &Path| {
+                reject_symlink_path(p).is_ok()
+                    && fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+            };
+            let pending_proposals = journal
+                .proposals
+                .iter()
+                .filter(|p| p.status == "pending")
+                .count();
+            Ok(json!({
+                "domain": "malibu",
+                "postureSupport": "privateCloudOnly",
+                "egress": egress,
+                "localHost": {
+                    "cliBinaryPresent": safe_exists(&cli_path),
+                    "launchAgentPresent": safe_exists(&plist_path),
+                    "configPresent": safe_exists(&config_path),
+                    "lastCliVersion": journal.last_cli_version,
+                    "lastPoolStatus": journal.last_pool_status,
+                    "lastObservedAt": journal.last_observed_at,
+                },
+                "pendingProposalCount": pending_proposals,
+            }))
+        }
+        _ => Err((404, "unknown_tool", format!("Unknown Malibu MCP tool '{name}'."))),
+    }
 }
 
 pub fn domain_catalog_json() -> Value {
@@ -848,6 +1016,7 @@ pub fn dispatch_domain_mcp_tool_sync(
             dispatch_local_ai_mcp_tool(data_dir, home_dir, name, args, eff_profile)
                 .map_err(|msg| (400, "local_ai_mcp_error", msg))
         }
+        "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
         other => Err((
             400,
             "async_domain_required",
@@ -1190,6 +1359,48 @@ pub fn collect_pending_proposals(
                 created_at: row.get("savedAt").and_then(Value::as_str).unwrap_or("").into(),
                 cost_micro_usd: None,
                 stale_reason: None,
+            });
+        }
+    }
+
+    let malibu_path = data_dir.join("malibu").join("journal.json");
+    if let Ok(Some(journal)) = read_bounded_json::<MalibuHostJournal>(&malibu_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+        for prop in journal.proposals.into_iter().filter(|p| matches!(p.status.as_str(), "pending" | "stale")) {
+            let epoch_drifted = policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
+            let (status, stale_reason) = if blocked_posture {
+                (PendingProposalStatus::Stale, Some("Malibu requires All modes (PrivateCloud) with Offline Session off.".into()))
+            } else if prop.status == "stale" || epoch_drifted {
+                (PendingProposalStatus::Stale, Some("Security posture changed after verification — re-inspect before running.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(PendingProposalItem {
+                id: prop.id,
+                domain_id: "malibu".into(),
+                domain_title: "Malibu".into(),
+                sphere: "localWork".into(),
+                tab_id: "malibu".into(),
+                target_id: None,
+                title: if prop.title.trim().is_empty() {
+                    format!("Malibu host {}", prop.kind)
+                } else {
+                    prop.title
+                },
+                exact_effect: if prop.exact_effect.trim().is_empty() {
+                    "Review verified SHA-256 Malibu host installer script before executing.".into()
+                } else {
+                    prop.exact_effect
+                },
+                proposed_by: if prop.proposed_by.trim().is_empty() {
+                    "Malibu Workbench".into()
+                } else {
+                    prop.proposed_by
+                },
+                status,
+                created_at: prop.created_at,
+                cost_micro_usd: None,
+                stale_reason,
             });
         }
     }

@@ -35,6 +35,7 @@ pub enum DoorRoute {
     Engy,
     DeepInfra,
     AkashMl,
+    Malibu,
     Chutes,
     OrbioIncognito,
     OrbioGateway,
@@ -65,7 +66,7 @@ const LOCAL_PROVIDER: (&str, &str) = match PlatformKind::current() {
 impl DoorRoute {
     pub const ALL: [Self; 18] = [
         Self::Local, Self::Near, Self::Venice, Self::Tempo, Self::Surplus, Self::Zkapi,
-        Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Chutes,
+        Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Malibu, Self::Chutes,
         Self::OrbioIncognito, Self::OrbioGateway,
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
     ];
@@ -115,6 +116,10 @@ impl DoorRoute {
             Self::AkashMl => (
                 "akashml", "AkashML", "AkashML", "AkashML · Managed Direct Key", "AkashML", "api.akashml.com", true,
                 "AkashML API key", "Billed to your managed AkashML credits (no AKT wallet required).",
+            ),
+            Self::Malibu => (
+                "malibu", "Malibu", "Malibu", "Malibu · Apple Silicon Pool", "Malibu", "api.malibu.tech", true,
+                "Malibu API key", "1M free tokens/day on GLM 5.3 Flash Uncensored via Malibu API key (no wallet required).",
             ),
             Self::Chutes => (
                 "chutes", "Chutes", "Chutes (SN64)", "Chutes SN64 · Standard HTTPS", "Chutes (SN64)", "llm.chutes.ai", true,
@@ -238,7 +243,7 @@ impl SecurityProfile {
             DoorRoute::Near => self.allows_near(),
             DoorRoute::Venice | DoorRoute::Tempo | DoorRoute::Surplus
             | DoorRoute::PrimeInference | DoorRoute::OpenRouter
-            | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes
+            | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes
             | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
             | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala | DoorRoute::Pearl => {
                 self.allows_token_inference()
@@ -510,7 +515,7 @@ mod tests {
         for blocked in [
             DoorRoute::Near, DoorRoute::Venice, DoorRoute::Tempo, DoorRoute::Surplus,
             DoorRoute::PrimeInference, DoorRoute::OpenRouter, DoorRoute::Engy,
-            DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Chutes,
+            DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Chutes,
             DoorRoute::OrbioIncognito, DoorRoute::OrbioGateway,
             DoorRoute::OpenGradientPrivate, DoorRoute::OpenGradientVerified, DoorRoute::Phala,
         ] {

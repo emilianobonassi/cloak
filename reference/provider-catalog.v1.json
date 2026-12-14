@@ -291,6 +291,32 @@
       }
     },
     {
+      "id": "malibu",
+      "displayName": "Malibu",
+      "doorRoute": "malibu",
+      "protocol": "openAiCompat",
+      "baseUrl": "https://api.malibu.tech/v1",
+      "allowedOrigins": ["https://api.malibu.tech"],
+      "allowedPathPrefixes": ["/v1/models", "/v1/chat/completions", "/v1/status", "/v1/stats/models"],
+      "authType": "bearerApiKey",
+      "optionalHeaders": ["x-macprovider-conversation", "http-referer", "x-title", "x-cloak-referral"],
+      "modelDiscovery": "liveOpenAiModels",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "supportsLiveModels": true,
+      "capabilities": { "streaming": true, "tools": true, "structuredOutputs": true, "vision": false, "promptCaching": true, "zdrParameter": false, "regionFilter": false, "proofParameter": false, "upstreamCancellation": false },
+      "cancellationSemantics": "streamAbortBestEffort",
+      "supportedPlatforms": { "macos": true, "linux": true, "windows": true },
+      "privacyMatrix": {
+        "executionLocation": "routedGatewayAndHost",
+        "accountLinkage": "accountApiKey",
+        "retentionPolicy": { "kind": "providerStandard", "policySource": "https://get.malibu.tech/skill.md (Apple Silicon provider network; serving hosts read plaintext requests, relay-blind encryption is currently unavailable, weight hashes are verified but compute integrity proofs are unavailable)", "checkedAt": "2026-12-13" },
+        "plaintextAccess": "gatewayAndServingHost",
+        "verificationStatus": "none",
+        "paymentVisibility": { "accountBilled": { "meteringDelayNote": "Malibu API key (mp_...); 1M free tokens/day on GLM 5.3 Flash Uncensored, no wallet required." } }
+      }
+    },
+    {
       "id": "chutes",
       "displayName": "Chutes (SN64)",
       "doorRoute": "chutes",
@@ -617,6 +643,21 @@
       "pricing": { "inputUsdPerMtok": 0.20, "outputUsdPerMtok": 0.60, "cachedInputUsdPerMtok": null }
     },
     {
+      "stableId": "malibu:glm-5.3-flash-uncensored",
+      "upstreamModelId": "glm-5.3-flash-uncensored",
+      "providerId": "malibu",
+      "servingProvider": "malibu_apple_silicon",
+      "gateway": "malibu",
+      "hostClass": "apple_silicon_mlx",
+      "displayName": "GLM 5.3 Flash Uncensored (Malibu)",
+      "contextWindow": 131072,
+      "maxOutput": 8192,
+      "modalities": ["text"],
+      "tools": true,
+      "reasoning": false,
+      "pricing": { "inputUsdPerMtok": 0.0, "outputUsdPerMtok": 0.0, "cachedInputUsdPerMtok": 0.0 }
+    },
+    {
       "stableId": "chutes:deepseek-ai/DeepSeek-R1-TEE",
       "upstreamModelId": "deepseek-ai/DeepSeek-R1-TEE",
       "providerId": "chutes",
@@ -831,6 +872,13 @@
         "catalogIds": ["akashml"],
         "modes": [
           { "id": "default", "label": "Direct API", "baseEnforcedTags": [], "upstreamTags": [], "torGate": "none", "runnableByDefault": true, "caveat": "Transient inputs with up to 30-day error-log retention exception (not ZDR)." }
+        ]
+      },
+      {
+        "providerId": "malibu",
+        "catalogIds": ["malibu"],
+        "modes": [
+          { "id": "default", "label": "Direct API (Apple Silicon Pool)", "baseEnforcedTags": [], "upstreamTags": [], "torGate": "none", "runnableByDefault": true, "nonPrivacyBadge": "Weight Hashes Verified (No Compute Proof)", "caveat": "Routes through api.malibu.tech to Apple Silicon hosts. Serving hosts see plaintext, relay-blind encryption is currently unavailable, and compute integrity proofs are unavailable." }
         ]
       },
       {

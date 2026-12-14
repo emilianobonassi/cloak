@@ -1,0 +1,468 @@
+import CloakChat
+import CloakControl
+import SwiftUI
+
+struct MalibuWorkspaceView: View {
+    let settings: AppSettings
+    @Bindable var store: MalibuStore
+    let isVisible: Bool
+    let onExternalURL: (URL) -> Void
+    let onOpenCloudSettings: () -> Void
+
+    @State private var inviteInput = ""
+    @State private var inviteFeedback: String?
+    @State private var showScriptPreview = false
+    @State private var confirmExecuteScript = false
+
+    private static let msFormatter: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(0))
+    private static let oneDecimalFormatter: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(1))
+
+    var body: some View {
+        let allowed = store.canUseNetwork(settings: settings)
+        let blockMessage = store.blockMessage(settings: settings)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerCard(allowed: allowed)
+
+                if let blockMessage {
+                    WorkBlockedBanner(
+                        offline: settings.offlineSessionEnforced,
+                        disallowed: !settings.effectiveSecurityProfile.allowsCloudIntegrations,
+                        message: blockMessage
+                    )
+                    .padding(12)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                disclosuresCard
+                poolTelemetryCard(allowed: allowed)
+                hostWorkbenchCard(allowed: allowed)
+                verifiedInstallerCard(allowed: allowed)
+            }
+            .padding(20)
+            .frame(maxWidth: 960, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .task(id: "\(isVisible)|\(settings.effectiveSecurityProfile.rawValue)|\(settings.offlineSessionEnforced)") {
+            await store.refreshKeychainPresence()
+            store.probeLocalHostFiles()
+            if isVisible && store.canUseNetwork(settings: settings) {
+                store.refreshPublicTelemetry(settings: settings)
+            } else if !store.canUseNetwork(settings: settings) {
+                store.clearForPostureChange()
+            }
+        }
+        .confirmationDialog(
+            store.stagedScript?.kind.title ?? "Run Verified Malibu Script",
+            isPresented: $confirmExecuteScript,
+            titleVisibility: .visible
+        ) {
+            Button("Run Verified Script", role: .destructive) {
+                Task { await store.executeVerifiedStagedScript(settings: settings) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let script = store.stagedScript {
+                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… right before executing \(script.stagedPath).")
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private func headerCard(allowed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            AdaptiveSplitRow(trailingWrap: .trailing) {
+                HStack(spacing: 10) {
+                    Image(systemName: "water.waves")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(store.hostDaemonRunning ? Color.green : Color.accentColor)
+                        .frame(width: 34, height: 34)
+                        .background((store.hostDaemonRunning ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Malibu")
+                                .font(.title2.bold())
+                            if store.hostDaemonRunning {
+                                StatusPill("Host running", .ready)
+                            } else if let badge = AppPostureSupport.privateCloudOnly.badge(
+                                for: settings.effectiveSecurityProfile,
+                                offline: settings.offlineSessionEnforced
+                            ) {
+                                StatusPill(badge.title, badge.tone)
+                            }
+                            if store.rateLimitGate.isLimited() {
+                                StatusPill("429 backoff (\(store.rateLimitGate.remainingSeconds())s)", .attention)
+                            }
+                        }
+                        Text("Apple Silicon MLX provider network (Work host) & OpenAI-compatible client pool (1M free tokens/day on GLM 5.3 Flash Uncensored).")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } trailing: {
+                TMFlowLayout(spacing: 8) {
+                    Button {
+                        store.refreshPublicTelemetry(settings: settings)
+                    } label: {
+                        Label(store.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .disabled(!allowed || store.isRefreshing)
+
+                    Button {
+                        onOpenCloudSettings()
+                    } label: {
+                        Label(store.hasApiKey ? "Cloud API Ready" : "Set Up Cloud API", systemImage: "cloud")
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        onExternalURL(MalibuEndpoints.hostPortalURL)
+                    } label: {
+                        Label("malibu.tech/host", systemImage: "arrow.up.right")
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    // MARK: - Honest Disclosures (Primitive S4)
+
+    private var disclosuresCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Protocol & Economics Honesty", systemImage: "checkmark.shield")
+                    .font(.headline)
+                Spacer()
+                Button("Read skill.md") {
+                    onExternalURL(MalibuEndpoints.skillDocsURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+
+            disclosureRow(label: "Weight Hashes", value: store.disclosures.weightHashStatus, tone: .secondary)
+            disclosureRow(label: "Compute Integrity", value: store.disclosures.computeIntegrityStatus, tone: .orange)
+            disclosureRow(label: "Plaintext Boundary", value: store.disclosures.relayBlindStatus, tone: .orange)
+            disclosureRow(label: "Host Credits", value: store.disclosures.creditsNotice, tone: .secondary)
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func disclosureRow(label: String, value: String, tone: Color) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(verbatim: label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 124, alignment: .leading)
+            Text(verbatim: value)
+                .font(.caption)
+                .foregroundStyle(tone)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - Live Pool Telemetry
+
+    private func poolTelemetryCard(allowed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Live Network Pool (api.malibu.tech)", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                Spacer()
+                if let updated = store.lastUpdated {
+                    Text(verbatim: "Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let err = store.networkError {
+                Text(verbatim: err)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let status = store.status {
+                TMFlowLayout(spacing: 10) {
+                    metricChip(title: "Pool", value: status.degraded ? "\(status.status) (degraded)" : status.status)
+                    metricChip(title: "Ready Hosts", value: "\(status.pool.ready)/\(status.pool.totalProviders)")
+                    metricChip(title: "Busy", value: "\(status.pool.busy)")
+                    metricChip(title: "Degraded", value: "\(status.pool.degraded)")
+                }
+
+                if !status.models.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(status.models) { model in
+                            modelTelemetryRow(model: model, stats: store.statsByModel[model.id])
+                        }
+                    }
+                }
+            } else if allowed {
+                Text(store.isRefreshing ? "Loading live pool capacity from api.malibu.tech…" : "Press Refresh to inspect live Malibu pool capacity and 24h latency stats.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func metricChip(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.callout.weight(.semibold).monospacedDigit())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func modelTelemetryRow(model: MalibuStatusModel, stats: MalibuModelStatRow?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(verbatim: model.id)
+                    .font(.callout.monospaced().weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                StatusPill(
+                    model.available ? "\(model.slotsFree)/\(model.totalSlots) slots free" : "Unavailable",
+                    model.available ? .ready : .attention
+                )
+            }
+            HStack(spacing: 12) {
+                Text(verbatim: "Hosts: \(model.readyProviderCount)/\(model.providerCount)")
+                if let ctx = model.maxContextTokens {
+                    Text(verbatim: "Ctx: \(ctx.formatted())")
+                }
+                if let ttft = stats?.ttftP50Ms {
+                    Text(verbatim: "TTFT p50: \(ttft.formatted(Self.msFormatter)) ms")
+                }
+                if let tok = stats?.decodeTokPerSP50 {
+                    Text(verbatim: "\(tok.formatted(Self.oneDecimalFormatter)) tok/s")
+                }
+                if let up = stats?.uptime24hPct {
+                    Text(verbatim: "24h uptime: \(up.formatted(Self.oneDecimalFormatter))%")
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - Apple Silicon Host Workbench & Keychain Invite
+
+    private func hostWorkbenchCard(allowed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Apple Silicon Provider Host", systemImage: "desktopcomputer")
+                    .font(.headline)
+                Spacer()
+                if let version = store.cliVersion {
+                    Text(verbatim: version)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            TMFlowLayout(spacing: 10) {
+                metricChip(title: "CLI Binary", value: store.localProbe.cliPath != nil ? "Installed" : "Not found")
+                metricChip(title: "LaunchAgent", value: store.localProbe.launchAgentInstalled ? "Present" : "Not installed")
+                metricChip(title: "Config YAML", value: store.localProbe.configInstalled ? "Present" : "Not configured")
+                metricChip(title: "Provider Invite", value: store.hasInviteKey ? "Saved in Keychain" : "Not saved")
+            }
+
+            // Keychain-only invite key storage — never echoes stored key!
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Provider Invite Key (macOS Keychain Only)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    SecureField("Paste malibu.tech/j#/MAL1-… or MAL1-… key", text: $inviteInput)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Save to Keychain") {
+                        let raw = inviteInput
+                        inviteInput = ""
+                        Task {
+                            switch await store.saveInviteKey(raw) {
+                            case .success:
+                                inviteFeedback = "Invite saved to macOS Keychain (never logged or echoed)."
+                            case .failure(let err):
+                                inviteFeedback = err.localizedDescription
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if store.hasInviteKey {
+                        Button("Remove", role: .destructive) {
+                            Task {
+                                await store.removeInviteKey()
+                                inviteFeedback = "Removed invite key from macOS Keychain."
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let inviteFeedback {
+                    Text(verbatim: inviteFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // Read-only argv-only CLI diagnostic buttons (zero shell interpolation)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Read-Only Host Diagnostics (Direct Argv · No Shell)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TMFlowLayout(spacing: 6) {
+                    ForEach(MalibuCLIAction.allCases) { action in
+                        Button(action.title) {
+                            Task { await store.runReadOnlyCLI(action, settings: settings) }
+                        }
+                        .controlSize(.small)
+                        .disabled(store.isRunningCLI || store.localProbe.cliPath == nil || (!action.isOfflineSafe && !allowed))
+                    }
+                }
+
+                if !store.lastCLIOutput.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(verbatim: store.lastCLIAction?.title ?? "Command Output")
+                                .font(.caption.weight(.semibold))
+                            if let code = store.lastCLIExitCode {
+                                StatusPill("exit \(code)", code == 0 ? .ready : .attention)
+                            }
+                            Spacer()
+                        }
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(verbatim: store.lastCLIOutput)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                        .padding(8)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - Verified Script Installer Envelope (Primitive S3 — Zero `curl | bash`)
+
+    private func verifiedInstallerCard(allowed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Verified Script Installer (No curl | bash)", systemImage: "lock.doc")
+                .font(.headline)
+            Text("Cloak fetches scripts once to a 0600 staging file, computes SHA-256, runs bash -n syntax validation and --dry-run preview, and re-verifies the hash before executing with your approval.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TMFlowLayout(spacing: 8) {
+                Button(store.isStagingScript ? "Fetching & Verifying…" : "Fetch & Inspect install.sh") {
+                    Task { await store.stageAndInspectScript(.install, settings: settings) }
+                }
+                .controlSize(.small)
+                .disabled(!allowed || store.isStagingScript || store.isExecutingScript)
+
+                Button("Fetch & Inspect uninstall.sh") {
+                    Task { await store.stageAndInspectScript(.uninstall, settings: settings) }
+                }
+                .controlSize(.small)
+                .disabled(!allowed || store.isStagingScript || store.isExecutingScript)
+
+                if store.stagedScript != nil {
+                    Button("Discard Staged File") {
+                        store.discardStagedScript()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if let msg = store.installerMessage {
+                Text(verbatim: msg)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let script = store.stagedScript {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(verbatim: script.kind.title)
+                            .font(.callout.weight(.semibold))
+                        StatusPill(script.syntaxCheckPassed ? "bash -n passed" : "bash -n failed", script.syntaxCheckPassed ? .ready : .attention)
+                        Spacer()
+                        Text(verbatim: "\(script.byteCount.formatted()) bytes")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(verbatim: "SHA-256: \(script.sha256Hex)")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+
+                    Text("Dry-Run Output:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(verbatim: script.dryRunOutput)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 120)
+                    .padding(8)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    DisclosureGroup("Inspect Script Preview (first 40 lines)", isExpanded: $showScriptPreview) {
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(verbatim: script.previewLines)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 150)
+                        .padding(8)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .font(.caption)
+
+                    HStack {
+                        Button(store.isExecutingScript ? "Running Verified Script…" : "Approve & Run Verified \(script.kind.stagedFilename)") {
+                            confirmExecuteScript = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!allowed || !script.canExecuteVerified || store.isExecutingScript)
+                        Spacer()
+                    }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}

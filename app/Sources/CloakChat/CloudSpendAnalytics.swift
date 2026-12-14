@@ -237,6 +237,7 @@ public enum CloudSpendAnalytics {
         ("engy", "Engy", ["engy"]),
         ("deepinfra", "DeepInfra", ["deepinfra"]),
         ("akashml", "AkashML", ["akashml"]),
+        ("malibu", "Malibu", ["malibu"]),
         ("chutes", "Chutes", ["chutes"]),
         ("pearl", "Pearl", ["pearl"]),
     ]

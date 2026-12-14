@@ -402,6 +402,8 @@ pub struct CloakConfig {
     pub openrouter_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub openrouter_attribution: bool,
+    #[serde(default)]
+    pub malibu_attribution: bool,
     #[serde(default = "default_true_flag")]
     pub engy_require_zdr: bool,
     #[serde(default)]
@@ -558,6 +560,7 @@ impl Default for CloakConfig {
             openrouter_require_zdr: false,
             openrouter_allowed_hosts: Vec::new(),
             openrouter_attribution: false,
+            malibu_attribution: false,
             engy_require_zdr: true,
             engy_allowed_regions: Vec::new(),
             engy_request_toploc: false,

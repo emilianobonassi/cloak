@@ -8,22 +8,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::decisions::{DecisionEngine, SmartRouteDecision};
 
-const fn preferred_order(preset: SmartPrivatePreset) -> [DoorRoute; 12] {
+const fn preferred_order(preset: SmartPrivatePreset) -> [DoorRoute; 13] {
     match preset {
         SmartPrivatePreset::Fast => [
             DoorRoute::Near, DoorRoute::Venice, DoorRoute::Tempo, DoorRoute::Zkapi,
             DoorRoute::Surplus, DoorRoute::PrimeInference, DoorRoute::OpenRouter,
-            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Chutes, DoorRoute::Phala,
+            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Chutes, DoorRoute::Phala,
         ],
         SmartPrivatePreset::Coding => [
             DoorRoute::Near, DoorRoute::Tempo, DoorRoute::Venice, DoorRoute::Zkapi,
             DoorRoute::Surplus, DoorRoute::PrimeInference, DoorRoute::OpenRouter,
-            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Chutes, DoorRoute::Phala,
+            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Chutes, DoorRoute::Phala,
         ],
         SmartPrivatePreset::Reasoning => [
             DoorRoute::Zkapi, DoorRoute::Near, DoorRoute::Tempo, DoorRoute::Venice,
             DoorRoute::Surplus, DoorRoute::PrimeInference, DoorRoute::OpenRouter,
-            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Chutes, DoorRoute::Phala,
+            DoorRoute::Engy, DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Chutes, DoorRoute::Phala,
         ],
     }
 }

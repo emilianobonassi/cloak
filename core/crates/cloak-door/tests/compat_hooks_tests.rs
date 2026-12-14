@@ -82,3 +82,81 @@ fn compat_postprocess_extracts_engy_toploc_and_openrouter_respects_security_prof
     ).unwrap();
     assert_eq!(req_cloud.headers.get("x-title").map(String::as_str), Some("Regents Cloak"));
 }
+
+#[test]
+fn malibu_hooks_enforce_n_equals_1_quota_mapping_and_opt_in_attribution_gate() {
+    // Default Malibu config: zero attribution headers, enforces n = 1 when omitted.
+    let base_cfg = CloudRouteSettings {
+        malibu_attribution: false,
+        security_profile: SecurityProfile::PrivateCloud,
+        ..Default::default()
+    };
+    let req = compat_prepare_request(
+        DoorRoute::Malibu,
+        &base_cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "glm-5.3-flash-uncensored", "messages": [{"role": "user", "content": "hi"}] })),
+    )
+    .unwrap();
+    assert_eq!(req.url, "https://api.malibu.tech/v1/chat/completions");
+    assert_eq!(req.body.as_ref().unwrap()["n"], json!(1));
+    assert!(!req.headers.contains_key("http-referer"));
+    assert!(!req.headers.contains_key("x-cloak-referral"));
+
+    // Rejects n != 1 fail-closed before hitting upstream.
+    let bad_n = compat_prepare_request(
+        DoorRoute::Malibu,
+        &base_cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "glm-5.3-flash-uncensored", "n": 2, "messages": [] })),
+    )
+    .unwrap_err();
+    assert_eq!(bad_n.code, "malibu_unsupported_n");
+
+    // Attribution opt-in MUST NOT leak outside PrivateCloud (AnonCloud / LocalOnly).
+    let anon_cfg = CloudRouteSettings {
+        malibu_attribution: true,
+        security_profile: SecurityProfile::AnonCloud,
+        ..Default::default()
+    };
+    let req_anon = compat_prepare_request(
+        DoorRoute::Malibu,
+        &anon_cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "glm-5.3-flash-uncensored", "messages": [] })),
+    )
+    .unwrap();
+    assert!(!req_anon.headers.contains_key("http-referer"));
+    assert!(!req_anon.headers.contains_key("x-cloak-referral"));
+
+    // Attribution opt-in emits headers strictly under PrivateCloud.
+    let cloud_cfg = CloudRouteSettings {
+        malibu_attribution: true,
+        security_profile: SecurityProfile::PrivateCloud,
+        ..Default::default()
+    };
+    let req_cloud = compat_prepare_request(
+        DoorRoute::Malibu,
+        &cloud_cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "glm-5.3-flash-uncensored", "messages": [] })),
+    )
+    .unwrap();
+    assert_eq!(req_cloud.headers.get("x-title").map(String::as_str), Some("Regents Cloak"));
+    assert_eq!(req_cloud.headers.get("x-cloak-referral").map(String::as_str), Some("regents-cloak"));
+
+    // HTTP 429 quota_exhausted maps to explicit malibu_quota_exhausted error code.
+    let quota_err = compat_postprocess(
+        DoorRoute::Malibu,
+        &cloud_cfg,
+        429,
+        false,
+        br#"{"error":{"code":"quota_exhausted","message":"daily limit reached"}}"#,
+    )
+    .unwrap_err();
+    assert_eq!(quota_err.code, "malibu_quota_exhausted");
+}

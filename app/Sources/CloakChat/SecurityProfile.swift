@@ -51,12 +51,12 @@ public enum SecurityProfile: String, CaseIterable, Identifiable, Codable, Sendab
     public var blockedItems: [String] {
         switch self {
         case .localOnly: [
-            "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, Chutes, and Anon Inference requests",
+            "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, Malibu, Chutes, and Anon Inference requests",
             "Cloud wallet balance reads and cloud billing for Connected Apps",
             "App name headers, serving while idle, and cloud integrations",
         ]
         case .anonCloud: [
-            "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, and Chutes (account- or wallet-linked)",
+            "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, Malibu, and Chutes (account- or wallet-linked)",
             "Cloud traffic outside Tor, and turning off cover traffic or rewriting",
             "App name headers, account-linked serving, and integrations that are not anonymous",
         ]

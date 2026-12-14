@@ -71,7 +71,7 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     assert!(!provider_matches_tags(&phala, &[CloudPrivacyTag::E2ee]) && !provider_matches_tags(&phala, &[CloudPrivacyTag::AnonNet]));
 
     // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML are Standard.
-    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml"] {
+    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu"] {
         let m = modes_of(id);
         assert!(provider_matches_tags(&m, &[CloudPrivacyTag::Standard]), "{id} should match Standard");
         assert!(!provider_matches_tags(&m, &[CloudPrivacyTag::Zdr]), "{id} must not claim ZDR by default");

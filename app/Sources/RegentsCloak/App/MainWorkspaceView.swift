@@ -23,14 +23,15 @@ enum LocalWorkCategory: String, CaseIterable, Identifiable {
 }
 
 enum LocalWorkTab: String, CaseIterable, Identifiable {
-    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon", pearl = "Pearl"
+    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", malibu = "Malibu", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon", pearl = "Pearl"
     var id: Self { self }
-    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .yukon, .bio, .pearl, .imd]
+    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .malibu, .taskmarket, .poidh, .arkhai, .yukon, .bio, .pearl, .imd]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
         case .overview: ("square.grid.2x2", "cloak.localWork.tab.overview")
         case .darkbloom: ("bolt.fill", "cloak.localWork.tab.darkbloom")
         case .antseed: ("leaf.fill", "cloak.localWork.tab.antseed")
+        case .malibu: ("water.waves", "cloak.localWork.tab.malibu")
         case .taskmarket: ("briefcase.fill", "cloak.localWork.tab.taskmarket")
         case .poidh: ("photo.badge.checkmark", "cloak.localWork.tab.poidh")
         case .imd: ("point.3.connected.trianglepath.dotted", "cloak.localWork.tab.imd")
@@ -42,7 +43,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     }
     var category: LocalWorkCategory {
         switch self {
-        case .overview, .darkbloom, .antseed, .pearl: .earnCompute
+        case .overview, .darkbloom, .antseed, .malibu, .pearl: .earnCompute
         case .taskmarket, .poidh, .arkhai, .yukon: .marketsBounties
         case .bio: .scienceBio
         case .imd: .monitoring
@@ -53,6 +54,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .overview: "Browse earning runtimes, agent bounties, bio research, and decentralized inference markets."
         case .darkbloom: "Serve idle Apple Silicon compute privately and earn rewards."
         case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
+        case .malibu: "Host Apple Silicon MLX inference on Malibu and monitor live pool capacity."
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
@@ -68,6 +70,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: URL(string: "https://explorer.imd.fun")
         case .darkbloom: URL(string: "https://darkbloom.ai")
         case .antseed: URL(string: "https://antseed.ai")
+        case .malibu: URL(string: "https://malibu.tech/host")
         case .taskmarket: URL(string: "https://daydreams.systems")
         case .poidh: URL(string: "https://poidh.xyz")
         case .arkhai: URL(string: "https://arkhai.io")
@@ -80,7 +83,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview, .bio: .localFirst
         case .yukon, .imd, .arkhai: .torSupported
-        case .darkbloom, .antseed, .taskmarket, .poidh, .pearl: .privateCloudOnly
+        case .darkbloom, .antseed, .malibu, .taskmarket, .poidh, .pearl: .privateCloudOnly
         }
     }
     var mcpToolCount: Int {
@@ -90,6 +93,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: 6
         case .pearl: 6
         case .arkhai: 5
+        case .malibu: 2
         default: 0
         }
     }
@@ -99,6 +103,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .bio: "science"
         case .arkhai: "arkhai"
         case .yukon: "yukon"
+        case .malibu: "malibu"
         default: nil
         }
     }
@@ -108,6 +113,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .overview: ["work", "earn", "catalog", "overview"]
         case .darkbloom: ["darkbloom", "earn", "idle", "compute", "gpu"]
         case .antseed: ["antseed", "colony", "p2p", "seller", "compute"]
+        case .malibu: ["malibu", "macprovider", "mlx", "host", "earn", "compute", "glm"]
         case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
         case .poidh: ["poidh", "bounty", "bounties", "proof"]
         case .imd: ["imd", "swarm", "workers", "jobs", "goals", "seats", "request"]

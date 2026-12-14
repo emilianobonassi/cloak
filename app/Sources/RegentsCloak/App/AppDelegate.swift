@@ -188,6 +188,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return mode
     }
 
+    var madeMalibuStore: MalibuStore?
+    var malibuStore: MalibuStore {
+        if let madeMalibuStore { return madeMalibuStore }
+        let store = MalibuStore()
+        madeMalibuStore = store
+        return store
+    }
+
     #if DARKBLOOM
     var madeDarkbloomMode: DarkbloomMode?
     let darkbloomQoSMonitor = DarkbloomQoSMonitor()
@@ -538,7 +546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "\(tokenTor ? "Tor" : "Direct HTTPS") · Pinned TLS + Base $OPG x402 (OpenGradient TEE)"
                     case .primeInference:
                         "\(primeTor ? "Tor" : "Direct HTTPS") · \(route.providerName)"
-                    case .openRouter, .engy, .deepInfra, .akashMl, .chutes:
+                    case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                         "Direct HTTPS · \(route.providerName)"
                     }
                 },
@@ -794,7 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let spec: (doorRoute: String, kc: ProviderKeychain)? = switch route {
         case .pearl: ("pearl", .pearl)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
-        case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .chutes: ("chutes", .chutes); default: nil
+        case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .malibu: ("malibu", .malibu); case .chutes: ("chutes", .chutes); default: nil
         }
         guard let spec else { throw CloakDoor.Failure(400, "unsupported_route", "Unsupported compat route \(route.rawValue).") }
         let effectiveProfile = await MainActor.run { AppSettings.standard.effectiveSecurityProfile }
@@ -803,7 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         struct CompatCfg: Sendable {
             let primeTeamId, pearlResidency: String?; let pearlCustomBaseUrl: String?
-            let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled, pearlTor: Bool
+            let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, malibuAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled, pearlTor: Bool
             let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?
             var dict: [String: Any] {
                 [
@@ -812,6 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "openrouterRequireZdr": openrouterRequireZdr,
                     "openrouterAllowedHosts": openrouterAllowedHosts,
                     "openrouterAttribution": openrouterAttribution,
+                    "malibuAttribution": malibuAttribution,
                     "engyRequireZdr": engyRequireZdr,
                     "engyAllowedRegions": engyAllowedRegions,
                     "engyRequestToploc": engyRequestToploc,
@@ -832,6 +841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pearlCustomBaseUrl: customPearl.isEmpty ? nil : customPearl,
                 primeTor: s.primeTor, primeShowGatewayModels: s.primeShowGatewayModels,
                 openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution,
+                malibuAttribution: s.malibuAttribution,
                 engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC,
                 chutesE2eeEnabled: s.chutesE2EEEnabled, pearlTor: s.pearlTor,
                 openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions,

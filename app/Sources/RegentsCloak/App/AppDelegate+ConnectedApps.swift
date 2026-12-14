@@ -17,7 +17,7 @@ extension AppDelegate {
             case .pearl: !settings.pearlTor
             case .venice, .surplus, .phala, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
             case .primeInference: !settings.primeTor
-            case .openRouter, .engy, .deepInfra, .akashMl, .chutes: true
+            case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes: true
             case .tempo, .zkapi: false
             }
         }
