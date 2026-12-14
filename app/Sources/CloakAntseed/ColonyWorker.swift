@@ -27,6 +27,14 @@ public final class ColonyWorker {
     private var identityFile: WorkerIdentityFile?
     private var launch: Task<Void, Never>?
     private var inquiry: Task<Void, Never>?
+    private var activeWorkLeaseId: UInt64?
+
+    private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
+        guard let leaseId = activeWorkLeaseId else { return }
+        if let expectedLeaseId, expectedLeaseId != leaseId { return }
+        activeWorkLeaseId = nil
+        parts.releaseWorkLease(leaseId)
+    }
     private var stopping: Task<Void, Never>?
 
     public var plan: ColonyPlan
@@ -82,7 +90,12 @@ public final class ColonyWorker {
 
     public func start(model: AntseedLocalModel) {
         guard !active, readiness(model: model) == nil else { return }
-        if let denial = parts.acquireWorkLease(4 * 1_073_741_824) {
+        let leaseId: UInt64
+        switch parts.acquireWorkLease(4 * 1_073_741_824) {
+        case .success(let id):
+            activeWorkLeaseId = id
+            leaseId = id
+        case .failure(let denial):
             fail(denial)
             return
         }
@@ -95,27 +108,27 @@ public final class ColonyWorker {
             defer { launch = nil }
             await inquiry?.value
             guard !Task.isCancelled else {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 return
             }
             await checkInstallation()
             guard !Task.isCancelled else {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 return
             }
             guard let tool else {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 fail("Check the worker installation and try again.")
                 return
             }
             let models = await parts.localModels()
             guard !Task.isCancelled else {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 return
             }
             guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(),
                   models.contains(model) else {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 fail("Setup changed. Refresh your models and check your privacy mode.")
                 return
             }
@@ -139,7 +152,7 @@ public final class ColonyWorker {
                     if process == child { reap() }
                 }
             } catch {
-                parts.releaseWorkLease()
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 logger.error("colony worker start failed: \(String(describing: error), privacy: .public)")
                 fail("The worker could not start. Check its installation and model server.")
             }
@@ -149,7 +162,7 @@ public final class ColonyWorker {
     public func reap() {
         guard let process, !parts.isAlive(process) else { return }
         self.process = nil
-        parts.releaseWorkLease()
+        releaseWorkLeaseIfHeld()
         defaults?.removeObject(forKey: Self.savedProcess)
         if phase == .stopping || phase == .stopUnconfirmed {
             if phase == .stopUnconfirmed { message = nil }
@@ -174,6 +187,20 @@ public final class ColonyWorker {
         await pending?.value
     }
 
+    /// Stops Colony worker and returns `true` ONLY when no child process remains alive and the
+    /// MemoryGovernor lease has been released; returns `false` on `.stopUnconfirmed` while preserving reservation.
+    public func stopAndConfirm(reason: String? = nil, expectedLeaseId: UInt64? = nil) async -> Bool {
+        await stop(reason: reason)
+        if let child = process, parts.isAlive(child) {
+            return false
+        }
+        if process == nil && !active {
+            releaseWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
+            return true
+        }
+        return false
+    }
+
     private func finishStop() async {
         await launch?.value
         if let child = process {
@@ -185,7 +212,7 @@ public final class ColonyWorker {
                 message = "The worker is still running. Retry Stop before leaving Cloak."
             }
         } else {
-            parts.releaseWorkLease()
+            releaseWorkLeaseIfHeld()
             phase = .stopped
         }
     }

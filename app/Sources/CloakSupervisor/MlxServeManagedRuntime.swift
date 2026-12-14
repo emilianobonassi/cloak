@@ -25,6 +25,7 @@ public enum MlxServeManagedError: Error, LocalizedError, Equatable, Sendable {
     case pinVerificationFailed(String)
     case unsafePath(String)
     case memoryGovernorBusy(String)
+    case memoryGovernorUnavailable(String)
     case portUnavailable
     case spawnFailed(String)
     case healthTimeout(String)
@@ -43,7 +44,9 @@ public enum MlxServeManagedError: Error, LocalizedError, Equatable, Sendable {
         case .unsafePath(let d):
             "Refusing to launch mlx-serve with unsafe path: \(d)"
         case .memoryGovernorBusy(let d):
-            "MemoryGovernor refused overlapping heavy model load: \(d)"
+            "Insufficient unified memory for mlx-serve: \(d)"
+        case .memoryGovernorUnavailable(let d):
+            "Memory coordinator unavailable: \(d)"
         case .portUnavailable:
             "Could not reserve an ephemeral 127.0.0.1 loopback port for mlx-serve."
         case .spawnFailed(let d):
@@ -159,22 +162,35 @@ public actor MlxServeManagedRuntime {
         var waiters: Int
     }
 
+    public struct WorkPreemptionTarget: Codable, Equatable, Hashable, Sendable {
+        public let kind: String
+        public let leaseId: UInt64
+
+        public init(kind: String, leaseId: UInt64) {
+            self.kind = kind
+            self.leaseId = leaseId
+        }
+    }
+
     private var active: ActiveProcess?
     private var pendingStart: PendingStart?
     private let governor: CloakFFIHandle?
+    private let allowUngovernedForTesting: Bool
     private let restAfter: @Sendable () -> Duration?
     private let stateClock = Mutex<UInt64>(0)
     private var onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?
-    private var onPreemptWorkLeases: (@MainActor @Sendable ([String]) -> Void)?
+    private var onPreemptWorkLeases: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)?
     private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "mlx-serve-managed")
 
     public init(
         memoryGovernor: CloakFFIHandle? = nil,
+        allowUngovernedForTesting: Bool = false,
         restAfter: @escaping @Sendable () -> Duration? = { nil },
         onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)? = nil,
-        onPreemptWorkLeases: (@MainActor @Sendable ([String]) -> Void)? = nil
+        onPreemptWorkLeases: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)? = nil
     ) {
         self.governor = memoryGovernor
+        self.allowUngovernedForTesting = allowUngovernedForTesting
         self.restAfter = restAfter
         self.onStateChanged = onStateChanged
         self.onPreemptWorkLeases = onPreemptWorkLeases
@@ -184,7 +200,7 @@ public actor MlxServeManagedRuntime {
         self.onStateChanged = observer
     }
 
-    public func setWorkLeasePreemptionObserver(_ observer: (@MainActor @Sendable ([String]) -> Void)?) {
+    public func setWorkLeasePreemptionObserver(_ observer: (@MainActor @Sendable ([WorkPreemptionTarget]) async -> Bool)?) {
         self.onPreemptWorkLeases = observer
     }
 
@@ -755,22 +771,62 @@ public actor MlxServeManagedRuntime {
                 let kind, modelId: String
                 let estimatedBytes: UInt64
             }
+            struct AbortReq: Encodable {
+                let kind: String
+                let leaseId: UInt64
+            }
             struct AcquireRes: Decodable {
                 let blockedByInFlight: String?
-                let preemptWorkLeases: [String]?
+                let awaitingWorkPreemption: Bool?
+                let preemptWorkLeaseTokens: [WorkPreemptionTarget]?
             }
-            let plan: AcquireRes = try governor.call(
-                "acquire_heavy",
-                params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes)
-            )
-            if let blocker = plan.blockedByInFlight {
-                throw MlxServeManagedError.memoryGovernorBusy(blocker)
-            }
-            if let preempted = plan.preemptWorkLeases, !preempted.isEmpty, let observer = onPreemptWorkLeases {
-                await MainActor.run {
-                    observer(preempted)
+            let callAcquire: () throws -> AcquireRes = {
+                do {
+                    return try governor.call(
+                        "acquire_heavy",
+                        params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes)
+                    )
+                } catch {
+                    throw MlxServeManagedError.memoryGovernorUnavailable(error.localizedDescription)
                 }
             }
+            var plan = try callAcquire()
+            if plan.awaitingWorkPreemption == true {
+                let targets = plan.preemptWorkLeaseTokens ?? []
+                guard !targets.isEmpty, let observer = onPreemptWorkLeases else {
+                    for target in targets {
+                        let _: [String: Bool]? = try? governor.call(
+                            "abort_work_lease_preemption",
+                            params: AbortReq(kind: target.kind, leaseId: target.leaseId)
+                        )
+                    }
+                    throw MlxServeManagedError.memoryGovernorBusy(
+                        "Background work host must confirm shutdown before loading \(modelID)."
+                    )
+                }
+                let confirmed = await observer(targets)
+                if !confirmed || Task.isCancelled {
+                    for target in targets {
+                        let _: [String: Bool]? = try? governor.call(
+                            "abort_work_lease_preemption",
+                            params: AbortReq(kind: target.kind, leaseId: target.leaseId)
+                        )
+                    }
+                    try Task.checkCancellation()
+                    throw MlxServeManagedError.memoryGovernorBusy(
+                        "Background workload did not confirm shutdown; keeping its memory reserved."
+                    )
+                }
+                plan = try callAcquire()
+            }
+            if plan.awaitingWorkPreemption == true || plan.blockedByInFlight != nil {
+                let detail = plan.blockedByInFlight ?? "active workload"
+                throw MlxServeManagedError.memoryGovernorBusy(detail)
+            }
+        } else if !allowUngovernedForTesting {
+            throw MlxServeManagedError.memoryGovernorUnavailable(
+                "Memory governor handle is not initialized."
+            )
         }
 
         notifyState(RuntimeSnapshot(modelID: modelID, pid: 0, estimatedBytes: estimatedBytes, isLoading: true, baseURL: nil))

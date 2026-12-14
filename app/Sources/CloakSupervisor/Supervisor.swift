@@ -41,9 +41,16 @@ public final class Supervisor {
         case loraTraining
     }
 
+    public enum MemoryGovernorReadiness: Equatable, Sendable {
+        case ready(budgetBytes: UInt64)
+        case unavailable(reason: String)
+        case ungovernedForTesting
+    }
+
     public enum WorkLeaseOutcome: Equatable, Sendable {
-        case acquired(preemptWorkLeases: [String])
+        case acquired(leaseId: UInt64, preemptWorkLeases: [String])
         case denied(reason: String)
+        case unavailable(reason: String)
     }
 
     public struct LoadedLocalModel: Sendable, Equatable {
@@ -55,6 +62,11 @@ public final class Supervisor {
     public var coverPreferred: Bool { wantsCover() }
     public private(set) var check: StatusDocument.Check?; public private(set) var problem: String?
     public private(set) var resting = false; public private(set) var commands: [[String]] = []; public private(set) var lastMemoryPressureUnload: Date?
+    public private(set) var memoryGovernorReadiness: MemoryGovernorReadiness
+    public var memoryGovernorUnavailableReason: String? {
+        if case .unavailable(let reason) = memoryGovernorReadiness { return reason }
+        return nil
+    }
     public let manifest: Manifest; public let runtimePacks: RuntimePackManager
     @ObservationIgnored public let memoryGovernor: CloakFFIHandle?
     /// Shared Seatbelt-confined managed `mlx-serve` runtime actor sharing `memoryGovernor`
@@ -82,7 +94,7 @@ public final class Supervisor {
     private var localWorker = LocalWorker.none
     private var managedMlxSnapshot: MlxServeManagedRuntime.RuntimeSnapshot?
     @ObservationIgnored private var managedMlxStateGeneration: UInt64 = 0
-    @ObservationIgnored private var workLeasePreemptionHandlers: [WorkLeaseKind: @MainActor () -> Void] = [:]
+    @ObservationIgnored private var workLeasePreemptionHandlers: [WorkLeaseKind: @MainActor @Sendable (UInt64) async -> Bool] = [:]
     @ObservationIgnored private let layout: Layout; @ObservationIgnored private let hardware: Checks.Hardware
     @ObservationIgnored private let wantsCover: @MainActor () -> Bool; @ObservationIgnored private let restAfter: @Sendable () -> Duration?
     @ObservationIgnored private var stack = Stack(); @ObservationIgnored private var preparation: Task<Void, Never>?
@@ -135,17 +147,60 @@ public final class Supervisor {
         try self.init(manifest: manifest, layout: layout, hardware: .current, cover: cover, restAfter: restAfter)
     }
 
-    init(manifest: Manifest, layout: Layout, hardware: Checks.Hardware, cover: @escaping @MainActor () -> Bool, restAfter: @escaping @Sendable () -> Duration?) throws {
+    init(
+        manifest: Manifest,
+        layout: Layout,
+        hardware: Checks.Hardware,
+        cover: @escaping @MainActor () -> Bool,
+        restAfter: @escaping @Sendable () -> Duration?,
+        allowUngovernedForTesting: Bool = false
+    ) throws {
         self.manifest = manifest; self.layout = layout; self.runtimePacks = RuntimePackManager(manifest: manifest, layout: layout)
         self.hardware = hardware; wantsCover = cover; self.restAfter = restAfter
-        let gov = try? CloakFFIHandle(kind: "memory_governor", config: ["heavyIdleTimeoutSecs": 120])
-        if let gov {
+        if allowUngovernedForTesting {
+            self.memoryGovernor = nil
+            self.memoryGovernorReadiness = .ungovernedForTesting
+            self.managedMlxServe = MlxServeManagedRuntime(
+                memoryGovernor: nil,
+                allowUngovernedForTesting: true,
+                restAfter: restAfter
+            )
+        } else {
             struct BudgetReq: Encodable { let usableRam, sealedVmBytes, darkbloomReserve, marginBytes: UInt64 }
+            struct BudgetRes: Decodable { let updated: Bool }
+            var readyGov: CloakFFIHandle?
+            let readiness: MemoryGovernorReadiness
             let usable = MacHardwareProfile.current.authoritativeUsableMemoryBytes
-            let _: [String: Bool]? = try? gov.call("set_memory_budget", params: BudgetReq(usableRam: usable, sealedVmBytes: 0, darkbloomReserve: 0, marginBytes: 0))
+            if usable == 0 {
+                readiness = .unavailable(reason: "Could not determine usable unified memory budget for this Mac.")
+            } else {
+                do {
+                    let gov = try CloakFFIHandle(kind: "memory_governor", config: ["heavyIdleTimeoutSecs": 120])
+                    let res: BudgetRes = try gov.call(
+                        "set_memory_budget",
+                        params: BudgetReq(usableRam: usable, sealedVmBytes: 0, darkbloomReserve: 0, marginBytes: 0)
+                    )
+                    if res.updated {
+                        readyGov = gov
+                        readiness = .ready(budgetBytes: usable)
+                    } else {
+                        readiness = .unavailable(reason: "Memory coordinator rejected budget configuration.")
+                    }
+                } catch {
+                    readiness = .unavailable(reason: "Memory coordinator initialization failed: \(error.localizedDescription)")
+                }
+            }
+            self.memoryGovernor = readyGov
+            self.memoryGovernorReadiness = readiness
+            if case .unavailable(let reason) = readiness {
+                logger.error("MemoryGovernor unavailable at startup: \(reason, privacy: .public)")
+            }
+            self.managedMlxServe = MlxServeManagedRuntime(
+                memoryGovernor: readyGov,
+                allowUngovernedForTesting: false,
+                restAfter: restAfter
+            )
         }
-        self.memoryGovernor = gov
-        self.managedMlxServe = MlxServeManagedRuntime(memoryGovernor: gov, restAfter: restAfter)
         try Places.makeOwnerOnly(layout.bootFiles); try Guest.removeBootFiles(in: layout.bootFiles)
         installMemoryPressureMonitor()
         let mlx = self.managedMlxServe
@@ -153,15 +208,16 @@ public final class Supervisor {
             await mlx.setStateObserver { [weak self] generation, snap in
                 self?.applyManagedMlxState(generation: generation, snapshot: snap)
             }
-            await mlx.setWorkLeasePreemptionObserver { [weak self] kinds in
-                self?.handlePreemptedWorkLeases(kinds)
+            await mlx.setWorkLeasePreemptionObserver { [weak self] targets in
+                guard let self else { return false }
+                return await self.preemptWorkLeasesAndAwaitConfirmation(targets)
             }
         }
     }
 
     public func registerWorkLeasePreemptionHandler(
         for kind: WorkLeaseKind,
-        handler: @escaping @MainActor () -> Void
+        handler: @escaping @MainActor @Sendable (UInt64) async -> Bool
     ) {
         workLeasePreemptionHandlers[kind] = handler
     }
@@ -172,8 +228,17 @@ public final class Supervisor {
         priority: String = "backgroundWork",
         preemptibility: String = "checkpointable"
     ) -> WorkLeaseOutcome {
+        switch memoryGovernorReadiness {
+        case .ungovernedForTesting:
+            return .acquired(leaseId: 0, preemptWorkLeases: [])
+        case .unavailable(let reason):
+            logger.error("MemoryGovernor unavailable; refused work lease \(kind.rawValue, privacy: .public): \(reason, privacy: .public)")
+            return .unavailable(reason: reason)
+        case .ready:
+            break
+        }
         guard let gov = memoryGovernor else {
-            return .acquired(preemptWorkLeases: [])
+            return .unavailable(reason: "Memory coordinator handle is unavailable.")
         }
         struct Req: Encodable {
             let kind: String
@@ -182,6 +247,7 @@ public final class Supervisor {
             let preemptibility: String
         }
         struct Plan: Decodable {
+            let leaseId: UInt64?
             let preemptWorkLeases: [String]?
         }
         struct Denied: Decodable {
@@ -189,6 +255,7 @@ public final class Supervisor {
         }
         struct Res: Decodable {
             let acquired: Bool
+            let leaseId: UInt64?
             let plan: Plan?
             let denied: Denied?
         }
@@ -203,11 +270,11 @@ public final class Supervisor {
                 )
             )
             if res.acquired {
-                let preempted = res.plan?.preemptWorkLeases ?? []
-                if !preempted.isEmpty {
-                    handlePreemptedWorkLeases(preempted)
+                guard let leaseId = res.leaseId ?? res.plan?.leaseId, leaseId > 0 else {
+                    logger.error("MemoryGovernor returned acquired work lease without valid leaseId for \(kind.rawValue, privacy: .public)")
+                    return .unavailable(reason: "Memory coordinator returned an invalid lease token.")
                 }
-                return .acquired(preemptWorkLeases: preempted)
+                return .acquired(leaseId: leaseId, preemptWorkLeases: res.plan?.preemptWorkLeases ?? [])
             }
             let reason = res.denied?.reason
                 ?? "Another GPU-serving workload or memory budget limit is active on this Mac."
@@ -215,16 +282,39 @@ public final class Supervisor {
             return .denied(reason: reason)
         } catch {
             logger.error("MemoryGovernor work lease RPC failed for \(kind.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return .denied(reason: "Memory coordinator could not verify headroom for \(kind.rawValue).")
+            return .unavailable(reason: "Memory coordinator RPC failed: \(error.localizedDescription)")
         }
     }
 
-    public func releaseWorkLease(_ kind: WorkLeaseKind) {
-        guard let gov = memoryGovernor else { return }
+    @discardableResult
+    public func releaseWorkLease(_ kind: WorkLeaseKind, leaseId: UInt64? = nil) -> Bool {
+        guard let gov = memoryGovernor else { return false }
         struct Req: Encodable {
             let kind: String
+            let leaseId: UInt64?
         }
-        let _: [String: Bool]? = try? gov.call("release_work_lease", params: Req(kind: kind.rawValue))
+        struct Res: Decodable {
+            let released: Bool
+        }
+        let res: Res? = try? gov.call("release_work_lease", params: Req(kind: kind.rawValue, leaseId: leaseId))
+        return res?.released ?? false
+    }
+
+    @discardableResult
+    public func abortWorkLeasePreemption(_ kind: WorkLeaseKind, leaseId: UInt64? = nil) -> Bool {
+        guard let gov = memoryGovernor else { return false }
+        struct Req: Encodable {
+            let kind: String
+            let leaseId: UInt64?
+        }
+        struct Res: Decodable {
+            let aborted: Bool
+        }
+        let res: Res? = try? gov.call(
+            "abort_work_lease_preemption",
+            params: Req(kind: kind.rawValue, leaseId: leaseId)
+        )
+        return res?.aborted ?? false
     }
 
     @discardableResult
@@ -232,35 +322,135 @@ public final class Supervisor {
         kind: String,
         estimatedBytes: UInt64,
         priority: String = "foregroundUser"
-    ) -> Bool {
-        guard let gov = memoryGovernor else { return true }
+    ) -> WorkLeaseOutcome {
+        switch memoryGovernorReadiness {
+        case .ungovernedForTesting:
+            return .acquired(leaseId: 0, preemptWorkLeases: [])
+        case .unavailable(let reason):
+            return .unavailable(reason: reason)
+        case .ready:
+            break
+        }
+        guard let gov = memoryGovernor else {
+            return .unavailable(reason: "Memory coordinator handle is unavailable.")
+        }
         struct Req: Encodable {
             let kind: String
             let estimatedBytes: UInt64
             let priority: String
         }
+        struct Denied: Decodable {
+            let reason: String
+        }
         struct Res: Decodable {
             let acquired: Bool
             let preemptWorkLeases: [String]?
+            let denied: Denied?
         }
-        guard let res: Res = try? gov.call(
-            "acquire_auxiliary",
-            params: Req(kind: kind, estimatedBytes: estimatedBytes, priority: priority)
-        ) else {
-            return false
+        do {
+            let res: Res = try gov.call(
+                "acquire_auxiliary",
+                params: Req(kind: kind, estimatedBytes: estimatedBytes, priority: priority)
+            )
+            if res.acquired {
+                return .acquired(leaseId: 0, preemptWorkLeases: res.preemptWorkLeases ?? [])
+            }
+            return .denied(reason: res.denied?.reason ?? "Insufficient unified memory for auxiliary runtime \(kind).")
+        } catch {
+            return .unavailable(reason: "Memory coordinator RPC failed for auxiliary \(kind): \(error.localizedDescription)")
         }
-        if res.acquired, let preempted = res.preemptWorkLeases, !preempted.isEmpty {
-            handlePreemptedWorkLeases(preempted)
-        }
-        return res.acquired
     }
 
-    internal func handlePreemptedWorkLeases(_ rawKinds: [String]) {
-        for raw in rawKinds {
-            guard let kind = WorkLeaseKind(rawValue: raw) else { continue }
-            logger.notice("MemoryGovernor preempting checkpointable work lease \(raw, privacy: .public) for higher-priority local inference")
-            workLeasePreemptionHandlers[kind]?()
+    /// Requests confirmed shutdown from every preempted background work runtime without holding
+    /// any governor lock across asynchronous waits. Fails closed on missing handlers, stop failure,
+    /// timeout, or task cancellation while preserving unconfirmed reservations in MemoryGovernor.
+    internal func preemptWorkLeasesAndAwaitConfirmation(
+        _ targets: [MlxServeManagedRuntime.WorkPreemptionTarget]
+    ) async -> Bool {
+        guard !targets.isEmpty else { return false }
+        var allConfirmed = true
+        for target in targets {
+            guard !Task.isCancelled,
+                  let kind = WorkLeaseKind(rawValue: target.kind),
+                  let handler = workLeasePreemptionHandlers[kind] else {
+                allConfirmed = false
+                break
+            }
+            logger.notice("MemoryGovernor awaiting confirmed shutdown of \(target.kind, privacy: .public) (lease \(target.leaseId))")
+            let confirmed = await handler(target.leaseId)
+            if !confirmed || Task.isCancelled {
+                allConfirmed = false
+                break
+            }
         }
+        if !allConfirmed {
+            for target in targets {
+                if let kind = WorkLeaseKind(rawValue: target.kind) {
+                    _ = abortWorkLeasePreemption(kind, leaseId: target.leaseId)
+                }
+            }
+        }
+        return allConfirmed
+    }
+
+    private func acquireHeavyForegroundLease(
+        modelId: String,
+        estimatedBytes: UInt64
+    ) async throws(AnswerStop) -> Bool {
+        switch memoryGovernorReadiness {
+        case .ungovernedForTesting:
+            return false
+        case .unavailable(let reason):
+            problem = "Memory coordinator unavailable: \(reason)"
+            logger.error("MemoryGovernor unavailable; refusing localChat load for \(modelId, privacy: .public): \(reason, privacy: .public)")
+            throw .failed(.workerUnavailable)
+        case .ready:
+            break
+        }
+        guard let gov = memoryGovernor else {
+            problem = "Memory coordinator unavailable."
+            throw .failed(.workerUnavailable)
+        }
+        struct AcqReq: Encodable {
+            let kind, modelId: String
+            let estimatedBytes: UInt64
+        }
+        struct AcqRes: Decodable {
+            let blockedByInFlight: String?
+            let awaitingWorkPreemption: Bool?
+            let preemptWorkLeaseTokens: [MlxServeManagedRuntime.WorkPreemptionTarget]?
+        }
+        func callAcquire() throws(AnswerStop) -> AcqRes {
+            do {
+                return try gov.call(
+                    "acquire_heavy",
+                    params: AcqReq(kind: "localChat", modelId: modelId, estimatedBytes: estimatedBytes)
+                )
+            } catch {
+                problem = "Memory coordinator unavailable: \(error.localizedDescription)"
+                logger.error("MemoryGovernor acquire_heavy RPC failed: \(error.localizedDescription, privacy: .public)")
+                throw .failed(.workerUnavailable)
+            }
+        }
+        var plan = try callAcquire()
+        if plan.awaitingWorkPreemption == true {
+            let targets = plan.preemptWorkLeaseTokens ?? []
+            let confirmed = await preemptWorkLeasesAndAwaitConfirmation(targets)
+            if Task.isCancelled { throw .stopped }
+            if !confirmed {
+                problem = "Insufficient unified memory: background workload did not confirm shutdown."
+                logger.warning("MemoryGovernor refused localChat load because background workload did not confirm shutdown")
+                throw .failed(.workerUnavailable)
+            }
+            plan = try callAcquire()
+        }
+        if plan.awaitingWorkPreemption == true || plan.blockedByInFlight != nil {
+            let blocker = plan.blockedByInFlight ?? "active workload"
+            problem = "Insufficient unified memory: \(blocker) is currently occupying the budget."
+            logger.warning("MemoryGovernor blocked overlapping heavy localChat load while \(blocker, privacy: .public) is active")
+            throw .failed(.workerUnavailable)
+        }
+        return true
     }
 
     internal func applyManagedMlxState(generation: UInt64, snapshot: MlxServeManagedRuntime.RuntimeSnapshot?) {
@@ -463,30 +653,10 @@ public final class Supervisor {
                 if !t.isEmpty { h(t) }
             }
         }
-        var acquiredGovernorLease = false
-        if let gov = memoryGovernor {
-            struct AcqReq: Encodable {
-                let kind, modelId: String
-                let estimatedBytes: UInt64
-            }
-            struct AcqRes: Decodable {
-                let blockedByInFlight: String?
-                let preemptWorkLeases: [String]?
-            }
-            if let plan: AcqRes = try? gov.call(
-                "acquire_heavy",
-                params: AcqReq(kind: "localChat", modelId: model.name, estimatedBytes: model.memory)
-            ) {
-                if let blocker = plan.blockedByInFlight {
-                    logger.warning("MemoryGovernor blocked overlapping heavy localChat load while \(blocker, privacy: .public) is active")
-                    throw .failed(.workerUnavailable)
-                }
-                if let preempted = plan.preemptWorkLeases, !preempted.isEmpty {
-                    handlePreemptedWorkLeases(preempted)
-                }
-                acquiredGovernorLease = true
-            }
-        }
+        let acquiredGovernorLease = try await acquireHeavyForegroundLease(
+            modelId: model.name,
+            estimatedBytes: model.memory
+        )
         defer {
             if acquiredGovernorLease, let gov = memoryGovernor {
                 struct RelReq: Encodable { let kind, modelId: String }

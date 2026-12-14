@@ -476,6 +476,7 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
                     "evictModels": plan.evict_models,
                     "evictAuxiliaries": plan.evict_auxiliaries,
                     "preemptWorkLeases": plan.preempt_work_leases,
+                    "preemptWorkLeaseTokens": plan.preempt_work_lease_tokens,
                 })),
                 Err(denied) => Ok(json!({
                     "acquired": false,
@@ -503,6 +504,7 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
             ) {
                 Ok(plan) => Ok(json!({
                     "acquired": true,
+                    "leaseId": plan.lease_id,
                     "plan": plan,
                 })),
                 Err(denied) => Ok(json!({
@@ -512,8 +514,22 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
             }
         }
         (HandleInner::MemoryGovernor(gov), "release_work_lease") => {
-            let kind = ffi_params!(params; kind: WorkLeaseKind).kind;
-            Ok(json!({ "released": gov.release_work_lease(kind) }))
+            let p = ffi_params!(
+                params;
+                kind: WorkLeaseKind,
+                #[serde(default)]
+                lease_id: Option<u64>
+            );
+            Ok(json!({ "released": gov.release_work_lease_with_token(p.kind, p.lease_id) }))
+        }
+        (HandleInner::MemoryGovernor(gov), "abort_work_lease_preemption") => {
+            let p = ffi_params!(
+                params;
+                kind: WorkLeaseKind,
+                #[serde(default)]
+                lease_id: Option<u64>
+            );
+            Ok(json!({ "aborted": gov.abort_work_lease_preemption(p.kind, p.lease_id) }))
         }
         (HandleInner::MemoryGovernor(gov), "sweep_idle") => { let (h, a) = gov.sweep_idle(Instant::now()); Ok(json!({ "evictHeavy": h, "evictAuxiliaries": a })) }
         (HandleInner::MemoryGovernor(gov), "handle_memory_pressure") => { let (h, a) = gov.handle_memory_pressure(ffi_params!(params; level: MemoryPressureLevel).level); Ok(json!({ "evictHeavy": h, "evictAuxiliaries": a })) }
@@ -640,6 +656,8 @@ mod work_lease_tests {
         )
         .unwrap();
         assert_eq!(db["acquired"], json!(true));
+        let db_lease_id = db["leaseId"].as_u64().unwrap();
+        assert!(db_lease_id > 0);
 
         let malibu = invoke(
             h,
@@ -649,7 +667,50 @@ mod work_lease_tests {
         .unwrap();
         assert_eq!(malibu["acquired"], json!(false));
 
-        // Foreground heavy model load preempts checkpointable Darkbloom lease cleanly.
+        // Foreground heavy model requests acknowledged preemption while KEEPING Darkbloom reserved!
+        let fg_wait = invoke(
+            h,
+            "acquire_heavy",
+            json!({ "kind": "localChat", "modelId": "qwen-8b", "estimatedBytes": 8 * gib }),
+        )
+        .unwrap();
+        assert_eq!(fg_wait["awaitingWorkPreemption"], json!(true));
+        assert!(!fg_wait["blockedByInFlight"].is_null());
+        assert_eq!(fg_wait["preemptWorkLeases"], json!(["darkbloom"]));
+        assert_eq!(fg_wait["preemptWorkLeaseTokens"][0]["leaseId"], json!(db_lease_id));
+
+        // Failed/aborted stop preserves Darkbloom reservation; stale lease token is ignored.
+        let aborted = invoke(
+            h,
+            "abort_work_lease_preemption",
+            json!({ "kind": "darkbloom", "leaseId": db_lease_id }),
+        )
+        .unwrap();
+        assert_eq!(aborted["aborted"], json!(true));
+        let wrong_rel = invoke(
+            h,
+            "release_work_lease",
+            json!({ "kind": "darkbloom", "leaseId": db_lease_id + 1 }),
+        )
+        .unwrap();
+        assert_eq!(wrong_rel["released"], json!(false));
+
+        // Confirmed stop with exact lease token releases exactly once, allowing foreground retry.
+        let ok_rel = invoke(
+            h,
+            "release_work_lease",
+            json!({ "kind": "darkbloom", "leaseId": db_lease_id }),
+        )
+        .unwrap();
+        assert_eq!(ok_rel["released"], json!(true));
+        let dup_rel = invoke(
+            h,
+            "release_work_lease",
+            json!({ "kind": "darkbloom", "leaseId": db_lease_id }),
+        )
+        .unwrap();
+        assert_eq!(dup_rel["released"], json!(false));
+
         let fg = invoke(
             h,
             "acquire_heavy",
@@ -657,7 +718,7 @@ mod work_lease_tests {
         )
         .unwrap();
         assert!(fg["blockedByInFlight"].is_null());
-        assert_eq!(fg["preemptWorkLeases"], json!(["darkbloom"]));
+        assert_eq!(fg["awaitingWorkPreemption"], json!(false));
 
         invoke(
             h,

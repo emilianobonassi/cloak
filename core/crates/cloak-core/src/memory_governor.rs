@@ -169,9 +169,11 @@ impl WorkLeaseKind {
 
 #[derive(Debug, Clone)]
 struct WorkLeaseSlot {
+    lease_id: u64,
     priority: LeasePriority,
     preemptibility: Preemptibility,
     estimated_bytes: u64,
+    preempting: bool,
     last_used: Instant,
 }
 
@@ -179,9 +181,20 @@ struct WorkLeaseSlot {
 #[serde(rename_all = "camelCase")]
 pub struct ActiveWorkLeaseInfo {
     pub kind: WorkLeaseKind,
+    #[serde(default)]
+    pub lease_id: u64,
     pub priority: LeasePriority,
     pub preemptibility: Preemptibility,
     pub estimated_bytes: u64,
+    #[serde(default)]
+    pub preempting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkPreemptionTarget {
+    pub kind: WorkLeaseKind,
+    pub lease_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +204,8 @@ pub struct AdmissionDenied {
     pub budget_bytes: u64,
     pub in_use_non_preemptible_bytes: u64,
     pub reason: String,
+    #[serde(default)]
+    pub awaiting_work_preemption: Vec<WorkPreemptionTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,14 +214,17 @@ pub struct AcquireAuxiliaryPlan {
     #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
     #[serde(default)] pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
     #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcquireWorkLeasePlan {
+    #[serde(default)] pub lease_id: u64,
     #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
     #[serde(default)] pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
     #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +246,8 @@ pub struct AcquireHeavyPlan {
     #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
     pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
     #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
+    #[serde(default)] pub awaiting_work_preemption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub blocked_by_in_flight: Option<HeavyModelKind>,
 }
 
@@ -253,6 +273,7 @@ struct GovernorState {
     heavy_slots: Vec<HeavySlot>,
     auxiliaries: BTreeMap<AuxiliaryRuntimeKind, AuxiliarySlot>,
     work_leases: BTreeMap<WorkLeaseKind, WorkLeaseSlot>,
+    next_work_lease_id: u64,
     evicted_in_flight_heavy: BTreeMap<(HeavyModelKind, String), u32>,
     evicted_in_flight_aux: BTreeMap<AuxiliaryRuntimeKind, u32>,
     heavy_idle_timeout: Option<Duration>,
@@ -261,6 +282,11 @@ struct GovernorState {
 }
 
 impl GovernorState {
+    fn alloc_work_lease_id(&mut self) -> u64 {
+        self.next_work_lease_id = self.next_work_lease_id.wrapping_add(1).max(1);
+        self.next_work_lease_id
+    }
+
     fn total_bytes(&self) -> u64 {
         let h: u64 = self.heavy_slots.iter().map(|s| s.estimated_bytes).sum();
         let a: u64 = self.auxiliaries.values().map(|s| s.estimated_bytes).sum();
@@ -277,8 +303,10 @@ impl GovernorState {
         h.saturating_add(a).saturating_add(w)
     }
 
-    /// Evicts idle heavy slots (excluding optional protected slot), idle auxiliaries (excluding optional kind),
-    /// and checkpointable lower-priority work leases until `total_bytes() + needed_delta <= budget`.
+    /// Evicts idle heavy slots (excluding optional protected slot) and idle auxiliaries, and marks
+    /// checkpointable lower-priority work leases `preempting = true` WITHOUT releasing their bytes.
+    /// Outgoing work-lease bytes remain accounted for in `total_bytes()` until shutdown is confirmed
+    /// via `release_work_lease_with_token`.
     fn reclaim_to_fit(
         &mut self,
         budget: u64,
@@ -286,19 +314,14 @@ impl GovernorState {
         requester_priority: LeasePriority,
         protect_heavy: Option<(HeavyModelKind, &str)>,
         protect_aux: Option<AuxiliaryRuntimeKind>,
-    ) -> (Vec<(HeavyModelKind, String)>, Vec<AuxiliaryRuntimeKind>, Vec<WorkLeaseKind>) {
-        let (mut evict_models, mut evict_auxiliaries, mut preempt_work_leases) = (Vec::new(), Vec::new(), Vec::new());
-        // 1. Preempt checkpointable strictly lower-priority work leases first (lowest urgency first).
-        while self.total_bytes().saturating_add(needed_delta) > budget {
-            let candidate = self.work_leases.iter()
-                .filter(|(_, s)| s.priority > requester_priority && s.preemptibility == Preemptibility::Checkpointable)
-                .max_by_key(|(_, s)| (s.priority, std::cmp::Reverse(s.last_used)))
-                .map(|(k, _)| *k);
-            let Some(k) = candidate else { break };
-            self.work_leases.remove(&k);
-            preempt_work_leases.push(k);
-        }
-        // 2. Evict oldest idle heavy slots (excluding protected slot).
+    ) -> (
+        Vec<(HeavyModelKind, String)>,
+        Vec<AuxiliaryRuntimeKind>,
+        Vec<WorkPreemptionTarget>,
+    ) {
+        let (mut evict_models, mut evict_auxiliaries, mut preempt_targets) =
+            (Vec::new(), Vec::new(), Vec::new());
+        // 1. Evict oldest idle heavy slots (excluding protected slot) that are already quiescent.
         while self.total_bytes().saturating_add(needed_delta) > budget {
             let idx = self.heavy_slots.iter().enumerate()
                 .filter(|(_, s)| s.in_flight == 0 && protect_heavy.is_none_or(|(pk, pid)| !(s.kind == pk && s.model_id == pid)))
@@ -308,7 +331,7 @@ impl GovernorState {
             let rem = self.heavy_slots.remove(i);
             evict_models.push((rem.kind, rem.model_id));
         }
-        // 3. Evict idle auxiliaries (excluding protected kind).
+        // 2. Evict idle auxiliaries (excluding protected kind).
         while self.total_bytes().saturating_add(needed_delta) > budget {
             let candidate = self.auxiliaries.iter()
                 .filter(|(k, s)| s.in_flight == 0 && protect_aux != Some(**k))
@@ -318,7 +341,32 @@ impl GovernorState {
             self.auxiliaries.remove(&k);
             evict_auxiliaries.push(k);
         }
-        (evict_models, evict_auxiliaries, preempt_work_leases)
+        // 3. If budget is still short, request acknowledged preemption of checkpointable strictly
+        //    lower-priority work leases, keeping their bytes reserved until shutdown confirms.
+        let mut projected_reclaimed: u64 = 0;
+        let shortfall = self.total_bytes().saturating_add(needed_delta).saturating_sub(budget);
+        if shortfall > 0 {
+            let mut candidates: Vec<(WorkLeaseKind, u64, LeasePriority, Instant, u64)> = self
+                .work_leases
+                .iter()
+                .filter(|(_, s)| {
+                    s.priority > requester_priority && s.preemptibility == Preemptibility::Checkpointable
+                })
+                .map(|(k, s)| (*k, s.lease_id, s.priority, s.last_used, s.estimated_bytes))
+                .collect();
+            candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
+            for (kind, lease_id, _, _, est_bytes) in candidates {
+                if projected_reclaimed >= shortfall {
+                    break;
+                }
+                if let Some(slot) = self.work_leases.get_mut(&kind) {
+                    slot.preempting = true;
+                }
+                preempt_targets.push(WorkPreemptionTarget { kind, lease_id });
+                projected_reclaimed = projected_reclaimed.saturating_add(est_bytes);
+            }
+        }
+        (evict_models, evict_auxiliaries, preempt_targets)
     }
 }
 
@@ -356,16 +404,22 @@ impl MemoryGovernor {
                 if base_non_preempt.saturating_add(extra_if_idle).saturating_add(delta) > budget {
                     return AcquireHeavyPlan {
                         evict_previous: None, evict_previous_model_id: None,
-                        evict_models: Vec::new(), evict_auxiliaries: Vec::new(), preempt_work_leases: Vec::new(),
+                        evict_models: Vec::new(), evict_auxiliaries: Vec::new(),
+                        preempt_work_leases: Vec::new(), preempt_work_lease_tokens: Vec::new(),
+                        awaiting_work_preemption: false,
                         blocked_by_in_flight: Some(g.heavy_slots.iter().find(|s| s.in_flight > 0).map_or(kind, |s| s.kind)),
                     };
                 }
-                let (evict_models, evict_auxiliaries, preempt_work_leases) =
+                let (evict_models, evict_auxiliaries, preempt_tokens) =
                     g.reclaim_to_fit(budget, delta, LeasePriority::ForegroundUser, Some((kind, &model_id)), None);
+                let preempt_work_leases: Vec<WorkLeaseKind> = preempt_tokens.iter().map(|t| t.kind).collect();
                 if g.total_bytes().saturating_add(delta) > budget {
+                    let awaiting = !preempt_tokens.is_empty();
                     return AcquireHeavyPlan {
                         evict_previous: None, evict_previous_model_id: None,
                         evict_models, evict_auxiliaries, preempt_work_leases,
+                        preempt_work_lease_tokens: preempt_tokens,
+                        awaiting_work_preemption: awaiting,
                         blocked_by_in_flight: Some(kind),
                     };
                 }
@@ -375,15 +429,25 @@ impl MemoryGovernor {
                     s.estimated_bytes = estimated_bytes;
                 }
                 let (evict_previous, evict_previous_model_id) = evict_models.first().map_or((None, None), |(k, id)| (Some(*k), Some(id.clone())));
-                return AcquireHeavyPlan { evict_previous, evict_previous_model_id, evict_models, evict_auxiliaries, preempt_work_leases, blocked_by_in_flight: None };
+                return AcquireHeavyPlan {
+                    evict_previous, evict_previous_model_id, evict_models, evict_auxiliaries,
+                    preempt_work_leases, preempt_work_lease_tokens: preempt_tokens,
+                    awaiting_work_preemption: false, blocked_by_in_flight: None,
+                };
             }
             let s = &mut g.heavy_slots[existing_idx];
             s.in_flight = s.in_flight.saturating_add(1);
             s.last_used = now;
             s.estimated_bytes = estimated_bytes;
-            return AcquireHeavyPlan { evict_previous: None, evict_previous_model_id: None, evict_models: Vec::new(), evict_auxiliaries: Vec::new(), preempt_work_leases: Vec::new(), blocked_by_in_flight: None };
+            return AcquireHeavyPlan {
+                evict_previous: None, evict_previous_model_id: None,
+                evict_models: Vec::new(), evict_auxiliaries: Vec::new(),
+                preempt_work_leases: Vec::new(), preempt_work_lease_tokens: Vec::new(),
+                awaiting_work_preemption: false, blocked_by_in_flight: None,
+            };
         }
-        let (mut evict_models, mut evict_auxiliaries, mut preempt_work_leases, mut blocked_by_in_flight) = (Vec::new(), Vec::new(), Vec::new(), None);
+        let (mut evict_models, mut evict_auxiliaries, mut preempt_tokens, mut awaiting_work_preemption, mut blocked_by_in_flight) =
+            (Vec::new(), Vec::new(), Vec::new(), false, None);
         if let Some(budget) = g.memory_budget_bytes {
             let non_preempt = g.non_preemptible_bytes_for(LeasePriority::ForegroundUser);
             if non_preempt.saturating_add(estimated_bytes) > budget {
@@ -394,8 +458,9 @@ impl MemoryGovernor {
                 let (em, ea, pw) = g.reclaim_to_fit(budget, estimated_bytes, LeasePriority::ForegroundUser, None, None);
                 evict_models = em;
                 evict_auxiliaries = ea;
-                preempt_work_leases = pw;
+                preempt_tokens = pw;
                 if g.total_bytes().saturating_add(estimated_bytes) > budget {
+                    awaiting_work_preemption = !preempt_tokens.is_empty();
                     blocked_by_in_flight = Some(
                         g.heavy_slots.iter().find(|s| s.in_flight > 0).map_or(kind, |s| s.kind),
                     );
@@ -412,8 +477,13 @@ impl MemoryGovernor {
                 g.auxiliaries.retain(|k, s| if s.in_flight == 0 { evict_auxiliaries.push(*k); false } else { true });
             }
         }
+        let preempt_work_leases: Vec<WorkLeaseKind> = preempt_tokens.iter().map(|t| t.kind).collect();
         let (evict_previous, evict_previous_model_id) = evict_models.first().map_or((None, None), |(k, id)| (Some(*k), Some(id.clone())));
-        AcquireHeavyPlan { evict_previous, evict_previous_model_id, evict_models, evict_auxiliaries, preempt_work_leases, blocked_by_in_flight }
+        AcquireHeavyPlan {
+            evict_previous, evict_previous_model_id, evict_models, evict_auxiliaries,
+            preempt_work_leases, preempt_work_lease_tokens: preempt_tokens,
+            awaiting_work_preemption, blocked_by_in_flight,
+        }
     }
 
     /// Begins a 4-state cancellation for an in-flight heavy lease, holding `in_flight`
@@ -526,7 +596,8 @@ impl MemoryGovernor {
         let mut g = self.state.lock().expect("memory governor lock");
         let existing_bytes = g.auxiliaries.get(&kind).map_or(0, |s| s.estimated_bytes);
         let delta = estimated_bytes.saturating_sub(existing_bytes);
-        let (mut evict_models, mut evict_auxiliaries, mut preempt_work_leases) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut evict_models, mut evict_auxiliaries, mut preempt_tokens) =
+            (Vec::new(), Vec::new(), Vec::new());
         if delta > 0
             && let Some(budget) = g.memory_budget_bytes
         {
@@ -538,18 +609,25 @@ impl MemoryGovernor {
                     budget_bytes: budget,
                     in_use_non_preemptible_bytes: non_preempt,
                     reason: format!("auxiliary {kind:?} exceeds configured memory budget"),
+                    awaiting_work_preemption: Vec::new(),
                 });
             }
             let (em, ea, pw) = g.reclaim_to_fit(budget, delta, priority, None, Some(kind));
             evict_models = em;
             evict_auxiliaries = ea;
-            preempt_work_leases = pw;
+            preempt_tokens = pw;
             if g.total_bytes().saturating_add(delta) > budget {
+                let reason = if preempt_tokens.is_empty() {
+                    format!("insufficient reclaimable memory for auxiliary {kind:?}")
+                } else {
+                    format!("awaiting confirmed shutdown of preempted work lease(s) for auxiliary {kind:?}")
+                };
                 return Err(AdmissionDenied {
                     requested_bytes: estimated_bytes,
                     budget_bytes: budget,
                     in_use_non_preemptible_bytes: g.total_bytes(),
-                    reason: format!("insufficient reclaimable memory for auxiliary {kind:?}"),
+                    reason,
+                    awaiting_work_preemption: preempt_tokens,
                 });
             }
         }
@@ -562,7 +640,13 @@ impl MemoryGovernor {
         e.estimated_bytes = estimated_bytes;
         e.in_flight = e.in_flight.saturating_add(1);
         e.last_used = now;
-        Ok(AcquireAuxiliaryPlan { evict_models, evict_auxiliaries, preempt_work_leases })
+        let preempt_work_leases: Vec<WorkLeaseKind> = preempt_tokens.iter().map(|t| t.kind).collect();
+        Ok(AcquireAuxiliaryPlan {
+            evict_models,
+            evict_auxiliaries,
+            preempt_work_leases,
+            preempt_work_lease_tokens: preempt_tokens,
+        })
     }
 
     /// Legacy auxiliary entry point now routed through the universal budget admission gate
@@ -573,7 +657,7 @@ impl MemoryGovernor {
 
     /// Universal resource authority admission for Work hosts (Darkbloom/Antseed/Malibu),
     /// provers, notebooks, VMs, and background seeding. Enforces default max 1 active
-    /// background GPU-serving lease and checkpoint-aware preemption.
+    /// background GPU-serving lease and acknowledged checkpoint preemption.
     pub fn try_acquire_work_lease(
         &self,
         kind: WorkLeaseKind,
@@ -583,6 +667,15 @@ impl MemoryGovernor {
         now: Instant,
     ) -> Result<AcquireWorkLeasePlan, AdmissionDenied> {
         let mut g = self.state.lock().expect("memory governor lock");
+        if g.work_leases.get(&kind).is_some_and(|s| s.preempting) {
+            return Err(AdmissionDenied {
+                requested_bytes: estimated_bytes,
+                budget_bytes: g.memory_budget_bytes.unwrap_or(0),
+                in_use_non_preemptible_bytes: g.total_bytes(),
+                reason: format!("previous {kind:?} lease is still shutting down"),
+                awaiting_work_preemption: Vec::new(),
+            });
+        }
         if kind.is_background_gpu_serving() && priority == LeasePriority::BackgroundWork {
             let conflicting = g.work_leases.keys().any(|k| *k != kind && k.is_background_gpu_serving());
             if conflicting {
@@ -591,12 +684,14 @@ impl MemoryGovernor {
                     budget_bytes: g.memory_budget_bytes.unwrap_or(0),
                     in_use_non_preemptible_bytes: g.total_bytes(),
                     reason: "conservative default permits at most 1 active background GPU-serving lease".into(),
+                    awaiting_work_preemption: Vec::new(),
                 });
             }
         }
         let existing_bytes = g.work_leases.get(&kind).map_or(0, |s| s.estimated_bytes);
         let delta = estimated_bytes.saturating_sub(existing_bytes);
-        let (mut evict_models, mut evict_auxiliaries, mut preempt_work_leases) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut evict_models, mut evict_auxiliaries, mut preempt_tokens) =
+            (Vec::new(), Vec::new(), Vec::new());
         if delta > 0
             && let Some(budget) = g.memory_budget_bytes
         {
@@ -607,28 +702,92 @@ impl MemoryGovernor {
                     budget_bytes: budget,
                     in_use_non_preemptible_bytes: non_preempt,
                     reason: format!("work lease {kind:?} exceeds configured memory budget"),
+                    awaiting_work_preemption: Vec::new(),
                 });
             }
             let (em, ea, pw) = g.reclaim_to_fit(budget, delta, priority, None, None);
             evict_models = em;
             evict_auxiliaries = ea;
-            preempt_work_leases = pw;
+            preempt_tokens = pw;
             if g.total_bytes().saturating_add(delta) > budget {
+                let reason = if preempt_tokens.is_empty() {
+                    format!("insufficient reclaimable memory for work lease {kind:?}")
+                } else {
+                    format!("awaiting confirmed shutdown of preempted work lease(s) for {kind:?}")
+                };
                 return Err(AdmissionDenied {
                     requested_bytes: estimated_bytes,
                     budget_bytes: budget,
                     in_use_non_preemptible_bytes: g.total_bytes(),
-                    reason: format!("insufficient reclaimable memory for work lease {kind:?}"),
+                    reason,
+                    awaiting_work_preemption: preempt_tokens,
                 });
             }
         }
-        g.work_leases.insert(kind, WorkLeaseSlot { priority, preemptibility, estimated_bytes, last_used: now });
-        Ok(AcquireWorkLeasePlan { evict_models, evict_auxiliaries, preempt_work_leases })
+        let lease_id = g
+            .work_leases
+            .get(&kind)
+            .map_or_else(|| g.alloc_work_lease_id(), |s| s.lease_id);
+        g.work_leases.insert(
+            kind,
+            WorkLeaseSlot {
+                lease_id,
+                priority,
+                preemptibility,
+                estimated_bytes,
+                preempting: false,
+                last_used: now,
+            },
+        );
+        let preempt_work_leases: Vec<WorkLeaseKind> = preempt_tokens.iter().map(|t| t.kind).collect();
+        Ok(AcquireWorkLeasePlan {
+            lease_id,
+            evict_models,
+            evict_auxiliaries,
+            preempt_work_leases,
+            preempt_work_lease_tokens: preempt_tokens,
+        })
     }
 
     pub fn release_work_lease(&self, kind: WorkLeaseKind) -> bool {
+        self.release_work_lease_with_token(kind, None)
+    }
+
+    /// Releases a work lease only if the runtime-confirmed `expected_lease_id` matches the
+    /// active slot (or is `None`), preventing late callbacks from releasing a newer lease.
+    pub fn release_work_lease_with_token(
+        &self,
+        kind: WorkLeaseKind,
+        expected_lease_id: Option<u64>,
+    ) -> bool {
         let mut g = self.state.lock().expect("memory governor lock");
+        let matches = g
+            .work_leases
+            .get(&kind)
+            .is_some_and(|s| expected_lease_id.is_none_or(|id| s.lease_id == id));
+        if !matches {
+            return false;
+        }
         g.work_leases.remove(&kind).is_some()
+    }
+
+    /// Clears `preempting` when an attempted shutdown failed, timed out, or was cancelled,
+    /// preserving the outgoing workload's byte reservation intact.
+    pub fn abort_work_lease_preemption(
+        &self,
+        kind: WorkLeaseKind,
+        expected_lease_id: Option<u64>,
+    ) -> bool {
+        let mut g = self.state.lock().expect("memory governor lock");
+        let Some(slot) = g.work_leases.get_mut(&kind) else {
+            return false;
+        };
+        if expected_lease_id.is_some_and(|id| slot.lease_id != id) {
+            return false;
+        }
+        let was = slot.preempting;
+        slot.preempting = false;
+        was
     }
 
     pub fn release_auxiliary(&self, kind: AuxiliaryRuntimeKind, now: Instant) -> bool {
@@ -693,9 +852,11 @@ impl MemoryGovernor {
         for (key, cnt) in newly_evicted_aux {
             *g.evicted_in_flight_aux.entry(key).or_insert(0) += cnt;
         }
-        g.work_leases.retain(|_, s| {
-            !(s.priority == LeasePriority::BackgroundWork && s.preemptibility == Preemptibility::Checkpointable)
-        });
+        for s in g.work_leases.values_mut() {
+            if s.priority == LeasePriority::BackgroundWork && s.preemptibility == Preemptibility::Checkpointable {
+                s.preempting = true;
+            }
+        }
         if !evicted_heavy.is_empty() || !evicted_aux.is_empty() { g.pressure_evictions = g.pressure_evictions.saturating_add(1); }
         (evicted_heavy, evicted_aux)
     }
@@ -722,9 +883,11 @@ impl MemoryGovernor {
             active_auxiliary_bytes,
             active_work_leases: g.work_leases.iter().map(|(k, s)| ActiveWorkLeaseInfo {
                 kind: *k,
+                lease_id: s.lease_id,
                 priority: s.priority,
                 preemptibility: s.preemptibility,
                 estimated_bytes: s.estimated_bytes,
+                preempting: s.preempting,
             }).collect(),
             active_work_lease_bytes,
             total_estimated_bytes: active_heavy_bytes.saturating_add(active_auxiliary_bytes).saturating_add(active_work_lease_bytes),
@@ -1097,23 +1260,57 @@ mod tests {
         gov.release_heavy_model(HeavyModelKind::LocalChat, "chat-4b", t0 + Duration::from_secs(2));
 
         // 3. Conservative single active background GPU-serving lease default (Darkbloom blocks concurrent Malibu).
-        let wk1 = gov.try_acquire_work_lease(WorkLeaseKind::Darkbloom, LeasePriority::BackgroundWork, Preemptibility::Checkpointable, 5 * gib, t0 + Duration::from_secs(3));
-        assert!(wk1.is_ok());
+        let wk1 = gov.try_acquire_work_lease(WorkLeaseKind::Darkbloom, LeasePriority::BackgroundWork, Preemptibility::Checkpointable, 5 * gib, t0 + Duration::from_secs(3)).unwrap();
+        let db_lease_id = wk1.lease_id;
+        assert!(db_lease_id > 0);
         let wk2 = gov.try_acquire_work_lease(WorkLeaseKind::Malibu, LeasePriority::BackgroundWork, Preemptibility::Checkpointable, 2 * gib, t0 + Duration::from_secs(4));
         assert!(wk2.is_err());
 
-        // 4. ForegroundUser heavy model preempts Checkpointable BackgroundWork cleanly when budget requires headroom.
-        let fg = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b", 8 * gib, t0 + Duration::from_secs(5));
-        assert!(fg.blocked_by_in_flight.is_none());
-        assert_eq!(fg.preempt_work_leases, vec![WorkLeaseKind::Darkbloom]);
+        // 4. ForegroundUser heavy model requests acknowledged preemption of Checkpointable BackgroundWork,
+        //    KEEPING Darkbloom's 5 GiB reserved until shutdown is confirmed!
+        let fg_wait = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b", 8 * gib, t0 + Duration::from_secs(5));
+        assert!(fg_wait.awaiting_work_preemption);
+        assert!(fg_wait.blocked_by_in_flight.is_some());
+        assert_eq!(fg_wait.preempt_work_leases, vec![WorkLeaseKind::Darkbloom]);
+        assert_eq!(fg_wait.preempt_work_lease_tokens.len(), 1);
+        assert_eq!(fg_wait.preempt_work_lease_tokens[0].lease_id, db_lease_id);
+        assert_eq!(gov.snapshot().active_work_leases.len(), 1);
+        assert!(gov.snapshot().active_work_leases[0].preempting);
+        assert_eq!(gov.snapshot().active_work_lease_bytes, 5 * gib);
+
+        // Replacement cannot consume the 5 GiB while Darkbloom is still stopping; abort preserves reservation.
+        let competing = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b-b", 8 * gib, t0 + Duration::from_secs(6));
+        assert!(competing.blocked_by_in_flight.is_some());
+        assert!(gov.abort_work_lease_preemption(WorkLeaseKind::Darkbloom, Some(db_lease_id)));
+        assert!(!gov.snapshot().active_work_leases[0].preempting);
+        assert_eq!(gov.snapshot().active_work_lease_bytes, 5 * gib);
+
+        // Wrong/stale lease token MUST NOT release; exact confirmed-stop token releases exactly once.
+        assert!(!gov.release_work_lease_with_token(WorkLeaseKind::Darkbloom, Some(db_lease_id + 99)));
+        assert_eq!(gov.snapshot().active_work_leases.len(), 1);
+        assert!(gov.release_work_lease_with_token(WorkLeaseKind::Darkbloom, Some(db_lease_id)));
+        assert!(!gov.release_work_lease_with_token(WorkLeaseKind::Darkbloom, Some(db_lease_id)));
         assert!(gov.snapshot().active_work_leases.is_empty());
-        gov.release_heavy_model(HeavyModelKind::LocalChat, "chat-8b", t0 + Duration::from_secs(6));
+
+        // Now that Darkbloom confirmed shutdown, foreground retry succeeds cleanly.
+        let fg_ok = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b", 8 * gib, t0 + Duration::from_secs(7));
+        assert!(fg_ok.blocked_by_in_flight.is_none());
+        assert!(!fg_ok.awaiting_work_preemption);
+        gov.release_heavy_model(HeavyModelKind::LocalChat, "chat-8b", t0 + Duration::from_secs(8));
+
+        // Late callback from old lease_id MUST NOT release a newly acquired Darkbloom lease.
+        gov.clear_heavy(None);
+        let wk_new = gov.try_acquire_work_lease(WorkLeaseKind::Darkbloom, LeasePriority::BackgroundWork, Preemptibility::Checkpointable, 4 * gib, t0 + Duration::from_secs(9)).unwrap();
+        assert_ne!(wk_new.lease_id, db_lease_id);
+        assert!(!gov.release_work_lease_with_token(WorkLeaseKind::Darkbloom, Some(db_lease_id)));
+        assert_eq!(gov.snapshot().active_work_leases.len(), 1);
+        assert!(gov.release_work_lease_with_token(WorkLeaseKind::Darkbloom, Some(wk_new.lease_id)));
 
         // 5. NonPreemptible ExplicitCompute (e.g. active Prover) is NEVER preempted by ForegroundUser.
-        gov.clear_heavy(None);
-        assert!(gov.try_acquire_work_lease(WorkLeaseKind::Prover, LeasePriority::ExplicitCompute, Preemptibility::NonPreemptible, 6 * gib, t0 + Duration::from_secs(7)).is_ok());
-        let blocked_by_prover = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b", 6 * gib, t0 + Duration::from_secs(8));
+        assert!(gov.try_acquire_work_lease(WorkLeaseKind::Prover, LeasePriority::ExplicitCompute, Preemptibility::NonPreemptible, 6 * gib, t0 + Duration::from_secs(10)).is_ok());
+        let blocked_by_prover = gov.acquire_heavy(HeavyModelKind::LocalChat, "chat-8b", 6 * gib, t0 + Duration::from_secs(11));
         assert!(blocked_by_prover.blocked_by_in_flight.is_some());
+        assert!(!blocked_by_prover.awaiting_work_preemption);
         assert_eq!(gov.snapshot().active_work_leases.len(), 1);
     }
 }
