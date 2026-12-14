@@ -21,9 +21,10 @@ extension View {
     func overhanging() -> some View { padding(.vertical, -6) }
 }
 
-/// Circular tinted send button style scaling with Dynamic Type.
+/// Circular send/stop button style scaling with Dynamic Type.
 struct RoundButtonStyle: ButtonStyle {
     var diameter: CGFloat = 26
+    var monochrome = false
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
@@ -31,15 +32,26 @@ struct RoundButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let side = diameter * scale
         let pressed = configuration.isPressed && isEnabled
+        let fill: AnyShapeStyle = if isEnabled {
+            monochrome ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.tint)
+        } else {
+            AnyShapeStyle(Color.primary.opacity(0.14))
+        }
+        let ink: AnyShapeStyle = if isEnabled {
+            monochrome ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.white)
+        } else {
+            AnyShapeStyle(.tertiary)
+        }
         configuration.label.labelStyle(.iconOnly)
-            .font(.system(size: side / 2, weight: .semibold))
-            .foregroundStyle(isEnabled ? AnyShapeStyle(.white) : AnyShapeStyle(.tertiary))
+            .font(.system(size: side * 0.48, weight: .semibold))
+            .foregroundStyle(ink)
             .frame(width: side, height: side)
-            .background(isEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary), in: Circle())
+            .background(fill, in: Circle())
             .scaleEffect(pressed && !reduceMotion ? 0.92 : 1.0)
-            .opacity(pressed ? 0.78 : 1)
+            .opacity(pressed ? 0.82 : 1)
             .animation(reduceMotion ? .easeOut(duration: 0.08) : Motion.quick, value: pressed)
             .hover(Circle(), outset: 3)
-            .frame(width: max(side, 28), height: max(side, 28)).contentShape(.rect)
+            .frame(width: max(side, 28), height: max(side, 28))
+            .contentShape(.rect)
     }
 }

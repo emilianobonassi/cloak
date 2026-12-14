@@ -22,9 +22,12 @@ struct Compose: View {
     var fixedConversationID: UUID? = nil
     let showDetails, showNearSettings, showLlamaSettings, showLocalAccessSettings: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var agentToast: Bool?; @State private var agentToastTask: Task<Void, Never>?
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var agentToast: Bool?
+    @State private var agentToastTask: Task<Void, Never>?
     @State private var isDroppingLocalFiles = false
     @ScaledMetric(relativeTo: .callout) private var toastDotSize: CGFloat = 7
+    @ScaledMetric(relativeTo: .body) private var composerFontSize: CGFloat = 14.5
     private static let attachmentsStayHere = "Attachments stay on this Mac. Drop files in a \(Chat.Kind.llama.name) chat, or paste a text excerpt here."
 
     private func ensureTargetSelected() { if let id = fixedConversationID, chat.selection != id { chat.selection = id } }
@@ -63,10 +66,13 @@ struct Compose: View {
             if !llama, let cloudNotice = chat.cloudComposerNotice {
                 InlineNoticeBanner(cloudNotice, tone: .attention, symbol: "exclamationmark.shield.fill") { chat.cloudComposerNotice = nil }
             }
-            inputBubble(mode: mode, label: label, llama: llama, agent: agent, sends: sends, running: running, answering: answering, conversation: conversation)
-            bottomControls(mode: mode, agent: agent, near: near, llama: llama, neverReword: neverReword, conversation: conversation)
+            inputBubble(mode: mode, label: label, llama: llama, near: near, agent: agent, sends: sends, neverReword: neverReword, running: running, answering: answering, conversation: conversation)
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
+        .padding(.bottom, 14)
         .animation(reduceMotion ? nil : Motion.settle, value: chat.picks.details)
         .animation(reduceMotion ? nil : Motion.settle, value: agentToast)
         .onAppear { if chat.localSkillCatalog.isEmpty { chat.refreshLocalSkillCatalog() } }
@@ -156,108 +162,417 @@ struct Compose: View {
         }
     }
 
-    private func inputBubble(mode: Chat.Kind, label: String, llama: Bool, agent: Bool, sends: Bool, running: Bool, answering: Bool, conversation: Conversation?) -> some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextBox(text: $chat.draft, label: label, maxHeight: 160, autofocus: true, focusTrigger: FocusKey(selection: conversation?.id ?? chat.selection, tick: chat.composerFocus), submit: { ensureTargetSelected(); chat.submit() }) { urls in
-                if llama { ensureTargetSelected(); chat.attachLocalFiles(urls) } else { chat.cloudComposerNotice = Self.attachmentsStayHere }
+    private func inputBubble(
+        mode: Chat.Kind,
+        label: String,
+        llama: Bool,
+        near: Bool,
+        agent: Bool,
+        sends: Bool,
+        neverReword: Bool,
+        running: Bool,
+        answering: Bool,
+        conversation: Conversation?
+    ) -> some View {
+        let placeholder = agent ? "Give the agent a task…" : "Ask Cloak"
+        let hasDraftOrFiles = !Chat.isBlank(chat.draft) || (llama && !chat.localAttachments.isEmpty)
+        let modelDisplay = chat.activeModelName(for: mode, conversation: conversation)
+        let bubbleShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let bubbleFill = colorScheme == .dark ? Color.primary.opacity(0.065) : Color(nsColor: .textBackgroundColor)
+        let borderColor: Color = if chat.voice.isListening {
+            Color.red.opacity(0.65)
+        } else if llama && isDroppingLocalFiles {
+            Color.accentColor
+        } else {
+            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12)
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            TextBox(
+                text: $chat.draft,
+                label: label,
+                maxHeight: 168,
+                fontSize: composerFontSize,
+                autofocus: true,
+                focusTrigger: FocusKey(selection: conversation?.id ?? chat.selection, tick: chat.composerFocus),
+                submit: {
+                    ensureTargetSelected()
+                    chat.submit()
+                }
+            ) { urls in
+                if llama {
+                    ensureTargetSelected()
+                    chat.attachLocalFiles(urls)
+                } else {
+                    chat.cloudComposerNotice = Self.attachmentsStayHere
+                }
             }
             .overlay(alignment: .topLeading) {
-                if chat.draft.isEmpty { Text(label).foregroundStyle(.tertiary).padding(.leading, 7).padding(.top, 6).allowsHitTesting(false).accessibilityHidden(true) }
-            }
-            VoiceMicButton(voice: chat.voice) { chat.voice.toggleDictation(currentDraft: { chat.draft }) { chat.draft = $0 } }.padding(.bottom, 2)
-            if !llama && !agent && !Chat.isBlank(chat.draft) {
-                let mustRewrite = chat.requiresLocalRewrite(for: mode)
-                Button { ensureTargetSelected(); chat.openDraftCloudReview() } label: {
-                    Image(systemName: "eye").font(.body.weight(.medium)).foregroundStyle(.secondary).frame(width: 28, height: 28)
+                if chat.draft.isEmpty {
+                    Text(placeholder)
+                        .font(.system(size: composerFontSize))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 7)
+                        .padding(.top, 5)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.tactile(Circle(), pressScale: 0.92)).accessibilityLabel("Review cloud request").disabled(mustRewrite && !chat.canReword).padding(.bottom, 2)
-                .tip(mustRewrite ? "Rewrite locally and review cloud request before sending." : "Review cloud request — inspect destination, outgoing text, replacements, included context, and spending before sending.")
             }
-            if running || answering, let conversation {
-                Button("Stop", systemImage: "stop.fill") { if llama { chat.stopAnswer(in: conversation.id) } else { chat.agent.stop(conversation.id) } }
-                    .buttonStyle(RoundButtonStyle()).tip("Stop").keyboardShortcut(".", modifiers: .command).padding(.bottom, 2)
-            } else {
-                let title = agent ? "Run" : llama ? "Ask" : sends ? "Send" : "Rewrite"
-                Button(title, systemImage: !agent && !llama && !sends ? "pencil.line" : "arrow.up") { ensureTargetSelected(); chat.submit() }
-                    .buttonStyle(RoundButtonStyle()).tip(llama ? localAskTip ?? title : title).disabled(!chat.canSubmit).padding(.bottom, 2)
-            }
+
+            composerActionRow(
+                mode: mode,
+                llama: llama,
+                near: near,
+                agent: agent,
+                sends: sends,
+                neverReword: neverReword,
+                running: running,
+                answering: answering,
+                hasDraftOrFiles: hasDraftOrFiles,
+                modelDisplay: modelDisplay,
+                conversation: conversation
+            )
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(
-            chat.voice.isListening ? Color.red.opacity(0.6) : (llama && isDroppingLocalFiles ? Color.accentColor : Color(nsColor: .separatorColor)),
-            lineWidth: (chat.voice.isListening || (llama && isDroppingLocalFiles)) ? 1.5 : 1))
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+        .background(bubbleFill, in: bubbleShape)
+        .overlay(
+            bubbleShape.strokeBorder(
+                borderColor,
+                lineWidth: (chat.voice.isListening || (llama && isDroppingLocalFiles)) ? 1.5 : 1
+            )
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 14, y: 4)
         .overlay(alignment: .center) {
             if llama && isDroppingLocalFiles {
                 Label("Drop PDFs, photos, audio/video, or files locally", systemImage: "paperclip")
-                    .font(.caption.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(.regularMaterial, in: Capsule()).allowsHitTesting(false)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .allowsHitTesting(false)
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 14)).onTapGesture { chat.composerFocus += 1 }
-        .arrivalPulse(llama ? .localChatComposer : .cloudChatComposer, cornerRadius: 14)
+        .contentShape(bubbleShape)
+        .onTapGesture { chat.composerFocus += 1 }
+        .arrivalPulse(llama ? .localChatComposer : .cloudChatComposer, cornerRadius: 24)
         .onDrop(of: [.fileURL], isTargeted: $isDroppingLocalFiles) { providers in
-            if llama { return FileDropHelper.handleFileURLs(providers) { chat.attachLocalFiles($0) } }
-            chat.cloudComposerNotice = Self.attachmentsStayHere; return false
+            if llama {
+                return FileDropHelper.handleFileURLs(providers) { chat.attachLocalFiles($0) }
+            }
+            chat.cloudComposerNotice = Self.attachmentsStayHere
+            return false
         }
     }
 
     @ViewBuilder
-    private func bottomControls(mode: Chat.Kind, agent: Bool, near: Bool, llama: Bool, neverReword: Bool, conversation: Conversation?) -> some View {
-        let showModeControls = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id } ?? false
-        let showTokenTor = mode == .token && !agent, showCoverToggle = mode == .v || (mode == .token && (agent || chat.settings.tokenTor))
+    private func composerActionRow(
+        mode: Chat.Kind,
+        llama: Bool,
+        near: Bool,
+        agent: Bool,
+        sends: Bool,
+        neverReword: Bool,
+        running: Bool,
+        answering: Bool,
+        hasDraftOrFiles: Bool,
+        modelDisplay: String,
+        conversation: Conversation?
+    ) -> some View {
+        let showModeControls = conversation.map {
+            $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id
+        } ?? false
+        let showTokenTor = mode == .token && !agent
+        let showCoverToggle = mode == .v || (mode == .token && (agent || chat.settings.tokenTor))
         let setupReq = ModeSetupRequirement.evaluate(chat: chat, mode: mode, agent: agent, conversation: conversation)
-        let showRow = (showModeControls && mode.hasAgent) || showTokenTor || showCoverToggle || setupReq != nil || llama || near || neverReword
-            || (agent && chat.supervisor.phase == .running && (conversation.map(chat.startsFresh) == true || chat.runBlock(in: mode) != nil))
-        if showRow {
-            HStack(spacing: 8) {
-                if showModeControls && mode.hasAgent {
-                    AgentPill(isOn: Binding(get: { chat.agentOn }, set: { chat.agentOn = $0; showAgentToast(enabled: $0) }))
-                }
+        let localActiveCount = conversation?.isContextIsolated == true ? 0 : chat.settings.activeLocalContextSummary.count
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        let effBudget = BreakUIStore.shared.isActive
+            ? BreakUIStore.shared.contextBudget
+            : (conversation.flatMap { $0.turns.isEmpty ? nil : chat.localContextBudget(for: $0) })
+        #else
+        let effBudget = conversation.flatMap { $0.turns.isEmpty ? nil : chat.localContextBudget(for: $0) }
+        #endif
+
+        AdaptiveSplitRow(alignment: .center, spacing: 8, verticalSpacing: 6, trailingWrap: .trailing) {
+            TMFlowLayout(spacing: 6) {
+                composerPlusControl(
+                    mode: mode,
+                    llama: llama,
+                    localActiveCount: localActiveCount,
+                    showModeControls: showModeControls
+                )
+
                 if llama {
-                    TMFlowLayout(spacing: 6) {
-                        LocalComposeControls(
-                            activeCount: conversation?.isContextIsolated == true ? 0 : chat.settings.activeLocalContextSummary.count,
-                            supportsReasoningEffort: chat.localModelCapabilities.reasoningEffort,
-                            effort: Binding(get: { chat.settings.localReasoningEffort }, set: { chat.settings.localReasoningEffort = $0 }),
-                            onAttachFiles: { pickLocalFiles(for: chat) }, onOpenLocalAccess: showLocalAccessSettings)
-                        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                        let effBudget = BreakUIStore.shared.isActive ? BreakUIStore.shared.contextBudget : (conversation.flatMap { $0.turns.isEmpty ? nil : chat.localContextBudget(for: $0) })
-                        #else
-                        let effBudget = conversation.flatMap { $0.turns.isEmpty ? nil : chat.localContextBudget(for: $0) }
-                        #endif
-                        if let conversation, let budget = effBudget { localContextMeterPill(conversation: conversation, budget: budget) }
+                    if localActiveCount > 0 {
+                        Button(action: showLocalAccessSettings) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "circle.fill")
+                                    .font(.system(size: 6, weight: .bold))
+                                    .foregroundStyle(.green)
+                                    .accessibilityHidden(true)
+                                Text("Local Access (\(localActiveCount.formatted()))")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 26)
+                            .contentShape(.capsule)
+                        }
+                        .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08))
+                        .tip("Configure offline-only Mac info, Hermes memory, approved folders, and macOS Calendar, Reminders & Contacts.")
+                    }
+                    if chat.localModelCapabilities.reasoningEffort && chat.settings.localReasoningEffort != .balanced {
+                        Button {
+                            chat.settings.localReasoningEffort = .balanced
+                        } label: {
+                            Text(chat.settings.localReasoningEffort.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 26)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .tip("Response effort: \(chat.settings.localReasoningEffort.detail) (click to reset to Balanced)")
+                    }
+                    if let conversation, let budget = effBudget {
+                        localContextMeterPill(conversation: conversation, budget: budget)
+                    }
+                } else {
+                    if showModeControls && mode.hasAgent {
+                        AgentPill(isOn: Binding(
+                            get: { chat.agentOn },
+                            set: {
+                                chat.agentOn = $0
+                                showAgentToast(enabled: $0)
+                            }
+                        ))
+                    }
+                    if showTokenTor {
+                        CompactPrivacyToggleButton(
+                            symbol: torSymbol,
+                            label: "Tor",
+                            isOn: chat.settings.tokenTor,
+                            isActive: chat.settings.tokenTor && chat.supervisor.phase == .running,
+                            isBusy: chat.settings.tokenTor && chat.supervisor.phase.state == .preparing,
+                            tip: chat.settings.tokenTor
+                                ? (chat.supervisor.phase == .running ? "Tor is ON — hides your IP from \(chat.usesVenice(for: conversation) ? "Venice" : "Boundless") (slower). Click to switch to direct HTTPS." : "Tor is ON (connects through Tor on Send). Click to switch to direct HTTPS.")
+                                : "Tor is OFF — faster direct HTTPS (provider sees your IP). Click to route through Tor."
+                        ) {
+                            let next = !chat.settings.tokenTor
+                            chat.settings.tokenTor = next
+                            if next, chat.supervisor.phase != .running, chat.supervisor.phase.state != .preparing, chat.rewordingDownload.state == .installed {
+                                chat.supervisor.send(.start)
+                            }
+                        }
+                    }
+                    if showCoverToggle {
+                        CoverTrafficToggleButton(settings: chat.settings, supervisor: chat.supervisor)
+                    }
+                    if near {
+                        NearSwitches(settings: chat.settings, nearMode: chat.nearMode, supervisor: chat.supervisor, download: chat.rewordingDownload)
+                    }
+                    if neverReword {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .tip("Prompt rewriting is off — messages send as written.")
+                            .accessibilityLabel("Prompt rewriting is off — messages send as written.")
+                    } else if agent, let conversation, chat.supervisor.phase == .running, chat.startsFresh(conversation) {
+                        Label("Starts fresh", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .tip("The agent won't remember the earlier tasks here.")
                     }
                 }
-                if showTokenTor {
-                    CompactPrivacyToggleButton(
-                        symbol: torSymbol, label: "Tor", isOn: chat.settings.tokenTor,
-                        isActive: chat.settings.tokenTor && chat.supervisor.phase == .running, isBusy: chat.settings.tokenTor && chat.supervisor.phase.state == .preparing,
-                        tip: chat.settings.tokenTor
-                            ? (chat.supervisor.phase == .running ? "Tor is ON — hides your IP from \(chat.usesVenice(for: conversation) ? "Venice" : "Boundless") (slower). Click to switch to direct HTTPS." : "Tor is ON (connects through Tor on Send). Click to switch to direct HTTPS.")
-                            : "Tor is OFF — faster direct HTTPS (provider sees your IP). Click to route through Tor."
-                    ) {
-                        let next = !chat.settings.tokenTor; chat.settings.tokenTor = next
-                        if next, chat.supervisor.phase != .running, chat.supervisor.phase.state != .preparing, chat.rewordingDownload.state == .installed { chat.supervisor.send(.start) }
-                    }
-                }
-                if showCoverToggle { CoverTrafficToggleButton(settings: chat.settings, supervisor: chat.supervisor) }
-                if near { NearSwitches(settings: chat.settings, nearMode: chat.nearMode, supervisor: chat.supervisor, download: chat.rewordingDownload) }
-                if neverReword {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        .tip("Prompt rewriting is off — messages send as written.").accessibilityLabel("Prompt rewriting is off — messages send as written.")
-                } else if agent, let conversation, chat.supervisor.phase == .running, chat.startsFresh(conversation) {
-                    Label("Starts fresh", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).tip("The agent won't remember the earlier tasks here.")
-                }
-                Spacer(minLength: 0)
+
                 if let setupReq {
-                    ModeSetupPill(requirement: setupReq, openFunds: { chat.showingWallet = true }, openNearSettings: showNearSettings, openLocalModels: showLlamaSettings)
+                    ModeSetupPill(
+                        requirement: setupReq,
+                        openFunds: { chat.showingWallet = true },
+                        openNearSettings: showNearSettings,
+                        openLocalModels: showLlamaSettings
+                    )
                 } else if agent, chat.supervisor.phase == .running, let block = chat.runBlock(in: mode) {
-                    Text(block).font(.caption).foregroundStyle(.secondary)
-                    Button("Funds…") { chat.showingWallet = true }.controlSize(.small)
+                    Text(block)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Button("Funds…") { chat.showingWallet = true }
+                        .controlSize(.small)
                 }
             }
+        } trailing: {
+            HStack(spacing: 6) {
+                if !modelDisplay.isEmpty {
+                    Button {
+                        if llama {
+                            showLlamaSettings()
+                        } else if near {
+                            showNearSettings()
+                        } else {
+                            chat.showingWallet = true
+                        }
+                    } label: {
+                        Text(modelDisplay)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 168, alignment: .trailing)
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(-1)
+                    .tip("\(mode.name) · \(modelDisplay)")
+                }
+
+                if !llama && !agent && !Chat.isBlank(chat.draft) {
+                    let mustRewrite = chat.requiresLocalRewrite(for: mode)
+                    Button {
+                        ensureTargetSelected()
+                        chat.openDraftCloudReview()
+                    } label: {
+                        Image(systemName: "eye")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.tactile(Circle(), pressScale: 0.92))
+                    .fixedSize()
+                    .accessibilityLabel("Review cloud request")
+                    .disabled(mustRewrite && !chat.canReword)
+                    .tip(mustRewrite ? "Rewrite locally and review cloud request before sending." : "Review cloud request — inspect destination, outgoing text, replacements, included context, and spending before sending.")
+                }
+
+                if hasDraftOrFiles || running || answering || !chat.voice.isListening {
+                    VoiceMicButton(voice: chat.voice, borderless: true) {
+                        chat.voice.toggleDictation(currentDraft: { chat.draft }) { chat.draft = $0 }
+                    }
+                    .fixedSize()
+                }
+
+                if running || answering, let conversation {
+                    Button("Stop", systemImage: "stop.fill") {
+                        if llama {
+                            chat.stopAnswer(in: conversation.id)
+                        } else {
+                            chat.agent.stop(conversation.id)
+                        }
+                    }
+                    .buttonStyle(RoundButtonStyle(diameter: 32, monochrome: true))
+                    .fixedSize()
+                    .tip("Stop")
+                    .keyboardShortcut(".", modifiers: .command)
+                } else if hasDraftOrFiles {
+                    let title = agent ? "Run" : llama ? "Ask" : sends ? "Send" : "Rewrite"
+                    Button(title, systemImage: !agent && !llama && !sends ? "pencil.line" : "arrow.up") {
+                        ensureTargetSelected()
+                        chat.submit()
+                    }
+                    .buttonStyle(RoundButtonStyle(diameter: 32, monochrome: true))
+                    .fixedSize()
+                    .tip(llama ? localAskTip ?? title : title)
+                    .disabled(!chat.canSubmit)
+                } else {
+                    Button(chat.voice.isListening ? "Stop dictation" : "Voice dictation", systemImage: chat.voice.isListening ? "stop.fill" : "waveform") {
+                        chat.voice.toggleDictation(currentDraft: { chat.draft }) { chat.draft = $0 }
+                    }
+                    .buttonStyle(RoundButtonStyle(diameter: 32, monochrome: true))
+                    .fixedSize()
+                    .tip(chat.voice.isListening ? "Stop dictation (⌘⇧D)" : "Start on-device voice input (⌘⇧D)")
+                }
+            }
+            .fixedSize()
         }
+    }
+
+    @ViewBuilder
+    private func composerPlusControl(
+        mode: Chat.Kind,
+        llama: Bool,
+        localActiveCount: Int,
+        showModeControls: Bool
+    ) -> some View {
+        Menu {
+            if llama {
+                Button {
+                    pickLocalFiles(for: chat)
+                } label: {
+                    Label("Attach Files…", systemImage: "paperclip")
+                }
+                Button(action: showLocalAccessSettings) {
+                    Label(
+                        localActiveCount > 0 ? "Local Access (\(localActiveCount.formatted()))…" : "Local Access…",
+                        systemImage: "person.crop.rectangle.stack"
+                    )
+                }
+                if chat.localModelCapabilities.reasoningEffort {
+                    Menu {
+                        ForEach(LocalReasoningEffort.allCases) { opt in
+                            Button {
+                                chat.settings.localReasoningEffort = opt
+                            } label: {
+                                if opt == chat.settings.localReasoningEffort {
+                                    Label(opt.title, systemImage: "checkmark")
+                                } else {
+                                    Text(opt.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Response Effort (\(chat.settings.localReasoningEffort.title))", systemImage: "gauge.with.dots.needle.50percent")
+                    }
+                }
+                Divider()
+                Button(action: showLlamaSettings) {
+                    Label("Manage Local Models…", systemImage: "cpu")
+                }
+            } else {
+                if showModeControls && mode.hasAgent {
+                    Button {
+                        chat.agentOn.toggle()
+                        showAgentToast(enabled: chat.agentOn)
+                    } label: {
+                        Label(
+                            chat.agentOn ? "Disable Local Agent Box" : "Enable Local Agent Box",
+                            systemImage: Chat.Kind.agentSymbol
+                        )
+                    }
+                }
+                Button {
+                    chat.cloudComposerNotice = Self.attachmentsStayHere
+                } label: {
+                    Label("About Local Attachments", systemImage: "paperclip")
+                }
+                Divider()
+                Button {
+                    if mode == .near {
+                        showNearSettings()
+                    } else {
+                        chat.showingWallet = true
+                    }
+                } label: {
+                    Label("Cloud Provider Settings…", systemImage: "slider.horizontal.3")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(.secondary)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .hover(Circle())
+        .fixedSize()
+        .accessibilityLabel(llama ? "Attach files and local options" : "Chat options")
+        .tip(llama ? "Attach files, Local Access, or Response Effort" : "Chat options")
     }
 
     private func showAgentToast(enabled: Bool) {

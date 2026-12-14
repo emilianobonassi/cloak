@@ -289,9 +289,20 @@ private struct ChatDetailPane: View {
                     if kind == .near && !isPopout && nearTab == .traces { NearGatewayTracesView(chat: chat, showNearSettings: showNearSettings) { if let id = $0 { chat.selection = id }; nearTab = .chat } }
                     else if kind == .near && !isPopout && nearTab == .insights { NearGatewayInsightsView(chat: chat, showNearSettings: showNearSettings, openChat: { if let id = $0 { chat.selection = id }; nearTab = .chat }, openTraces: { nearTab = .traces }) }
                     else {
-                        Turns(chat: chat, conversation: conversation, showAgents: showAgents, showNearSettings: showNearSettings, showLlamaSettings: showLlamaSettings, showPhonePairing: { localSheet = .phone })
-                        Divider()
-                        Compose(chat: chat, fixedConversationID: fixedConversationID, showDetails: showDetails, showNearSettings: showNearSettings, showLlamaSettings: showLlamaSettings, showLocalAccessSettings: showLocalAccessSettings)
+                        ZStack(alignment: .bottom) {
+                            VStack(spacing: 0) {
+                                Turns(chat: chat, conversation: conversation, showAgents: showAgents, showNearSettings: showNearSettings, showLlamaSettings: showLlamaSettings, showPhonePairing: { localSheet = .phone })
+                                Compose(chat: chat, fixedConversationID: fixedConversationID, showDetails: showDetails, showNearSettings: showNearSettings, showLlamaSettings: showLlamaSettings, showLocalAccessSettings: showLocalAccessSettings)
+                                    .background(
+                                        LinearGradient(
+                                            colors: [Color(nsColor: .windowBackgroundColor).opacity(0), Color(nsColor: .windowBackgroundColor)],
+                                            startPoint: .top,
+                                            endPoint: .init(x: 0.5, y: 0.28)
+                                        )
+                                        .ignoresSafeArea(edges: .bottom)
+                                    )
+                            }
+                        }
                     }
                 }.background(Color(nsColor: .windowBackgroundColor)).onChange(of: kind) { _, next in if next != .near { nearTab = .chat } }.onChange(of: chat.selection) { _, _ in if nearTab != .chat { nearTab = .chat } }
             } else {

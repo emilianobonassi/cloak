@@ -17,6 +17,7 @@ struct Turns: View {
     @State private var visibleTailCount = Turns.initialTailTurns
     @State private var windowedConversationID: UUID?
     @State private var showingCompactedSummary = false
+    @State private var isNearBottom = true
 
     var body: some View {
         let rewording = chat.rewording?.conversation == conversation.id ? chat.rewording : nil
@@ -29,7 +30,7 @@ struct Turns: View {
 
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: compact ? 8 : 16) {
+                LazyVStack(alignment: .leading, spacing: compact ? 16 : 24) {
                     if hiddenCount > 0 {
                         HStack {
                             Spacer()
@@ -101,20 +102,67 @@ struct Turns: View {
                         WaitingQuestionCard(chat: chat, text: waiting.text).transition(.opacity)
                     }
                     if let rewording, rewording.turn == nil { PendingCard(chat: chat, rewording: rewording) }
-                    Color.clear.frame(height: 0).id("chat-bottom")
+                    Color.clear.frame(height: 12).id("chat-bottom")
                 }
-                .padding(compact ? 10 : 16).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, compact ? 16 : 24)
+                .padding(.top, compact ? 12 : 18)
+                .padding(.bottom, 16)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
                 .animation(reduceMotion ? nil : Motion.settle, value: chat.waitingQuestion?.conversation)
                 .animation(reduceMotion ? nil : Motion.settle, value: chat.quickBarOffer?.turn)
             }
             .defaultScrollAnchor(isEmpty ? .top : .bottom, for: .initialOffset)
             .defaultScrollAnchor(isEmpty ? .top : .bottom, for: .sizeChanges)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentSize.height <= geo.containerSize.height + 24
+                    || geo.visibleRect.maxY >= geo.contentSize.height - 56
+            } action: { _, near in
+                if isNearBottom != near {
+                    isNearBottom = near
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !isEmpty && !isNearBottom {
+                    Button {
+                        if reduceMotion {
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo("chat-bottom", anchor: .bottom)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
+                            )
+                            .shadow(color: Color.black.opacity(0.24), radius: 8, y: 2)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.tactile(Circle(), pressScale: 0.92))
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .tip("Scroll to bottom")
+                    .accessibilityLabel("Scroll to bottom")
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isNearBottom)
             .onChange(of: conversation.id) { _, newID in
-                windowedConversationID = newID; visibleTailCount = Self.initialTailTurns
+                windowedConversationID = newID
+                visibleTailCount = Self.initialTailTurns
+                isNearBottom = true
                 proxy.scrollTo(conversation.turns.isEmpty ? "chat-top" : "chat-bottom", anchor: conversation.turns.isEmpty ? .top : .bottom)
             }
             .onChange(of: conversation.turns.count) { _, count in
-                if count > 0 { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                if count > 0 {
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -128,6 +176,7 @@ private struct TurnCard: View {
     let open: Bool
     let rewording: Chat.Rewording?
     let showNearSettings: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var showingRequestStatus = false
 
@@ -155,11 +204,53 @@ private struct TurnCard: View {
     }
 
     var body: some View {
-        let near = mode == .near, sending = chat.sending[turn.id], sendStop = chat.sendStops[turn.id]
+        let near = mode == .near
+        let sending = chat.sending[turn.id]
+        let sendStop = chat.sendStops[turn.id]
+        let partialText = chat.veniceMode.partial[turn.id]?.text ?? chat.surplusMode.partial[turn.id]?.text
         let shrunk = !open && turn.answer == nil && sending == nil && rewording == nil
         let notSent = rewording == nil && shrunk && sending == nil
         let opens = shrunk && chat.rewording?.conversation != conversation
+        let activeStop = chat.stops[conversation]?.turn == turn.id ? chat.stops[conversation] : nil
+        let hasEditorialAnswer = turn.answer != nil || !(partialText ?? "").isEmpty
+        let isCleanEditorial = turn.reworded == nil && !open && rewording == nil && sendStop == nil && activeStop == nil && hasEditorialAnswer
 
+        if isCleanEditorial {
+            VStack(alignment: .leading, spacing: 14) {
+                ChatUserBubble(text: turn.original, label: near ? "Message" : "Original")
+                if let answer = turn.answer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if near {
+                            NearReplyVerification(signature: turn.nearSignature ?? sentReceipt?.nearSignature, answer: answer) {
+                                AnswerText(text: answer)
+                            }
+                        } else {
+                            AnswerText(text: answer)
+                        }
+                        HStack(spacing: 6) {
+                            ChatAnswerCopyButton(text: answer)
+                            answerAccessory(answer: answer)
+                            Spacer(minLength: 0)
+                        }
+                        .opacity(hovering ? 1 : 0.68)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+                    }
+                } else if let text = partialText, !text.isEmpty {
+                    AnswerText(text: text)
+                    if let sending {
+                        HStack(spacing: 10) {
+                            Busy(title: "Sending", started: sending.started)
+                            if chat.veniceMode.partial[turn.id] != nil {
+                                Button("Stop") { chat.veniceMode.stop(turn.id) }
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onHover { hovering = $0 }
+        } else {
         Card(highlighted: hovering && opens) {
             if let reworded = turn.reworded {
                 let diff = WordDiffCache.diff(original: turn.original, reworded: reworded)
@@ -229,6 +320,7 @@ private struct TurnCard: View {
             }
         }
         .onHover { hovering = $0 }
+        }
     }
 
     @ViewBuilder private func answerAccessory(answer: String) -> some View {

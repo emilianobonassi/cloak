@@ -17,12 +17,30 @@ struct TextBox: View {
 
     @Binding var text: String
     let label: String
-    var editable = true; var marks: [NSRange] = []; var mark = Mark.added; var maxHeight: CGFloat = 320
-    var autofocus = false; var focusTrigger: AnyHashable? = nil; var submit: (() -> Void)?; var onDropFiles: (([URL]) -> Void)? = nil
+    var editable = true
+    var marks: [NSRange] = []
+    var mark = Mark.added
+    var maxHeight: CGFloat = 320
+    var fontSize: CGFloat = 13
+    var autofocus = false
+    var focusTrigger: AnyHashable? = nil
+    var submit: (() -> Void)?
+    var onDropFiles: (([URL]) -> Void)? = nil
 
     var body: some View {
         if editable {
-            EditableTextBox(text: $text, label: label, marks: marks, mark: mark, maxHeight: maxHeight, autofocus: autofocus, focusTrigger: focusTrigger, submit: submit, onDropFiles: onDropFiles)
+            EditableTextBox(
+                text: $text,
+                label: label,
+                marks: marks,
+                mark: mark,
+                maxHeight: maxHeight,
+                fontSize: fontSize,
+                autofocus: autofocus,
+                focusTrigger: focusTrigger,
+                submit: submit,
+                onDropFiles: onDropFiles
+            )
         } else {
             ReadOnlyTextBox(text: text, label: label, marks: marks, mark: mark, maxHeight: maxHeight)
         }
@@ -88,9 +106,15 @@ private struct ReadOnlyTextBox: View {
 private struct EditableTextBox: NSViewRepresentable {
     @Binding var text: String
     let label: String
-    var marks: [NSRange]; var mark: TextBox.Mark; var maxHeight: CGFloat; var autofocus: Bool
-    var focusTrigger: AnyHashable?; var submit: (() -> Void)?; var onDropFiles: (([URL]) -> Void)?
-    private static let font = NSFont.systemFont(ofSize: 13)
+    var marks: [NSRange]
+    var mark: TextBox.Mark
+    var maxHeight: CGFloat
+    var fontSize: CGFloat
+    var autofocus: Bool
+    var focusTrigger: AnyHashable?
+    var submit: (() -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+    private var font: NSFont { NSFont.systemFont(ofSize: fontSize) }
     private static let inset = NSSize(width: 2, height: 6)
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -103,7 +127,8 @@ private struct EditableTextBox: NSViewRepresentable {
         textView.isAutomaticTextReplacementEnabled = false; textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isContinuousSpellCheckingEnabled = false; textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false; textView.drawsBackground = false
-        textView.font = Self.font; textView.textContainerInset = Self.inset
+        textView.font = font
+        textView.textContainerInset = Self.inset
         textView.isVerticallyResizable = true; textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]; textView.textContainer?.widthTracksTextView = true
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
@@ -137,43 +162,65 @@ private struct EditableTextBox: NSViewRepresentable {
         let textChanged = textView.string != text
         if textChanged { textView.string = text }
         guard !textView.hasMarkedText(), let storage = textView.textStorage else { return }
-        if !textChanged, coordinator.lastStyledText == text, coordinator.lastMarks == marks, coordinator.lastMark == mark { return }
-        let plain: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: NSColor.textColor]
+        if !textChanged, coordinator.lastStyledText == text, coordinator.lastMarks == marks, coordinator.lastMark == mark, coordinator.lastFontSize == fontSize { return }
+        let plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.textColor]
         storage.beginEditing()
         storage.setAttributes(plain, range: NSRange(location: 0, length: storage.length))
         for range in marks where NSMaxRange(range) <= storage.length { storage.addAttributes(mark.attributes, range: range) }
-        storage.endEditing(); textView.typingAttributes = plain
-        coordinator.lastStyledText = text; coordinator.lastMarks = marks; coordinator.lastMark = mark
+        storage.endEditing()
+        textView.typingAttributes = plain
+        coordinator.lastStyledText = text
+        coordinator.lastMarks = marks
+        coordinator.lastMark = mark
+        coordinator.lastFontSize = fontSize
         coordinator.invalidateMeasureCache()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: PassingScrollView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
-        let coordinator = context.coordinator, roundedWidth = width.rounded(.toNearestOrAwayFromZero)
-        if let cached = coordinator.cachedHeight(for: text, width: roundedWidth, maxHeight: maxHeight) { return CGSize(width: width, height: cached) }
-        let measured = coordinator.measureHeight(text: text, width: max(width - 2 * Self.inset.width, 1), insetHeight: 2 * Self.inset.height, maxHeight: maxHeight, font: Self.font)
-        coordinator.storeCachedHeight(measured, for: text, width: roundedWidth, maxHeight: maxHeight)
+        let coordinator = context.coordinator
+        let roundedWidth = width.rounded(.toNearestOrAwayFromZero)
+        if let cached = coordinator.cachedHeight(for: text, width: roundedWidth, maxHeight: maxHeight, fontSize: fontSize) {
+            return CGSize(width: width, height: cached)
+        }
+        let measured = coordinator.measureHeight(text: text, width: max(width - 2 * Self.inset.width, 1), insetHeight: 2 * Self.inset.height, maxHeight: maxHeight, font: font)
+        coordinator.storeCachedHeight(measured, for: text, width: roundedWidth, maxHeight: maxHeight, fontSize: fontSize)
         return CGSize(width: width, height: measured)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var box: EditableTextBox; var lastFocusTrigger: AnyHashable?; var lastStyledText: String?
-        var lastMarks: [NSRange] = []; var lastMark: TextBox.Mark = .added
+        var lastMarks: [NSRange] = []
+        var lastMark: TextBox.Mark = .added
+        var lastFontSize: CGFloat = 13
         private lazy var measureStorage = NSTextStorage()
         private lazy var measureContainer = NSTextContainer(size: .zero)
         private lazy var measureLayout: NSLayoutManager = {
             let layout = NSLayoutManager(); layout.addTextContainer(measureContainer); measureStorage.addLayoutManager(layout); return layout
         }()
-        private var cachedKey: (text: String, width: CGFloat, maxHeight: CGFloat)?; private var cachedValue: CGFloat?
+        private var cachedKey: (text: String, width: CGFloat, maxHeight: CGFloat, fontSize: CGFloat)?
+        private var cachedValue: CGFloat?
 
         init(_ box: EditableTextBox) { self.box = box }
-        func invalidateMeasureCache() { cachedKey = nil; cachedValue = nil }
-        func cachedHeight(for text: String, width: CGFloat, maxHeight: CGFloat) -> CGFloat? {
-            guard let key = cachedKey, let value = cachedValue, key.width == width, key.maxHeight == maxHeight, key.text == text else { return nil }
+        func invalidateMeasureCache() {
+            cachedKey = nil
+            cachedValue = nil
+        }
+        func cachedHeight(for text: String, width: CGFloat, maxHeight: CGFloat, fontSize: CGFloat) -> CGFloat? {
+            guard let key = cachedKey,
+                  let value = cachedValue,
+                  key.width == width,
+                  key.maxHeight == maxHeight,
+                  key.fontSize == fontSize,
+                  key.text == text
+            else { return nil }
             return value
         }
-        func storeCachedHeight(_ height: CGFloat, for text: String, width: CGFloat, maxHeight: CGFloat) { cachedKey = (text, width, maxHeight); cachedValue = height }
+        func storeCachedHeight(_ height: CGFloat, for text: String, width: CGFloat, maxHeight: CGFloat, fontSize: CGFloat) {
+            cachedKey = (text, width, maxHeight, fontSize)
+            cachedValue = height
+        }
         func measureHeight(text: String, width: CGFloat, insetHeight: CGFloat, maxHeight: CGFloat, font: NSFont) -> CGFloat {
             let layout = measureLayout
             if text.isEmpty { return min(ceil(layout.defaultLineHeight(for: font)) + insetHeight, maxHeight) }

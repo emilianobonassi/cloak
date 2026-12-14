@@ -397,20 +397,37 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
 private struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T; init(_ value: T) { self.value = value } }
 
 struct VoiceMicButton: View {
-    let voice: LocalVoice; let action: () -> Void
+    let voice: LocalVoice
+    var borderless = false
+    let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 28
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 30
+
     var body: some View {
         let listening = voice.isListening
         Button(action: action) {
             Image(systemName: listening ? "stop.fill" : "mic")
-                .font((listening ? Font.subheadline : .body).weight(.semibold))
-                .foregroundStyle(listening ? .white : .secondary)
+                .font(.system(size: listening ? 12 : 15, weight: listening ? .semibold : .regular))
+                .foregroundStyle(listening ? Color.white : Color.secondary)
                 .frame(width: side, height: side)
-                .background(Circle().fill(listening ? Color.red : Color.primary.opacity(0.06)))
-                .overlay(Circle().strokeBorder(listening ? Color.red.opacity(0.4) : Color.primary.opacity(0.08), lineWidth: listening ? 1.5 : 0.75)
-                    .scaleEffect(listening && !reduceMotion ? CGFloat(1.0 + Double(voice.level) * 0.25) : 1.0)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: voice.level))
+                .background(
+                    Circle().fill(
+                        listening
+                            ? Color.red
+                            : (borderless ? Color.clear : Color.primary.opacity(0.06))
+                    )
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            listening
+                                ? Color.red.opacity(0.4)
+                                : (borderless ? Color.clear : Color.primary.opacity(0.08)),
+                            lineWidth: listening ? 1.5 : 0.75
+                        )
+                        .scaleEffect(listening && !reduceMotion ? CGFloat(1.0 + Double(voice.level) * 0.25) : 1.0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: voice.level)
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0.08))

@@ -63,24 +63,120 @@ struct TaskCard: View {
     }
 }
 
-struct LlamaCard: View {
-    let chat: Chat; let conversation: UUID; let turn: Turn; let answering: Chat.Answering?; let newest: Bool
+struct ChatUserBubble: View {
+    let text: String
+    var label: String = "Message"
+    @State private var expanded = false
+    @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 14.5
+
+    private var isLong: Bool {
+        if text.count > 1200 { return true }
+        var lines = 1
+        for ch in text where ch == "\n" {
+            lines += 1
+            if lines > 12 { return true }
+        }
+        return false
+    }
 
     var body: some View {
-        Card {
+        HStack {
+            Spacer(minLength: 48)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(text.isEmpty ? "(Empty message)" : text)
+                    .font(.system(size: bodySize))
+                    .foregroundStyle(text.isEmpty ? .secondary : .primary)
+                    .lineSpacing(4.5)
+                    .lineLimit(isLong && !expanded ? 12 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if isLong {
+                    Button(expanded ? "Show less" : "Show full message") {
+                        expanded.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+            )
+            .frame(maxWidth: 560, alignment: .trailing)
+            .accessibilityLabel(label)
+        }
+    }
+}
+
+struct ChatAnswerCopyButton: View {
+    let text: String
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 24
+
+    var body: some View {
+        Button {
+            Clipboard.copy(text)
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(copied ? Color.green : Color.secondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(width: side, height: side)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.tactile(Circle(), pressScale: 0.92))
+        .tip(copied ? "Copied answer" : "Copy answer")
+        .accessibilityLabel("Copy answer")
+        .onDisappear { resetTask?.cancel() }
+    }
+}
+
+struct LlamaCard: View {
+    let chat: Chat
+    let conversation: UUID
+    let turn: Turn
+    let answering: Chat.Answering?
+    let newest: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveringAnswer = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
             if turn.handoffAssistantOnly != true {
-                Pane(title: "Message", count: nil, mark: .removed) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let attachments = turn.attachments, !attachments.isEmpty {
-                            let hasText = chat.hasLocalAttachments(for: turn.id)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if let attachments = turn.attachments, !attachments.isEmpty {
+                        let hasText = chat.hasLocalAttachments(for: turn.id)
+                        HStack {
+                            Spacer(minLength: 48)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach(attachments) { SentAttachmentChip(file: $0, loaded: chat.localAttachment(id: $0.id, in: turn.id), hasText: hasText, modelSupportsImages: chat.localModelSupportsImages) }
+                                    ForEach(attachments) {
+                                        SentAttachmentChip(
+                                            file: $0,
+                                            loaded: chat.localAttachment(id: $0.id, in: turn.id),
+                                            hasText: hasText,
+                                            modelSupportsImages: chat.localModelSupportsImages
+                                        )
+                                    }
                                 }
                             }
+                            .frame(maxWidth: 560, alignment: .trailing)
                         }
-                        TextBox(text: .constant(turn.original), label: "Message", editable: false)
                     }
+                    ChatUserBubble(text: turn.original, label: "Message")
                 }
             }
             let effectiveAnswering: Chat.Answering? = {
@@ -92,50 +188,106 @@ struct LlamaCard: View {
                 return answering
             }()
             if effectiveAnswering == nil, let answer = turn.answer {
-                Pane(title: "Answer", count: nil, mark: .added) { AnswerText(text: answer) } accessory: {
+                VStack(alignment: .leading, spacing: 8) {
+                    AnswerText(text: answer)
                     HStack(spacing: 6) {
-                        Button { chat.branchLocalConversation(from: conversation, through: turn.id) } label: {
-                            Label("Branch", systemImage: "arrow.triangle.branch").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                                .padding(.horizontal, 7).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule())
-                        }.buttonStyle(.plain)
-                            .tip("Create a fresh local branch up through this turn without altering the original chat — ideal for comparing a candidate pinned model.")
-                        if chat.settings.effectiveSecurityProfile.allowsAnyCloud {
-                            Button { chat.beginCloudContinuation(from: conversation, turn: turn) } label: {
-                                Label("Try a cloud model…", systemImage: "cloud").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule())
-                            }.buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08))
-                                .tip("Open a linked cloud chat (NEAR \(Near.encryptionLabel) or another allowed provider) and review the exact outgoing request before sending. Local files and memory stay on this Mac.")
-                        }
+                        ChatAnswerCopyButton(text: answer)
                         VoiceSpeakButton(voice: chat.voice, turnID: turn.id, text: answer)
+                        Button {
+                            chat.branchLocalConversation(from: conversation, through: turn.id)
+                        } label: {
+                            Label("Branch", systemImage: "arrow.triangle.branch")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.05), in: Capsule())
+                        }
+                        .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08))
+                        .tip("Create a fresh local branch up through this turn without altering the original chat — ideal for comparing a candidate pinned model.")
+                        if chat.settings.effectiveSecurityProfile.allowsAnyCloud {
+                            Button {
+                                chat.beginCloudContinuation(from: conversation, turn: turn)
+                            } label: {
+                                Label("Try a cloud model…", systemImage: "cloud")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.05), in: Capsule())
+                            }
+                            .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08))
+                            .tip("Open a linked cloud chat (NEAR \(Near.encryptionLabel) or another allowed provider) and review the exact outgoing request before sending. Local files and memory stay on this Mac.")
+                        }
+                        Spacer(minLength: 0)
                     }
+                    .opacity(hoveringAnswer || newest ? 1 : 0.58)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hoveringAnswer)
                 }
+                .onHover { hoveringAnswer = $0 }
             } else if let answering = effectiveAnswering {
-                if !answering.partial.isEmpty { Pane(title: "Answer", count: nil, mark: .added) { AnswerText(text: answering.partial) } }
-                let inThink = (answering.partial.contains("<think>") && !answering.partial.contains("</think>"))
-                    || (answering.partial.contains("<|thought|>") && !answering.partial.contains("<|/thought|>"))
-                HStack(spacing: 8) {
-                    LocalBusy(answering: answering, runtimePacks: chat.supervisor.runtimePacks)
-                    Spacer(minLength: 4)
-                    if inThink {
-                        ViewThatFits(in: .horizontal) {
-                            Button { chat.cutThinkingInLocalAnswer(in: conversation) } label: { Label("Skip Thinking", systemImage: "forward.end.fill").font(.caption.weight(.medium)).lineLimit(1) }.controlSize(.small).fixedSize()
-                            Button { chat.cutThinkingInLocalAnswer(in: conversation) } label: { Label("Skip", systemImage: "forward.end.fill").font(.caption.weight(.medium)).lineLimit(1) }.controlSize(.small).fixedSize()
-                        }.tip("Close the active thinking block and generate the final answer immediately.")
+                VStack(alignment: .leading, spacing: 10) {
+                    if !answering.partial.isEmpty {
+                        AnswerText(text: answering.partial)
                     }
-                    Button("Stop") { chat.stopAnswer(in: conversation) }.fixedSize()
-                }.accessibilityElement(children: .contain)
+                    let inThink = (answering.partial.contains("<think>") && !answering.partial.contains("</think>"))
+                        || (answering.partial.contains("<|thought|>") && !answering.partial.contains("<|/thought|>"))
+                    HStack(spacing: 8) {
+                        LocalBusy(answering: answering, runtimePacks: chat.supervisor.runtimePacks)
+                        Spacer(minLength: 4)
+                        if inThink {
+                            ViewThatFits(in: .horizontal) {
+                                Button {
+                                    chat.cutThinkingInLocalAnswer(in: conversation)
+                                } label: {
+                                    Label("Skip Thinking", systemImage: "forward.end.fill")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                                Button {
+                                    chat.cutThinkingInLocalAnswer(in: conversation)
+                                } label: {
+                                    Label("Skip", systemImage: "forward.end.fill")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                            .tip("Close the active thinking block and generate the final answer immediately.")
+                        }
+                        Button("Stop") {
+                            chat.stopAnswer(in: conversation)
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                    .accessibilityElement(children: .contain)
+                }
             } else {
                 let stop = chat.answerStops[turn.id]
-                EndRow(title: stop?.title ?? "Not answered", words: stop?.words)
-                if newest, stop != .tooLong {
-                    HStack(spacing: 12) {
-                        Spacer()
-                        if let block = chat.llamaBlock { Text(block.words).font(.callout).foregroundStyle(.secondary) }
-                        SymbolButton("Ask Again", symbol: "arrow.clockwise") { chat.ask(turn.id, in: conversation) }.disabled(chat.llamaBlock != nil)
+                VStack(alignment: .leading, spacing: 10) {
+                    EndRow(title: stop?.title ?? "Not answered", words: stop?.words)
+                    if newest, stop != .tooLong {
+                        HStack(spacing: 12) {
+                            Spacer()
+                            if let block = chat.llamaBlock {
+                                Text(block.words)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            SymbolButton("Ask Again", symbol: "arrow.clockwise") {
+                                chat.ask(turn.id, in: conversation)
+                            }
+                            .disabled(chat.llamaBlock != nil)
+                        }
                     }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     static func attachmentSymbol(for kind: String) -> String {
@@ -262,7 +414,8 @@ extension Pane where Accessory == EmptyView {
 
 extension View {
     fileprivate func paneBox() -> some View {
-        padding(.horizontal, 6).padding(.vertical, 2)
+        padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator.opacity(0.6)))
     }

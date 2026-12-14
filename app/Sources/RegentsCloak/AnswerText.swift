@@ -5,8 +5,12 @@ import SwiftUI
 struct AnswerText: View {
     let text: String; @State private var memo = Memo()
     var body: some View {
-        SegmentsView(segments: memo.segments(text)).padding(.horizontal, 7).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled).accessibilityElement(children: .contain).accessibilityLabel("Answer")
+        SegmentsView(segments: memo.segments(text))
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Answer")
     }
     private static let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)
     private static let markdownSpecials = CharacterSet(charactersIn: "*_`[~\\<")
@@ -23,9 +27,18 @@ struct AnswerText: View {
         let parsed = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
         var spans = AttributedString()
         for (link, image, range) in parsed.runs[\.link, \.imageURL] {
+            let hasURL = (link ?? image) != nil
             for run in parsed[range].runs {
-                var piece = AttributedString(parsed[run.range]); piece.link = nil; piece.imageURL = nil
-                if run.inlinePresentationIntent?.contains(.code) == true { piece.swiftUI.backgroundColor = Color.primary.opacity(0.07) }
+                var piece = AttributedString(parsed[run.range])
+                piece.link = nil
+                piece.imageURL = nil
+                if run.inlinePresentationIntent?.contains(.code) == true {
+                    piece.swiftUI.font = .system(size: 13, design: .monospaced)
+                    piece.swiftUI.backgroundColor = Color.primary.opacity(0.09)
+                }
+                if hasURL {
+                    piece.swiftUI.underlineStyle = .single
+                }
                 spans.append(piece)
             }
             if let url = link ?? image {
@@ -57,9 +70,8 @@ struct AnswerText: View {
             switch block {
             case .paragraph(let text): appendBreak(); pendingProse.append(text)
             case .heading(let level, let text):
-                appendBreak(); var styled = text
-                styled.swiftUI.font = switch level { case 1: .title2.weight(.semibold); case 2: .title3.weight(.semibold); default: .headline.weight(.semibold) }
-                pendingProse.append(styled)
+                flushProse()
+                result.append(.heading(level: level, text: text))
             case .list(let items):
                 appendBreak()
                 for (index, item) in items.enumerated() {
@@ -130,18 +142,79 @@ struct AnswerText: View {
     }
 }
 
-private enum Segment { case prose(AttributedString), code(String), math(String), quote([Segment]), rule, table(header: [AttributedString], rows: [[AttributedString]]) }
-private struct SegmentsView: View { let segments: [Segment]; var body: some View { VStack(alignment: .leading, spacing: 10) { ForEach(segments.indices, id: \.self) { SegmentView(segment: segments[$0]) } } } }
+private enum Segment {
+    case prose(AttributedString)
+    case heading(level: Int, text: AttributedString)
+    case code(String)
+    case math(String)
+    case quote([Segment])
+    case rule
+    case table(header: [AttributedString], rows: [[AttributedString]])
+}
+
+private struct SegmentsView: View {
+    let segments: [Segment]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(segments.indices, id: \.self) { index in
+                SegmentView(segment: segments[index], isFirst: index == 0)
+            }
+        }
+    }
+}
+
 private struct SegmentView: View {
     let segment: Segment
+    var isFirst = false
+    @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 14.5
+
     var body: some View {
         switch segment {
-        case .prose(let text): Text(text).lineSpacing(3.5).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-        case .code(let code): CodeBlock(code: code)
-        case .math(let latex): MathBlock(latex: latex)
-        case .quote(let inner): SegmentsView(segments: inner).foregroundStyle(.secondary).padding(.leading, 12).overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3) }.accessibilityElement(children: .contain).accessibilityLabel("Quote")
-        case .rule: Divider().padding(.vertical, 4).accessibilityHidden(true)
-        case .table(let header, let rows): TableBlock(header: header, rows: rows)
+        case .prose(let text):
+            Text(text)
+                .font(.system(size: bodySize))
+                .foregroundStyle(.primary.opacity(0.92))
+                .lineSpacing(5.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .heading(let level, let text):
+            let headingSize: CGFloat = switch level {
+            case 1: bodySize + 5.5
+            case 2: bodySize + 3.0
+            default: bodySize + 1.0
+            }
+            Text(text)
+                .font(.system(size: headingSize, weight: .semibold))
+                .tracking(level <= 2 ? -0.25 : -0.1)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, isFirst ? 0 : (level <= 2 ? 12 : 6))
+                .padding(.bottom, -4)
+        case .code(let code):
+            CodeBlock(code: code)
+        case .math(let latex):
+            MathBlock(latex: latex)
+        case .quote(let inner):
+            SegmentsView(segments: inner)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 14)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.primary.opacity(0.20))
+                        .frame(width: 2.5)
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Quote")
+        case .rule:
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(height: 1)
+                .padding(.vertical, 6)
+                .accessibilityHidden(true)
+        case .table(let header, let rows):
+            TableBlock(header: header, rows: rows)
         }
     }
 }
@@ -163,25 +236,100 @@ struct FloatingCopyPill: View {
 }
 
 private struct CodeBlock: View {
-    let code: String; @State private var hovering = false
+    let code: String
+    @State private var hovering = false
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            ScrollView(.horizontal) { Text(verbatim: code).font(.system(.callout, design: .monospaced)).lineSpacing(2).fixedSize().padding(.horizontal, 12).padding(.vertical, 10).padding(.trailing, 32) }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal).frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView(.horizontal) {
+                Text(verbatim: code)
+                    .font(.system(size: 13, design: .monospaced))
+                    .lineSpacing(3)
+                    .fixedSize()
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .padding(.trailing, 34)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(maxWidth: .infinity, alignment: .leading)
             FloatingCopyPill(text: code, label: "Copy code", copiedTip: "Copied", hovering: hovering)
-        }.background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)).onHover { hovering = $0 }.accessibilityElement(children: .contain).accessibilityLabel("Code")
+        }
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Code")
     }
 }
 
+/// Editorial borderless table with clean horizontal hairline rules matching modern chat prose.
 private struct TableBlock: View {
-    let header: [AttributedString]; let rows: [[AttributedString]]
+    let header: [AttributedString]
+    let rows: [[AttributedString]]
+    @ScaledMetric(relativeTo: .body) private var cellSize: CGFloat = 14
+
+    private var isWideTable: Bool { header.count > 4 }
+
     var body: some View {
-        ScrollView(.horizontal) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow { ForEach(header.indices, id: \.self) { cell(header[$0]).fontWeight(.semibold) } }
-                ForEach(rows.indices, id: \.self) { row in Divider(); GridRow { ForEach(rows[row].indices, id: \.self) { cell(rows[row][$0]) } } }
+        Group {
+            if isWideTable {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    tableGrid(wide: true)
+                }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            } else {
+                tableGrid(wide: false)
             }
-        }.scrollBounceBehavior(.basedOnSize, axes: .horizontal).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator)).accessibilityElement(children: .contain).accessibilityLabel("Table")
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Table")
     }
-    private func cell(_ text: AttributedString) -> some View { Text(text).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 10).padding(.vertical, 6) }
+
+    private func tableGrid(wide: Bool) -> some View {
+        Grid(alignment: .topLeading, horizontalSpacing: 24, verticalSpacing: 0) {
+            GridRow {
+                ForEach(header.indices, id: \.self) { col in
+                    headerCell(header[col], wide: wide)
+                }
+            }
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(height: 1)
+                .gridCellUnsizedAxes(.horizontal)
+            ForEach(rows.indices, id: \.self) { row in
+                if row > 0 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.07))
+                        .frame(height: 0.75)
+                        .gridCellUnsizedAxes(.horizontal)
+                }
+                GridRow {
+                    ForEach(rows[row].indices, id: \.self) { col in
+                        bodyCell(rows[row][col], wide: wide)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+    }
+
+    private func headerCell(_ text: AttributedString, wide: Bool) -> some View {
+        Text(text)
+            .font(.system(size: cellSize - 0.5, weight: .semibold))
+            .foregroundStyle(.primary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: wide ? 280 : .infinity, alignment: .leading)
+            .padding(.vertical, 10)
+    }
+
+    private func bodyCell(_ text: AttributedString, wide: Bool) -> some View {
+        Text(text)
+            .font(.system(size: cellSize))
+            .foregroundStyle(.primary.opacity(0.90))
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: wide ? 280 : .infinity, alignment: .leading)
+            .padding(.vertical, 11)
+    }
 }
