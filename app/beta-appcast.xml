@@ -4,6 +4,26 @@
         <title>Cloak</title>
         <item>
             <title>0.11.0</title>
+            <pubDate>Mon, 14 Dec 2026 01:43:46 -0500</pubDate>
+            <link>https://regents.sh/cloak</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/regents-ai/cloak/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>1115</sparkle:version>
+            <sparkle:shortVersionString>0.11.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.0 for Mac · Beta
+
+- Adds 19 providers (Pearl, Malibu, Phala, Orbio, OpenGradient) plus 79 unified MCP tools and Personal Agent Home.
+- Adds Local Benchmarks, Model Swarm (OpenFace + Pirate Face), Bio/marimo 3D viewer, Yukon, Arkhai, IMD, and Antseed.
+- Hardens isolated Taskmarket drafts, Private Funds Tor/ENS guards, and 29 security & reliability review fixes.
+]]></description>
+            <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.0-1115/Regents-Cloak-0.11.0-1115.dmg" length="86156254" type="application/octet-stream" sparkle:edSignature="7keZMRyWrYRLlTcHzCU2u2gh/gTPgoNi3VtBtYHls0SgAQrNMGCiWKXlFPjosZlWp/7rB0gcp8riTBezgXVpBw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.0-1115/Cloak1115-985.delta" sparkle:deltaFrom="985" length="28165934" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="u9+QPEGMKvwv8CHwhlDuJNmxJxVenU5pIkss+Px06ng7kM8cfrVIYwTVvclp8nojb8brD7TuRiSIsE7zjc8HDw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
+            <title>0.11.0</title>
             <pubDate>Sun, 13 Dec 2026 05:28:14 -0500</pubDate>
             <link>https://regents.sh/cloak</link>
             <sparkle:fullReleaseNotesLink>https://github.com/regents-ai/cloak/releases</sparkle:fullReleaseNotesLink>
@@ -11,12 +31,6 @@
             <sparkle:version>985</sparkle:version>
             <sparkle:shortVersionString>0.11.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.0 for Mac · Beta
-
-- Review Taskmarket briefs in an isolated Local Chat draft with no automatic project notes, memory or folder search.
-- Taskmarket checks the task and network before creating a workspace and confirms when a command is copied.
-- Hardens all 40 integrations: Tor-routed POIDH and Prime, live catalog checks, isolated Work drafts and updater fixes.
-]]></description>
             <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.0-985/Regents-Cloak-0.11.0-985.dmg" length="111852505" type="application/octet-stream" sparkle:edSignature="cqQKX9SkEYND9IoKw5apIONyt7BbRS52qgAYLbA1whlZPJHI+FIJgFQrTMkRYFKAUs1O0/JxfrftkDsiLeyKAw=="/>
             <sparkle:deltas>
                 <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.0-985/Cloak985-919.delta" sparkle:deltaFrom="919" length="15195446" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="V+w9tYUdy3n2VS6HmP1pHJ7CkBNKXRnCshWCUPMgHUjxLk7aYsqD5DXQqgw405+UGmOngq9wt/5EpYaSTCNSAQ=="/>
