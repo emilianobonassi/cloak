@@ -1,14 +1,18 @@
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { SecurityProfile } from "../types/cloak";
+import type { DoorRoute, SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
 export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon";
+export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed", "taskmarket", "arkhai", "yukon"];
 export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
-export type CloudProviderTab = "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes" | "orbio" | "opengradient" | "zkapi";
+export type CloudProviderTab =
+  | "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus"
+  | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
+  | "malibu" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
-export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; label: string; }
+export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; localWorkTab?: LocalWorkTab; cloudTab?: CloudProviderTab; label: string; }
 export interface SphereMeta { id: CloakSphere; railLabel: string; fullTitle: string; shortcutHint: string; }
 export interface ScreenDestination {
   sphere: CloakSphere; localPage?: LocalPage; cloudTab?: CloudProviderTab;
@@ -48,14 +52,49 @@ export const localPillarsForPlatform = (platform: "windows" | "macos" | "linux")
 export const pillarForLocalPage = (page: LocalPage): LocalPillar => LOCAL_PILLARS.find((p) => p.subPages.some((sub) => sub.id === page))?.id ?? "models";
 
 type CloudProviderId = Exclude<CloudProviderTab, "wallets">;
+export interface ProviderPlatformSupport { macos: boolean; linux: boolean; windows: boolean; }
+export interface ProviderCatalogBinding {
+  catalogId: string;
+  doorRoute: DoorRoute;
+  cloudTab: CloudProviderId | null;
+  clientPlatforms: ProviderPlatformSupport;
+  runtimePlatforms?: ProviderPlatformSupport;
+  hostingPlatforms?: ProviderPlatformSupport;
+  desktopUiStatus: "active" | "local" | "pending_workspace";
+}
+const ALL_OS: ProviderPlatformSupport = { macos: true, linux: true, windows: true };
+const MAC_LINUX: ProviderPlatformSupport = { macos: true, linux: true, windows: false };
+const MAC_ONLY: ProviderPlatformSupport = { macos: true, linux: false, windows: false };
+export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
+  { catalogId: "local", doorRoute: "local", cloudTab: null, clientPlatforms: ALL_OS, desktopUiStatus: "local" },
+  { catalogId: "near", doorRoute: "near", cloudTab: "near", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "venice", doorRoute: "venice", cloudTab: "venice", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "tempo", doorRoute: "tempo", cloudTab: "boundless", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "surplus", doorRoute: "surplus", cloudTab: "surplus", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "zkapi", doorRoute: "zkapi", cloudTab: "zkapi", clientPlatforms: ALL_OS, runtimePlatforms: MAC_ONLY, desktopUiStatus: "active" },
+  { catalogId: "prime_inference", doorRoute: "prime_inference", cloudTab: "prime_inference", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "openrouter", doorRoute: "openrouter", cloudTab: "openrouter", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "engy", doorRoute: "engy", cloudTab: "engy", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "deepinfra", doorRoute: "deepinfra", cloudTab: "deepinfra", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "akashml", doorRoute: "akashml", cloudTab: "akashml", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "malibu", doorRoute: "malibu", cloudTab: "malibu", clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "active" },
+  { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: MAC_LINUX, desktopUiStatus: "active" },
+  { catalogId: "phala", doorRoute: "phala", cloudTab: "phala", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "pearl", doorRoute: "pearl", cloudTab: null, clientPlatforms: ALL_OS, desktopUiStatus: "pending_workspace" },
+  { catalogId: "orbio_incognito", doorRoute: "orbio_incognito", cloudTab: "orbio", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "orbio_gateway", doorRoute: "orbio_gateway", cloudTab: "orbio", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "opengradient_private", doorRoute: "opengradient_private", cloudTab: "opengradient", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "opengradient_verified", doorRoute: "opengradient_verified", cloudTab: "opengradient", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+];
 const CLOUD_PROVIDERS: ReadonlyArray<readonly [CloudProviderId, string, string]> = [
   ["near", "NEAR AI", "https://cloud.near.ai"], ["phala", "Phala", "https://phala.com"],
   ["boundless", "Boundless", "https://boundless.network"], ["venice", "Venice", "https://venice.ai"],
   ["surplus", "Surplus", "https://surplusintelligence.ai"], ["prime_inference", "Prime", "https://www.primeintellect.ai"],
   ["openrouter", "OpenRouter", "https://openrouter.ai"], ["engy", "Engy", "https://engy.ai"],
   ["deepinfra", "DeepInfra", "https://deepinfra.com"], ["akashml", "AkashML", "https://akashml.com"],
-  ["chutes", "Chutes", "https://chutes.ai"], ["orbio", "Orbio", "https://www.orbio.so"],
-  ["opengradient", "OpenGradient", "https://opengradient.ai"], ["zkapi", "Anon Inference", "https://zkapi.openanonymity.ai"],
+  ["malibu", "Malibu", "https://malibu.tech"], ["chutes", "Chutes", "https://chutes.ai"],
+  ["orbio", "Orbio", "https://www.orbio.so"], ["opengradient", "OpenGradient", "https://opengradient.ai"],
+  ["zkapi", "Anon Inference", "https://zkapi.openanonymity.ai"],
 ];
 export const CLOUD_PROVIDER_TABS: ReadonlyArray<{ id: CloudProviderTab; label: string }> = [
   { id: "wallets", label: "Overview" },
@@ -65,7 +104,7 @@ export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; p
   { id: "anonymous", label: "Anonymous & Unlinkable", providers: ["zkapi"] },
   { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "orbio"] },
   { id: "zdr", label: "Zero-Retention & Oblivious", providers: ["opengradient", "venice", "surplus"] },
-  { id: "direct", label: "Direct & Gateway", providers: ["boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml"] },
+  { id: "direct", label: "Direct & Gateway", providers: ["boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml", "malibu"] },
 ];
 export const CLOUD_PROVIDER_URLS = Object.fromEntries(CLOUD_PROVIDERS.map(([id, , url]) => [id, url])) as Record<CloudProviderId, string>;
 export const isCloudTabAllowed = (tab: CloudProviderTab, profile: SecurityProfile): boolean =>
@@ -86,22 +125,29 @@ const LOCAL_MODELS: ScreenDestination = { sphere: "local", localPage: "models" }
 const MEMORY_PROJ: ScreenDestination = { sphere: "local", localPage: "memoryProjects" };
 const PRIVATE_FUNDS: ScreenDestination = { sphere: "privateFunds" };
 const PREFS: ScreenDestination = { sphere: "settings", settingsTab: "preferences" };
-const SCREEN_ROUTES: Record<string, ScreenDestination> = {
+const SCREEN_ROUTES = {
   tour: { sphere: "chat", openTour: true }, chat: { sphere: "chat" },
   local: LOCAL_MODELS, "local-models": LOCAL_MODELS, library: { sphere: "local", localPage: "library" },
   websites: { sphere: "local", localPage: "websites" }, voice: { sphere: "local", localPage: "voice" },
   inbox: { sphere: "local", localPage: "inbox" }, profile: { sphere: "local", localPage: "aiProfile" },
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },
-  cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" },
+  cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" }, malibu: { sphere: "cloud", cloudTab: "malibu" },
   apps: { sphere: "apps", appsTab: "apps" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
-  arkhai: { sphere: "localWork", localWorkTab: "arkhai" }, antseed: { sphere: "localWork", localWorkTab: "antseed" },
-  "local-work": { sphere: "localWork" }, darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" }, taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" }, regents: { sphere: "regents" },
+  arkhai: { sphere: "localWork", localWorkTab: "arkhai" },
+  antseed: { sphere: "localWork", localWorkTab: "antseed" },
+  "local-work": { sphere: "localWork" },
+  darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" },
+  taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
+  yukon: { sphere: "localWork", localWorkTab: "yukon" },
+  regents: { sphere: "regents" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },
   advanced: { sphere: "settings", settingsTab: "advanced" }, feedback: { sphere: "settings", settingsTab: "feedback" },
-};
-export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen] } : null);
+} as const satisfies Record<string, ScreenDestination>;
+export type ScreenRouteId = keyof typeof SCREEN_ROUTES;
+export const SCREEN_ROUTE_IDS = Object.keys(SCREEN_ROUTES) as ScreenRouteId[];
+export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen as ScreenRouteId] } : null);
 
 export function moveRovingFocus(
   event: ReactKeyboardEvent,

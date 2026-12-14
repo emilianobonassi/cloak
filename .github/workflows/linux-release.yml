@@ -91,8 +91,7 @@ jobs:
             if [[ ! -f "${OUT_APPIMAGE}" ]]; then mv -f ./*.AppImage "${OUT_APPIMAGE}"; fi
           fi
           find src-tauri/target/release/bundle -maxdepth 3 -type f -ls
-          # The .deb is installed and checked in the next step. The .rpm is not installed by this job,
-          # so its file list is the proof that it carries the confined peer-to-peer transfer helper.
+          # Both .deb (Ubuntu 24.04) and .rpm (Fedora 41 container) are installed and verified below.
           rpm -qlp src-tauri/target/release/bundle/rpm/*.rpm
           rpm -qlp src-tauri/target/release/bundle/rpm/*.rpm | grep -x '/usr/bin/cloak-share-worker'
       - name: Install .deb and run real-Linux runtime verification (glibc <= 2.39, D-Bus, keyring, AppArmor, kill -9)
@@ -112,6 +111,20 @@ jobs:
           CLOAK_SHARE_WORKER_BIN: /usr/bin/cloak-share-worker
           CLOAK_SHARE_TEST_PUBLIC_DNS: github.com
         run: cargo test --manifest-path core/Cargo.toml -p cloak-model-share --test worker_confinement -- --nocapture
+      - name: Install & verify .rpm inside Fedora 41 container (install, runtime smoke, uninstall)
+        run: |
+          RPM_REL="$(ls windows/src-tauri/target/release/bundle/rpm/*.rpm | head -n 1)"
+          test -f "${RPM_REL}"
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            fedora:41 \
+            bash /work/scripts/linux/verify-installed-rpm.sh \
+              --rpm "/work/${RPM_REL}" \
+              --report "/work/linux-rpm-${{ matrix.arch }}-report.json"
+          cat "linux-rpm-${{ matrix.arch }}-report.json"
       - name: Collect bundles and compute SHA256SUMS
         run: |
           mkdir -p release-out
@@ -121,6 +134,7 @@ jobs:
             cp windows/src-tauri/target/release/bundle/appimage/*.AppImage release-out/
           fi
           cp "linux-release-${{ matrix.arch }}-report.json" release-out/
+          cp "linux-rpm-${{ matrix.arch }}-report.json" release-out/
           (cd release-out && shopt -s nullglob && sha256sum *.deb *.rpm *.AppImage > "SHA256SUMS-linux-${{ matrix.arch }}.txt")
           ls -lh release-out/
           cat "release-out/SHA256SUMS-linux-${{ matrix.arch }}.txt"

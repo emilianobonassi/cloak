@@ -29,6 +29,7 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "engy", title: "Engy", subtitle: () => "No-logging & region options · API key", tab: "engy", group: "other" },
   { route: "deepinfra", title: "DeepInfra", subtitle: () => "Direct host · API key", tab: "deepinfra", group: "other" },
   { route: "akashml", title: "AkashML", subtitle: () => "Direct host · API key", tab: "akashml", group: "other" },
+  { route: "malibu", title: "Malibu", subtitle: () => "Apple Silicon pool · 1M free tokens/day", tab: "malibu", group: "other" },
 ];
 
 export const cloudTabForRoute = (route: CloudRoute): Exclude<CloudProviderTab, "wallets"> =>

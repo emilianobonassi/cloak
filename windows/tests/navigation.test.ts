@@ -56,7 +56,9 @@ test("Local pillars and sub-pages map cleanly without nested sidebars", () => {
 test("Cloud AI tabs filter live by security profile", () => {
   assert.deepEqual(allowedCloudTabsForProfile("localOnly"), []);
   assert.deepEqual(allowedCloudTabsForProfile("anonCloud"), ["wallets", "zkapi"]);
-  assert.deepEqual(allowedCloudTabsForProfile("privateCloud"), ["wallets", "near", "phala", "boundless", "venice", "surplus", "prime_inference", "openrouter", "engy", "deepinfra", "akashml", "chutes", "orbio", "opengradient", "zkapi"]);
+  assert.deepEqual(allowedCloudTabsForProfile("privateCloud"), ["wallets", "near", "phala", "boundless", "venice", "surplus", "prime_inference", "openrouter", "engy", "deepinfra", "akashml", "malibu", "chutes", "orbio", "opengradient", "zkapi"]);
+  assert.equal(resolveCloudTab("malibu", "anonCloud"), "wallets");
+  assert.equal(resolveCloudTab("malibu", "privateCloud"), "malibu");
   assert.equal(resolveCloudTab("orbio", "anonCloud"), "wallets");
   assert.equal(resolveCloudTab("orbio", "privateCloud"), "orbio");
   assert.equal(resolveCloudTab("near", "anonCloud"), "wallets");
@@ -83,7 +85,11 @@ test("resolveScreenRoute maps both canonical and legacy tray/IPC routes", () => 
   assert.deepEqual(resolveScreenRoute("privateFunds"), { sphere: "privateFunds" });
   assert.deepEqual(resolveScreenRoute("local-work"), { sphere: "localWork" });
   assert.deepEqual(resolveScreenRoute("darkbloom"), { sphere: "localWork", localWorkTab: "darkbloom" });
+  assert.deepEqual(resolveScreenRoute("antseed"), { sphere: "localWork", localWorkTab: "antseed" });
   assert.deepEqual(resolveScreenRoute("taskmarket"), { sphere: "localWork", localWorkTab: "taskmarket" });
+  assert.deepEqual(resolveScreenRoute("arkhai"), { sphere: "localWork", localWorkTab: "arkhai" });
+  assert.deepEqual(resolveScreenRoute("yukon"), { sphere: "localWork", localWorkTab: "yukon" });
+  assert.deepEqual(resolveScreenRoute("malibu"), { sphere: "cloud", cloudTab: "malibu" });
   assert.deepEqual(resolveScreenRoute("regents"), { sphere: "regents" });
   assert.deepEqual(resolveScreenRoute("unknown-xyz"), null);
 });

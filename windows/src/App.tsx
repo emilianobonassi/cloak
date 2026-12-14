@@ -258,7 +258,7 @@ function MainShell() {
       return;
     }
     if (sc.kind === "back") {
-      if (returnLink) { e.preventDefault(); navigateTo(returnLink.sphere, { localPage: returnLink.localPage, returnTo: null }); }
+      if (returnLink) { e.preventDefault(); navigateTo(returnLink.sphere, { localPage: returnLink.localPage, localWorkTab: returnLink.localWorkTab, cloudTab: returnLink.cloudTab, returnTo: null }); }
       else if (sphere === "cloud") { e.preventDefault(); navigateTo("cloud", { cloudTab: "wallets" }); }
       return;
     }
@@ -296,7 +296,7 @@ function MainShell() {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex min-h-[38px] shrink-0 items-center justify-between gap-3 border-b border-hairline bg-mica/70 px-4 py-1">
           <div className="flex min-w-0 items-center gap-2">
-            {returnLink ? <><button type="button" title={`Return to ${returnLink.label}`} onClick={() => navigateTo(returnLink.sphere, { localPage: returnLink.localPage, returnTo: null })} className="cloak-btn-secondary inline-flex min-w-0 max-w-full items-center gap-1 py-0.5 text-[12px]"><ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 rtl:rotate-180" /><span className="truncate">Return to {returnLink.label}</span></button><button type="button" onClick={() => setReturnLink(null)} aria-label="Dismiss return bar" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted hover:bg-hover hover:text-ink cursor-pointer"><X aria-hidden="true" className="h-3.5 w-3.5" /></button></>
+            {returnLink ? <><button type="button" title={`Return to ${returnLink.label}`} onClick={() => navigateTo(returnLink.sphere, { localPage: returnLink.localPage, localWorkTab: returnLink.localWorkTab, cloudTab: returnLink.cloudTab, returnTo: null })} className="cloak-btn-secondary inline-flex min-w-0 max-w-full items-center gap-1 py-0.5 text-[12px]"><ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 rtl:rotate-180" /><span className="truncate">Return to {returnLink.label}</span></button><button type="button" onClick={() => setReturnLink(null)} aria-label="Dismiss return bar" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted hover:bg-hover hover:text-ink cursor-pointer"><X aria-hidden="true" className="h-3.5 w-3.5" /></button></>
               : <span className="truncate text-[12px] font-semibold text-sec">{sphere === "privateFunds" ? "Cloak Private Funds" : sphereFullTitle(sphere)}</span>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -320,7 +320,16 @@ function MainShell() {
             {sphere === "chat" && <ChatView history={history} state={state} localServers={localServers} ragFolders={ragFolders} credentialsStatus={credentialsStatus} phase3Status={phase3Status} drawerOpen={chatDrawerOpen} drawerOverlay={isNarrowViewport} onToggleDrawer={toggleChatDrawer} onRefreshState={refreshAll} onStateUpdated={setState} onRefreshLocalServers={refreshLocalServers} onUpdateRule={handleUpdateRule} onUpdateSettings={handleUpdateSettings} onOpenGeneral={() => goSettings("chat", "Chat")} onOpenConnectedApps={() => navigateTo("apps", { appsTab: "apps", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLiveTraffic={() => navigateTo("apps", { appsTab: "activity", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLocalModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPrivateCloud={(tab?: CloudProviderTab) => navigateTo("cloud", { cloudTab: tab ?? "wallets", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPhonePairing={openPhonePairing} onStartAgain={handleStartAgain} onStartCloak={handleStartCloak} onAnnounce={announce} openRequest={chatRequest} onOpenRequestHandled={() => setChatRequest(null)} />}
             {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} requestedRail={privateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
             {sphere === "localWork" && <LocalWorkView state={state} phase3Status={phase3Status} requestedTab={tabReqs.localWork} chatAvailable={!history.busy} setTab={(localWorkTab: LocalWorkTab) => navigateTo("localWork", { localWorkTab })}
-              onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", label: "Local Work" } })} onOpenInChat={(text: string, source?: "taskmarket") => openCompose(text, "local", tabReqs.localWork?.tab === "arkhai" ? { sphere: "localWork", label: "Arkhai SCM" } : undefined, source)} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
+              onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" } })}
+              onOpenInChat={(text: string, source?: "taskmarket") => {
+                const workTab = tabReqs.localWork?.tab;
+                const returnTo: ReturnLink | undefined = workTab === "arkhai"
+                  ? { sphere: "localWork", localWorkTab: "arkhai", label: "Arkhai SCM" }
+                  : workTab === "yukon"
+                    ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
+                    : undefined;
+                openCompose(text, "local", returnTo, source);
+              }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>
               <RegentsView key={state.activeProjectId} state={state} torRunning={phase3Status?.torState === "running"} agentsOpen={agentsOpen} onOpenAgents={openAgents} onOpenModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "regents", label: "Regents" } })}
                 onOpenPhone={openPhonePairing} onAsk={(text) => openCompose(text, "local", { sphere: "regents", label: "Regents" })} onAnnounce={announce} />

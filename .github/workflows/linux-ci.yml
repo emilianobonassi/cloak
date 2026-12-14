@@ -65,9 +65,9 @@ jobs:
         run: |
           (cd handoff && go test ./...)
           (cd guest/runner && go test -race ./...)
-      - name: Build Tauri frontend
+      - name: Build & test Tauri frontend
         working-directory: windows
-        run: pnpm install --frozen-lockfile && pnpm build
+        run: pnpm install --frozen-lockfile && pnpm build && pnpm test
       - name: Clippy & test Tauri Rust shell on Linux
         run: |
           cargo clippy --manifest-path windows/src-tauri/Cargo.toml --all-targets -- -D warnings
