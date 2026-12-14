@@ -1,5 +1,5 @@
 Cloak 0.11.0 for Mac · Beta
 
-- Adds 19 providers (Pearl, Malibu, Phala, Orbio, OpenGradient) plus 79 unified MCP tools and Personal Agent Home.
-- Adds Local Benchmarks, Model Swarm (OpenFace + Pirate Face), Bio/marimo 3D viewer, Yukon, Arkhai, IMD, and Antseed.
-- Hardens isolated Taskmarket drafts, Private Funds Tor/ENS guards, and 29 security & reliability review fixes.
+- Adds 19 routes (Pearl v2, Malibu, Phala, Orbio, OpenGradient), 85 live MCP tools, and Agent Home Stage 3 (cloak home).
+- Adds managed mlx-serve, OpenFace v0.4.0 Swarm, Bio/marimo v2, Yukon, POIDH v3, Benchmarks FFI, and cloak capabilities.
+- Hardens Private Funds Tor/ENS & Chainlink guards, Funding/Arc/Venice offline parity, and Windows AppContainer sandbox.
