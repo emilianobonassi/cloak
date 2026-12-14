@@ -14,7 +14,7 @@ use cloak_core::{
 };
 use cloak_door::CloudRouteSettings;
 use serde_json::{Value, json};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::{AppError, CloakRuntime, lock_state};
 
@@ -58,15 +58,32 @@ fn spent_today_micro_usd(receipts: &[PearlUsageReceipt]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+fn is_tor_running(rt: &CloakRuntime) -> bool {
+    rt.tor_manager.socks_addr().is_some() || rt.tor_manager.status().unix_socks_path.is_some()
+}
+
+pub(crate) fn sync_pearl_tor_setting(
+    data_dir: &std::path::Path,
+    via_tor: bool,
+) -> Result<(), AppError> {
+    let mut state = load_pearl_state(data_dir);
+    if state.profile.via_tor != via_tor {
+        state.profile.via_tor = via_tor;
+        save_pearl_state(data_dir, &state).map_err(|e| AppError::Storage(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
     let cfg = rt.door_state.config();
-    let state = load_pearl_state(&rt.data_dir);
+    let mut state = load_pearl_state(&rt.data_dir);
+    state.profile.via_tor = cfg.pearl_tor || state.profile.via_tor;
     let has_api_key = lock_state(&rt.credentials)?
         .provider_api_key("pearl")
         .is_some();
     let allowed =
         !cfg.offline_session_enforced && enforce_pearl_profile(cfg.security_profile()).is_ok();
-    let tor_running = rt.tor_manager.socks_addr().is_some();
+    let tor_running = is_tor_running(rt);
     let spent_today = spent_today_micro_usd(&state.recent_receipts);
     Ok(json!({
         "state": state,
@@ -86,9 +103,15 @@ fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
 pub async fn pearl_action(
     action: String,
     params: Option<Value>,
+    window: WebviewWindow,
     app: AppHandle,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::SecurityProfileBlocked(
+            "Open Pearl in the main Cloak window.".into(),
+        ));
+    }
     let rt = Arc::clone(&runtime);
     let p = params.unwrap_or_else(|| json!({}));
     match action.as_str() {
@@ -154,7 +177,7 @@ pub async fn pearl_action(
                 &p,
                 "Pearl Tor routing is enabled; refusing to downgrade to Direct HTTPS.",
             )?;
-            if via_tor && rt.tor_manager.socks_addr().is_none() {
+            if via_tor && !is_tor_running(&rt) {
                 return Err(AppError::Runtime(
                     "Pearl is configured to route through Tor, and Tor is stopped. Start Tor or turn off Tor routing.".into(),
                 ));
@@ -330,5 +353,10 @@ mod tests {
             crate::platform_io::resolve_via_tor(true, &json!({ "viaTor": false }), "refused"),
             Err(AppError::SecurityProfileBlocked(_))
         ));
+        sync_pearl_tor_setting(&rt.data_dir, true).unwrap();
+        assert!(load_pearl_state(&rt.data_dir).profile.via_tor);
+        sync_pearl_tor_setting(&rt.data_dir, false).unwrap();
+        assert!(!load_pearl_state(&rt.data_dir).profile.via_tor);
+        assert!(!is_tor_running(&rt));
     }
 }

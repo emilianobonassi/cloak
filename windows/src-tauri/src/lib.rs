@@ -1570,7 +1570,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     }
     if let Some(shortcut) = patch.quick_bar_shortcut { choose_quick_bar_shortcut(&app, &runtime, shortcut)?; }
     if let Some(fm) = patch.free_memory { runtime.memory_governor.set_heavy_idle_timeout(fm.after()); }
-    let (notify_expiry, check_updates) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true));
+    let (notify_expiry, check_updates, pearl_tor_patch) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true), patch.pearl_tor);
     let now_iso = || Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let (now_terms, now_anon) = ((patch.accept_wallet_terms == Some(true)).then(now_iso), (patch.accept_anon_funds_terms == Some(true)).then(now_iso));
     let snap = update_cfg_and_emit(&app, &runtime, |cfg| {
@@ -1593,6 +1593,10 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if let Some(p) = patch.surplus_provider_pin { cfg.surplus_provider_pin = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
         if let Some(t) = patch.prime_team_id { cfg.prime_team_id = t.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
     })?;
+    if let Some(via_tor) = pearl_tor_patch {
+        crate::pearl::sync_pearl_tor_setting(&runtime.data_dir, via_tor)?;
+        runtime.door_state.invalidate_models_cache(Some(DoorRoute::Pearl));
+    }
     if notify_expiry { runtime.expiry_nudge.notify_one(); }
     if check_updates { tauri::async_runtime::spawn(look_for_update(app.clone())); }
     if patch.offline_session_enforced.is_some() {

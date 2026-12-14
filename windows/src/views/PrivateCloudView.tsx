@@ -537,7 +537,7 @@ export function PrivateCloudView({
                   <div className="space-y-3">
                     {activeTab === "pearl" && (
                       <div className="space-y-2.5 text-[12px] text-sec">
-                        <ToggleRow title="Route Pearl through Tor (fail-closed if Tor stopped)" checked={Boolean(state.pearlTor)} onChange={(pearlTor) => void cloakIpc.updateSettings({ pearlTor }).then(onStateUpdated)} />
+                        <ToggleRow title="Route Pearl through Tor (fail-closed if Tor stopped)" checked={Boolean(state.pearlTor)} onChange={(pearlTor) => void cloakIpc.updateSettings({ pearlTor }).then((next) => { onStateUpdated(next); setCompatNote(null); }).catch((e) => setCompatNote(errText(e)))} />
                         <p>Residency: <strong className="text-ink">{state.pearlResidency === "enterpriseEu" ? "Enterprise EU" : state.pearlResidency === "enterpriseCustom" ? "Enterprise Custom HTTPS" : "Global (US / Global)"}</strong> · Store prompts: <strong className="text-ink">{state.pearlStorePrompts === "declaredOff" ? "User declared Off" : state.pearlStorePrompts === "declaredOn" ? "User declared On" : "Unknown / user declared"}</strong></p>
                         <div className="flex flex-wrap items-center gap-2">
                           {onOpenPearlWorkspace && <button type="button" onClick={onOpenPearlWorkspace} className="cloak-btn-primary">Configure in Pearl Workspace…</button>}

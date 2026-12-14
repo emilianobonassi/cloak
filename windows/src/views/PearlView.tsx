@@ -147,6 +147,7 @@ export function PearlView({
   const [error, setError] = useState<string | null>(null);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [agentsOpen, setAgentsOpen] = useState(true);
+  const [confirmClearReceipts, setConfirmClearReceipts] = useState(false);
 
   const applySnapshot = useCallback((next: PearlSnapshotDto) => {
     setSnap(next);
@@ -161,7 +162,7 @@ export function PearlView({
     applySnapshot(res);
   });
 
-  useEffect(() => { void loadAct.run(); }, [state.securityProfile, state.offlineSessionEnforced, phase3Status?.torState]);
+  useEffect(() => { void loadAct.run(); }, [state.securityProfile, state.offlineSessionEnforced, state.pearlTor, phase3Status?.torState]);
 
   const profile = snap?.state.profile;
   const torRunning = Boolean(phase3Status?.torState === "running" || snap?.torRunning);
@@ -245,6 +246,7 @@ export function PearlView({
   const clearReceiptsAct = useAsyncAction(async () => {
     setError(null);
     const res = await cloakIpc.pearlAction<PearlSnapshotDto & { removedCount?: number }>("clear_receipts");
+    setConfirmClearReceipts(false);
     applySnapshot(res);
     setNotice(`Cleared ${res.removedCount ?? 0} receipts.`);
   });
@@ -346,7 +348,7 @@ export function PearlView({
             </div>
             {snap?.hasApiKey && keyDraft === "" ? (
               <div className="flex flex-wrap items-center gap-2">
-                <button type="button" disabled={!allowed || refreshModelsAct.busy} onClick={() => void refreshModelsAct.run()} className="cloak-btn-secondary">Test /models</button>
+                <button type="button" disabled={!allowed || refreshModelsAct.busy || (Boolean(profile?.viaTor) && !torRunning)} onClick={() => void refreshModelsAct.run()} className="cloak-btn-secondary">Test /models</button>
                 <button type="button" disabled={saveKeyAct.busy} onClick={() => void saveKeyAct.run(null)} className="cloak-btn-secondary text-warn">Remove Key</button>
               </div>
             ) : (
@@ -595,7 +597,14 @@ export function PearlView({
           <button type="button" disabled={saveProfileAct.busy} onClick={saveLimits} className="cloak-btn-secondary">Save Limits</button>
           <div className="ms-auto flex flex-wrap gap-2">
             <button type="button" disabled={receipts.length === 0} onClick={exportReceiptsJson} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Download aria-hidden="true" className="h-3.5 w-3.5" />Export Redacted JSON</button>
-            <button type="button" disabled={receipts.length === 0 || clearReceiptsAct.busy} onClick={() => void clearReceiptsAct.run()} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-warn"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />Clear Receipts</button>
+            {confirmClearReceipts && receipts.length > 0 ? (
+              <>
+                <button type="button" disabled={clearReceiptsAct.busy} onClick={() => void clearReceiptsAct.run()} className="cloak-btn-primary">Confirm Clear</button>
+                <button type="button" disabled={clearReceiptsAct.busy} onClick={() => setConfirmClearReceipts(false)} className="cloak-btn-secondary">Cancel</button>
+              </>
+            ) : (
+              <button type="button" disabled={receipts.length === 0 || clearReceiptsAct.busy} onClick={() => setConfirmClearReceipts(true)} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-warn"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />Clear Receipts</button>
+            )}
           </div>
         </div>
         {visibleReceipts.length === 0 ? (

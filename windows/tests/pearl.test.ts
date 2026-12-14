@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   CLOUD_PROVIDER_GROUPS, CLOUD_PROVIDER_TABS, CLOUD_PROVIDER_URLS,
@@ -51,4 +53,18 @@ test("Pearl Windows/Linux navigation, route gating, and cloud picker parity", ()
   });
   assert.equal(withKey.isReady, true);
   assert.equal(withKey.creditsText, "API key");
+});
+
+test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, Tor sync, and destructive confirmation", () => {
+  const winRoot = path.resolve(import.meta.dirname, "..");
+  const pearlRs = fs.readFileSync(path.join(winRoot, "src-tauri/src/pearl.rs"), "utf8");
+  const libRs = fs.readFileSync(path.join(winRoot, "src-tauri/src/lib.rs"), "utf8");
+  const pearlView = fs.readFileSync(path.join(winRoot, "src/views/PearlView.tsx"), "utf8");
+
+  assert.match(pearlRs, /window:\s*WebviewWindow/);
+  assert.match(pearlRs, /window\.label\(\)\s*!=\s*"main"/);
+  assert.match(pearlRs, /unix_socks_path\.is_some\(\)/);
+  assert.match(libRs, /crate::pearl::sync_pearl_tor_setting/);
+  assert.match(pearlView, /disabled=\{!allowed \|\| refreshModelsAct\.busy \|\| \(Boolean\(profile\?\.viaTor\) && !torRunning\)\}[^\n]*>Test \/models</);
+  assert.match(pearlView, /Confirm Clear/);
 });
