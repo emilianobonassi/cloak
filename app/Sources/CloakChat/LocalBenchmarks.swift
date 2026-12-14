@@ -1034,7 +1034,7 @@ public enum CloakBenchSigner {
             var total = 0
             while total < buf.count {
                 let n = buf.withUnsafeMutableBytes { ptr in
-                    Darwin.read(fd, ptr.baseAddress!.advanced(by: total), buf.count - total)
+                    Darwin.read(fd, ptr.baseAddress!.advanced(by: total), ptr.count - total)
                 }
                 if n < 0 {
                     let readErr = errno
