@@ -225,6 +225,12 @@ fn m0_compound_tensor_encoding_detection_and_fp_v2_invalidation() {
         }
         other => panic!("expected Exl3MlxQ6Overlay, got {other:?}"),
     }
+    let encoded_exl3 = serde_json::to_value(exl3_art.tensor_encoding.as_ref().unwrap()).unwrap();
+    assert_eq!(encoded_exl3["kind"], "exl3MlxQ6Overlay");
+    assert_eq!(encoded_exl3["avgBpwX100"], 265);
+    assert_eq!(encoded_exl3["overlayTensorCount"], 160);
+    assert_eq!(encoded_exl3["totalTensorCount"], 480);
+    assert!(encoded_exl3.get("overlay_tensor_count").is_none(), "wire fields must be camelCase for Swift FFI");
 
     // 3. ExecutionProfile validation & fp-v2 invalidation
     let mut prof = ExecutionProfile::default_for_artifact(&oqh_art, "26.12.4", "metal");

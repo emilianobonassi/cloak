@@ -115,7 +115,7 @@ pub enum ContainerFormat {
     SafetensorsDirectory,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TensorEncoding {
     GgufQuant { quant_label: String },
     MlxAffine { bits: u32, group_size: u32 },
