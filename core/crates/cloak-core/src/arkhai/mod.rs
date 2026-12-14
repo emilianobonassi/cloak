@@ -1,0 +1,988 @@
+//! Arkhai Simple Compute Market (SCM) & Alkahest Escrow Engine.
+
+pub mod mcp;
+pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::jcs::{MAX_JS_SAFE_INTEGER, sha256_prefixed_jcs};
+use crate::models::detect_system_memory_gib;
+use crate::privacy_shield::PrivacyShield;
+use crate::security_profile::SecurityProfile;
+use crate::spend_guard::parse_usd_to_micro;
+use crate::storage;
+use crate::taskmarket::{scan_brief_for_prompt_injection, scan_for_disclosure};
+use crate::vault::is_valid_evm_address;
+
+pub const MAX_RAW_QUOTE_INPUT_BYTES: usize = 16_384;
+pub const ARKHAI_SIMULATION_HONESTY_NOTICE: &str =
+    "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.";
+
+const JOURNAL_FILE: &str = "arkhai_deals.json";
+const GAS_BUFFER_CENTS: u64 = 50;
+const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ArkhaiError {
+    #[error("{message}")]
+    Coded { code: &'static str, message: String },
+    #[error("storage error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ArkhaiError {
+    pub fn coded(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::Coded { code, message: msg.into() }
+    }
+    pub const fn code(&self) -> &'static str {
+        match self { Self::Coded { code, .. } => code, Self::Io(_) => "io_error" }
+    }
+}
+
+fn ensure(ok: bool, code: &'static str, msg: impl Into<String>) -> Result<(), ArkhaiError> {
+    if ok { Ok(()) } else { Err(ArkhaiError::coded(code, msg)) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArkhaiEvidenceState { UnpinnedLocalSimulation, Documented, SourceObserved, LiveVerified }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArkhaiGpu { H200, H100, B200, A100 }
+
+impl ArkhaiGpu {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::H200 => "H200", Self::H100 => "H100", Self::B200 => "B200", Self::A100 => "A100" }
+    }
+    pub const fn expected_min_vram_gb(self) -> u32 {
+        match self { Self::B200 => 180, Self::H200 => 141, Self::H100 | Self::A100 => 80 }
+    }
+    pub const fn reference_hourly_cents_per_gpu(self) -> u64 {
+        match self { Self::B200 => 550, Self::H200 => 325, Self::H100 => 240, Self::A100 => 135 }
+    }
+    pub fn parse_case_insensitive(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "H200" => Some(Self::H200), "H100" => Some(Self::H100),
+            "B200" => Some(Self::B200), "A100" => Some(Self::A100),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkhaiContractPin {
+    pub name: String,
+    pub chain_id: u64,
+    pub address: String,
+    pub evidence_state: ArkhaiEvidenceState,
+    pub write_supported: bool,
+}
+
+pub fn compiled_arkhai_contracts() -> Vec<ArkhaiContractPin> {
+    vec![ArkhaiContractPin {
+        name: "Base USDC".into(),
+        chain_id: 8453,
+        address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
+        evidence_state: ArkhaiEvidenceState::LiveVerified,
+        write_supported: false,
+    }]
+}
+
+pub fn verify_arkhai_contract(chain_id: u64, address: &str, require_write: bool) -> Result<ArkhaiContractPin, ArkhaiError> {
+    let addr = address.trim();
+    ensure(is_valid_evm_address(addr), "unpinned_contract", format!("invalid EVM '{addr}'"))?;
+    let pin = compiled_arkhai_contracts()
+        .into_iter()
+        .find(|e| e.chain_id == chain_id && e.address.eq_ignore_ascii_case(addr))
+        .ok_or_else(|| ArkhaiError::coded("unpinned_contract", format!("unpinned {addr}")))?;
+    ensure(
+        !require_write || (pin.write_supported && pin.evidence_state == ArkhaiEvidenceState::LiveVerified),
+        "unpinned_contract",
+        "read-only contract; live writes blocked",
+    )?;
+    Ok(pin)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkhaiNetworkPosture {
+    pub security_profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub allowed: bool,
+    pub via_tor: bool,
+    pub summary: String,
+    pub block_reason: Option<String>,
+}
+
+pub fn evaluate_arkhai_network_posture(
+    security_profile: SecurityProfile,
+    offline_session_enforced: bool,
+    has_tor_socket: bool,
+) -> ArkhaiNetworkPosture {
+    let (allowed, via_tor, summary, reason) = if offline_session_enforced {
+        (false, false, "Offline Session · Local simulation", Some("Offline Session blocks Arkhai egress."))
+    } else {
+        match security_profile {
+            SecurityProfile::LocalOnly => (false, false, "Local-only · Zero outbound", Some("Local-only Mode blocks outbound egress. Local simulation stays available.")),
+            SecurityProfile::AnonCloud => (
+                has_tor_socket, true,
+                if has_tor_socket { "Anon Cloud · Tor-routed" } else { "Anon Cloud · Waiting for Tor" },
+                (!has_tor_socket).then_some("Anon Cloud requires Tor — clearnet blocked."),
+            ),
+            SecurityProfile::PrivateCloud => (
+                true, has_tor_socket,
+                if has_tor_socket { "Private Cloud · Tor-assisted" } else { "Private Cloud · Policy-gated" },
+                None,
+            ),
+        }
+    };
+    ArkhaiNetworkPosture {
+        security_profile, offline_session_enforced, allowed, via_tor,
+        summary: summary.into(), block_reason: reason.map(str::to_string),
+    }
+}
+
+pub fn u128_to_be32(value: u128) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[16..].copy_from_slice(&value.to_be_bytes());
+    out
+}
+
+pub fn be32_to_hex(bytes: &[u8; 32]) -> String { format!("0x{}", hex::encode(bytes)) }
+pub fn format_usd_cents(cents: u64) -> String { format!("${}.{:02}", cents / 100, cents % 100) }
+
+pub fn checked_escrow_total_cents(rate: u64, hours: u64, fees: u64) -> Result<(u64, [u8; 32]), ArkhaiError> {
+    ensure(rate > 0 && (1..=9_999).contains(&hours), "invalid_input", "bad rate/hours")?;
+    let total = u128::from(rate)
+        .checked_mul(u128::from(hours))
+        .and_then(|b| b.checked_add(u128::from(fees)))
+        .ok_or_else(|| ArkhaiError::coded("arithmetic_overflow", "escrow total overflowed"))?;
+    ensure(total <= MAX_JS_SAFE_INTEGER as u128, "arithmetic_overflow", "exceeds JCS safe ceiling")?;
+    let micro = total.checked_mul(10_000).ok_or_else(|| ArkhaiError::coded("arithmetic_overflow", "micro-USD overflow"))?;
+    Ok((total as u64, u128_to_be32(micro)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedQuoteRow {
+    pub reference: String,
+    pub gpu: ArkhaiGpu,
+    pub total_cents: u64,
+    pub canonical_line: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuoteExtractionResult {
+    pub canonical_quotes_text: String,
+    pub rows: Vec<ExtractedQuoteRow>,
+    pub scrubbed_count: usize,
+    pub disclosure_blocked: bool,
+    pub disclosure_findings: Vec<String>,
+    pub injection_flagged: bool,
+    pub injection_reasons: Vec<String>,
+}
+
+struct QuoteRe { price: Regex, fee: Regex, count: Regex, dur: Regex, iso: Regex, rel: Regex }
+
+fn quote_re() -> &'static QuoteRe {
+    static RE: OnceLock<QuoteRe> = OnceLock::new();
+    RE.get_or_init(|| QuoteRe {
+        price: Regex::new(r"(?i)(?:\$|usd\s*)([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*(?:/\s*(?:hr|hour|h)|per\s+h(?:our)?)").expect("p"),
+        fee: Regex::new(r"(?i)(?:(?:fees?\s*[:=]?\s*\$?|plus\s*\$?)([0-9]{1,6}(?:\.[0-9]{1,2})?)|\$([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*fees?)").expect("f"),
+        count: Regex::new(r"(?i)\b([1-9][0-9]{0,2})\s*(?:x|×|gpus?)\s*(H200|H100|B200|A100)\b").expect("c"),
+        dur: Regex::new(r"(?i)\b([1-9][0-9]{0,3})\s*(hours?|hrs?|h|days?|d)\b").expect("d"),
+        iso: Regex::new(r"\b([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})Z\b").expect("i"),
+        rel: Regex::new(r"(?i)(?:expires?|valid)\s+(?:in\s+|for\s+)?([1-9][0-9]{0,2})\s*(h|hr|hrs|hours?|m|min|mins)").expect("r"),
+    })
+}
+
+fn usd_cents(raw: &str) -> Option<u64> { parse_usd_to_micro(raw).map(|m| m / 10_000) }
+
+fn json_cents(m: &serde_json::Map<String, Value>, cents_k: &str, usd_keys: &[&str]) -> Option<u64> {
+    m.get(cents_k).and_then(Value::as_u64).or_else(|| {
+        usd_keys.iter().find_map(|k| match m.get(*k)? {
+            Value::String(s) => usd_cents(s),
+            Value::Number(n) => usd_cents(&format!("{:.2}", n.as_f64()?)),
+            _ => None,
+        })
+    })
+}
+
+fn sanitize_ref(raw: &str, idx: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '|'))
+        .collect();
+    let t = clean.trim().trim_matches(|c| matches!(c, ':' | '-' | '"' | '\''));
+    if t.is_empty() || t == "?" || t.contains('@') || t.contains("http") {
+        return format!("quote-{}", idx + 1);
+    }
+    let s: String = t.chars().take(48).collect();
+    if s.trim().is_empty() { format!("quote-{}", idx + 1) } else { s.trim().into() }
+}
+
+struct RowSpec<'a> {
+    reference: String,
+    gpu: ArkhaiGpu,
+    count: u32,
+    hours: u32,
+    rate: u64,
+    fees: Option<u64>,
+    expiry: String,
+    low: &'a str,
+}
+
+fn make_row(spec: RowSpec<'_>) -> Option<ExtractedQuoteRow> {
+    let f = spec.fees.unwrap_or(0);
+    let (total_cents, _) = checked_escrow_total_cents(spec.rate, u64::from(spec.hours), f).ok()?;
+    let mut warnings = Vec::new();
+    if spec.fees.is_none() { warnings.push("Fees unstated (defaulted to 0.00).".into()); }
+    if ["auto-renew", "autorenew", "recurring"].iter().any(|k| spec.low.contains(k)) {
+        warnings.push("Auto-renewal clause detected — enforce fixed-term cap.".into());
+    }
+    if ["egress", "bandwidth fee", "storage fee"].iter().any(|k| spec.low.contains(k)) {
+        warnings.push("Egress/storage fee mentioned — confirm all-in cap.".into());
+    }
+    if !["non-preempt", "dedicated", "fixed-term"].iter().any(|k| spec.low.contains(k)) {
+        warnings.push("Preemption SLA unverified.".into());
+    }
+    let canonical_line = format!(
+        "{} | {} | {} | {} | USD | {}.{:02} | {}.{:02} | {}",
+        spec.reference, spec.gpu.as_str(), spec.count, spec.hours, spec.rate / 100, spec.rate % 100, f / 100, f % 100, spec.expiry,
+    );
+    Some(ExtractedQuoteRow { reference: spec.reference, gpu: spec.gpu, total_cents, canonical_line, warnings })
+}
+
+fn parse_line(
+    line: &str, idx: usize, def_gpu: ArkhaiGpu, def_cnt: u32, def_hrs: u32, now: DateTime<Utc>, def_exp: &str,
+) -> Option<ExtractedQuoteRow> {
+    let re = quote_re();
+    let low = line.to_ascii_lowercase();
+    let p: Vec<&str> = line.split('|').map(str::trim).collect();
+    if p.len() == 8 && p[4].eq_ignore_ascii_case("USD") && re.iso.is_match(p[7]) {
+        if let (Some(gpu), Ok(count), Ok(hours), Some(rate), Some(fees)) = (
+            ArkhaiGpu::parse_case_insensitive(p[1]), p[2].parse(), p[3].parse(), usd_cents(p[5]), usd_cents(p[6]),
+        ) && (1..=999).contains(&count) && (1..=9_999).contains(&hours) && rate > 0 {
+            return make_row(RowSpec { reference: sanitize_ref(p[0], idx), gpu, count, hours, rate, fees: Some(fees), expiry: p[7].into(), low: &low });
+        }
+    }
+    let rate = re.price.captures(line).and_then(|c| usd_cents(&c[1])).filter(|&c| c > 0)?;
+    let up = line.to_ascii_uppercase();
+    let (gpu, count) = re.count.captures(line).map_or_else(
+        || {
+            let g = ["H200", "B200", "H100", "A100"].into_iter().find(|k| up.contains(k)).and_then(ArkhaiGpu::parse_case_insensitive).unwrap_or(def_gpu);
+            (g, def_cnt.clamp(1, 999))
+        },
+        |c| (ArkhaiGpu::parse_case_insensitive(&c[2]).unwrap_or(def_gpu), c[1].parse().unwrap_or(def_cnt).clamp(1, 999)),
+    );
+    let hrs = re.dur.captures(line).map_or(def_hrs, |c| {
+        let n = c[1].parse::<u32>().unwrap_or(def_hrs);
+        if c[2].starts_with(['d', 'D']) { n.saturating_mul(24) } else { n }
+    });
+    let exp = re.iso.captures(line).map(|c| format!("{}Z", &c[1])).or_else(|| {
+        re.rel.captures(line).map(|c| {
+            let n = c[1].parse::<i64>().unwrap_or(2).clamp(1, 168);
+            let dt = if c[2].starts_with(['m', 'M']) { Duration::minutes(n) } else { Duration::hours(n) };
+            (now + dt).format("%Y-%m-%dT%H:%MZ").to_string()
+        })
+    });
+    let prefix = line.split([':', '|']).next().unwrap_or("");
+    let fees = re.fee.captures(line).and_then(|c| c.get(1).or_else(|| c.get(2))).and_then(|m| usd_cents(m.as_str()));
+    make_row(RowSpec {
+        reference: sanitize_ref(prefix, idx),
+        gpu,
+        count,
+        hours: hrs.clamp(1, 9_999),
+        rate,
+        fees,
+        expiry: exp.unwrap_or_else(|| def_exp.into()),
+        low: &low,
+    })
+}
+
+pub fn extract_and_scrub_quotes(
+    raw_input: &str, default_gpu: ArkhaiGpu, default_count: u32, default_hours: u32,
+    now: DateTime<Utc>, private_terms: &[String], private_corpus: &[(String, String)],
+) -> Result<QuoteExtractionResult, ArkhaiError> {
+    ensure(raw_input.len() <= MAX_RAW_QUOTE_INPUT_BYTES, "invalid_input", "quote paste > 16 KiB")?;
+    let inj = scan_brief_for_prompt_injection(raw_input);
+    let leak = scan_for_disclosure(raw_input.as_bytes(), private_terms, private_corpus);
+    let (scrubbed, scrubbed_count) = PrivacyShield::scrub_secrets(raw_input);
+    let mut findings = leak.findings;
+    if scrubbed_count > 0 && findings.is_empty() {
+        findings.push(format!("PrivacyShield detected {scrubbed_count} secret pattern(s)."));
+    }
+    let blocked = scrubbed_count > 0 || leak.secret_count > 0 || !leak.private_term_hits.is_empty() || !leak.corpus_overlap_hits.is_empty();
+    if inj.flagged || blocked {
+        return Ok(QuoteExtractionResult {
+            canonical_quotes_text: String::new(), rows: Vec::new(), scrubbed_count,
+            disclosure_blocked: blocked, disclosure_findings: findings,
+            injection_flagged: inj.flagged, injection_reasons: inj.reasons,
+        });
+    }
+    let def_exp = (now + Duration::hours(2)).format("%Y-%m-%dT%H:%MZ").to_string();
+    let mut rows = Vec::new();
+    if let Ok(val) = serde_json::from_str::<Value>(scrubbed.trim()) {
+        let items: Vec<&Value> = match &val {
+            Value::Array(a) => a.iter().take(3).collect(),
+            Value::Object(m) => m.get("quotes").and_then(Value::as_array).map(|a| a.iter().take(3).collect()).unwrap_or_else(|| vec![&val]),
+            _ => Vec::new(),
+        };
+        for (i, item) in items.into_iter().enumerate() {
+            let Some(m) = item.as_object() else { continue };
+            let Some(rate) = json_cents(m, "hourlyVmCents", &["hourlyUsd", "vmPerHour"]).filter(|&c| c > 0) else { continue };
+            let rf = ["reference", "seller", "provider"].iter().find_map(|k| m.get(*k).and_then(Value::as_str)).unwrap_or("");
+            let gpu = m.get("gpu").and_then(Value::as_str).and_then(ArkhaiGpu::parse_case_insensitive).unwrap_or(default_gpu);
+            let count = m.get("count").or_else(|| m.get("gpuCount")).and_then(Value::as_u64).unwrap_or(u64::from(default_count)).clamp(1, 999) as u32;
+            let hours = m.get("hours").or_else(|| m.get("durationHours")).and_then(Value::as_u64).unwrap_or(u64::from(default_hours)).clamp(1, 9_999) as u32;
+            let expiry = m.get("expiryUtc").or_else(|| m.get("expiresAt")).and_then(Value::as_str).and_then(|s| quote_re().iso.captures(s).map(|c| format!("{}Z", &c[1]))).unwrap_or_else(|| def_exp.clone());
+            let low = item.to_string().to_ascii_lowercase();
+            if let Some(row) = make_row(RowSpec {
+                reference: sanitize_ref(rf, i),
+                gpu,
+                count,
+                hours,
+                rate,
+                fees: json_cents(m, "feesCents", &["feesUsd", "totalFees"]),
+                expiry,
+                low: &low,
+            }) {
+                rows.push(row);
+            }
+        }
+    } else {
+        for line in scrubbed.lines().map(|l| l.trim().trim_start_matches('\u{FEFF}')).filter(|l| !l.is_empty()) {
+            if rows.len() >= 3 { break; }
+            if let Some(r) = parse_line(line, rows.len(), default_gpu, default_count, default_hours, now, &def_exp) { rows.push(r); }
+        }
+    }
+    rows.sort_by_key(|r| r.total_cents);
+    let canonical_quotes_text = rows.iter().map(|r| r.canonical_line.as_str()).collect::<Vec<_>>().join("\n");
+    Ok(QuoteExtractionResult {
+        canonical_quotes_text, rows, scrubbed_count, disclosure_blocked: false,
+        disclosure_findings: findings, injection_flagged: false, injection_reasons: Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeIntentRequest {
+    pub workload_label: String,
+    pub required_vram_gb: u32,
+    pub hours: u32,
+    pub max_budget_cents: u64,
+    #[serde(default)]
+    pub prefer_private_weights: bool,
+    #[serde(default)]
+    pub needs_dedicated_vm: bool,
+    pub host_ram_gb_override: Option<u64>,
+    pub security_profile: SecurityProfile,
+    #[serde(default)]
+    pub offline_session_enforced: bool,
+    #[serde(default)]
+    pub has_tor_socket: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ComputeRailKind { LocalAppleSilicon, PrivateCloudInference, AntseedSwarm, ArkhaiScm }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RailScoreCard {
+    pub rail: ComputeRailKind,
+    pub title: String,
+    pub eligible: bool,
+    pub recommended: bool,
+    pub estimated_total_cents: u64,
+    pub privacy_posture: String,
+    pub summary: String,
+    pub block_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeRouteRecommendation {
+    pub recommended_rail: ComputeRailKind,
+    pub headline: String,
+    pub rationale: String,
+    pub rails: Vec<RailScoreCard>,
+    pub posture: ArkhaiNetworkPosture,
+}
+
+pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommendation {
+    let ram = req.host_ram_gb_override.unwrap_or_else(|| detect_system_memory_gib().unwrap_or(16));
+    let posture = evaluate_arkhai_network_posture(req.security_profile, req.offline_session_enforced, req.has_tor_socket);
+    let hrs = u64::from(req.hours.clamp(1, 9_999));
+    let usable = (ram.saturating_mul(70) / 100).max(4);
+    let local_ok = u64::from(req.required_vram_gb) <= usable && !req.needs_dedicated_vm;
+    let gpu = match req.required_vram_gb { 142.. => ArkhaiGpu::B200, 81..=141 => ArkhaiGpu::H200, 49..=80 => ArkhaiGpu::H100, _ => ArkhaiGpu::A100 };
+    let gpus = req.required_vram_gb.div_ceil(gpu.expected_min_vram_gb()).clamp(1, 8);
+    let ark_est = gpu.reference_hourly_cents_per_gpu().saturating_mul(u64::from(gpus)).saturating_mul(hrs);
+    let (cld_est, swm_est) = (120u64.saturating_mul(hrs), 85u64.saturating_mul(hrs));
+    let cld_ok = posture.allowed && !req.needs_dedicated_vm && !req.prefer_private_weights;
+    let swm_ok = req.security_profile == SecurityProfile::PrivateCloud
+        && !req.offline_session_enforced
+        && !req.needs_dedicated_vm
+        && !req.prefer_private_weights;
+    let ark_ok = posture.allowed && (req.max_budget_cents == 0 || ark_est <= req.max_budget_cents);
+    let rec = if local_ok || !posture.allowed {
+        ComputeRailKind::LocalAppleSilicon
+    } else if req.needs_dedicated_vm || req.prefer_private_weights || req.required_vram_gb > 80 {
+        if ark_ok { ComputeRailKind::ArkhaiScm } else { ComputeRailKind::LocalAppleSilicon }
+    } else if cld_ok { ComputeRailKind::PrivateCloudInference } else if ark_ok { ComputeRailKind::ArkhaiScm } else { ComputeRailKind::LocalAppleSilicon };
+    let ark_blk = posture.block_reason.clone().or_else(|| (req.max_budget_cents > 0 && ark_est > req.max_budget_cents).then(|| format!("Est. {} exceeds ceiling.", format_usd_cents(ark_est))));
+    let vm_blk = posture.block_reason.clone().or_else(|| (req.needs_dedicated_vm || req.prefer_private_weights).then(|| "Needs dedicated VM/private weights.".into()));
+    let swm_blk = if req.offline_session_enforced || req.security_profile == SecurityProfile::LocalOnly {
+        posture.block_reason.clone()
+    } else if req.security_profile == SecurityProfile::AnonCloud {
+        Some("Anon Cloud (Tor-only) blocks Antseed P2P.".into())
+    } else {
+        vm_blk.clone()
+    };
+    let rails = [
+        (ComputeRailKind::LocalAppleSilicon, format!("This Mac ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), None),
+        (ComputeRailKind::ArkhaiScm, format!("Arkhai SCM ({gpus} × {})", gpu.as_str()), ark_ok, ark_est, if posture.via_tor { "Dedicated VM · Tor" } else { "Dedicated VM" }, format!("Est. {} for {hrs} h + HW check.", format_usd_cents(ark_est)), ark_blk),
+        (ComputeRailKind::PrivateCloudInference, "Private Cloud Inference".into(), cld_ok, cld_est, if posture.via_tor { "ZDR/TEE · Tor" } else { "ZDR/TEE API" }, format!("Token-metered (est. {}).", format_usd_cents(cld_est)), vm_blk),
+        (ComputeRailKind::AntseedSwarm, "Antseed P2P Swarm".into(), swm_ok, swm_est, "Peer inference · Private Cloud", format!("Peer burst (est. {}).", format_usd_cents(swm_est)), swm_blk),
+    ]
+    .into_iter()
+    .map(|(rail, title, eligible, estimated_total_cents, priv_p, summary, block_reason)| RailScoreCard {
+        rail, title, eligible, recommended: rail == rec, estimated_total_cents, privacy_posture: priv_p.into(), summary, block_reason,
+    })
+    .collect();
+    let (headline, rationale) = match rec {
+        ComputeRailKind::LocalAppleSilicon => (format!("Run locally on this {ram} GB Mac ($0)"), posture.block_reason.clone().unwrap_or_else(|| format!("{} GB fits local RAM at $0.", req.required_vram_gb))),
+        ComputeRailKind::ArkhaiScm => (format!("Burst to Arkhai SCM ({gpus} × {} · est. {})", gpu.as_str(), format_usd_cents(ark_est)), "Dedicated VRAM or private weights; Alkahest caps exposure with a reclaim deadline.".into()),
+        ComputeRailKind::PrivateCloudInference => (format!("Route to Private Cloud (est. {})", format_usd_cents(cld_est)), "Fits ZDR cloud inference without VM provisioning.".into()),
+        ComputeRailKind::AntseedSwarm => (format!("Route to Antseed Swarm (est. {})", format_usd_cents(swm_est)), "Public burst fits decentralized swarm pricing.".into()),
+    };
+    ComputeRouteRecommendation { recommended_rail: rec, headline, rationale, rails, posture }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlkahestStage { Demand, EscrowLocked, ArbiterCheck, Fulfilled, Settled, Reclaimable, Reclaimed, Disputed }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArbiterKind { #[default] HardwareTruthProbe, SignedSshBenchmark, ManualOwnerRelease }
+
+impl ArbiterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::HardwareTruthProbe => "hardwareTruthProbe", Self::SignedSshBenchmark => "signedSshBenchmark", Self::ManualOwnerRelease => "manualOwnerRelease" }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DealTerms {
+    pub reference: String,
+    pub gpu: ArkhaiGpu,
+    pub gpu_count: u32,
+    pub hours: u32,
+    pub hourly_vm_cents: u64,
+    pub fees_cents: u64,
+    pub total_cents: u64,
+    pub cap_u256_hex: String,
+    pub reclaim_deadline_utc: String,
+    pub approval_digest_a: String,
+    pub approval_digest_b: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProbeInput {
+    pub raw_text: Option<String>,
+    pub gpu_model: Option<String>,
+    pub gpu_count: Option<u32>,
+    pub vram_gb_per_gpu: Option<u32>,
+    pub ecc_enabled: Option<bool>,
+    pub nvlink_gbps: Option<u32>,
+    pub tflops: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareTruthReport {
+    pub passed: bool,
+    pub promised_gpu: ArkhaiGpu,
+    pub promised_count: u32,
+    pub promised_min_vram_gb: u32,
+    pub delivered_gpu: String,
+    pub delivered_count: u32,
+    pub delivered_vram_gb: u32,
+    pub ecc_enabled: Option<bool>,
+    pub nvlink_gbps: Option<u32>,
+    pub tflops: Option<u32>,
+    pub failure_reasons: Vec<String>,
+    pub verified_at_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DealReceipt {
+    pub receipt_sha256: String,
+    pub hardware_passed: bool,
+    pub shareable_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlkahestDeal {
+    pub deal_id: String,
+    #[serde(flatten)]
+    pub terms: DealTerms,
+    pub max_exposure_after_reclaim_cents: u64,
+    pub arbiter_kind: ArbiterKind,
+    pub stage: AlkahestStage,
+    pub evidence_state: ArkhaiEvidenceState,
+    pub step_a_approved_at_utc: Option<String>,
+    pub step_b_approved_at_utc: Option<String>,
+    pub hardware_report: Option<HardwareTruthReport>,
+    pub receipt: Option<DealReceipt>,
+    pub proposal_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArkhaiProposalStatus { PendingOwnerApproval, Approved, Rejected }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDealProposal {
+    pub proposal_id: String,
+    pub caller_label: String,
+    pub is_remote: bool,
+    #[serde(flatten)]
+    pub terms: DealTerms,
+    pub rationale: String,
+    pub status: ArkhaiProposalStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDealRequest {
+    pub reference: String,
+    pub gpu: ArkhaiGpu,
+    pub gpu_count: u32,
+    pub hours: u32,
+    pub hourly_vm_cents: u64,
+    pub fees_cents: u64,
+    #[serde(default)]
+    pub arbiter_kind: ArbiterKind,
+    pub reclaim_deadline_utc: Option<String>,
+    pub contract_address: Option<String>,
+    pub chain_id: Option<u64>,
+    #[serde(default)]
+    pub live_broadcast: bool,
+    pub proposal_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralNodeSpec {
+    pub engine: String,
+    pub transport: String,
+    pub lease_expires_utc: String,
+    pub allowed: bool,
+    pub block_reason: Option<String>,
+    pub launch_command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldedFundingPlan {
+    pub total_funding_cents: u64,
+    pub exact_u256_hex: String,
+    pub dust_cents: u64,
+    pub privacy_rail: String,
+    pub ephemeral_buyer_note: String,
+    pub live_broadcast_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BountyMarginReport {
+    pub compute_share_pct: u8,
+    pub within_safe_margin: bool,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkhaiSnapshot {
+    pub evidence_state: ArkhaiEvidenceState,
+    pub honesty_notice: String,
+    pub posture: ArkhaiNetworkPosture,
+    pub active_deal_count: usize,
+    pub reclaimable_deal_count: usize,
+    pub pending_proposal_count: usize,
+    pub deals: Vec<AlkahestDeal>,
+    pub proposals: Vec<AgentDealProposal>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalState {
+    deals: Vec<AlkahestDeal>,
+    proposals: Vec<AgentDealProposal>,
+}
+
+fn parse_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw).ok().map(|dt| dt.with_timezone(&Utc))
+}
+
+fn build_terms(req: &CreateDealRequest, now: DateTime<Utc>) -> Result<DealTerms, ArkhaiError> {
+    let r = req.reference.trim();
+    ensure(!r.is_empty() && r.chars().count() <= 80, "invalid_input", "reference must be 1..=80 chars")?;
+    ensure((1..=999).contains(&req.gpu_count) && (1..=9_999).contains(&req.hours), "invalid_input", "bad count/hours")?;
+    let (total_cents, cap_be32) = checked_escrow_total_cents(req.hourly_vm_cents, u64::from(req.hours), req.fees_cents)?;
+    let cap_u256_hex = be32_to_hex(&cap_be32);
+    let dl = match req.reclaim_deadline_utc.as_deref() {
+        Some(s) => parse_utc(s).ok_or_else(|| ArkhaiError::coded("invalid_input", "bad RFC3339 deadline"))?,
+        None => now + Duration::hours(i64::from(req.hours) + 1),
+    };
+    ensure(dl > now, "invalid_input", "reclaimDeadlineUtc must be in the future")?;
+    let dl_str = dl.to_rfc3339();
+    let ser = |e: crate::jcs::JcsError| ArkhaiError::coded("serialization_error", e.to_string());
+    let approval_digest_a = sha256_prefixed_jcs(&json!({
+        "kind": "arkhai.alkahest.stepA.demand.v1", "reference": r, "gpu": req.gpu.as_str(),
+        "gpuCount": req.gpu_count, "hours": req.hours, "maxTotalCents": total_cents,
+        "arbiterKind": req.arbiter_kind.as_str(), "reclaimDeadlineUtc": dl_str, "authorizesFunds": false,
+    })).map_err(ser)?;
+    let approval_digest_b = sha256_prefixed_jcs(&json!({
+        "kind": "arkhai.alkahest.stepB.escrowCap.v1", "stepADigest": approval_digest_a, "capU256Hex": cap_u256_hex,
+        "maxExposureAfterReclaimCents": 0, "reclaimDeadlineUtc": dl_str, "evidenceState": "unpinnedLocalSimulation",
+    })).map_err(ser)?;
+    Ok(DealTerms {
+        reference: r.into(), gpu: req.gpu, gpu_count: req.gpu_count, hours: req.hours,
+        hourly_vm_cents: req.hourly_vm_cents, fees_cents: req.fees_cents, total_cents,
+        cap_u256_hex, reclaim_deadline_utc: dl_str, approval_digest_a, approval_digest_b,
+    })
+}
+
+fn parse_smi(raw: &str) -> (String, u32, u32, Option<bool>, Option<u32>, Option<u32>) {
+    let (mut model, mut cnt, mut vram, mut ecc, mut nvl, mut tf) = (String::new(), 0u32, u32::MAX, None, None, None);
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let up = line.to_ascii_uppercase();
+        if !["H200", "H100", "B200", "A100", "L40", "RTX", "T4"].iter().any(|k| up.contains(k)) { continue; }
+        cnt = cnt.saturating_add(1);
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if model.is_empty() { model = cols.first().copied().unwrap_or(line).into(); }
+        for c in cols {
+            let l = c.to_ascii_lowercase();
+            let num = || l.chars().filter(|x| x.is_ascii_digit()).collect::<String>().parse::<u32>().ok();
+            if let Some(v) = l.strip_suffix("mib").and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v.div_ceil(1024)); }
+            else if let Some(v) = l.strip_suffix("gib").or_else(|| l.strip_suffix("gb")).and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v); }
+            else if l.contains("ecc") { ecc = Some(l.contains("on") || l.contains("enabled") || l.contains("true")); }
+            else if l.contains("nvlink") { nvl = num().or(nvl); }
+            else if l.contains("tflops") { tf = num().or(tf); }
+        }
+    }
+    (model, cnt, if vram == u32::MAX { 0 } else { vram }, ecc, nvl, tf)
+}
+
+pub fn evaluate_hardware_probe(
+    promised_gpu: ArkhaiGpu, promised_count: u32, input: &HardwareProbeInput, now: DateTime<Utc>,
+) -> HardwareTruthReport {
+    let p = input.raw_text.as_deref().map(parse_smi).unwrap_or_default();
+    let gpu = input.gpu_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or(p.0);
+    let cnt = input.gpu_count.unwrap_or(p.1);
+    let vram = input.vram_gb_per_gpu.unwrap_or(p.2);
+    let ecc = input.ecc_enabled.or(p.3);
+    let min_vram = promised_gpu.expected_min_vram_gb();
+    let mut errs = Vec::new();
+    if gpu.is_empty() || !gpu.to_ascii_uppercase().contains(promised_gpu.as_str()) {
+        errs.push(format!("GPU mismatch: expected {}, observed '{}'.", promised_gpu.as_str(), if gpu.is_empty() { "none" } else { &gpu }));
+    }
+    if cnt < promised_count { errs.push(format!("GPU count shortfall: expected {promised_count}, observed {cnt}.")); }
+    if vram < min_vram { errs.push(format!("VRAM shortfall: expected >= {min_vram} GB/GPU, observed {vram} GB.")); }
+    if ecc == Some(false) { errs.push("ECC memory reported disabled.".into()); }
+    HardwareTruthReport {
+        passed: errs.is_empty(), promised_gpu, promised_count, promised_min_vram_gb: min_vram,
+        delivered_gpu: gpu, delivered_count: cnt, delivered_vram_gb: vram, ecc_enabled: ecc,
+        nvlink_gbps: input.nvlink_gbps.or(p.4), tflops: input.tflops.or(p.5),
+        failure_reasons: errs, verified_at_utc: now.to_rfc3339(),
+    }
+}
+
+pub fn build_deal_receipt(deal: &AlkahestDeal, rep: &HardwareTruthReport) -> Result<DealReceipt, ArkhaiError> {
+    let sha = sha256_prefixed_jcs(&json!({
+        "v": "arkhai.receipt.v1", "dealId": deal.deal_id, "stage": deal.stage, "ev": deal.evidence_state,
+        "gpu": deal.terms.gpu.as_str(), "cnt": deal.terms.gpu_count, "hrs": deal.terms.hours,
+        "a": deal.terms.approval_digest_a, "b": deal.terms.approval_digest_b, "cap": deal.terms.cap_u256_hex,
+        "ok": rep.passed, "dg": rep.delivered_gpu, "dc": rep.delivered_count, "dv": rep.delivered_vram_gb, "at": rep.verified_at_utc,
+    })).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
+    let verdict = if rep.passed { "PASS" } else { "FAIL" };
+    let shareable_markdown = format!(
+        "### Arkhai Compute Proof (Redacted)\n- Deal: `{}`\n- Hardware: `{} × {}` ({} h)\n- Verdict: **{verdict}**\n- JCS Receipt: `{sha}`\n- Evidence: `{:?}`\n- Redacted: seller reference, wallets, SSH/IP",
+        deal.deal_id, deal.terms.gpu_count, deal.terms.gpu.as_str(), deal.terms.hours, deal.evidence_state,
+    );
+    Ok(DealReceipt { receipt_sha256: sha, hardware_passed: rep.passed, shareable_markdown })
+}
+
+pub fn build_ephemeral_node_spec(
+    deal: &AlkahestDeal, model_id: &str, engine: &str, posture: &ArkhaiNetworkPosture,
+) -> EphemeralNodeSpec {
+    let eng = if engine.trim().eq_ignore_ascii_case("sglang") { "sglang" } else { "vllm" };
+    let clean: String = model_id.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '/' | '-' | '_' | '.')).take(96).collect();
+    let model = if clean.is_empty() { "Qwen/Qwen3-32B-FP8".into() } else { clean };
+    let tp = deal.terms.gpu_count.max(1);
+    let launch_command = if eng == "sglang" {
+        format!("python3 -m sglang.launch_server --model-path {model} --host 127.0.0.1 --port 8000 --tp {tp}")
+    } else {
+        format!("vllm serve {model} --host 127.0.0.1 --port 8000 --tensor-parallel-size {tp} --enable-prefix-caching")
+    };
+    EphemeralNodeSpec {
+        engine: eng.into(),
+        transport: if posture.via_tor { "Tor Onion service (SOCKS5 · zero clearnet UDP)" } else { "WireGuard ephemeral tunnel" }.into(),
+        lease_expires_utc: deal.terms.reclaim_deadline_utc.clone(),
+        allowed: posture.allowed,
+        block_reason: posture.block_reason.clone(),
+        launch_command,
+    }
+}
+
+pub fn build_shielded_funding_plan(deal: &AlkahestDeal) -> Result<ShieldedFundingPlan, ArkhaiError> {
+    let total_funding_cents = deal.terms.total_cents.checked_add(GAS_BUFFER_CENTS)
+        .ok_or_else(|| ArkhaiError::coded("arithmetic_overflow", "funding overflow"))?;
+    let micro = u128::from(total_funding_cents).checked_mul(10_000)
+        .ok_or_else(|| ArkhaiError::coded("arithmetic_overflow", "micro-USD overflow"))?;
+    Ok(ShieldedFundingPlan {
+        total_funding_cents,
+        exact_u256_hex: be32_to_hex(&u128_to_be32(micro)),
+        dust_cents: 0,
+        privacy_rail: "Privacy Pools v2 → Fresh Ephemeral Buyer Address".into(),
+        ephemeral_buyer_note: format!("Exact exit {} ($0.00 dust) breaks vault linkability.", format_usd_cents(total_funding_cents)),
+        live_broadcast_allowed: false,
+    })
+}
+
+pub fn check_bounty_compute_margin(_bounty_id: &str, payout: u64, cost: u64) -> Result<BountyMarginReport, ArkhaiError> {
+    ensure(payout > 0, "invalid_input", "bounty payout must be > 0 cents")?;
+    let share = ((u128::from(cost) * 100) / u128::from(payout)).min(255) as u8;
+    let safe = share <= 60 && payout > cost;
+    let verdict = if safe { "safe margin retained" } else { "exceeds 60% margin guardrail" };
+    Ok(BountyMarginReport {
+        compute_share_pct: share,
+        within_safe_margin: safe,
+        rationale: format!("Compute ({}) is {share}% of bounty ({}) — {verdict}.", format_usd_cents(cost), format_usd_cents(payout)),
+    })
+}
+
+pub struct ArkhaiJournal {
+    path: PathBuf,
+}
+
+impl ArkhaiJournal {
+    pub fn open(data_dir: &Path) -> Result<Self, ArkhaiError> {
+        storage::make_owner_only_dir(data_dir)?;
+        Ok(Self { path: data_dir.join(JOURNAL_FILE) })
+    }
+    pub fn path(&self) -> &Path { &self.path }
+
+    fn load(&self) -> Result<JournalState, ArkhaiError> {
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JournalState::default()),
+            Err(e) => return Err(ArkhaiError::Io(e)),
+        };
+        ensure(!meta.file_type().is_symlink(), "invalid_input", "refusing symlinked Arkhai journal")?;
+        ensure(meta.len() <= MAX_JOURNAL_BYTES, "invalid_input", "Arkhai journal exceeds 4 MiB limit")?;
+        serde_json::from_slice(&fs::read(&self.path)?)
+            .map_err(|e| ArkhaiError::coded("serialization_error", format!("corrupt journal: {e}")))
+    }
+
+    fn mutate<T>(&self, f: impl FnOnce(&mut JournalState) -> Result<T, ArkhaiError>) -> Result<T, ArkhaiError> {
+        storage::with_file_lock(&self.path, || {
+            let mut st = self.load()?;
+            let out = f(&mut st)?;
+            let bytes = serde_json::to_vec_pretty(&st).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
+            storage::write_owner_only_atomically(&self.path, &bytes)?;
+            Ok(out)
+        })
+    }
+
+    fn deal_mut<'a>(s: &'a mut JournalState, id: &str) -> Result<&'a mut AlkahestDeal, ArkhaiError> {
+        s.deals.iter_mut().find(|d| d.deal_id == id).ok_or_else(|| ArkhaiError::coded("not_found", id))
+    }
+
+    fn stage(s: &mut JournalState, terms: DealTerms, arbiter: ArbiterKind, src: Option<String>) -> AlkahestDeal {
+        let deal = AlkahestDeal {
+            deal_id: format!("ark-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            terms, max_exposure_after_reclaim_cents: 0, arbiter_kind: arbiter,
+            stage: AlkahestStage::Demand, evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
+            step_a_approved_at_utc: None, step_b_approved_at_utc: None,
+            hardware_report: None, receipt: None, proposal_source: src,
+        };
+        s.deals.insert(0, deal.clone());
+        s.deals.truncate(128);
+        deal
+    }
+
+    fn reconcile_st(s: &mut JournalState, now: DateTime<Utc>) -> usize {
+        let mut n = 0;
+        for d in &mut s.deals {
+            if matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck)
+                && parse_utc(&d.terms.reclaim_deadline_utc).is_some_and(|dl| now >= dl)
+            {
+                d.stage = AlkahestStage::Reclaimable;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn reconcile(&self, now: DateTime<Utc>) -> Result<usize, ArkhaiError> {
+        self.mutate(|s| Ok(Self::reconcile_st(s, now)))
+    }
+
+    pub fn snapshot(&self, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
+        let s = storage::with_file_lock(&self.path, || {
+            let mut st = self.load()?;
+            if Self::reconcile_st(&mut st, now) > 0 {
+                let bytes = serde_json::to_vec_pretty(&st)
+                    .map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
+                storage::write_owner_only_atomically(&self.path, &bytes)?;
+            }
+            Ok::<_, ArkhaiError>(st)
+        })?;
+        let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
+        Ok(ArkhaiSnapshot {
+            evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
+            honesty_notice: ARKHAI_SIMULATION_HONESTY_NOTICE.into(),
+            posture,
+            active_deal_count: s.deals.iter().filter(active).count(),
+            reclaimable_deal_count: s.deals.iter().filter(|d| d.stage == AlkahestStage::Reclaimable).count(),
+            pending_proposal_count: s.proposals.iter().filter(|p| p.status == ArkhaiProposalStatus::PendingOwnerApproval).count(),
+            deals: s.deals,
+            proposals: s.proposals,
+        })
+    }
+
+    pub fn create_deal(&self, req: CreateDealRequest, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+        if req.live_broadcast {
+            verify_arkhai_contract(req.chain_id.unwrap_or(8453), req.contract_address.as_deref().unwrap_or(""), true)?;
+        }
+        let terms = build_terms(&req, now)?;
+        self.mutate(|s| Ok(Self::stage(s, terms, req.arbiter_kind, req.proposal_source)))
+    }
+
+    pub fn approve_step_a(&self, deal_id: &str, digest_a: &str, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, deal_id)?;
+            ensure(d.stage == AlkahestStage::Demand, "invalid_transition", "Step A requires Demand")?;
+            ensure(d.terms.approval_digest_a == digest_a.trim(), "digest_mismatch", "Step A digest mismatch")?;
+            d.step_a_approved_at_utc = Some(now.to_rfc3339());
+            Ok(d.clone())
+        })
+    }
+
+    pub fn approve_step_b(
+        &self, deal_id: &str, digest_b: &str, owner_auth_verified: bool, live_broadcast: bool, now: DateTime<Utc>,
+    ) -> Result<AlkahestDeal, ArkhaiError> {
+        ensure(owner_auth_verified, "approval_required", "Touch ID / owner auth required for Step B.")?;
+        ensure(!live_broadcast, "unpinned_contract", "Live Alkahest broadcast blocked until pinned.")?;
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, deal_id)?;
+            ensure(d.stage == AlkahestStage::Demand, "invalid_transition", "Step B requires Demand")?;
+            ensure(d.step_a_approved_at_utc.is_some(), "approval_required", "Approve Step A first.")?;
+            ensure(d.terms.approval_digest_b == digest_b.trim(), "digest_mismatch", "Step B digest mismatch")?;
+            ensure(parse_utc(&d.terms.reclaim_deadline_utc).is_some_and(|dl| now < dl), "invalid_transition", "Deadline passed.")?;
+            d.step_b_approved_at_utc = Some(now.to_rfc3339());
+            d.stage = AlkahestStage::EscrowLocked;
+            Ok(d.clone())
+        })
+    }
+
+    pub fn record_hardware_probe(&self, deal_id: &str, probe: &HardwareProbeInput, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            Self::reconcile_st(s, now);
+            let d = Self::deal_mut(s, deal_id)?;
+            ensure(matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Disputed), "invalid_transition", "Probe requires EscrowLocked/ArbiterCheck/Disputed")?;
+            let rep = evaluate_hardware_probe(d.terms.gpu, d.terms.gpu_count, probe, now);
+            d.stage = if rep.passed { AlkahestStage::Fulfilled } else { AlkahestStage::Disputed };
+            d.receipt = Some(build_deal_receipt(d, &rep)?);
+            d.hardware_report = Some(rep);
+            Ok(d.clone())
+        })
+    }
+
+    pub fn settle_or_reclaim(&self, deal_id: &str, action: &str, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            Self::reconcile_st(s, now);
+            let d = Self::deal_mut(s, deal_id)?;
+            match action.trim().to_ascii_lowercase().as_str() {
+                "settle" => {
+                    ensure(d.stage == AlkahestStage::Fulfilled && d.hardware_report.as_ref().is_some_and(|r| r.passed), "invalid_transition", "Settle requires Fulfilled + passing Hardware Truth")?;
+                    d.stage = AlkahestStage::Settled;
+                    if let Some(ref rep) = d.hardware_report { d.receipt = Some(build_deal_receipt(d, rep)?); }
+                }
+                "reclaim" => {
+                    ensure(matches!(d.stage, AlkahestStage::Reclaimable | AlkahestStage::Disputed), "invalid_transition", "Reclaim requires Reclaimable or Disputed")?;
+                    d.stage = AlkahestStage::Reclaimed;
+                }
+                other => return Err(ArkhaiError::coded("invalid_input", format!("unknown action '{other}'"))),
+            }
+            Ok(d.clone())
+        })
+    }
+
+    pub fn record_agent_proposal(
+        &self, caller: &str, is_remote: bool, req: &CreateDealRequest, rationale: &str, now: DateTime<Utc>,
+    ) -> Result<AgentDealProposal, ArkhaiError> {
+        let terms = build_terms(req, now)?;
+        let prop = AgentDealProposal {
+            proposal_id: format!("prop-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            caller_label: caller.trim().chars().take(48).collect(),
+            is_remote, terms,
+            rationale: rationale.trim().chars().take(400).collect(),
+            status: ArkhaiProposalStatus::PendingOwnerApproval,
+        };
+        self.mutate(|s| {
+            s.proposals.insert(0, prop.clone());
+            s.proposals.truncate(64);
+            Ok(prop)
+        })
+    }
+
+    pub fn resolve_proposal(&self, id: &str, approve: bool, now: DateTime<Utc>) -> Result<(AgentDealProposal, Option<AlkahestDeal>), ArkhaiError> {
+        self.mutate(|s| {
+            let p = s.proposals.iter_mut().find(|p| p.proposal_id == id).ok_or_else(|| ArkhaiError::coded("not_found", id))?;
+            ensure(p.status == ArkhaiProposalStatus::PendingOwnerApproval, "invalid_transition", "Already resolved")?;
+            if approve {
+                ensure(parse_utc(&p.terms.reclaim_deadline_utc).is_some_and(|dl| dl > now), "invalid_transition", "Proposal deadline expired")?;
+            }
+            p.status = if approve { ArkhaiProposalStatus::Approved } else { ArkhaiProposalStatus::Rejected };
+            let cloned = p.clone();
+            let deal = approve.then(|| Self::stage(s, cloned.terms.clone(), ArbiterKind::HardwareTruthProbe, Some(cloned.caller_label.clone())));
+            Ok((cloned, deal))
+        })
+    }
+
+    pub fn get_deal(&self, deal_id: &str) -> Result<AlkahestDeal, ArkhaiError> {
+        let s = storage::with_file_lock(&self.path, || self.load())?;
+        s.deals.into_iter().find(|d| d.deal_id == deal_id).ok_or_else(|| ArkhaiError::coded("not_found", deal_id))
+    }
+
+    pub fn clear_journal(&self) -> Result<(), ArkhaiError> {
+        self.mutate(|s| {
+            s.deals.clear();
+            s.proposals.clear();
+            Ok(())
+        })
+    }
+}

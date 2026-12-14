@@ -339,7 +339,7 @@ enum LocalContextAPI {
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_"):
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -506,7 +506,7 @@ enum LocalContextAPI {
         let scope: AgentPermissionScope = switch name {
         case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_notebook_attach_file": .readLibraryFiles
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request": .writeDrafts
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal": .writeDrafts
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
@@ -530,6 +530,10 @@ enum LocalContextAPI {
                     let probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                } else if name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
+                    let probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
             }
             guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
@@ -548,10 +552,12 @@ enum LocalContextAPI {
             case .failure(let err):
                 let forbidden = [
                     "scientific_safety_boundary_violation", "network_gate_blocked", "tor_required", "unverified_contract",
-                    "legal_non_delegable", "approval_required", "remote_host_path_forbidden", "unsafe_path", "disclosure_blocked",
-                    "secret_detected", "handoff_secret_detected", "handoff_tampered_or_stale", "handoff_unreadable_or_symlink",
-                    "handoff_not_regular_file", "security_profile_blocked", "offline_session_blocked", "tor_only_clearnet_blocked",
-                    "remote_mcp_tool_forbidden", "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
+                    "unpinned_contract", "legal_non_delegable", "approval_required", "remote_host_path_forbidden",
+                    "unsafe_path", "disclosure_blocked", "prompt_injection_blocked", "secret_detected",
+                    "handoff_secret_detected", "handoff_tampered_or_stale", "handoff_unreadable_or_symlink",
+                    "handoff_not_regular_file", "security_profile_blocked", "offline_session_blocked",
+                    "tor_only_clearnet_blocked", "remote_mcp_tool_forbidden", "permission_forbidden",
+                    "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
                 ].contains(err.code)
                 return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
             }

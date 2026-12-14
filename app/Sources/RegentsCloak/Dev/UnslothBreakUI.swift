@@ -9,6 +9,11 @@ enum BreakUIDirection: String, CaseIterable, Identifiable { case ltr = "LTR", rt
 struct BreakUIArkhaiOverride {
     var storage: ArkhaiDraft.StorageState
     var pasteRejected = false
+    var snapshot: ArkhaiSnapshotDTO? = nil
+    var route: ComputeRouteRecommendationDTO? = nil
+    var ephemeralNodeSpec: EphemeralNodeSpecDTO? = nil
+    var shieldedFundingPlan: ShieldedFundingPlanDTO? = nil
+    var bountyMargin: BountyMarginReportDTO? = nil
 }
 
 @MainActor @Observable
@@ -523,14 +528,202 @@ final class BreakUIStore {
         return BreakUIArkhaiOverride(storage: .loaded(draft), pasteRejected: pasteRejected)
     }
 
+    private static func arkhaiMockDeal(
+        id: String, reference: String, gpu: String = "H200", count: Int = 2, hours: Int = 4,
+        totalCents: Int = 2_700, stage: String = "fulfilled", deadline: String = "2028-01-01T00:00:00Z",
+        source: String? = "Claude Code", failedProbe: Bool = false, extraFailures: Int = 0
+    ) -> [String: Any] {
+        var failures: [String] = failedProbe
+            ? ["GPU mismatch: expected \(gpu), observed NVIDIA L40S <script>alert(1)</script>.", "VRAM shortfall: expected >= 141 GB/GPU, observed 48 GB."]
+            : []
+        if extraFailures > 0 {
+            failures.append(contentsOf: (1...extraFailures).map { "Check #\($0): NVLink peer topology check failed on bus 0000:0\($0):00.0." })
+        }
+        var d: [String: Any] = [
+            "dealId": id, "reference": reference, "gpu": gpu, "gpuCount": count, "hours": hours,
+            "hourlyVmCents": max(1, totalCents / max(1, hours)), "feesCents": 100, "totalCents": totalCents,
+            "capU256Hex": "0x00000000000000000000000000000000000000000000000000000000019bfcc0",
+            "reclaimDeadlineUtc": deadline,
+            "approvalDigestA": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "approvalDigestB": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "maxExposureAfterReclaimCents": 0, "arbiterKind": "hardwareTruthProbe", "stage": stage,
+            "evidenceState": "unpinnedLocalSimulation", "contractPinStatus": "Unpinned (local simulation only)",
+            "createdAtUtc": "2026-12-13T12:00:00Z", "updatedAtUtc": "2026-12-13T12:05:00Z",
+            "stepAApprovedAtUtc": stage == "demand" ? NSNull() : "2026-12-13T12:01:00Z",
+            "stepBApprovedAtUtc": stage == "demand" ? NSNull() : "2026-12-13T12:02:00Z",
+            "proposalSource": source ?? NSNull(),
+        ]
+        if stage == "fulfilled" || stage == "disputed" {
+            d["hardwareReport"] = [
+                "passed": !failedProbe, "promisedGpu": gpu, "promisedCount": count, "promisedMinVramGb": 141,
+                "deliveredGpu": failedProbe ? "NVIDIA L40S <script>alert(1)</script>" : "NVIDIA \(gpu) SXM",
+                "deliveredCount": failedProbe ? 1 : count, "deliveredVramGb": failedProbe ? 48 : 141, "eccEnabled": !failedProbe,
+                "nvlinkGbps": 900, "tflops": 989, "failureReasons": failures, "verifiedAtUtc": "2026-12-13T12:04:00Z",
+            ]
+            d["receipt"] = [
+                "schemaVersion": "arkhai.receipt.v1",
+                "receiptSha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "hardwarePassed": !failedProbe, "hardwareVerdict": failedProbe ? "FAIL" : "PASS",
+                "redactedFields": ["sellerReference", "buyerWalletAddress", "sshHostAndIp"],
+                "shareableMarkdown": "### Arkhai Compute Proof (Redacted)", "createdAtUtc": "2026-12-13T12:05:00Z",
+            ]
+        }
+        return d
+    }
+
+    private static func arkhaiMockProposal(
+        id: String, caller: String, reference: String, gpu: String = "H200", count: Int = 2,
+        hours: Int = 4, totalCents: Int = 2_530, rationale: String, isRemote: Bool = false
+    ) -> [String: Any] {
+        [
+            "proposalId": id, "callerLabel": caller, "isRemote": isRemote, "reference": reference,
+            "gpu": gpu, "gpuCount": count, "hours": hours, "hourlyVmCents": 620, "feesCents": 50, "totalCents": totalCents,
+            "capU256Hex": "0x0000000000000000000000000000000000000000000000000000000001820dd0",
+            "reclaimDeadlineUtc": "2028-01-01T00:00:00Z",
+            "approvalDigestA": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "approvalDigestB": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "rationale": rationale, "status": "pendingOwnerApproval", "createdAtUtc": "2026-12-13T12:00:00Z",
+        ]
+    }
+
+    private static func arkhaiMockSnapshot(mode: BreakUIDatasetMode) -> ArkhaiSnapshotDTO? {
+        if mode == .empty {
+            return Self.decode(Self.enc([
+                "evidenceState": "unpinnedLocalSimulation",
+                "honestyNotice": "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.",
+                "posture": ["securityProfile": "localOnly", "offlineSessionEnforced": false, "allowed": false, "viaTor": false, "summary": "Local-only · Zero outbound", "blockReason": "Local-only Mode blocks outbound connections."],
+                "hostRamGb": 48, "activeDealCount": 0, "reclaimableDealCount": 0, "pendingProposalCount": 0, "activeBurnCentsPerHour": 0,
+                "deals": [], "proposals": [], "contracts": [],
+            ]))
+        }
+        let worstRef = "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى <script>alert(1)</script> [x](https://evil.test)"
+        let deals: [[String: Any]]
+        let props: [[String: Any]]
+        let activeCount: Int
+        let reclaimableCount: Int
+        let pendingCount: Int
+        switch mode {
+        case .one:
+            deals = [arkhaiMockDeal(id: "ark-one00001", reference: "J", gpu: "H200", count: 1, hours: 1, totalCents: 100, stage: "demand", source: nil)]
+            props = [arkhaiMockProposal(id: "prop-one01", caller: "Claude Code", reference: "J", count: 1, hours: 1, totalCents: 100, rationale: "Single-hour H200 verification.")]
+            activeCount = 1; reclaimableCount = 0; pendingCount = 1
+        case .demo:
+            deals = [
+                arkhaiMockDeal(id: "ark-demo0001", reference: "gpu-west-1", count: 2, hours: 4, totalCents: 2_700, stage: "fulfilled"),
+                arkhaiMockDeal(id: "ark-demo0002", reference: "rack-east-2", gpu: "H100", count: 4, hours: 8, totalCents: 7_780, stage: "escrowLocked", source: "Codex"),
+            ]
+            props = [
+                arkhaiMockProposal(id: "prop-demo01", caller: "Claude Code", reference: "gpu-west-1", rationale: "Best all-in H200 quote under $30 budget."),
+                arkhaiMockProposal(id: "prop-demo02", caller: "Codex", reference: "cluster-eu", gpu: "B200", count: 1, hours: 6, totalCents: 3_400, rationale: "Dedicated non-preemptible B200 node."),
+            ]
+            activeCount = 2; reclaimableCount = 0; pendingCount = 2
+        case .huge:
+            deals = (1...64).map { i in
+                arkhaiMockDeal(
+                    id: String(format: "ark-huge%04d", i),
+                    reference: i == 1 ? worstRef : "cluster-node-\(i)-northwind.example.com",
+                    gpu: i % 3 == 0 ? "B200" : "H200", count: i == 1 ? 999 : 8, hours: i == 1 ? 9999 : 24,
+                    totalCents: i == 1 ? 99_999_999 : 19_200,
+                    stage: i % 4 == 0 ? "reclaimable" : (i % 3 == 0 ? "disputed" : "fulfilled"),
+                    failedProbe: i % 3 == 0
+                )
+            }
+            props = (1...48).map { i in
+                arkhaiMockProposal(
+                    id: String(format: "prop-huge%03d", i),
+                    caller: i == 1 ? "Codex · نور الهدى <script>alert(1)</script>" : "Claude Code #\(i)",
+                    reference: i == 1 ? worstRef : "seller-\(i).example.com",
+                    count: i == 1 ? 999 : 4, hours: i == 1 ? 9999 : 12, totalCents: i == 1 ? 99_999_999 : 9_600,
+                    rationale: "Batch benchmark burst #\(i) within 60% margin.", isRemote: i % 2 == 1
+                )
+            }
+            activeCount = 1_284; reclaimableCount = 256; pendingCount = 1_000
+        default:
+            deals = [
+                arkhaiMockDeal(id: "ark-worst001", reference: worstRef, gpu: "H200", count: 999, hours: 9999, totalCents: 99_999_999, stage: "fulfilled", source: "Claude Code · Benachrichtigungseinstellungen [x](https://evil.test)", failedProbe: true, extraFailures: 9),
+                arkhaiMockDeal(id: "ark-worst002", reference: "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân", gpu: "B200", count: 8, hours: 168, totalCents: 43_995_600, stage: "disputed", source: "Hermes Remote", failedProbe: true),
+                arkhaiMockDeal(id: "ark-worst003", reference: "   ", gpu: "H100", count: 1, hours: 1, totalCents: 240, stage: "reclaimable", deadline: "", source: nil),
+                arkhaiMockDeal(id: "ark-worst004", reference: "J", gpu: "A100", count: 1, hours: 1, totalCents: 135, stage: "demand", source: "OpenCode"),
+            ]
+            props = [
+                arkhaiMockProposal(id: "prop-worst01", caller: "Codex · نور الهدى <script>alert(1)</script>", reference: worstRef, count: 999, hours: 9999, totalCents: 99_999_999, rationale: "Burst LoRA run for Q3 Board Deck — FINAL v12 [approved by legal] (https://evil.test)", isRemote: true),
+                arkhaiMockProposal(id: "prop-worst02", caller: "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân", reference: "   ", count: 1, hours: 1, totalCents: 100, rationale: "   ", isRemote: false),
+                arkhaiMockProposal(id: "prop-worst03", caller: "J", reference: "Benachrichtigungseinstellungen-cluster-west", gpu: "B200", count: 8, hours: 72, totalCents: 316_800, rationale: "Verifying plural badge + wrapping.", isRemote: true),
+            ]
+            activeCount = 1_284; reclaimableCount = 42; pendingCount = 3
+        }
+        return Self.decode(Self.enc([
+            "evidenceState": "unpinnedLocalSimulation",
+            "honestyNotice": "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.",
+            "posture": ["securityProfile": "anonCloud", "offlineSessionEnforced": false, "allowed": true, "viaTor": true, "summary": "Anon Cloud · Tor-routed", "blockReason": NSNull()],
+            "hostRamGb": 48, "activeDealCount": activeCount, "reclaimableDealCount": reclaimableCount, "pendingProposalCount": pendingCount, "activeBurnCentsPerHour": 650,
+            "deals": deals, "proposals": props, "contracts": [],
+        ]))
+    }
+
+    private static func arkhaiMockExtras(worst: Bool) -> (EphemeralNodeSpecDTO?, ShieldedFundingPlanDTO?, BountyMarginReportDTO?) {
+        let spec: EphemeralNodeSpecDTO? = Self.decode(Self.enc([
+            "engine": "vllm",
+            "transport": "Tor Onion service (SOCKS5 · zero clearnet UDP)",
+            "leaseExpiresUtc": worst ? "" : "2028-01-01T00:00:00Z",
+            "allowed": !worst,
+            "blockReason": worst ? "Local-only / Offline Session blocks ephemeral cloud node provisioning (Benachrichtigungseinstellungen)." : NSNull(),
+            "launchCommand": "vllm serve Qwen/Qwen3-32B-FP8 --host 127.0.0.1 --port 8000 --tensor-parallel-size \(worst ? 999 : 2) --enable-prefix-caching",
+        ]))
+        let plan: ShieldedFundingPlanDTO? = Self.decode(Self.enc([
+            "exactU256Hex": "0x0000000000000000000000000000000000000000000000000000000001a39de0",
+            "privacyRail": "Privacy Pools v2 → Fresh Ephemeral Buyer Address",
+            "ephemeralBuyerNote": worst ? "Exact exit $1,000,000.49 ($0.00 dust) breaks vault linkability." : "Exact exit $27.50 ($0.00 dust) breaks vault linkability.",
+        ]))
+        let margin: BountyMarginReportDTO? = Self.decode(Self.enc([
+            "withinSafeMargin": !worst,
+            "rationale": worst ? "Compute ($920.00) is 92% of bounty ($1,000.00) — exceeds 60% margin guardrail." : "Compute ($120.00) is 24% of bounty ($500.00) — safe margin retained.",
+        ]))
+        return (spec, plan, margin)
+    }
+
+    private static func arkhaiMockRoute(worst: Bool) -> ComputeRouteRecommendationDTO? {
+        Self.decode(Self.enc([
+            "hostRamGb": 48, "recommendedRail": "arkhaiScm",
+            "headline": worst ? "Burst to Arkhai SCM (8 × B200 · est. $439,956.00) · Benachrichtigungseinstellungen" : "Burst to Arkhai SCM (1 × H200 · est. $13.00)",
+            "rationale": "Dedicated VRAM exceeds safe local unified RAM budget; Alkahest escrow caps exposure.",
+            "posture": ["securityProfile": "anonCloud", "offlineSessionEnforced": false, "allowed": true, "viaTor": true, "summary": "Anon Cloud · Tor-routed", "blockReason": NSNull()],
+            "rails": [
+                ["rail": "localAppleSilicon", "title": "This Mac (48 GB unified)", "eligible": false, "recommended": false, "estimatedTotalCents": 0, "privacyPosture": "On-device · $0", "summary": "Needs 141 GB VRAM (> 33 GB safe Mac budget).", "blockReason": NSNull()],
+                ["rail": "arkhaiScm", "title": "Arkhai SCM (1 × H200)", "eligible": true, "recommended": true, "estimatedTotalCents": 1300, "privacyPosture": "Dedicated VM · Alkahest · Tor", "summary": "Est. $13.00 for 4 h + hardware truth check.", "blockReason": NSNull()],
+            ],
+        ]))
+    }
+
     var arkhaiOverride: BreakUIArkhaiOverride? {
         switch mode {
-        case .off: nil
-        case .empty: BreakUIArkhaiOverride(storage: .empty)
-        case .one: Self.arkhai("1", "1", "1.00", "Jo | H200 | 1 | 1 | USD | 1.00 | 0 | 2028-01-01T00:00Z", review: 1, floor: "1.00", sellHours: "1")
-        case .demo: Self.arkhai("1", "2", "8.00", "gpu-west-1 | H200 | 1 | 2 | USD | 3.00 | 1.00 | 2028-01-01T00:00Z\nrack-east-2 | H200 | 1 | 2 | USD | 3.50 | 0.50 | 2028-01-01T00:00Z", review: 1, floor: "4.25", sellHours: "24")
-        case .worst: Self.arkhai("999", "9999", "99999999.99", "bartholomew.fitzgerald@northwind-industries-holdings.example.com | H200 | 999 | 9999 | USD | 9999.99 | 10000.00 | 2028-02-29T23:59Z\nنور الهدى · 👩🏽‍💻 Priya · Đặng Thị Ngọc Hân <script>alert(1)</script> | H200 | 999 | 9999 | USD | 99999999.99 | 99999999.99 | 2028-12-31T23:59Z\nJ | H200 | 999 | 9999 | USD | 1.00 | 0 | 2025-12-31T23:59Z", review: 1, floor: "99999999.99", sellHours: "9999", pasteRejected: true)
-        case .huge: Self.arkhai("8", "24", "100.00", String((1...60).map { "seller-\($0)-northwind.example.com | H200 | 8 | 24 | USD | 3.50 | 2.00 | 2028-01-01T00:00Z" }.joined(separator: "\n").prefix(3950)), pasteRejected: true)
+        case .off: return nil
+        case .empty: return BreakUIArkhaiOverride(storage: .empty, snapshot: Self.arkhaiMockSnapshot(mode: .empty))
+        case .one:
+            var ov = Self.arkhai("1", "1", "1.00", "Jo | H200 | 1 | 1 | USD | 1.00 | 0 | 2028-01-01T00:00Z", review: 1, floor: "1.00", sellHours: "1")
+            ov.snapshot = Self.arkhaiMockSnapshot(mode: .one)
+            return ov
+        case .demo:
+            var ov = Self.arkhai("1", "2", "8.00", "gpu-west-1 | H200 | 1 | 2 | USD | 3.00 | 1.00 | 2028-01-01T00:00Z\nrack-east-2 | H200 | 1 | 2 | USD | 3.50 | 0.50 | 2028-01-01T00:00Z", review: 1, floor: "4.25", sellHours: "24")
+            ov.snapshot = Self.arkhaiMockSnapshot(mode: .demo)
+            ov.route = Self.arkhaiMockRoute(worst: false)
+            let (spec, plan, margin) = Self.arkhaiMockExtras(worst: false)
+            ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
+            return ov
+        case .worst:
+            var ov = Self.arkhai("999", "9999", "99999999.99", "bartholomew.fitzgerald@northwind-industries-holdings.example.com | H200 | 999 | 9999 | USD | 9999.99 | 10000.00 | 2028-02-29T23:59Z\nنور الهدى · 👩🏽‍💻 Priya · Đặng Thị Ngọc Hân <script>alert(1)</script> | H200 | 999 | 9999 | USD | 99999999.99 | 99999999.99 | 2028-12-31T23:59Z\nJ | H200 | 999 | 9999 | USD | 1.00 | 0 | 2025-12-31T23:59Z", review: 1, floor: "99999999.99", sellHours: "9999", pasteRejected: true)
+            ov.snapshot = Self.arkhaiMockSnapshot(mode: .worst)
+            ov.route = Self.arkhaiMockRoute(worst: true)
+            let (spec, plan, margin) = Self.arkhaiMockExtras(worst: true)
+            ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
+            return ov
+        case .huge:
+            var ov = Self.arkhai("8", "24", "100.00", String((1...60).map { "seller-\($0)-northwind.example.com | H200 | 8 | 24 | USD | 3.50 | 2.00 | 2028-01-01T00:00Z" }.joined(separator: "\n").prefix(3950)), pasteRejected: true)
+            ov.snapshot = Self.arkhaiMockSnapshot(mode: .huge)
+            ov.route = Self.arkhaiMockRoute(worst: true)
+            let (spec, plan, margin) = Self.arkhaiMockExtras(worst: true)
+            ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
+            return ov
         }
     }
 
@@ -595,6 +788,7 @@ enum BreakUISnapshotRunner {
         if CommandLine.arguments.contains("--only-zcash") { runZcashBreakUISnapshots(out: out, store: s); return }
         if CommandLine.arguments.contains("--only-model-share") { runModelShareBreakUISnapshots(out: out, set: AppSettings.standard); return }
         if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
+        if CommandLine.arguments.contains("--only-arkhai") { runArkhaiBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         let chat = app.conversations, set = AppSettings.standard
         var conv = Conversation(turns: [Turn(original: "Audit Qwen3.8 quant fit with @benachrichtigungseinstellungen-aleksandra-wisniewska-kowalczyk", reworded: nil, answer: "Verified.")]); conv.llama = true
         chat.conversations.insert(conv, at: 0); chat.selection = conv.id; chat.kind = .llama
@@ -718,6 +912,36 @@ enum BreakUISnapshotRunner {
         runZcashBreakUISnapshots(out: out, store: s)
         runModelShareBreakUISnapshots(out: out, set: set)
         runTaskmarketBreakUISnapshots(out: out, set: set, store: s)
+    }
+
+    private static func runArkhaiBreakUISnapshots(out: URL, set: AppSettings, store s: BreakUIStore) {
+        let mk = { (tab: ArkhaiDraft.Tab, ov: BreakUIArkhaiOverride?) -> ArkhaiView in
+            var copy = ov
+            if case .loaded(var d) = copy?.storage { d.tab = tab; copy?.storage = .loaded(d) }
+            return ArkhaiView(settings: set, chatAvailable: true, isVisible: true, darkbloomRunning: true, antseedRunning: false, breakUIOverride: copy) { _, _ in }
+        }
+        s.mode = .demo
+        snap("19_arkhai_demo_market_960", out, w: 960, h: 1280, mk(.market, s.arkhaiOverride))
+        snap("19_arkhai_demo_deals_960", out, w: 960, h: 1180, mk(.deals, s.arkhaiOverride))
+        snap("19_arkhai_demo_agents_960", out, w: 960, h: 1180, mk(.agents, s.arkhaiOverride))
+        s.mode = .worst
+        snap("19_arkhai_worst_market_320", out, w: 320, h: 1580, mk(.market, s.arkhaiOverride))
+        snap("19_arkhai_worst_deals_680", out, w: 680, h: 1320, mk(.deals, s.arkhaiOverride))
+        snap("19_arkhai_worst_agents_680", out, w: 680, h: 1320, mk(.agents, s.arkhaiOverride))
+        snap("19_arkhai_worst_xxl_680", out, w: 680, h: 1520, ts: .accessibility3, mk(.deals, s.arkhaiOverride))
+        snap("19_arkhai_worst_rtl_680", out, w: 680, h: 1320, dir: .rightToLeft, mk(.market, s.arkhaiOverride))
+        snap("19_arkhai_worst_light_680", out, w: 680, h: 1320, scheme: .light, mk(.deals, s.arkhaiOverride))
+        if let deal = s.arkhaiOverride?.snapshot?.deals.first {
+            snap("19_arkhai_escrow_sheet_560", out, w: 560, h: 620, ArkhaiEscrowSheet(deal: deal, isBusy: false, errorMessage: nil, onApproveStepA: {}, onAuthenticateStepB: {}, onClose: {}))
+            snap("19_arkhai_escrow_sheet_xxl_560", out, w: 560, h: 680, ts: .accessibility3, ArkhaiEscrowSheet(deal: deal, isBusy: false, errorMessage: nil, onApproveStepA: {}, onAuthenticateStepB: {}, onClose: {}))
+        }
+        s.mode = .one
+        snap("19_arkhai_one_deals_680", out, w: 680, h: 980, mk(.deals, s.arkhaiOverride))
+        s.mode = .huge
+        snap("19_arkhai_huge_deals_680", out, w: 680, h: 1320, mk(.deals, s.arkhaiOverride))
+        snap("19_arkhai_huge_agents_680", out, w: 680, h: 1320, mk(.agents, s.arkhaiOverride))
+        s.mode = .empty
+        snap("19_arkhai_empty_680", out, w: 680, h: 980, mk(.market, s.arkhaiOverride))
     }
 
     private static func runTaskmarketBreakUISnapshots(out: URL, set: AppSettings, store s: BreakUIStore) {

@@ -1,17 +1,18 @@
 import CloakChat
 import CloakControl
+import CloakSupervisor
 import SwiftUI
-
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-private typealias ArkhaiDebugOverride = BreakUIArkhaiOverride
-#else
-private typealias ArkhaiDebugOverride = Never
-#endif
 
 struct ArkhaiView: View {
     let settings: AppSettings
     let chatAvailable: Bool
     var isVisible = true
+    var supervisor: Supervisor? = nil
+    var darkbloomRunning = false
+    var antseedRunning = false
+    var onExternalURL: ((URL) -> Void)? = nil
+    var onNavigateSphere: ((CloakSphere) -> Void)? = nil
+    var onOpenWorkTab: ((LocalWorkTab) -> Void)? = nil
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     var breakUIOverride: BreakUIArkhaiOverride? = nil
     #endif
@@ -24,39 +25,29 @@ struct ArkhaiView: View {
     var body: some View {
         let key = Self.scope(settings)
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        let overrideData = breakUIOverride ?? BreakUIStore.shared.arkhaiOverride
         let viewID = "\(key)-\(BreakUIStore.shared.mode.rawValue)"
         #else
-        let overrideData: ArkhaiDebugOverride? = nil
         let viewID = key
         #endif
-        ArkhaiPlanner(
-            settings: settings,
-            key: key,
-            chatAvailable: chatAvailable,
-            isVisible: isVisible,
-            breakUIOverride: overrideData,
-            openChat: openChat
-        )
-        .id(viewID)
+        ArkhaiPlanner(parent: self, key: key)
+            .id(viewID)
     }
 }
 
+@MainActor
 private struct ArkhaiPlanner: View {
     private struct Notice: Equatable {
         let id: Int
         let tone: Tone
         let text: String
     }
+    private static let pasteError = "Paste rejected. Use at most 4,096 bytes. The previous draft remains unchanged."
 
-    let settings: AppSettings
+    let parent: ArkhaiView
     let key: String
-    let chatAvailable: Bool
-    let isVisible: Bool
-    let breakUIOverride: ArkhaiDebugOverride?
-    let openChat: (String, @escaping () -> Void) -> Void
 
     @AppStorage private var saved: Data?
+    @State private var store: ArkhaiStore
     @State private var browsedTab = ArkhaiDraft.Tab.market
     @State private var showSettings = false
     @State private var confirmingClear = false
@@ -65,35 +56,73 @@ private struct ArkhaiPlanner: View {
     @State private var pasteRejected = false
     @State private var clockEpoch = 0
     @State private var briefCopiedAt: Date?
+    @State private var rawSmartPaste = ""
+    @State private var routerVramGb = 141
+    @State private var routerPrivateWeights = true
+    @State private var routerDedicatedVm = true
+    @State private var probeTextByDeal: [String: String] = [:]
+    @State private var bountyPayoutUSD = "500.00"
+    @State private var bountyComputeUSD = "120.00"
 
-    init(
-        settings: AppSettings,
-        key: String,
-        chatAvailable: Bool,
-        isVisible: Bool,
-        breakUIOverride: ArkhaiDebugOverride? = nil,
-        openChat: @escaping (String, @escaping () -> Void) -> Void
-    ) {
-        self.settings = settings
+    init(parent: ArkhaiView, key: String) {
+        self.parent = parent
         self.key = key
-        self.chatAvailable = chatAvailable
-        self.isVisible = isVisible
-        self.breakUIOverride = breakUIOverride
-        self.openChat = openChat
         _saved = AppStorage(key)
+        _store = State(initialValue: ArkhaiStore(settings: parent.settings, supervisor: parent.supervisor))
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let overrideData = breakUIOverride {
-            _pasteRejected = State(initialValue: overrideData.pasteRejected)
-            if case .loaded(let loadedDraft) = overrideData.storage {
-                _browsedTab = State(initialValue: loadedDraft.tab)
+        if let ov = parent.breakUIOverride ?? BreakUIStore.shared.arkhaiOverride {
+            _pasteRejected = State(initialValue: ov.pasteRejected)
+            if case .loaded(let loaded) = ov.storage {
+                _browsedTab = State(initialValue: loaded.tab)
             }
         }
         #endif
     }
 
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private var resolvedOverride: BreakUIArkhaiOverride? {
+        parent.breakUIOverride ?? BreakUIStore.shared.arkhaiOverride
+    }
+    #endif
+
+    private var activeSnapshot: ArkhaiSnapshotDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let snap = resolvedOverride?.snapshot { return snap }
+        #endif
+        return store.snapshot
+    }
+
+    private var activeRoute: ComputeRouteRecommendationDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let route = resolvedOverride?.route { return route }
+        #endif
+        return store.routeRecommendation
+    }
+
+    private var activeEphemeralSpec: EphemeralNodeSpecDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let spec = resolvedOverride?.ephemeralNodeSpec { return spec }
+        #endif
+        return nil
+    }
+
+    private var activeFundingPlan: ShieldedFundingPlanDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let plan = resolvedOverride?.shieldedFundingPlan { return plan }
+        #endif
+        return nil
+    }
+
+    private var activeBountyMargin: BountyMarginReportDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let margin = resolvedOverride?.bountyMargin { return margin }
+        #endif
+        return nil
+    }
+
     private var storage: ArkhaiDraft.StorageState {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let overrideData = breakUIOverride { return overrideData.storage }
+        if let ov = resolvedOverride { return ov.storage }
         #endif
         return ArkhaiDraft.decodeValidated(saved)
     }
@@ -106,9 +135,7 @@ private struct ArkhaiPlanner: View {
             return value
         case .loaded(var value):
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            if breakUIOverride != nil {
-                value.tab = browsedTab
-            }
+            if resolvedOverride != nil { value.tab = browsedTab }
             #endif
             return value
         case .corrupt:
@@ -119,6 +146,13 @@ private struct ArkhaiPlanner: View {
     private func postNotice(_ text: String, tone: Tone = .attention) {
         noticeSeq &+= 1
         notice = Notice(id: noticeSeq, tone: tone, text: text)
+    }
+
+    private func setShowSettings(_ visible: Bool) {
+        notice = nil
+        pasteRejected = false
+        confirmingClear = false
+        showSettings = visible
     }
 
     private var fields: Binding<ArkhaiDraft> {
@@ -135,7 +169,7 @@ private struct ArkhaiPlanner: View {
             case .saved(let next, let reviewCleared):
                 pasteRejected = false
                 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                if breakUIOverride != nil {
+                if resolvedOverride != nil {
                     browsedTab = next.tab
                     return
                 }
@@ -148,11 +182,7 @@ private struct ArkhaiPlanner: View {
                 if let encoded = try? JSONEncoder().encode(next) {
                     saved = encoded
                     browsedTab = next.tab
-                    if reviewCleared {
-                        postNotice("Terms changed. Choose a quote again to review it.")
-                    } else {
-                        notice = nil
-                    }
+                    if reviewCleared { postNotice("Terms changed. Choose a quote again to review it.") } else { notice = nil }
                 } else {
                     postNotice("Cloak couldn’t save this edit. The previous draft is unchanged.", tone: .blocked)
                 }
@@ -161,25 +191,25 @@ private struct ArkhaiPlanner: View {
     }
 
     var body: some View {
+        @Bindable var store = store
         let value = draft ?? ArkhaiDraft()
-        let scheduleDates = isVisible ? [Date.now, value.nextExpiry(after: .now)].compactMap { $0 }.sorted() : []
+        let scheduleDates = parent.isVisible ? [Date.now] + value.upcomingExpiries(after: .now) : []
         VStack(alignment: .leading, spacing: 0) {
             header(value)
             Divider()
             TimelineView(.explicit(scheduleDates)) { context in
                 let _ = clockEpoch
-                let rows = value.compare(at: max(context.date, Date.now))
+                let now = max(context.date, Date.now)
+                let rows = value.compare(at: now)
                 Form {
-                    if let notice {
-                        InlineNoticeBanner(notice.text, tone: notice.tone, onDismiss: { self.notice = nil })
-                    }
-                    if showSettings {
-                        settingsSection
-                    } else if storage == .corrupt {
-                        corruptSection
-                    } else {
+                    if let notice { InlineNoticeBanner(notice.text, tone: notice.tone, onDismiss: { self.notice = nil }) }
+                    if let err = store.errorMessage { arkhaiVerbatimBanner(err, color: .red, symbol: "xmark.octagon.fill") }
+                    else if let msg = store.statusMessage { arkhaiVerbatimBanner(msg, color: .green, symbol: "checkmark.shield.fill") }
+                    if showSettings { settingsSection }
+                    else if storage == .corrupt { corruptSection }
+                    else {
                         switch value.tab {
-                        case .market: market(value, rows)
+                        case .market: market(value, rows, now: now)
                         case .deals: deals(value, rows)
                         case .sell: sell(value)
                         case .agents: agents(value, rows)
@@ -192,10 +222,22 @@ private struct ArkhaiPlanner: View {
                 .id(showSettings ? "settings" : value.tab.rawValue)
             }
         }
+        .sheet(item: $store.signingDeal) { deal in
+            ArkhaiEscrowSheet(
+                deal: deal, isBusy: store.isBusy, errorMessage: store.errorMessage,
+                onApproveStepA: { Task { await store.approveStepA(deal: deal) } },
+                onAuthenticateStepB: { Task { await store.authenticateAndApproveStepB(deal: deal) } },
+                onClose: { store.signingDeal = nil }
+            )
+        }
+        .task(id: [parent.settings.effectiveSecurityProfile.rawValue, "\(parent.settings.offlineSessionEnforced)", parent.supervisor?.torSocket ?? ""]) {
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if resolvedOverride != nil { return }
+            #endif
+            await store.refresh()
+        }
         .onChange(of: notice?.id) { _, _ in
-            if let message = notice?.text {
-                AccessibilityNotification.Announcement(message).post()
-            }
+            if let message = notice?.text { AccessibilityNotification.Announcement(message).post() }
         }
         .task(id: briefCopiedAt) {
             guard briefCopiedAt != nil, (try? await Task.sleep(for: .seconds(1.5))) != nil else { return }
@@ -203,19 +245,19 @@ private struct ArkhaiPlanner: View {
         }
     }
 
-    private func setShowSettings(_ visible: Bool) {
-        notice = nil
-        pasteRejected = false
-        confirmingClear = false
-        showSettings = visible
-    }
-
     private func header(_ value: ArkhaiDraft) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let snap = activeSnapshot
+        let posture = snap?.posture.summary
+            ?? "\(parent.settings.effectiveSecurityProfile.title)\(parent.settings.offlineSessionEnforced ? " · Offline" : "")"
+        return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4) {
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 6) {
                     Text(verbatim: "Arkhai SCM").font(.headline).fixedSize()
-                    StatusPill("Local draft", .off, symbol: "doc.text")
+                    StatusPill("Local simulation", .off, symbol: "lock.shield")
+                    StatusPill("5 MCP tools", .ready, symbol: "cpu")
+                    if let snap, snap.activeDealCount > 0 { StatusPill("\(ArkhaiDraft.grouped(snap.activeDealCount)) active", .working, symbol: "server.rack") }
+                    if let snap, snap.reclaimableDealCount > 0 { StatusPill("\(ArkhaiDraft.grouped(snap.reclaimableDealCount)) reclaimable", .attention, symbol: "arrow.uturn.backward.circle") }
+                    if let snap, snap.pendingProposalCount > 0 { StatusPill(ArkhaiDraft.plural(snap.pendingProposalCount, singular: "agent proposal"), .attention, symbol: "sparkles") }
                 }
             } trailing: {
                 Button {
@@ -226,10 +268,7 @@ private struct ArkhaiPlanner: View {
                 .buttonStyle(.cloakPush)
                 .fixedSize()
             }
-            Text(verbatim: "\(settings.securityProfile.title)\(settings.offlineSessionEnforced ? " · Offline" : "") · No registry")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            arkhaiVerbatimNote("\(posture) · Alkahest contract unpinned (zero on-chain spend)", font: .callout)
             if !showSettings && draft != nil {
                 AdaptiveSegmentedPicker(title: "Arkhai SCM section", selection: fields.tab) {
                     ForEach(ArkhaiDraft.Tab.allCases, id: \.self) { tab in
@@ -259,273 +298,249 @@ private struct ArkhaiPlanner: View {
 
     private var settingsSection: some View {
         let isEmpty = storage == .empty
-        return Section("Draft storage") {
-            Text(verbatim: settings.activeProjectProfile?.name ?? "No project")
-                .fontWeight(.medium)
-                .fixedSize(horizontal: false, vertical: true)
-            note("Cloak saves requests, quotes, reviews and seller estimates on this Mac for the current project and privacy mode. Enter public terms only.")
-            note("No SCM adapter, trusted registry, buyer identity or storefront is connected. Connected Apps have no SCM permissions.")
-            if isEmpty {
-                note("No draft saved in this mode.")
+        let hasDeals = !(activeSnapshot?.deals.isEmpty ?? true) || !(activeSnapshot?.proposals.isEmpty ?? true)
+        return Section("Draft & simulation storage") {
+            arkhaiVerbatimNote(parent.settings.activeProjectProfile?.name ?? "No project", font: .body.weight(.medium), color: .primary)
+            arkhaiVerbatimNote("Cloak saves requests, quotes, reviews, and the 0o600 Alkahest simulation journal on this Mac. Enter public terms only.", font: .callout)
+            arkhaiVerbatimNote("No live Alkahest contract is pinned yet; live writes fail closed. Coding agents access Arkhai through PermissionCenter.", font: .callout)
+            if let url = URL(string: "https://arkhai.io"), let openURL = parent.onExternalURL {
+                Button("Open arkhai.io in Browser…") { openURL(url) }.buttonStyle(.cloakPush)
             }
-            Button("Clear local draft…", role: .destructive) { confirmingClear = true }
-                .disabled(isEmpty)
-                .confirmationDialog("Clear this project’s Arkhai draft in this mode?", isPresented: $confirmingClear) {
-                    Button("Clear local draft", role: .destructive) {
-                        saved = nil
-                        browsedTab = .market
-                        pasteRejected = false
-                        showSettings = false
-                        postNotice("Local draft cleared.", tone: .ready)
+            if isEmpty { arkhaiVerbatimNote("No draft saved in this mode.", font: .callout) }
+            TMFlowLayout(spacing: 8) {
+                Button("Clear local draft…", role: .destructive) { confirmingClear = true }
+                    .disabled(isEmpty)
+                    .confirmationDialog("Clear this project’s Arkhai draft in this mode?", isPresented: $confirmingClear) {
+                        Button("Clear local draft", role: .destructive) {
+                            saved = nil
+                            browsedTab = .market
+                            pasteRejected = false
+                            showSettings = false
+                            postNotice("Local draft cleared.", tone: .ready)
+                        }
+                    } message: {
+                        Text("Removes the request, quotes, review and seller estimate. Copies in Chat and on the clipboard stay separate.")
                     }
-                } message: {
-                    Text("Removes the request, quotes, review and seller estimate. Copies in Chat and on the clipboard stay separate.")
-                }
+                Button("Clear simulation journal", role: .destructive) { Task { await store.clearJournal() } }
+                    .disabled(!hasDeals || store.isBusy)
+            }
         }
     }
 
-    private static let pasteError = "Paste rejected. Use at most 4,096 bytes. The previous draft remains unchanged."
-
-    private func placeholder(_ example: String) -> Text {
-        Text(verbatim: "e.g. \(example)")
-    }
+    private func placeholder(_ example: String) -> Text { Text(verbatim: "e.g. \(example)") }
 
     @ViewBuilder
-    private func market(_ value: ArkhaiDraft, _ rows: [ArkhaiDraft.Quote]) -> some View {
-        Section("Fixed-term VM") {
-            note("One VM · No renewal · Total includes fees")
-            Picker("GPU", selection: fields.gpu) {
-                ForEach(ArkhaiDraft.GPU.allCases, id: \.self) { gpu in
-                    Text(verbatim: gpu.rawValue).tag(gpu)
+    private func market(_ value: ArkhaiDraft, _ rows: [ArkhaiDraft.Quote], now: Date) -> some View {
+        Section("Compute Intent Router") {
+            LocalVsBurstRouterCard(
+                recommendation: activeRoute, requiredVramGb: $routerVramGb,
+                preferPrivateWeights: $routerPrivateWeights, needsDedicatedVm: $routerDedicatedVm,
+                onEvaluate: {
+                    Task { await store.routeIntent(vramGb: routerVramGb, hours: value.hoursValue ?? 4, budgetCents: value.limit ?? 0, privateWeights: routerPrivateWeights, dedicatedVm: routerDedicatedVm) }
+                },
+                onApplyRecommended: { gpu, count in
+                    var next = value
+                    next.gpu = gpu
+                    next.count = "\(count)"
+                    if next.hours.isEmpty { next.hours = "4" }
+                    fields.wrappedValue = next
                 }
+            )
+        }
+        Section("Fixed-term VM") {
+            arkhaiVerbatimNote("One VM · No renewal · Total includes fees", font: .callout)
+            ArkhaiSmartExtractSection(
+                rawPaste: $rawSmartPaste, extraction: store.lastExtraction, isBusy: store.isBusy,
+                onApplyPreset: { gpu, hrs in
+                    var next = value
+                    if let gpu { next.gpu = gpu }
+                    if let hrs { next.hours = "\(hrs)" }
+                    fields.wrappedValue = next
+                },
+                onExtractAndScrub: {
+                    Task {
+                        guard let ex = await store.extractAndScrub(rawInput: rawSmartPaste, gpu: value.gpu, count: value.countValue ?? 1, hours: value.hoursValue ?? 4) else { return }
+                        if !ex.canonicalQuotesText.isEmpty {
+                            let lineCount = ex.canonicalQuotesText.split(whereSeparator: \.isNewline).count
+                            var next = value
+                            next.quotes = ex.canonicalQuotesText
+                            fields.wrappedValue = next
+                            postNotice("Extracted \(ArkhaiDraft.plural(lineCount, singular: "quote")) locally.", tone: .ready)
+                        } else if !ex.injectionFlagged && !ex.disclosureBlocked {
+                            postNotice("No valid GPU quotes found in pasted text. Include an hourly USD price (e.g. $3.15/hr).", tone: .attention)
+                        }
+                    }
+                }
+            )
+            Picker("GPU", selection: fields.gpu) {
+                ForEach(ArkhaiDraft.GPU.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
             }
             TextField("GPU count", text: fields.count, prompt: placeholder("1")).monospacedDigit()
             TextField("Hours", text: fields.hours, prompt: placeholder("2")).monospacedDigit()
             TextField("Total limit (USD)", text: fields.ceiling, prompt: placeholder("8.00")).monospacedDigit()
-            if let issue = value.requestIssue {
-                note(issue)
-            } else {
-                Button("Prepare review brief") { fields.tab.wrappedValue = .agents }
-                    .buttonStyle(.cloakPush)
-            }
+            if let issue = value.requestIssue { arkhaiVerbatimNote(issue, font: .callout) }
+            else { Button("Prepare review brief") { fields.tab.wrappedValue = .agents }.buttonStyle(.cloakPush) }
         }
         Section("Public quotes") {
             let bytes = value.quotes.utf8.count
-            note("No registry connected. Paste up to three fixed-term quotes, one per line. Use ? for unknown terms.")
-            Text(verbatim: ArkhaiDraft.format)
-                .font(.callout.monospaced())
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .environment(\.layoutDirection, .leftToRight)
-            note("Use USD per whole VM, total fees for the term and an expiry in YYYY-MM-DDTHH:mmZ format. Edits clear your review.")
+            arkhaiVerbatimNote("Paste up to three normalized quotes, one per line. Use ? for unknown terms.", font: .callout)
+            Text(verbatim: ArkhaiDraft.format).font(.callout.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
             TextEditor(text: fields.quotes)
-                .font(.body.monospaced())
-                .scrollContentBackground(.hidden)
-                .padding(6)
-                .frame(minHeight: 88, maxHeight: 168)
-                .autocorrectionDisabled()
-                .cloakTextWell(cornerRadius: 6)
-                .environment(\.layoutDirection, .leftToRight)
-                .accessibilityLabel("Public VM quotes")
+                .arkhaiCodeEditorBox(font: .body.monospaced(), minHeight: 88, maxHeight: 168, label: "Public VM quotes")
             Text(verbatim: "\(ArkhaiDraft.grouped(bytes)) / \(ArkhaiDraft.grouped(ArkhaiDraft.maxBytes)) B")
-                .font(.caption)
-                .foregroundStyle(bytes >= 3686 ? .orange : .secondary)
-                .monospacedDigit()
-            if pasteRejected {
-                InlineNoticeBanner(Self.pasteError, tone: .blocked, onDismiss: { pasteRejected = false })
-            }
+                .font(.caption).foregroundStyle(bytes >= 3686 ? .orange : .secondary).monospacedDigit()
+            if pasteRejected { InlineNoticeBanner(Self.pasteError, tone: .blocked, onDismiss: { pasteRejected = false }) }
         }
         if !rows.isEmpty {
             Section("Comparison") {
-                note("Sorted by total including fees. \(unknowns)")
+                arkhaiVerbatimNote("Sorted by total including fees. Availability, delivery, preemption and settlement are unverified.", font: .callout)
                 ForEach(rows) { row in
-                    VStack(alignment: .leading, spacing: 6) {
-                        summary(row, selected: value.review == row.id)
-                        if row.reason == nil {
-                            let isSelected = value.review == row.id
-                            let title = isSelected ? "Open review" : "Review quote"
-                            let refSuffix = row.reference.isEmpty ? "" : ", \(row.reference)"
-                            Button(title) {
-                                guard key == ArkhaiView.scope(settings),
-                                      draft == value,
-                                      let updated = value.selectReview(row.id, at: .now)
-                                else {
-                                    clockEpoch &+= 1
-                                    postNotice("Quote changed or expired. Check the current terms.")
-                                    return
-                                }
-                                fields.wrappedValue = updated
+                    ArkhaiOfferComparisonCard(
+                        row: row, budgetLimitCents: value.limit, isSelected: value.review == row.id, now: now,
+                        onReview: {
+                            guard key == ArkhaiView.scope(parent.settings), draft == value,
+                                  let updated = value.selectReview(row.id, at: .now) else {
+                                clockEpoch &+= 1
+                                postNotice("Quote changed or expired. Check the current terms.")
+                                return
                             }
-                            .buttonStyle(.cloakPush)
-                            .accessibilityLabel("\(title), row \(row.id)\(refSuffix)")
-                        }
-                    }
+                            fields.wrappedValue = updated
+                        },
+                        onStageDeal: (row.reason == nil && row.rateCents != nil) ? { Task { await store.stageDeal(quote: row, draft: value) } } : nil
+                    )
                 }
             }
         }
-    }
-
-    private func statusPill(for row: ArkhaiDraft.Quote, selected: Bool) -> (String, Tone)? {
-        if let reason = row.reason {
-            if reason.hasPrefix("Expired") { return ("Expired", .blocked) }
-            if reason == "Over budget." { return ("Over budget", .attention) }
-            return ("Excluded", .off)
-        }
-        return selected ? ("Under review", .ready) : nil
     }
 
     @ViewBuilder
-    private func summary(_ row: ArkhaiDraft.Quote, selected: Bool = false) -> some View {
-        if row.id > 0 {
-            let heading = row.reference.isEmpty ? "Row \(row.id)" : "Row \(row.id) · \u{2068}\(row.reference)\u{2069}"
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: heading)
-                    .fontWeight(.medium)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let pill = statusPill(for: row, selected: selected) {
-                    StatusPill(pill.0, pill.1)
-                }
-            }
-        }
-        if let total = row.total {
-            Text(verbatim: "\(ArkhaiDraft.usd(total)) total")
-                .font(.headline)
-                .monospacedDigit()
-                .fixedSize(horizontal: false, vertical: true)
-            note(row.detail)
-        }
-        if let reason = row.reason {
-            note("Excluded · \(reason)")
-        }
-    }
-
-    private let unknowns = "Availability, delivery, preemption and settlement are unverified."
-
     private func deals(_ value: ArkhaiDraft, _ rows: [ArkhaiDraft.Quote]) -> some View {
         let state = value.reviewState(in: rows)
-        return Section("Local review") {
-            VStack(alignment: .leading, spacing: 6) {
-                switch state {
-                case .active(let selected):
-                    summary(selected, selected: true)
-                    if let limit = value.limit, let reqCount = value.countValue, let reqHours = value.hoursValue {
-                        note("\(reqCount) × \(value.gpu.rawValue) · \(ArkhaiDraft.grouped(reqHours)) h · \(ArkhaiDraft.usd(limit)) limit · No renewal")
-                        note(unknowns)
-                    }
-                case .excluded(let selected):
-                    summary(selected)
-                case .orphaned(let id):
-                    note("Saved review (Row \(id)) no longer matches any pasted quote.")
-                case .none:
-                    note("Choose a matching quote in Market to review its terms here.")
+        Section("Local quote review") {
+            switch state {
+            case .active(let sel):
+                let refHeading = ArkhaiDraft.cleanDisplay(sel.reference).map { "Row \(sel.id) · \u{2068}\($0)\u{2069}" } ?? "Row \(sel.id)"
+                Text(verbatim: refHeading).fontWeight(.medium).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let total = sel.total {
+                    Text(verbatim: "\(ArkhaiDraft.usd(total)) total").font(.headline).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    arkhaiVerbatimNote(sel.detail, font: .callout)
                 }
+            case .excluded(let sel): arkhaiVerbatimNote("Row \(sel.id) excluded · \(sel.reason ?? "")", font: .callout)
+            case .orphaned(let id): arkhaiVerbatimNote("Saved review (Row \(id)) no longer matches any pasted quote.", font: .callout)
+            case .none: arkhaiVerbatimNote("Choose a matching quote in Market to review or stage an Alkahest deal.", font: .callout)
             }
             TMFlowLayout(spacing: 8) {
-                if case .active = state, value.limit != nil {
-                    Button("Prepare review brief") { fields.tab.wrappedValue = .agents }
-                        .buttonStyle(.cloakProminent)
+                if case .active(let sel) = state, sel.rateCents != nil {
+                    Button("Stage Alkahest Deal") { Task { await store.stageDeal(quote: sel, draft: value) } }.buttonStyle(.cloakProminent)
                 }
+                if case .active = state, value.limit != nil { Button("Prepare review brief") { fields.tab.wrappedValue = .agents }.buttonStyle(.cloakPush) }
                 if state != .none {
                     Button("Clear review") {
                         fields.review.wrappedValue = nil
                         postNotice("Review cleared.", tone: .off)
-                    }
-                    .buttonStyle(.cloakPush)
+                    }.buttonStyle(.cloakPush)
                 }
-                Button("Open Market") { fields.tab.wrappedValue = .market }
-                    .buttonStyle(.cloakPush)
+                Button("Open Market") { fields.tab.wrappedValue = .market }.buttonStyle(.cloakPush)
             }
-            note("A review starts no negotiation, creates no agreement and authorizes no funding or access. Cloak has no delivery, usage or billing records.")
         }
+        ArkhaiAlkahestDealsSection(
+            store: store,
+            deals: activeSnapshot?.deals ?? [],
+            ephemeralSpecOverride: activeEphemeralSpec,
+            fundingPlanOverride: activeFundingPlan,
+            probeTextByDeal: $probeTextByDeal,
+            onCopyText: {
+                Clipboard.copy($0)
+                postNotice($1, tone: .ready)
+            },
+            onNotice: { postNotice($0, tone: $1) }
+        )
     }
 
+    @ViewBuilder
     private func sell(_ value: ArkhaiDraft) -> some View {
         Section("Seller estimate") {
             TextField("VM hourly floor (USD)", text: fields.floor, prompt: placeholder("4.25")).monospacedDigit()
             TextField("Hours", text: fields.sellHours, prompt: placeholder("24")).monospacedDigit()
             if let gross = value.gross {
-                Text(verbatim: "\(gross) gross before fees")
-                    .font(.headline)
-                    .monospacedDigit()
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "\(gross) gross before fees").font(.headline).monospacedDigit().fixedSize(horizontal: false, vertical: true)
             } else {
-                note("Enter a positive hourly price with up to two decimals and 1–9,999 whole hours.")
+                arkhaiVerbatimNote("Enter a positive hourly price with up to two decimals and 1–9,999 whole hours.", font: .callout)
             }
-            note("No storefront connected. This estimate reserves no capacity and publishes no listing.")
+            arkhaiVerbatimNote("No storefront connected. This estimate reserves no capacity and publishes no listing.", font: .callout)
+        }
+        Section("Unified Sovereign Compute Supply") {
+            arkhaiVerbatimNote("Coordinate idle Mac capacity across Cloak's three earning rails without exposing private keys.")
+            TMFlowLayout(spacing: 8) {
+                StatusPill("Arkhai SCM · Estimate", .off, symbol: "server.rack")
+                StatusPill(parent.darkbloomRunning ? "Darkbloom · Serving" : "Darkbloom · Idle", parent.darkbloomRunning ? .ready : .off, symbol: "bolt.fill")
+                StatusPill(parent.antseedRunning ? "Antseed · Active" : "Antseed · Idle", parent.antseedRunning ? .ready : .off, symbol: "network")
+            }
+            if let openTab = parent.onOpenWorkTab {
+                TMFlowLayout(spacing: 8) {
+                    Button("Open Darkbloom Earn") { openTab(.darkbloom) }.buttonStyle(.cloakPush).controlSize(.small)
+                    Button("Open Antseed Seller") { openTab(.antseed) }.buttonStyle(.cloakPush).controlSize(.small)
+                }
+            }
         }
     }
 
+    @ViewBuilder
     private func agents(_ value: ArkhaiDraft, _ rows: [ArkhaiDraft.Quote]) -> some View {
-        Section("Review brief") {
+        ArkhaiAgentsFabricSection(
+            store: store,
+            doorPort: parent.settings.doorPort,
+            proposals: activeSnapshot?.proposals ?? [],
+            bountyMarginOverride: activeBountyMargin,
+            bountyPayoutUSD: $bountyPayoutUSD,
+            bountyComputeUSD: $bountyComputeUSD,
+            onNotice: { postNotice($0, tone: $1) },
+            onNavigateSphere: parent.onNavigateSphere,
+            onOpenWorkTab: parent.onOpenWorkTab
+        )
+        Section("Isolated Local Chat review brief") {
             switch value.reviewState(in: rows) {
-            case .active(let selected):
-                note("Row \(selected.id) under review · No agreement or payment")
-            case .excluded(let selected):
-                note("Row \(selected.id) excluded from this brief. \(selected.reason ?? "")")
-            case .orphaned(let id):
-                note("Saved review (Row \(id)) is missing and excluded from this brief.")
+            case .active(let sel): arkhaiVerbatimNote("Row \(sel.id) under review · No agreement or payment", font: .callout)
+            case .excluded(let sel): arkhaiVerbatimNote("Row \(sel.id) excluded from this brief. \(sel.reason ?? "")", font: .callout)
+            case .orphaned(let id): arkhaiVerbatimNote("Saved review (Row \(id)) is missing and excluded from this brief.", font: .callout)
             case .none where !rows.isEmpty && rows.allSatisfy({ $0.reason != nil }):
-                note("All pasted quotes were excluded; only request terms enter this brief.")
-            case .none:
-                EmptyView()
+                arkhaiVerbatimNote("All pasted quotes were excluded; only request terms enter this brief.", font: .callout)
+            case .none: EmptyView()
             }
             if let brief = value.brief(rows) {
-                Text(verbatim: brief)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                note("Only matching terms enter the brief. Seller references stay here. Opens a fresh isolated Local Chat draft without altering existing drafts. Nothing is sent or authorized.")
+                Text(verbatim: brief).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                arkhaiVerbatimNote("Only matching terms enter the brief. Seller references stay here. Opens a fresh isolated Local Chat draft.", font: .callout)
                 TMFlowLayout(spacing: 8) {
                     Button("Draft in Local Chat") {
                         if let current = checkedBrief(brief) {
-                            openChat(current) {
-                                postNotice("Local Chat couldn’t open. Copy the brief instead.", tone: .blocked)
-                            }
+                            parent.openChat(current) { postNotice("Local Chat couldn’t open. Copy the brief instead.", tone: .blocked) }
                         }
-                    }
-                    .buttonStyle(.cloakProminent)
+                    }.buttonStyle(.cloakProminent)
                     Button {
                         guard let current = checkedBrief(brief) else { return }
                         Clipboard.copy(current)
                         briefCopiedAt = .now
                         AccessibilityNotification.Announcement("Copied").post()
                     } label: {
-                        Label(
-                            briefCopiedAt == nil ? "Copy brief" : "Copied",
-                            systemImage: briefCopiedAt == nil ? "doc.on.doc" : "checkmark"
-                        )
-                    }
-                    .buttonStyle(.cloakPush)
-                    if !chatAvailable {
-                        Button("Open Chat") { AppDelegate.current?.showChat() }
-                            .buttonStyle(.cloakPush)
-                    }
+                        Label(briefCopiedAt == nil ? "Copy brief" : "Copied", systemImage: briefCopiedAt == nil ? "doc.on.doc" : "checkmark")
+                    }.buttonStyle(.cloakPush)
+                    if !parent.chatAvailable { Button("Open Chat") { AppDelegate.current?.showChat() }.buttonStyle(.cloakPush) }
                 }
-                note("Paste any public quote lines back into Market for comparison.")
             } else {
-                note("Complete the request in Market before preparing a brief.")
+                arkhaiVerbatimNote("Complete the request in Market before preparing a brief.", font: .callout)
             }
-            Button("Open Market") { fields.tab.wrappedValue = .market }
-                .buttonStyle(.cloakPush)
+            Button("Open Market") { fields.tab.wrappedValue = .market }.buttonStyle(.cloakPush)
         }
     }
 
     private func checkedBrief(_ brief: String) -> String? {
-        guard key == ArkhaiView.scope(settings),
-              let current = draft,
-              let verified = current.verifiedBrief(displayed: brief, at: .now)
-        else {
+        guard key == ArkhaiView.scope(parent.settings), let current = draft,
+              let verified = current.verifiedBrief(displayed: brief, at: .now) else {
             clockEpoch &+= 1
             postNotice("Terms changed or expired. Review the updated brief.")
             return nil
         }
         return verified
-    }
-
-    private func note(_ message: String) -> some View {
-        Text(verbatim: message)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }

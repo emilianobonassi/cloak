@@ -55,7 +55,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
-        case .arkhai: "Escrowed software and task verification contracts with local review."
+        case .arkhai: "Alkahest GPU compute escrow, quote triage, hardware truth receipts, and 5 MCP tools."
         case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
         }
@@ -76,8 +76,8 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     var postureSupport: AppPostureSupport {
         switch self {
         case .overview, .bio: .localFirst
-        case .yukon, .imd: .torSupported
-        case .darkbloom, .antseed, .taskmarket, .poidh, .arkhai: .privateCloudOnly
+        case .yukon, .imd, .arkhai: .torSupported
+        case .darkbloom, .antseed, .taskmarket, .poidh: .privateCloudOnly
         }
     }
     var mcpToolCount: Int {
@@ -85,6 +85,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .taskmarket: 19
         case .bio: 12
         case .imd: 6
+        case .arkhai: 5
         default: 0
         }
     }
@@ -106,7 +107,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
         case .poidh: ["poidh", "bounty", "bounties", "proof"]
         case .imd: ["imd", "swarm", "workers", "jobs", "goals", "seats", "request"]
-        case .arkhai: ["arkhai", "scm", "escrow", "contracts"]
+        case .arkhai: ["arkhai", "scm", "escrow", "contracts", "gpu", "h200", "alkahest", "mcp"]
         case .bio: ["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]
         case .yukon: ["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]
         }

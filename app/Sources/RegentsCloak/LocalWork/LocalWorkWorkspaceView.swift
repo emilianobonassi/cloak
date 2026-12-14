@@ -187,7 +187,17 @@ struct LocalWorkWorkspaceView: View {
                 openDraft(draft, from: LocalWorkTab.imd.rawValue, tab: .imd)
             }
         case .arkhai:
-            ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in
+            ArkhaiView(
+                settings: settings,
+                chatAvailable: chatAvailable,
+                isVisible: isVisible,
+                supervisor: supervisor,
+                darkbloomRunning: darkbloomRunning,
+                antseedRunning: antseedRunning,
+                onExternalURL: { confirmExternalURL = $0 },
+                onNavigateSphere: { selection.navigate(to: $0, returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.arkhai.rawValue, label: LocalWorkTab.arkhai.rawValue)) },
+                onOpenWorkTab: { selection.localWorkTab = $0 }
+            ) { brief, onFailure in
                 openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
             }
         case .bio:

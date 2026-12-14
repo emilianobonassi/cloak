@@ -144,4 +144,91 @@ struct ArkhaiTests {
         #expect(!brief.contains("<script>"))
         #expect(brief.contains("9,999 h"))
     }
+
+    @Test("Finding #17: upcomingExpiries schedules all staggered future quote expiries in ascending order")
+    func staggeredUpcomingExpiriesTransitionAllQuotes() throws {
+        let iso = ISO8601DateFormatter()
+        let t0 = iso.date(from: "2026-12-13T12:00:00Z")!
+        let t1 = iso.date(from: "2026-12-13T12:01:00Z")!
+        let t2 = iso.date(from: "2026-12-13T12:05:00Z")!
+        let t3 = iso.date(from: "2026-12-13T12:12:00Z")!
+
+        let staggered = [
+            "Alpha | H200 | 2 | 4 | USD | 6.00 | 6.00 | 2026-12-13T12:12Z",
+            "Beta | H200 | 2 | 4 | USD | 5.00 | 0 | 2026-12-13T12:01Z",
+            "Gamma | H200 | 2 | 4 | USD | 5.50 | 2.00 | 2026-12-13T12:05Z",
+        ].joined(separator: "\n")
+        let draft = ArkhaiDraft(gpu: .H200, count: "2", hours: "4", ceiling: "40.00", quotes: staggered)
+
+        // All 3 future expiry instants are scheduled (not just the earliest).
+        #expect(draft.upcomingExpiries(after: t0) == [t1, t2, t3])
+        #expect(draft.nextExpiry(after: t0) == t1)
+
+        // Check enriched quote breakdown metrics (base, fees, fee share %, per-GPU-hr).
+        let atT0 = draft.compare(at: t0)
+        #expect(atT0.allSatisfy { $0.reason == nil })
+        let alpha = try #require(atT0.first { $0.reference == "Alpha" })
+        #expect(alpha.total == 3000)
+        #expect(alpha.baseCents == 2400)
+        #expect(alpha.feeCents == 600)
+        #expect(alpha.feeSharePercent == 20)
+        #expect(alpha.effectiveHourlyPerGpuCents == 375)
+
+        // Tick 1: Beta expires at 12:01Z; Gamma and Alpha remain scheduled.
+        #expect(draft.upcomingExpiries(after: t1) == [t2, t3])
+        #expect(draft.compare(at: t1).filter { $0.reason == nil }.count == 2)
+
+        // Tick 2: Gamma expires at 12:05Z; Alpha remains scheduled.
+        #expect(draft.upcomingExpiries(after: t2) == [t3])
+        #expect(draft.compare(at: t2).filter { $0.reason == nil }.count == 1)
+
+        // Tick 3: Alpha expires at 12:12Z; zero upcoming ticks remain.
+        #expect(draft.upcomingExpiries(after: t3).isEmpty)
+        #expect(draft.compare(at: t3).allSatisfy { $0.reason?.hasPrefix("Expired") == true })
+    }
+
+    @Test func exactCentsRejectsNonFiniteAndOverflowInputs() {
+        #expect(ArkhaiDraft.cents("500.00") == 50_000)
+        #expect(ArkhaiDraft.cents("0", allowZero: true) == 0)
+        #expect(ArkhaiDraft.cents("0", allowZero: false) == nil)
+        for bad in ["nan", "NaN", "inf", "-inf", "1e30", "-5.00", "999999999.99", "12.345", ""] {
+            #expect(ArkhaiDraft.cents(bad) == nil)
+            #expect(ArkhaiDraft.cents(bad, allowZero: true) == nil)
+        }
+    }
+
+    @Test("Break-UI hardening: pluralization, bounded expiry countdown, cleanDisplay, and capped sample hardware probe")
+    func breakUIFormattingAndSafetyHelpers() {
+        #expect(ArkhaiDraft.plural(0, singular: "agent proposal") == "0 agent proposals")
+        #expect(ArkhaiDraft.plural(1, singular: "agent proposal") == "1 agent proposal")
+        #expect(ArkhaiDraft.plural(1_284, singular: "agent proposal") == "1,284 agent proposals")
+
+        #expect(ArkhaiDraft.cleanDisplay(nil) == nil)
+        #expect(ArkhaiDraft.cleanDisplay("   \n\t ") == nil)
+        #expect(ArkhaiDraft.cleanDisplay("  gpu-west-1 ") == "gpu-west-1")
+
+        let now = Self.now
+        let expired = ArkhaiDraft.formatExpiryCountdown(until: now.addingTimeInterval(-10), now: now)
+        #expect(expired.text == "Expired" && expired.isExpired)
+
+        let urgent = ArkhaiDraft.formatExpiryCountdown(until: now.addingTimeInterval(600), now: now)
+        #expect(urgent.text == "Expires in 10m" && urgent.isUrgent && !urgent.isExpired)
+
+        let hours = ArkhaiDraft.formatExpiryCountdown(until: now.addingTimeInterval(5 * 3600 + 15 * 60), now: now)
+        #expect(hours.text == "Expires in 5h 15m" && !hours.isUrgent)
+
+        let days = ArkhaiDraft.formatExpiryCountdown(until: now.addingTimeInterval(10 * 86_400), now: now)
+        #expect(days.text == "Expires in 10d")
+
+        let farFuture = ArkhaiDraft.formatExpiryCountdown(until: Date.distantFuture, now: now)
+        #expect(farFuture.text.hasPrefix("Expires ") && !farFuture.isExpired)
+
+        let small = ArkhaiDraft.sampleHardwareProbe(gpu: "H200", count: 4)
+        #expect(!small.truncated)
+        #expect(small.text.split(whereSeparator: \.isNewline).count == 4)
+
+        let huge = ArkhaiDraft.sampleHardwareProbe(gpu: "H200", count: 999)
+        #expect(huge.truncated)
+        #expect(huge.text.split(whereSeparator: \.isNewline).count == 16)
+    }
 }
