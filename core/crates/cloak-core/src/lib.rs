@@ -63,6 +63,7 @@ pub mod model_matrix;
 pub mod models;
 pub mod neural_pii;
 pub mod notebooks;
+pub mod observation_receipt;
 pub mod opengradient;
 pub mod orbio;
 pub mod pearl;
@@ -362,6 +363,12 @@ pub use models::{
 pub use neural_pii::{
     DEVELOPER_ALLOW_LIST, NeuralDetectionError, NeuralPiiManager, NeuralPiiStatus,
     NeuralPiiStatusSnapshot, NeuralSpan, NeuralSpanDetector, TRACKED_LABELS, alias_kind,
+};
+pub use observation_receipt::{
+    AttributionCohortPolicy, BoundedUsageRecord, DEFAULT_COVERAGE_CAVEAT,
+    DEFAULT_RETENTION_CAVEAT, DEFAULT_SCRUBBING_LIMITATION_NOTE, HardwareProbeEvidence,
+    OBSERVATION_RECEIPT_SCHEMA_VERSION, ObservationReceiptV2, RecordingCoverage,
+    SanitizedMediaExportReport, ScrubbingObservation, UsageProvenance, VerifiedExecutionEvidence,
 };
 pub use orbio::{
     AMBIGUOUS_CHARGE_NOTICE, DEFAULT_ORBIO_CLIENT_ID, DEFAULT_ORBIO_SCOPES,

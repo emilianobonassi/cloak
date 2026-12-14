@@ -156,7 +156,7 @@
       "verificationEvidence": [
         "core/crates/cloak-core/src/observation_receipt.rs"
       ],
-      "statusTier": "implemented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Explicitly separates requestedModel, providerReportedModel, verifiedExecutionEvidence (+ scope), usage provenance, scrubbing limitations, and recordingCoverage; never claims proof of upstream non-retention or zero disclosure."
     },
     {

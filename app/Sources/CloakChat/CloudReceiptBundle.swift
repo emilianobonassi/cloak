@@ -59,6 +59,54 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
         }
     }
 
+    public enum UsageProvenance: String, Codable, Equatable, Sendable {
+        case measured, providerReported, estimated
+    }
+
+    public struct ObservationBounds: Codable, Equatable, Sendable {
+        public let requestedModel: String
+        public let providerReportedModel: String?
+        public let verifiedExecutionScope: String?
+        public let usageProvenance: UsageProvenance
+        public let scrubbingDetectorVersion: String
+        public let scrubbingLimitationsNote: String
+        public let observedInterfaces: [String]
+        public let confinedExecution: Bool
+        public let coverageCaveat: String
+        public let retentionCaveat: String
+
+        public static let defaultScrubbingLimitations =
+            "No detected secret does not establish absence of disclosure or novel secret formats."
+        public static let defaultCoverageCaveat =
+            "Covers only interfaces and requests routed through Cloak; unconfined OS processes are outside observation scope."
+        public static let defaultRetentionCaveat =
+            "Client trace_capture=off settings and provider ZDR flags do not cryptographically prove upstream non-retention."
+
+        public init(
+            requestedModel: String,
+            providerReportedModel: String? = nil,
+            verifiedExecutionScope: String? = nil,
+            usageProvenance: UsageProvenance = .providerReported,
+            scrubbingDetectorVersion: String = "privacy-shield-v2",
+            scrubbingLimitationsNote: String = Self.defaultScrubbingLimitations,
+            observedInterfaces: [String] = ["cloak-chat"],
+            confinedExecution: Bool = false,
+            coverageCaveat: String = Self.defaultCoverageCaveat,
+            retentionCaveat: String = Self.defaultRetentionCaveat
+        ) {
+            self.requestedModel = requestedModel
+            self.providerReportedModel = providerReportedModel
+            self.verifiedExecutionScope = verifiedExecutionScope
+            self.usageProvenance = usageProvenance
+            self.scrubbingDetectorVersion = scrubbingDetectorVersion
+            self.scrubbingLimitationsNote = scrubbingLimitationsNote
+            self.observedInterfaces = observedInterfaces
+            self.confinedExecution = confinedExecution
+            self.coverageCaveat = coverageCaveat
+            self.retentionCaveat = retentionCaveat
+        }
+    }
+
     public struct Entry: Codable, Equatable, Identifiable, Sendable {
         public var id: UUID { receiptID }
         public let receiptID: UUID; public let sentAt: Date
@@ -67,6 +115,7 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
         public let outgoingTextSHA256: String; public let priorTurnCount: Int
         public let spendingMethod, spendingDetail: String; public let degradedNotice: String?
         public let nearSignature: SignatureSummary?; public let phala: PhalaSummary?; public let usage: CloudUsageReceipt?
+        public let observationBounds: ObservationBounds?
 
         public init(from receipt: SentCloudReceipt) {
             receiptID = receipt.turnID; sentAt = receipt.sentAt; providerName = receipt.providerName
@@ -81,6 +130,24 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
             nearSignature = receipt.nearSignature.map(SignatureSummary.init(from:))
             phala = receipt.phala.map(PhalaSummary.init(from:))
             usage = receipt.usage
+            let execScope: String? = if receipt.nearSignature?.isVerified == true {
+                "Verified NEAR response signature (see provider attestation scope)."
+            } else if receipt.phala != nil {
+                "Verified Phala gateway hardware attestation and receipt; downstream serving hosts are vouched by the gateway."
+            } else {
+                nil
+            }
+            let prov: UsageProvenance = switch receipt.usage?.costSource {
+            case .reported: .providerReported
+            case .estimated: .estimated
+            case .unknown, nil: .estimated
+            }
+            observationBounds = ObservationBounds(
+                requestedModel: receipt.modelName,
+                providerReportedModel: nil,
+                verifiedExecutionScope: execScope,
+                usageProvenance: prov
+            )
         }
     }
 
@@ -90,7 +157,7 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
 
     public init(exportedAt: Date = .now, build: BuildPosture, teeAttestation: AttestationSummary? = nil, entries: [Entry]) {
         self.schemaVersion = 1; self.exportedAt = exportedAt
-        self.redactionPolicy = "Redacted audit metadata only: raw PII originals, secrets, and plaintext prompts are omitted."
+        self.redactionPolicy = "Redacted observation audit metadata only: raw PII originals, secrets, and plaintext prompts are omitted. Signed receipts prove record integrity, not upstream non-retention or absence of disclosure."
         self.build = build; self.teeAttestation = teeAttestation
         self.entries = entries.sorted { $0.sentAt > $1.sentAt }
         self.bundleSHA256 = CloudReceiptBundleExporter.computeDigest(schemaVersion: 1, exportedAt: exportedAt, build: build, teeAttestation: teeAttestation, entries: self.entries)
@@ -142,7 +209,7 @@ public enum CloudReceiptBundleExporter {
     public static func decodeAndVerify(data: Data) throws -> VerificationResult {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         let bundle = try dec.decode(CloudReceiptBundle.self, from: data)
-        return VerificationResult(bundle: bundle, digestMatches: bundle.hasValidIntegrityDigest, unsupportedSchemaVersion: bundle.schemaVersion != 1)
+        return VerificationResult(bundle: bundle, digestMatches: bundle.hasValidIntegrityDigest, unsupportedSchemaVersion: !(1...2).contains(bundle.schemaVersion))
     }
 
     public static func verifyFile(at url: URL) throws -> VerificationResult { try decodeAndVerify(data: Data(contentsOf: url)) }
@@ -155,7 +222,9 @@ public enum CloudReceiptBundleExporter {
             let teeAttestation: CloudReceiptBundle.AttestationSummary?; let entries: [CloudReceiptBundle.Entry]
         }
         let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; enc.dateEncodingStrategy = .iso8601
-        let bytes = (try? enc.encode(CanonicalPayload(schemaVersion: schemaVersion, exportedAt: exportedAt, build: build, teeAttestation: teeAttestation, entries: entries))) ?? Data()
+        guard let bytes = try? enc.encode(CanonicalPayload(schemaVersion: schemaVersion, exportedAt: exportedAt, build: build, teeAttestation: teeAttestation, entries: entries)) else {
+            preconditionFailure("CloudReceiptBundle canonical JSON encoding failed; refusing to hash empty Data")
+        }
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 }
