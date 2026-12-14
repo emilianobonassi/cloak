@@ -93,6 +93,8 @@ pub mod siwa_identity;
 pub mod spend_guard;
 #[cfg(feature = "dev-private-funds")]
 pub mod starfish;
+#[cfg(feature = "dev-private-funds")]
+pub mod starfish_live;
 pub mod state;
 pub mod storage;
 pub mod surplus;

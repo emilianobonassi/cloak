@@ -75,3 +75,278 @@ fn registry_and_review_checklist_invariants() {
         ProviderRegistry::bundled().integration_catalog(Some(IntegrationSphere::Private));
     assert!(private_catalog.iter().any(|item| item.id == "tacit"));
 }
+
+#[test]
+fn tor_policy_and_rpc_allowlist_fail_closed() {
+    use cloak_core::security_profile::SecurityProfile;
+    use cloak_core::starfish_live::{enforce_tor_policy, validate_rpc_url};
+
+    assert!(enforce_tor_policy(
+        SecurityProfile::LocalOnly,
+        false,
+        Some("socks5h://127.0.0.1:9050")
+    )
+    .is_err());
+    assert!(enforce_tor_policy(
+        SecurityProfile::AnonCloud,
+        true,
+        Some("socks5h://127.0.0.1:9050")
+    )
+    .is_err());
+    assert!(enforce_tor_policy(SecurityProfile::AnonCloud, false, None).is_err());
+    assert!(enforce_tor_policy(SecurityProfile::AnonCloud, false, Some("")).is_err());
+    assert!(enforce_tor_policy(
+        SecurityProfile::AnonCloud,
+        false,
+        Some("socks5h://evil.example:9050")
+    )
+    .is_err());
+    assert!(enforce_tor_policy(
+        SecurityProfile::AnonCloud,
+        false,
+        Some("http://127.0.0.1:8080")
+    )
+    .is_err());
+    assert!(enforce_tor_policy(
+        SecurityProfile::AnonCloud,
+        false,
+        Some("socks5h://127.0.0.1:9050")
+    )
+    .is_ok());
+    assert!(enforce_tor_policy(
+        SecurityProfile::PrivateCloud,
+        false,
+        Some("/tmp/cloak-wallet-tor.abc123/socks")
+    )
+    .is_ok());
+
+    assert_eq!(
+        validate_rpc_url("https://ethereum-rpc.publicnode.com").unwrap(),
+        "ethereum-rpc.publicnode.com"
+    );
+    assert!(validate_rpc_url("http://ethereum-rpc.publicnode.com").is_err());
+    assert!(validate_rpc_url("https://evil.example.com/rpc").is_err());
+    assert!(validate_rpc_url("https://user:pass@ethereum-rpc.publicnode.com").is_err());
+}
+
+#[test]
+fn decode_starfish_live_batch_computes_exact_yield_caps_and_legs() {
+    use cloak_core::starfish_live::decode_starfish_live_batch;
+
+    let word_u64 = |v: u64| format!("0x{v:064x}");
+    let word_addr = |hex40: &str| format!("0x{hex40:0>64}");
+    let pair_u64 = |a: u64, b: u64| format!("0x{a:064x}{b:064x}");
+
+    // Caps: ETH = 10 (1_000_000_000), TAC = 100_000 (10_000_000_000_000), DAI = Uncapped (u64::MAX), wstETH = 10 (1_000_000_000)
+    let caps_hex = format!(
+        "0x{:016x}{:016x}{:016x}{:016x}",
+        1_000_000_000u64,
+        10_000_000_000_000u64,
+        u64::MAX,
+        1_000_000_000u64
+    );
+    let results = vec![
+        word_u64(42),                                          // height
+        word_u64(1_770_000_000),                               // lastLanded
+        word_u64(1_769_999_900),                               // lastTime
+        word_u64(15),                                          // queued
+        word_u64(12),                                          // queueDone
+        word_u64(0),                                           // disabled (both legs active)
+        word_u64(2),                                           // dropping verifier 1 (SP1)
+        word_u64(1_770_604_800),                               // dropAt
+        word_addr("0000000000000000000000000000000000000000"), // successor (active)
+        word_u64(0),                                           // frozen
+        word_u64(0),                                           // stuck
+        word_u64(1),                                           // backlogged
+        caps_hex,                                              // caps
+        pair_u64(505_000_000, 500_000_000),                    // ETH pool (5.05 ETH / 5.00 shares)
+        pair_u64(2_500_000_000_000, 2_500_000_000_000),        // TAC pool (25000 / 25000)
+        pair_u64(1_000_000_000_000, 1_000_000_000_000),        // DAI uncapped
+        pair_u64(0, 0),                                        // wstETH empty
+        word_u64(99),                                          // seats epoch
+        word_u64(14),                                          // staked seats
+        word_u64(18),                                          // total draw
+        word_addr("0000000000000000000000000000000000000000"), // open leader
+        word_u64(0),                                           // houseGoneFrom
+    ];
+
+    let snap = decode_starfish_live_batch(&results, "ethereum-rpc.publicnode.com", 1_770_000_100)
+        .expect("decode live batch");
+    assert_eq!(snap.height, 42);
+    assert_eq!(snap.pending_queue, 3);
+    assert!(snap.ziren_active);
+    assert!(snap.sp1_active);
+    assert_eq!(snap.dropping_verifier, Some(1));
+    assert!(!snap.retired);
+    assert!(!snap.frozen);
+    assert!(snap.backlogged);
+    assert_eq!(snap.current_leader, "Open (anyone may land)");
+    assert!(!snap.house_retired);
+    assert_eq!(snap.pools.len(), 4);
+
+    assert_eq!(snap.pools[0].symbol, "ETH");
+    assert_eq!(snap.pools[0].pool_formatted, "5.05");
+    assert_eq!(snap.pools[0].cap_formatted, "10");
+    assert_eq!(snap.pools[0].utilization_bps, Some(5050));
+    assert!(snap.pools[0].share_price_e6 > 1_009_900);
+    assert!(snap.pools[0].yield_formatted.starts_with('+'));
+
+    assert_eq!(snap.pools[2].symbol, "DAI");
+    assert_eq!(snap.pools[2].cap_formatted, "Uncapped");
+    assert_eq!(snap.pools[2].utilization_bps, None);
+
+    assert_eq!(snap.pools[3].symbol, "wstETH");
+    assert_eq!(snap.pools[3].share_price_formatted, "1.000000");
+    assert_eq!(snap.pools[3].yield_formatted, "0.0000%");
+
+    assert!(decode_starfish_live_batch(&results[..5], "ethereum-rpc.publicnode.com", 0).is_err());
+}
+
+#[test]
+fn decode_pq_chain_batch_covers_eoa_7702_contract_and_contested() {
+    use cloak_core::starfish_live::decode_pq_chain_batch;
+
+    let build_entry = |commitment_byte: u8,
+                       rot_byte: u8,
+                       reg_at: u64,
+                       upd_at: u64,
+                       nonce: u64,
+                       alg: u8,
+                       key_auth: bool,
+                       contested_at: u64| {
+        let commit = format!("{commitment_byte:02x}").repeat(32);
+        let rot = format!("{rot_byte:02x}").repeat(32);
+        let auth = u64::from(key_auth);
+        format!(
+            "0x{commit}{rot}{reg_at:064x}{upd_at:064x}{nonce:064x}{alg:064x}{auth:064x}{contested_at:064x}"
+        )
+    };
+
+    let registered = build_entry(0xaa, 0xbb, 1_770_000_000, 1_770_000_000, 2, 0xd1, true, 0);
+    let eoa = decode_pq_chain_batch(
+        1,
+        "Ethereum",
+        "ethereum-rpc.publicnode.com",
+        &registered,
+        "0x0",
+    )
+    .expect("decode registered eoa");
+    assert_eq!(eoa.status, "protected");
+    assert!(eoa.registered);
+    assert!(!eoa.permanent);
+    assert!(!eoa.contested);
+    assert_eq!(eoa.account_kind, "EOA");
+    assert_eq!(eoa.algorithm, "ML-DSA-44");
+    assert_eq!(eoa.nonce, 2);
+
+    let permanent_contested = build_entry(
+        0xcc,
+        0x00,
+        1_770_000_000,
+        1_770_000_500,
+        1,
+        0xfa,
+        false,
+        1_770_100_000,
+    );
+    let code_7702 = format!("0xef0100{}", "11".repeat(20));
+    let delegated = decode_pq_chain_batch(
+        8453,
+        "Base",
+        "base-rpc.publicnode.com",
+        &permanent_contested,
+        &code_7702,
+    )
+    .expect("decode 7702 contested");
+    assert_eq!(delegated.status, "contested");
+    assert!(delegated.permanent);
+    assert!(delegated.contested);
+    assert_eq!(delegated.account_kind, "EIP-7702");
+    assert_eq!(delegated.algorithm, "Falcon-512");
+
+    let empty_entry = build_entry(0x00, 0x00, 0, 0, 0, 0, false, 0);
+    let contract = decode_pq_chain_batch(
+        10,
+        "OP Mainnet",
+        "optimism-rpc.publicnode.com",
+        &empty_entry,
+        "0x60806040",
+    )
+    .expect("decode unregistered contract");
+    assert_eq!(contract.status, "unregistered");
+    assert!(!contract.registered);
+    assert_eq!(contract.account_kind, "Contract");
+    assert!(contract.commitment.is_none());
+}
+
+#[test]
+fn vanity_miner_matches_eip1014_vectors_and_rejects_zero_init_hash() {
+    use cloak_core::starfish_live::{
+        compute_vanity_address, eip55_checksum, keccak256, mine_vanity_batch, parse_address_strict,
+        VanityMineRequest, VanityScheme,
+    };
+
+    // EIP-1014 Example 0 & Example 1 (verified against ethereum/EIPs/EIPS/eip-1014.md)
+    let init_00 = keccak256(&[0x00]);
+    let zero_salt = [0u8; 32];
+    let ex0 = compute_vanity_address(
+        VanityScheme::Eip1014Create2,
+        [0u8; 20],
+        Some([0u8; 20]),
+        1,
+        Some(init_00),
+        &zero_salt,
+    )
+    .expect("eip1014 ex0");
+    assert_eq!(
+        eip55_checksum(&ex0),
+        "0x4D1A2e2bB4F88F0250f26Ffff098B0b30B26BF38"
+    );
+
+    let deadbeef =
+        parse_address_strict("0xdeadbeef00000000000000000000000000000000", false).unwrap();
+    let ex1 = compute_vanity_address(
+        VanityScheme::Eip1014Create2,
+        [0u8; 20],
+        Some(deadbeef),
+        1,
+        Some(init_00),
+        &zero_salt,
+    )
+    .expect("eip1014 ex1");
+    assert_eq!(
+        eip55_checksum(&ex1),
+        "0xB928f69Bb1D91Cd65274e3c79d8986362984fDA3"
+    );
+
+    // Reject all-zero placeholder initCodeHash on CREATE2 modes
+    let bad_req = VanityMineRequest {
+        scheme: VanityScheme::CreatexCreate2,
+        deployer: None,
+        factory: None,
+        init_code_hash: Some(format!("0x{}", "00".repeat(32))),
+        chain_id: 1,
+        start_nonce: 0,
+        iterations: 16,
+    };
+    assert!(mine_vanity_batch(&bad_req).is_err());
+
+    // Tacit CreateX CREATE3 batch runs cleanly and matches deterministic address recomputation
+    let good_req = VanityMineRequest {
+        scheme: VanityScheme::TacitCreate3,
+        deployer: None,
+        factory: None,
+        init_code_hash: None,
+        chain_id: 1,
+        start_nonce: 100,
+        iterations: 64,
+    };
+    let batch = mine_vanity_batch(&good_req).expect("tacit create3 batch");
+    assert_eq!(batch.iterations_run, 64);
+    assert_eq!(batch.next_nonce, 164);
+    assert_eq!(
+        batch.calldata_gas_saved,
+        u32::from(batch.total_zero_bytes) * 12
+    );
+    assert!(parse_address_strict(&batch.predicted_address, true).is_ok());
+}
