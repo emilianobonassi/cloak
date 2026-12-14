@@ -339,7 +339,7 @@ test("Windows/Linux clear-sign approval gate enforces mainnet opt-in, mutation g
 test("Tier A-6 & Tier B-1: PROD builds hide unsweepable ERC-5564 stealth URI and dev-gated Allowances dead-end", () => {
   const repoRoot = resolve(import.meta.dirname, "../..");
   const winView = readFileSync(resolve(repoRoot, "windows/src/views/ShieldedWalletView.tsx"), "utf8");
-  assert.match(winView, /Promise\.resolve\(\)\.then\(\(\)\s*=>\s*\(import\.meta\.env\.DEV\s*\?\s*shieldedWalletIpc\.stealthAddress\(\)\s*:\s*null\)\)/);
+  assert.match(winView, /const stealthPromise:\s*Promise<StealthAddressInfoDto \| null>\s*=\s*import\.meta\.env\.DEV\s*\?\s*shieldedWalletIpc\.stealthAddress\(\)\s*:\s*Promise\.resolve\(null\)/);
   assert.match(winView, /import\.meta\.env\.DEV\s*&&\s*stealth\?\.stealthMetaAddressUri\s*\?\s*\["Stealth address"/);
 
   const macShielded = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWalletView.swift"), "utf8");
