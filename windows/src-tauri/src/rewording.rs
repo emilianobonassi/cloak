@@ -24,12 +24,24 @@ impl Default for Rewording {
 }
 impl Rewording {
     pub fn with_governor(governor: Arc<MemoryGovernor>) -> Self { Self { governor: Some(governor), ..Self::default() } }
-    pub fn stop(&self) { let _ = self.stop_confirmed(); }
+    pub fn stop(&self) {
+        let _ = self.stop_confirmed();
+    }
     pub fn stop_confirmed(&self) -> bool {
-        self.stop_tx.send_modify(|n| *n = n.wrapping_add(1));
-        let stopped = stop_worker(&self.worker);
-        if stopped && let Some(gov) = &self.governor { gov.clear_heavy(Some(HeavyModelKind::Rewriter)); }
+        let stopped = self.stop_worker_only();
+        if stopped
+            && let Some(gov) = &self.governor
+        {
+            gov.clear_heavy(Some(HeavyModelKind::Rewriter));
+        }
         stopped
+    }
+    /// Stops the rewording worker process without erasing `MemoryGovernor` slots
+    /// (used by `apply_eviction_plan` after `reclaim_to_fit` already evicted the specific
+    /// idle `Rewriter` model slot, so a newly admitted `Rewriter` lease stays tracked).
+    pub fn stop_worker_only(&self) -> bool {
+        self.stop_tx.send_modify(|n| *n = n.wrapping_add(1));
+        stop_worker(&self.worker)
     }
     pub fn close(&self) { self.closed.store(true, Ordering::SeqCst); self.stop(); }
     async fn stop_unfinished_start(&self) {

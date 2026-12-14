@@ -546,14 +546,28 @@ impl CloakRuntime {
         for m in evict_models {
             match m.kind {
                 cloak_core::HeavyModelKind::LocalChat => {
-                    let st = self.managed_llama.stop();
-                    if !st.running {
-                        self.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
-                        let _ = self.point_local_upstream();
-                    } else { unconfirmed_heavy.push(m.clone()); }
+                    // `reclaim_to_fit` already removed the evicted `(LocalChat, model_id)` slot.
+                    // Stop only a running process matching the evicted model without calling
+                    // `clear_heavy(Some(LocalChat))`, preserving any newly admitted model slot.
+                    let status = self.managed_llama.status();
+                    let running_matches = status.running
+                        && (m.model_id.is_empty()
+                            || status.model_id.as_deref() == Some(m.model_id.as_str()));
+                    if running_matches {
+                        let st = self.managed_llama.stop();
+                        if !st.running {
+                            let _ = self.point_local_upstream();
+                        } else {
+                            unconfirmed_heavy.push(m.clone());
+                        }
+                    }
                 }
                 cloak_core::HeavyModelKind::Rewriter => {
-                    if !self.rewording.stop_confirmed() { unconfirmed_heavy.push(m.clone()); }
+                    // Stop only the process without clearing governor slots (the evicted
+                    // model was already removed by `reclaim_to_fit`).
+                    if !self.rewording.stop_worker_only() {
+                        unconfirmed_heavy.push(m.clone());
+                    }
                 }
             }
         }
@@ -4089,8 +4103,11 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
         LeaseOutcome::Denied { reason } | LeaseOutcome::Unavailable(reason) => return Err(AppError::Model(reason)),
     };
     let clear_if_unstarted = || {
-        if !runtime.managed_llama.status().running {
-            runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+        let st = runtime.managed_llama.status();
+        if !st.running || st.model_id.as_deref() != Some(resolved_id.as_str()) {
+            runtime
+                .memory_governor
+                .clear_heavy_model(cloak_core::HeavyModelKind::LocalChat, &resolved_id);
         }
     };
     if let Err(err) = runtime.apply_eviction_plan(&plan.evict_model_reservations, &plan.evict_auxiliary_reservations) {
@@ -4113,7 +4130,9 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
         }
     } else { None };
     let status = runtime.managed_llama.start(cfg).await.map_err(|e| {
-        runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+        runtime
+            .memory_governor
+            .clear_heavy_model(cloak_core::HeavyModelKind::LocalChat, &resolved_id);
         let _ = runtime.point_local_upstream();
         session_log::note("model", format!("could not start {display_name}: {e:?}"));
         AppError::Model(e.to_string())
@@ -4135,7 +4154,9 @@ async fn stop_managed_llama(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Man
     runtime.workspace_runs.invalidate();
     let rt = Arc::clone(&runtime);
     let status = tokio::task::spawn_blocking(move || rt.managed_llama.stop()).await?;
-    runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+    if !status.running {
+        runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+    }
     session_log::note("model", "stopped");
     runtime.point_local_upstream()?;
     Ok(runtime.managed_llama_status_dto(status))
@@ -5555,6 +5576,94 @@ mod tests {
             assert_eq!(rt.memory_governor.snapshot().active_heavy, Some(cloak_core::HeavyModelKind::Rewriter));
         }
         assert_eq!(rt.memory_governor.sweep_idle(Instant::now() + Duration::from_secs(600)).0, Some(cloak_core::HeavyModelKind::Rewriter));
+    }
+
+    #[test]
+    fn model_switch_eviction_preserves_new_model_governor_reservation() {
+        let (_tmp, rt) = test_rt("mem-switch");
+        rt.memory_governor.set_memory_budget(6_000_000_000, 0, 0, 0);
+
+        // Model A is loaded and becomes idle-resident.
+        {
+            let LeaseOutcome::Admitted(_guard_a, _) = HeavyLeaseGuard::try_acquire(
+                Arc::clone(&rt.memory_governor),
+                cloak_core::HeavyModelKind::LocalChat,
+                "modelA",
+                4_000_000_000,
+            ) else {
+                panic!("expected modelA admission");
+            };
+        }
+        assert_eq!(rt.memory_governor.snapshot().active_heavy_model_id.as_deref(), Some("modelA"));
+
+        // Switching to Model B evicts idle Model A; apply_eviction_plan MUST NOT erase Model B's slot.
+        {
+            let LeaseOutcome::Admitted(_guard_b, plan) = HeavyLeaseGuard::try_acquire(
+                Arc::clone(&rt.memory_governor),
+                cloak_core::HeavyModelKind::LocalChat,
+                "modelB",
+                4_000_000_000,
+            ) else {
+                panic!("expected modelB admission after evicting idle modelA");
+            };
+            assert!(
+                plan.evict_model_reservations
+                    .iter()
+                    .any(|m| m.kind == cloak_core::HeavyModelKind::LocalChat && m.model_id == "modelA"),
+                "expected modelA eviction reservation"
+            );
+            rt.apply_eviction_plan(&plan.evict_model_reservations, &plan.evict_auxiliary_reservations)
+                .expect("eviction plan should confirm cleanly");
+            let snap = rt.memory_governor.snapshot();
+            assert_eq!(snap.active_heavy, Some(cloak_core::HeavyModelKind::LocalChat));
+            assert_eq!(snap.active_heavy_model_id.as_deref(), Some("modelB"));
+            assert_eq!(snap.resident_heavy_slots.len(), 1);
+            assert_eq!(snap.resident_heavy_slots[0].model_id, "modelB");
+            assert_eq!(snap.resident_heavy_slots[0].in_flight, 1);
+            assert_eq!(snap.resident_heavy_slots[0].estimated_bytes, 4_000_000_000);
+        }
+        // After guard_b drops, modelB remains tracked as idle-resident until swept.
+        let post_drop = rt.memory_governor.snapshot();
+        assert_eq!(post_drop.resident_heavy_slots.len(), 1);
+        assert_eq!(post_drop.resident_heavy_slots[0].model_id, "modelB");
+        assert_eq!(post_drop.resident_heavy_slots[0].in_flight, 0);
+
+        // Same invariant when switching Rewriter models: apply_eviction_plan must preserve rewriterB.
+        {
+            let LeaseOutcome::Admitted(_rw_a, plan_a) = HeavyLeaseGuard::try_acquire(
+                Arc::clone(&rt.memory_governor),
+                cloak_core::HeavyModelKind::Rewriter,
+                "rewriterA",
+                3_000_000_000,
+            ) else {
+                panic!("expected rewriterA admission");
+            };
+            rt.apply_eviction_plan(&plan_a.evict_model_reservations, &plan_a.evict_auxiliary_reservations)
+                .expect("eviction of modelB for rewriterA should confirm");
+        }
+        {
+            let LeaseOutcome::Admitted(_rw_b, plan_b) = HeavyLeaseGuard::try_acquire(
+                Arc::clone(&rt.memory_governor),
+                cloak_core::HeavyModelKind::Rewriter,
+                "rewriterB",
+                4_000_000_000,
+            ) else {
+                panic!("expected rewriterB admission");
+            };
+            assert!(
+                plan_b
+                    .evict_model_reservations
+                    .iter()
+                    .any(|m| m.kind == cloak_core::HeavyModelKind::Rewriter && m.model_id == "rewriterA")
+            );
+            rt.apply_eviction_plan(&plan_b.evict_model_reservations, &plan_b.evict_auxiliary_reservations)
+                .expect("eviction of rewriterA should confirm");
+            let snap = rt.memory_governor.snapshot();
+            assert_eq!(snap.active_heavy, Some(cloak_core::HeavyModelKind::Rewriter));
+            assert_eq!(snap.active_heavy_model_id.as_deref(), Some("rewriterB"));
+            assert_eq!(snap.resident_heavy_slots.len(), 1);
+            assert_eq!(snap.resident_heavy_slots[0].in_flight, 1);
+        }
     }
 
     #[test]

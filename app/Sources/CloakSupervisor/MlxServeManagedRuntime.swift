@@ -248,6 +248,16 @@ public actor MlxServeManagedRuntime {
         active != nil || pendingStart != nil
     }
 
+    /// Model ID of the currently running (already launched) process, excluding any in-flight start.
+    public var activeModelID: String? {
+        active?.modelID
+    }
+
+    /// Model ID of an in-flight `pendingStart`, if any.
+    public var pendingModelID: String? {
+        pendingStart?.modelID
+    }
+
     public var runningBaseURL: URL? {
         guard let active, active.process.isRunning else { return nil }
         return active.baseURL
@@ -797,11 +807,11 @@ public actor MlxServeManagedRuntime {
         await stopActiveProcess()
         try Task.checkCancellation()
 
+        var acquiredLeaseId: UInt64?
         if let governor {
             struct AcquireReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
             struct AbortReq: Encodable { let kind: String; let leaseId: UInt64 }
             struct RestoreReq: Encodable { let heavy: [EvictedModelReservation]; let auxiliaries: [EvictedAuxiliaryReservation] }
-            struct ReleaseReq: Encodable { let kind, modelId: String; let leaseId: UInt64? }
             struct AcquireRes: Decodable {
                 let leaseId: UInt64?
                 let blockedByInFlight: String?
@@ -849,6 +859,7 @@ public actor MlxServeManagedRuntime {
             guard let leaseId = plan.leaseId, leaseId > 0 else {
                 throw MlxServeManagedError.memoryGovernorUnavailable("Memory coordinator returned an invalid heavy lease token.")
             }
+            acquiredLeaseId = leaseId
             let postEvictions = AdmissionEvictionPlan(
                 evictModels: plan.evictModelReservations ?? [],
                 evictAuxiliaries: plan.evictAuxiliaryReservations ?? [],
@@ -857,7 +868,8 @@ public actor MlxServeManagedRuntime {
             if !postEvictions.isEmpty {
                 let confirmed = try await executeOrRollback(postEvictions)
                 if !confirmed {
-                    let _: [String: Bool]? = try? governor.call("release_heavy", params: ReleaseReq(kind: "localChat", modelId: modelID, leaseId: leaseId))
+                    releaseGovernorOnEarlyFailure(modelID: modelID, leaseId: leaseId)
+                    acquiredLeaseId = nil
                     try Task.checkCancellation()
                     throw MlxServeManagedError.memoryGovernorBusy("Required memory eviction could not be confirmed before loading \(modelID).")
                 }
@@ -877,7 +889,7 @@ public actor MlxServeManagedRuntime {
             if !launched {
                 if tmpDirCreated { try? FileManager.default.removeItem(at: tmpDir) }
                 notifyState(nil)
-                releaseGovernorOnEarlyFailure(modelID: modelID)
+                releaseGovernorOnEarlyFailure(modelID: modelID, leaseId: acquiredLeaseId)
             }
         }
         do {
@@ -1095,8 +1107,17 @@ public actor MlxServeManagedRuntime {
         let _: [String: Bool]? = try? governor.call(op, params: GovReq(modelId: modelID, phase: phase))
     }
 
-    private func releaseGovernorOnEarlyFailure(modelID: String) {
-        callGovernor("release_heavy", modelID: modelID)
+    private func releaseGovernorOnEarlyFailure(modelID: String, leaseId: UInt64?) {
+        guard let governor else { return }
+        struct ReleaseReq: Encodable {
+            let kind = "localChat"
+            let modelId: String
+            let leaseId: UInt64?
+        }
+        let _: [String: Bool]? = try? governor.call(
+            "release_heavy",
+            params: ReleaseReq(modelId: modelID, leaseId: leaseId)
+        )
     }
 
     private func advanceGovernorCancel(modelID: String, phase: String, begin: Bool) {
