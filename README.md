@@ -41,7 +41,7 @@ brew install --cask regents-ai/tap/regents-cloak
 
 **Disk image for 919.** Get `Regents-Cloak-0.10.10-919.dmg` from the [Mac release](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919). If you use the [Cloak download page](https://regents.sh/cloak/download/mac), confirm the build before installing. Compare the image’s SHA-256 with the [build 919 checksums](https://github.com/regents-ai/cloak/releases/download/0.10.10-919/SHA256SUMS.txt). Quit Cloak, drag **Cloak** into `/Applications`, then open it.
 
-**Offline installation.** **Local only** and **Anon only** pause in-app update checks. To keep your connection profile, transfer the disk image and checksum from a connected Mac and verify the image before opening it. **Strict Offline Session** in Local Models is a separate control and does not pause app updates.
+**Offline installation.** **Local only** and **Anon only** pause in-app update checks. To keep your connection profile, transfer the disk image and checksum from a connected Mac and verify the image before opening it. **Strict Offline Session** behavior is release-specific: `0.10.x` Stable kept it separate from Sparkle checks in **All modes**, whereas `0.11.0` Beta (`app/Sources/RegentsCloak/Updates.swift`) explicitly pauses clearnet update checks while Strict Offline Session is enforced (see `reference/capability-manifest.v1.json`).
 
 **Five SHA-256-pinned on-demand runtime packs** (4 core + Apple-notarized **Zcash Testnet Beta**) download only when needed — with full clickable GitHub source URLs shown inline — and are verified against Cloak's Apple-notarized `manifest.json` (with automatic stale-pin `"Update required"` detection in Settings):
 

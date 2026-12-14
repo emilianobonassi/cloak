@@ -329,7 +329,7 @@ now. Choosing and paying them is Sean's.
 
 **Beta (`878/919 → 985`).** Build 878 and later use separate Stable and Beta Sparkle feeds. In **All modes**, open **Settings → General**, select **Update Channel → Beta**, and choose **Check Now**. Build 919 updates to **0.11.0 Beta (985)** over a 15 MB binary delta; build 878 updates on the Beta feed or via the full [0.11.0 (985) disk image](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985).
 
-**Connection requirements.** App updates use direct HTTPS. **Local only** and **Anon only** pause checks and disable the channel picker. **Strict Offline Session** in Local Models is separate. It does not block app updates in **All modes**, and turning it off cannot enable them in the other profiles.
+**Connection requirements.** App updates use direct HTTPS. **Local only** and **Anon only** pause checks and disable the channel picker. **Strict Offline Session** in Local Models is release-specific: on `0.10.x` Stable it did not block app updates in **All modes**, whereas `0.11.0` Beta (`Updates.swift:profileAllowsClearnetUpdates`) pauses clearnet update checks while Strict Offline Session is enforced. Turning Strict Offline Session off never enables updates in **Local only** or **Anon only**.
 
 - **Remind Me Later** defers the offer. Cloak keeps any completed download.
 - At **Ready to Install**, choose **Install and Relaunch** to restart Cloak

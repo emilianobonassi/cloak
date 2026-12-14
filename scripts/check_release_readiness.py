@@ -199,7 +199,29 @@ def check_regents_sync(regents_dir: Path, version: str, platform: str) -> list[s
             first_line = md.read_text("utf-8").splitlines()[0] if md.stat().st_size else ""
             if "{{cloak_docs_release}}" not in first_line:
                 errors.append(f"regents {md.relative_to(regents_dir)}: missing {{{{cloak_docs_release}}}} stamp on line 1.")
+
+    regents_manifest = regents_dir / "platform/priv/cloak/capability-manifest.v1.json"
+    local_manifest = ROOT / "reference/capability-manifest.v1.json"
+    if regents_manifest.is_file() and local_manifest.is_file():
+        if regents_manifest.read_text("utf-8") != local_manifest.read_text("utf-8"):
+            errors.append(
+                "regents platform/priv/cloak/capability-manifest.v1.json drifted from cloak/reference/capability-manifest.v1.json."
+            )
     return errors
+
+
+def check_capability_manifest() -> list[str]:
+    manifest_path = ROOT / "reference/capability-manifest.v1.json"
+    if not manifest_path.is_file():
+        return ["reference/capability-manifest.v1.json is missing; run `python3 scripts/generate_capability_manifest.py`."]
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import generate_capability_manifest as gcm  # noqa: PLC0415
+
+    expected = json.dumps(gcm.build_manifest(), indent=2, sort_keys=False) + "\n"
+    actual = manifest_path.read_text("utf-8")
+    if actual != expected:
+        return ["reference/capability-manifest.v1.json drifted from source; run `python3 scripts/generate_capability_manifest.py`."]
+    return []
 
 
 def print_audit_checklist(version: str, date_str: str | None, bullets: list[str], regents_dir: Path | None) -> None:
@@ -248,6 +270,7 @@ def main() -> int:
         errors.append(f"CHANGELOG.md: section v{version} must contain at least one substantive '- ' bullet.")
 
     errors.extend(check_cloak_docs_and_formal(version))
+    errors.extend(check_capability_manifest())
 
     regents_path = Path(args.regents_dir).expanduser().resolve() if args.regents_dir else None
     if regents_path:
