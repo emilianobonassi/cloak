@@ -194,6 +194,7 @@ fn default_host_ram_bytes(override_bytes: Option<u64>) -> u64 {
 
 pub fn dispatch(op: &str, params: Value) -> FfiResult {
     match op.split_once('.').map(|(ns, _)| ns).unwrap_or("") {
+        "app_platform" => dispatch_app_platform(op, params),
         "privacy_shield" | "firewall" | "security_profile" | "scrub_engine" => dispatch_security(op, params),
         "vault" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
         "agents" | "mcp_firewall" | "chat" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
@@ -426,7 +427,7 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
         "agents.export_hermes_cloud_bundle" => { let p = ffi_params!(params; profile_name: Option<String>, home: PathBuf, output_dir: PathBuf, #[serde(default = "default_true")] mask_pii: bool, #[serde(default)] private_words: Vec<String>); val(cloak_core::export_hermes_cloud_migration_bundle(p.profile_name.as_deref(), &p.home, &p.output_dir, p.mask_pii, &p.private_words).map_err(|e| FfiError::failed("agent_error", e))?) }
         "agents.hermes_remote_mcp_status" | "agents.remote_mcp_status" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::remote_mcp_status(&p.data_dir.unwrap_or_else(default_data_dir), p.security_profile, p.offline_session_enforced)) }
         "agents.hermes_remote_mcp_create" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, door_port: u16, label: String, ttl_minutes: u32, #[serde(default)] allow_memory: bool, #[serde(default)] allow_write_draft: bool, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::create_hermes_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.door_port, &p.label, p.ttl_minutes, p.allow_memory, p.allow_write_draft, p.security_profile, p.offline_session_enforced).map_err(|e| FfiError::failed("agent_error", e))?) }
-        "agents.remote_mcp_create" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, door_port: u16, label: String, #[serde(default = "default_rmcp_ttl")] ttl_minutes: u32, #[serde(default = "default_true")] allow_context_read: bool, #[serde(default)] allow_memory: bool, #[serde(default)] allow_write_draft: bool, #[serde(default)] allow_taskmarket_read: bool, #[serde(default)] allow_taskmarket_propose: bool, #[serde(default)] allow_bio_read: bool, #[serde(default)] allow_bio_propose: bool, #[serde(default)] allow_notebook_read: bool, #[serde(default)] allow_notebook_propose: bool, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::create_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.door_port, &cloak_core::RemoteMcpLeaseOptions { label: p.label, ttl_minutes: p.ttl_minutes, allow_context_read: p.allow_context_read, allow_memory: p.allow_memory, allow_write_draft: p.allow_write_draft, allow_taskmarket_read: p.allow_taskmarket_read, allow_taskmarket_propose: p.allow_taskmarket_propose, allow_bio_read: p.allow_bio_read, allow_bio_propose: p.allow_bio_propose, allow_notebook_read: p.allow_notebook_read, allow_notebook_propose: p.allow_notebook_propose }, p.security_profile, p.offline_session_enforced).map_err(|e| FfiError::failed("agent_error", e))?) }
+        "agents.remote_mcp_create" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, door_port: u16, label: String, #[serde(default = "default_rmcp_ttl")] ttl_minutes: u32, #[serde(default = "default_true")] allow_context_read: bool, #[serde(default)] allow_memory: bool, #[serde(default)] allow_write_draft: bool, #[serde(default)] allow_taskmarket_read: bool, #[serde(default)] allow_taskmarket_propose: bool, #[serde(default)] allow_bio_read: bool, #[serde(default)] allow_bio_propose: bool, #[serde(default)] allow_notebook_read: bool, #[serde(default)] allow_notebook_propose: bool, #[serde(default)] domain_grants: BTreeMap<String, cloak_core::DomainGrant>, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::create_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.door_port, &cloak_core::RemoteMcpLeaseOptions { label: p.label, ttl_minutes: p.ttl_minutes, allow_context_read: p.allow_context_read, allow_memory: p.allow_memory, allow_write_draft: p.allow_write_draft, allow_taskmarket_read: p.allow_taskmarket_read, allow_taskmarket_propose: p.allow_taskmarket_propose, allow_bio_read: p.allow_bio_read, allow_bio_propose: p.allow_bio_propose, allow_notebook_read: p.allow_notebook_read, allow_notebook_propose: p.allow_notebook_propose, domain_grants: p.domain_grants }, p.security_profile, p.offline_session_enforced).map_err(|e| FfiError::failed("agent_error", e))?) }
         "agents.hermes_remote_mcp_revoke" | "agents.remote_mcp_revoke" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, lease_id: Option<String>); Ok(json!({ "revoked": cloak_core::revoke_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.lease_id.as_deref()).map_err(|e| FfiError::failed("agent_error", e))? })) }
         "agents.hermes_remote_mcp_validate" | "agents.remote_mcp_validate" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, token: String, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); let token = Zeroizing::new(p.token); val(cloak_core::validate_remote_mcp_token(&p.data_dir.unwrap_or_else(default_data_dir), &token, p.security_profile, p.offline_session_enforced)) }
         "agents.hermes_remote_mcp_scrub_and_record" | "agents.remote_mcp_scrub_and_record" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, lease_id: Uuid, json_utf8: String); let (clean, n) = cloak_core::redact_remote_mcp_json_secrets(p.json_utf8.as_bytes()); cloak_core::record_remote_mcp_call(&p.data_dir.unwrap_or_else(default_data_dir), p.lease_id, n); Ok(json!({ "jsonUtf8": String::from_utf8_lossy(&clean), "secretsRedacted": n })) }
@@ -1445,17 +1446,7 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
         }
         "mcp_tools" => Ok(json!({ "tools": taskmarket_mcp_tool_definitions() })),
         "agent_config" => Ok(taskmarket_agent_config_snippet(ffi_params!(default params; door_port: Option<u16>).door_port.unwrap_or(DEFAULT_DOOR_PORT))),
-        "mcp_call" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, #[serde(default)] private_corpus: Vec<[String; 2]>);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let ctx = cloak_core::TaskmarketMcpContext {
-                caller_label: p.caller_label, is_remote: p.is_remote,
-                runtime_sync: p.security_profile.map(|sp| (sp, p.tor_socks_port, p.tor_socks_unix_path)),
-                private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
-            };
-            ffi_runtime().block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(&dir, &p.name, &p.arguments, &ctx))
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
-        }
+        "mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         "check_margin_budget" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, task_id: String, estimated_micro_usd: u64);
             Ok(json!({ "check": cloak_core::check_task_margin_budget(&p.data_dir.unwrap_or_else(default_data_dir), &p.task_id, p.estimated_micro_usd) }))
@@ -1716,17 +1707,7 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             val(c.propose_upload(req("labId")?, req("stageId")?, opt("visibility").unwrap_or("localConfidential")).map_err(err)?)
         }
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
-        "science.mcp_call" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: Option<bool>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, #[serde(default)] private_corpus: Vec<[String; 2]>);
-            let (eff_sp, eff_off) = effective_science_policy_opt(p.security_profile, p.offline_session_enforced.unwrap_or(false));
-            let ctx = cloak_core::ScienceMcpContext {
-                caller_label: p.caller_label, is_remote: p.is_remote, security_profile: eff_sp,
-                offline_session_enforced: Some(eff_off), tor_socks_port: p.tor_socks_port,
-                tor_socks_unix_path: p.tor_socks_unix_path, private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
-            };
-            cloak_core::dispatch_science_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
-        }
+        "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         "science.cancel_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
             val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.cancel_op(op_id, None).map_err(err)?)
@@ -1794,16 +1775,7 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             val(cloak_core::check_wasm_compatibility(&doc.dependencies, &std::fs::read_to_string(&doc.source_path).unwrap_or_default()))
         }
         "notebooks.mcp_tools" => Ok(json!({"tools": cloak_core::notebook_mcp_tool_definitions()})),
-        "notebooks.mcp_call" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: Option<bool>);
-            let (eff_sp, eff_off) = effective_science_policy(p.security_profile.unwrap_or(SecurityProfile::LocalOnly), p.offline_session_enforced.unwrap_or(false));
-            let ctx = cloak_core::NotebookMcpContext {
-                caller_label: p.caller_label, is_remote: p.is_remote,
-                security_profile: Some(eff_sp), offline_session_enforced: Some(eff_off),
-            };
-            cloak_core::dispatch_notebook_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
-        }
+        "notebooks.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported notebooks op: {op}"))),
     }
 }
@@ -2039,5 +2011,109 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
                 .map_err(|(_, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported imd op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
+    match op {
+        "app_platform.evaluate_egress" => {
+            let p = ffi_params!(params;
+                security_profile: SecurityProfile,
+                #[serde(default)] offline_session_enforced: bool,
+                #[serde(default)] prefer_tor: bool,
+                #[serde(default)] has_tor_socket: bool,
+                tor_socks_proxy: Option<String>,
+                transport: cloak_core::EgressTransport
+            );
+            let (profile, offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
+            if p.tor_socks_proxy.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                val(cloak_core::evaluate_egress_policy_with_proxy(profile, offline, p.prefer_tor, p.tor_socks_proxy.as_deref(), p.transport))
+            } else {
+                val(cloak_core::evaluate_egress_policy(profile, offline, p.prefer_tor, p.has_tor_socket, p.transport))
+            }
+        }
+        "app_platform.guard_text" => {
+            let p = ffi_params!(params;
+                text: String,
+                max_bytes: Option<usize>,
+                #[serde(default)] private_terms: Vec<String>,
+                #[serde(default)] private_corpus: Vec<[String; 2]>
+            );
+            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
+            val(cloak_core::guard_untrusted_text(
+                &p.text,
+                p.max_bytes.unwrap_or(cloak_core::DEFAULT_GUARD_MAX_BYTES),
+                &p.private_terms,
+                &corpus,
+            ))
+        }
+        "app_platform.domain_catalog" => Ok(cloak_core::domain_catalog_json()),
+        "app_platform.mcp_tools" => Ok(json!({ "tools": cloak_core::all_domain_mcp_tool_definitions() })),
+        "app_platform.mcp_call" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                home_dir: Option<PathBuf>,
+                name: String,
+                #[serde(default)] arguments: Value,
+                caller_label: Option<String>,
+                #[serde(default)] is_remote: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: Option<bool>,
+                tor_socks_port: Option<u16>,
+                tor_socks_unix_path: Option<String>,
+                #[serde(default)] private_corpus: Vec<[String; 2]>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let home = p.home_dir.or_else(cloak_core::user_home_dir).unwrap_or_else(|| dir.clone());
+            let (eff_sp, eff_off) = effective_science_policy_opt(p.security_profile, p.offline_session_enforced.unwrap_or(false));
+            cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, eff_sp, eff_off)
+                .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
+            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
+            if p.name.starts_with("cloak_tm_") {
+                let runtime_sync = if eff_off {
+                    Some((SecurityProfile::LocalOnly, None, None))
+                } else {
+                    eff_sp.map(|sp| (sp, p.tor_socks_port, p.tor_socks_unix_path))
+                };
+                let ctx = cloak_core::TaskmarketMcpContext {
+                    caller_label: p.caller_label,
+                    is_remote: p.is_remote,
+                    runtime_sync,
+                    private_corpus: corpus,
+                };
+                return ffi_runtime()
+                    .block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(&dir, &p.name, &p.arguments, &ctx))
+                    .map_err(|(_st, code, msg)| FfiError::new(code, msg));
+            }
+            let ctx = cloak_core::DomainMcpCallContext {
+                caller_label: p.caller_label,
+                is_remote: p.is_remote,
+                security_profile: eff_sp,
+                offline_session_enforced: eff_off,
+                tor_socks_port: p.tor_socks_port,
+                tor_socks_unix_path: p.tor_socks_unix_path,
+                private_corpus: corpus,
+            };
+            cloak_core::dispatch_domain_mcp_tool_sync(&dir, &home, &p.name, &p.arguments, &ctx)
+                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
+        }
+        "app_platform.pending_proposals" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool,
+                policy_epoch: Option<u64>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let policy_state = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (profile, offline) = effective_science_policy(
+                p.security_profile.unwrap_or(policy_state.security_profile),
+                p.offline_session_enforced,
+            );
+            let epoch = p.policy_epoch.unwrap_or(policy_state.policy_epoch);
+            val(cloak_core::collect_pending_proposals(&dir, profile, offline, epoch))
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported app_platform op: {op}"))),
     }
 }

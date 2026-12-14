@@ -28,6 +28,7 @@ pub mod agent_home;
 pub mod agent_task;
 pub mod agents;
 pub mod ai_profile;
+pub mod app_platform;
 pub mod attachments;
 pub mod bridge;
 pub mod cloud_usage;
@@ -118,6 +119,18 @@ pub use agents::{
 pub use imd::{
     ImdMcpContext, REMOTE_MCP_IMD_PROPOSE_TOOLS, REMOTE_MCP_IMD_READ_TOOLS,
     dispatch_imd_mcp_tool, imd_mcp_tool_definitions,
+};
+pub use app_platform::{
+    DEFAULT_GUARD_MAX_BYTES, DEFAULT_JOURNAL_MAX_BYTES, DisclosureGuardVerdict, DomainGrant,
+    DomainMcpCallContext, DomainMcpDescriptor, EgressDecision, EgressTransport, MAX_GUARD_FINDINGS,
+    OwnerOnlyJournal, PendingProposalItem, PendingProposalStatus, PendingProposalsSnapshot,
+    SavedRecordDrift, TwoStepApprovalDigests, all_domain_mcp_tool_definitions,
+    collect_pending_proposals, compute_posture_hash, dispatch_domain_mcp_tool_sync,
+    domain_catalog_json, domain_mcp_registry, domain_needs_private_corpus, evaluate_egress_policy,
+    evaluate_egress_policy_with_proxy, find_domain_for_tool, guard_untrusted_text,
+    is_registered_remote_safe_tool, mint_two_step_jcs_digests, read_bounded_json,
+    reconcile_saved_record_digest, reject_symlink_path, sanitize_shell_comment,
+    validate_remote_domain_mcp_call,
 };
 pub use remote_mcp::{
     CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_CONTEXT_TOOLS,

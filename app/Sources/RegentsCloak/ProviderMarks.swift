@@ -1,3 +1,4 @@
+import CloakControl
 import SwiftUI
 
 /// Provider and network marks parsed from compact SVG commands (M, L, H, V, C, Z).
@@ -85,6 +86,28 @@ struct BrandMark: Shape {
         }
         let scale = min(rect.width / box.width, rect.height / box.height)
         return path.applying(CGAffineTransform(translationX: rect.midX - box.width * scale / 2, y: rect.midY - box.height * scale / 2).scaledBy(x: scale, y: scale).translatedBy(x: -origin.x, y: -origin.y))
+    }
+}
+
+/// Authentic 13-block pixel-grid Regents Crown mark backed by `RegentsCrownGeometry`.
+struct RegentsLogoMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        let (rects, rx) = RegentsCrownGeometry.blockRects(in: rect)
+        var path = Path()
+        for block in rects {
+            path.addRoundedRect(in: block, cornerSize: CGSize(width: rx, height: rx))
+        }
+        return path
+    }
+}
+
+struct RegentsMarkGlyph: View {
+    var width: CGFloat = 19
+    var body: some View {
+        RegentsLogoMark()
+            .fill(.foreground)
+            .frame(width: width, height: width * 0.6)
+            .accessibilityHidden(true)
     }
 }
 

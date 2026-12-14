@@ -47,9 +47,7 @@ struct RemoteHostsPane: View {
         }
         .sheet(isPresented: $addingHost) { AddRemoteHostSheet(existingHosts: settings.remoteHosts) { host in var list = settings.remoteHosts; list.append(host); settings.remoteHosts = list } }
         .sheet(isPresented: $showingPhonePairing) { if let chat = AppDelegate.current?.conversations { PhoneHandoffView(chat: chat).frame(minWidth: 480, minHeight: 440) } }
-        .sheet(item: Binding(get: { confirmExternalURL.map { URLItem(url: $0) } }, set: { confirmExternalURL = $0?.url })) { item in
-            ExternalBrowserConfirmSheet(url: item.url, onConfirm: { NSWorkspace.shared.open(item.url) }, onClose: { confirmExternalURL = nil })
-        }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 }
 
@@ -146,7 +144,6 @@ private struct RemoteHostRow: View {
     }
 }
 
-private struct URLItem: Identifiable { let id = UUID(); let url: URL }
 
 private struct AddRemoteHostSheet: View {
     private static let nameLimit = 120

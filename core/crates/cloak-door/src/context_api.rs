@@ -7,9 +7,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use cloak_core::{
-    AiProfileCategory, AiProfileEntry, ContextPermissionScope, ImdMcpContext, PermissionCheckOutcome,
-    PermissionDuration, PrivacyShield, ProjectProfile, SecurityProfile,
-    dispatch_imd_mcp_tool, imd_mcp_tool_definitions, storage, taskmarket_mcp_tool_definitions,
+    AiProfileCategory, AiProfileEntry, ContextPermissionScope, DomainMcpCallContext, ImdMcpContext,
+    PermissionCheckOutcome, PermissionDuration, PrivacyShield, ProjectProfile, SecurityProfile,
+    all_domain_mcp_tool_definitions, dispatch_domain_mcp_tool_sync, dispatch_imd_mcp_tool,
+    domain_needs_private_corpus, storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -177,18 +178,30 @@ pub fn validate_and_write_draft(
     backend.write_draft(app_id, app_name, req, allowed_output_folder)
 }
 
+fn collect_private_corpus(backend: &Arc<dyn ContextBackend>) -> Vec<(String, String)> {
+    let mut corpus = Vec::new();
+    for p in backend.read_projects() {
+        let body = p.local_notes.trim().to_string();
+        if !body.is_empty() {
+            corpus.push((format!("Project: {}", p.name), body));
+        }
+    }
+    let mem = backend.read_memory();
+    if !mem.user_md.trim().is_empty() {
+        corpus.push(("USER.md".into(), mem.user_md));
+    }
+    if !mem.memory_md.trim().is_empty() {
+        corpus.push(("MEMORY.md".into(), mem.memory_md));
+    }
+    corpus
+}
+
 pub fn capabilities_json() -> Value {
     let mut mcp_tools: Vec<String> = vec![
         "cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects",
-        "cloak_write_draft", "cloak_regents_describe", "cloak_regents_prepare",
+        "cloak_write_draft",
     ].into_iter().map(str::to_string).collect();
-    for def in taskmarket_mcp_tool_definitions()
-        .into_iter()
-        .chain(imd_mcp_tool_definitions())
-        .chain(cloak_core::science_mcp_tool_definitions())
-        .chain(cloak_core::notebook_mcp_tool_definitions())
-        .chain(cloak_core::agent_home_mcp_tool_definitions())
-    {
+    for def in all_domain_mcp_tool_definitions() {
         if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
     }
     #[cfg(feature = "dev-private-funds")]
@@ -259,12 +272,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
             }
         }));
     }
-    all_tools.extend(taskmarket_mcp_tool_definitions());
-    all_tools.extend(imd_mcp_tool_definitions());
-    all_tools.extend(cloak_core::local_ai_mcp_tool_definitions());
-    all_tools.extend(cloak_core::science_mcp_tool_definitions());
-    all_tools.extend(cloak_core::notebook_mcp_tool_definitions());
-    all_tools.extend(cloak_core::agent_home_mcp_tool_definitions());
+    all_tools.extend(all_domain_mcp_tool_definitions());
     match method {
         "initialize" => (rpc_ok(id, json!({
             "protocolVersion": "2025-03-26",
@@ -396,105 +404,100 @@ pub async fn handle_mcp_jsonrpc_scoped(
                 }
                 n if n.starts_with("cloak_tm_") => {
                     let is_remote = allowed_tools.is_some();
-                    let required_scope = match n {
-                        "cloak_tm_stage_and_check" => if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles },
-                        "cloak_tm_abstract_task" | "cloak_tm_draft_task_request" | "cloak_tm_register_holdout_suite" | "cloak_tm_deabstract_submission" | "cloak_tm_propose_action" | "cloak_tm_record_dead_end" => ContextPermissionScope::WriteDrafts,
-                        "cloak_tm_get_task" if args.get("createWorkspace").and_then(Value::as_bool).unwrap_or(false) => ContextPermissionScope::WriteDrafts,
-                        _ => ContextPermissionScope::ReadProjects,
-                    };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                        Ok(_) => {
-                            let gate = backend.taskmarket_gate();
-                            let _guard = match gate { Some(ref g) => Some(g.lock().await), None => None };
-                            let mut private_corpus: Vec<(String, String)> = Vec::new();
-                            if matches!(n, "cloak_tm_abstract_task" | "cloak_tm_draft_task_request" | "cloak_tm_stage_and_check") {
-                                for p in backend.read_projects() {
-                                    let body = p.local_notes.trim().to_string();
-                                    if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
+                    let offline = backend.offline_session_enforced();
+                    let rt = backend.taskmarket_runtime_context();
+                    let eff_profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, eff_profile, offline) {
+                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
+                    } else {
+                        let required_scope = match n {
+                            "cloak_tm_stage_and_check" => if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles },
+                            "cloak_tm_abstract_task" | "cloak_tm_draft_task_request" | "cloak_tm_register_holdout_suite" | "cloak_tm_deabstract_submission" | "cloak_tm_propose_action" | "cloak_tm_record_dead_end" => ContextPermissionScope::WriteDrafts,
+                            "cloak_tm_get_task" if args.get("createWorkspace").and_then(Value::as_bool).unwrap_or(false) => ContextPermissionScope::WriteDrafts,
+                            _ => ContextPermissionScope::ReadProjects,
+                        };
+                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                            Ok(_) => {
+                                let gate = backend.taskmarket_gate();
+                                let _guard = match gate { Some(ref g) => Some(g.lock().await), None => None };
+                                let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
+                                let runtime_sync = if offline {
+                                    Some((SecurityProfile::LocalOnly, None, None))
+                                } else {
+                                    rt
+                                };
+                                let ctx = cloak_core::TaskmarketMcpContext {
+                                    caller_label: Some(app_name.to_string()),
+                                    is_remote,
+                                    runtime_sync,
+                                    private_corpus,
+                                };
+                                let res = cloak_core::dispatch_taskmarket_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
+                                    .await
+                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg));
+                                if n == "cloak_tm_propose_action"
+                                    && let Ok(ref val) = res
+                                    && let Some(op) = val.get("operation")
+                                {
+                                    backend.on_taskmarket_proposal(op);
+                                } else if n == "cloak_tm_notify_match"
+                                    && let Ok(ref val) = res
+                                    && val.get("notified").and_then(Value::as_bool) == Some(true)
+                                    && let Some(alert) = val.get("alert")
+                                {
+                                    backend.on_taskmarket_proposal(alert);
                                 }
-                                let mem = backend.read_memory();
-                                if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
-                                if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
+                                res
                             }
-                            let ctx = cloak_core::TaskmarketMcpContext {
-                                caller_label: Some(app_name.to_string()),
-                                is_remote,
-                                runtime_sync: backend.taskmarket_runtime_context(),
-                                private_corpus,
-                            };
-                            let res = cloak_core::dispatch_taskmarket_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
-                                .await
-                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg));
-                            if n == "cloak_tm_propose_action"
-                                && let Ok(ref val) = res
-                                && let Some(op) = val.get("operation")
-                            {
-                                backend.on_taskmarket_proposal(op);
-                            } else if n == "cloak_tm_notify_match"
-                                && let Ok(ref val) = res
-                                && val.get("notified").and_then(Value::as_bool) == Some(true)
-                                && let Some(alert) = val.get("alert")
-                            {
-                                backend.on_taskmarket_proposal(alert);
-                            }
-                            res
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 }
-                n if n.starts_with("cloak_bio_") || n.starts_with("cloak_mol_") || n.starts_with("cloak_science_") => {
+                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| d.domain_id != "taskmarket" && d.domain_id != "imd") => {
                     let is_remote = allowed_tools.is_some();
-                    let required_scope = match n {
-                        "cloak_mol_stage_upload" => if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles },
-                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" => ContextPermissionScope::WriteDrafts,
-                        _ => ContextPermissionScope::ReadProjects,
+                    let action = args.get("action").and_then(Value::as_str);
+                    let required_scope: Option<ContextPermissionScope> = match n {
+                        "cloak_regents_describe" | "cloak_regents_prepare" => None,
+                        "cloak_mol_stage_upload" => Some(if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles }),
+                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_notebook_attach_file" => Some(ContextPermissionScope::ReadLibraryFiles),
+                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => Some(ContextPermissionScope::ReadProjects),
+                        _ if n.starts_with("cloak_notebook_") => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_models_adopt_scan" => Some(ContextPermissionScope::ReadLibraryFiles),
+                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => Some(ContextPermissionScope::ReadMemory),
+                        "cloak_lora_plan_or_propose" if action == Some("propose") => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => Some(ContextPermissionScope::ReadLibraryFiles),
+                        _ => Some(ContextPermissionScope::ReadProjects),
                     };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                        Ok(_) => {
-                            let mut private_corpus: Vec<(String, String)> = Vec::new();
-                            if n == "cloak_mol_stage_upload" {
-                                for p in backend.read_projects() {
-                                    let body = p.local_notes.trim().to_string();
-                                    if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
-                                }
-                                let mem = backend.read_memory();
-                                if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
-                                if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
-                            }
+                    let auth_res = match required_scope {
+                        Some(scope) => authorize_scope(backend, app_id, app_name, scope, &format!("MCP tool {n}")).await.map(|_| ()),
+                        None => Ok(()),
+                    };
+                    match auth_res {
+                        Ok(()) => {
+                            let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
                             let rt = backend.taskmarket_runtime_context();
-                            let ctx = cloak_core::ScienceMcpContext {
+                            let offline = backend.offline_session_enforced();
+                            let profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+                            let ctx = DomainMcpCallContext {
                                 caller_label: Some(app_name.to_string()),
                                 is_remote,
-                                security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
-                                offline_session_enforced: Some(backend.offline_session_enforced()),
+                                security_profile: profile,
+                                offline_session_enforced: offline,
                                 tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
                                 tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
                                 private_corpus,
                             };
-                            cloak_core::dispatch_science_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
-                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                n if n.starts_with("cloak_notebook_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let required_scope = match n {
-                        "cloak_notebook_attach_file" => ContextPermissionScope::ReadLibraryFiles,
-                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => ContextPermissionScope::ReadProjects,
-                        _ => ContextPermissionScope::WriteDrafts,
-                    };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                        Ok(_) => {
-                            let rt = backend.taskmarket_runtime_context();
-                            let ctx = cloak_core::NotebookMcpContext {
-                                caller_label: Some(app_name.to_string()),
-                                is_remote,
-                                security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
-                                offline_session_enforced: Some(backend.offline_session_enforced()),
-                            };
-                            cloak_core::dispatch_notebook_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
-                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
+                            let data_dir = backend.taskmarket_data_dir();
+                            let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
+                            let tool_name = n.to_string();
+                            let args_owned = args.clone();
+                            tokio::task::spawn_blocking(move || dispatch_domain_mcp_tool_sync(&data_dir, &home, &tool_name, &args_owned, &ctx))
+                                .await
+                                .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "mcp_worker_error", e.to_string()))
+                                .and_then(|r| r.map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg)))
                         }
                         Err(e) => Err(e),
                     }
@@ -520,38 +523,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                             }
                             Err(e) => Err(e),
                         }
-                    }
-                }
-                "cloak_regents_describe" | "cloak_regents_prepare" => {
-                    let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
-                    cloak_core::dispatch_local_ai_mcp_tool(&backend.taskmarket_data_dir(), &home, name, &args, SecurityProfile::LocalOnly)
-                        .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e))
-                }
-                "cloak_models_matrix" | "cloak_models_adopt_scan" | "cloak_sessions_import_scrub"
-                | "cloak_kv_cache_inspect" | "cloak_lora_plan_or_propose"
-                | "cloak_speculative_check" | "cloak_routines_manage" => {
-                    let action = args.get("action").and_then(Value::as_str);
-                    let required_scope = match name {
-                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => ContextPermissionScope::WriteDrafts,
-                        "cloak_models_adopt_scan" => ContextPermissionScope::ReadLibraryFiles,
-                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => ContextPermissionScope::ReadMemory,
-                        "cloak_lora_plan_or_propose" if action == Some("propose") => ContextPermissionScope::WriteDrafts,
-                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => ContextPermissionScope::WriteDrafts,
-                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => ContextPermissionScope::ReadLibraryFiles,
-                        _ => ContextPermissionScope::ReadProjects,
-                    };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {name}")).await {
-                        Ok(_) => {
-                            let data_dir = backend.taskmarket_data_dir();
-                            let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
-                            let profile = if backend.offline_session_enforced() { SecurityProfile::LocalOnly } else { backend.taskmarket_runtime_context().map(|(p, _, _)| p).unwrap_or(SecurityProfile::LocalOnly) };
-                            let (tool_name, args_owned) = (name.to_string(), args.clone());
-                            tokio::task::spawn_blocking(move || cloak_core::dispatch_local_ai_mcp_tool(&data_dir, &home, &tool_name, &args_owned, profile))
-                                .await
-                                .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "local_ai_mcp_join", e.to_string()))
-                                .and_then(|res| res.map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e)))
-                        }
-                        Err(e) => Err(e),
                     }
                 }
                 _ => return (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),
@@ -706,6 +677,9 @@ mod tests {
             }
             fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
             fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+            fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+                Some((SecurityProfile::PrivateCloud, None, None))
+            }
             fn on_taskmarket_proposal(&self, op: &Value) {
                 if let Some(id) = op.get("opId").and_then(Value::as_str) { self.proposals.lock().unwrap().push(id.to_string()); }
             }

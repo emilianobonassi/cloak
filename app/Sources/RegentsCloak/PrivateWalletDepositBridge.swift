@@ -275,14 +275,10 @@ struct SendToPrivateWalletSheet: View {
             if guardsReady { _ = try? await shielded.loadEphemeralVaults() }
         }
         .onDisappear { if openedShieldedPane && !navigatingToPrivate { shielded.setPaneVisible(false); openedShieldedPane = false } }
-        .sheet(isPresented: $showDarkbloomPayoutsBrowser) {
-            let url = URL(string: "https://console.darkbloom.dev/")!
-            ExternalBrowserConfirmSheet(
-                url: url,
-                onConfirm: { NSWorkspace.shared.open(url) },
-                onClose: { showDarkbloomPayoutsBrowser = false }
-            )
-        }
+        .cloakExternalBrowserSheet(Binding(
+            get: { showDarkbloomPayoutsBrowser ? URL(string: "https://console.darkbloom.dev/") : nil },
+            set: { if $0 == nil { showDarkbloomPayoutsBrowser = false } }
+        ))
     }
 
     private var darkbloomVaults: [EphemeralVaultStatus] { shielded.ephemeralVaults.filter { $0.target.lowercased().contains("darkbloom") && !$0.isSwept } }

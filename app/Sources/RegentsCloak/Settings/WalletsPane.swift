@@ -9,13 +9,14 @@ struct WalletsPane: View {
     let showFunds: () -> Void; let showGeneral: () -> Void; let showStatus: () -> Void
     let openCloudProvider: (SettingsView.CloudProviderTab) -> Void
     private enum ActiveSheet: Identifiable {
-        case terms, recovery, crossRailBridge, externalURL(URL)
-        var id: String { switch self { case .terms: "terms"; case .recovery: "recovery"; case .crossRailBridge: "cross-rail-bridge"; case .externalURL(let url): "url-\(url.absoluteString)" } }
+        case terms, recovery, crossRailBridge
+        var id: String { switch self { case .terms: "terms"; case .recovery: "recovery"; case .crossRailBridge: "cross-rail-bridge" } }
     }
-    @State private var activeSheet: ActiveSheet?; @State private var showInspectBridgeAndBackup = false
+    @State private var activeSheet: ActiveSheet?; @State private var confirmExternalURL: URL?; @State private var showInspectBridgeAndBackup = false
     @State private var refreshingAll = false; @State private var lastRefreshedAt: Date?
     @State private var compatKeys: [SettingsView.CloudProviderTab: Bool] = [:]
     @State private var selectedTypes: Set<SettingsView.CloudPrivacyTag> = []
+    @State private var providerQuery = ""
     var previewHoveredProvider: SettingsView.CloudProviderTab? = nil; var previewSelectedTypes: Set<SettingsView.CloudPrivacyTag>? = nil; var previewBypassTerms = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
     private enum OverviewStatus { case amount(String), state(String, Tone) }
@@ -95,7 +96,14 @@ struct WalletsPane: View {
                 let activeFilter = previewSelectedTypes ?? selectedTypes
                 let taxonomy = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running)
                 let allowedProviders = SettingsView.CloudProviderTab.allProviders.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) }
-                let visibleProviders = activeFilter.isEmpty ? allowedProviders : allowedProviders.filter { taxonomy.matches(provider: $0, selected: activeFilter) }
+                let q = providerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let visibleProviders = allowedProviders
+                    .filter { provider in
+                        if !activeFilter.isEmpty && !taxonomy.matches(provider: provider, selected: activeFilter) { return false }
+                        guard !q.isEmpty else { return true }
+                        return provider.title.lowercased().contains(q) || providerRail(for: provider).lowercased().contains(q)
+                    }
+                    .sorted { settings.isSphereAppPinned("cloud.\($0.rawValue)") && !settings.isSphereAppPinned("cloud.\($1.rawValue)") }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if termsAccepted {
@@ -126,9 +134,8 @@ struct WalletsPane: View {
                         }
                     }.frame(maxWidth: 960).padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity)
                 }
-                .onChange(of: selectedTypes) { _, next in
-                    let n = next.isEmpty ? allowedProviders.count : allowedProviders.filter { taxonomy.matches(provider: $0, selected: next) }.count
-                    AccessibilityNotification.Announcement("\(n) of \(allowedProviders.count) cloud providers shown").post()
+                .onChange(of: "\(selectedTypes.map(\.rawValue).sorted().joined(separator: ","))|\(q)") { _, _ in
+                    AccessibilityNotification.Announcement("\(visibleProviders.count) of \(allowedProviders.count) cloud providers shown").post()
                 }
             }
         }
@@ -137,9 +144,9 @@ struct WalletsPane: View {
             case .terms: WalletTermsGateView(settings: settings, readOnly: settings.walletTermsAccepted) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
             case .recovery: WalletRecoverySheet(wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode)
             case .crossRailBridge: CrossRailBridgeSheet(supervisor: supervisor, settings: settings, wallet: wallet, veniceMode: veniceMode, arcMode: arcMode, payer: payer, openZkAPITab: { activeSheet = nil; openCloudProvider(.zkapi) }, onClose: { activeSheet = nil })
-            case .externalURL(let url): ExternalBrowserConfirmSheet(url: url, onConfirm: { NSWorkspace.shared.open(url) }, onClose: { activeSheet = nil })
             }
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .onChange(of: settings.walletTermsAccepted) { _, accepted in if accepted, case .terms = activeSheet { activeSheet = nil } }
         .task(id: "\(settings.walletTermsAccepted)-\(settings.effectiveSecurityProfile.rawValue)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
         .onReturn { Task { await refreshOnActive(running: running, tokenReady: tokenReady) } }
@@ -160,13 +167,18 @@ struct WalletsPane: View {
     @ViewBuilder
     private func providersGallerySection(allowed: [SettingsView.CloudProviderTab], visible: [SettingsView.CloudProviderTab], activeFilter: Set<SettingsView.CloudPrivacyTag>, taxonomy: SettingsView.CloudPrivacyTaxonomy.Snapshot, torRunning: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Cloud Providers").font(.subheadline.weight(.semibold))
-                Text(activeFilter.isEmpty ? "\(allowed.count)" : "\(visible.count) of \(allowed.count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 1.5).background(Color.primary.opacity(0.07), in: Capsule())
-                Spacer(minLength: 8)
-                if !activeFilter.isEmpty { Button("Clear filters") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll() } }.buttonStyle(.borderless).font(.caption) }
+            AdaptiveSplitRow(trailingWrap: .trailing) {
+                HStack(spacing: 8) {
+                    Text("Cloud Providers").font(.subheadline.weight(.semibold))
+                    Text(activeFilter.isEmpty && providerQuery.isEmpty ? "\(allowed.count)" : "\(visible.count) of \(allowed.count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5).background(Color.primary.opacity(0.07), in: Capsule())
+                    if !activeFilter.isEmpty || !providerQuery.isEmpty {
+                        Button("Clear filters") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.buttonStyle(.borderless).font(.caption)
+                    }
+                }
+            } trailing: {
+                SphereGallerySearchBar(placeholder: "Filter providers", text: $providerQuery)
             }
             TMFlowLayout(spacing: 6) {
                 Text("Filter by type").font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.trailing, 4).padding(.vertical, 4)
@@ -186,10 +198,10 @@ struct WalletsPane: View {
                     }.buttonStyle(.plain).tip(kind.summary).accessibilityLabel("Filter by \(kind.title)").accessibilityAddTraits(isOn ? .isSelected : [])
                 }
             }
-            if activeFilter.contains(.anonNet) && !torRunning && settings.securityProfile != .localOnly {
+            if activeFilter.contains(.anonNet) && !torRunning && settings.effectiveSecurityProfile != .localOnly {
                 InlineStartTorBanner(message: "Tor is stopped — start Tor to include Tor-routed providers under Anon Net.", supervisor: supervisor, settings: settings).cloudOverviewSurface()
             }
-            let canUnlockZDR = activeFilter.contains(.zdr) && settings.securityProfile == .privateCloud && (!settings.openrouterRequireZDR || !settings.engyRequireZDR || !settings.surplusRequireZDR)
+            let canUnlockZDR = activeFilter.contains(.zdr) && settings.effectiveSecurityProfile == .privateCloud && (!settings.openrouterRequireZDR || !settings.engyRequireZDR || !settings.surplusRequireZDR)
             if canUnlockZDR {
                 HStack(spacing: 8) {
                     Label("ZDR enforcement is off for some providers (OpenRouter, Engy, or Surplus).", systemImage: "slider.horizontal.3").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -199,19 +211,19 @@ struct WalletsPane: View {
             }
             if visible.isEmpty {
                 HStack(spacing: 8) {
-                    Text(settings.securityProfile != .privateCloud
-                         ? "No provider matches these tags under \(settings.securityProfile.title). Switch to All modes or clear filters."
-                         : "No provider has a single runnable mode enforcing all selected properties.")
+                    Text(settings.effectiveSecurityProfile != .privateCloud
+                         ? "No provider matches these filters under \(settings.effectiveSecurityProfile.title). Switch to All modes or clear filters."
+                         : "No provider matches the selected filters.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    if settings.securityProfile != .privateCloud {
+                    if settings.effectiveSecurityProfile != .privateCloud && !settings.offlineSessionEnforced {
                         Button("Switch to All modes") { settings.securityProfile = .privateCloud }.controlSize(.small).buttonStyle(.cloakProminent).fixedSize()
                     }
-                    Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll() } }.controlSize(.small).fixedSize()
+                    Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.controlSize(.small).fixedSize()
                 }.cloudOverviewSurface()
             } else {
                 LazyVGrid(columns: Self.galleryColumns, spacing: 10) { ForEach(visible) { providerCard(for: $0, activeFilter: activeFilter, taxonomy: taxonomy) } }
-                    .animation(reduceMotion ? nil : Motion.quick, value: activeFilter)
+                    .animation(reduceMotion ? nil : Motion.quick, value: visible.map(\.rawValue))
             }
         }
     }
@@ -253,13 +265,13 @@ struct WalletsPane: View {
                 BetaWalletNotice(includeZkAPILimit: true)
                 Text("All Cloak wallets stay on this Mac only (never synced to iCloud).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 TMFlowLayout(spacing: 8) {
-                    if settings.securityProfile == .privateCloud {
+                    if settings.effectiveSecurityProfile == .privateCloud {
                         Button { activeSheet = .crossRailBridge } label: { Label("Bridge…", systemImage: "arrow.left.arrow.right") }
                             .buttonStyle(.cloakProminent).controlSize(.small)
                             .tip("Move funds between Arc USDC, Venice Base USDC (gasless), Boundless Tempo USDC.e and Anon Inference ETH in 1–5 seconds through Relay.link.")
                     }
                     Button {
-                        let isAnon = settings.securityProfile == .anonCloud
+                        let isAnon = settings.effectiveSecurityProfile == .anonCloud
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: isAnon ? .ethereum : .base, target: isAnon ? "zkapi" : "venice")
                         AppDelegate.current?.showShieldedWallet()
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
@@ -268,7 +280,7 @@ struct WalletsPane: View {
                         .controlSize(.small).tip("Export or restore a password-encrypted .cloakvault backup of your self-custodial EVM wallets.")
                     Button("Terms & Privacy") { activeSheet = .terms }.controlSize(.small)
                 }
-                if settings.securityProfile == .privateCloud {
+                if settings.effectiveSecurityProfile == .privateCloud {
                     Divider()
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "arrow.triangle.2.circlepath.circle").font(.title3).foregroundStyle(.tint).frame(width: 24).padding(.top, 1).accessibilityHidden(true)
@@ -342,12 +354,15 @@ struct WalletsPane: View {
         #endif
         let mode = taxonomy.displayMode(for: provider, selected: activeFilter)
         let multiMode = taxonomy.modes(for: provider).filter(\.runnable).count > 1
+        let pinKey = "cloud.\(provider.rawValue)"
         return CloudProviderGalleryCard(
             provider: provider, rail: rail, displayMode: mode, showModeLabel: multiMode && !activeFilter.isEmpty,
             statusAmount: amount, statusPill: pill, activeFilter: activeFilter,
             previewHovered: previewHoveredProvider == provider,
+            isPinned: settings.isSphereAppPinned(pinKey),
+            onTogglePin: { settings.toggleSphereAppPin(pinKey) },
             onConfigure: { openCloudProvider(provider) },
-            onOpenWebsite: { if let url = provider.websiteURL { activeSheet = .externalURL(url) } })
+            onOpenWebsite: { if let url = provider.websiteURL { confirmExternalURL = url } })
     }
 
     private func refreshAll() async {
@@ -369,6 +384,7 @@ private struct CloudProviderGalleryCard: View {
     let provider: SettingsView.CloudProviderTab; let rail: String; let displayMode: SettingsView.CloudPrivacyTaxonomy.Mode?; let showModeLabel: Bool
     let statusAmount: String?; let statusPill: (String, Tone)?
     let activeFilter: Set<SettingsView.CloudPrivacyTag>; let previewHovered: Bool
+    let isPinned: Bool; let onTogglePin: () -> Void
     let onConfigure: () -> Void; let onOpenWebsite: () -> Void
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme; @FocusState private var isFocused: Bool
@@ -399,6 +415,7 @@ private struct CloudProviderGalleryCard: View {
                 Spacer(minLength: 0)
                 if let statusAmount { Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
                 else if let statusPill { StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false) }
+                PinToggleButton(pinned: isPinned, title: provider.title, action: onTogglePin)
                 if provider.websiteURL != nil {
                     Button(action: onOpenWebsite) {
                         Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)).foregroundStyle(active ? Color.primary : Color.secondary)

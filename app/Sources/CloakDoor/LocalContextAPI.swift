@@ -339,10 +339,8 @@ enum LocalContextAPI {
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_"):
-                outcome = await domainToolData(op: "science.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let nb where nb.hasPrefix("cloak_notebook_"):
-                outcome = await domainToolData(op: "notebooks.mcp_call", name: nb, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_"):
+                outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let imd where imd.hasPrefix("cloak_imd_"):
@@ -475,7 +473,7 @@ enum LocalContextAPI {
             guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
                 return .failure(APIError(status: 400, code: "invalid_request", message: "Could not encode Taskmarket MCP arguments."))
             }
-            let rawResult = await taskmarketGate.run { try CloakFFI.invokeRawJSONData("taskmarket.mcp_call", rawParamsJSON: reqJSON) }
+            let rawResult = await taskmarketGate.run { try CloakFFI.invokeRawJSONData("app_platform.mcp_call", rawParamsJSON: reqJSON) }
             switch rawResult {
             case .success(let data):
                 let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]
@@ -487,7 +485,7 @@ enum LocalContextAPI {
                 }
                 return .success(obj)
             case .failure(let err):
-                let status = (err.code == "permission_forbidden" || err.code == "taskmarket_disabled" || err.code == "remote_host_path_forbidden" || err.code == "disclosure_blocked") ? 403 : 400
+                let status = ["permission_forbidden", "taskmarket_disabled", "remote_host_path_forbidden", "disclosure_blocked", "network_gate_blocked", "remote_mcp_tool_forbidden", "tor_required"].contains(err.code) ? 403 : 400
                 return .failure(APIError(status: status, code: err.code, message: err.message))
             }
         }
@@ -518,18 +516,18 @@ enum LocalContextAPI {
             var payload: [String: Any] = ["name": name, "arguments": args, "principalId": app.id.uuidString, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
             if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
             if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
-            if op == "science.mcp_call" {
-                if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
-                if name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
-                    let probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
-                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
-                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
-                }
-            } else if op == "imd.mcp_call" {
+            if op == "imd.mcp_call" {
                 payload["viaTor"] = true
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksProxy"] = sock }
                 if name == "cloak_imd_draft_request" {
                     let probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                }
+            } else {
+                if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
+                if name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
+                    let probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
@@ -572,15 +570,10 @@ enum LocalContextAPI {
             ))
         }
         #endif
-        if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {
-            list.append(contentsOf: localAI)
-        }
-        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools", "agent_home.mcp_tools", "imd.mcp_tools"] {
-            if let data = try? CloakFFI.invokeRawJSONData(op),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let tools = obj["tools"] as? [[String: Any]] {
-                list.append(contentsOf: tools)
-            }
+        if let data = try? CloakFFI.invokeRawJSONData("app_platform.mcp_tools"),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let tools = obj["tools"] as? [[String: Any]] {
+            list.append(contentsOf: tools)
         }
         return list
     }

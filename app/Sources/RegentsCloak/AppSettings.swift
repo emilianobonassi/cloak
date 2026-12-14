@@ -47,7 +47,7 @@ final class AppSettings {
         case pinnedLocalModels, persistEncryptedKVCache, yukonRunnerConfig, offlineSessionEnforced, compatChatModels
         case updateChannel, deviceLabel, remoteControlEnabled, appIconStyle, appIconVisibility
         case colorSchemePreference, interfaceStyle, tintWithTheme, lightTheme, darkTheme
-        case paneDensity, sidebarBehavior, hiddenSpheres
+        case paneDensity, sidebarBehavior, hiddenSpheres, pinnedSphereApps
         case notifySecurityAlerts, notifyModelDownloads, notifyChatReplies, notifyWorkUpdates, notifySound
         case remoteHosts, remoteSSHAgent
         case primeTor, primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution
@@ -258,6 +258,16 @@ final class AppSettings {
     func setSphereVisible(_ sphere: CloakSphere, visible: Bool) {
         guard sphere != .chat else { return }
         var next = hiddenSpheres; if visible { next.remove(sphere) } else { next.insert(sphere) }; hiddenSpheres = next
+    }
+    var pinnedSphereApps: Set<String> {
+        get { access(keyPath: \.pinnedSphereApps); return Set(defaults.stringArray(forKey: Key.pinnedSphereApps.rawValue) ?? []) }
+        set { write(\.pinnedSphereApps, .pinnedSphereApps, Array(newValue).sorted()) }
+    }
+    func isSphereAppPinned(_ appKey: String) -> Bool { pinnedSphereApps.contains(appKey) }
+    func toggleSphereAppPin(_ appKey: String) {
+        var next = pinnedSphereApps
+        if next.contains(appKey) { next.remove(appKey) } else { next.insert(appKey) }
+        pinnedSphereApps = next
     }
     var remoteHosts: [RemoteHost] {
         get { access(keyPath: \.remoteHosts); return defaults.data(forKey: Key.remoteHosts.rawValue).flatMap { try? JSONDecoder().decode([RemoteHost].self, from: $0) } ?? [] }
@@ -672,7 +682,7 @@ final class AppSettings {
             case .appIconStyle: reset(key, \.appIconStyle); CloakAppIconRenderer.apply(style: .dynamic)
             case .appIconVisibility: reset(key, \.appIconVisibility); case .colorSchemePreference: reset(key, \.colorSchemePreference); AppWindow.applyPresentationPreferences(settings: self)
             case .interfaceStyle: reset(key, \.interfaceStyle); case .tintWithTheme: reset(key, \.tintWithTheme); case .lightTheme: reset(key, \.lightTheme); case .darkTheme: reset(key, \.darkTheme)
-            case .paneDensity: reset(key, \.paneDensity); case .sidebarBehavior: reset(key, \.sidebarBehavior); case .hiddenSpheres: reset(key, \.hiddenSpheres)
+            case .paneDensity: reset(key, \.paneDensity); case .sidebarBehavior: reset(key, \.sidebarBehavior); case .hiddenSpheres: reset(key, \.hiddenSpheres); case .pinnedSphereApps: reset(key, \.pinnedSphereApps)
             case .notifySecurityAlerts: reset(key, \.notifySecurityAlerts); case .notifyModelDownloads: reset(key, \.notifyModelDownloads); case .notifyChatReplies: reset(key, \.notifyChatReplies); case .notifyWorkUpdates: reset(key, \.notifyWorkUpdates); case .notifySound: reset(key, \.notifySound)
             case .remoteHosts: reset(key, \.remoteHosts); case .remoteSSHAgent: reset(key, \.remoteSSHAgent)
             case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)

@@ -9,6 +9,7 @@ struct AgentsView: View {
     let door: Door; let supervisor: Supervisor; @Bindable var settings: AppSettings; let download: ModelDownload
     let openDoor, showDetails, showDoorSettings, showFunds: () -> Void
     @Binding var pendingInspectRequestID: UUID?
+    var selection: MainWindowSelection? = nil
 
     enum ActiveSheet: Identifiable {
         case addApp, firewallTest, configureApp(UUID), inspectReceipt(SentCloudReceipt), requestTexts(AgentRequest.ID)
@@ -76,6 +77,9 @@ struct AgentsView: View {
         let snapshot = door.spendSnapshot
         ScrollViewReader { proxy in
             Form {
+                if let selection {
+                    UnifiedAgentProposalsSection(settings: settings, selection: selection)
+                }
                 appsSection(line: line, snapshot: snapshot, dailyLimit: dailyLimit)
                 hermesPrivacySection(line: line); firewallSection(snapshot: snapshot)
                 yukonRunnerSection(line: line); activitySection; advancedConnectionSection(line: line)
@@ -85,6 +89,7 @@ struct AgentsView: View {
         }
         .task {
             await door.load(); await door.refreshSpendSnapshot(); await refreshDetectedTools(); await refreshHermesState()
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
             await probeConnectedApps(); openPendingRequestIfNeeded()
             if case .refused = line { showAdvancedDetails = true }
         }
