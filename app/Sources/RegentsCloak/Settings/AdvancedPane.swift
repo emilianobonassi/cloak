@@ -86,6 +86,14 @@ struct AdvancedPane: View {
                     }
                 }
             }
+            Section("Agent Inspection") {
+                Row(
+                    "Show Agent Tooltips",
+                    note: "Shows a small bottom-left icon when you hover over supported elements. Click it to view and copy element IDs, contract/evidence metadata, safety rules, and MCP tools for coding agents."
+                ) {
+                    Switch("Show Agent Tooltips", isOn: $settings.showAgentTooltips)
+                }
+            }
             Section {
                 let note = "Puts every setting in this window back. Your wallet, NEAR key, chats and downloaded models stay as they are."
                 HStack(spacing: 2) { Spacer(); Button("Restore Defaults…") { restoring = true }.accessibilityHint(note); InfoButton("About Restore Defaults", note: note) }

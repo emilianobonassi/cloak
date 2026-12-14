@@ -13,7 +13,6 @@ struct BioHardwareGaugeStrip: View {
     let openNotebook: @MainActor (String) -> Void
     let onExternalURL: (URL) -> Void
     @State private var copiedSetup = false
-    @ScaledMetric(relativeTo: .caption2) private var ringSize: CGFloat = 44
 
     private var hardware: MacHardwareProfile { .current }
     private var gpuName: String { MTLCreateSystemDefaultDevice()?.name ?? hardware.brandString }
@@ -22,95 +21,71 @@ struct BioHardwareGaugeStrip: View {
     }
 
     var body: some View {
-        let memFraction = min(1.0, 2.0 / Double(max(8, hardware.memoryGiB)))
         let setupCmd = "uv tool install marimo==0.26.1 && uv pip install mlx bioemu"
-        VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    hardwareCard(memFraction: memFraction).frame(minWidth: 220, maxWidth: .infinity)
-                    modelCard.frame(minWidth: 220, maxWidth: .infinity)
-                    runtimeCard(setupCmd: setupCmd).frame(minWidth: 220, maxWidth: .infinity)
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    hardwareCard(memFraction: memFraction)
-                    modelCard
-                    runtimeCard(setupCmd: setupCmd)
-                }
-            }
-        }
-    }
-
-    private func hardwareCard(memFraction: Double) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle().stroke(Color.primary.opacity(0.09), lineWidth: 5)
-                Circle()
-                    .trim(from: 0, to: max(0.08, memFraction))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Text(verbatim: "\(hardware.memoryGiB.formatted())G")
-                    .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
-            }
-            .frame(width: ringSize, height: ringSize)
-            .accessibilityLabel("Unified memory \(hardware.memoryGiB) gigabytes, BioEmu2 footprint about 2 gigabytes")
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Apple Silicon Metal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(verbatim: gpuName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(gpuName)
-                Text(verbatim: "\(hardware.memoryGiB.formatted()) GB unified · ~2 GB BioEmu2-MLX")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            }
-        }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
-    }
-
-    private var modelCard: some View {
+        let readyCount = store.envChecks.filter(\.ready).count
         let model = scienceModel
         let modelName = model?.name ?? "BioEmu2-MLX"
-        return VStack(alignment: .leading, spacing: 5) {
-            TMFlowLayout(spacing: 6) {
-                Text(verbatim: modelName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(modelName)
-                StatusPill("Recommended for Science", .ready, symbol: "atom")
+        AppleSettingsGroup {
+            AppleSettingsRow(
+                "This Mac",
+                subtitle: "\(hardware.memoryGiB.formatted()) GB unified memory · ~2 GB for BioEmu2-MLX"
+            ) {
+                Text(verbatim: gpuName)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Text(verbatim: "9.9–14.5× vs PyTorch-MPS · MIT · local alignment stays on Mac")
-                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            TMFlowLayout(spacing: 6) {
-                Button("Open BioEmu2 Notebook") {
-                    Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
-                }.buttonStyle(.cloakProminent).controlSize(.small)
-                if let url = model?.repositoryURL {
-                    ScienceUI.externalLinkButton("Hugging Face", url: url, onExternalURL: onExternalURL)
+            Divider().padding(.leading, 14)
+            AppleSettingsRow(
+                modelName,
+                subtitle: "Local protein conformation model · keeps unpublished sequences on this Mac"
+            ) {
+                HStack(spacing: 10) {
+                    if let url = model?.repositoryURL {
+                        AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+                    }
+                    Button("Open Notebook") {
+                        Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
+                    }
+                    .buttonStyle(.cloakPush).controlSize(.small)
+                }
+            }
+            Divider().padding(.leading, 14)
+            AppleSettingsRow(
+                "Local Science Runtime",
+                subtitle: store.envChecks.map { "\($0.name) (\($0.ready ? "Ready" : "Not installed"))" }.joined(separator: " · ")
+            ) {
+                HStack(spacing: 8) {
+                    Text(verbatim: "\(readyCount)/\(store.envChecks.count) ready")
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                    Button(copiedSetup ? "Copied" : "Copy Setup") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(setupCmd, forType: .string)
+                        copiedSetup = true
+                    }
+                    .buttonStyle(.cloakPush).controlSize(.small)
+                    .help(setupCmd)
                 }
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
-    }
-
-    private func runtimeCard(setupCmd: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Local Science Runtime").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Button { store.refreshLocalEnvChecks() } label: { Image(systemName: "arrow.clockwise").font(.caption2) }
-                    .buttonStyle(.plain).help("Re-check local Python / marimo / MLX tools")
-                    .accessibilityLabel("Re-check local science runtime")
-            }
-            TMFlowLayout(spacing: 5) {
-                ForEach(store.envChecks, id: \.name) { item in
-                    StatusPill(item.name, item.ready ? .ready : .off, symbol: item.ready ? "checkmark.circle.fill" : "circle.dashed")
-                        .help(item.detail)
-                }
-            }
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(setupCmd, forType: .string)
-                copiedSetup = true
-            } label: {
-                Label(copiedSetup ? "Copied Setup Command" : "Copy Zero-Conda Setup", systemImage: copiedSetup ? "checkmark" : "doc.on.doc")
-            }
-            .buttonStyle(.cloakPush).controlSize(.mini)
-            .help(setupCmd)
-        }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.explore.runtime",
+                tier: .group,
+                title: "Apple Silicon & BioEmu2-MLX Runtime",
+                summary: "Local hardware profile and local Python/marimo/MLX tool detection.",
+                fields: [
+                    CloakAgentField("GPU", gpuName),
+                    CloakAgentField("Unified Memory", "\(hardware.memoryGiB) GB"),
+                    CloakAgentField("Recommended Model", "bios-labs/BioEmu2-MLX (MIT)"),
+                    CloakAgentField("Detected Tools", store.localScienceEnvSummary),
+                    CloakAgentField("Setup Command", setupCmd, monospaced: true),
+                ],
+                mcpTools: ["cloak_notebook_create"]
+            ),
+            settings: store.settings
+        )
     }
 
     private static func chipTier(_ tier: MacHardwareProfile.ChipTier) -> LocalChipTier {
@@ -125,6 +100,7 @@ struct BioHardwareGaugeStrip: View {
 
 /// Upgrade #1: Native Metal-backed SceneKit 3D Protein Conformation Viewer + Trajectory Scrubber & RMSD Trace.
 struct BioConformationStudioView: View {
+    let settings: AppSettings
     let isLocalOnly: Bool
     let openBioEmu2Notebook: (URL?, String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -187,11 +163,8 @@ struct BioConformationStudioView: View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    TMFlowLayout(spacing: 6) {
-                        Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
-                        StatusPill(isLocalOnly ? "Local Metal · 0 B egress" : "Local Metal Render", .ready, symbol: "cpu")
-                    }
-                    Text(verbatim: activeSubtitle).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(verbatim: activeSubtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         .lineLimit(2).truncationMode(.middle).help(activeSubtitle)
                 }.frame(minWidth: 0, alignment: .leading)
             } trailing: {
@@ -230,7 +203,23 @@ struct BioConformationStudioView: View {
                 VStack(alignment: .leading, spacing: 6) { HStack(spacing: 10) { playBtn; slider }; readout }
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.03)
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.explore.studio",
+                tier: .group,
+                title: "3D Protein Conformation Studio",
+                summary: "Local Metal SceneKit viewer for multi-MODEL PDB trajectories with C-alpha RMSD and radius of gyration.",
+                fields: [
+                    CloakAgentField("Render Engine", "Local Metal (0 B outbound)"),
+                    CloakAgentField("Loaded File", loadedPDB?.fileName ?? "Built-in preview (\(preset.rawValue))"),
+                    CloakAgentField("Frame Count", "\(totalFrames)"),
+                    CloakAgentField("File Safety", "O_NOFOLLOW + O_NONBLOCK bounded async PDB parser"),
+                ],
+                mcpTools: ["cloak_notebook_create", "cloak_notebook_attach_file"]
+            ),
+            settings: settings
+        )
         .task(id: isPlaying) {
             guard isPlaying, !reduceMotion, canScrub else { return }
             while !Task.isCancelled && isPlaying && canScrub {

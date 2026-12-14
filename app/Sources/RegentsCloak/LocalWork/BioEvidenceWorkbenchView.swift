@@ -127,29 +127,48 @@ struct BioEvidenceWorkbenchView: View {
                 .padding(8)
                 .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
             }
-            ScienceUI.wrappedNote("Literature & benign evidence synthesis only. Binder design, sequence optimization, wet-lab protocols, and pathogen engineering are permanently blocked.")
-        }.bioCard(pad: 14, radius: 12, fill: 0.03)
+            ScienceUI.wrappedNote("Searches published papers, patents, and clinical trials. Wet-lab protocols and protein design are not supported.")
+        }
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.research.workbench",
+                tier: .group,
+                title: "Literature & Evidence Workbench",
+                summary: "Local-first research notebook and disclosure preview for literature, patents, clinical trials, and public databases.",
+                fields: [
+                    CloakAgentField("Query Kind", store.researchQueryKind),
+                    CloakAgentField("Safety Boundary", "LiteratureEvidenceOnly (binder design / wet-lab / pathogen queries fail closed)"),
+                    CloakAgentField("Correctness Label", "Not Evaluated by Cloak"),
+                ],
+                mcpTools: ["cloak_bio_search_research", "cloak_bio_research", "cloak_bio_get_research_result"]
+            ),
+            settings: store.settings
+        )
     }
 
     private func disclosurePreviewCard(_ prev: BioResearchPreviewResponseDTO) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 6) {
-                StatusPill(prev.mode, .ready, symbol: "checkmark.shield")
-                StatusPill(prev.disclosurePreview.reversible ? "Reversible" : "Non-reversible if dispatched", .attention)
+        AppleSettingsGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(verbatim: prev.mode).font(.callout.weight(.medium))
+                    Spacer(minLength: 8)
+                    Text(prev.disclosurePreview.reversible ? "Reversible" : "Non-reversible if sent")
+                        .font(.caption)
+                        .foregroundStyle(prev.disclosurePreview.reversible ? .secondary : Color.orange)
+                }
+                Text(verbatim: "SHA-256 \(prev.disclosurePreview.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(prev.disclosurePreview.payloadSha256)
+                ScrollView(.vertical) {
+                    Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                ScienceUI.wrappedNote(prev.note)
             }
-            Text(verbatim: "SHA-256 \(prev.disclosurePreview.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(prev.disclosurePreview.payloadSha256)
-            ScrollView(.vertical) {
-                Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-            ScienceUI.wrappedNote(prev.note)
+            .padding(14)
         }
-        .padding(12)
-        .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.accentColor.opacity(0.2), lineWidth: 0.75))
     }
 
     private var evidenceCardsPane: some View {
@@ -206,6 +225,7 @@ struct BioEvidenceWorkbenchView: View {
                 ForEach(projects.prefix(studiesLimit)) { proj in
                     EvidenceStudyCard(
                         project: proj,
+                        settings: store.settings,
                         isSelected: selectedNode?.id == "ol:\(proj.projectId)",
                         onSelect: { selectedNodeID = "ol:\(proj.projectId)" },
                         onOpenNotebook: {
@@ -401,6 +421,7 @@ private struct EvidenceClaimCard: View {
 
 private struct EvidenceStudyCard: View {
     let project: OpenLabsProjectDTO
+    let settings: AppSettings
     let isSelected: Bool
     let onSelect: () -> Void
     let onOpenNotebook: () -> Void
@@ -411,26 +432,42 @@ private struct EvidenceStudyCard: View {
         let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
         let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
         let ev = ScienceUI.evidenceStatus(project.evidenceState)
-        VStack(alignment: .leading, spacing: 5) {
-            TMFlowLayout(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
                 Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
-                StatusPill(ev.title, ev.tone)
+            } trailing: {
                 Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
             }
-            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 4).help(summary) }
-            TMFlowLayout(spacing: 6) {
-                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
+            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
+            TMFlowLayout(spacing: 8) {
+                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakPush).controlSize(.mini)
                 Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
-                    ScienceUI.externalLinkButton("Source", url: url, controlSize: .mini, onExternalURL: onExternalURL)
+                    AppleBlueLink(title: "Source", external: true) { onExternalURL(url) }
+                        .font(.caption)
                 }
             }
         }
-        .padding(11)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((isSelected ? Color.accentColor.opacity(0.07) : Color.primary.opacity(isHovered ? 0.045 : 0.025)), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.75))
+        .background((isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(isHovered ? 0.05 : 0.035)), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.75))
         .onHover { isHovered = $0 }
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.research.study.\(project.projectId)",
+                tier: .row,
+                title: title,
+                summary: "OpenLabs evidence study entry.",
+                fields: [
+                    CloakAgentField("Project ID", project.projectId, monospaced: true),
+                    CloakAgentField("Evidence Grade", ev.title),
+                    CloakAgentField("Citations", "\(project.citationCount)"),
+                ],
+                mcpTools: ["cloak_bio_get_project", "cloak_notebook_create"]
+            ),
+            settings: settings
+        )
     }
 }

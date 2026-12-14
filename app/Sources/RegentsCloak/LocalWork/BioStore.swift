@@ -97,16 +97,10 @@ enum ScienceUI {
         controlSize: ControlSize = .small,
         onExternalURL: @escaping (URL) -> Void
     ) -> some View {
-        Button {
+        AppleBlueLink(title: title, external: true) {
             onExternalURL(url)
-        } label: {
-            HStack(spacing: 4) {
-                Text(verbatim: title)
-                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
-            }
         }
-        .buttonStyle(.cloakPush)
-        .controlSize(controlSize)
+        .font(controlSize == .mini ? .caption : .callout)
         .help("Open \(url.host ?? url.absoluteString) in your default browser")
     }
 }
@@ -135,11 +129,16 @@ final class BioStore {
     var labRoles: [LabRoleAssignmentDTO] = []
     var labProvenance: [LabProvenanceRecordDTO] = []
 
-    var privacyProfile: BioPrivacyProfileOption = .localOnly {
-        didSet { if oldValue != privacyProfile { researchPreview = nil } }
+    /// Derived strictly from Cloak's single global Security Profile (Local / Tor / Allow All) — never a per-app selector.
+    var globalNetworkSummary: String {
+        if settings.offlineSessionEnforced { return "Offline session" }
+        switch settings.effectiveSecurityProfile {
+        case .localOnly: return "Local only"
+        case .anonCloud: return "Tor"
+        case .privateCloud: return "Allow all"
+        }
     }
-    var requireTor = true { didSet { if oldValue != requireTor { researchPreview = nil } } }
-    var allowAnonPublicReads = false { didSet { if oldValue != allowAnonPublicReads { researchPreview = nil } } }
+
     var researchQuestion = "" { didSet { if oldValue != researchQuestion { researchPreview = nil } } }
     var researchQueryKind = "papers" { didSet { if oldValue != researchQueryKind { researchPreview = nil } } }
     var researchPreview: BioResearchPreviewResponseDTO?
@@ -221,11 +220,16 @@ final class BioStore {
     }
 
     private func gateParams() -> [String: Any] {
+        let profile = settings.effectiveSecurityProfile
+        let offline = settings.offlineSessionEnforced
+        let derivedPrivacy = (offline || profile == .localOnly) ? "localOnly" : "researchNetwork"
+        let requireTor = (profile != .privateCloud) || offline || settings.tokenTor
+        let allowAnonPublicReads = !offline && profile != .localOnly
         var params: [String: Any] = [
             "dataDir": dataDir,
             "securityProfile": settings.securityProfile.rawValue,
-            "privacyProfile": privacyProfile.rawValue,
-            "offlineSessionEnforced": settings.offlineSessionEnforced,
+            "privacyProfile": derivedPrivacy,
+            "offlineSessionEnforced": offline,
             "requireTor": requireTor,
             "allowAnonPublicReads": allowAnonPublicReads,
         ]

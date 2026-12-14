@@ -8,24 +8,6 @@ enum BioSubTab: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-enum BioPrivacyProfileOption: String, CaseIterable, Identifiable {
-    case localOnly = "localOnly"
-    case researchNetwork = "researchNetwork"
-    case publish = "publish"
-    case financial = "financial"
-    case legal = "legal"
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .localOnly: "Local-only"
-        case .researchNetwork: "Research Network"
-        case .publish: "Publish"
-        case .financial: "Financial"
-        case .legal: "Legal"
-        }
-    }
-}
-
 struct ScienceNetworkGateDTO: Codable, Sendable {
     let allowed: Bool
     let viaTor: Bool

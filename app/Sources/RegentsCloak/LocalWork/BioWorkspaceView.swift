@@ -94,7 +94,7 @@ struct BioWorkspaceView: View {
                 .applyBreakUILayoutDirection()
         }
         .task { store.refreshLocalEnvChecks() }
-        .task(id: [settings.securityProfile.rawValue, "\(settings.offlineSessionEnforced)", supervisor.torSocket ?? ""]) {
+        .task(id: [settings.securityProfile.rawValue, "\(settings.offlineSessionEnforced)", "\(settings.tokenTor)", supervisor.torSocket ?? ""]) {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive { return }
             #endif
@@ -107,44 +107,49 @@ struct BioWorkspaceView: View {
         let gateAllowed = activeSnap?.networkGate.allowed == true
         let viaTor = activeSnap?.networkGate.viaTor == true
         let gateReason = activeSnap?.networkGate.reason.map { ScienceUI.nonEmpty($0, "") } ?? ""
-        return VStack(alignment: .leading, spacing: 8) {
-            TMFlowLayout(spacing: 8) {
-                HStack(spacing: 6) {
-                    BrandLogoView(asset: .bio, size: 18)
-                    BrandLogoView(asset: .molecule, size: 18)
-                    Text("Bio & Molecule").font(.headline).accessibilityAddTraits(.isHeader)
-                }
-                StatusPill("Literature & Conformation Only", .ready, symbol: "book.closed")
-                    .help("Literature & Conformational Science Only — binder design, sequence optimization, wet-lab protocols, and pathogen engineering are permanently blocked.")
-                StatusPill(
-                    gateAllowed ? (viaTor ? "Tor-Routed" : "Network Open") : "Local-Only · 0 B Outbound",
-                    gateAllowed ? (viaTor ? .ready : .working) : .off,
-                    symbol: gateAllowed ? "network" : "lock.shield"
-                )
-                if store.isBusy { ProgressView().controlSize(.small) }
-                Picker("Privacy Profile", selection: $store.privacyProfile) {
-                    ForEach(BioPrivacyProfileOption.allCases) { Text(verbatim: $0.title).tag($0) }
-                }
-                .labelsHidden().controlSize(.small).frame(maxWidth: 200)
-                .accessibilityIdentifier("cloak.bio.privacyProfile")
-                .onChange(of: store.privacyProfile) { _, _ in Task { await store.syncAndLoad() } }
-                Button {
-                    store.refreshLocalEnvChecks()
-                    Task { await store.syncAndLoad() }
-                } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.cloakPush).controlSize(.small).accessibilityLabel("Refresh Bio & Molecule")
-            }
+        return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 12, verticalSpacing: 6) {
-                AdaptiveSegmentedPicker(title: "Bio Section", selection: $store.selectedSubTab) {
-                    ForEach(BioSubTab.allCases) { Text(verbatim: $0.rawValue).tag($0) }
-                }.accessibilityIdentifier("cloak.bio.subTabs")
+                HStack(spacing: 8) {
+                    BrandLogoView(asset: .bio, size: 20)
+                    BrandLogoView(asset: .molecule, size: 18)
+                    Text("Bio & Molecule").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    if store.isBusy { ProgressView().controlSize(.small) }
+                }
             } trailing: {
-                if !gateReason.isEmpty {
-                    Text(verbatim: gateReason).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(gateReason)
+                HStack(spacing: 10) {
+                    Text(verbatim: store.globalNetworkSummary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help("Controlled by Cloak's global Security setting (Local, Tor, or Allow All).")
+                    Button {
+                        store.refreshLocalEnvChecks()
+                        Task { await store.syncAndLoad() }
+                    } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.cloakPush).controlSize(.small).accessibilityLabel("Refresh Bio & Molecule")
                 }
             }
+            AdaptiveSegmentedPicker(title: "Bio Section", selection: $store.selectedSubTab) {
+                ForEach(BioSubTab.allCases) { Text(verbatim: $0.rawValue).tag($0) }
+            }
+            .accessibilityIdentifier("cloak.bio.subTabs")
         }
-        .padding(.horizontal, 18).padding(.vertical, 10).background(.bar.opacity(0.7))
+        .padding(.horizontal, 18).padding(.vertical, 12).background(.bar.opacity(0.6))
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.header",
+                tier: .surface,
+                title: "Bio & Molecule Workspace",
+                summary: "Science workspace governed strictly by Cloak's global Security Profile. Literature, patents, clinical trials, and benign conformational analysis only.",
+                fields: [
+                    CloakAgentField("Global Network Mode", store.globalNetworkSummary),
+                    CloakAgentField("Gate Allowed", gateAllowed ? (viaTor ? "Yes (Tor)" : "Yes (Direct)") : "No (0 B outbound)"),
+                    CloakAgentField("Gate Detail", gateReason.isEmpty ? "Inherited from global Security Profile" : gateReason),
+                    CloakAgentField("Safety Boundary", "Literature & Conformational Science Only (binder design, sequence optimization, wet-lab protocols, and pathogen engineering permanently blocked)"),
+                ],
+                mcpTools: ["cloak_bio_search_research", "cloak_bio_research", "cloak_mol_list_labs", "cloak_science_list_ops"]
+            ),
+            settings: settings
+        )
     }
 
     @ViewBuilder
@@ -152,11 +157,10 @@ struct BioWorkspaceView: View {
         @Bindable var store = store
         let isLocalOnly = activeSnap?.networkGate.allowed != true
         BioHardwareGaugeStrip(store: store, openNotebook: openNotebook, onExternalURL: onExternalURL)
-        BioConformationStudioView(isLocalOnly: isLocalOnly) { pdbURL, summary in
+        BioConformationStudioView(settings: settings, isLocalOnly: isLocalOnly) { pdbURL, summary in
             Task { await store.openBioEmu2Notebook(pdbURL: pdbURL, summary: summary, onOpenNotebook: openNotebook) }
         }
         openLabsIndexSection
-        transportControlsCard
     }
 
     private var openLabsIndexSection: some View {
@@ -184,6 +188,7 @@ struct BioWorkspaceView: View {
                     ForEach(projects.prefix(openlabsLimit)) { proj in
                         OpenLabsExploreCard(
                             project: proj,
+                            settings: settings,
                             onAnalyze: {
                                 Task {
                                     await store.analyzeInNotebook(
@@ -223,150 +228,142 @@ struct BioWorkspaceView: View {
                 ScienceUI.wrappedNote("OpenLabs publishing stays browser-handoff until a versioned write API is Live-verified.")
             }
             if let draft = store.stagedOpenLabsDraft ?? activeSnap?.openlabsDrafts?.first {
-                VStack(alignment: .leading, spacing: 6) {
-                    TMFlowLayout(spacing: 6) {
-                        StatusPill(draft.readyForReview ? "Disclosure Clear" : "Disclosure Blocked", draft.readyForReview ? .ready : .blocked)
-                        Text(verbatim: draft.title).font(.caption.weight(.semibold)).lineLimit(1)
-                    }
-                    Text(verbatim: "SHA-256 \(draft.frozenSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(draft.frozenSha256)
-                    TMFlowLayout(spacing: 8) {
-                        Button("Queue for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
-                            .buttonStyle(.cloakPush).controlSize(.small)
-                            .disabled(!draft.readyForReview || store.isBusy)
-                        if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(draft.disclosure?.exactPreview ?? draft.body, forType: .string)
-                                store.noticeText = "Copied clean OpenLabs draft to clipboard."
-                                onExternalURL(url)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("Copy & Open OpenLabs")
-                                    Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
+                AppleSettingsGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text(verbatim: draft.title).font(.callout.weight(.medium)).lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text(draft.readyForReview ? "Ready" : "Blocked")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(draft.readyForReview ? Color.green : Color.red)
+                        }
+                        Text(verbatim: "SHA-256 \(draft.frozenSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(draft.frozenSha256)
+                        TMFlowLayout(spacing: 10) {
+                            Button("Queue for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
+                                .buttonStyle(.cloakPush).controlSize(.small)
+                                .disabled(!draft.readyForReview || store.isBusy)
+                            if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
+                                AppleBlueLink(title: "Copy & Open OpenLabs", external: true) {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(draft.disclosure?.exactPreview ?? draft.body, forType: .string)
+                                    store.noticeText = "Copied clean OpenLabs draft to clipboard."
+                                    onExternalURL(url)
                                 }
                             }
-                            .buttonStyle(.cloakProminent).controlSize(.small)
                         }
                     }
+                    .padding(12)
                 }
-                .padding(10)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
-    }
-
-    private var transportControlsCard: some View {
-        @Bindable var store = store
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Transport & Anonymity Policy").font(.subheadline.weight(.semibold))
-            Toggle("Require Tor SOCKS5 (fail closed — zero clearnet fallback)", isOn: $store.requireTor)
-                .font(.callout)
-                .onChange(of: store.requireTor) { _, _ in Task { await store.syncAndLoad() } }
-            Toggle("Allow Anon-mode public reads over Tor only", isOn: $store.allowAnonPublicReads)
-                .font(.callout)
-                .onChange(of: store.allowAnonPublicReads) { _, _ in Task { await store.syncAndLoad() } }
-        }
-        .bioCard(pad: 14, radius: 12, fill: 0.025)
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
     }
 
     private var identitiesAndOpsDisclosure: some View {
         let ops = activeSnap?.operations ?? []
         let idents = activeSnap?.identities ?? []
-        return VStack(alignment: .leading, spacing: 0) {
+        return AppleSettingsGroup {
             Button {
                 showGovernanceDrawer.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: showGovernanceDrawer ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
-                    Text(verbatim: "\(ScienceUI.plural(idents.count, "Isolated Identity", "Isolated Identities")) & Durable Operation Journal")
-                        .font(.subheadline.weight(.semibold)).monospacedDigit()
-                    StatusPill(ScienceUI.plural(ops.count, "op", "ops"), ops.isEmpty ? .off : .working)
+                    Text("Keys & Activity")
+                        .font(.callout.weight(.medium))
                     Spacer(minLength: 4)
+                    Text(verbatim: "\(ScienceUI.plural(idents.count, "key", "keys")) · \(ScienceUI.plural(ops.count, "item", "items"))")
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                 }
+                .padding(.horizontal, 14).padding(.vertical, 11)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if showGovernanceDrawer {
-                VStack(alignment: .leading, spacing: 10) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 8)], spacing: 8) {
-                        ForEach(idents.prefix(identsLimit)) { ident in
-                            let identLabel = ScienceUI.nonEmpty(ident.label, ident.kind)
-                            VStack(alignment: .leading, spacing: 6) {
-                                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                                    Text(verbatim: identLabel).font(.caption.weight(.medium)).lineLimit(2)
-                                        .frame(minWidth: 0, alignment: .leading).help(identLabel)
-                                } trailing: {
-                                    TMFlowLayout(spacing: 6) {
-                                        StatusPill(ident.configured ? "Configured" : "Not Set", ident.configured ? .ready : .off).fixedSize()
-                                        Text("No Agent").font(.caption2).foregroundStyle(.secondary).fixedSize()
-                                    }
-                                }
-                                if let hint = ident.configuredHint, !hint.isEmpty {
-                                    Text(verbatim: hint).font(.caption2).foregroundStyle(.secondary)
-                                }
+                Divider()
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
+                        if idx > 0 { Divider().padding(.leading, 14) }
+                        let identLabel = ScienceUI.nonEmpty(ident.label, ident.kind)
+                        AppleSettingsRow(
+                            identLabel,
+                            subtitle: ident.configuredHint ?? (ident.configured ? "Saved locally" : "Not configured")
+                        ) {
+                            HStack(spacing: 8) {
+                                Text(ident.configured ? "Set" : "Not set")
+                                    .font(.callout).foregroundStyle(.secondary)
                                 if ident.configurableInGui == true {
-                                    TMFlowLayout(spacing: 6) {
-                                        Button(ident.configured ? "Replace Key…" : "Set Key…") {
-                                            identitySecretInput = ""
-                                            editingIdentity = ident
-                                        }.buttonStyle(.cloakPush).controlSize(.mini)
-                                        if ident.configured {
-                                            Button("Clear") { Task { await store.clearIdentity(kind: ident.kind) } }
-                                                .buttonStyle(.cloakPush).controlSize(.mini).disabled(store.isBusy)
-                                        }
+                                    Button(ident.configured ? "Edit…" : "Set…") {
+                                        identitySecretInput = ""
+                                        editingIdentity = ident
+                                    }.buttonStyle(.cloakPush).controlSize(.small)
+                                    if ident.configured {
+                                        Button("Clear") { Task { await store.clearIdentity(kind: ident.kind) } }
+                                            .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                                     }
                                 }
                             }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
                         }
                     }
-                    BioPagedFooter(total: idents.count, limit: $identsLimit, step: 25, noun: "identities")
+                    if idents.count > identsLimit {
+                        BioPagedFooter(total: idents.count, limit: $identsLimit, step: 25, noun: "keys")
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                    }
+                    Divider()
                     if ops.isEmpty {
-                        ScienceUI.wrappedNote("No queued Bio/Molecule operations yet.")
+                        Text("No pending actions.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
                     } else {
-                        ForEach(ops.prefix(opsLimit)) { op in
+                        ForEach(Array(ops.prefix(opsLimit).enumerated()), id: \.element.id) { idx, op in
+                            if idx > 0 { Divider().padding(.leading, 14) }
                             let phase = ScienceUI.opPhaseStatus(op.phase)
-                            AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    TMFlowLayout(spacing: 6) {
-                                        Text(verbatim: op.summary).font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                                        StatusPill(phase.title, phase.tone)
-                                    }
-                                    Text(verbatim: "sha256 \(op.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(op.payloadSha256)
-                                    if !ScienceUI.nonEmpty(op.exactEffect, "").isEmpty {
-                                        ScienceUI.wrappedNote(op.exactEffect)
-                                    }
-                                }.frame(minWidth: 0, alignment: .leading)
-                            } trailing: {
-                                TMFlowLayout(spacing: 6) {
+                            AppleSettingsRow(
+                                op.summary,
+                                subtitle: ScienceUI.nonEmpty(op.exactEffect, "sha256 \(op.payloadSha256.prefix(12))…")
+                            ) {
+                                HStack(spacing: 8) {
+                                    Text(verbatim: phase.title)
+                                        .font(.caption)
+                                        .foregroundStyle(op.phase == "prepared" ? Color.orange : .secondary)
                                     if op.phase == "prepared" {
                                         Button("Approve") { Task { await store.approveOperation(op) } }
-                                            .buttonStyle(.cloakProminent).controlSize(.mini).fixedSize()
+                                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                                             .disabled(store.isBusy)
-                                            .help("Human-only approval binding payload sha256:\(op.payloadSha256)")
                                     }
                                     if op.phase == "prepared" || op.phase == "approved" {
                                         Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
-                                            .buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+                                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                                             .disabled(store.isBusy)
                                     }
                                 }
                             }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
                         }
-                        BioPagedFooter(total: ops.count, limit: $opsLimit, step: 20, noun: "ops")
+                        if ops.count > opsLimit {
+                            BioPagedFooter(total: ops.count, limit: $opsLimit, step: 20, noun: "actions")
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                        }
                     }
-                }.padding(.top, 10)
+                }
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.02)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.governance.identities",
+                tier: .group,
+                title: "Isolated Identities & Operation Journal",
+                summary: "5 isolated identities (owner-only 0600 custody, never exposed to MCP) and crash-safe durable operation journal.",
+                fields: [
+                    CloakAgentField("Identities", "\(idents.count)"),
+                    CloakAgentField("Journal Ops", "\(ops.count)"),
+                    CloakAgentField("Owner Signing Gate", "Touch ID / OwnerAuth (bypassGrace: true)"),
+                ],
+                mcpTools: ["cloak_science_list_ops", "cloak_science_get_op", "cloak_science_reconcile_op"]
+            ),
+            settings: settings
+        )
     }
 
     private func identityCredentialSheet(_ ident: ScienceIdentityStatusDTO) -> some View {
@@ -432,6 +429,7 @@ extension View {
 
 private struct OpenLabsExploreCard: View {
     let project: OpenLabsProjectDTO
+    let settings: AppSettings
     let onAnalyze: () -> Void
     let onExternalURL: (URL) -> Void
     @State private var isHovered = false
@@ -440,23 +438,36 @@ private struct OpenLabsExploreCard: View {
         let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
         let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
         let ev = ScienceUI.evidenceStatus(project.evidenceState)
-        VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 6) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
-                StatusPill(ev.title, ev.tone)
-                Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            }
-            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 4).help(summary) }
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
+            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
+            Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             Spacer(minLength: 2)
-            TMFlowLayout(spacing: 8) {
-                Button("Analyze in marimo", action: onAnalyze).buttonStyle(.cloakProminent).controlSize(.small)
+            HStack(spacing: 12) {
+                Button("Open in marimo", action: onAnalyze).buttonStyle(.cloakPush).controlSize(.small)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
-                    ScienceUI.externalLinkButton("Open in Browser", url: url, onExternalURL: onExternalURL)
+                    AppleBlueLink(title: "OpenLabs", external: true) { onExternalURL(url) }
                 }
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: isHovered ? 0.045 : 0.025)
+        .bioCard(pad: 14, radius: 10, fill: isHovered ? 0.05 : 0.035)
         .onHover { isHovered = $0 }
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.explore.study.\(project.projectId)",
+                tier: .row,
+                title: title,
+                summary: "OpenLabs Index catalog entry.",
+                fields: [
+                    CloakAgentField("Project ID", project.projectId, monospaced: true),
+                    CloakAgentField("Evidence Grade", ev.title),
+                    CloakAgentField("Citations", "\(project.citationCount)"),
+                    CloakAgentField("Browser URL", project.browserUrl, monospaced: true),
+                ],
+                mcpTools: ["cloak_bio_get_project", "cloak_bio_search_research", "cloak_notebook_create"]
+            ),
+            settings: settings
+        )
     }
 }

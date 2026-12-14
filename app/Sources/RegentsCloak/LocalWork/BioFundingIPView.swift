@@ -1,7 +1,7 @@
 import CloakControl
 import SwiftUI
 
-/// Phase 6: Unified Read-Only Bio Launchpad Watchlist + Molecule IP & Tokenization Inspector.
+/// Phase 6: Apple System Settings-style Bio Launchpad Watchlist + Molecule IP & Tokenization Inspector.
 /// Strictly separates Onchain State from Legal Rights ("Rights interpretation: Not computed by Cloak").
 struct BioFundingIPView: View {
     @Bindable var store: BioStore
@@ -16,35 +16,37 @@ struct BioFundingIPView: View {
     private var contracts: [ContractManifestEntryDTO] { activeSnap?.contracts ?? [] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 18) {
             launchpadSection
             moleculeTokenizationSection
             compiledContractsSection
         }
     }
 
-    // MARK: - Bio Launchpad (Science-First Read-Only Discovery + Watchlist)
+    // MARK: - Bio Launchpad (Science-First Watchlist)
 
     private var launchpadSection: some View {
         let watchedCount = launches.filter(\.watched).count
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
-                    ScienceUI.wrappedNote("Science thesis first. Funding writes remain disabled until launchpad contracts are Live-verified.")
+                    ScienceUI.wrappedNote("Read-only research watchlist. Direct participation stays off until launch contracts are verified.")
                 }
             } trailing: {
                 Text(verbatim: "\(ScienceUI.plural(watchedCount, "watched", "watched")) · \(ScienceUI.plural(launches.count, "listing", "listings"))")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
 
             if launches.isEmpty {
                 ScienceUI.wrappedNote("No Bio Launchpad listings loaded.")
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
-                    ForEach(launches.prefix(launchesLimit)) { item in
-                        BioLaunchCard(
+                AppleSettingsGroup {
+                    ForEach(Array(launches.prefix(launchesLimit).enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 { Divider().padding(.leading, 14) }
+                        BioLaunchRow(
                             listing: item,
+                            settings: store.settings,
                             isBusy: store.isBusy,
                             onToggleWatch: { Task { await store.toggleLaunchWatchlist(launchID: item.launchId) } },
                             onExternalURL: onExternalURL
@@ -54,84 +56,85 @@ struct BioFundingIPView: View {
                 BioPagedFooter(total: launches.count, limit: $launchesLimit, step: 20, noun: "listings")
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.025)
     }
 
     // MARK: - Molecule Unified IP & Tokenization Inspector (Onchain != Legal)
 
     private var moleculeTokenizationSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Molecule IP & Tokenization Inspector").font(.headline).accessibilityAddTraits(.isHeader)
-                    ScienceUI.wrappedNote("Base Labs (Source-observed) and Legacy Ethereum IP-NFT (Documented) stay strictly read-only.")
-                }
-            } trailing: {
-                StatusPill("Read-Only Inspector", .off, symbol: "eye")
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Molecule IP & Tokenization").font(.headline).accessibilityAddTraits(.isHeader)
+                ScienceUI.wrappedNote("View-only inspector separating onchain records from legal patent rights.")
             }
 
             if inspections.isEmpty {
-                ScienceUI.wrappedNote("No tokenization contracts loaded.")
+                ScienceUI.wrappedNote("No tokenization records loaded.")
             } else {
                 ForEach(inspections.prefix(inspectionsLimit)) { item in
-                    TokenizationSplitCard(inspection: item, onExternalURL: onExternalURL)
+                    TokenizationSplitCard(inspection: item, settings: store.settings, onExternalURL: onExternalURL)
                 }
                 BioPagedFooter(total: inspections.count, limit: $inspectionsLimit, step: 20, noun: "targets")
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.025)
     }
 
     // MARK: - Compiled Pinned Contract Manifest (Full-Row Clickable Disclosure)
 
     private var compiledContractsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        AppleSettingsGroup {
             Button {
                 showContracts.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: showContracts ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
-                    Text(verbatim: "Pinned Contract Registry (\(contracts.count.formatted()))")
-                        .font(.subheadline.weight(.semibold)).monospacedDigit()
+                    Text("Contract Registry")
+                        .font(.callout.weight(.medium))
                     Spacer(minLength: 4)
-                    Text("Fail-closed · Runtime APIs cannot widen")
-                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: ScienceUI.plural(contracts.count, "contract", "contracts"))
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                 }
+                .padding(.horizontal, 14).padding(.vertical, 11)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(.isHeader)
 
             if showContracts {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 8)], spacing: 8) {
-                    ForEach(contracts.prefix(20)) { c in
-                        let ev = ScienceUI.evidenceStatus(c.evidenceState)
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: "\(c.name) · Chain \(c.chainId)")
-                                    .font(.caption.weight(.medium)).monospacedDigit()
-                                Text(verbatim: c.address)
-                                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .environment(\.layoutDirection, .leftToRight)
-                                    .help(c.address)
-                            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            StatusPill(ev.title, ev.tone)
-                        }
-                        .padding(8)
-                        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+                Divider()
+                ForEach(Array(contracts.prefix(20).enumerated()), id: \.element.id) { idx, c in
+                    if idx > 0 { Divider().padding(.leading, 14) }
+                    let ev = ScienceUI.evidenceStatus(c.evidenceState)
+                    AppleSettingsRow(
+                        c.name,
+                        subtitle: c.address
+                    ) {
+                        Text(verbatim: "\(ev.title) · Chain \(c.chainId)")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
-                .padding(.top, 4)
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.02)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.funding.contracts",
+                tier: .group,
+                title: "Pinned Contract Registry",
+                summary: "Compile-time manifest of Molecule & Bio Protocol contracts. Runtime API responses cannot widen write eligibility.",
+                fields: [
+                    CloakAgentField("Entries", "\(contracts.count)"),
+                    CloakAgentField("Write Policy", "Fail-closed unless Live-verified in official registry"),
+                ],
+                mcpTools: ["cloak_mol_get_tokenization", "cloak_bio_list_launches"]
+            ),
+            settings: store.settings
+        )
     }
 }
 
-private struct BioLaunchCard: View {
+private struct BioLaunchRow: View {
     let listing: BioLaunchListingDTO
+    let settings: AppSettings
     let isBusy: Bool
     let onToggleWatch: () -> Void
     let onExternalURL: (URL) -> Void
@@ -139,104 +142,93 @@ private struct BioLaunchCard: View {
     var body: some View {
         let title = ScienceUI.nonEmpty(listing.name, listing.launchId)
         let ev = ScienceUI.evidenceStatus(listing.evidenceState, readOnlySuffix: true)
-        VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 6) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
-                StatusPill(ev.title, ev.tone)
-            }
-            ScienceUI.wrappedNote(listing.thesisSummary, color: .primary, lineLimit: 4)
-            ScienceUI.wrappedNote(listing.fundingStatus)
-            Text(verbatim: "Chain \(listing.chainId) · \(listing.contractAddress)")
-                .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .environment(\.layoutDirection, .leftToRight)
-                .help(listing.contractAddress)
-            Spacer(minLength: 2)
-            TMFlowLayout(spacing: 8) {
-                Button {
-                    onToggleWatch()
-                } label: {
-                    Label(listing.watched ? "Watching" : "Watch", systemImage: listing.watched ? "bookmark.fill" : "bookmark")
-                }
-                .buttonStyle(.cloakPush).controlSize(.small)
-                .disabled(isBusy)
+        AppleSettingsRow(
+            title,
+            subtitle: "\(listing.thesisSummary) · \(listing.fundingStatus)"
+        ) {
+            HStack(spacing: 10) {
                 if let url = URL(string: listing.browserUrl), url.scheme == "https" {
-                    ScienceUI.externalLinkButton("Open on Bio", url: url, onExternalURL: onExternalURL)
+                    AppleBlueLink(title: "Bio", external: true) { onExternalURL(url) }
                 }
+                Button(listing.watched ? "Watching" : "Watch", action: onToggleWatch)
+                    .buttonStyle(.cloakPush).controlSize(.small)
+                    .disabled(isBusy)
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: 0.025)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.funding.launchpad.\(listing.launchId)",
+                tier: .row,
+                title: title,
+                summary: "Science-first Bio Launchpad listing (read-only).",
+                fields: [
+                    CloakAgentField("Launch ID", listing.launchId, monospaced: true),
+                    CloakAgentField("Evidence Grade", ev.title),
+                    CloakAgentField("Chain ID", "\(listing.chainId)", monospaced: true),
+                    CloakAgentField("Contract", listing.contractAddress, monospaced: true),
+                    CloakAgentField("Writes Supported", listing.writeSupported ? "Yes" : "No (fail-closed)"),
+                ],
+                mcpTools: ["cloak_bio_list_launches", "cloak_bio_propose_launch_action"]
+            ),
+            settings: settings
+        )
     }
 }
 
 private struct TokenizationSplitCard: View {
     let inspection: MoleculeTokenizationInspectionDTO
+    let settings: AppSettings
     let onExternalURL: (URL) -> Void
 
     var body: some View {
         let chain = inspection.onchainState
         let legal = inspection.legalRights
         let ev = ScienceUI.evidenceStatus(chain.evidenceState, readOnlySuffix: true)
-        VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: ScienceUI.nonEmpty(inspection.title, inspection.targetId))
-                .font(.callout.weight(.semibold))
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    onchainCard(chain: chain, ev: ev).frame(minWidth: 260, maxWidth: .infinity)
-                    legalCard(legal: legal).frame(minWidth: 260, maxWidth: .infinity)
+        let title = ScienceUI.nonEmpty(inspection.title, inspection.targetId)
+        AppleSettingsGroup {
+            VStack(alignment: .leading, spacing: 0) {
+                AppleSettingsRow(title, subtitle: chain.observedSummary) {
+                    Text(verbatim: "\(chain.contractName) · \(chain.chainName)")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    onchainCard(chain: chain, ev: ev)
-                    legalCard(legal: legal)
+                Divider().padding(.leading, 14)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: legal.rightsInterpretation)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("cloak.bio.funding.rightsNotComputed")
+                    ScienceUI.wrappedNote(legal.ownershipWarning)
+                    ScienceUI.wrappedNote("Agents cannot accept legal terms, transfer lab ownership, or compute patent ownership percentages.")
+                    if let url = URL(string: legal.browserHandoffUrl), url.scheme == "https" {
+                        AppleBlueLink(title: "Review legal terms on Molecule", external: true) {
+                            onExternalURL(url)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: 0.02)
-    }
-
-    private func onchainCard(chain: OnchainIpStateDTO, ev: (title: String, tone: Tone)) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {
-                Label("Onchain State", systemImage: "link").font(.caption.weight(.semibold))
-            } trailing: {
-                StatusPill(ev.title, ev.tone)
-            }
-            Text(verbatim: "\(chain.contractName) · \(chain.chainName) (Chain \(chain.chainId))")
-                .font(.caption.weight(.medium)).monospacedDigit()
-            Text(verbatim: chain.contractAddress)
-                .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .environment(\.layoutDirection, .leftToRight)
-                .help(chain.contractAddress)
-            Text(verbatim: chain.eip55Verified ? "EIP-55 checksum verified · Read-only" : "Lowercase address — pending EIP-55 checksum corroboration · Read-only")
-                .font(.caption2).foregroundStyle(chain.eip55Verified ? .secondary : .orange)
-            ScienceUI.wrappedNote(chain.observedSummary)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private func legalCard(legal: LegalRightsNoticeDTO) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {
-                Label("Legal Rights", systemImage: "scale.3d").font(.caption.weight(.semibold)).foregroundStyle(.orange)
-            } trailing: {
-                StatusPill("Human Only", .working, symbol: "person.badge.shield.checkmark")
-            }
-            Text(verbatim: legal.rightsInterpretation)
-                .font(.callout.weight(.semibold)).foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("cloak.bio.funding.rightsNotComputed")
-            ScienceUI.wrappedNote(legal.ownershipWarning, color: .primary)
-            ScienceUI.wrappedNote("Agents cannot accept legal terms, transfer lab ownership, or compute patent ownership percentages.")
-            if let url = URL(string: legal.browserHandoffUrl), url.scheme == "https" {
-                ScienceUI.externalLinkButton("Review on Molecule", url: url, onExternalURL: onExternalURL)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.75))
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.funding.ip.\(inspection.targetId)",
+                tier: .group,
+                title: title,
+                summary: "Molecule onchain vs. legal rights inspection record.",
+                fields: [
+                    CloakAgentField("Protocol", chain.`protocol`),
+                    CloakAgentField("Evidence Grade", ev.title),
+                    CloakAgentField("Chain", "\(chain.chainName) (\(chain.chainId))", monospaced: true),
+                    CloakAgentField("Contract", chain.contractAddress, monospaced: true),
+                    CloakAgentField("EIP-55 Verified", chain.eip55Verified ? "Yes" : "No (lowercase pending corroboration)"),
+                    CloakAgentField("Writes Supported", chain.writeSupported ? "Yes" : "No (read-only)"),
+                    CloakAgentField("Legal Terms", "Human only (legal_non_delegable)"),
+                ],
+                mcpTools: ["cloak_mol_get_tokenization", "cloak_mol_propose_tokenization"]
+            ),
+            settings: settings
+        )
     }
 }

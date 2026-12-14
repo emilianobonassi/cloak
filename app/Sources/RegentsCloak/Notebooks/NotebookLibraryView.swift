@@ -613,7 +613,12 @@ struct NotebookLibraryView: View {
 
             if let prev = store.hubDisclosurePreview {
                 VStack(alignment: .leading, spacing: 5) {
-                    StatusPill(prev.readyForPublish ? "Disclosure Clear" : "Disclosure Blocked", prev.readyForPublish ? .ready : .blocked)
+                    HStack(spacing: 6) {
+                        Circle().fill(prev.readyForPublish ? Color.green : Color.red).frame(width: 7, height: 7)
+                        Text(prev.readyForPublish ? "Disclosure Clear" : "Disclosure Blocked")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(prev.readyForPublish ? Color.green : Color.red)
+                    }
                     if !prev.readyForPublish, let scan = prev.leakScan {
                         let reasons = [
                             scan.secretCount > 0 ? "\(scan.secretCount) secret(s)" : nil,
