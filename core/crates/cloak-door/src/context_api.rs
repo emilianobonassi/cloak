@@ -454,7 +454,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         }
                     }
                 }
-                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| d.domain_id != "taskmarket" && d.domain_id != "imd") => {
+                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl")) => {
                     let is_remote = allowed_tools.is_some();
                     let action = args.get("action").and_then(Value::as_str);
                     let required_scope: Option<ContextPermissionScope> = match n {
@@ -536,18 +536,20 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
                         Ok(_) => {
                             let offline = backend.offline_session_enforced();
-                            if offline && (is_remote || n == "cloak_pearl_propose_run") {
+                            let profile = if offline {
+                                SecurityProfile::LocalOnly
+                            } else {
+                                backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0)
+                            };
+                            if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, Some(profile), offline) {
+                                Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
+                            } else if offline && (is_remote || n == "cloak_pearl_propose_run") {
                                 Err(DoorFailure::new(
                                     StatusCode::FORBIDDEN,
                                     "network_gate_blocked",
                                     "Strict Offline Session blocks Pearl cloud runs and remote MCP access.",
                                 ))
                             } else {
-                                let profile = if offline {
-                                    SecurityProfile::LocalOnly
-                                } else {
-                                    backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0)
-                                };
                                 let data_dir = backend.taskmarket_data_dir();
                                 let p_ctx = cloak_core::PearlMcpDispatchContext {
                                     data_dir: &data_dir,

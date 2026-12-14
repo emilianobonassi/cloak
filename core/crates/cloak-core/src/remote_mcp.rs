@@ -132,7 +132,7 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
             if grant.read || grant.propose {
                 allowed_tools.extend(desc.read_tools.iter().map(|s| (*s).to_string()));
             }
-            if grant.propose {
+            if grant.propose && desc.remote_propose_safe {
                 allowed_tools.extend(desc.propose_tools.iter().map(|s| (*s).to_string()));
             }
         }

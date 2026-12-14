@@ -33,6 +33,7 @@ use crate::notebooks::{
     NotebookDocument, NotebookMcpContext, dispatch_notebook_mcp_tool_with_context,
     notebook_mcp_tool_definitions,
 };
+use crate::pearl::{PEARL_MCP_READ_TOOLS, pearl_mcp_tool_definitions};
 use crate::regents_work::validate_tor_socks_proxy;
 use crate::remote_mcp::{
     REMOTE_MCP_ARKHAI_PROPOSE_TOOLS, REMOTE_MCP_ARKHAI_READ_TOOLS, REMOTE_MCP_CONTEXT_TOOLS,
@@ -547,6 +548,7 @@ pub struct DomainMcpDescriptor {
     pub propose_tools: &'static [&'static str],
     pub corpus_tools: &'static [&'static str],
     pub remote_safe: bool,
+    pub remote_propose_safe: bool,
     pub remote_private_cloud_only: bool,
 }
 
@@ -579,6 +581,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
             "cloak_tm_stage_and_check",
         ],
         remote_safe: true,
+        remote_propose_safe: true,
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
@@ -592,6 +595,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: REMOTE_MCP_SCIENCE_PROPOSE_TOOLS,
         corpus_tools: &["cloak_mol_stage_upload", "cloak_bio_stage_openlabs_post"],
         remote_safe: true,
+        remote_propose_safe: true,
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
@@ -605,6 +609,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS,
         corpus_tools: &[],
         remote_safe: true,
+        remote_propose_safe: true,
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
@@ -625,6 +630,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: LOCAL_AI_PROPOSE_TOOLS,
         corpus_tools: &[],
         remote_safe: false,
+        remote_propose_safe: false,
         remote_private_cloud_only: false,
     },
     DomainMcpDescriptor {
@@ -638,6 +644,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: REMOTE_MCP_IMD_PROPOSE_TOOLS,
         corpus_tools: &["cloak_imd_draft_request"],
         remote_safe: true,
+        remote_propose_safe: true,
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
@@ -651,6 +658,21 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: REMOTE_MCP_ARKHAI_PROPOSE_TOOLS,
         corpus_tools: &["cloak_arkhai_compare_quotes", "cloak_arkhai_propose_deal"],
         remote_safe: true,
+        remote_propose_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "pearl",
+        display_name: "Pearl Inference",
+        sphere: "localWork",
+        tab_id: "pearl",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_pearl_"],
+        read_tools: PEARL_MCP_READ_TOOLS,
+        propose_tools: &["cloak_pearl_propose_run"],
+        corpus_tools: &[],
+        remote_safe: true,
+        remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
@@ -664,6 +686,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: &[],
         corpus_tools: &[],
         remote_safe: false,
+        remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
 ];
@@ -685,7 +708,9 @@ pub fn is_registered_remote_safe_tool(name: &str) -> bool {
         return true;
     }
     DOMAIN_REGISTRY.iter().any(|d| {
-        d.remote_safe && (d.read_tools.contains(&name) || d.propose_tools.contains(&name))
+        d.remote_safe
+            && (d.read_tools.contains(&name)
+                || (d.remote_propose_safe && d.propose_tools.contains(&name)))
     })
 }
 
@@ -701,6 +726,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(science_mcp_tool_definitions());
     out.extend(notebook_mcp_tool_definitions());
     out.extend(arkhai_mcp_tool_definitions());
+    out.extend(pearl_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }

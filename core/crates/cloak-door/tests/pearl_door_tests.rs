@@ -383,7 +383,12 @@ fn watchdog_p1_cloud_route_settings_preserves_pearl_residency_custom_url_and_tor
     assert_eq!(reloaded.pearl_custom_base_url.as_deref(), Some("https://eu-proxy.pearl.example.com/v1"));
     assert!(reloaded.pearl_tor);
 
-    let legacy: CloakConfig = serde_json::from_str("{}").unwrap();
+    let mut legacy_json = serde_json::to_value(CloakConfig::default()).unwrap();
+    let obj = legacy_json.as_object_mut().unwrap();
+    obj.remove("pearlResidency");
+    obj.remove("pearlCustomBaseUrl");
+    obj.remove("pearlTor");
+    let legacy: CloakConfig = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(legacy.pearl_residency, PearlResidency::Global);
     assert_eq!(legacy.pearl_custom_base_url, None);
     assert!(!legacy.pearl_tor);

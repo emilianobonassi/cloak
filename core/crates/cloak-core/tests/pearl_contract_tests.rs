@@ -316,6 +316,23 @@ fn state_persistence_corrupt_quarantine_mcp_tools_and_mediation_latency() {
         assert!(is_remote_mcp_safe_tool(ro), "{ro} should be allowed for remote read leases");
     }
     assert!(!is_remote_mcp_safe_tool("cloak_pearl_propose_run"));
+    let pearl_desc = cloak_core::domain_mcp_registry().iter().find(|d| d.domain_id == "pearl").expect("pearl domain registered");
+    assert_eq!(pearl_desc.posture_support, "privateCloudOnly");
+    assert_eq!(pearl_desc.read_tools.len() + pearl_desc.propose_tools.len(), 6);
+    assert!(pearl_desc.remote_safe && !pearl_desc.remote_propose_safe);
+    let mut grants = std::collections::BTreeMap::new();
+    grants.insert("pearl".into(), cloak_core::DomainGrant { read: true, propose: true });
+    let lease = cloak_core::create_remote_mcp_lease(
+        dir.path(),
+        8742,
+        &cloak_core::RemoteMcpLeaseOptions { allow_context_read: false, domain_grants: grants, ..Default::default() },
+        SecurityProfile::PrivateCloud,
+        false,
+    ).unwrap();
+    for ro in PEARL_MCP_READ_TOOLS {
+        assert!(lease.lease.allowed_tools.iter().any(|t| t == ro), "missing remote pearl read tool {ro}");
+    }
+    assert!(!lease.lease.allowed_tools.iter().any(|t| t == "cloak_pearl_propose_run"), "propose_run must never be granted remotely");
 
     let ctx_local = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::LocalOnly, has_api_key: true, is_remote_lease: false, offline_session_enforced: false };
     assert!(dispatch_pearl_mcp_tool(&ctx_local, "cloak_pearl_propose_run", &json!({"model": "pearl/eu-model", "prompt": "hi"})).is_err());
