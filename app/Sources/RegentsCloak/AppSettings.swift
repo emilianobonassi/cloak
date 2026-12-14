@@ -36,7 +36,7 @@ final class AppSettings {
         case localUseDownloadedVoice, spendGuardEnabled, spendDailyLimitUSD
         case spendMonthlyLimitUSD, spendPerCallLimitUSD, spendAllowedNetworks
         case localReasoningEffort, externalLocalServerURL, externalLocalModelID
-        case externalLocalServerName, externalLocalEngine, smartPrivatePreset, smartAutoFailover
+        case externalLocalServerName, externalLocalEngine, customLocalServerEndpoints, smartPrivatePreset, smartAutoFailover
         case servingPauseOnBattery, servingPauseOnHighThermal, servingQuietHoursEnabled
         case servingQuietStartHour, servingQuietEndHour, servingInUseComputePercent
         case servingInUseMaxRAMGB, servingIdleComputePercent, servingIdleMaxRAMGB
@@ -361,6 +361,34 @@ final class AppSettings {
         }
     }
     var externalLocalSelection: ExternalLocalSelection? { read(\.externalLocalSelection, Self.externalLocalSelection(in:)) }
+    var customLocalServerEndpoints: [String] {
+        get { access(keyPath: \.customLocalServerEndpoints); return defaults.stringArray(forKey: Key.customLocalServerEndpoints.rawValue) ?? [] }
+        set {
+            let cleaned = newValue.compactMap {
+                URL(string: $0).flatMap(LocalServerDiscovery.numericLoopbackURL)?
+                    .absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            }
+            let unique = (Array(NSOrderedSet(array: cleaned)) as? [String]) ?? cleaned
+            write(\.customLocalServerEndpoints, .customLocalServerEndpoints, Array(unique.prefix(8)))
+        }
+    }
+    @discardableResult
+    func addCustomLocalServerEndpoint(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let candidate = (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")) ? trimmed : "http://\(trimmed)"
+        guard let url = URL(string: candidate), let numeric = LocalServerDiscovery.numericLoopbackURL(url) else { return false }
+        let canonical = numeric.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var list = customLocalServerEndpoints
+        if list.contains(canonical) { return true }
+        guard list.count < 8 else { return false }
+        list.append(canonical)
+        customLocalServerEndpoints = list
+        return true
+    }
+    func removeCustomLocalServerEndpoint(_ endpoint: String) {
+        customLocalServerEndpoints = customLocalServerEndpoints.filter { $0 != endpoint }
+    }
     func selectExternalLocal(_ model: DiscoveredLocalModel?) {
         withMutation(keyPath: \.externalLocalSelection) {
             if let model, LocalServerDiscovery.isLoopback(model.baseURL) {

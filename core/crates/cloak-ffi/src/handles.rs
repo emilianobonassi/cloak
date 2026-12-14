@@ -296,13 +296,18 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         (HandleInner::LocalTextStream { translator: stream, allow_tools }, "push") => {
             use cloak_door::StreamEvent;
             let bytes = b64_decode(&ffi_params!(params; chunk_base64: String).chunk_base64)?;
-            let (mut text_buf, mut thinking_buf, mut finish) = (String::new(), String::new(), None);
+            let (mut text_buf, mut thinking_buf, mut finish, mut observed_model) = (String::new(), String::new(), None, None);
             let mut completed_tool_calls: Vec<Value> = Vec::new();
             for event in stream.push_bytes(&bytes) {
                 match event {
+                    StreamEvent::Started { model_version, .. } => {
+                        if let Some(m) = model_version.filter(|s| !s.trim().is_empty()) {
+                            observed_model = Some(m);
+                        }
+                    }
                     StreamEvent::TextDelta { text } => text_buf.push_str(&text),
                     StreamEvent::ReasoningDelta { text } => thinking_buf.push_str(&text),
-                    StreamEvent::Started { .. } | StreamEvent::UsageUpdate { .. } => {}
+                    StreamEvent::UsageUpdate { .. } => {}
                     StreamEvent::ToolCallDelta { .. } if *allow_tools => {}
                     StreamEvent::Completed { finish_reason, tool_calls, .. } if tool_calls.is_empty() || *allow_tools => {
                         for tc in tool_calls {
@@ -327,6 +332,7 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
                 }
             }
             let mut delta = serde_json::Map::new();
+            if let Some(m) = observed_model { delta.insert("model".into(), json!(m)); }
             if !text_buf.is_empty() { delta.insert("text".into(), json!(text_buf)); }
             if !thinking_buf.is_empty() { delta.insert("thinking".into(), json!(thinking_buf)); }
             if !completed_tool_calls.is_empty() { delta.insert("toolCalls".into(), Value::Array(completed_tool_calls)); }

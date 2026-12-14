@@ -308,9 +308,10 @@ public enum LocalServerDiscovery {
             streamModel: streaming ? modelID : nil, allowTools: !textOnly, onPartial: streaming ? onPartial : nil
         )
         try Task.checkCancellation()
-        struct Check: Encodable { let completionBase64, model: String; let textOnly: Bool }
+        struct Check: Encodable { let completionBase64, model: String; let textOnly, strictModelEcho: Bool }
         try CloakFFI.invokeVoid("local_server.validate_completion", params: Check(
-            completionBase64: reply.base64EncodedString(), model: modelID, textOnly: textOnly))
+            completionBase64: reply.base64EncodedString(), model: modelID,
+            textOnly: textOnly, strictModelEcho: serverKind == .mlxServe))
         return reply
     }
 
@@ -427,13 +428,13 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
         let function: Fn
     }
     private struct Delta: Decodable {
-        let text, thinking, finish: String?
+        let model, text, thinking, finish: String?
         let toolCalls: [ToolCallWire]?
     }
     private enum Mode {
         case undecided
         case buffered(HTTPURLResponse, Data)
-        case sse(parser: CloakFFIHandle, event: Data, text: String, thinking: String, emptyLine: Bool, prevWasCR: Bool)
+        case sse(parser: CloakFFIHandle, event: Data, observedModel: String?, text: String, thinking: String, emptyLine: Bool, prevWasCR: Bool)
     }
     private struct State {
         var mode: Mode = .undecided
@@ -457,7 +458,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
 
     func finish(_ result: Result<Outcome, any Error>) {
         let (cont, parserToClose): (CheckedContinuation<Outcome, any Error>?, CloakFFIHandle?) = state.withLock { s in
-            let parser: CloakFFIHandle? = if case .sse(let p, _, _, _, _, _) = s.mode { p } else { nil }
+            let parser: CloakFFIHandle? = if case .sse(let p, _, _, _, _, _, _) = s.mode { p } else { nil }
             let c = s.continuation
             s.continuation = nil
             s.mode = .undecided
@@ -490,7 +491,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                 let parser = try CloakFFIHandle(kind: "local_text_stream", config: OpenConfig(model: model, allowTools: allowTools))
                 let active = state.withLock { s -> Bool in
                     guard s.continuation != nil else { return false }
-                    s.mode = .sse(parser: parser, event: Data(), text: "", thinking: "", emptyLine: true, prevWasCR: false)
+                    s.mode = .sse(parser: parser, event: Data(), observedModel: nil, text: "", thinking: "", emptyLine: true, prevWasCR: false)
                     return true
                 }
                 if !active { parser.close() }
@@ -529,7 +530,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                 data.append(chunk)
                 s.mode = .buffered(http, data)
                 return (nil, nil, nil)
-            case .sse(let parser, var event, var text, var thinking, var emptyLine, var prevWasCR):
+            case .sse(let parser, var event, var observedModel, var text, var thinking, var emptyLine, var prevWasCR):
                 var latestPartial: String?
                 for byte in chunk {
                     // Normalize \r\n, \n, and bare \r per WHATWG SSE spec (SM-8).
@@ -547,7 +548,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                     if !emptyLine { emptyLine = true; continue }
                     do {
                         let (partial, payload) = try Self.pushSSEEvent(
-                            parser: parser, event: &event, text: &text, thinking: &thinking
+                            parser: parser, event: &event, observedModel: &observedModel, text: &text, thinking: &thinking
                         )
                         if let partial { latestPartial = partial }
                         if let payload { return (latestPartial, .success(.sseComplete(payload)), parser) }
@@ -555,7 +556,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                         return (latestPartial, .failure(error), parser)
                     }
                 }
-                s.mode = .sse(parser: parser, event: event, text: text, thinking: thinking, emptyLine: emptyLine, prevWasCR: prevWasCR)
+                s.mode = .sse(parser: parser, event: event, observedModel: observedModel, text: text, thinking: thinking, emptyLine: emptyLine, prevWasCR: prevWasCR)
                 return (latestPartial, nil, nil)
             }
         }
@@ -578,7 +579,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
             switch current {
             case .buffered(let http, let data):
                 return (nil, .success(.buffered(data, http)), nil)
-            case .sse(let parser, var event, var text, var thinking, _, _):
+            case .sse(let parser, var event, var observedModel, var text, var thinking, _, _):
                 if !event.isEmpty {
                     let suffix: [UInt8] = event.last == 10 ? [10] : [10, 10]
                     if event.count + suffix.count > Self.maxSSEEventBytes {
@@ -587,7 +588,7 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                     event.append(contentsOf: suffix)
                     do {
                         let (partial, payload) = try Self.pushSSEEvent(
-                            parser: parser, event: &event, text: &text, thinking: &thinking
+                            parser: parser, event: &event, observedModel: &observedModel, text: &text, thinking: &thinking
                         )
                         if let payload { return (partial, .success(.sseComplete(payload)), parser) }
                         return (partial, .failure(URLError(.networkConnectionLost)), parser)
@@ -606,20 +607,21 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
     }
 
     private static func pushSSEEvent(
-        parser: CloakFFIHandle, event: inout Data, text: inout String, thinking: inout String
+        parser: CloakFFIHandle, event: inout Data, observedModel: inout String?, text: inout String, thinking: inout String
     ) throws -> (partial: String?, completed: Data?) {
         let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
         event.removeAll(keepingCapacity: true)
+        if let m = delta.model, !m.isEmpty { observedModel = observedModel ?? m }
         if let reason = delta.thinking { thinking += reason }
         var partial: String?
         if let piece = delta.text { text += piece; partial = text }
         if let finish = delta.finish {
-            return (partial, try makeCompletion(text: text, thinking: thinking, toolCalls: delta.toolCalls ?? [], finish: finish))
+            return (partial, try makeCompletion(model: observedModel, text: text, thinking: thinking, toolCalls: delta.toolCalls ?? [], finish: finish))
         }
         return (partial, nil)
     }
 
-    private static func makeCompletion(text: String, thinking: String, toolCalls: [ToolCallWire], finish: String) throws -> Data {
+    private static func makeCompletion(model: String?, text: String, thinking: String, toolCalls: [ToolCallWire], finish: String) throws -> Data {
         var message: [String: Any] = ["role": "assistant", "content": text]
         if !thinking.isEmpty { message["reasoning_content"] = thinking }
         if !toolCalls.isEmpty {
@@ -628,6 +630,8 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
             }
         }
         let choice: [String: Any] = ["index": 0, "message": message, "finish_reason": finish]
-        return try JSONSerialization.data(withJSONObject: ["choices": [choice]])
+        var root: [String: Any] = ["choices": [choice]]
+        if let model, !model.isEmpty { root["model"] = model }
+        return try JSONSerialization.data(withJSONObject: root)
     }
 }

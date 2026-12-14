@@ -44,7 +44,7 @@ use cloak_core::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeMod
 use cloak_door::anthropic::AnthropicBridge;
 use cloak_door::decisions::{DecisionEngine, DecisionRequest};
 use cloak_door::failover::{ProviderHealth, classify_routing_outcome, select_auto_routes};
-use cloak_door::local_server::{ExecutionRequirements, TargetEvidence, check_external_capability_guard, discover_loopback_servers_with_custom, evaluate_target_candidates, is_loopback_url};
+use cloak_door::local_server::{ExecutionRequirements, TargetEvidence, check_external_capability_guard, discover_loopback_servers_with_custom, evaluate_target_candidates, is_loopback_url, verify_strict_model_echo};
 use cloak_door::responses::ResponsesBridge;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1151,8 +1151,16 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
     match op {
         // ---- Local Server, Failover, Neural PII, Decisions & KV Cache ----
         "local_server.validate_completion" => {
-            let p = ffi_params!(params; completion_base64: String, model: String, text_only: bool);
-            cloak_door::chat_stream::local_completion_text(&b64_decode(&p.completion_base64)?, &p.model, p.text_only)
+            let p = ffi_params!(params; completion_base64: String, model: String, text_only: bool, #[serde(default)] strict_model_echo: bool);
+            let raw = b64_decode(&p.completion_base64)?;
+            if p.strict_model_echo {
+                let echoed = serde_json::from_slice::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
+                verify_strict_model_echo(&p.model, echoed.as_deref())
+                    .map_err(|e| FfiError::new("model_mismatch", e.to_string()))?;
+            }
+            cloak_door::chat_stream::local_completion_text(&raw, &p.model, p.text_only)
                 .map_err(|e| FfiError::failed(match &e {
                     cloak_door::ChatStreamError::ThinkingLimit => "local_thinking_limit",
                     cloak_door::ChatStreamError::EmptyReply => "local_empty_reply",

@@ -347,6 +347,9 @@ struct LocalModelStudioSection: View {
             }
             TMFlowLayout(spacing: 6) {
                 verdictPill(art.compatibility).fixedSize()
+                if let encBadge = art.tensorEncoding?.displayBadge {
+                    StatusPill(encBadge, .off).fixedSize()
+                }
                 if isActive { StatusPill("Active for Connected Apps", .ready).fixedSize() }
                 if !isActive {
                     Button("Set Active") { setActivePin(art.artifactId) }.controlSize(.mini).fixedSize()
@@ -480,6 +483,9 @@ struct LocalModelStudioSection: View {
                 TMFlowLayout(spacing: 6) {
                     verdictPill(insp.compatibility).fixedSize()
                     StatusPill("MLX Snapshot", .off).fixedSize()
+                    if let encBadge = insp.artifact?.tensorEncoding?.displayBadge {
+                        StatusPill(encBadge, .off).fixedSize()
+                    }
                     if !insp.commitSha.isEmpty { Text(verbatim: "commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
                 }
             }

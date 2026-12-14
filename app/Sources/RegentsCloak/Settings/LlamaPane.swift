@@ -25,6 +25,8 @@ struct LlamaPane: View {
     @State private var scanningServers = false
     @State private var scanServersTask: Task<Void, Never>?
     @State private var lastScannedAt: Date?
+    @State private var customEndpointDraft = ""
+    @State private var customEndpointError: String?
     @State private var showMoreModels = false
     @State private var ggufBadges: [String: [String]] = [:]
     @State private var updatesByModel: [String: PublisherChange] = [:]
@@ -93,6 +95,14 @@ struct LlamaPane: View {
                 let vmlxState = Launch.supervisor.runtimePacks.state(for: .vmlx)
                 if vmlxState.isBusy || trackedVmlxDownload || (hasMLXActivity && !vmlxState.isReady) {
                     vmlxRuntimeBanner(pack: vmlxPack, state: vmlxState, hasModel: hasMLXActivity)
+                }
+            }
+            if MacHardwareProfile.supportsManagedMlxServe,
+               let mlxServePack = Launch.supervisor.manifest.pack(.mlxServe) {
+                let mlxState = Launch.supervisor.runtimePacks.state(for: .mlxServe)
+                let isStale: Bool = if case .stalePin = mlxState { true } else { false }
+                if mlxState.isBusy || isStale || mlxState.isReady {
+                    mlxServeRuntimeBanner(pack: mlxServePack, state: mlxState)
                 }
             }
             let pinnedSet = Set(settings.pinnedLocalModels)
@@ -460,6 +470,38 @@ struct LlamaPane: View {
                     .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : []).tip(model.baseURL.absoluteString)
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField("Custom loopback server", text: $customEndpointDraft, prompt: Text("Add loopback server (e.g. 127.0.0.1:8001 for oMLX / mlx-exl3)"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).controlSize(.small)
+                        .onSubmit { addCustomLoopbackEndpoint() }
+                    Button("Add") { addCustomLoopbackEndpoint() }
+                        .controlSize(.small).fixedSize()
+                        .disabled(customEndpointDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings.customLocalServerEndpoints.count >= 8)
+                }
+                if let customEndpointError {
+                    Text(verbatim: customEndpointError).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                if !settings.customLocalServerEndpoints.isEmpty {
+                    TMFlowLayout(spacing: 5) {
+                        ForEach(settings.customLocalServerEndpoints, id: \.self) { endpoint in
+                            HStack(spacing: 4) {
+                                Text(verbatim: endpoint).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                Button {
+                                    settings.removeCustomLocalServerEndpoint(endpoint)
+                                    scanLocalServers()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.caption2)
+                                }
+                                .buttonStyle(.plain).foregroundStyle(.secondary)
+                                .accessibilityLabel("Remove \(endpoint)")
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule()).fixedSize()
+                        }
+                    }
+                }
+            }.padding(.top, 2)
         } header: {
             HStack(spacing: 6) {
                 Text("Local Servers"); Spacer()
@@ -596,6 +638,42 @@ struct LlamaPane: View {
                 RuntimePackStateDetail(state: state, subject: "vMLX")
             }.padding(.vertical, 2)
         } header: { Text("Apple Silicon MLX Engine") }
+    }
+
+    private func mlxServeRuntimeBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState) -> some View {
+        let offline = settings.effectiveSecurityProfile == .localOnly
+        let sizeText = CloakByteFormat.string(pack.archiveSize)
+        let isStale: Bool = if case .stalePin = state { true } else { false }
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if state.isReady {
+                            Label("Managed mlx-serve runtime verified (macOS 26.2+)", systemImage: "checkmark.seal.fill")
+                                .font(.callout.weight(.medium)).foregroundStyle(.green)
+                            Text("SHA-256 verified against this build’s notarized manifest (Seatbelt-confined).")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Label(isStale ? "Managed mlx-serve update required" : "Installing managed mlx-serve", systemImage: state.isBusy ? "arrow.down.circle" : "cpu")
+                                .font(.callout.weight(.medium)).foregroundStyle(state.isBusy ? Color.primary : .orange)
+                            Text("Optional Apple Silicon macOS 26.2+ engine (\(sizeText)).")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        DownloadSourceLink(url: pack.archiveURL)
+                    }
+                    Spacer(minLength: 8)
+                    if state.isBusy {
+                        Button("Cancel") { Launch.supervisor.runtimePacks.cancel(.mlxServe) }.controlSize(.small)
+                    } else if !state.isReady {
+                        let action = if case .failed = state { "Retry" } else { isStale ? "Update" : "Install" }
+                        Button("\(action) \(sizeText)") {
+                            Launch.supervisor.runtimePacks.startDownload(.mlxServe)
+                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
+                    }
+                }
+                RuntimePackStateDetail(state: state, subject: "mlx-serve")
+            }.padding(.vertical, 2)
+        } header: { Text("Managed mlx-serve (Optional · macOS 26.2+)") }
     }
 
     private func chatRequirement(for download: ModelDownload, selected: Bool) -> String? {
@@ -738,12 +816,24 @@ struct LlamaPane: View {
         let tone: Tone = switch status { case .verifiedDefault, .verifiedAlternative: .ready; case .evaluationCandidate: .off; case .experimentalEngine: .attention }
         return StatusPill(status.badge, tone)
     }
+    private func addCustomLoopbackEndpoint() {
+        let raw = customEndpointDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        if settings.addCustomLocalServerEndpoint(raw) {
+            customEndpointDraft = ""
+            customEndpointError = nil
+            scanLocalServers()
+        } else {
+            customEndpointError = "Only numeric local http://127.0.0.1:<port> or http://[::1]:<port> servers are allowed (up to 8)."
+        }
+    }
     private func scanLocalServers() {
         guard !scanningServers else { return }
+        let custom = settings.customLocalServerEndpoints
         scanningServers = true
         scanServersTask?.cancel()
         scanServersTask = Task {
-            let found = await LocalServerDiscovery.discover()
+            let found = await LocalServerDiscovery.discover(customEndpoints: custom)
             guard !Task.isCancelled else { return }
             discovered = found
             lastScannedAt = .now

@@ -141,14 +141,35 @@ public struct MlxSnapshotMetadataDTO: Codable, Equatable, Sendable {
     public let maxPositionEmbeddings, hiddenSize, numHiddenLayers, numKeyValueHeads, quantizationBits, quantizationGroupSize: UInt32?
     public let shardCount: UInt32; public let hasTokenizer, hasChatTemplate, hasVisionConfig, hasVisionProcessor, requiresVlmFactory: Bool
 }
+public struct TensorEncodingDTO: Codable, Equatable, Sendable {
+    public let kind: String
+    public let quantLabel, variant, overlaySha256: String?
+    public let bits, groupSize, avgBitsX100, hadamardBlock, trellisBits, avgBpwX100, overlayTensorCount, totalTensorCount: UInt32?
+
+    public var displayBadge: String? {
+        switch kind {
+        case "ggufQuant": quantLabel.map { "GGUF \($0)" }
+        case "mlxAffine": bits.map { "MLX \($0)-bit\(groupSize.map { " g\($0)" } ?? "")" }
+        case "oqhHadamardV1": avgBitsX100.map { String(format: "oQh v1 (%.2f bpw)", Double($0) / 100.0) } ?? "oQh v1"
+        case "oqhTrellisV2": variant.map { "oQh v2 (\($0))" } ?? "oQh v2"
+        case "exl3": avgBpwX100.map { String(format: "EXL3 (%.2f bpw)", Double($0) / 100.0) } ?? "EXL3"
+        case "exl3MlxQ6Overlay":
+            if let ov = overlayTensorCount, let tot = totalTensorCount, tot > 0 {
+                "EXL3 V2 · Q6 \(ov)/\(tot)"
+            } else { "EXL3 V2 · Q6 Overlay" }
+        case "bf16OrFp16": "BF16/FP16"
+        default: nil
+        }
+    }
+}
 public struct ModelArtifactDTO: Codable, Equatable, Sendable, Identifiable {
-    public let artifactId, displayName, format: String; public let containerFormat: String?
+    public let artifactId, displayName, format: String; public let containerFormat: String?; public let tensorEncoding: TensorEncodingDTO?
     public let provenance: ArtifactProvenanceDTO; public let files: [ArtifactFileEntryDTO]
     public let ggufMetadata: GGUFMetadata?; public let mlxMetadata: MlxSnapshotMetadataDTO?; public let splitShardCount: UInt32; public let hasMmprojSibling: Bool
     public let compatibility: CompatibilityVerdictDTO; public let resourceEstimate: EstimatedMemoryRangeDTO
     public let localDir, installedAt: String?; public let filesVerified: Bool; public let badgeText: String; public var id: String { artifactId }
     public func markedInstalled(localDir: String, installedAt: String) -> ModelArtifactDTO {
-        ModelArtifactDTO(artifactId: artifactId, displayName: displayName, format: format, containerFormat: containerFormat, provenance: provenance, files: files, ggufMetadata: ggufMetadata, mlxMetadata: mlxMetadata, splitShardCount: splitShardCount, hasMmprojSibling: hasMmprojSibling, compatibility: compatibility, resourceEstimate: resourceEstimate, localDir: localDir, installedAt: installedAt, filesVerified: true, badgeText: "Pinned model version · Files verified · Installed for offline use")
+        ModelArtifactDTO(artifactId: artifactId, displayName: displayName, format: format, containerFormat: containerFormat, tensorEncoding: tensorEncoding, provenance: provenance, files: files, ggufMetadata: ggufMetadata, mlxMetadata: mlxMetadata, splitShardCount: splitShardCount, hasMmprojSibling: hasMmprojSibling, compatibility: compatibility, resourceEstimate: resourceEstimate, localDir: localDir, installedAt: installedAt, filesVerified: true, badgeText: "Pinned model version · Files verified · Installed for offline use")
     }
 }
 public struct ExecutionProfileDTO: Codable, Equatable, Sendable, Identifiable {

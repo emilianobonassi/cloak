@@ -1,5 +1,6 @@
 import CloakChat
 import CloakControl
+import CloakFFI
 import CloakHost
 @testable import CloakSupervisor
 import CryptoKit
@@ -176,5 +177,16 @@ struct LocalInferenceStage1ATests {
         #expect(!exl3Caps.tools)
         #expect(exl3Caps.streaming)
         #expect(!exl3Caps.reasoningEffort)
+    }
+
+    @Test("TensorEncodingDTO decodes compound Rust encodings and formats honest display badges")
+    func tensorEncodingDTODecodesCompoundEncodings() throws {
+        let dec = JSONDecoder()
+        let oqh = try dec.decode(TensorEncodingDTO.self, from: Data(#"{"kind":"oqhTrellisV2","variant":"oQ2h-v2","trellisBits":2}"#.utf8))
+        #expect(oqh.displayBadge == "oQh v2 (oQ2h-v2)")
+        let exl3 = try dec.decode(TensorEncodingDTO.self, from: Data(#"{"kind":"exl3MlxQ6Overlay","avgBpwX100":265,"overlaySha256":"abc","overlayTensorCount":160,"totalTensorCount":480}"#.utf8))
+        #expect(exl3.displayBadge == "EXL3 V2 · Q6 160/480")
+        let mlx = try dec.decode(TensorEncodingDTO.self, from: Data(#"{"kind":"mlxAffine","bits":4,"groupSize":64}"#.utf8))
+        #expect(mlx.displayBadge == "MLX 4-bit g64")
     }
 }

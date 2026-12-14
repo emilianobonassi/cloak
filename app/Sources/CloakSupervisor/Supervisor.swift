@@ -43,6 +43,9 @@ public final class Supervisor {
     public private(set) var resting = false; public private(set) var commands: [[String]] = []; public private(set) var lastMemoryPressureUnload: Date?
     public let manifest: Manifest; public let runtimePacks: RuntimePackManager
     @ObservationIgnored public let memoryGovernor: CloakFFIHandle?
+    /// Shared Seatbelt-confined managed `mlx-serve` lifecycle actor sharing `memoryGovernor`
+    /// for mutual exclusion and unload/shutdown quiescence (interactive chat dispatch follows in Stage 1B).
+    @ObservationIgnored public let managedMlxServe: MlxServeManagedRuntime
     @ObservationIgnored public var door: ((Int32) -> Void)?
     public var allowStart: () -> Bool = { true }; public var allowDirectCloud: () -> Bool = { true }
     public var persistEncryptedKVCache: () -> Bool = { false }
@@ -117,12 +120,15 @@ public final class Supervisor {
             let _: [String: Bool]? = try? gov.call("set_memory_budget", params: BudgetReq(usableRam: usable, sealedVmBytes: 0, darkbloomReserve: 0, marginBytes: 0))
         }
         self.memoryGovernor = gov
+        self.managedMlxServe = MlxServeManagedRuntime(memoryGovernor: gov)
         try Places.makeOwnerOnly(layout.bootFiles); try Guest.removeBootFiles(in: layout.bootFiles)
         installMemoryPressureMonitor()
     }
 
     public func unloadLocalModels() {
         endLocal(.interrupted)
+        let mlx = managedMlxServe
+        Task { await mlx.stop() }
         if let relay = stack.relay { Task { await relay.restNow() } }
         shredEncryptedKVCache()
         logger.notice("unloaded resident local model worker(s) to free unified memory")
@@ -592,6 +598,7 @@ public final class Supervisor {
         let prep = preparation; prep?.cancel(); for w in stack.watches { w.cancel() }; stack.tasks.stop(); endLocal(.interrupted)
         Task {
             await prep?.value; await localEnding?.value
+            await managedMlxServe.stop()
             let s = self.stack; self.stack = Stack(); resting = false; cover = nil; for w in s.watches { w.cancel() }
             try? await s.guest?.stop(); s.verification?.close(); await s.relay?.finish(); await s.tor?.stop()
             if case .stopping(.quit) = phase {
