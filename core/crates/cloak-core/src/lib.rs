@@ -128,8 +128,8 @@ pub use agent_task::{
 pub use approval_contract::{
     APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError,
     ApprovalSignatureScheme, ApprovalStage, ExecutionRevalidationInput,
-    NormalizedApprovalSignature, normalize_approval_signature_encoding,
-    verify_approval_binding_for_execution,
+    NormalizedApprovalSignature, V3_REQUIRED_OPERATION_IDS, normalize_approval_signature_encoding,
+    requires_approval_binding_v3, verify_approval_binding_for_execution,
 };
 pub use agents::{
     AgentAutoWirer, AgentError, ContextMcpWireOutcome, DetectedCodingTool, HarnessLaunchMode,
@@ -346,9 +346,9 @@ pub use memory_governor::{
     DEFAULT_DECISION_IDLE_TIMEOUT, DEFAULT_HEAVY_IDLE_TIMEOUT,
     DEFAULT_SIDECAR_PROVER_IDLE_TIMEOUT, DEFAULT_WEBVIEW_HIBERNATE_DELAY, HeavyModelKind,
     LeasePriority, LoadedHeavySlotInfo, MemoryGovernor, MemoryGovernorSnapshot, MemoryPressureLevel,
-    Preemptibility, WorkLeaseKind, autofit_context_tokens, classify_linux_cgroup_events,
-    classify_linux_meminfo, classify_linux_psi, max_memory_pressure, moe_offload_override_arg,
-    physical_usable_budget_bytes, probe_linux_memory_pressure,
+    Preemptibility, WorkLeaseKind, WorkPreemptionTarget, autofit_context_tokens,
+    classify_linux_cgroup_events, classify_linux_meminfo, classify_linux_psi, max_memory_pressure,
+    moe_offload_override_arg, physical_usable_budget_bytes, probe_linux_memory_pressure,
 };
 pub use models::{
     AdapterSpec, AdapterStatus, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome,

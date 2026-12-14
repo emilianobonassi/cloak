@@ -714,6 +714,7 @@ struct AgentHomeView: View {
     private func statusLabel(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> String {
         switch prop.status {
         case .pending:
+            if prop.isLegacyPreV3Proposal { return "Needs re-rehearsal (pre-V3)" }
             if expired { return "Expired" }
             if drifted { return "Stale (posture drifted)" }
             return "Needs approval"
@@ -726,7 +727,7 @@ struct AgentHomeView: View {
 
     private func statusTone(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> Tone {
         switch prop.status {
-        case .pending: (expired || drifted) ? .blocked : .attention
+        case .pending: (prop.isLegacyPreV3Proposal || expired || drifted) ? .blocked : .attention
         case .approved: .ready
         case .stale, .expired: .blocked
         case .rejected: .off
@@ -785,7 +786,12 @@ private struct ProposalReviewSheet: View {
     }
     private var expired: Bool { proposal.expiresAt <= Date() }
     private var canApprove: Bool {
-        proposal.status == .pending && !drifted && !expired && preview?.verified == true && !busy
+        proposal.status == .pending
+            && !proposal.isLegacyPreV3Proposal
+            && !drifted
+            && !expired
+            && preview?.verified == true
+            && !busy
     }
 
     var body: some View {
@@ -800,7 +806,13 @@ private struct ProposalReviewSheet: View {
             }
             Text(verbatim: proposal.plainEnglishSummary).font(.callout)
             Text(verbatim: proposal.exactEffect).font(.caption).foregroundStyle(.secondary)
-            if drifted {
+            if proposal.isLegacyPreV3Proposal {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.orange)
+                    Text("This draft predates exact-effect ApprovalBindingV3. Your draft content below is preserved, but it must be rehearsed again under the current security posture before you can approve it.")
+                        .font(.caption)
+                }
+            } else if drifted {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
                     Text("Security posture changed after this handoff was rehearsed. Approval is blocked fail-closed; ask the agent to rehearse again.")
