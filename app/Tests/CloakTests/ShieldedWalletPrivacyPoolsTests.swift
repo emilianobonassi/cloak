@@ -224,4 +224,37 @@ struct ShieldedWalletPrivacyPoolsTests {
         #expect(notes[1].createdAtUnix == 1)
         #expect(notes[1].status == .aspScreeningPending)
     }
+
+    @Test("ShieldedEnsPreview matches case-insensitively with trimming and feeds resolved 0x into self-withdraw risk advisor")
+    func ensPreviewMatchingAndSelfWithdrawRiskDetection() {
+        let ownEoa = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+        let preview = ShieldedEnsPreview(name: "vitalik.eth", address: ownEoa)
+        #expect(preview.matches("  VITALIK.ETH \n"))
+        #expect(!preview.matches("other.eth"))
+        #expect(ShieldedEnsPreview.effectiveAddress(preview, for: " Vitalik.eth ") == ownEoa)
+        #expect(ShieldedEnsPreview.effectiveAddress(preview, for: "other.eth") == "other.eth")
+        #expect(ShieldedEnsPreview.effectiveAddress(nil, for: "vitalik.eth") == "vitalik.eth")
+
+        let report = ShieldedPoolAdvisor.evaluate(
+            isPrivacyPoolsV2: false,
+            isDeposit: false,
+            isPrivateTransfer: false,
+            usesRelayerOrBroadcaster: true,
+            isRagequit: false,
+            tokenSymbol: "ETH",
+            amountDecimal: "0.1",
+            availableBalanceDecimal: "0.5",
+            poolSnapshot: nil,
+            ownDepositAmounts: [Decimal(string: "0.5")!],
+            ownDepositSignals: [],
+            recentExitSignals: [],
+            recipientAddress: ShieldedEnsPreview.effectiveAddress(preview, for: "vitalik.eth"),
+            ownDepositAddress: ownEoa,
+            knownPersonas: [],
+            viaTor: true,
+            isOffline: false
+        )
+        #expect(report.requiresExplicitAck)
+        #expect(report.linkabilityRisk == .high)
+    }
 }

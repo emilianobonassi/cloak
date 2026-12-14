@@ -111,41 +111,93 @@ struct ShieldedAnonFundsTermsGateView: View {
     }
 }
 
-struct ShieldedAdaptiveRow<Leading: View, Trailing: View>: View {
-    var spacing: CGFloat = 8
-    var verticalSpacing: CGFloat = 6
-    var stackedAlignment: HorizontalAlignment = .leading
-    @ViewBuilder let leading: () -> Leading
-    @ViewBuilder let trailing: () -> Trailing
+struct ShieldedEnsRecipientRow: View {
+    let wallet: ShieldedWallet
+    @Binding var recipient: String
+    @Binding var ensPreview: ShieldedEnsPreview?
+    @Binding var resolvingEns: Bool
+    @Binding var allocatingFresh: Bool
+    var prompt: String = "0x… or name.eth"
+    var accessibilityLabel: String = "Destination address or ENS name"
+    var freshPurpose: String? = nil
+    var disabled: Bool = false
+    var onResolvedEns: ((String, String) -> Void)? = nil
+    var onAllocatedFresh: ((AllocatedEphemeralRecipient) -> Void)? = nil
+    var onError: (String?) -> Void
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: spacing) {
-                leading()
-                Spacer(minLength: 6)
-                trailing()
+        let trimmed = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let field = TextField("", text: $recipient, prompt: Text(prompt))
+            .labelsHidden().accessibilityLabel(accessibilityLabel)
+            .font(.callout.monospaced()).textFieldStyle(.roundedBorder)
+            .disabled(disabled || allocatingFresh || resolvingEns)
+        let actions = TMFlowLayout(spacing: 6, lineSpacing: 4) {
+            if trimmed.lowercased().hasSuffix(".eth") {
+                Button(resolvingEns ? "Resolving…" : "Resolve .eth") {
+                    resolvingEns = true
+                    onError(nil)
+                    let startNet = wallet.network
+                    Task {
+                        defer { resolvingEns = false }
+                        do {
+                            let cc = try await wallet.resolveValidatedEnsAddressOverTor(trimmed)
+                            guard wallet.network == startNet,
+                                  recipient.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                            ensPreview = ShieldedEnsPreview(name: trimmed, address: cc)
+                            onResolvedEns?(trimmed, cc)
+                        } catch {
+                            guard wallet.network == startNet else { return }
+                            onError(ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor.")
+                        }
+                    }
+                }
+                .controlSize(.small).fixedSize()
+                .disabled(resolvingEns || disabled || allocatingFresh || !wallet.online)
+                .tip("Resolve this .eth name over Tor and verify the checksummed 0x address before quoting.")
             }
-            VStack(alignment: stackedAlignment, spacing: verticalSpacing) {
-                leading()
-                trailing()
+            if let freshPurpose {
+                Button(allocatingFresh ? "Deriving…" : "Fresh address") {
+                    allocatingFresh = true
+                    onError(nil)
+                    let startNet = wallet.network
+                    Task {
+                        defer { allocatingFresh = false }
+                        do {
+                            let eph = try await wallet.allocateEphemeralRecipient(purpose: freshPurpose)
+                            guard wallet.network == startNet else { return }
+                            recipient = eph.address
+                            ensPreview = nil
+                            onAllocatedFresh?(eph)
+                        } catch {
+                            guard wallet.network == startNet else { return }
+                            onError(ShieldedWallet.message(for: error) ?? error.localizedDescription)
+                        }
+                    }
+                }
+                .controlSize(.small).fixedSize()
+                .disabled(allocatingFresh || disabled || resolvingEns)
+                .tip("Derive a never-reused one-time ephemeral address disjoint from your deposit EOA.")
             }
         }
+        AdaptiveSplitRow(minSpacer: 6) { field } trailing: { actions }
     }
 }
 
-struct ShieldedAdaptiveTrailingPair<Primary: View, Secondary: View>: View {
-    var spacing: CGFloat = 8
-    var verticalSpacing: CGFloat = 4
-    @ViewBuilder let primary: () -> Primary
-    @ViewBuilder let secondary: () -> Secondary
+struct ShieldedEnsPreviewBanner: View {
+    let preview: ShieldedEnsPreview
+    let network: ShieldedWalletNetwork
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: spacing) {
-                primary()
-                secondary()
-            }
-            VStack(alignment: .trailing, spacing: verticalSpacing) {
-                primary()
-                secondary()
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(.green).padding(.top, 2).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: "\(preview.name) → \(preview.address)")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if network != .ethereum && network != .sepolia {
+                    Text("Resolved via Ethereum Mainnet ENS over Tor — verify recipient controls this 0x address on \(network.title).")
+                        .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -389,7 +441,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                 }
             }
             LabeledContent("Circuits (SHA-256 pinned)") {
-                ShieldedAdaptiveTrailingPair {
+                AdaptiveSplitRow(verticalSpacing: 4, minSpacer: nil, stackedAlignment: .trailing) {
                     if wallet.ppBusy, let prog = wallet.ppProgress {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
@@ -400,7 +452,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                     } else {
                         Text("\(pp.cachedCircuits.count.formatted())/\((pp.cachedCircuits.count + pp.missingCircuits.count).formatted()) cached").monospacedDigit().foregroundStyle(.secondary)
                     }
-                } secondary: {
+                } trailing: {
                     if !pp.artifactsReady && !(wallet.ppBusy && wallet.ppProgress != nil) {
                         Button("Pre-warm") { Task { await wallet.prewarmPrivacyPools() } }.controlSize(.small).fixedSize().disabled(!wallet.online || wallet.ppBusy)
                     }
@@ -410,7 +462,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                 DownloadSourceLink(url: URL(string: "https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits")!)
             }
             LabeledContent("ASP Association Set") {
-                ShieldedAdaptiveTrailingPair {
+                AdaptiveSplitRow(verticalSpacing: 4, minSpacer: nil, stackedAlignment: .trailing) {
                     HStack(spacing: 6) {
                         if pp.syncedBlock > 0 && !pp.lastVerifiedAspRoot.isEmpty {
                             let count = pp.aspLeafCount ?? 0
@@ -422,7 +474,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                             Text("Not synced").foregroundStyle(.secondary)
                         }
                     }
-                } secondary: {
+                } trailing: {
                     HStack(spacing: 6) {
                         if wallet.ppBusyKind == .sync { ProgressView().controlSize(.small) }
                         Button("Sync ASP") { Task { await wallet.syncPrivacyPools() } }
@@ -503,7 +555,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                 ForEach(assets, id: \.self) { sym in
                     let spendText = pp.spendableByAsset[sym].map { "\(ShieldedDecimalParser.formattedDisplay($0)) \(sym)" }
                     let pendText = pp.pendingByAsset[sym].map { "\(ShieldedDecimalParser.formattedDisplay($0)) \(sym)" }
-                    ShieldedAdaptiveRow(verticalSpacing: 4) {
+                    AdaptiveSplitRow(verticalSpacing: 4, minSpacer: 6) {
                         Text(sym).font(.callout.weight(.medium)).fixedSize()
                     } trailing: {
                         TMFlowLayout(spacing: 6, lineSpacing: 4) {
@@ -624,13 +676,13 @@ struct ShieldedPrivacyPoolsTabView: View {
                     .accessibilityHint("Publicly links exit back to your original deposit address.")
             }
         }
-        return ShieldedAdaptiveRow { meta } trailing: { actions }
+        return AdaptiveSplitRow(minSpacer: 6) { meta } trailing: { actions }
     }
 
     private func recoverySection(_ pp: PrivacyPoolsLiveState) -> some View {
         Section {
             ForEach(pp.inFlightOps.prefix(visibleRecoveryRows)) { row in
-                ShieldedAdaptiveRow {
+                AdaptiveSplitRow(minSpacer: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: "\(row.kind.title) · \(PrivacyPoolsStatusLabel.display(row.status))").font(.callout).fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 6) {
@@ -672,7 +724,7 @@ private struct PrivacyPoolsOperationSheet: View {
     @State private var amountText = ""
     @State private var recipient = ""
     @State private var resolvedEnsNote: String?
-    @State private var resolvedEnsPreview: (name: String, address: String)?
+    @State private var resolvedEnsPreview: ShieldedEnsPreview?
     @State private var resolvingEns = false
     @State private var ephemeralRecipientAddress: String?
     @State private var ragequitAck = false
@@ -708,7 +760,7 @@ private struct PrivacyPoolsOperationSheet: View {
         ShieldedPrivacyPoolsFormat.evaluateReport(
             state: liveState, wallet: wallet, opened: opened, kind: kind, symbol: activeSymbolForReport,
             amountDecimal: kind == .ragequitPublicExit ? (activeRagequitNote?.amountDecimal ?? amountText) : amountText,
-            recipientAddress: kind == .relayedWithdraw ? recipient : nil
+            recipientAddress: kind == .relayedWithdraw ? ShieldedEnsPreview.effectiveAddress(resolvedEnsPreview, for: recipient) : nil
         )
     }
 
@@ -717,7 +769,7 @@ private struct PrivacyPoolsOperationSheet: View {
         let ppPack = runtimePacks.manifest.pack(.privacyPoolsV2)
         let ppPackState = runtimePacks.state(for: .privacyPoolsV2)
         let needsPack = executed == nil && plan == nil && (!liveState.workerAvailable || (ppPack != nil && !ppPackState.isReady))
-        ActionSheetChrome(title: "Privacy Pools · \(kind.title)", width: 520, minWidth: 340, onDismissRequest: { if !executing && !preparing && !allocatingFresh && !ppPackState.isBusy { dismiss() } }) {
+        ActionSheetChrome(title: "Privacy Pools · \(kind.title)", width: 520, minWidth: 340, onDismissRequest: { if !executing && !preparing && !allocatingFresh && !resolvingEns && !ppPackState.isBusy { dismiss() } }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if needsPack, let ppPack {
@@ -827,49 +879,23 @@ private struct PrivacyPoolsOperationSheet: View {
                         if hasOperationalTarget, kind == .relayedWithdraw || kind == .privateTransfer {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Destination address").font(.caption).foregroundStyle(.secondary)
-                                let trimmedRcpt = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let rcptField = TextField("", text: $recipient, prompt: Text("0x… or name.eth")).labelsHidden().accessibilityLabel("Destination address or ENS name").font(.callout.monospaced()).textFieldStyle(.roundedBorder).disabled(preparing || allocatingFresh || resolvingEns)
-                                let rcptActions = TMFlowLayout(spacing: 6, lineSpacing: 4) {
-                                    if trimmedRcpt.lowercased().hasSuffix(".eth") {
-                                        Button(resolvingEns ? "Resolving…" : "Resolve .eth") {
-                                            resolvingEns = true; errorMessage = nil
-                                            Task {
-                                                defer { resolvingEns = false }
-                                                if let cc = await resolveEnsAddressOverTor(trimmedRcpt) { resolvedEnsPreview = (trimmedRcpt, cc); resolvedEnsNote = trimmedRcpt }
-                                            }
-                                        }.controlSize(.small).fixedSize().disabled(resolvingEns || preparing || allocatingFresh || !wallet.online).tip("Resolve this .eth name over Tor and verify the checksummed 0x address before quoting.")
-                                    }
-                                    if kind == .relayedWithdraw {
-                                        Button(allocatingFresh ? "Deriving…" : "Fresh address") {
-                                            allocatingFresh = true
-                                            errorMessage = nil
-                                            let startNet = wallet.network
-                                            Task {
-                                                defer { allocatingFresh = false }
-                                                do {
-                                                    let eph = try await wallet.allocateEphemeralRecipient(purpose: "ppv2_withdraw")
-                                                    guard wallet.network == startNet else { return }
-                                                    ephemeralRecipientAddress = eph.address
-                                                    recipient = eph.address
-                                                    resolvedEnsPreview = nil
-                                                    resolvedEnsNote = "One-time ephemeral #\(eph.addressIndex.formatted())"
-                                                } catch { errorMessage = ShieldedWallet.message(for: error) }
-                                            }
-                                        }.controlSize(.small).fixedSize().disabled(allocatingFresh || preparing || resolvingEns).tip("Derive a never-reused one-time ephemeral address disjoint from your deposit EOA.")
-                                    }
-                                }
-                                ShieldedAdaptiveRow { rcptField } trailing: { rcptActions }
-                                if let ens = resolvedEnsPreview, ens.name.caseInsensitiveCompare(trimmedRcpt) == .orderedSame {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(.green).padding(.top, 2).accessibilityHidden(true)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(verbatim: "\(ens.name) → \(ens.address)").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                            if wallet.network != .ethereum && wallet.network != .sepolia {
-                                                Text("Resolved via Ethereum Mainnet ENS over Tor — verify recipient controls this 0x address on \(wallet.network.title).")
-                                                    .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                                            }
-                                        }
-                                    }
+                                ShieldedEnsRecipientRow(
+                                    wallet: wallet,
+                                    recipient: $recipient,
+                                    ensPreview: $resolvedEnsPreview,
+                                    resolvingEns: $resolvingEns,
+                                    allocatingFresh: $allocatingFresh,
+                                    freshPurpose: kind == .relayedWithdraw ? "ppv2_withdraw" : nil,
+                                    disabled: preparing,
+                                    onResolvedEns: { name, _ in resolvedEnsNote = name },
+                                    onAllocatedFresh: { eph in
+                                        ephemeralRecipientAddress = eph.address
+                                        resolvedEnsNote = "One-time ephemeral #\(eph.addressIndex.formatted())"
+                                    },
+                                    onError: { errorMessage = $0 }
+                                )
+                                if let ens = resolvedEnsPreview, ens.matches(recipient) {
+                                    ShieldedEnsPreviewBanner(preview: ens, network: wallet.network)
                                 }
                             }
                             let sym = selectedRoute?.displaySymbol ?? "ETH"
@@ -879,14 +905,12 @@ private struct PrivacyPoolsOperationSheet: View {
                             }
                         }
                         if hasOperationalTarget {
-                            let report = currentPrivacyReport
-                            ShieldedPrivacyChecksCard(report: report, onSelectAmount: (kind == .ragequitPublicExit || preparing) ? nil : { amountText = $0 })
-                            if report.requiresExplicitAck && kind != .ragequitPublicExit {
-                                Toggle(isOn: $privacyRiskAck) {
-                                    Text("I understand this exit has high on-chain linkability risk and still want to proceed.")
-                                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                                }.toggleStyle(.checkbox).disabled(preparing)
-                            }
+                            ShieldedPrivacyChecksCard(
+                                report: currentPrivacyReport,
+                                ackBinding: kind == .ragequitPublicExit ? nil : $privacyRiskAck,
+                                ackDisabled: preparing,
+                                onSelectAmount: (kind == .ragequitPublicExit || preparing) ? nil : { amountText = $0 }
+                            )
                         }
                     }
                     if let errorMessage { ShieldedWalletProblemText(message: errorMessage) }
@@ -919,7 +943,7 @@ private struct PrivacyPoolsOperationSheet: View {
                             .disabled(!wallet.online || executing || (plan.requiresRagequitAck && !ragequitAck)).fixedSize()
                     }
                 }
-                ShieldedAdaptiveRow(stackedAlignment: .trailing) {
+                AdaptiveSplitRow(minSpacer: 6, trailingWrap: .trailing) {
                     HStack(spacing: 8) {
                         backBtn
                         Spacer(minLength: 4)
@@ -932,10 +956,10 @@ private struct PrivacyPoolsOperationSheet: View {
                     Text("Fetching quote over isolated Tor circuit…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(preparing || allocatingFresh).fixedSize()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(preparing || allocatingFresh || resolvingEns).fixedSize()
                 Button(preparing ? "Quoting…" : "Review quote") { Task { await runPrepare() } }
                     .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize()
-                    .disabled(!wallet.online || preparing || allocatingFresh
+                    .disabled(!wallet.online || preparing || allocatingFresh || resolvingEns
                         || (kind == .ragequitPublicExit && activeRagequitNote == nil)
                         || (kind != .ragequitPublicExit && selectedRoute == nil)
                         || (kind != .ragequitPublicExit && amountText.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -943,15 +967,15 @@ private struct PrivacyPoolsOperationSheet: View {
                         || (kind != .ragequitPublicExit && currentPrivacyReport.requiresExplicitAck && !privacyRiskAck))
             }
         }
-        .modalEditingGuard(executing || preparing || allocatingFresh || ppPackState.isBusy)
+        .modalEditingGuard(executing || preparing || allocatingFresh || resolvingEns || ppPackState.isBusy)
         .onChange(of: ppPackState.isReady) { _, ready in if ready { Task { await wallet.refreshPrivacyPoolsState() } } }
-        .onChange(of: wallet.network) { plan = nil; ragequitAck = false; privacyRiskAck = false; if !executing { dismiss() } }
+        .onChange(of: wallet.network) { plan = nil; resolvedEnsPreview = nil; resolvedEnsNote = nil; ragequitAck = false; privacyRiskAck = false; if !executing { dismiss() } }
         .onChange(of: selectedRouteId) { errorMessage = nil; privacyRiskAck = false }
         .onChange(of: amountText) { privacyRiskAck = false }
         .onChange(of: recipient) {
             privacyRiskAck = false
             if recipient != ephemeralRecipientAddress { resolvedEnsNote = nil; ephemeralRecipientAddress = nil }
-            if let ens = resolvedEnsPreview, ens.name.caseInsensitiveCompare(recipient.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame { resolvedEnsPreview = nil }
+            if let ens = resolvedEnsPreview, !ens.matches(recipient) { resolvedEnsPreview = nil }
         }
         .task { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded() }
         .task(id: plan?.opId) {
@@ -982,24 +1006,6 @@ private struct PrivacyPoolsOperationSheet: View {
         return rem >= 60 ? "In \(rem / 60)m \(rem % 60)s" : "In \(rem)s"
     }
 
-    private func resolveEnsAddressOverTor(_ name: String) async -> String? {
-        guard name.count <= 253 else {
-            errorMessage = "ENS name exceeds maximum length (253 characters)."
-            return nil
-        }
-        do {
-            let rec = try await wallet.resolveEnsOverTor(name: name)
-            guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
-                errorMessage = "ENS name \(name) did not resolve to a valid Ethereum address."
-                return nil
-            }
-            return cc
-        } catch {
-            errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor."
-            return nil
-        }
-    }
-
     private func runPrepare() async {
         errorMessage = nil; preparing = true; defer { preparing = false }
         let note = kind == .ragequitPublicExit ? activeRagequitNote : presetNote
@@ -1014,7 +1020,23 @@ private struct PrivacyPoolsOperationSheet: View {
             let raw = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
             if raw.lowercased().hasSuffix(".eth") {
                 resolvedEnsNote = nil
-                guard let cc = await resolveEnsAddressOverTor(raw) else { return }
+                let cc: String
+                if let ens = resolvedEnsPreview, ens.matches(raw) {
+                    cc = ens.address
+                } else {
+                    do {
+                        cc = try await wallet.resolveValidatedEnsAddressOverTor(raw)
+                    } catch {
+                        errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor."
+                        return
+                    }
+                    guard wallet.network.chainId == liveState.chainId else { return }
+                    resolvedEnsPreview = ShieldedEnsPreview(name: raw, address: cc)
+                    if kind == .relayedWithdraw && currentPrivacyReport.requiresExplicitAck && !privacyRiskAck {
+                        errorMessage = "Resolved \(raw) → \(cc). Review the privacy warning below and confirm before quoting."
+                        return
+                    }
+                }
                 resolvedRecipient = cc; resolvedEnsNote = raw
             } else {
                 if raw != ephemeralRecipientAddress { resolvedEnsNote = nil }
@@ -1097,13 +1119,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                     let rem = max(0, plan.expiresAtUnix - nowUnix)
                     LabeledContent("Quote expires") { Text(PrivacyPoolsOperationSheet.formatExpiry(rem, expiredLabel: "Expired — click Back to refresh")).monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary) }
                 }
-                ShieldedPrivacyChecksCard(report: liveReport, onSelectAmount: busy ? nil : { amount = $0; clearQuote() })
-                if liveReport.requiresExplicitAck {
-                    Toggle(isOn: $riskAck) {
-                        Text("I understand this exit has high linkability risk and still want to proceed.")
-                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    }.toggleStyle(.checkbox).disabled(busy)
-                }
+                ShieldedPrivacyChecksCard(report: liveReport, ackBinding: $riskAck, ackDisabled: busy, onSelectAmount: busy ? nil : { amount = $0; clearQuote() })
                 if let errorMsg { ShieldedWalletProblemText(message: errorMsg) }
                 if let ex = executed {
                     PrivacyPoolsExecutionStatusBanner(status: ex.status, txHash: ex.txHash, actionNoun: "Withdrawal", confirmedDetail: "Withdrawal confirmed on-chain (confirm provider credit separately)")

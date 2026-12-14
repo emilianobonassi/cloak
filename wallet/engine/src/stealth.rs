@@ -1,7 +1,10 @@
 //! Atomic ERC-5564 / ERC-6538 Stealth Addresses (Scheme 1: `SECP256K1_WITH_VIEW_TAGS`)
 //! and Tor-isolated ENS + ERC-3668 CCIP-Read resolution.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use alloy::{
     eips::BlockId,
@@ -10,7 +13,7 @@ use alloy::{
     rpc::types::TransactionRequest,
     sol,
     sol_types::{SolCall, SolError},
-    transports::http::reqwest::Url,
+    transports::http::reqwest::{Response, Url},
 };
 use k256::{
     EncodedPoint, ProjectivePoint, PublicKey, Scalar, SecretKey,
@@ -27,7 +30,7 @@ pub const ERC5564_ANNOUNCER_ADDRESS: Address = address!("0x55649E01B5Df198D18F95
 pub const ERC6538_REGISTRY_ADDRESS: Address = address!("0x6538E6bf4B0eBd30A8Ea093027Ac2422ce5d6538");
 pub const ENS_REGISTRY_ADDRESS: Address = address!("0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
 pub const ENS_STEALTH_TEXT_KEY: &str = "stealth-address-scheme-1";
-const MAX_CCIP_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_CCIP_RESPONSE_BYTES: usize = 64 * 1024;
 
 sol! {
     interface IERC20Transfer { function transfer(address to, uint256 value) external returns (bool); }
@@ -285,10 +288,20 @@ pub fn validate_resolvable_ens_name(name: &str) -> Result<B256, Failure> {
     ens_namehash(&trimmed)
 }
 
-fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
-    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || is_cgnat
+    let is_reserved = o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (18..=19).contains(&o[1]));
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_reserved
 }
 
 pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
@@ -297,9 +310,15 @@ pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
         (url.scheme() != "https", "CCIP-Read gateway must use HTTPS (HTTP and non-web schemes are blocked).", "ens ccip_non_https"),
         (!url.username().is_empty() || url.password().is_some(), "CCIP-Read gateway URL cannot embed credentials.", "ens ccip_credentials"),
     ])?;
-    let host = url.host_str().ok_or_else(|| Failure::rejected("CCIP-Read gateway has no host.", "ens ccip_no_host"))?.to_ascii_lowercase();
+    let raw_host = url.host_str().ok_or_else(|| Failure::rejected("CCIP-Read gateway has no host.", "ens ccip_no_host"))?.to_ascii_lowercase();
+    let host = raw_host.trim_end_matches('.');
+    Failure::reject_if(host.is_empty(), "CCIP-Read gateway has no host.", "ens ccip_no_host")?;
     Failure::reject_if(
-        host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal"),
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+            || host.ends_with(".home.arpa"),
         "CCIP-Read gateway host targets a local/private domain.",
         "ens ccip_ssrf_host",
     )?;
@@ -307,8 +326,21 @@ pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
         let forbidden = match ip {
             IpAddr::V4(v4) => is_forbidden_ipv4(v4),
             IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local() || v6.is_unicast_link_local()
+                let s = v6.segments();
+                let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+                let is_doc = s[0] == 0x2001 && s[1] == 0x0db8;
+                let nat64_v4 = (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4])
+                    .then(|| Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32)));
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || is_site_local
+                    || is_doc
                     || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+                    || v6.to_ipv4().is_some_and(is_forbidden_ipv4)
+                    || nat64_v4.is_some_and(is_forbidden_ipv4)
             }
         };
         Failure::reject_if(forbidden, "CCIP-Read gateway IP literal targets a private/loopback address.", "ens ccip_ssrf_ip")?;
@@ -373,6 +405,21 @@ async fn call_with_ccip_tor(rpc: &QuorumRpc, resolver: Address, calldata: Bytes,
     }
 }
 
+pub async fn read_bounded_ccip_body(mut resp: Response) -> Result<Vec<u8>, Failure> {
+    if resp.content_length().is_some_and(|n| n > MAX_CCIP_RESPONSE_BYTES as u64) {
+        return Err(Failure::rejected("CCIP-Read response exceeded 64 KiB.", "ens ccip_size"));
+    }
+    let cap = resp.content_length().map_or(0, |n| (n as usize).min(MAX_CCIP_RESPONSE_BYTES));
+    let mut body = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|_| Failure::network("ens ccip_body"))? {
+        if body.len().saturating_add(chunk.len()) > MAX_CCIP_RESPONSE_BYTES {
+            return Err(Failure::rejected("CCIP-Read response exceeded 64 KiB.", "ens ccip_size"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn fetch_ccip_over_tor(lookup: &OffchainLookup) -> Result<Vec<u8>, Failure> {
     let (sender_hex, data_hex) = (format!("{:#x}", lookup.sender), format!("0x{}", hex::encode(&lookup.callData)));
     let client = http::build_client("ens-ccip", Duration::from_secs(20))?;
@@ -385,8 +432,9 @@ async fn fetch_ccip_over_tor(lookup: &OffchainLookup) -> Result<Vec<u8>, Failure
         let req = if is_get { client.get(url) } else { client.post(url).json(&serde_json::json!({"sender": sender_hex, "data": data_hex})) };
         let Ok(resp) = req.send().await else { last_err = Failure::network("ens ccip_http"); continue; };
         if !resp.status().is_success() { last_err = Failure::network("ens ccip_status"); continue; }
-        let Ok(body) = resp.bytes().await else { last_err = Failure::network("ens ccip_body"); continue; };
-        if body.len() > MAX_CCIP_RESPONSE_BYTES { last_err = Failure::rejected("CCIP-Read response exceeded 64 KiB.", "ens ccip_size"); continue; }
+        let body = match read_bounded_ccip_body(resp).await {
+            Ok(b) => b, Err(e) => { last_err = e; continue; }
+        };
         let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else { last_err = Failure::network("ens ccip_json"); continue; };
         let Some(hex_data) = parsed.get("data").and_then(|v| v.as_str()) else { last_err = Failure::network("ens ccip_data_field"); continue; };
         return hex::decode(hex_data.strip_prefix("0x").unwrap_or(hex_data)).map_err(|_| Failure::network("ens ccip_data_hex"));

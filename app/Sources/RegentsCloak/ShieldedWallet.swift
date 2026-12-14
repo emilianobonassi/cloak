@@ -653,6 +653,16 @@ final class ShieldedWallet {
         guard online else { throw ShieldedWalletProblem.offline }
         return try await engine().resolveEns(name: name)
     }
+    func resolveValidatedEnsAddressOverTor(_ name: String) async throws -> String {
+        guard name.count <= 253 else {
+            throw ShieldedWalletProblem(message: "ENS name exceeds maximum length (253 characters).")
+        }
+        let rec = try await resolveEnsOverTor(name: name)
+        guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
+            throw ShieldedWalletProblem(message: "ENS name \(name) did not resolve to a valid Ethereum address.")
+        }
+        return cc
+    }
     func leanPcsStatus() async throws -> LeanPcsStatusResponse { try await engine().leanPcsStatus() }
     func runLeanPcsWhirClaim(numVariables: UInt8 = 15) async throws -> LeanPcsWhirResponse { try await engine().leanPcsProveWhirClaim(numVariables: numVariables) }
     func queryHardwareDevices(accountIndex: UInt32 = 0) async throws -> HardwareDevicesResponse {

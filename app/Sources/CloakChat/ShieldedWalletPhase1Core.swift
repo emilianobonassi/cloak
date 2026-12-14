@@ -30,6 +30,18 @@ public enum ShieldedWalletSessionGate {
         current == .locked ? .locked : .closed
     }
 }
+public struct ShieldedEnsPreview: Equatable, Sendable {
+    public let name: String
+    public let address: String
+    public init(name: String, address: String) { self.name = name; self.address = address }
+    public func matches(_ raw: String) -> Bool {
+        name.caseInsensitiveCompare(raw.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    }
+    public static func effectiveAddress(_ preview: Self?, for raw: String) -> String {
+        if let preview, preview.matches(raw) { return preview.address }
+        return raw
+    }
+}
 public enum ShieldedEIP55 {
     public enum Validation: Equatable, Sendable { case valid(checksummed: String), invalidChecksum(expected: String), invalidFormat }
     public static func validate(_ raw: String) -> Validation {

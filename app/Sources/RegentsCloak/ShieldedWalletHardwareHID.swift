@@ -211,22 +211,10 @@ struct ShieldedWalletHardwareSheet: View {
                 ProgressView().controlSize(.small)
                 Text("Deriving 0zk wallet…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    if isDeriving { statusView.fixedSize() }
-                    Spacer(minLength: 4)
-                    cancelBtn
-                    deriveBtn
-                }
-                VStack(alignment: .trailing, spacing: 6) {
-                    if isDeriving { HStack { statusView; Spacer(minLength: 0) } }
-                    HStack(spacing: 8) { Spacer(minLength: 0); cancelBtn; deriveBtn }
-                }
-                VStack(alignment: .trailing, spacing: 6) {
-                    if isDeriving { statusView }
-                    cancelBtn
-                    deriveBtn
-                }.frame(maxWidth: .infinity, alignment: .trailing)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4, trailingWrap: .trailing) {
+                if isDeriving { statusView }
+            } trailing: {
+                TMFlowLayout(spacing: 8, lineSpacing: 6) { cancelBtn; deriveBtn }
             }
         }
         .modalEditingGuard(isDeriving || !deviceAddress.isEmpty || !signatureHex.isEmpty)

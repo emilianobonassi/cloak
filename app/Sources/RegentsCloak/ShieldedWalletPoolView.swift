@@ -132,15 +132,12 @@ struct ShieldedWalletPoolView: View {
     }
 
     private func summaryStrip(ts: PoolTokenStats, snapshot: PoolAnonymitySnapshot) -> some View {
-        let cells = Group {
+        TMFlowLayout(spacing: 16, lineSpacing: 8) {
             metricCell("Pool balance", value: "\(ShieldedDecimalParser.formattedDisplay(ts.poolBalanceDecimal, maxFractionDigits: 2)) \(ts.tokenSymbol)")
             metricCell("Deposits", value: "\(ts.deposits24h.formatted()) 24h · \(ts.deposits30d.formatted()) 30d")
             metricCell("Exits", value: "\(ts.exits24h.formatted()) 24h · \(ts.exits30d.formatted()) 30d")
         }
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 18) { cells; Spacer(minLength: 0) }
-            TMFlowLayout(spacing: 14, lineSpacing: 8) { cells }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
@@ -355,6 +352,8 @@ private struct PoolDistributionChart: View {
 
 struct ShieldedPrivacyChecksCard: View {
     let report: PoolAdviceReport
+    var ackBinding: Binding<Bool>? = nil
+    var ackDisabled: Bool = false
     let onSelectAmount: ((String) -> Void)?
     @State private var showingCommonPopover = false
 
@@ -400,6 +399,12 @@ struct ShieldedPrivacyChecksCard: View {
             }
             .padding(10)
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.secondary.opacity(0.32), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+        }
+        if let ackBinding, report.requiresExplicitAck {
+            Toggle(isOn: ackBinding) {
+                Text("I understand this exit has high on-chain linkability risk and still want to proceed.")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }.toggleStyle(.checkbox).disabled(ackDisabled)
         }
     }
 
@@ -591,60 +596,25 @@ struct ShieldedWalletNotesView: View {
     }
 }
 
-struct ShieldedAdaptivePair<Leading: View, Trailing: View>: View {
-    let leading: Leading
-    let trailing: Trailing
-    var stackedLeadingPad: CGFloat = 0
-
-    init(
-        stackedLeadingPad: CGFloat = 0,
-        @ViewBuilder leading: () -> Leading,
-        @ViewBuilder trailing: () -> Trailing
-    ) {
-        self.stackedLeadingPad = stackedLeadingPad
-        self.leading = leading()
-        self.trailing = trailing()
-    }
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                leading
-                Spacer(minLength: 8)
-                trailing
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                leading
-                trailing.padding(.leading, stackedLeadingPad)
-            }
-        }
-    }
-}
-
 private struct ShieldedSafeTimestampText: View {
     let unix: Int64
     let nowUnix: Int64
 
     var body: some View {
-        if unix <= 0 {
-            Text("Unknown time")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-        } else {
-            let dt = Date(timeIntervalSince1970: TimeInterval(unix))
-            if abs(nowUnix - unix) < 7 * 86_400 {
-                Text(dt, format: .relative(presentation: .named))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
-                    .tip(dt.formatted(date: .abbreviated, time: .shortened))
+        Group {
+            if unix <= 0 {
+                Text("Unknown time")
             } else {
-                Text(dt.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                let dt = Date(timeIntervalSince1970: TimeInterval(unix))
+                if abs(nowUnix - unix) < 7 * 86_400 {
+                    Text(dt, format: .relative(presentation: .named))
+                        .tip(dt.formatted(date: .abbreviated, time: .shortened))
+                } else {
+                    Text(dt.formatted(date: .abbreviated, time: .shortened))
+                }
             }
         }
+        .font(.caption).monospacedDigit().foregroundStyle(.tertiary)
     }
 }
 
@@ -654,7 +624,7 @@ private struct ShieldedNoteRow: View {
     private var showsPill: Bool { note.lockReason != .spendable && note.lockReason != .spent }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ShieldedAdaptivePair(stackedLeadingPad: 22) {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8, stackedTrailingPad: 22) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: note.lockReason.systemImage).font(.callout).foregroundStyle(showsPill ? statusColor : .secondary).accessibilityHidden(true)
                     Text(note.formattedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
@@ -666,7 +636,7 @@ private struct ShieldedNoteRow: View {
                     ShieldedCopyButton(text: note.commitmentPrefix, sensitive: true).buttonStyle(.borderless).accessibilityLabel("Copy commitment prefix")
                 }
             }
-            ShieldedAdaptivePair {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8) {
                 Text(note.lockReason.liveDetail(nowUnix: nowUnix)).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } trailing: {
                 ShieldedSafeTimestampText(unix: note.receivedAtUnix, nowUnix: nowUnix)
@@ -751,7 +721,7 @@ private struct ShieldedActivityRow: View {
     var body: some View {
         let nowUnix = Int64(Date().timeIntervalSince1970)
         VStack(alignment: .leading, spacing: 4) {
-            ShieldedAdaptivePair(stackedLeadingPad: 22) {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8, stackedTrailingPad: 22) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: entry.kind.systemImage).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
                     Text(entry.kind.title).font(.body.weight(.medium))
@@ -760,7 +730,7 @@ private struct ShieldedActivityRow: View {
             } trailing: {
                 Text(entry.formattedSignedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
             }
-            ShieldedAdaptivePair {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8) {
                 HStack(spacing: 6) {
                     Text(entry.broadcastMode.title).font(.caption).foregroundStyle(.secondary)
                     if !entry.counterpartyLabel.isEmpty {
@@ -777,7 +747,7 @@ private struct ShieldedActivityRow: View {
                     }
                 }
             }.padding(.leading, 22)
-            ShieldedAdaptivePair {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8) {
                 Text("Fee: \(ShieldedDecimalParser.formattedDisplay(entry.feeDecimal)) \(entry.tokenSymbol)").font(.caption).monospacedDigit().foregroundStyle(.tertiary)
             } trailing: {
                 ShieldedSafeTimestampText(unix: entry.timestampUnix, nowUnix: nowUnix)

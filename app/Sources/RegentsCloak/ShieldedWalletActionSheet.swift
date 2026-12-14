@@ -17,6 +17,8 @@ struct ShieldedWalletActionSheet: View {
     @State private var transactions: [String] = []
     @State private var privacyRiskAck = false
     @State private var allocatingFresh = false
+    @State private var resolvingEns = false
+    @State private var resolvedEnsPreview: ShieldedEnsPreview?
     private var isMainnetRailgunLocked: Bool {
         wallet.network != .testChain && wallet.network != .sepolia
     }
@@ -28,7 +30,7 @@ struct ShieldedWalletActionSheet: View {
         func shieldedAmount(_ u: ShieldedUnits) -> ShieldedAmount { ShieldedAmount(units: u, decimals: decimals, symbol: symbol) }
         func amount(_ u: ShieldedUnits) -> String { shieldedAmount(u).formatted }
     }
-    private struct Review { let quote: ShieldedQuote; let token: Token }
+    private struct Review { let quote: ShieldedQuote; let token: Token; let resolvedEnsName: String? }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -39,41 +41,25 @@ struct ShieldedWalletActionSheet: View {
             if !transactions.isEmpty { done } else if let review { reviewing(review) } else { form }
         }
         .frame(minWidth: 340, idealWidth: 560, minHeight: 420, idealHeight: kind == .deposit ? 520 : 640)
-        .dismissOnSheetRequest { if sends == 0 && quotes == 0 && !allocatingFresh { dismiss() } }
-        .modalEditingGuard(sends > 0 || quotes > 0 || allocatingFresh || review != nil || !amount.isEmpty || !recipient.isEmpty)
+        .dismissOnSheetRequest { if sends == 0 && quotes == 0 && !allocatingFresh && !resolvingEns { dismiss() } }
+        .modalEditingGuard(sends > 0 || quotes > 0 || allocatingFresh || resolvingEns || review != nil || !amount.isEmpty || !recipient.isEmpty)
         .onChange(of: wallet.network) {
-            quoteSeq += 1
-            review = nil
-            problem = nil
-            privacyRiskAck = false
+            resetQuoteState(clearProblem: true); resolvedEnsPreview = nil
             if sends == 0 { dismiss() }
         }
         .onChange(of: tokenID) {
-            quoteSeq += 1
-            review = nil
-            problem = nil
-            privacyRiskAck = false
+            resetQuoteState(clearProblem: true)
             if let s = tokens.first(where: { $0.id == tokenID }) {
                 let isEth = s.symbol.uppercased() == "ETH" || s.symbol.uppercased() == "WETH"
                 broadcasterFee = isEth ? "0.0005" : "0.20"
                 broadcasterMaxCap = isEth ? "0.001" : "0.25"
             }
         }
-        .onChange(of: broadcastMode) {
-            quoteSeq += 1
-            review = nil
-            problem = nil
-            privacyRiskAck = false
-        }
-        .onChange(of: amount) {
-            quoteSeq += 1
-            review = nil
-            privacyRiskAck = false
-        }
+        .onChange(of: broadcastMode) { resetQuoteState(clearProblem: true) }
+        .onChange(of: amount) { resetQuoteState() }
         .onChange(of: recipient) {
-            quoteSeq += 1
-            review = nil
-            privacyRiskAck = false
+            resetQuoteState()
+            if let ens = resolvedEnsPreview, !ens.matches(recipient) { resolvedEnsPreview = nil }
         }
         .onChange(of: tokens.map(\.id)) {
             if tokenID == nil || !tokens.contains(where: { $0.id == tokenID }) {
@@ -127,26 +113,30 @@ struct ShieldedWalletActionSheet: View {
                     problemText(.amount)
                     if kind != .deposit {
                         LabeledContent("To") {
-                            HStack(spacing: 8) {
-                                TextField("", text: $recipient, prompt: Text(kind == .send ? "0zk…" : "0x…")).labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
-                                if kind == .withdraw {
-                                    Button(allocatingFresh ? "Deriving…" : "Fresh address") { allocatingFresh = true; Task { defer { allocatingFresh = false }; do { recipient = try await wallet.allocateEphemeralRecipient(purpose: "railgun_withdraw").address } catch { show(error) } } }.controlSize(.small).disabled(allocatingFresh).fixedSize().tip("Derive a never-reused one-time ephemeral address disjoint from your deposit EOA.")
-                                }
+                            if kind == .withdraw {
+                                ShieldedEnsRecipientRow(
+                                    wallet: wallet,
+                                    recipient: $recipient,
+                                    ensPreview: $resolvedEnsPreview,
+                                    resolvingEns: $resolvingEns,
+                                    allocatingFresh: $allocatingFresh,
+                                    freshPurpose: "railgun_withdraw",
+                                    disabled: quotes > 0,
+                                    onError: { msg in problem = msg.map { Problem(field: .to, message: $0) } }
+                                )
+                            } else {
+                                TextField("", text: $recipient, prompt: Text("0zk…")).labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder).disabled(quotes > 0)
                             }
+                        }
+                        if kind == .withdraw, let ens = resolvedEnsPreview, ens.matches(recipient) {
+                            ShieldedEnsPreviewBanner(preview: ens, network: wallet.network)
                         }
                         problemText(.to)
                     }
                 }
                 if let selected {
-                    let report = adviceReport(for: selected)
                     Section("Privacy checks") {
-                        ShieldedPrivacyChecksCard(report: report) { amount = $0 }
-                        if report.requiresExplicitAck {
-                            Toggle(isOn: $privacyRiskAck) {
-                                Text("I understand this exit has high on-chain linkability risk and still want to proceed.")
-                                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                            }.toggleStyle(.checkbox)
-                        }
+                        ShieldedPrivacyChecksCard(report: adviceReport(for: selected), ackBinding: $privacyRiskAck) { amount = $0 }
                     }
                 }
                 if kind != .deposit { broadcastSection(selected: selected) }
@@ -157,20 +147,21 @@ struct ShieldedWalletActionSheet: View {
                 HStack {
                     if quotes > 0 { ProgressView().controlSize(.small) }
                     Spacer()
-                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(quotes > 0 || allocatingFresh).fixedSize()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(quotes > 0 || allocatingFresh || resolvingEns).fixedSize()
                     let needsAck = selected.map { adviceReport(for: $0).requiresExplicitAck } ?? false
-                    Button("Review") { requestQuote(for: selected) }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!wallet.online || quotes > 0 || allocatingFresh || selected == nil || (needsAck && !privacyRiskAck)).fixedSize()
+                    Button("Review") { requestQuote(for: selected) }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!wallet.online || quotes > 0 || allocatingFresh || resolvingEns || selected == nil || (needsAck && !privacyRiskAck)).fixedSize()
                 }
             }.padding(20)
         }
     }
 
-    private func adviceReport(for selected: Token) -> PoolAdviceReport {
+    private func adviceReport(for selected: Token, overrideRecipient: String? = nil) -> PoolAdviceReport {
         let mSym: (String) -> Bool = { $0.caseInsensitiveCompare(selected.symbol) == .orderedSame || (selected.symbol.uppercased() == "WETH" && $0.uppercased() == "ETH") }, act = wallet.activitySnapshot?.entries ?? []
         let ownDeps = (wallet.notesSnapshot?.notes ?? []).filter { $0.lockReason != .spent && mSym($0.tokenSymbol) }.compactMap { ShieldedDecimalParser.parsePositiveAmount($0.amountDecimal) }
         let ownSigs = act.filter { $0.kind == .shield && $0.status != .failed && mSym($0.tokenSymbol) }.compactMap { e in ShieldedDecimalParser.parsePositiveAmount(e.amountDecimal).map { OwnDepositSignal(amount: $0, timestampUnix: e.timestampUnix) } }
         let recentEx = act.filter { $0.kind == .unshield && $0.status != .failed && mSym($0.tokenSymbol) }.compactMap { e in ShieldedDecimalParser.parsePositiveAmount(e.amountDecimal).map { OwnExitSignal(amount: $0, timestampUnix: e.timestampUnix) } }
-        return ShieldedPoolAdvisor.evaluate(isPrivacyPoolsV2: false, isDeposit: kind == .deposit, isPrivateTransfer: kind == .send, usesRelayerOrBroadcaster: broadcastMode != .selfEoa, isRagequit: false, tokenSymbol: selected.symbol, amountDecimal: amount, availableBalanceDecimal: selected.shieldedAmount(selected.balance).posixEntry, poolSnapshot: wallet.poolSnapshot, ownDepositAmounts: ownDeps, ownDepositSignals: ownSigs, recentExitSignals: recentEx, recipientAddress: kind == .withdraw ? recipient : nil, ownDepositAddress: opened.publicAddress, knownPersonas: wallet.knownPersonaAddresses(), viaTor: wallet.phase2TransportPosture.viaTor, isOffline: wallet.isTransportOffline)
+        let effectiveRecipient = kind == .withdraw ? (overrideRecipient ?? ShieldedEnsPreview.effectiveAddress(resolvedEnsPreview, for: recipient)) : nil
+        return ShieldedPoolAdvisor.evaluate(isPrivacyPoolsV2: false, isDeposit: kind == .deposit, isPrivateTransfer: kind == .send, usesRelayerOrBroadcaster: broadcastMode != .selfEoa, isRagequit: false, tokenSymbol: selected.symbol, amountDecimal: amount, availableBalanceDecimal: selected.shieldedAmount(selected.balance).posixEntry, poolSnapshot: wallet.poolSnapshot, ownDepositAmounts: ownDeps, ownDepositSignals: ownSigs, recentExitSignals: recentEx, recipientAddress: effectiveRecipient, ownDepositAddress: opened.publicAddress, knownPersonas: wallet.knownPersonaAddresses(), viaTor: wallet.phase2TransportPosture.viaTor, isOffline: wallet.isTransportOffline)
     }
 
     private func broadcastSection(selected: Token?) -> some View {
@@ -184,7 +175,7 @@ struct ShieldedWalletActionSheet: View {
             case .publicBroadcaster:
                 LabeledContent("Broadcaster") {
                     if wallet.configuredBroadcasterURL.isEmpty { Text("Not configured").foregroundStyle(.orange) }
-                    else { Text(wallet.configuredBroadcasterURL).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(wallet.configuredBroadcasterURL) }
+                    else { Text(verbatim: wallet.configuredBroadcasterURL).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(wallet.configuredBroadcasterURL) }
                 }
                 LabeledContent("Broadcaster fee (\(selected?.symbol ?? "token"))") {
                     TextField("", text: $broadcasterFee, prompt: Text("0.5")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).frame(minWidth: 100, idealWidth: 120, maxWidth: 160)
@@ -235,6 +226,7 @@ struct ShieldedWalletActionSheet: View {
                 Section {
                     LabeledContent("Amount") { Text(amtVal.formatted).monospacedDigit().tip(amtVal.isSubMicroDust ? "\(amtVal.entry) \(amtVal.symbol)" : "") }
                     if let destination { LabeledContent("To") { ShieldedWalletAddress(address: destination, sensitive: true, wrappedFull: true) } }
+                    if let ens = review.resolvedEnsName { LabeledContent("Resolved ENS") { Text(verbatim: ens).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(ens) } }
                     if !terms.protocolFee.isZero { LabeledContent("Protocol fee") { Text(protoVal.formatted).monospacedDigit().tip(protoVal.isSubMicroDust ? "\(protoVal.entry) \(protoVal.symbol)" : "") } }
                     LabeledContent("Broadcast") {
                         HStack(spacing: 6) { Text(mode.title); if mode == .selfEoa && kind != .deposit { ShieldedWalletPill(words: "EOA linked", color: .orange) } }
@@ -276,22 +268,10 @@ struct ShieldedWalletActionSheet: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(!wallet.online || sends > 0 || isMainnetRailgunLocked)
                     .fixedSize()
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        progress
-                        Spacer()
-                        backBtn
-                        confirmBtn
-                    }
-                    VStack(alignment: .trailing, spacing: 8) {
-                        progress
-                        HStack(spacing: 8) {
-                            Spacer(minLength: 0)
-                            backBtn
-                            confirmBtn
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                AdaptiveSplitRow(minSpacer: 8, trailingWrap: .trailing) {
+                    progress
+                } trailing: {
+                    HStack(spacing: 8) { backBtn; confirmBtn }
                 }
             }.padding(20)
         }
@@ -316,6 +296,11 @@ struct ShieldedWalletActionSheet: View {
         return "\(token.symbol) \(ShieldedWalletAddress.short(addr))"
     }
 
+    private func resetQuoteState(clearProblem: Bool = false) {
+        quoteSeq += 1; review = nil; privacyRiskAck = false
+        if clearProblem { problem = nil }
+    }
+
     private func requestQuote(for token: Token?) {
         guard wallet.online, quotes == 0, review == nil, transactions.isEmpty else { return }
         problem = nil
@@ -330,13 +315,30 @@ struct ShieldedWalletActionSheet: View {
             problem = Problem(field: .amount, message: msg); return
         }
         var normalizedRecipient: String? = nil
+        var ensToResolve: String? = nil
+        var resolvedEnsName: String? = nil
+        let rawRecipient = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
         if kind == .withdraw {
-            switch ShieldedEIP55.validate(recipient.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            case .valid(let c): normalizedRecipient = c
-            case .invalidChecksum: problem = Problem(field: .to, message: ShieldedWalletProblem.invalidChecksum.message); return
-            case .invalidFormat: problem = Problem(field: .to, message: "Enter a valid 0x Ethereum address."); return
+            if rawRecipient.lowercased().hasSuffix(".eth") {
+                guard rawRecipient.count <= 253 else {
+                    problem = Problem(field: .to, message: "ENS name exceeds maximum length (253 characters)."); return
+                }
+                if let ens = resolvedEnsPreview, ens.matches(rawRecipient) {
+                    normalizedRecipient = ens.address; resolvedEnsName = rawRecipient
+                } else {
+                    ensToResolve = rawRecipient
+                }
+            } else {
+                guard rawRecipient.count <= 64 else {
+                    problem = Problem(field: .to, message: "Enter a valid 0x Ethereum address or .eth name."); return
+                }
+                switch ShieldedEIP55.validate(rawRecipient) {
+                case .valid(let c): normalizedRecipient = c
+                case .invalidChecksum: problem = Problem(field: .to, message: ShieldedWalletProblem.invalidChecksum.message); return
+                case .invalidFormat: problem = Problem(field: .to, message: "Enter a valid 0x Ethereum address or .eth name."); return
+                }
             }
-        } else if kind == .send { normalizedRecipient = recipient.trimmingCharacters(in: .whitespacesAndNewlines) }
+        } else if kind == .send { normalizedRecipient = rawRecipient }
 
         let broadcast: ShieldedBroadcastOptions
         if kind == .deposit || broadcastMode == .selfEoa {
@@ -359,18 +361,34 @@ struct ShieldedWalletActionSheet: View {
             broadcast = ShieldedBroadcastOptions(mode: .relayAdapt7702, broadcaster: nil, relayAdapt7702: ShieldedRelayAdapt7702Spec(contract: cc, builderRpc: b, maxCoinbaseTip: String(tipU.value)), retryRecoveryKey: nil)
         }
 
-        let action = ShieldedWalletAction(kind: kind, token: token.address, amount: units, to: normalizedRecipient)
+        let initialRecipient = normalizedRecipient
+        let initialEnsName = resolvedEnsName
+        let pendingEns = ensToResolve
         quoteSeq += 1
         let seq = quoteSeq
         quotes += 1
         Task {
             defer { quotes -= 1 }
             do {
+                var finalRecipient = initialRecipient
+                var finalEnsName = initialEnsName
+                if let pendingEns {
+                    let cc = try await wallet.resolveValidatedEnsAddressOverTor(pendingEns)
+                    guard quoteSeq == seq else { return }
+                    resolvedEnsPreview = ShieldedEnsPreview(name: pendingEns, address: cc)
+                    if adviceReport(for: token, overrideRecipient: cc).requiresExplicitAck && !privacyRiskAck {
+                        problem = Problem(field: .to, message: "Resolved \(pendingEns) → \(cc). Review the privacy warning below and confirm before quoting.")
+                        return
+                    }
+                    finalRecipient = cc
+                    finalEnsName = pendingEns
+                }
+                let action = ShieldedWalletAction(kind: kind, token: token.address, amount: units, to: finalRecipient)
                 let quote = try await wallet.quote(action, broadcast: broadcast)
                 guard quoteSeq == seq else { return }
                 guard quote.terms.action.matches(action) else { problem = Problem(field: .action, message: "The quote didn’t match your request. Review again."); return }
                 guard review == nil, transactions.isEmpty else { return }
-                review = Review(quote: quote, token: token)
+                review = Review(quote: quote, token: token, resolvedEnsName: finalEnsName)
             } catch {
                 guard quoteSeq == seq else { return }
                 show(error)

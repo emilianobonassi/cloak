@@ -200,13 +200,13 @@ struct SendToPrivateWalletSheet: View {
                             Button("Max") { fillFraction(1.0, from: src) }.controlSize(.small).fixedSize().disabled(!hasSelectedBalance || busy)
                         }
                         LabeledContent("Amount (\(rail == .railgun ? "USDC" : asset))") {
-                            ShieldedAdaptiveTrailingPair(spacing: 6, verticalSpacing: 6) {
+                            AdaptiveSplitRow(spacing: 6, verticalSpacing: 6, minSpacer: nil, stackedAlignment: .trailing) {
                                 amountField.frame(minWidth: 96, maxWidth: 150)
-                            } secondary: { presetButtons }
+                            } trailing: { presetButtons }
                         }
                         if let hint = privacyBucketHint {
                             let sym = rail == .privacyPoolsV2 && asset == "ETH" ? "ETH" : "USDC"
-                            ShieldedAdaptiveRow(verticalSpacing: 5) {
+                            AdaptiveSplitRow(verticalSpacing: 5, minSpacer: 6) {
                                 Label("Unique amount reduces anonymity set.", systemImage: "eye.trianglebadge.exclamationmark").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             } trailing: {
                                 Button("Snap to \(hint.suggestedAmount) \(sym)\(hint.remainderText.map { " (leave \($0))" } ?? "")") { amountText = hint.suggestedAmount }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
@@ -446,7 +446,7 @@ struct FundedWorkCloudWalletsSection: View {
                 HStack(spacing: 8) { Text(store.isScanning ? "Checking Work & Cloud wallets over Tor…" : (store.allSources.isEmpty ? "No Work or Cloud Base wallets created yet." : "No non-zero Work or Cloud balances detected right now.")).font(.caption).foregroundStyle(.secondary); Spacer(); if store.isScanning { ProgressView().controlSize(.small) } else { Button("Refresh") { Task { await store.refresh() } }.controlSize(.small) } }
             } else {
                 ForEach(store.fundedSources) { w in
-                    ShieldedAdaptiveRow(spacing: 10) {
+                    AdaptiveSplitRow(spacing: 10, minSpacer: 6) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(verbatim: w.label).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(w.label)
