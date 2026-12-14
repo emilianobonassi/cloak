@@ -274,8 +274,15 @@ impl SandboxedOrbioWorker {
 
             if read_res? == 0 {
                 let err_tail = self.stderr_contents();
+                #[cfg(target_os = "windows")]
+                let exit_detail = match self.child.wait_timeout(Duration::from_millis(200)) {
+                    Ok(Some(code)) => format!(" (exit 0x{code:08x})"),
+                    _ => String::new(),
+                };
+                #[cfg(not(target_os = "windows"))]
+                let exit_detail = "";
                 return Err(OrbioError::WorkerUnavailable(format!(
-                    "Orbio Incognito worker exited unexpectedly. {}",
+                    "Orbio Incognito worker exited unexpectedly.{exit_detail} {}",
                     err_tail.trim()
                 )));
             }

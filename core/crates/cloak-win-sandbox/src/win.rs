@@ -115,7 +115,7 @@ impl Drop for RwAclGuard {
 
 fn revoke_all_rw(dirs: &[PathBuf], sid: PSID) {
     for dir in dirs {
-        let _ = update_dir_ace(dir, sid, 0, REVOKE_ACCESS);
+        let _ = update_tree_ace(dir, sid, 0, REVOKE_ACCESS);
     }
 }
 
@@ -211,9 +211,17 @@ fn canonical_safe_path(path: &Path, must_be_dir: bool) -> Result<PathBuf, Sandbo
     Ok(clean)
 }
 
-fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), SandboxError> {
-    let _acl_guard = ACL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let wide = wide_os(dir.as_os_str());
+/// Applies a DACL change on a single handle opened with `FILE_FLAG_OPEN_REPARSE_POINT` (caller
+/// must hold `ACL_LOCK`). Returns `Ok(true)` if the pinned handle is a non-reparse directory,
+/// `Ok(false)` if it is a non-reparse file or a skipped descendant reparse point.
+fn apply_ace_pinned(
+    path: &Path,
+    sid: PSID,
+    rights: u32,
+    mode: i32,
+    must_be_dir: bool,
+) -> Result<bool, SandboxError> {
+    let wide = wide_os(path.as_os_str());
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -232,10 +240,15 @@ fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), S
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     win_ok(unsafe { GetFileInformationByHandle(handle.0, &raw mut info) }, "GetFileInformationByHandle")?;
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(SandboxError::InvalidSpec(format!("refusing reparse point/symlink: {}", dir.display())));
+        return if must_be_dir {
+            Err(SandboxError::InvalidSpec(format!("refusing reparse point/symlink: {}", path.display())))
+        } else {
+            Ok(false)
+        };
     }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-        return Err(SandboxError::InvalidSpec(format!("not a directory: {}", dir.display())));
+    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if must_be_dir && !is_dir {
+        return Err(SandboxError::InvalidSpec(format!("not a directory: {}", path.display())));
     }
     let (mut existing, mut sd): (*mut ACL, PSECURITY_DESCRIPTOR) = (ptr::null_mut(), ptr::null_mut());
     win_rc(
@@ -246,7 +259,7 @@ fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), S
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: rights,
         grfAccessMode: mode,
-        grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        grfInheritance: if is_dir { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 },
         Trustee: TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -261,7 +274,56 @@ fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), S
     win_rc(
         unsafe { SetSecurityInfo(handle.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), new_dacl, ptr::null()) },
         "SetSecurityInfo",
-    )
+    )?;
+    Ok(is_dir)
+}
+
+/// Applies a handle-pinned DACL update to `root` and all existing non-reparse descendants.
+///
+/// Handle-based `SetSecurityInfo` sets inheritable ACEs for future children but does NOT
+/// auto-propagate them to already-existing files/subdirectories, so we walk non-reparse
+/// children explicitly while opening every target with `FILE_FLAG_OPEN_REPARSE_POINT`.
+fn update_tree_ace(root: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), SandboxError> {
+    let _acl_guard = ACL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    apply_ace_pinned(root, sid, rights, mode, true)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            match apply_ace_pinned(&child, sid, rights, mode, false) {
+                Ok(true) => stack.push(child),
+                Ok(false) => {}
+                Err(_) if mode == REVOKE_ACCESS => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Grants non-reparse read+execute access to the worker binary itself and its immediate parent
+/// directory (plus direct sibling `.dll` files) without recursing into sibling build trees.
+fn grant_executable_ro(exe: &Path, sid: PSID) -> Result<(), SandboxError> {
+    if is_system_readonly_dir(exe) {
+        return Ok(());
+    }
+    let _acl_guard = ACL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    apply_ace_pinned(exe, sid, RO_RIGHTS, GRANT_ACCESS, false)?;
+    if let Some(exe_dir) = exe.parent() && !is_system_readonly_dir(exe_dir) {
+        apply_ace_pinned(exe_dir, sid, RO_RIGHTS, GRANT_ACCESS, true)?;
+        if let Ok(entries) = std::fs::read_dir(exe_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+                    let _ = apply_ace_pinned(&p, sid, RO_RIGHTS, GRANT_ACCESS, false);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn inherit_sa() -> SECURITY_ATTRIBUTES {
@@ -396,10 +458,10 @@ fn create_confined_job(spec: &AppContainerSpawnSpec) -> Result<SendHandle, Sandb
 }
 
 fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Result<RwAclGuard, SandboxError> {
-    // Validate ALL readonly and readwrite paths BEFORE mutating any NTFS ACL.
-    let mut ro_dirs: Vec<PathBuf> = spec.readonly_dirs.iter().map(|d| canonical_safe_path(d, true)).collect::<Result<_, _>>()?;
-    if let Some(exe_dir) = exe.parent().map(Path::to_path_buf) && !ro_dirs.contains(&exe_dir) {
-        ro_dirs.push(exe_dir);
+    // Validate ALL readonly, readwrite, and executable parent paths BEFORE mutating any NTFS ACL.
+    let ro_dirs: Vec<PathBuf> = spec.readonly_dirs.iter().map(|d| canonical_safe_path(d, true)).collect::<Result<_, _>>()?;
+    if let Some(exe_dir) = exe.parent() && !is_system_readonly_dir(exe_dir) && is_forbidden_broad_root(exe_dir) {
+        return Err(SandboxError::InvalidSpec(format!("refusing executable read-only grant on {}", exe_dir.display())));
     }
     for dir in &ro_dirs {
         if !is_system_readonly_dir(dir) && is_forbidden_broad_root(dir) {
@@ -416,12 +478,15 @@ fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Resu
     }
     for dir in &ro_dirs {
         if !is_system_readonly_dir(dir) {
-            update_dir_ace(dir, sid, RO_RIGHTS, GRANT_ACCESS)?;
+            update_tree_ace(dir, sid, RO_RIGHTS, GRANT_ACCESS)?;
         }
+    }
+    if !ro_dirs.iter().any(|d| exe.starts_with(d)) {
+        grant_executable_ro(exe, sid)?;
     }
     let mut rw_guard = RwAclGuard { dirs: Vec::with_capacity(rw_dirs.len()), sid, armed: true };
     for dir in rw_dirs {
-        update_dir_ace(&dir, sid, RW_MODIFY_RIGHTS, GRANT_ACCESS)?;
+        update_tree_ace(&dir, sid, RW_MODIFY_RIGHTS, GRANT_ACCESS)?;
         rw_guard.dirs.push(dir);
     }
     Ok(rw_guard)
