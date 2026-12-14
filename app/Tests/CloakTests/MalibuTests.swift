@@ -380,10 +380,11 @@ struct MalibuTests {
             "method": "tools/call",
             "params": ["name": "cloak_malibu_describe", "arguments": [:]],
         ])
-        let localReq = HTTPRequest(method: "POST", target: "/v1/context/mcp", headers: [:])
+        let rawHead = Array("POST /v1/context/mcp HTTP/1.1\r\nHost: 127.0.0.1".utf8)
+        let localReq = try HTTPRequest(head: rawHead[...])
         let localRes = await LocalContextAPI.handle(localReq, body: Array(describeBody), app: app, permissionCenter: pc, snapshot: snap)
         #expect(localRes.status == 200)
-        let localObj = try #require(JSONSerialization.jsonObject(with: localRes.body) as? [String: Any])
+        let localObj = try #require(try JSONSerialization.jsonObject(with: localRes.body) as? [String: Any])
         #expect(localObj["error"] == nil)
         let structured = try #require((localObj["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
         #expect(structured["domain"] as? String == "malibu")
@@ -398,10 +399,15 @@ struct MalibuTests {
         ])
         let statusRes = await LocalContextAPI.handle(localReq, body: Array(statusBody), app: app, permissionCenter: pc, snapshot: snap)
         #expect(statusRes.status == 200)
-        let statusObj = try #require(JSONSerialization.jsonObject(with: statusRes.body) as? [String: Any])
+        let statusObj = try #require(try JSONSerialization.jsonObject(with: statusRes.body) as? [String: Any])
         #expect(statusObj["error"] == nil)
 
-        // 3. Remote MCP lease fails closed with JSON-RPC error -32003 for cloak_malibu_describe.
+        // 3. Remote MCP lease fails closed with JSON-RPC error -32003 for cloak_malibu_describe even under privateCloud.
+        let remoteSnap = LocalContextSnapshot(
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
         let lease = try CloakFFI.createHermesRemoteMCPLease(
             dataDir: dir.path,
             doorPort: 8742,
@@ -424,10 +430,10 @@ struct MalibuTests {
             lease: validated,
             dataDir: dir.path,
             permissionCenter: pc,
-            snapshot: snap
+            snapshot: remoteSnap
         )
         #expect(remoteRes.status == 200)
-        let remoteObj = try #require(JSONSerialization.jsonObject(with: remoteRes.body) as? [String: Any])
+        let remoteObj = try #require(try JSONSerialization.jsonObject(with: remoteRes.body) as? [String: Any])
         let remoteErr = try #require(remoteObj["error"] as? [String: Any])
         #expect(remoteErr["code"] as? Int == -32003)
     }

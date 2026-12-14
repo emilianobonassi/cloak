@@ -54,8 +54,8 @@ fn malibu_appears_uniquely_in_cloud_and_work_integration_catalog() {
     for item in &all {
         assert!(seen.insert(item.id.clone()), "duplicate integration id {}", item.id);
     }
-    let cloud_ids: BTreeSet<&str> = reg
-        .integration_catalog(Some(IntegrationSphere::Cloud))
+    let cloud_catalog = reg.integration_catalog(Some(IntegrationSphere::Cloud));
+    let cloud_ids: BTreeSet<&str> = cloud_catalog
         .iter()
         .map(|d| d.id.as_str())
         .collect();
@@ -134,7 +134,7 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         &anon_ctx,
     )
     .unwrap();
-    assert_eq!(status["localHost"]["cliBinaryPresent"], json!(false));
+    assert_eq!(status["localHost"]["homeCliBinaryPresent"], json!(false));
     assert_eq!(status["localHost"]["installManifestPresent"], json!(false));
     assert!(!data_dir.join("malibu").join("journal.json").exists());
 
@@ -151,6 +151,7 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         &anon_ctx,
     )
     .unwrap();
+    assert_eq!(status_with_cli["localHost"]["homeCliBinaryPresent"], json!(true));
     assert_eq!(status_with_cli["localHost"]["cliBinaryPresent"], json!(true));
     std::fs::remove_file(&canonical_cli).unwrap();
 

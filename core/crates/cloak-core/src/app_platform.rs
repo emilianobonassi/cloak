@@ -701,6 +701,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         propose_tools: &[],
         corpus_tools: &[],
         remote_safe: false,
+        remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
 ];
@@ -871,10 +872,12 @@ fn dispatch_malibu_mcp_tool(
             let journal = OwnerOnlyJournal::<MalibuHostJournal>::new(journal_path)
                 .load_read_only()
                 .map_err(|e| (500, "malibu_journal_error", e.to_string()))?;
-            let cli_candidates = [
+            let home_cli_candidates = [
                 home_dir.join("macprovider/macprovider-cli"),
                 home_dir.join(".local/bin/macprovider-cli"),
                 home_dir.join(".local/bin/malibu-cli"),
+            ];
+            let system_cli_candidates = [
                 PathBuf::from("/Applications/Malibu.app/Contents/MacOS/macprovider-cli"),
                 PathBuf::from("/opt/homebrew/bin/malibu-cli"),
                 PathBuf::from("/usr/local/bin/malibu-cli"),
@@ -887,7 +890,9 @@ fn dispatch_malibu_mcp_tool(
                 reject_symlink_path(p).is_ok()
                     && fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
             };
-            let cli_present = cli_candidates.iter().any(|p| safe_exists(p));
+            let home_cli_present = home_cli_candidates.iter().any(|p| safe_exists(p));
+            let cli_present =
+                home_cli_present || system_cli_candidates.iter().any(|p| safe_exists(p));
             let pending_proposals = journal
                 .proposals
                 .iter()
@@ -899,6 +904,7 @@ fn dispatch_malibu_mcp_tool(
                 "egress": egress,
                 "localHost": {
                     "cliBinaryPresent": cli_present,
+                    "homeCliBinaryPresent": home_cli_present,
                     "launchAgentPresent": safe_exists(&plist_path),
                     "configPresent": safe_exists(&config_path),
                     "installManifestPresent": safe_exists(&manifest_path),
