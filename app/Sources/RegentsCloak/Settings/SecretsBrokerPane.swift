@@ -10,6 +10,13 @@ struct SecretsBrokerPane: View {
     @Bindable var settings: AppSettings
     @Bindable var service: SecretsBrokerService
 
+    private enum Tab: String, CaseIterable, Identifiable {
+        case broker = "Broker"
+        case pqcAudit = "Post-Quantum Audit"
+        var id: Self { self }
+    }
+
+    @State private var activeTab: Tab = .broker
     @State private var newVault = ""
     @State private var newSSHKey = ""
     @State private var hostAlias = ""
@@ -35,12 +42,23 @@ struct SecretsBrokerPane: View {
 
     var body: some View {
         Form {
-            statusSection
-            targetsSection
-            policySection
-            knownHostsSection
-            approvalsSection
-            auditSection
+            Section {
+                AdaptiveSegmentedPicker(title: "Secrets & SSH view", selection: $activeTab) {
+                    ForEach(Tab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+            }
+            if activeTab == .pqcAudit {
+                PqcAuditSection(settings: settings)
+            } else {
+                statusSection
+                targetsSection
+                policySection
+                knownHostsSection
+                approvalsSection
+                auditSection
+            }
         }
         .onAppear {
             service.refresh()

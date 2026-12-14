@@ -22,6 +22,7 @@ macro_rules! ffi_params {
 
 mod dispatch;
 mod handles;
+mod pqc;
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
