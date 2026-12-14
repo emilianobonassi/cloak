@@ -230,5 +230,17 @@ struct ArkhaiTests {
         let huge = ArkhaiDraft.sampleHardwareProbe(gpu: "H200", count: 999)
         #expect(huge.truncated)
         #expect(huge.text.split(whereSeparator: \.isNewline).count == 16)
+
+        let probeCmd = ArkhaiDraft.guardedHardwareProbeCommand(
+            reference: "rack-1\nrm -rf /\r\u{202E}ok",
+            dealId: "deal-7\t\u{2028}id"
+        )
+        let probeLines = probeCmd.components(separatedBy: "\n")
+        #expect(probeLines.count == 2)
+        #expect(probeLines[0].hasPrefix("# Arkhai SCM hardware probe"))
+        #expect(!probeLines[0].contains("\r"))
+        #expect(!probeLines[0].contains("\u{202E}"))
+        #expect(!probeLines[0].contains("\u{2028}"))
+        #expect(probeLines[1] == "nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader")
     }
 }

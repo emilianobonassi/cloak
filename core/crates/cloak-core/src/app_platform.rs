@@ -167,6 +167,19 @@ impl<T: Serialize + DeserializeOwned + Default> OwnerOnlyJournal<T> {
         Ok(read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default())
     }
 
+    fn write_locked(&self, value: &T) -> io::Result<()> {
+        let encoded = serde_json::to_vec_pretty(value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if encoded.len() as u64 > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("journal write exceeds {}-byte cap ({} bytes)", self.max_bytes, encoded.len()),
+            ));
+        }
+        reject_symlink_path(&self.path)?;
+        storage::write_owner_only_atomically(&self.path, &encoded)
+    }
+
     /// Reads without creating directories or lock files when clean; acquires lock and persists
     /// atomically (`0600`) ONLY when `reconcile` reports `dirty == true`.
     pub fn read_or_reconcile(&self, mut reconcile: impl FnMut(&mut T) -> bool) -> io::Result<(T, bool)> {
@@ -182,16 +195,7 @@ impl<T: Serialize + DeserializeOwned + Default> OwnerOnlyJournal<T> {
             let mut value: T = read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default();
             let dirty = reconcile(&mut value);
             if dirty {
-                let encoded = serde_json::to_vec_pretty(&value)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if encoded.len() as u64 > self.max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("journal write exceeds {}-byte cap ({} bytes)", self.max_bytes, encoded.len()),
-                    ));
-                }
-                reject_symlink_path(&self.path)?;
-                storage::write_owner_only_atomically(&self.path, &encoded)?;
+                self.write_locked(&value)?;
             }
             Ok((value, dirty))
         })
@@ -206,16 +210,7 @@ impl<T: Serialize + DeserializeOwned + Default> OwnerOnlyJournal<T> {
         storage::with_file_lock(&self.path, || {
             let mut value: T = read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default();
             let out = f(&mut value)?;
-            let encoded = serde_json::to_vec_pretty(&value)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if encoded.len() as u64 > self.max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("journal write exceeds {}-byte cap ({} bytes)", self.max_bytes, encoded.len()),
-                ));
-            }
-            reject_symlink_path(&self.path)?;
-            storage::write_owner_only_atomically(&self.path, &encoded)?;
+            self.write_locked(&value)?;
             Ok(out)
         })
     }
@@ -311,44 +306,18 @@ pub fn evaluate_egress_policy(
             deny("local_only_profile", "Local only Security Profile blocks external network connections.")
         }
         SecurityProfile::AnonCloud => match transport {
-            EgressTransport::P2pClearnetUdp => deny(
-                "tor_required",
-                "Clearnet P2P/UDP transports are blocked under Anon only (Tor-only posture).",
-            ),
-            EgressTransport::DirectPrivateCloudOnly => deny(
-                "profile_blocked",
-                "This integration requires All modes (Private Cloud) and is disabled under Anon only.",
-            ),
-            EgressTransport::HttpsTorCapable | EgressTransport::TorOnionRequired => {
-                if has_tor_socket {
-                    allow(true)
-                } else {
-                    deny("tor_not_running", "Start Tor before connecting under Anon only.")
-                }
-            }
+            EgressTransport::P2pClearnetUdp => deny("tor_required", "Clearnet P2P/UDP transports are blocked under Anon only (Tor-only posture)."),
+            EgressTransport::DirectPrivateCloudOnly => deny("profile_blocked", "This integration requires All modes (Private Cloud) and is disabled under Anon only."),
+            EgressTransport::HttpsTorCapable | EgressTransport::TorOnionRequired if has_tor_socket => allow(true),
+            EgressTransport::HttpsTorCapable | EgressTransport::TorOnionRequired => deny("tor_not_running", "Start Tor before connecting under Anon only."),
             EgressTransport::LocalOnly => allow(false),
         },
         SecurityProfile::PrivateCloud => match transport {
-            EgressTransport::TorOnionRequired => {
-                if has_tor_socket {
-                    allow(true)
-                } else {
-                    deny("tor_not_running", "This service requires an active Tor circuit.")
-                }
-            }
-            EgressTransport::HttpsTorCapable => {
-                if prefer_tor {
-                    if has_tor_socket {
-                        allow(true)
-                    } else {
-                        deny("tor_not_running", "Tor routing is enabled, but Tor is not running.")
-                    }
-                } else {
-                    allow(false)
-                }
-            }
-            EgressTransport::P2pClearnetUdp | EgressTransport::DirectPrivateCloudOnly => allow(false),
-            EgressTransport::LocalOnly => allow(false),
+            EgressTransport::TorOnionRequired if has_tor_socket => allow(true),
+            EgressTransport::TorOnionRequired => deny("tor_not_running", "This service requires an active Tor circuit."),
+            EgressTransport::HttpsTorCapable if prefer_tor && has_tor_socket => allow(true),
+            EgressTransport::HttpsTorCapable if prefer_tor => deny("tor_not_running", "Tor routing is enabled, but Tor is not running."),
+            EgressTransport::HttpsTorCapable | EgressTransport::P2pClearnetUdp | EgressTransport::DirectPrivateCloudOnly | EgressTransport::LocalOnly => allow(false),
         },
     }
 }
@@ -792,28 +761,34 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out
 }
 
+/// Shared JSON-Schema builder for domain MCP tool definitions (`strict_additional = true` sets `additionalProperties: false`).
+pub fn mcp_tool_def(name: &str, desc: &str, props: Value, required: &[&str], strict_additional: bool) -> Value {
+    let mut schema = json!({ "type": "object", "properties": props });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    if strict_additional {
+        schema["additionalProperties"] = json!(false);
+    }
+    json!({ "name": name, "description": desc, "inputSchema": schema })
+}
+
 pub fn malibu_mcp_tool_definitions() -> Vec<Value> {
     vec![
-        json!({
-            "name": "cloak_malibu_describe",
-            "description": "Describe Malibu Apple Silicon host/client posture, honest weight-hash vs compute-integrity disclosures, and live egress allowance (read-only; cannot alter Security Profile).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "note": { "type": "string", "description": "Optional caller note checked through Cloak's untrusted-text & secret guard." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_malibu_host_status",
-            "description": "Read-only local Malibu host inspection (CLI/LaunchAgent presence and owner-only journal summary; never returns secrets or executes shell commands).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
+        mcp_tool_def(
+            "cloak_malibu_describe",
+            "Describe Malibu Apple Silicon host/client posture, honest weight-hash vs compute-integrity disclosures, and live egress allowance (read-only; cannot alter Security Profile).",
+            json!({ "note": { "type": "string", "description": "Optional caller note checked through Cloak's untrusted-text & secret guard." } }),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_malibu_host_status",
+            "Read-only local Malibu host inspection (CLI/LaunchAgent presence and owner-only journal summary; never returns secrets or executes shell commands).",
+            json!({}),
+            &[],
+            true,
+        ),
     ]
 }
 
@@ -976,6 +951,7 @@ pub fn domain_catalog_json() -> Value {
             "readToolCount": d.read_tools.len(),
             "proposeToolCount": d.propose_tools.len(),
             "remoteSafe": d.remote_safe,
+            "remoteProposeSafe": d.remote_propose_safe,
         })).collect::<Vec<_>>()
     })
 }
@@ -1149,6 +1125,29 @@ pub struct PendingProposalsSnapshot {
     pub items: Vec<PendingProposalItem>,
 }
 
+fn proposal_item(
+    id: impl Into<String>, domain: (&str, &str, &str, &str), target_id: Option<String>,
+    title: impl Into<String>, exact_effect: impl Into<String>, proposed_by: impl Into<String>,
+    status: PendingProposalStatus, created_at: impl Into<String>,
+    cost_micro_usd: Option<u64>, stale_reason: Option<String>,
+) -> PendingProposalItem {
+    PendingProposalItem {
+        id: id.into(),
+        domain_id: domain.0.into(),
+        domain_title: domain.1.into(),
+        sphere: domain.2.into(),
+        tab_id: domain.3.into(),
+        target_id,
+        title: title.into(),
+        exact_effect: exact_effect.into(),
+        proposed_by: proposed_by.into(),
+        status,
+        created_at: created_at.into(),
+        cost_micro_usd,
+        stale_reason,
+    }
+}
+
 /// Scans all local domain journals read-only (symlink-safe, 4 MiB-bounded) for proposals awaiting owner review.
 pub fn collect_pending_proposals(
     data_dir: &Path,
@@ -1159,39 +1158,25 @@ pub fn collect_pending_proposals(
     let now = Utc::now();
     let posture_hash = compute_posture_hash(profile, offline_enforced, policy_epoch);
     let mut items: Vec<PendingProposalItem> = Vec::new();
+    let private_cloud_blocked = offline_enforced || profile != SecurityProfile::PrivateCloud;
 
     // 1. Taskmarket prepared operations
     let tm_path = data_dir.join("taskmarket").join("journal.json");
     if let Ok(Some(ops)) = read_bounded_json::<Vec<TaskmarketOperation>>(&tm_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for op in ops.into_iter().filter(|o| o.phase == OpPhase::Prepared) {
-            let expired = op.approval_expires_at.is_some_and(|exp| exp <= now);
-            let blocked_by_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
-            let (status, stale_reason) = if expired {
+            let (status, stale_reason) = if op.approval_expires_at.is_some_and(|exp| exp <= now) {
                 (PendingProposalStatus::Stale, Some("Approval window expired — re-prepare before executing.".into()))
-            } else if blocked_by_posture {
+            } else if private_cloud_blocked {
                 (PendingProposalStatus::Stale, Some("Taskmarket requires All modes (PrivateCloud) with Offline Session off.".into()))
             } else {
                 (PendingProposalStatus::Pending, None)
             };
-            items.push(PendingProposalItem {
-                id: op.op_id.to_string(),
-                domain_id: "taskmarket".into(),
-                domain_title: "Taskmarket".into(),
-                sphere: "localWork".into(),
-                tab_id: "taskmarket".into(),
-                target_id: op.task_id.clone(),
-                title: if op.approval_summary.trim().is_empty() {
-                    format!("Taskmarket {:?}", op.kind)
-                } else {
-                    op.approval_summary.clone()
-                },
-                exact_effect: op.exact_effect.clone(),
-                proposed_by: op.proposed_by.unwrap_or_else(|| "Agent".into()),
-                status,
-                created_at: op.created_at.to_rfc3339(),
-                cost_micro_usd: (op.approved_max_micro_usd > 0).then_some(op.approved_max_micro_usd),
-                stale_reason,
-            });
+            let title = if op.approval_summary.trim().is_empty() { format!("Taskmarket {:?}", op.kind) } else { op.approval_summary.clone() };
+            items.push(proposal_item(
+                op.op_id.to_string(), ("taskmarket", "Taskmarket", "localWork", "taskmarket"),
+                op.task_id.clone(), title, op.exact_effect.clone(), op.proposed_by.unwrap_or_else(|| "Agent".into()),
+                status, op.created_at.to_rfc3339(), (op.approved_max_micro_usd > 0).then_some(op.approved_max_micro_usd), stale_reason,
+            ));
         }
     }
 
@@ -1199,33 +1184,19 @@ pub fn collect_pending_proposals(
     let sci_path = data_dir.join("science").join("ops-journal.json");
     if let Ok(Some(ops)) = read_bounded_json::<Vec<ScienceOperation>>(&sci_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for op in ops.into_iter().filter(|o| o.phase == ScienceOpPhase::Prepared) {
-            let requires_private_cloud = matches!(
-                op.kind,
-                ScienceOpKind::MoleculeStageUpload | ScienceOpKind::MoleculeRoleChange
-            );
-            let blocked_by_posture = offline_enforced
-                || profile == SecurityProfile::LocalOnly
-                || (requires_private_cloud && profile != SecurityProfile::PrivateCloud);
-            let reason = if requires_private_cloud && profile != SecurityProfile::PrivateCloud && !offline_enforced {
+            let needs_cloud = matches!(op.kind, ScienceOpKind::MoleculeStageUpload | ScienceOpKind::MoleculeRoleChange);
+            let blocked = offline_enforced || profile == SecurityProfile::LocalOnly || (needs_cloud && profile != SecurityProfile::PrivateCloud);
+            let reason = if needs_cloud && profile != SecurityProfile::PrivateCloud && !offline_enforced {
                 "Bio & Molecule writes require All modes (PrivateCloud) with Offline Session off."
             } else {
                 "Blocked by Local only / Offline posture."
             };
-            items.push(PendingProposalItem {
-                id: op.op_id.to_string(),
-                domain_id: "science".into(),
-                domain_title: "Bio & Molecule".into(),
-                sphere: "localWork".into(),
-                tab_id: "bio".into(),
-                target_id: None,
-                title: op.summary.clone(),
-                exact_effect: op.exact_effect.clone(),
-                proposed_by: "Connected Agent".into(),
-                status: if blocked_by_posture { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
-                created_at: op.updated_at.to_rfc3339(),
-                cost_micro_usd: None,
-                stale_reason: blocked_by_posture.then(|| reason.into()),
-            });
+            items.push(proposal_item(
+                op.op_id.to_string(), ("science", "Bio & Molecule", "localWork", "bio"), None,
+                op.summary.clone(), op.exact_effect.clone(), "Connected Agent",
+                if blocked { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
+                op.updated_at.to_rfc3339(), None, blocked.then(|| reason.into()),
+            ));
         }
     }
 
@@ -1234,25 +1205,11 @@ pub fn collect_pending_proposals(
     if let Ok(Some(docs)) = read_bounded_json::<Vec<NotebookDocument>>(&nb_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for doc in docs {
             for edit in doc.proposed_edits.into_iter().filter(|e| !e.committed) {
-                items.push(PendingProposalItem {
-                    id: edit.proposal_id,
-                    domain_id: "notebooks".into(),
-                    domain_title: "Notebooks".into(),
-                    sphere: "local".into(),
-                    tab_id: "notebooks".into(),
-                    target_id: Some(doc.document_id.clone()),
-                    title: format!("Cell edit in {}", doc.title),
-                    exact_effect: if edit.rationale.trim().is_empty() {
-                        format!("Update cell {} (local reversible edit)", edit.cell_id)
-                    } else {
-                        edit.rationale
-                    },
-                    proposed_by: edit.proposed_by,
-                    status: PendingProposalStatus::Pending,
-                    created_at: String::new(),
-                    cost_micro_usd: None,
-                    stale_reason: None,
-                });
+                let effect = if edit.rationale.trim().is_empty() { format!("Update cell {} (local reversible edit)", edit.cell_id) } else { edit.rationale };
+                items.push(proposal_item(
+                    edit.proposal_id, ("notebooks", "Notebooks", "local", "notebooks"), Some(doc.document_id.clone()),
+                    format!("Cell edit in {}", doc.title), effect, edit.proposed_by, PendingProposalStatus::Pending, "", None, None,
+                ));
             }
         }
     }
@@ -1261,165 +1218,97 @@ pub fn collect_pending_proposals(
     let lora_path = data_dir.join("lora-jobs.json");
     if let Ok(Some(jobs)) = read_bounded_json::<Vec<LoraTrainingJob>>(&lora_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for job in jobs.into_iter().filter(|j| j.status == "awaiting_approval") {
-            items.push(PendingProposalItem {
-                id: job.job_id,
-                domain_id: "local_ai".into(),
-                domain_title: "Local AI".into(),
-                sphere: "local".into(),
-                tab_id: "models".into(),
-                target_id: None,
-                title: format!("LoRA training ({} iters, rank {})", job.spec.iters, job.spec.lora_rank),
-                exact_effect: format!("Train local adapter from {} on this Mac", job.spec.model_repo_or_path),
-                proposed_by: "Connected Agent".into(),
-                status: PendingProposalStatus::Pending,
-                created_at: job.created_at,
-                cost_micro_usd: None,
-                stale_reason: None,
-            });
+            items.push(proposal_item(
+                job.job_id, ("local_ai", "Local AI", "local", "models"), None,
+                format!("LoRA training ({} iters, rank {})", job.spec.iters, job.spec.lora_rank),
+                format!("Train local adapter from {} on this Mac", job.spec.model_repo_or_path),
+                "Connected Agent", PendingProposalStatus::Pending, job.created_at, None, None,
+            ));
         }
     }
 
     // 5. Arkhai SCM agent proposals (`arkhai_deals.json` -> `proposals[]`) and pending deals/drafts
     let mut seen_arkhai_ids: BTreeSet<String> = BTreeSet::new();
     for rel in ["arkhai_deals.json", "arkhai/deals.json"] {
-        let p = data_dir.join(rel);
-        let Ok(Some(val)) = read_bounded_json::<Value>(&p, DEFAULT_JOURNAL_MAX_BYTES) else { continue };
-        let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
-
-        // 5a. Native ArkhaiJournal `proposals` array (`status == "pendingOwnerApproval"`).
+        let Ok(Some(val)) = read_bounded_json::<Value>(&data_dir.join(rel), DEFAULT_JOURNAL_MAX_BYTES) else { continue };
         if let Some(proposals) = val.get("proposals").and_then(Value::as_array) {
-            for prop in proposals {
-                let st_raw = prop.get("status").and_then(Value::as_str).unwrap_or("");
-                if st_raw != "pendingOwnerApproval" {
-                    continue;
-                }
+            for prop in proposals.iter().filter(|p| p.get("status").and_then(Value::as_str) == Some("pendingOwnerApproval")) {
                 let id = prop.get("proposalId").or_else(|| prop.get("id")).and_then(Value::as_str).unwrap_or("arkhai-proposal").to_string();
-                if !seen_arkhai_ids.insert(id.clone()) {
-                    continue;
-                }
-                let reference = prop.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if !seen_arkhai_ids.insert(id.clone()) { continue; }
                 let gpu = prop.get("gpu").and_then(Value::as_str).unwrap_or("GPU");
                 let count = prop.get("gpuCount").and_then(Value::as_u64).unwrap_or(1);
                 let hours = prop.get("hours").and_then(Value::as_u64).unwrap_or(1);
-                let title = reference
+                let title = prop.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                     .map(|r| format!("Arkhai · {r} ({count} × {gpu}, {hours} h)"))
                     .unwrap_or_else(|| format!("Arkhai SCM · {count} × {gpu} ({hours} h)"));
-                let rationale = prop.get("rationale").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                let effect = rationale
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "Review escrowed Arkhai SCM compute terms before owner approval.".into());
-                let deadline_expired = prop
-                    .get("reclaimDeadlineUtc")
-                    .and_then(Value::as_str)
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dl| dl.with_timezone(&Utc) <= now);
-                let prop_epoch = prop.get("policyEpoch").and_then(Value::as_u64);
-                let stale_epoch = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
-                let (status, stale_reason) = if deadline_expired {
+                let effect = prop.get("rationale").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                    .unwrap_or("Review escrowed Arkhai SCM compute terms before owner approval.");
+                let expired = prop.get("reclaimDeadlineUtc").and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).is_some_and(|dl| dl.with_timezone(&Utc) <= now);
+                let stale_epoch = policy_epoch > 0 && prop.get("policyEpoch").and_then(Value::as_u64).is_some_and(|e| e != policy_epoch);
+                let (status, stale_reason) = if expired {
                     (PendingProposalStatus::Stale, Some("Proposal reclaim deadline expired — request a fresh quote.".into()))
                 } else if stale_epoch {
                     (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
-                } else if blocked_posture {
+                } else if private_cloud_blocked {
                     (PendingProposalStatus::Stale, Some("Arkhai SCM requires All modes with Offline Session off.".into()))
                 } else {
                     (PendingProposalStatus::Pending, None)
                 };
-                let cost_micro_usd = prop
-                    .get("escrowMicroUsd")
-                    .and_then(Value::as_u64)
+                let cost = prop.get("escrowMicroUsd").and_then(Value::as_u64)
                     .or_else(|| prop.get("totalCents").and_then(Value::as_u64).and_then(|c| c.checked_mul(10_000)));
-                items.push(PendingProposalItem {
-                    id,
-                    domain_id: "arkhai".into(),
-                    domain_title: "Arkhai SCM".into(),
-                    sphere: "localWork".into(),
-                    tab_id: "arkhai".into(),
-                    target_id: None,
-                    title,
-                    exact_effect: effect,
-                    proposed_by: prop.get("callerLabel").or_else(|| prop.get("proposedBy")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("Connected Agent").into(),
-                    status,
-                    created_at: prop.get("createdAt").or_else(|| prop.get("createdAtUtc")).and_then(Value::as_str).unwrap_or("").into(),
-                    cost_micro_usd,
-                    stale_reason,
-                });
+                let by = prop.get("callerLabel").or_else(|| prop.get("proposedBy")).and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()).unwrap_or("Connected Agent");
+                let created = prop.get("createdAt").or_else(|| prop.get("createdAtUtc")).and_then(Value::as_str).unwrap_or("");
+                items.push(proposal_item(id, ("arkhai", "Arkhai SCM", "localWork", "arkhai"), None, title, effect, by, status, created, cost, stale_reason));
             }
         }
-
-        // 5b. Pending deals / generic array entries.
-        let entries = val.as_array().or_else(|| val.get("deals").and_then(Value::as_array));
-        let Some(entries) = entries else { continue };
+        let Some(entries) = val.as_array().or_else(|| val.get("deals").and_then(Value::as_array)) else { continue };
         for entry in entries {
             let phase = entry.get("status").or_else(|| entry.get("phase")).or_else(|| entry.get("stage")).and_then(Value::as_str).unwrap_or("");
-            let needs_review = entry.get("pendingApproval").and_then(Value::as_bool).unwrap_or(false)
-                || matches!(phase, "proposed" | "prepared" | "pendingApproval" | "awaitingApproval");
-            if !needs_review {
+            if !(entry.get("pendingApproval").and_then(Value::as_bool).unwrap_or(false)
+                || matches!(phase, "proposed" | "prepared" | "pendingApproval" | "awaitingApproval"))
+            {
                 continue;
             }
             let id = entry.get("id").or_else(|| entry.get("dealId")).and_then(Value::as_str).unwrap_or("arkhai-proposal").to_string();
-            if !seen_arkhai_ids.insert(id.clone()) {
-                continue;
-            }
-            let title = entry.get("title").or_else(|| entry.get("reference")).and_then(Value::as_str).unwrap_or("Arkhai SCM Proposal").to_string();
-            let effect = entry.get("exactEffect").or_else(|| entry.get("summary")).and_then(Value::as_str).unwrap_or("Review escrowed contract terms before approval.").to_string();
-            let prop_epoch = entry.get("policyEpoch").and_then(Value::as_u64);
-            let stale_epoch = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
+            if !seen_arkhai_ids.insert(id.clone()) { continue; }
+            let stale_epoch = policy_epoch > 0 && entry.get("policyEpoch").and_then(Value::as_u64).is_some_and(|e| e != policy_epoch);
             let (status, stale_reason) = if stale_epoch {
                 (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
-            } else if blocked_posture {
+            } else if private_cloud_blocked {
                 (PendingProposalStatus::Stale, Some("Arkhai SCM requires All modes with Offline Session off.".into()))
             } else {
                 (PendingProposalStatus::Pending, None)
             };
-            items.push(PendingProposalItem {
-                id,
-                domain_id: "arkhai".into(),
-                domain_title: "Arkhai SCM".into(),
-                sphere: "localWork".into(),
-                tab_id: "arkhai".into(),
-                target_id: None,
-                title,
-                exact_effect: effect,
-                proposed_by: entry.get("proposedBy").or_else(|| entry.get("proposalSource")).and_then(Value::as_str).unwrap_or("Connected Agent").into(),
-                status,
-                created_at: entry.get("updatedAt").or_else(|| entry.get("createdAt")).and_then(Value::as_str).unwrap_or("").into(),
-                cost_micro_usd: entry.get("escrowMicroUsd").and_then(Value::as_u64).or_else(|| entry.get("totalCents").and_then(Value::as_u64).and_then(|c| c.checked_mul(10_000))),
-                stale_reason,
-            });
+            let cost = entry.get("escrowMicroUsd").and_then(Value::as_u64)
+                .or_else(|| entry.get("totalCents").and_then(Value::as_u64).and_then(|c| c.checked_mul(10_000)));
+            items.push(proposal_item(
+                id, ("arkhai", "Arkhai SCM", "localWork", "arkhai"), None,
+                entry.get("title").or_else(|| entry.get("reference")).and_then(Value::as_str).unwrap_or("Arkhai SCM Proposal"),
+                entry.get("exactEffect").or_else(|| entry.get("summary")).and_then(Value::as_str).unwrap_or("Review escrowed contract terms before approval."),
+                entry.get("proposedBy").or_else(|| entry.get("proposalSource")).and_then(Value::as_str).unwrap_or("Connected Agent"),
+                status, entry.get("updatedAt").or_else(|| entry.get("createdAt")).and_then(Value::as_str).unwrap_or(""), cost, stale_reason,
+            ));
         }
     }
 
     // 6. Personal Agent Home proposals (`agent-home/packs.json` -> `proposals[]`, plus legacy `proposals.json`)
     //    and Yukon pending receipt drift.
     let mut seen_ah_ids: BTreeSet<String> = BTreeSet::new();
-    let persisted_ah_epoch = crate::agent_home::PolicyEpochStore::open(data_dir)
-        .current(now)
-        .ok()
-        .flatten()
-        .map(|s| s.policy_epoch)
-        .unwrap_or(0);
+    let persisted_ah_epoch = crate::agent_home::PolicyEpochStore::open(data_dir).current(now).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
     let effective_ah_epoch = policy_epoch.max(persisted_ah_epoch);
-
-    let ah_packs_path = data_dir.join("agent-home").join("packs.json");
-    if let Ok(Some(val)) = read_bounded_json::<Value>(&ah_packs_path, DEFAULT_JOURNAL_MAX_BYTES)
-        && let Some(props) = val.get("proposals").and_then(Value::as_array)
-    {
+    for (ah_path, wrapped) in [(data_dir.join("agent-home").join("packs.json"), true), (data_dir.join("agent-home").join("proposals.json"), false)] {
+        let Ok(Some(raw)) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) else { continue };
+        let Some(props) = (if wrapped { raw.get("proposals").and_then(Value::as_array) } else { raw.as_array() }) else { continue };
         for p in props {
             let st_raw = p.get("status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(st_raw, "pending" | "stale") {
-                continue;
-            }
+            if !matches!(st_raw, "pending" | "stale") { continue; }
             let id = p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").to_string();
-            if !seen_ah_ids.insert(id.clone()) {
-                continue;
-            }
-            let expired = p
-                .get("expiresAt")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .is_some_and(|exp| exp.with_timezone(&Utc) <= now);
-            let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
-            let drifted = effective_ah_epoch > 0 && prop_epoch.is_some_and(|e| e != effective_ah_epoch);
+            if !seen_ah_ids.insert(id.clone()) { continue; }
+            let expired = p.get("expiresAt").and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).is_some_and(|exp| exp.with_timezone(&Utc) <= now);
+            let drifted = effective_ah_epoch > 0 && p.get("policyEpoch").and_then(Value::as_u64).is_some_and(|e| e != effective_ah_epoch);
             let (status, stale_reason) = if expired {
                 (PendingProposalStatus::Stale, Some("Proposal expired — ask the agent to rehearse a fresh handoff.".into()))
             } else if st_raw == "stale" || drifted {
@@ -1427,53 +1316,15 @@ pub fn collect_pending_proposals(
             } else {
                 (PendingProposalStatus::Pending, None)
             };
-            items.push(PendingProposalItem {
-                id: id.clone(),
-                domain_id: "agent_home".into(),
-                domain_title: "Agent Home".into(),
-                sphere: "connectedApps".into(),
-                tab_id: "agentHome".into(),
-                target_id: Some(id),
-                title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Project Handoff Proposal").into(),
-                exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Save verified handoff file (0600, non-overwriting).").into(),
-                proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),
-                status,
-                created_at: p.get("createdAt").or_else(|| p.get("expiresAt")).and_then(Value::as_str).unwrap_or("").into(),
-                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64),
-                stale_reason,
-            });
-        }
-    }
-
-    let ah_path = data_dir.join("agent-home").join("proposals.json");
-    if let Ok(Some(Value::Array(props))) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) {
-        for p in props {
-            let st_raw = p.get("status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(st_raw, "pending" | "stale") {
-                continue;
-            }
-            let id = p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").to_string();
-            if !seen_ah_ids.insert(id.clone()) {
-                continue;
-            }
-            let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
-            let drifted = effective_ah_epoch > 0 && prop_epoch.is_some_and(|e| e != effective_ah_epoch);
-            let status = if st_raw == "stale" || drifted { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending };
-            items.push(PendingProposalItem {
-                id: id.clone(),
-                domain_id: p.get("domain").and_then(Value::as_str).unwrap_or("agent_home").into(),
-                domain_title: "Agent Home".into(),
-                sphere: "connectedApps".into(),
-                tab_id: "agentHome".into(),
-                target_id: Some(id),
-                title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Agent Proposal").into(),
-                exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Review proposed agent action.").into(),
-                proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),
-                status,
-                created_at: p.get("createdAt").and_then(Value::as_str).unwrap_or("").into(),
-                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64),
-                stale_reason: (status == PendingProposalStatus::Stale).then(|| "Security posture changed after rehearsal — re-prepare.".into()),
-            });
+            let dom_id = if wrapped { "agent_home" } else { p.get("domain").and_then(Value::as_str).unwrap_or("agent_home") };
+            items.push(proposal_item(
+                id.clone(), (dom_id, "Agent Home", "connectedApps", "agentHome"), Some(id),
+                p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or(if wrapped { "Project Handoff Proposal" } else { "Agent Proposal" }),
+                p.get("exactEffect").and_then(Value::as_str).unwrap_or(if wrapped { "Save verified handoff file (0600, non-overwriting)." } else { "Review proposed agent action." }),
+                p.get("principalLabel").or_else(|| p.get("destinationLabel")).and_then(Value::as_str).unwrap_or("Connected Agent"),
+                status, p.get("createdAt").or_else(|| p.get("expiresAt")).and_then(Value::as_str).unwrap_or(""),
+                p.get("costCeilingMicroUsd").and_then(Value::as_u64).filter(|&c| c > 0), stale_reason,
+            ));
         }
     }
 
@@ -1482,63 +1333,34 @@ pub fn collect_pending_proposals(
         && let Some(pending) = val.get("pendingReceipts").and_then(Value::as_object)
     {
         for (track_id, row) in pending {
-            items.push(PendingProposalItem {
-                id: format!("yukon-receipt-{track_id}"),
-                domain_id: "yukon".into(),
-                domain_title: "Yukon".into(),
-                sphere: "localWork".into(),
-                tab_id: "yukon".into(),
-                target_id: Some(track_id.clone()),
-                title: row.get("trackName").and_then(Value::as_str).map(|n| format!("Saved receipt update ({n})")).unwrap_or_else(|| "Yukon receipt pending review".into()),
-                exact_effect: "Review changed or unsaved Yukon benchmark receipt before committing.".into(),
-                proposed_by: "Yukon Workbench".into(),
-                status: PendingProposalStatus::Pending,
-                created_at: row.get("savedAt").and_then(Value::as_str).unwrap_or("").into(),
-                cost_micro_usd: None,
-                stale_reason: None,
-            });
+            let title = row.get("trackName").and_then(Value::as_str).map(|n| format!("Saved receipt update ({n})")).unwrap_or_else(|| "Yukon receipt pending review".into());
+            items.push(proposal_item(
+                format!("yukon-receipt-{track_id}"), ("yukon", "Yukon", "localWork", "yukon"), Some(track_id.clone()),
+                title, "Review changed or unsaved Yukon benchmark receipt before committing.", "Yukon Workbench",
+                PendingProposalStatus::Pending, row.get("savedAt").and_then(Value::as_str).unwrap_or(""), None, None,
+            ));
         }
     }
 
     let malibu_path = data_dir.join("malibu").join("journal.json");
     if let Ok(Some(journal)) = read_bounded_json::<MalibuHostJournal>(&malibu_path, DEFAULT_JOURNAL_MAX_BYTES) {
-        let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+        let non_empty = |s: String, fallback: String| if s.trim().is_empty() { fallback } else { s };
         for prop in journal.proposals.into_iter().filter(|p| matches!(p.status.as_str(), "pending" | "stale")) {
             let epoch_drifted = policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
-            let (status, stale_reason) = if blocked_posture {
+            let (status, stale_reason) = if private_cloud_blocked {
                 (PendingProposalStatus::Stale, Some("Malibu requires All modes (PrivateCloud) with Offline Session off.".into()))
             } else if prop.status == "stale" || epoch_drifted {
                 (PendingProposalStatus::Stale, Some("Security posture changed after verification — re-inspect before running.".into()))
             } else {
                 (PendingProposalStatus::Pending, None)
             };
-            items.push(PendingProposalItem {
-                id: prop.id,
-                domain_id: "malibu".into(),
-                domain_title: "Malibu".into(),
-                sphere: "localWork".into(),
-                tab_id: "malibu".into(),
-                target_id: None,
-                title: if prop.title.trim().is_empty() {
-                    format!("Malibu host {}", prop.kind)
-                } else {
-                    prop.title
-                },
-                exact_effect: if prop.exact_effect.trim().is_empty() {
-                    "Review verified SHA-256 Malibu host installer script before executing.".into()
-                } else {
-                    prop.exact_effect
-                },
-                proposed_by: if prop.proposed_by.trim().is_empty() {
-                    "Malibu Workbench".into()
-                } else {
-                    prop.proposed_by
-                },
-                status,
-                created_at: prop.created_at,
-                cost_micro_usd: None,
-                stale_reason,
-            });
+            items.push(proposal_item(
+                prop.id, ("malibu", "Malibu", "localWork", "malibu"), None,
+                non_empty(prop.title, format!("Malibu host {}", prop.kind)),
+                non_empty(prop.exact_effect, "Review verified SHA-256 Malibu host installer script before executing.".into()),
+                non_empty(prop.proposed_by, "Malibu Workbench".into()),
+                status, prop.created_at, None, stale_reason,
+            ));
         }
     }
 

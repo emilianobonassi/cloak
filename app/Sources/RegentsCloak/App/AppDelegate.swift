@@ -596,14 +596,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             let effect = (op["exactEffect"] as? String) ?? "Review and approve with Touch ID in Cloak."
                             Notifier.shared.post(id: "tm-approval-\(opID)", title: "Taskmarket: \(title)", body: "\(by)\(effect)", taskmarketOpID: opID)
                             NotificationCenter.default.post(name: .cloakTaskmarketProposalQueued, object: opID)
-                            Task { @MainActor [weak self] in await self?.madeChat?.phone.pushTaskmarketApproval(opID: opID) }
+                            Task { @MainActor [weak self] in
+                                await self?.madeChat?.phone.pushTaskmarketApproval(opID: opID)
+                                await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
+                            }
+                        },
+                        onDomainProposal: { _ in
+                            Task { @MainActor in
+                                await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
+                            }
                         })
                 },
                 remoteMCPPolicy: {
                     let d = UserDefaults.standard
                     return (
                         dataDir: supportPath,
-                        securityProfile: AppSettings.securityProfile(in: d).rawValue,
+                        securityProfile: AppSettings.effectiveSecurityProfile(in: d).rawValue,
                         offlineEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue)
                     )
                 },

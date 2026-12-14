@@ -19,6 +19,7 @@ public struct LocalContextSnapshot: Sendable {
     public let pearlDataDir: String?
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
+    public let onDomainProposal: (@MainActor @Sendable (String) -> Void)?
 
     public init(
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
@@ -30,7 +31,8 @@ public struct LocalContextSnapshot: Sendable {
         offlineSessionEnforced: Bool = false,
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
-        onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil
+        onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
+        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil
     ) {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
@@ -45,7 +47,9 @@ public struct LocalContextSnapshot: Sendable {
             ?? "localOnly"
         self.pearlHasAPIKey = pearlHasAPIKey
         self.pearlDataDir = pearlDataDir
-        self.taskmarketTorSocketProvider = taskmarketTorSocketProvider; self.onTaskmarketProposal = onTaskmarketProposal
+        self.taskmarketTorSocketProvider = taskmarketTorSocketProvider
+        self.onTaskmarketProposal = onTaskmarketProposal
+        self.onDomainProposal = onDomainProposal
     }
 
     public static let empty = LocalContextSnapshot()
@@ -533,6 +537,9 @@ enum LocalContextAPI {
             case .success(let data):
                 let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]
                 pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked \(name).")
+                if name == "cloak_pearl_propose_run" {
+                    snapshot.onDomainProposal?(name)
+                }
                 return .success(obj)
             case .failure(let err):
                 let status: Int = switch err.code {
@@ -623,6 +630,9 @@ enum LocalContextAPI {
             case .success(let data):
                 let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]
                 pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked \(name).")
+                if name.contains("_propose_") || name == "cloak_pack_rehearse_handoff" || name == "cloak_imd_draft_request" {
+                    snapshot.onDomainProposal?(name)
+                }
                 return .success(obj)
             case .failure(let err):
                 let forbidden = [

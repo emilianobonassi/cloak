@@ -54,16 +54,7 @@ struct ShieldedWalletView: View {
                         termsAccepted: anonFundsTermsAccepted.wrappedValue
                     )
                 }
-                .sheet(item: Binding<PrivateExternalURL?>(
-                    get: { confirmExternalURL.map(PrivateExternalURL.init) },
-                    set: { confirmExternalURL = $0?.url }
-                )) { item in
-                    ExternalBrowserConfirmSheet(
-                        url: item.url,
-                        onConfirm: { NSWorkspace.shared.open(item.url) },
-                        onClose: { confirmExternalURL = nil }
-                    )
-                }
+                .cloakExternalBrowserSheet($confirmExternalURL)
                 .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
                     confirmExternalURL = nil
                 }
@@ -194,13 +185,9 @@ struct ShieldedWalletView: View {
 }
 
 #if CLOAK_DEV_PRIVATE_FUNDS
-private struct PrivateExternalURL: Identifiable {
-    let url: URL
-    var id: String { url.absoluteString }
-}
-
 private struct PrivateFundsSidebar: View {
     @Binding var selection: PrivateFundsRail
+    private let settings = AppSettings.standard
 
     var body: some View {
         ScrollView {
@@ -225,6 +212,7 @@ private struct PrivateFundsSidebar: View {
 
     private func sidebarButton(_ item: PrivateFundsRail, symbol: String) -> some View {
         let active = selection == item
+        let pinned = item != .overview && settings.isSphereAppPinned("private.\(item.adapterID ?? "overview")")
         return Button {
             selection = item
         } label: {
@@ -234,6 +222,12 @@ private struct PrivateFundsSidebar: View {
                 Text(item.rawValue)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
             }
             .font(.callout.weight(active ? .semibold : .regular))
             .padding(.horizontal, 10)
@@ -265,7 +259,12 @@ private struct PrivateRailCatalogItem: Identifiable {
 private struct PrivateFundsOverviewView: View {
     let onSelect: (PrivateFundsRail) -> Void
     let onExternalURL: (URL) -> Void
+    private let settings = AppSettings.standard
     @State private var searchQuery = ""
+
+    private func pinKey(for rail: PrivateFundsRail) -> String {
+        "private.\(rail.adapterID ?? "overview")"
+    }
 
     private static let cards: [PrivateRailCatalogItem] = {
         var items: [PrivateRailCatalogItem] = [
@@ -323,30 +322,37 @@ private struct PrivateFundsOverviewView: View {
 
     private var filteredCards: [PrivateRailCatalogItem] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return Self.cards }
-        return Self.cards.filter { card in
+        let matching = query.isEmpty ? Self.cards : Self.cards.filter { card in
             card.rail.rawValue.lowercased().contains(query)
                 || card.subtitle.lowercased().contains(query)
                 || card.badge.lowercased().contains(query)
         }
+        let pinned = matching.filter { settings.isSphereAppPinned(pinKey(for: $0.rail)) }
+        let unpinned = matching.filter { !settings.isSphereAppPinned(pinKey(for: $0.rail)) }
+        return pinned + unpinned
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                TextField("Filter private rails…", text: $searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 320)
+                SphereGallerySearchBar(placeholder: "Filter private rails", text: $searchQuery, width: 220)
 
                 if filteredCards.isEmpty {
-                    Text(verbatim: "No private rails match “\(searchQuery)”.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    RexEmptyStateCard(
+                        symbol: "magnifyingglass",
+                        title: "No Matching Private Rails",
+                        message: "No private rails match “\(searchQuery)”.",
+                        actionTitle: "Clear Filter",
+                        action: { searchQuery = "" }
+                    )
                 } else {
                     LazyVGrid(columns: Self.grid, alignment: .leading, spacing: 12) {
                         ForEach(filteredCards) { item in
+                            let key = pinKey(for: item.rail)
                             PrivateRailCatalogCard(
                                 item: item,
+                                isPinned: settings.isSphereAppPinned(key),
+                                onTogglePin: { settings.toggleSphereAppPin(key) },
                                 onOpen: { onSelect(item.rail) },
                                 onExternalURL: onExternalURL
                             )
@@ -364,6 +370,8 @@ private struct PrivateFundsOverviewView: View {
 
 private struct PrivateRailCatalogCard: View {
     let item: PrivateRailCatalogItem
+    let isPinned: Bool
+    let onTogglePin: () -> Void
     let onOpen: () -> Void
     let onExternalURL: (URL) -> Void
     @State private var isHovered = false
@@ -385,7 +393,8 @@ private struct PrivateRailCatalogCard: View {
                         flexible: true
                     )
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
+                PinToggleButton(pinned: isPinned, title: item.rail.rawValue, action: onTogglePin)
             }
             Text(item.subtitle)
                 .font(.caption)
