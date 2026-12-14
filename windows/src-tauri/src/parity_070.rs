@@ -9,7 +9,7 @@ use cloak_core::library_archive::{IntelligenceBundle, open_archive_bytes, save_a
 use cloak_core::{
     AiProfileCategory, AiProfileData, AiProfileEntry, AiProfileStore, CloudActivityEvent,
     CloudCostEstimate, CloudCreditGlance, ContextPermissionScope, KnowledgeHistoryStore,
-    KnowledgeSnapshotKind, KnowledgeSnapshotMeta, PermissionAuditEntry, PermissionCenter,
+    KnowledgeSnapshotKind, KnowledgeSnapshotMeta, PaymentNetworkId, PermissionAuditEntry, PermissionCenter,
     PermissionCheckOutcome, PermissionDuration, PermissionGrant, PrivateInboxItem,
     PrivateInboxSource, PrivateInboxStatus, PrivateInboxStore, ProjectProfile,
     SecretFirewallDemoResult, SurplusCatalogModel, SurplusPermit2Status, SurplusProviderCatalog,
@@ -350,38 +350,146 @@ tauri_rt_cmd!(pub surplus_permit2_status() -> SurplusPermit2Status, |rt| {
     }
     Ok(status)
 });
-tauri_rt_cmd!(pub surplus_permit2_approve(amount_micro_usd: u64) -> String, |rt| {
+fn surplus_wallet_addr_and_key(rt: &CloakRuntime) -> Result<(String, Zeroizing<String>), AppError> {
+    let g = lock_state(&rt.credentials)?;
+    g.wallet_address_for_kind(WalletKind::Surplus)
+        .zip(g.wallet_private_key_for_kind(WalletKind::Surplus))
+        .map(|(a, k)| (a.to_string(), Zeroizing::new(k.to_string())))
+        .ok_or_else(|| AppError::InvalidInput("Create a Surplus wallet in Private Cloud first.".into()))
+}
+
+#[tauri::command]
+pub async fn surplus_permit2_approve(
+    amount_micro_usd: u64,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<String, AppError> {
+    let rt = &*runtime;
     let _lock = rt.surplus_gate.lock().await;
     let cfg = rt.door_state.config();
     crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
-    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some()).map_err(input_err)?;
-    let key = Zeroizing::new(lock_state(&rt.credentials)?.wallet_private_key_for_kind(WalletKind::Surplus).map(str::to_string)
-        .ok_or_else(|| AppError::InvalidInput("Create a Surplus wallet in Private Cloud first.".into()))?);
-    rt.ensure_sender_client().await?.surplus_permit2_approve(&key, amount_micro_usd).await.map_err(map_surplus_err)
-});
-tauri_rt_cmd!(pub probe_surplus_route(model: Option<String>) -> SurplusRouteProbeResult, |rt| {
+    if amount_micro_usd > 0 {
+        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+    }
+    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
+        .map_err(input_err)?;
+    let (expected_addr, _) = surplus_wallet_addr_and_key(rt)?;
+    let prompt = if amount_micro_usd == 0 {
+        "Confirm it's you to revoke your Surplus Permit2 allowance on Base.".to_string()
+    } else {
+        format!(
+            "Confirm it's you to approve a ${:.2} Surplus Permit2 spending cap on Base.",
+            amount_micro_usd as f64 / 1_000_000.0
+        )
+    };
+    crate::funds::require_owner(
+        &app,
+        &prompt,
+        "Owner verification was canceled, so the Surplus Permit2 transaction was not sent.",
+    )
+    .await?;
+    let cfg = rt.door_state.config();
+    crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
+    if amount_micro_usd > 0 {
+        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+    }
+    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
+        .map_err(input_err)?;
+    let (current_addr, key) = surplus_wallet_addr_and_key(rt)?;
+    if !current_addr.eq_ignore_ascii_case(&expected_addr) {
+        return Err(AppError::InvalidInput(
+            "Surplus wallet changed during verification. Review again.".into(),
+        ));
+    }
+    rt.ensure_sender_client()
+        .await?
+        .surplus_permit2_approve(&key, amount_micro_usd)
+        .await
+        .map_err(map_surplus_err)
+}
+
+fn select_surplus_probe_wallet<'a>(
+    api_key: Option<&str>,
+    wallet_authorized: bool,
+    signing_wallet: Option<&'a (String, WalletSigningKey)>,
+) -> Option<(&'a str, &'a WalletSigningKey)> {
+    if api_key.is_some() || !wallet_authorized {
+        return None;
+    }
+    signing_wallet.map(|(a, k)| (a.as_str(), k))
+}
+
+#[tauri::command]
+pub async fn probe_surplus_route(
+    model: Option<String>,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<SurplusRouteProbeResult, AppError> {
+    let rt = &*runtime;
     let _lock = rt.surplus_gate.lock().await;
-    let (cfg, client) = make_surplus_client(rt, "Start Cloak to probe Surplus over Tor.").await?;
+    let (mut cfg, mut client) = make_surplus_client(rt, "Start Cloak to probe Surplus over Tor.").await?;
     if cfg.surplus_uncertain_payment.is_some() {
         return Err(AppError::InvalidInput("An earlier Surplus x402 payment has an uncertain status. Check your Base USDC balance and clear the alert before probing.".into()));
     }
-    let (api_key, signing_wallet) = {
+    type SurplusProbeCreds = (Option<String>, Option<(String, WalletSigningKey)>);
+    let read_creds = || -> Result<SurplusProbeCreds, AppError> {
         let g = lock_state(&rt.credentials)?;
-        let w = g.wallet_address_for_kind(WalletKind::Surplus).zip(g.wallet_private_key_for_kind(WalletKind::Surplus)).map(|(a, k)| (a.to_string(), WalletSigningKey::new(k.to_string())));
-        (g.surplus_api_key().map(str::to_string), w)
+        let w = g
+            .wallet_address_for_kind(WalletKind::Surplus)
+            .zip(g.wallet_private_key_for_kind(WalletKind::Surplus))
+            .map(|(a, k)| (a.to_string(), WalletSigningKey::new(k.to_string())));
+        Ok((g.surplus_api_key().map(str::to_string), w))
     };
+    let (mut api_key, mut signing_wallet) = read_creds()?;
+    let mut wallet_authorized = false;
+    if api_key.is_none()
+        && let Some((expected_addr, _)) = signing_wallet.as_ref()
+    {
+        let expected_addr = expected_addr.clone();
+        crate::funds::ensure_wallet_terms(&cfg)?;
+        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+        crate::funds::require_owner(
+            &app,
+            "Confirm it's you to send a paid Surplus route test ($0.05 cap on Base).",
+            "Owner verification was canceled, so the Surplus route test was not sent.",
+        )
+        .await?;
+        (cfg, client) = make_surplus_client(rt, "Start Cloak to probe Surplus over Tor.").await?;
+        if cfg.surplus_uncertain_payment.is_some() {
+            return Err(AppError::InvalidInput("An earlier Surplus x402 payment has an uncertain status. Check your Base USDC balance and clear the alert before probing.".into()));
+        }
+        crate::funds::ensure_wallet_terms(&cfg)?;
+        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+        (api_key, signing_wallet) = read_creds()?;
+        if api_key.is_none() {
+            if signing_wallet
+                .as_ref()
+                .is_none_or(|(addr, _)| !addr.eq_ignore_ascii_case(&expected_addr))
+            {
+                return Err(AppError::InvalidInput(
+                    "Surplus wallet changed during verification. Try again.".into(),
+                ));
+            }
+            wallet_authorized = true;
+        }
+    }
+    let authorized_wallet = select_surplus_probe_wallet(
+        api_key.as_deref(),
+        wallet_authorized,
+        signing_wallet.as_ref(),
+    );
     let target_model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
         .or_else(|| cfg.chat_models.get(&DoorRoute::Surplus).cloned()).unwrap_or_else(|| "openai/gpt-4o-mini".into());
     let mut signed_guard = false;
     let probe = client.probe_route(
         &target_model, cfg.surplus_require_zdr, cfg.surplus_privacy_level, cfg.surplus_route_objective,
         cfg.surplus_min_discount_pct, cfg.surplus_provider_pin.as_deref(), api_key.as_deref(),
-        signing_wallet.as_ref().map(|(a, k)| (a.as_str(), k)), cfg.surplus_prefer_permit2_upto, Some(&cfg.spend_policy),
+        authorized_wallet, cfg.surplus_prefer_permit2_upto, Some(&cfg.spend_policy),
         |guard| { signed_guard = true; update_surplus_guard(rt, |s| *s = Some(guard)).map_err(|e| e.to_string()) },
     ).await.map_err(map_surplus_err)?;
     if signed_guard && let Err(e) = update_surplus_guard(rt, |s| *s = None) { crate::session_log::note("surplus", format!("failed clearing Surplus guard: {e}")); }
     Ok(probe)
-});
+}
 
 fn merged_cloud_activity_events(runtime: &CloakRuntime) -> Vec<CloudActivityEvent> {
     let mut events = runtime.parity.cloud_activity.lock().map(|s| s.list()).unwrap_or_default();
@@ -668,6 +776,11 @@ mod tests {
         };
         let est = state.estimate_turn_cost_internal(DoorRoute::Surplus, "openai/gpt-4o-mini", &["Hello Surplus".into()], &cfg, false, false);
         assert!(est.is_capacity_warning && est.approx_input_tokens >= 5);
+        let wallet = ("0x1111111111111111111111111111111111111111".to_string(), WalletSigningKey::new("0x".to_string() + &"11".repeat(32)));
+        assert!(select_surplus_probe_wallet(Some("sk-surplus-key"), true, Some(&wallet)).is_none());
+        assert!(select_surplus_probe_wallet(Some("sk-surplus-key"), false, Some(&wallet)).is_none());
+        assert!(select_surplus_probe_wallet(None, false, Some(&wallet)).is_none());
+        assert_eq!(select_surplus_probe_wallet(None, true, Some(&wallet)).map(|(a, _)| a), Some(wallet.0.as_str()));
     }
 
     #[tokio::test]

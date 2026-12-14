@@ -927,6 +927,37 @@ fn enforce_device_policy(mut d: HardwareDeviceDto) -> HardwareDeviceDto {
 }
 fn parse_payload<T: DeserializeOwned>(payload: Option<Value>) -> Result<T, AppError> { serde_json::from_value(payload.unwrap_or(Value::Null)).map_err(|e| AppError::InvalidInput(format!("Invalid Shielded Wallet request: {e}"))) }
 use crate::platform_io::to_json_value as to_val;
+fn is_mainnet_railgun_locked(chain: ShieldedChainId) -> bool {
+    !chain.is_testnet() && !option_env!("CLOAK_RAILGUN_MAINNET_AUDITED").is_some_and(env_truthy)
+}
+
+fn ensure_railgun_execution_allowed(chain: ShieldedChainId) -> Result<(), AppError> {
+    if is_mainnet_railgun_locked(chain) {
+        return Err(AppError::SecurityProfileBlocked(
+            "Mainnet RAILGUN execution is locked pending independent security audit. Use Local test chain or Sepolia for testing, or Privacy Pools v2 Relayed Withdraw.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_phase3_execution_chains_allowed(
+    active_net: ShieldedChainId,
+    src: ShieldedChainId,
+    dst: ShieldedChainId,
+) -> Result<(), AppError> {
+    if src.is_testnet() != dst.is_testnet() {
+        return Err(AppError::SecurityProfileBlocked(
+            "Refusing Phase 3 execution mixing mainnet and testnet chains.".into(),
+        ));
+    }
+    if active_net.is_testnet() != src.is_testnet() {
+        return Err(AppError::SecurityProfileBlocked(
+            "Active wallet network does not match the quote's mainnet/testnet environment.".into(),
+        ));
+    }
+    ensure_railgun_execution_allowed(src)
+}
+
 fn check_phase3_ok(ok: bool, prefix: &str, reasons: &[Phase3RejectionItemDto]) -> Result<(), AppError> {
     if ok { Ok(()) } else { Err(AppError::SecurityProfileBlocked(format!("{prefix}: {}", reasons.iter().map(|r| r.message.as_str()).collect::<Vec<_>>().join(" ")))) }
 }
@@ -960,17 +991,21 @@ async fn handle_phase3_quote(w: &ShieldedWalletManager, rt: &CloakRuntime, is_ai
 
 async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app: &AppHandle, is_ai: bool, p: Value) -> Result<Value, AppError> {
     if let Some(err) = w.phase3_ledger.corruption_error() { return Err(AppError::Storage(err)); }
+    ensure_railgun_execution_allowed(w.current_network())?;
     let (prompt, cancel, label) = if is_ai { ("Confirm it's you to fund Private AI from your Cloak Private Funds.", "Owner verification was canceled, so Private AI funding was not executed.", "Private AI fund execute") }
         else { ("Confirm it's you to execute this verified Private Swap.", "Owner verification was canceled, so the Private Swap was not executed.", "Private swap execute") };
     let (qid_in, hash_in, eph_in) = if is_ai { let r: PrivateAiFundExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, Some(r.fresh_ephemeral_address)) }
         else { let r: PrivateSwapExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, None) };
     w.require_owner_stable(app, prompt, cancel, "Network or wallet session changed during verification. Request a fresh quote.").await?;
+    ensure_railgun_execution_allowed(w.current_network())?;
     w.ensure_open_session(rt, true).await?;
     let (pub_addr, tor_active) = { let g = w.session.lock().await; (g.as_ref().and_then(|l| l.opened.public_address.clone()), g.as_ref().is_some_and(|l| l.transport_mode == TransportModeDto::Tor)) };
     let (cfg, now) = (rt.door_state.config(), chrono::Utc::now().timestamp());
     let (profile, tor) = (cfg.security_profile(), cfg.firewall_snapshot.token_tor);
+    let active_net = w.current_network();
     let (quote_id, hash, ephemeral, ops, err, unavail, body): (_, _, _, &'static [&'static str], &'static str, &'static str, Value) = match (is_ai, w.phase3_ledger.take_pending(&qid_in)) {
         (false, Some(PendingPhase3Quote::Swap(creq, cq))) => {
+            ensure_phase3_execution_chains_allowed(active_net, cq.source_chain_id, cq.destination_chain_id)?;
             if !cq.exact_quote_sha256.eq_ignore_ascii_case(hash_in.trim()) { return Err(AppError::InvalidInput("Submitted swap quote hash does not match the verified quote.".into())); }
             let v = verify_private_swap_quote(&cq, &creq, profile, tor, tor_active, &w.phase3_ledger.consumed_quote_hashes(), now, SwapVerificationPolicy::default());
             check_phase3_ok(v.approved, "Fail-closed swap verifier refused execution", &v.reasons)?;
@@ -979,6 +1014,7 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
             (cq.quote_id, hash, None, &["privateSwapExecute", "private_swap_execute"], "The wallet returned an unreadable swap execution result.", "This cloak-wallet build does not expose private_swap_execute yet.", body)
         }
         (true, Some(PendingPhase3Quote::AiFund(creq, cq))) => {
+            ensure_phase3_execution_chains_allowed(active_net, cq.source_chain_id, cq.destination_chain_id)?;
             if !cq.exact_quote_sha256.eq_ignore_ascii_case(hash_in.trim()) { return Err(AppError::InvalidInput("Submitted AI funding quote hash does not match the verified quote.".into())); }
             if !cq.fresh_ephemeral_address.eq_ignore_ascii_case(eph_in.as_deref().unwrap_or("").trim()) { return Err(AppError::InvalidInput("Submitted ephemeral deposit address does not match the verified quote.".into())); }
             let v = verify_private_ai_fund_quote(&cq, &creq, profile, tor, tor_active, &w.phase3_ledger.used_ephemeral_addresses(), &collect_known_public_eoas(rt, pub_addr.as_deref()), &w.phase3_ledger.consumed_quote_hashes(), now, AiFundVerificationPolicy::default());
@@ -1055,8 +1091,17 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "send" => {
             let quote_id = p.get("quoteId").and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput("Missing quoteId.".into()))?.to_string();
-            require_owner(&app, "Confirm it's you to sign and broadcast this Cloak Private Funds transaction.", "Owner verification was canceled, so the transaction was not sent.").await?;
+            ensure_railgun_execution_allowed(w.current_network())?;
+            w.require_owner_stable(
+                &app,
+                "Confirm it's you to sign and broadcast this Cloak Private Funds transaction.",
+                "Owner verification was canceled, so the transaction was not sent.",
+                "Network or wallet session changed during verification. Review the quote again.",
+            )
+            .await?;
+            ensure_railgun_execution_allowed(w.current_network())?;
             w.run_live_op(rt, "Wallet send", true, move |l| {
+                ensure_railgun_execution_allowed(l.network)?;
                 let raw = match l.pending_quote.take() { Some((id, q)) if id == quote_id => q, other => { l.pending_quote = other; return Err(AppError::InvalidInput("This quote expired or was already sent. Review again.".into())); } };
                 let s = progress_sink(app);
                 let sent = l.client.send(&raw, Some(&s))?;
@@ -1409,6 +1454,17 @@ mod tests {
         assert_eq!((norm2["status"].as_str(), norm2["tokenStats"].as_array().map(Vec::len)), (Some("available"), Some(1)));
         let act2 = normalize_activity(&json!({"entries":[{"id":"1","kind":"shield","status":"confirmed","symbol":"ETH","amountUnits":"1"},{"id":"2","kind":"privateTransfer","status":"confirmed","symbol":"ETH","amountUnits":"1"},{"id":"3","kind":"unshield","status":"confirmed","symbol":"ETH","amountUnits":"1"},{"id":"4","kind":"privateAiFund","status":"confirmed","symbol":"ETH","amountUnits":"1"}]}));
         assert_eq!(act2["entries"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["deposit", "send", "withdraw", "privateAiFund"]);
+        // Mainnet RAILGUN backend lock & Phase 3 host-side mainnet/testnet gating
+        for locked in [ShieldedChainId::Ethereum, ShieldedChainId::Arbitrum, ShieldedChainId::Polygon, ShieldedChainId::Base, ShieldedChainId::Arc, ShieldedChainId::Tempo] {
+            assert!(is_mainnet_railgun_locked(locked) && ensure_railgun_execution_allowed(locked).is_err());
+        }
+        for test_net in [ShieldedChainId::Sepolia, ShieldedChainId::LocalTestchain] {
+            assert!(!is_mainnet_railgun_locked(test_net) && ensure_railgun_execution_allowed(test_net).is_ok());
+            assert!(ensure_phase3_execution_chains_allowed(test_net, test_net, test_net).is_ok());
+        }
+        assert!(ensure_phase3_execution_chains_allowed(ShieldedChainId::Sepolia, ShieldedChainId::Sepolia, ShieldedChainId::Base).is_err());
+        assert!(ensure_phase3_execution_chains_allowed(ShieldedChainId::Sepolia, ShieldedChainId::Ethereum, ShieldedChainId::Base).is_err());
+        assert!(ensure_phase3_execution_chains_allowed(ShieldedChainId::Ethereum, ShieldedChainId::Ethereum, ShieldedChainId::Base).is_err());
     }
 
     #[tokio::test]

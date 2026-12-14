@@ -543,7 +543,8 @@ impl OpenGradientService {
         spend_policy: &SpendPolicy,
     ) -> Result<Value, OpenGradientError> {
         Self::require_private_cloud(profile, "OpenGradient")?;
-        if spend_policy.enabled && !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
+        let wei = opg_decimal_to_wei_string_allowing_zero(opg_cap_decimal)?;
+        if wei != "0" && spend_policy.enabled && !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
             return Err(OpenGradientError::BudgetRejected("Base network is disabled in Spend Policy.".into()));
         }
         let _x402_lock = self.x402_gate.lock().await;
@@ -552,7 +553,6 @@ impl OpenGradientService {
                 "cannot modify Permit2 allowance while an x402 payment is pending".into(),
             ));
         }
-        let wei = opg_decimal_to_wei_string_allowing_zero(opg_cap_decimal)?;
         let client = self.build_standard_http_client(via_tor)?;
         let (tx_hash, confirmed) = send_bounded_opg_permit2_approve(&client, &self.settings().base_rpc_url, wallet_key, wallet_address, &wei).await?;
         Ok(json!({ "txHash": tx_hash, "approvedOpgWei": wei, "confirmed": confirmed }))

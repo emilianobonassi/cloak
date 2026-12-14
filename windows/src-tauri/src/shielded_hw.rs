@@ -5,7 +5,8 @@ use std::{fmt, fs, path::{Path, PathBuf}};
 use cloak_core::{make_owner_only_dir, write_owner_only_atomically};
 pub use cloak_core::hardware_policy::{
     HW_CUSTODY_MODEL, HW_DISCLOSURE_SUMMARY, HardwarePolicyError, HardwareTransport,
-    HardwareVendor, hardware_challenge_message, hardware_derivation_path,
+    HardwareVendor, LEDGER_USB_VID, TREZOR_LEGACY_USB_VID, TREZOR_USB_VID,
+    hardware_challenge_message, hardware_derivation_path,
     hardware_minimum_versions_json, has_reported_versions, identify_usb_hardware_wallet,
 };
 use serde::{Deserialize, Serialize};
@@ -111,11 +112,102 @@ pub fn policy_block_reason(vendor: HardwareVendor, model: &str, transport: Hardw
     evaluate_hardware_policy(vendor, model, transport, fw, app).err().map(|e| e.to_string())
 }
 
+pub fn classify_trezor_53c1_product(name: Option<&str>) -> Option<&'static str> {
+    let lowered = name?.trim().to_ascii_lowercase();
+    if lowered.contains("safe 5") || lowered.contains("safe5") {
+        Some("trezor_safe_5")
+    } else if lowered.contains("safe 3") || lowered.contains("safe3") {
+        Some("trezor_safe_3")
+    } else if lowered.contains("model t") || lowered.contains("trezor t") {
+        Some("trezor_model_t")
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+pub fn clean_windows_device_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.starts_with('@') {
+        trimmed.rsplit_once(';').map(|(_, tail)| tail).unwrap_or(trimmed).trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    if lowered.starts_with("vid_")
+        || matches!(
+            lowered.as_str(),
+            "usb input device"
+                | "usb composite device"
+                | "hid-compliant device"
+                | "hid-compliant vendor-defined device"
+                | "hid-compliant system controller"
+                | "hid-compliant consumer control device"
+        )
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
 pub fn evaluate_hid_descriptor(desc: &RawHidDescriptor) -> Option<HardwareDeviceDto> {
-    let (vendor, model, static_block) = identify_usb_hardware_wallet(desc.vendor_id, desc.product_id, desc.product_name.as_deref())?;
-    let version_verified = has_reported_versions(vendor, desc.firmware_version.as_deref(), desc.app_version.as_deref());
-    let block_reason = static_block.map(str::to_string).or_else(|| policy_block_reason(vendor, model, desc.transport, desc.firmware_version.as_deref(), desc.app_version.as_deref()));
-    Some(HardwareDeviceDto { device_id: desc.device_id.clone(), vendor: vendor.as_str().into(), model: model.into(), transport: desc.transport.as_str().into(), firmware_version: desc.firmware_version.clone(), app_version: desc.app_version.clone(), version_allowed: version_verified && block_reason.is_none(), version_verified, block_reason })
+    if desc.vendor_id == TREZOR_USB_VID
+        && desc.product_id == 0x53C1
+        && classify_trezor_53c1_product(desc.product_name.as_deref()).is_none()
+    {
+        let reason = if desc.transport != HardwareTransport::UsbHid {
+            policy_block_reason(
+                HardwareVendor::Trezor,
+                "trezor_safe_3",
+                desc.transport,
+                desc.firmware_version.as_deref(),
+                desc.app_version.as_deref(),
+            )
+            .unwrap_or_else(|| {
+                "Refused non-USB transport: Shielded Wallet hardware custody is USB-only (`usb_hid`).".into()
+            })
+        } else {
+            "Trezor USB device (1209:53C1) model could not be verified from HID descriptors (Model T requires firmware >= 2.6.4; Safe 3 and Safe 5 require >= 2.7.0). Connect through the USB wallet engine to verify model and firmware.".into()
+        };
+        return Some(HardwareDeviceDto {
+            device_id: desc.device_id.clone(),
+            vendor: HardwareVendor::Trezor.as_str().into(),
+            model: "trezor_model_unverified".into(),
+            transport: desc.transport.as_str().into(),
+            firmware_version: desc.firmware_version.clone(),
+            app_version: desc.app_version.clone(),
+            version_allowed: false,
+            version_verified: false,
+            block_reason: Some(reason),
+        });
+    }
+    let (vendor, model, static_block) =
+        identify_usb_hardware_wallet(desc.vendor_id, desc.product_id, desc.product_name.as_deref())?;
+    let version_verified =
+        has_reported_versions(vendor, desc.firmware_version.as_deref(), desc.app_version.as_deref());
+    let block_reason = static_block.map(str::to_string).or_else(|| {
+        policy_block_reason(
+            vendor,
+            model,
+            desc.transport,
+            desc.firmware_version.as_deref(),
+            desc.app_version.as_deref(),
+        )
+    });
+    Some(HardwareDeviceDto {
+        device_id: desc.device_id.clone(),
+        vendor: vendor.as_str().into(),
+        model: model.into(),
+        transport: desc.transport.as_str().into(),
+        firmware_version: desc.firmware_version.clone(),
+        app_version: desc.app_version.clone(),
+        version_allowed: version_verified && block_reason.is_none(),
+        version_verified,
+        block_reason,
+    })
 }
 
 pub fn scan_local_hardware_devices(enumerator: &dyn HidDeviceEnumerator, account_index: u32, engine_supported: bool, reason: Option<String>, active_custody: Option<HardwareCustodyMetadataDto>) -> HardwareDevicesResponseDto {
@@ -156,7 +248,71 @@ pub fn validate_hardware_tx_policy(payload: &Value) -> Result<(), HardwareCustod
 
 pub struct WindowsUsbHidEnumerator;
 impl HidDeviceEnumerator for WindowsUsbHidEnumerator {
-    fn enumerate(&self) -> Vec<RawHidDescriptor> { #[cfg(windows)] { enumerate_windows_hid_registry() } #[cfg(not(windows))] { Vec::new() } }
+    fn enumerate(&self) -> Vec<RawHidDescriptor> {
+        #[cfg(windows)]
+        {
+            enumerate_windows_hid_registry()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            enumerate_sysfs_usb_dir(Path::new("/sys/bus/usb/devices"))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn enumerate_sysfs_usb_dir(root: &Path) -> Vec<RawHidDescriptor> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<RawHidDescriptor> = Vec::new();
+    let mut by_key: std::collections::HashMap<(u16, u16), usize> = std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().contains(':') {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(vid_raw) = fs::read_to_string(dir.join("idVendor")) else {
+            continue;
+        };
+        let Ok(pid_raw) = fs::read_to_string(dir.join("idProduct")) else {
+            continue;
+        };
+        let (Ok(vid), Ok(pid)) = (
+            u16::from_str_radix(vid_raw.trim(), 16),
+            u16::from_str_radix(pid_raw.trim(), 16),
+        ) else {
+            continue;
+        };
+        if !matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) {
+            continue;
+        }
+        let product_name = fs::read_to_string(dir.join("product"))
+            .ok()
+            .and_then(|raw| clean_windows_device_name(&raw));
+        if let Some(&idx) = by_key.get(&(vid, pid)) {
+            if out[idx].product_name.is_none() && product_name.is_some() {
+                out[idx].product_name = product_name;
+            }
+            continue;
+        }
+        by_key.insert((vid, pid), out.len());
+        out.push(RawHidDescriptor {
+            device_id: format!("usb-{vid:04x}-{pid:04x}"),
+            vendor_id: vid,
+            product_id: pid,
+            transport: HardwareTransport::UsbHid,
+            product_name,
+            firmware_version: None,
+            app_version: None,
+        });
+    }
+    out
 }
 
 #[cfg(any(windows, test))]
@@ -170,24 +326,203 @@ pub fn parse_windows_hid_instance_id(instance_key: &str, bus_hint: Option<&str>)
 }
 
 #[cfg(windows)]
-fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
+fn windows_reg_subkey_exists(
+    parent: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{HKEY, KEY_READ, RegCloseKey, RegOpenKeyExW},
+    };
+    let wide = crate::platform_io::win_registry::wide(subkey);
+    let mut handle: HKEY = std::ptr::null_mut();
+    let ok = unsafe { RegOpenKeyExW(parent, wide.as_ptr(), 0, KEY_READ, &mut handle) }
+        == ERROR_SUCCESS
+        && !handle.is_null();
+    if !handle.is_null() {
+        unsafe { RegCloseKey(handle) };
+    }
+    ok
+}
+
+#[cfg(windows)]
+fn read_windows_active_usb_product_name(vid: u16, pid: u16) -> Option<String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use cloak_core::hardware_policy::{LEDGER_USB_VID, TREZOR_LEGACY_USB_VID, TREZOR_USB_VID};
-    use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW}};
-    let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\HID\0".encode_utf16().collect();
-    let mut root: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut root) } != ERROR_SUCCESS || root.is_null() { return Vec::new(); }
-    let (mut out, mut seen, mut index) = (Vec::new(), std::collections::HashSet::new(), 0u32);
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW},
+    };
+    use crate::platform_io::win_registry::{Hive, read_text, wide};
+    let usb_root_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}");
+    let usb_root_wide = wide(&usb_root_path);
+    let mut usb_root: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, usb_root_wide.as_ptr(), 0, KEY_READ, &mut usb_root) }
+        != ERROR_SUCCESS
+        || usb_root.is_null()
+    {
+        return None;
+    }
+    let mut resolved: Option<String> = None;
+    let mut ambiguous = false;
+    let mut index = 0u32;
     loop {
         let (mut buf, mut len) = ([0u16; 256], 256u32);
-        if unsafe { RegEnumKeyExW(root, index, buf.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } != ERROR_SUCCESS { break; }
+        if unsafe {
+            RegEnumKeyExW(
+                usb_root,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
         index += 1;
-        let name = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-        if let Some((vid, pid, transport)) = parse_windows_hid_instance_id(&name, None) && matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) && seen.insert((vid, pid, transport)) {
-            out.push(RawHidDescriptor { device_id: format!("usb-{vid:04x}-{pid:04x}"), vendor_id: vid, product_id: pid, transport, product_name: Some(name), firmware_version: None, app_version: None });
+        let inst = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
+        if !windows_reg_subkey_exists(usb_root, &format!("{inst}\\Control")) {
+            continue;
+        }
+        let inst_path = format!("{usb_root_path}\\{inst}");
+        let name = ["FriendlyName", "DeviceDesc"]
+            .into_iter()
+            .find_map(|field| read_text(Hive::LocalMachine, &inst_path, field))
+            .and_then(|raw| clean_windows_device_name(&raw));
+        if let Some(clean) = name {
+            match &resolved {
+                None => resolved = Some(clean),
+                Some(prev) if prev.eq_ignore_ascii_case(&clean) => {}
+                Some(_) => {
+                    ambiguous = true;
+                    break;
+                }
+            }
         }
     }
-    unsafe { RegCloseKey(root); }
+    unsafe { RegCloseKey(usb_root) };
+    if ambiguous { None } else { resolved }
+}
+
+#[cfg(windows)]
+fn read_windows_hid_product_name(dev_key: &str, instance: &str, vid: u16, pid: u16) -> Option<String> {
+    use crate::platform_io::win_registry::{Hive, read_text};
+    let hid_path = format!("SYSTEM\\CurrentControlSet\\Enum\\HID\\{dev_key}\\{instance}");
+    let usb_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}\\{instance}");
+    for path in [&hid_path, &usb_path] {
+        for field in ["FriendlyName", "DeviceDesc"] {
+            if let Some(raw) = read_text(Hive::LocalMachine, path, field)
+                && let Some(clean) = clean_windows_device_name(&raw)
+            {
+                return Some(clean);
+            }
+        }
+    }
+    read_windows_active_usb_product_name(vid, pid)
+}
+
+#[cfg(windows)]
+fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW},
+    };
+    use crate::platform_io::win_registry::wide;
+    let subkey = wide("SYSTEM\\CurrentControlSet\\Enum\\HID");
+    let mut root: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut root) } != ERROR_SUCCESS
+        || root.is_null()
+    {
+        return Vec::new();
+    }
+    let mut out: Vec<RawHidDescriptor> = Vec::new();
+    let mut by_key: std::collections::HashMap<(u16, u16, HardwareTransport), usize> =
+        std::collections::HashMap::new();
+    let mut index = 0u32;
+    loop {
+        let (mut buf, mut len) = ([0u16; 256], 256u32);
+        if unsafe {
+            RegEnumKeyExW(
+                root,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
+        index += 1;
+        let dev_key = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
+        let Some((vid, pid, _)) = parse_windows_hid_instance_id(&dev_key, None) else {
+            continue;
+        };
+        if !matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) {
+            continue;
+        }
+        let dev_wide = wide(&dev_key);
+        let mut dev_hkey: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, dev_wide.as_ptr(), 0, KEY_READ, &mut dev_hkey) } != ERROR_SUCCESS
+            || dev_hkey.is_null()
+        {
+            continue;
+        }
+        let mut inst_index = 0u32;
+        loop {
+            let (mut ibuf, mut ilen) = ([0u16; 256], 256u32);
+            if unsafe {
+                RegEnumKeyExW(
+                    dev_hkey,
+                    inst_index,
+                    ibuf.as_mut_ptr(),
+                    &mut ilen,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } != ERROR_SUCCESS
+            {
+                break;
+            }
+            inst_index += 1;
+            let instance = OsString::from_wide(&ibuf[..ilen as usize]).to_string_lossy().into_owned();
+            // Windows creates a volatile `Control` subkey only for currently active/present PnP devices.
+            if !windows_reg_subkey_exists(dev_hkey, &format!("{instance}\\Control")) {
+                continue;
+            }
+            let Some((ivid, ipid, transport)) = parse_windows_hid_instance_id(&dev_key, Some(&instance)) else {
+                continue;
+            };
+            let product_name = read_windows_hid_product_name(&dev_key, &instance, ivid, ipid);
+            if let Some(&existing_idx) = by_key.get(&(ivid, ipid, transport)) {
+                if out[existing_idx].product_name.is_none() && product_name.is_some() {
+                    out[existing_idx].product_name = product_name;
+                }
+                continue;
+            }
+            by_key.insert((ivid, ipid, transport), out.len());
+            out.push(RawHidDescriptor {
+                device_id: format!("usb-{ivid:04x}-{ipid:04x}"),
+                vendor_id: ivid,
+                product_id: ipid,
+                transport,
+                product_name,
+                firmware_version: None,
+                app_version: None,
+            });
+        }
+        unsafe { RegCloseKey(dev_hkey) };
+    }
+    unsafe { RegCloseKey(root) };
     out
 }
 
@@ -222,7 +557,6 @@ pub fn validate_sweep_destination_is_0zk(destination: &str, expected_wallet_priv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloak_core::hardware_policy::{LEDGER_USB_VID, TREZOR_USB_VID};
     use crate::wallet_vault::VaultProtector;
     const EIP55_ADDR: &str = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
 
@@ -308,5 +642,67 @@ mod tests {
         assert!(!evaluate_hid_descriptor(&RawHidDescriptor { product_id: 0x1011, product_name: Some("Ledger Nano S".into()), ..usb_reg }).unwrap().version_allowed);
         let mut bad_ver = sample_req(); bad_ver.firmware_version.clear(); bad_ver.app_version = None; bad_ver.account_index = 1;
         assert!(matches!(validate_hardware_derive_request(&bad_ver), Err(HardwareCustodyError::VersionBlocked(_))));
+    }
+
+    #[test]
+    fn trezor_53c1_fails_closed_without_explicit_model_and_cleans_windows_and_sysfs_descriptors() {
+        use HardwareTransport::{Bluetooth, UsbHid};
+        for ambiguous in [None, Some("VID_1209&PID_53C1&MI_00"), Some("USB Input Device"), Some("Trezor")] {
+            let desc = RawHidDescriptor {
+                device_id: "usb-1209-53c1".into(),
+                vendor_id: TREZOR_USB_VID,
+                product_id: 0x53C1,
+                transport: UsbHid,
+                product_name: ambiguous.map(str::to_string),
+                firmware_version: Some("2.6.5".into()),
+                app_version: None,
+            };
+            let dto = evaluate_hid_descriptor(&desc).expect("trezor 53c1 dto");
+            assert_eq!(dto.model, "trezor_model_unverified");
+            assert!(!dto.version_allowed && !dto.version_verified);
+            assert!(dto.block_reason.as_deref().unwrap_or("").contains("Safe 3"));
+        }
+        let bt_unverified = evaluate_hid_descriptor(&RawHidDescriptor {
+            device_id: "ble-1209-53c1".into(),
+            vendor_id: TREZOR_USB_VID,
+            product_id: 0x53C1,
+            transport: Bluetooth,
+            product_name: None,
+            firmware_version: Some("2.8.0".into()),
+            app_version: None,
+        })
+        .unwrap();
+        assert!(!bt_unverified.version_allowed && bt_unverified.block_reason.as_deref().unwrap_or("").contains("USB-only"));
+
+        assert_eq!(classify_trezor_53c1_product(Some("Trezor Safe 3")), Some("trezor_safe_3"));
+        assert_eq!(classify_trezor_53c1_product(Some("Trezor Safe 5")), Some("trezor_safe_5"));
+        assert_eq!(classify_trezor_53c1_product(Some("Trezor Model T")), Some("trezor_model_t"));
+        assert_eq!(classify_trezor_53c1_product(Some("VID_1209&PID_53C1")), None);
+
+        let safe3_old_fw = evaluate_hid_descriptor(&hid("usb-s3", TREZOR_USB_VID, 0x53C1, UsbHid, "Trezor Safe 3", Some("2.6.9"), None)).unwrap();
+        assert_eq!(safe3_old_fw.model, "trezor_safe_3");
+        assert!(!safe3_old_fw.version_allowed);
+        let model_t_ok = evaluate_hid_descriptor(&hid("usb-mt", TREZOR_USB_VID, 0x53C1, UsbHid, "Trezor Model T", Some("2.6.4"), None)).unwrap();
+        assert_eq!(model_t_ok.model, "trezor_model_t");
+        assert!(model_t_ok.version_allowed);
+
+        assert_eq!(clean_windows_device_name("@input.inf,%hid.devicedesc%;USB Input Device"), None);
+        assert_eq!(clean_windows_device_name("VID_1209&PID_53C1&MI_00"), None);
+        assert_eq!(clean_windows_device_name("@oem12.inf,%trezor%;Trezor Safe 5").as_deref(), Some("Trezor Safe 5"));
+
+        let sysfs = tempfile::tempdir().unwrap();
+        let dev_dir = sysfs.path().join("1-2");
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::write(dev_dir.join("idVendor"), "1209\n").unwrap();
+        fs::write(dev_dir.join("idProduct"), "53c1\n").unwrap();
+        fs::write(dev_dir.join("product"), "Trezor Safe 3\n").unwrap();
+        let iface_dir = sysfs.path().join("1-2:1.0");
+        fs::create_dir_all(&iface_dir).unwrap();
+        fs::write(iface_dir.join("idVendor"), "1209\n").unwrap();
+        fs::write(iface_dir.join("idProduct"), "53c1\n").unwrap();
+        let found = enumerate_sysfs_usb_dir(sysfs.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].product_name.as_deref(), Some("Trezor Safe 3"));
+        assert_eq!(found[0].transport, UsbHid);
     }
 }

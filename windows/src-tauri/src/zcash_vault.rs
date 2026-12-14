@@ -18,6 +18,11 @@ const SEED_FILE_NAME: &str = "seed.cloakzcash";
 const DBKEY_FILE_NAME: &str = "dbkey.cloakzcash";
 const ENVELOPE_VERSION: u32 = 1;
 const ZCASH_ENTROPY_DOMAIN: &[u8] = b"sh.regents.cloak.zcash-wallet/v1/";
+pub const MIN_UNLOCK_PASSPHRASE_CHARS: usize = 12;
+
+pub fn is_valid_unlock_passphrase(passphrase: &str) -> bool {
+    passphrase.trim().chars().count() >= MIN_UNLOCK_PASSPHRASE_CHARS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
 pub enum ZcashNetwork { Testnet, Mainnet }
@@ -74,7 +79,11 @@ impl StrictSecretStoreProtector {
         #[cfg(windows)] { let _ = (passphrase, secret_service_available); Ok(Self { store: SecretStore::new(dir) }) }
         #[cfg(not(windows))] {
             let store = if let Some(pass) = passphrase.filter(|p| !p.trim().is_empty()) {
-                SecretStore::with_passphrase(dir, pass).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?
+                if !is_valid_unlock_passphrase(pass) {
+                    return Err(ZcashVaultError::PassphraseRequired);
+                }
+                SecretStore::with_passphrase(dir, pass)
+                    .map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?
             } else if secret_service_available {
                 SecretStore::with_required_secret_service(dir)
             } else {
@@ -195,7 +204,11 @@ mod tests {
         let meta = ZcashRecoveryMetadata { network: ZcashNetwork::Testnet, use_qsk: true, birthday_height: 2_800_000, birthday_anchor: None, derivation_scheme: "zip32-nu7-ironwood".into(), account_index: 0 };
         let rec = ZcashSeedRecord::normalized(SEED_24, meta.clone(), None).unwrap();
         #[cfg(not(windows))] {
-            assert!(matches!(StrictSecretStoreProtector::new_strict(dir.path(), None, false), Err(ZcashVaultError::PassphraseRequired)));
+            for bad in [None, Some(""), Some("            "), Some("12345678901")] {
+                assert!(matches!(StrictSecretStoreProtector::new_strict(dir.path(), bad, false), Err(ZcashVaultError::PassphraseRequired)));
+            }
+            assert!(matches!(StrictSecretStoreProtector::new_strict(dir.path(), Some("12345678901"), true), Err(ZcashVaultError::PassphraseRequired)));
+            assert!(StrictSecretStoreProtector::new_strict(dir.path(), Some("123456789012"), false).is_ok());
             let forbidden = StrictSecretStoreProtector::from_store_for_test(SecretStore::with_local_key_file(dir.path()));
             assert!(matches!(vault.save_new_wallet(&rec, &forbidden), Err(ZcashVaultError::LocalKeyFileForbidden)));
         }

@@ -1178,6 +1178,86 @@ impl CloakRuntime {
         Ok(dto)
     }
 
+    pub fn preflight_chain_bridge_prompt(&self, req: &BridgeExecuteRequestDto) -> Result<String, AppError> {
+        let cfg = self.door_state.config();
+        funds::ensure_wallet_terms(&cfg)?;
+        if cfg.offline_session_enforced {
+            return Err(AppError::SecurityProfileBlocked(
+                "Cross-rail bridging is disabled while Offline Session is enabled.".into(),
+            ));
+        }
+        let trimmed_id = req.request_id.trim();
+        if !is_valid_relay_request_id(trimmed_id) {
+            return Err(AppError::InvalidInput(BAD_QUOTE_WORDS.into()));
+        }
+        let cached = lock_state(&self.cached_bridge_quotes)?
+            .get(trimmed_id)
+            .filter(|q| q.cached_at.elapsed() < BRIDGE_QUOTE_TTL)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::Bridge("This quote expired or was already used. Get a new quote.".into())
+            })?;
+        if cached.origin != req.quote.origin || cached.destination != req.quote.destination {
+            return Err(AppError::Bridge(
+                "The networks changed after this quote. Get a new quote.".into(),
+            ));
+        }
+        if req
+            .quote
+            .custom_recipient
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|c| !c.eq_ignore_ascii_case(&cached.recipient))
+        {
+            return Err(AppError::Bridge(
+                "The recipient changed after this quote. Get a new quote.".into(),
+            ));
+        }
+        if let Some(req_micros) = req.quote.origin.parse_stablecoin_micros(&req.quote.amount_text)
+            && cached.amount_micros.is_some_and(|cm| cm != req_micros)
+        {
+            return Err(AppError::Bridge(
+                "The amount changed after this quote. Get a new quote.".into(),
+            ));
+        }
+        CrossRailBridgePolicy::validate(
+            cfg.security_profile(),
+            &cfg.spend_policy,
+            cached.origin,
+            cached.destination,
+            &cached.recipient,
+            &cached.quote,
+        )
+        .map_err(|v| AppError::SecurityProfileBlocked(v.to_string()))?;
+        let origin_kind = wallet_kind_for_asset(cached.origin).ok_or_else(|| {
+            AppError::Bridge(
+                "Bridging from ETH isn't available on Windows yet. Choose another network to send from."
+                    .into(),
+            )
+        })?;
+        let _amount_micros = cached
+            .amount_micros
+            .or_else(|| cached.origin.parse_stablecoin_micros(&req.quote.amount_text))
+            .ok_or_else(|| {
+                AppError::InvalidInput("Bridge amount must be a positive stablecoin value.".into())
+            })?;
+        if let Some(err) = lock_state(&self.bridge_journal)?.corruption_error() {
+            return Err(AppError::Storage(err.into()));
+        }
+        if lock_state(&self.credentials)?.wallet_private_key_for_kind(origin_kind).is_none() {
+            return Err(missing_bridge_wallet(cached.origin));
+        }
+        Ok(format!(
+            "Confirm it's you to bridge {} {} from {} to {} for {}.",
+            cached.quote.amount_in_formatted,
+            cached.quote.amount_in_symbol,
+            cached.origin.short_label(),
+            cached.destination.short_label(),
+            cached.recipient
+        ))
+    }
+
     pub async fn execute_chain_bridge_internal(&self, req: BridgeExecuteRequestDto) -> Result<BridgeTransferRecordDto, AppError> {
         let trimmed_id = req.request_id.trim();
         if !is_valid_relay_request_id(trimmed_id) { return Err(AppError::InvalidInput(BAD_QUOTE_WORDS.into())); }
@@ -1186,8 +1266,12 @@ impl CloakRuntime {
             .ok_or_else(|| AppError::Bridge("This quote expired or was already used. Get a new quote.".into()))?;
         if cached.origin != req.quote.origin || cached.destination != req.quote.destination { return Err(AppError::Bridge("The networks changed after this quote. Get a new quote.".into())); }
         if req.quote.custom_recipient.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some_and(|c| !c.eq_ignore_ascii_case(&cached.recipient)) { return Err(AppError::Bridge("The recipient changed after this quote. Get a new quote.".into())); }
+        if let Some(req_micros) = req.quote.origin.parse_stablecoin_micros(&req.quote.amount_text) && cached.amount_micros.is_some_and(|cm| cm != req_micros) {
+            return Err(AppError::Bridge("The amount changed after this quote. Get a new quote.".into()));
+        }
         let cfg = self.door_state.config();
         let profile = cfg.security_profile();
+        funds::ensure_wallet_terms(&cfg)?;
         if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cross-rail bridging is disabled while Offline Session is enabled.".into())); }
         CrossRailBridgePolicy::validate(profile, &cfg.spend_policy, cached.origin, cached.destination, &cached.recipient, &cached.quote).map_err(|v| AppError::SecurityProfileBlocked(v.to_string()))?;
         let origin_kind = wallet_kind_for_asset(cached.origin).ok_or_else(|| AppError::Bridge("Bridging from ETH isn't available on Windows yet. Choose another network to send from.".into()))?;
@@ -2680,7 +2764,12 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
 }
 
 tauri_emit_cmd!(set_local_server(base_url: Option<String>, model: Option<String>) -> AppStateSnapshot, |_app, rt| rt.set_local_server_internal(base_url, model));
-tauri_emit_cmd!(execute_chain_bridge(request: BridgeExecuteRequestDto) -> BridgeTransferRecordDto, |_app, rt| { funds::ensure_wallet_terms(&rt.door_state.config())?; rt.execute_chain_bridge_internal(request).await });
+tauri_emit_cmd!(execute_chain_bridge(request: BridgeExecuteRequestDto) -> BridgeTransferRecordDto, |app, rt| {
+    let prompt = rt.preflight_chain_bridge_prompt(&request)?;
+    funds::require_owner(&app, &prompt, "Owner verification was canceled, so the cross-rail bridge was not sent.").await?;
+    funds::ensure_wallet_terms(&rt.door_state.config())?;
+    rt.execute_chain_bridge_internal(request).await
+});
 
 rt_cmds! { blocking
     list_rag_folders() -> Vec<RagFolderDto>, |rt| rt.list_rag_folders_internal();
@@ -5198,6 +5287,12 @@ mod tests {
         assert!(matches!(rt.quote_chain_bridge_internal(q(BridgeAsset::BaseUsdc, BridgeAsset::BaseUsdc, None)).await, Err(AppError::InvalidInput(_))));
         assert!(matches!(rt.quote_chain_bridge_internal(q(BridgeAsset::ArcUsdc, BridgeAsset::BaseUsdc, Some("not-an-evm-address".into()))).await, Err(AppError::InvalidInput(_))));
         let exec = BridgeExecuteRequestDto { request_id: "0x11223344556677889900aabbccddeeff".into(), quote: q(BridgeAsset::ArcUsdc, BridgeAsset::BaseUsdc, None) };
+        assert!(matches!(rt.preflight_chain_bridge_prompt(&exec), Err(AppError::InvalidInput(_))));
+        rt.door_state.update_config(|c| {
+            c.wallet_terms_version = cloak_core::CURRENT_WALLET_TERMS_VERSION;
+            c.wallet_terms_accepted_at = Some("2026-12-14T00:00:00Z".into());
+        });
+        assert!(matches!(rt.preflight_chain_bridge_prompt(&exec), Err(AppError::Bridge(_))));
         assert!(matches!(rt.execute_chain_bridge_internal(exec).await, Err(AppError::Bridge(_))) && rt.list_bridge_transfers_internal().unwrap().is_empty());
     }
 

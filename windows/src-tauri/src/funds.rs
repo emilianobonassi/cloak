@@ -215,6 +215,9 @@ pub(crate) async fn require_owner(app: &AppHandle, prompt: &str, cancel: &str) -
     if !confirm_owner_for(app, prompt).await? { return Err(AppError::Vault(cancel.into())); }
     Ok(())
 }
+async fn authorize_tx(app: &AppHandle, prompt: &str, what: &str) -> Result<(), AppError> {
+    require_owner(app, prompt, &format!("Owner verification was canceled, so {what} was not sent.")).await
+}
 
 fn wallet_addr_and_key(runtime: &CloakRuntime, kind: WalletKind) -> Result<(String, Zeroizing<String>), AppError> {
     let g = lock_state(&runtime.credentials)?;
@@ -276,6 +279,15 @@ pub async fn top_up_venice_credit(amount_micro_usd: u64, before_usdc_micro_usd: 
         if now < g.expires_at_unix { return Err(AppError::Runtime("An earlier Venice top-up has an uncertain status. Check your Base USDC and Venice credit balances and clear the alert before trying again.".into())); }
         let _ = runtime.save_config_and_sync(&runtime.door_state.update_config(|c| c.venice_uncertain_top_up = None));
     }
+    let _ = wallet_addr_and_key(&runtime, WalletKind::Venice)?;
+    let prompt = format!(
+        "Confirm it's you to top up Venice credit (${:.2} USDC on Base).",
+        amount_micro_usd as f64 / 1_000_000.0
+    );
+    authorize_tx(&app, &prompt, "the Venice top-up").await?;
+    let cfg = runtime.door_state.config();
+    ensure_token_wallet(&cfg, runtime.vm_sender().is_some())?;
+    ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
     let ((addr, key), sender) = (wallet_addr_and_key(&runtime, WalletKind::Venice)?, runtime.ensure_sender_client().await?);
     let set_guard = |g: Option<cloak_core::VeniceTopUpGuard>| runtime.save_config_and_sync(&runtime.door_state.update_config(|c| c.venice_uncertain_top_up = g));
     let mut persisted_guard = false;
@@ -348,10 +360,6 @@ rt_cmds! { pub async
         keep_deposit_expiry(rt, &wallet)?;
         Ok(ZkApiWalletStatusDto { state: wallet.state(), wallet, stop: stop.map(read_stop) })
     };
-    approve_zkapi_quote(route: PayRoute, quote_id: String) -> ZkApiApproveOutcome, |rt| Ok(match zkapi_client(rt)?.approve(route, &quote_id).await {
-        Ok(transaction) => ZkApiApproveOutcome::Sent { transaction },
-        Err(f) => ZkApiApproveOutcome::Stopped { stale: quote_went_stale(&f), message: press_stop_words(PayPress::Approve, &f) },
-    });
     get_venice_credit_balance() -> VeniceCreditBalanceDto, |rt| {
         let cfg = rt.door_state.config();
         let use_tor = ensure_cloud_tor_ready(&cfg, rt, "Set Allowed connections to Cloud allowed to check Venice credits.")?;
@@ -389,44 +397,12 @@ rt_cmds! { pub async
         let t = rt.ensure_sender_client().await?.read_venice_tokens(&clean).await.map_err(|f| wallet_stop(f, "Base tokens", use_tor, false))?;
         Ok(VeniceOnChainHoldingsDto { address: clean, vvv_formatted: format_erc20_18(&t.vvv_wei), svvv_formatted: format_erc20_18(&t.svvv_wei), diem_formatted: format_erc20_18(&t.diem_wei), vvv_wei: t.vvv_wei, svvv_wei: t.svvv_wei, diem_wei: t.diem_wei, checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true), via_tor: use_tor })
     };
-    close_boundless_channel(model: String) -> (), |rt| {
-        let _tempo_lock = rt.tempo_gate.lock().await;
-        let ((tor, sender, key), deposit, path) = (wallet_sender_key(rt, &[], WalletKind::Tempo).await?, saved_boundless_deposit(rt)?, rt.tempo_deposit_path());
-        sender.close_boundless_channel(&key, deposit, &model, move |kept| storage::write_owner_only_atomically(&path, kept).map_err(|e| e.to_string())).await.map_err(|f| wallet_stop(f, "USDC.e on Tempo", tor, true))
-    };
-    withdraw_boundless_channel() -> BoundlessWithdrawReceipt, |rt| {
-        let _tempo_lock = rt.tempo_gate.lock().await;
-        let ((tor, sender, key), deposit) = (wallet_sender_key(rt, &[], WalletKind::Tempo).await?, saved_boundless_deposit(rt)?);
-        let receipt = sender.withdraw_boundless_channel(&key, deposit.clone()).await.map_err(|f| wallet_stop(f, "USDC.e on Tempo", tor, true))?;
-        if receipt.step == "withdrawn" { rt.forget_tempo_deposit_if_unchanged(&deposit); }
-        Ok(receipt)
-    };
-    send_arc_usdc(to: String, amount_micro_usd: u64) -> ArcTransferReceipt, |rt| {
-        ensure_positive_micros(amount_micro_usd, "Arc send amount")?;
-        let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
-        sender.send_arc_usdc(&key, &to, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
-    };
-    circle_gateway_deposit(amount_micro_usd: u64) -> CircleGatewayDepositReceipt, |rt| {
-        ensure_positive_micros(amount_micro_usd, "Gateway deposit amount")?;
-        let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
-        sender.circle_gateway_deposit(&key, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
-    };
     circle_gateway_estimate(recipient: String, amount_micro_usd: u64) -> GatewayBridgeQuote, |rt| {
         ensure_positive_micros(amount_micro_usd, "Gateway bridge amount")?;
-        let (tor, sender) = token_wallet_sender(rt, &[]).await?;
+        let (tor, sender) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
         let depositor = lock_state(&rt.credentials)?.wallet_address_for_kind(WalletKind::Arc).ok_or_else(|| wallet_missing(WalletKind::Arc))?.to_string();
         let estimate = sender.circle_gateway_estimate(&depositor, &recipient, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, false))?;
         Ok(GatewayBridgeQuote { max_fee_micros: recommended_gateway_max_fee(estimate.total_fee_micros), estimate })
-    };
-    circle_gateway_transfer(recipient: String, amount_micro_usd: u64, max_fee_micro_usd: u64) -> CircleGatewayTransferReceipt, |rt| {
-        validate_gateway_transfer_bounds(amount_micro_usd, max_fee_micro_usd)?;
-        let (tor, sender) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
-        ensure_arc_journal_healthy(rt)?;
-        let key = wallet_key(rt, WalletKind::Arc)?;
-        let receipt = sender.circle_gateway_transfer(&key, &recipient, amount_micro_usd, max_fee_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))?;
-        drop(key);
-        keep_gateway_bridge(rt, &recipient, amount_micro_usd, &receipt)?;
-        Ok(receipt)
     };
     circle_gateway_status(transfer_id: String) -> CircleGatewayStatus, |rt| {
         let (tor, sender) = token_wallet_sender(rt, &[]).await?;
@@ -435,18 +411,6 @@ rt_cmds! { pub async
         Ok(status)
     };
     list_arc_bridges() -> ArcBridgesDto, |rt| { ensure_wallet_terms(&rt.door_state.config())?; arc_bridges(rt) };
-    circle_cctp_burn(recipient: String, amount_micro_usd: u64) -> CircleCctpBurnReceipt, |rt| {
-        ensure_positive_micros(amount_micro_usd, "CCTP burn amount")?;
-        let (tor, helper) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
-        ensure_arc_journal_healthy(rt)?;
-        let (arc_address, key) = wallet_addr_and_key(rt, WalletKind::Arc)?;
-        let fast_fee_bps = helper.read_arc_balance(&arc_address).await.ok().and_then(|s| s.cctp_arc_to_base_fast_fee_bps);
-        let receipt = helper.circle_cctp_burn(&key, &recipient, amount_micro_usd, fast_fee_bps).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))?;
-        drop(key);
-        lock_state(&rt.arc_bridge_journal)?.record_cctp_burn(PendingCctpBurn { burn_tx_hash: receipt.burn_tx_hash.clone(), recipient: receipt.recipient.clone(), amount_micro_units: amount_micro_usd, created_at: Utc::now() })
-            .map_err(|_| AppError::Storage(format!("The burn was sent, but Cloak couldn't save it. Check free space, then use Resume with {}.", receipt.burn_tx_hash)))?;
-        Ok(receipt)
-    };
     check_cctp_burn(burn_tx_hash: String) -> CctpBurnCheckDto, |rt| {
         let ((tor, helper), hash) = (token_wallet_sender(rt, &[]).await?, burn_tx_hash.trim());
         if !is_tx_hash(hash) { return Err(AppError::InvalidInput("That transaction does not read. Check it, then try again.".into())); }
@@ -461,19 +425,254 @@ rt_cmds! { pub async
             Some(att) => CctpBurnCheckDto { ready: att.is_ready(), status: att.status, already_minted: false },
         })
     };
-    circle_cctp_mint(burn_tx_hash: String, gas_wallet: Option<String>) -> CircleCctpMintReceipt, |rt| {
-        let _mint_lock = rt.cctp_mint_gate.lock().await;
-        let hash = burn_tx_hash.trim();
-        if !is_tx_hash(hash) { return Err(AppError::InvalidInput("That burn transaction hash does not read. Check it, then try again.".into())); }
-        ensure_arc_journal_healthy(rt)?;
-        let ((tor, helper), key) = (token_wallet_sender(rt, &[PaymentNetworkId::Base]).await?, resolve_cctp_mint_gas_key(rt, gas_wallet.as_deref())?);
-        let Some(att) = fetch_cctp_attestation(rt, &helper, hash, tor).await? else { return Ok(CircleCctpMintReceipt { mint_tx_hash: String::new(), destination_domain: 6, already_minted: Some(true) }); };
-        let receipt = helper.circle_cctp_mint(&key, &att).await.map_err(|f| wallet_stop(f, "ETH on Base", tor, true))?;
-        drop(key);
-        forget_cctp_burn(rt, hash, "The mint was sent, but Cloak couldn't take the burn off its list. Check free space, then press Clear.")?;
-        Ok(receipt)
-    };
     clear_cctp_burn(burn_tx_hash: String) -> (), |rt| { ensure_wallet_terms(&rt.door_state.config())?; forget_cctp_burn(rt, burn_tx_hash.trim(), "Couldn't clear this burn. Check free space, then try again.") };
+}
+
+#[tauri::command]
+pub async fn approve_zkapi_quote(
+    route: PayRoute,
+    quote_id: String,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<ZkApiApproveOutcome, AppError> {
+    let rt = &*runtime;
+    let _ = zkapi_client(rt)?;
+    authorize_tx(
+        &app,
+        "Confirm it's you to approve and send this zkAPI transaction.",
+        "the zkAPI transaction",
+    )
+    .await?;
+    Ok(match zkapi_client(rt)?.approve(route, &quote_id).await {
+        Ok(transaction) => ZkApiApproveOutcome::Sent { transaction },
+        Err(f) => ZkApiApproveOutcome::Stopped {
+            stale: quote_went_stale(&f),
+            message: press_stop_words(PayPress::Approve, &f),
+        },
+    })
+}
+
+#[tauri::command]
+pub async fn close_boundless_channel(
+    model: String,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<(), AppError> {
+    let rt = &*runtime;
+    let _tempo_lock = rt.tempo_gate.lock().await;
+    let _ = wallet_sender_key(rt, &[], WalletKind::Tempo).await?;
+    let _ = saved_boundless_deposit(rt)?;
+    authorize_tx(
+        &app,
+        "Confirm it's you to close your Boundless Tempo payment channel.",
+        "the Boundless channel close",
+    )
+    .await?;
+    let ((tor, sender, key), deposit, path) = (
+        wallet_sender_key(rt, &[], WalletKind::Tempo).await?,
+        saved_boundless_deposit(rt)?,
+        rt.tempo_deposit_path(),
+    );
+    sender
+        .close_boundless_channel(&key, deposit, &model, move |kept| {
+            storage::write_owner_only_atomically(&path, kept).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|f| wallet_stop(f, "USDC.e on Tempo", tor, true))
+}
+
+#[tauri::command]
+pub async fn withdraw_boundless_channel(
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<BoundlessWithdrawReceipt, AppError> {
+    let rt = &*runtime;
+    let _tempo_lock = rt.tempo_gate.lock().await;
+    let _ = wallet_sender_key(rt, &[], WalletKind::Tempo).await?;
+    let _ = saved_boundless_deposit(rt)?;
+    authorize_tx(
+        &app,
+        "Confirm it's you to withdraw USDC.e from your Boundless Tempo channel.",
+        "the Boundless withdrawal",
+    )
+    .await?;
+    let ((tor, sender, key), deposit) = (
+        wallet_sender_key(rt, &[], WalletKind::Tempo).await?,
+        saved_boundless_deposit(rt)?,
+    );
+    let receipt = sender
+        .withdraw_boundless_channel(&key, deposit.clone())
+        .await
+        .map_err(|f| wallet_stop(f, "USDC.e on Tempo", tor, true))?;
+    if receipt.step == "withdrawn" {
+        rt.forget_tempo_deposit_if_unchanged(&deposit);
+    }
+    Ok(receipt)
+}
+
+#[tauri::command]
+pub async fn send_arc_usdc(
+    to: String,
+    amount_micro_usd: u64,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<ArcTransferReceipt, AppError> {
+    let rt = &*runtime;
+    ensure_positive_micros(amount_micro_usd, "Arc send amount")?;
+    let _ = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
+    let prompt = format!(
+        "Confirm it's you to send ${:.2} USDC on Arc to {}.",
+        amount_micro_usd as f64 / 1_000_000.0,
+        to.trim()
+    );
+    authorize_tx(&app, &prompt, "the Arc USDC transfer").await?;
+    let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
+    sender
+        .send_arc_usdc(&key, &to, amount_micro_usd)
+        .await
+        .map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
+}
+
+#[tauri::command]
+pub async fn circle_gateway_deposit(
+    amount_micro_usd: u64,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<CircleGatewayDepositReceipt, AppError> {
+    let rt = &*runtime;
+    ensure_positive_micros(amount_micro_usd, "Gateway deposit amount")?;
+    let _ = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
+    let prompt = format!(
+        "Confirm it's you to deposit ${:.2} USDC into Circle Gateway on Arc.",
+        amount_micro_usd as f64 / 1_000_000.0
+    );
+    authorize_tx(&app, &prompt, "the Circle Gateway deposit").await?;
+    let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
+    sender
+        .circle_gateway_deposit(&key, amount_micro_usd)
+        .await
+        .map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
+}
+
+#[tauri::command]
+pub async fn circle_gateway_transfer(
+    recipient: String,
+    amount_micro_usd: u64,
+    max_fee_micro_usd: u64,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<CircleGatewayTransferReceipt, AppError> {
+    let rt = &*runtime;
+    validate_gateway_transfer_bounds(amount_micro_usd, max_fee_micro_usd)?;
+    let _ = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
+    ensure_arc_journal_healthy(rt)?;
+    let _ = wallet_key(rt, WalletKind::Arc)?;
+    let prompt = format!(
+        "Confirm it's you to bridge ${:.2} USDC from Arc to Base for {}.",
+        amount_micro_usd as f64 / 1_000_000.0,
+        recipient.trim()
+    );
+    authorize_tx(&app, &prompt, "the Circle Gateway transfer").await?;
+    let (tor, sender) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
+    ensure_arc_journal_healthy(rt)?;
+    let key = wallet_key(rt, WalletKind::Arc)?;
+    let receipt = sender
+        .circle_gateway_transfer(&key, &recipient, amount_micro_usd, max_fee_micro_usd)
+        .await
+        .map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))?;
+    drop(key);
+    keep_gateway_bridge(rt, &recipient, amount_micro_usd, &receipt)?;
+    Ok(receipt)
+}
+
+#[tauri::command]
+pub async fn circle_cctp_burn(
+    recipient: String,
+    amount_micro_usd: u64,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<CircleCctpBurnReceipt, AppError> {
+    let rt = &*runtime;
+    ensure_positive_micros(amount_micro_usd, "CCTP burn amount")?;
+    let _ = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
+    ensure_arc_journal_healthy(rt)?;
+    let _ = wallet_addr_and_key(rt, WalletKind::Arc)?;
+    let prompt = format!(
+        "Confirm it's you to burn ${:.2} USDC on Arc via CCTP for {}.",
+        amount_micro_usd as f64 / 1_000_000.0,
+        recipient.trim()
+    );
+    authorize_tx(&app, &prompt, "the CCTP burn").await?;
+    let (tor, helper) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
+    ensure_arc_journal_healthy(rt)?;
+    let (arc_address, key) = wallet_addr_and_key(rt, WalletKind::Arc)?;
+    let fast_fee_bps = helper
+        .read_arc_balance(&arc_address)
+        .await
+        .ok()
+        .and_then(|s| s.cctp_arc_to_base_fast_fee_bps);
+    let receipt = helper
+        .circle_cctp_burn(&key, &recipient, amount_micro_usd, fast_fee_bps)
+        .await
+        .map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))?;
+    drop(key);
+    lock_state(&rt.arc_bridge_journal)?
+        .record_cctp_burn(PendingCctpBurn {
+            burn_tx_hash: receipt.burn_tx_hash.clone(),
+            recipient: receipt.recipient.clone(),
+            amount_micro_units: amount_micro_usd,
+            created_at: Utc::now(),
+        })
+        .map_err(|_| {
+            AppError::Storage(format!(
+                "The burn was sent, but Cloak couldn't save it. Check free space, then use Resume with {}.",
+                receipt.burn_tx_hash
+            ))
+        })?;
+    Ok(receipt)
+}
+
+#[tauri::command]
+pub async fn circle_cctp_mint(
+    burn_tx_hash: String,
+    gas_wallet: Option<String>,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<CircleCctpMintReceipt, AppError> {
+    let rt = &*runtime;
+    let _mint_lock = rt.cctp_mint_gate.lock().await;
+    let hash = burn_tx_hash.trim();
+    if !is_tx_hash(hash) {
+        return Err(AppError::InvalidInput(
+            "That burn transaction hash does not read. Check it, then try again.".into(),
+        ));
+    }
+    ensure_arc_journal_healthy(rt)?;
+    let (tor, helper) = token_wallet_sender(rt, &[PaymentNetworkId::Base]).await?;
+    let _ = resolve_cctp_mint_gas_key(rt, gas_wallet.as_deref())?;
+    let Some(att) = fetch_cctp_attestation(rt, &helper, hash, tor).await? else {
+        return Ok(CircleCctpMintReceipt {
+            mint_tx_hash: String::new(),
+            destination_domain: 6,
+            already_minted: Some(true),
+        });
+    };
+    let prompt = format!("Confirm it's you to mint CCTP USDC on Base for burn {hash}.");
+    authorize_tx(&app, &prompt, "the CCTP mint").await?;
+    ensure_arc_journal_healthy(rt)?;
+    let (tor, helper) = token_wallet_sender(rt, &[PaymentNetworkId::Base]).await?;
+    let key = resolve_cctp_mint_gas_key(rt, gas_wallet.as_deref())?;
+    let receipt = helper
+        .circle_cctp_mint(&key, &att)
+        .await
+        .map_err(|f| wallet_stop(f, "ETH on Base", tor, true))?;
+    drop(key);
+    forget_cctp_burn(
+        rt,
+        hash,
+        "The mint was sent, but Cloak couldn't take the burn off its list. Check free space, then press Clear.",
+    )?;
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -546,7 +745,28 @@ mod tests {
     }
     #[test]
     fn linux_polkit_pkcheck_answers_map_authorized_cancel_and_errors() {
-        for (p, exp) in [("show this wallet's private key", "sh.regents.cloak.reveal-key"), ("export your Cloak wallet backup", "sh.regents.cloak.export-vault"), ("unlock Cloak Private Funds", "sh.regents.cloak.unlock-wallet"), ("sign and broadcast this transaction", "sh.regents.cloak.authorize-tx")] {
+        for (p, exp) in [
+            ("show this wallet's private key", "sh.regents.cloak.reveal-key"),
+            ("export your Cloak wallet backup", "sh.regents.cloak.export-vault"),
+            ("unlock Cloak Private Funds", "sh.regents.cloak.unlock-wallet"),
+            ("sign and broadcast this transaction", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to approve and send this zkAPI transaction.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to close your Boundless Tempo payment channel.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to withdraw USDC.e from your Boundless Tempo channel.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to top up Venice credit ($5.00 USDC on Base).", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to send $10.00 USDC on Arc to 0x1111.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to deposit $10.00 USDC into Circle Gateway on Arc.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to bridge $10.00 USDC from Arc to Base for 0x1111.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to burn $10.00 USDC on Arc via CCTP for 0x1111.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to mint CCTP USDC on Base for burn 0xabcd.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to approve a $5.00 Surplus Permit2 spending cap on Base.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to revoke your Surplus Permit2 allowance on Base.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to send a paid Surplus route test ($0.05 cap on Base).", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to bridge 5 USDC from Arc to Base for 0x1111.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to approve a 5.0 $OPG Permit2 spending cap on Base.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to revoke your OpenGradient $OPG Permit2 allowance on Base.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to authorize a paid Base $OPG x402 OpenGradient inference turn.", "sh.regents.cloak.authorize-tx"),
+        ] {
             assert_eq!(polkit_action_for_prompt(p).0, exp);
         }
         assert!(matches!(classify_pkcheck_result(Some(0), "", "sh.regents.cloak.authorize-tx", "the transaction was not sent"), Ok(true)));

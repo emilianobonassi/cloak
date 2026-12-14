@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const CANONICAL_FIELD_SEPARATOR: &str = "\u{1F}";
-const MAX_ORACLE_FUTURE_SKEW_SECS: i64 = 60;
+const MAX_ORACLE_FUTURE_SKEW_SECS: i64 = 120;
 const MAX_ORACLE_HEARTBEAT_SECS: i64 = 86_700;
 const MAX_QUOTE_LIFETIME_SECS: i64 = 1_800;
+pub const HARD_MAX_FEE_RATIO_BPS: i32 = 1_500;
 const DECIMAL_SCALE: usize = 18;
 const DECIMAL_UNIT: u128 = 1_000_000_000_000_000_000;
 
@@ -105,8 +106,8 @@ const CHAIN_META: &[ChainMeta] = &[
     (ShieldedChainId::Arbitrum, 42_161, "arbitrum", "Arbitrum", "ETH", false, true, Some("arbitrum-one-rpc.publicnode.com"), &["direct", "cow", "across", "cctp"], &["ETH", "WETH", "USDC", "USDT"]),
     (ShieldedChainId::Polygon, 137, "polygon", "Polygon", "POL", false, true, Some("polygon-bor-rpc.publicnode.com"), &["direct", "across", "cctp"], &["POL", "USDC", "WETH"]),
     (ShieldedChainId::Base, 8_453, "base", "Base", "ETH", false, false, Some("base-rpc.publicnode.com"), &["cow", "across", "cctp"], &["ETH", "USDC"]),
-    (ShieldedChainId::Arc, 5_042, "arc", "Arc", "USDC", false, false, Some("rpc.arc.network"), &["cctp", "across"], &["USDC"]),
-    (ShieldedChainId::Tempo, 4_217, "tempo", "Tempo", "USDC.e", false, false, Some("rpc.tempo.xyz"), &["across"], &["USDC.e"]),
+    (ShieldedChainId::Arc, 5_042, "arc", "Arc", "USDC", false, false, Some("rpc.arc.network"), &["cctp"], &["USDC"]),
+    (ShieldedChainId::Tempo, 4_217, "tempo", "Tempo", "USDC.e", false, false, Some("rpc.tempo.xyz"), &[], &["USDC.e"]),
     (ShieldedChainId::Sepolia, 11_155_111, "sepolia", "Sepolia", "ETH", true, true, Some("ethereum-sepolia-rpc.publicnode.com"), &["direct", "cow"], &["ETH", "WETH", "USDC"]),
     (ShieldedChainId::LocalTestchain, 31_337, "testChain", "Local test chain", "ETH", true, true, None, &[], &[]),
 ];
@@ -116,6 +117,9 @@ impl ShieldedChainId {
     pub fn from_u64(id: u64) -> Option<Self> { CHAIN_META.iter().find(|r| r.1 == id).map(|r| r.0) }
     pub fn network_name(self) -> &'static str { self.meta().2 }
     pub fn display_name(self) -> &'static str { self.meta().3 }
+    pub fn is_testnet(self) -> bool { self.meta().5 }
+    pub fn available_rails(self) -> &'static [&'static str] { self.meta().8 }
+    pub fn supports_rail(self, rail: ShieldedBridgeRail) -> bool { self.available_rails().contains(&rail.as_str()) }
     pub fn rpc_host(self) -> Option<&'static str> { self.meta().7 }
     pub fn from_str_loose(raw: &str) -> Option<Self> {
         let t = raw.trim();
@@ -183,8 +187,24 @@ camel_struct!(pub struct PrivateSwapVerificationDto { pub approved: bool, pub re
 pub type PrivateSwapQuoteResponseDto = Phase3QuoteResponseDto<PrivateSwapQuoteDto, PrivateSwapVerificationDto>;
 camel_struct!(pub struct PrivateSwapExecuteRequestDto { pub quote_id: String, pub exact_quote_sha256: String, #[serde(default)] pub isolated_tor_circuit_id: Option<String> });
 #[derive(Debug, Clone, Copy)]
-pub struct SwapVerificationPolicy { pub hard_max_slippage_bps: i32, pub max_price_impact_bps: i32, pub max_oracle_deviation_bps: i32, pub require_isolated_tor_circuit: bool }
-impl Default for SwapVerificationPolicy { fn default() -> Self { Self { hard_max_slippage_bps: 300, max_price_impact_bps: 500, max_oracle_deviation_bps: 250, require_isolated_tor_circuit: true } } }
+pub struct SwapVerificationPolicy {
+    pub hard_max_slippage_bps: i32,
+    pub max_price_impact_bps: i32,
+    pub max_fee_ratio_bps: i32,
+    pub max_oracle_deviation_bps: i32,
+    pub require_isolated_tor_circuit: bool,
+}
+impl Default for SwapVerificationPolicy {
+    fn default() -> Self {
+        Self {
+            hard_max_slippage_bps: 300,
+            max_price_impact_bps: 500,
+            max_fee_ratio_bps: HARD_MAX_FEE_RATIO_BPS,
+            max_oracle_deviation_bps: 250,
+            require_isolated_tor_circuit: true,
+        }
+    }
+}
 
 loose_str_enum!(pub enum PrivateAiFundingTarget { ZkapiEth => "zkapiEth" | "zkapieth" | "zkapi", VeniceBaseUsdc => "veniceBaseUsdc" | "venicebaseusdc" | "veniceusdc" | "venice", BoundlessTempoUsdce => "boundlessTempoUsdce" | "boundlesstempousdce" | "boundlessusdce" | "tempo" | "boundless" });
 impl PrivateAiFundingTarget {
@@ -223,6 +243,14 @@ camel_struct!(pub struct PrivateAiFundExecuteRequestDto { pub quote_id: String, 
 pub struct AiFundVerificationPolicy { pub hard_max_slippage_bps: i32, pub max_fee_ratio_bps: i32, pub max_oracle_spread_bps: i32, pub require_isolated_tor_circuit: bool }
 impl Default for AiFundVerificationPolicy { fn default() -> Self { Self { hard_max_slippage_bps: 300, max_fee_ratio_bps: 1500, max_oracle_spread_bps: 250, require_isolated_tor_circuit: true } } }
 
+fn canonical_bridge_asset(symbol: &str) -> String {
+    match symbol.trim().to_ascii_uppercase().as_str() {
+        "USDC" | "USDC.E" => "USDC".into(),
+        "ETH" | "WETH" => "ETH".into(),
+        other => other.into(),
+    }
+}
+
 struct QuoteVerifier(Vec<Phase3RejectionItemDto>);
 impl QuoteVerifier {
     fn reject(&mut self, code: &str, msg: impl Into<String>) { self.0.push(Phase3RejectionItemDto { code: code.into(), message: msg.into() }); }
@@ -244,6 +272,34 @@ impl QuoteVerifier {
     }
     fn check_floor(&mut self, actual: u128, raw: &str, base: u128, keep_bps: i32, code: &str, label: &str) {
         if let Some(floor) = mul_div_u128(base, u128::try_from(keep_bps.max(0)).unwrap_or(0), 10_000) && actual < floor { self.reject(code, format!("Minimum received ({raw}) is below the {label} ({}).", format_e18_compact(floor))); }
+    }
+    fn check_fee_ratio(&mut self, base: Option<u128>, fee: Option<u128>, max_bps: i32, kind: &str) {
+        let (Some(amount), Some(fee_val)) = (base, fee) else { return };
+        match mul_div_u128(fee_val, 10_000, amount) {
+            Some(floor_bps) => {
+                let exact = fee_val.checked_mul(10_000);
+                let ceil = if exact.is_none_or(|e| floor_bps.checked_mul(amount).is_none_or(|c| c < e)) {
+                    floor_bps.saturating_add(1)
+                } else {
+                    floor_bps
+                };
+                self.require(
+                    i32::try_from(ceil).unwrap_or(i32::MAX) <= max_bps,
+                    "fee_exceeds_ceiling",
+                    format!(
+                        "Estimated {kind} fee exceeds Cloak's {:.2}% safety cap.",
+                        f64::from(max_bps) / 100.0
+                    ),
+                );
+            }
+            None => self.reject(
+                "fee_exceeds_ceiling",
+                format!(
+                    "Estimated {kind} fee exceeds Cloak's {:.2}% safety cap.",
+                    f64::from(max_bps) / 100.0
+                ),
+            ),
+        }
     }
     fn check_tor(&mut self, required: bool, tor_active: bool, circuit: Option<&str>, msg: &str) {
         let t = circuit.unwrap_or("").trim();
@@ -276,6 +332,28 @@ pub fn verify_private_swap_quote(quote: &PrivateSwapQuoteDto, req: &PrivateSwapQ
     v.require(profile.allows_any_cloud(), "profile_blocked", "Swaps are blocked under 'Local PC only'. Switch Allowed connections in General.");
     v.require(quote.source_chain_id == req.source_chain_id, "source_chain_mismatch", format!("Quote source chain ({}) does not match requested chain ({}).", quote.source_chain_id.display_name(), req.source_chain_id.display_name()));
     v.require(quote.destination_chain_id == req.destination_chain_id, "destination_chain_mismatch", format!("Quote destination chain ({}) does not match requested chain ({}).", quote.destination_chain_id.display_name(), req.destination_chain_id.display_name()));
+    v.require(
+        quote.source_chain_id.is_testnet() == quote.destination_chain_id.is_testnet(),
+        "mainnet_testnet_mismatch",
+        "Refusing swap quote mixing mainnet and testnet chains.",
+    );
+    if quote.rail == ShieldedBridgeRail::Across {
+        v.require(
+            quote.source_chain_id.supports_rail(ShieldedBridgeRail::Across)
+                && quote.destination_chain_id.supports_rail(ShieldedBridgeRail::Across),
+            "rail_unsupported_on_chain",
+            format!(
+                "Across v3 is not supported for {} -> {}.",
+                quote.source_chain_id.display_name(),
+                quote.destination_chain_id.display_name()
+            ),
+        );
+        v.require(
+            canonical_bridge_asset(&quote.sell_token_symbol) == canonical_bridge_asset(&quote.buy_token_symbol),
+            "across_cross_asset_unsupported",
+            "Across v3 bridges like-for-like assets only (e.g. USDC -> USDC or ETH -> ETH). Swap on the source chain first.",
+        );
+    }
     v.require(quote.sell_token_symbol.eq_ignore_ascii_case(req.sell_token_symbol.trim()), "sell_token_mismatch", format!("Quote sell token ({}) does not match requested token ({}).", quote.sell_token_symbol, req.sell_token_symbol));
     v.require(quote.buy_token_symbol.eq_ignore_ascii_case(req.buy_token_symbol.trim()), "buy_token_mismatch", format!("Quote buy token ({}) does not match requested token ({}).", quote.buy_token_symbol, req.buy_token_symbol));
     v.check_opt_addr(req.sell_token_address.as_deref(), quote.sell_token_address.as_deref(), "sell_token_address_mismatch", "Quote sell token contract address does not match the requested asset.");
@@ -285,7 +363,8 @@ pub fn verify_private_swap_quote(quote: &PrivateSwapQuoteDto, req: &PrivateSwapQ
     let quote_sell = v.check_pos_match(&req.sell_amount_decimal, &quote.sell_amount_decimal, "sell_amount_mismatch", format!("Quote sell amount ({}) does not match requested amount ({}).", quote.sell_amount_decimal, req.sell_amount_decimal), "Sell amount must be a positive decimal number.");
     let expected_buy = v.check_pos(&quote.expected_buy_amount_decimal, "Expected buy amount must be a positive decimal number.");
     let min_buy = v.check_pos(&quote.min_buy_amount_decimal, "Minimum received amount must be a positive decimal number.");
-    let _fee = v.check_nonneg(&quote.fee_decimal, "Fee amount must be a non-negative decimal number.");
+    let fee = v.check_nonneg(&quote.fee_decimal, "Fee amount must be a non-negative decimal number.");
+    v.check_fee_ratio(quote_sell, fee, policy.max_fee_ratio_bps, "swap");
     let ceiling = v.check_slippage(req.max_slippage_bps, policy.hard_max_slippage_bps);
     v.require((0..=ceiling).contains(&quote.slippage_bps), "slippage_exceeds_ceiling", format!("Quote slippage ({:.2}%) exceeds allowed ceiling ({:.2}%).", f64::from(quote.slippage_bps) / 100.0, f64::from(ceiling) / 100.0));
     v.require((0..=policy.max_price_impact_bps).contains(&quote.price_impact_bps), "price_impact_exceeds_ceiling", format!("Price impact ({:.2}%) exceeds Cloak's {:.2}% safety ceiling.", f64::from(quote.price_impact_bps) / 100.0, f64::from(policy.max_price_impact_bps) / 100.0));
@@ -322,6 +401,11 @@ pub fn verify_private_ai_fund_quote(quote: &PrivateAiFundQuoteDto, req: &Private
     v.require(quote.target == req.target, "target_mismatch", "Quote AI target does not match the requested AI provider.");
     v.require(quote.source_chain_id == req.source_chain_id, "source_chain_mismatch", "Quote source chain does not match the requested chain.");
     v.require(quote.destination_chain_id == req.target.destination_chain_id(), "destination_chain_mismatch", format!("Quote destination chain ({}) does not match {}'s canonical chain ({}).", quote.destination_chain_id.display_name(), req.target.as_str(), req.target.destination_chain_id().display_name()));
+    v.require(
+        quote.source_chain_id.is_testnet() == quote.destination_chain_id.is_testnet(),
+        "mainnet_testnet_mismatch",
+        "Refusing Private AI funding quote mixing mainnet and testnet chains.",
+    );
     v.require(quote.source_token_symbol.eq_ignore_ascii_case(req.source_token_symbol.trim()), "source_token_mismatch", "Quote source token does not match the requested source asset.");
     v.require(quote.destination_token_symbol.eq_ignore_ascii_case(req.target.destination_token_symbol()), "destination_token_mismatch", "Quote destination token does not match the selected AI rail.");
     v.check_eip55(&[("sourceTokenAddress", quote.source_token_address.as_deref())]);
@@ -340,9 +424,7 @@ pub fn verify_private_ai_fund_quote(quote: &PrivateAiFundQuoteDto, req: &Private
     let min_received = v.check_pos(&quote.min_received_decimal, "Minimum received amount must be a positive decimal number.");
     let fee = v.check_nonneg(&quote.fee_decimal, "Fee amount must be a non-negative decimal number.");
     let clamped_slip = v.check_slippage(req.max_slippage_bps, policy.hard_max_slippage_bps);
-    if let (Some(qa), Some(f)) = (quote_amount, fee) && let Some(fee_bps) = mul_div_u128(f, 10_000, qa) {
-        v.require(i32::try_from(fee_bps).unwrap_or(i32::MAX) <= policy.max_fee_ratio_bps, "fee_exceeds_ceiling", format!("Estimated funding fee exceeds Cloak's {:.2}% safety cap.", f64::from(policy.max_fee_ratio_bps) / 100.0));
-    }
+    v.check_fee_ratio(quote_amount, fee, policy.max_fee_ratio_bps, "funding");
     v.check_oracle(&quote.chainlink_oracle, now_unix);
     let (oracle_rate, top_rate) = (parse_decimal_e18(&quote.chainlink_oracle.reference_rate_decimal), parse_decimal_e18(&quote.chainlink_reference_rate_decimal));
     if oracle_rate.is_none_or(|r| r == 0) || top_rate != oracle_rate {
@@ -428,20 +510,46 @@ mod tests {
         for (addr, zero, ok) in [(FEED, false, true), (USDC, false, true), (EOA, false, true), (lower_usdc.as_str(), false, true), ("0xa0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", false, false), (ZERO, false, false), (ZERO, true, true)] { assert_eq!(is_valid_eip55_address(addr, zero), ok, "addr={addr}"); }
 
         let (now, empty) = (1_780_000_000, HashSet::new());
-        let sreq = PrivateSwapQuoteRequestDto { source_chain_id: ShieldedChainId::Ethereum, destination_chain_id: ShieldedChainId::Base, sell_token_symbol: "USDC".into(), sell_token_address: Some(USDC.into()), buy_token_symbol: "ETH".into(), buy_token_address: Some(WETH.into()), sell_amount_decimal: "2500".into(), max_slippage_bps: 50, preferred_rail: Some(ShieldedBridgeRail::Across), recipient_address: None };
-        let mut sgood = PrivateSwapQuoteDto { quote_id: "swap-q-1".into(), rail: ShieldedBridgeRail::Across, source_chain_id: ShieldedChainId::Ethereum, destination_chain_id: ShieldedChainId::Base, sell_token_symbol: "USDC".into(), sell_token_address: Some(USDC.into()), buy_token_symbol: "ETH".into(), buy_token_address: Some(WETH.into()), sell_amount_decimal: "2500".into(), expected_buy_amount_decimal: "0.998".into(), min_buy_amount_decimal: "0.994".into(), fee_decimal: "3.50".into(), slippage_bps: 40, price_impact_bps: 18, chainlink_oracle: oracle("USDC / ETH", "0.0004", now - 120, "18446744073709551617"), isolated_tor_circuit_id: Some("tor-circ-9f8e7d6c".into()), router_address: Some(COW.into()), recipient_address: None, expires_at_unix: now + 120, exact_quote_sha256: String::new() };
+        let sreq = PrivateSwapQuoteRequestDto { source_chain_id: ShieldedChainId::Ethereum, destination_chain_id: ShieldedChainId::Base, sell_token_symbol: "USDC".into(), sell_token_address: Some(USDC.into()), buy_token_symbol: "USDC".into(), buy_token_address: Some(USDC.into()), sell_amount_decimal: "2500".into(), max_slippage_bps: 50, preferred_rail: Some(ShieldedBridgeRail::Across), recipient_address: None };
+        let mut sgood = PrivateSwapQuoteDto { quote_id: "swap-q-1".into(), rail: ShieldedBridgeRail::Across, source_chain_id: ShieldedChainId::Ethereum, destination_chain_id: ShieldedChainId::Base, sell_token_symbol: "USDC".into(), sell_token_address: Some(USDC.into()), buy_token_symbol: "USDC".into(), buy_token_address: Some(USDC.into()), sell_amount_decimal: "2500".into(), expected_buy_amount_decimal: "2496.5".into(), min_buy_amount_decimal: "2488.0".into(), fee_decimal: "3.50".into(), slippage_bps: 40, price_impact_bps: 18, chainlink_oracle: oracle("USDC / USD", "1.0", now - 120, "18446744073709551617"), isolated_tor_circuit_id: Some("tor-circ-9f8e7d6c".into()), router_address: Some(COW.into()), recipient_address: None, expires_at_unix: now + 120, exact_quote_sha256: String::new() };
         sgood.exact_quote_sha256 = sgood.compute_canonical_sha256();
         let sres = verify_private_swap_quote(&sgood, &sreq, CoreSecurityProfile::PrivateCloud, true, true, &empty, now, SwapVerificationPolicy::default());
         assert!(sres.approved && sres.verified_quote_sha256.as_deref() == Some(sgood.exact_quote_sha256.as_str()), "unexpected: {:?}", sres.reasons);
+        // 120s oracle future skew ceiling (90s ok, 121s rejected)
+        let mut skew_ok = sgood.clone();
+        skew_ok.chainlink_oracle.updated_at_unix = now + 90;
+        skew_ok.exact_quote_sha256 = skew_ok.compute_canonical_sha256();
+        assert!(verify_private_swap_quote(&skew_ok, &sreq, CoreSecurityProfile::PrivateCloud, true, true, &empty, now, SwapVerificationPolicy::default()).approved);
         assert!(verify_private_swap_quote(&sgood, &sreq, CoreSecurityProfile::PrivateCloud, false, false, &empty, now, SwapVerificationPolicy::default()).reasons.iter().any(|r| r.code == "missing_isolated_tor_circuit"));
         type MutFn = fn(&mut PrivateSwapQuoteDto, i64);
         for &(code, prof, rehash, dt, replay, mutate) in &[
             ("profile_blocked", CoreSecurityProfile::LocalOnly, false, 0, false, (|_, _| {}) as MutFn),
             ("slippage_exceeds_ceiling", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| q.slippage_bps = 120),
+            ("fee_exceeds_ceiling", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| q.fee_decimal = "376".into()),
             ("oracle_stale", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.chainlink_oracle.updated_at_unix = t - 7200),
-            ("oracle_future_skew", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.chainlink_oracle.updated_at_unix = t + 300),
-            ("oracle_rate_divergence", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| { q.expected_buy_amount_decimal = "0.90".into(); q.min_buy_amount_decimal = "0.896".into(); }),
-            ("oracle_rate_divergence", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| { q.expected_buy_amount_decimal = "5.00".into(); q.min_buy_amount_decimal = "4.98".into(); }),
+            ("oracle_future_skew", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.chainlink_oracle.updated_at_unix = t + 121),
+            (
+                "oracle_rate_divergence",
+                CoreSecurityProfile::PrivateCloud,
+                true,
+                0,
+                false,
+                |q, _| {
+                    q.expected_buy_amount_decimal = "2200".into();
+                    q.min_buy_amount_decimal = "2190".into();
+                },
+            ),
+            (
+                "oracle_rate_divergence",
+                CoreSecurityProfile::PrivateCloud,
+                true,
+                0,
+                false,
+                |q, _| {
+                    q.expected_buy_amount_decimal = "3500".into();
+                    q.min_buy_amount_decimal = "3490".into();
+                },
+            ),
             ("oracle_stale", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| q.chainlink_oracle.heartbeat_seconds = i64::MAX),
             ("quote_lifetime_exceeds_ceiling", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.expires_at_unix = t + 7_200),
             ("missing_isolated_tor_circuit", CoreSecurityProfile::AnonCloud, true, 0, false, |q, _| q.isolated_tor_circuit_id = None),
@@ -455,6 +563,29 @@ mod tests {
             let r = verify_private_swap_quote(&q, &sreq, prof, true, true, &consumed, now + dt, SwapVerificationPolicy::default());
             assert!(!r.approved && r.reasons.iter().any(|x| x.code == code), "expected {code}, got {:?}", r.reasons);
         }
+        // Across cross-asset, unsupported Arc/Tempo chains, and mainnet/testnet mixing fail closed
+        assert!(!ShieldedChainId::Arc.supports_rail(ShieldedBridgeRail::Across));
+        assert!(!ShieldedChainId::Tempo.supports_rail(ShieldedBridgeRail::Across));
+        let mut xasset_req = sreq.clone();
+        xasset_req.buy_token_symbol = "ETH".into();
+        xasset_req.buy_token_address = Some(WETH.into());
+        let mut xasset_q = sgood.clone();
+        xasset_q.buy_token_symbol = "ETH".into();
+        xasset_q.buy_token_address = Some(WETH.into());
+        xasset_q.exact_quote_sha256 = xasset_q.compute_canonical_sha256();
+        assert!(verify_private_swap_quote(&xasset_q, &xasset_req, CoreSecurityProfile::PrivateCloud, true, true, &empty, now, SwapVerificationPolicy::default()).reasons.iter().any(|r| r.code == "across_cross_asset_unsupported"));
+        let mut arc_req = sreq.clone();
+        arc_req.destination_chain_id = ShieldedChainId::Arc;
+        let mut arc_q = sgood.clone();
+        arc_q.destination_chain_id = ShieldedChainId::Arc;
+        arc_q.exact_quote_sha256 = arc_q.compute_canonical_sha256();
+        assert!(verify_private_swap_quote(&arc_q, &arc_req, CoreSecurityProfile::PrivateCloud, true, true, &empty, now, SwapVerificationPolicy::default()).reasons.iter().any(|r| r.code == "rail_unsupported_on_chain"));
+        let mut mix_req = sreq.clone();
+        mix_req.destination_chain_id = ShieldedChainId::Sepolia;
+        let mut mix_q = sgood.clone();
+        mix_q.destination_chain_id = ShieldedChainId::Sepolia;
+        mix_q.exact_quote_sha256 = mix_q.compute_canonical_sha256();
+        assert!(verify_private_swap_quote(&mix_q, &mix_req, CoreSecurityProfile::PrivateCloud, true, true, &empty, now, SwapVerificationPolicy::default()).reasons.iter().any(|r| r.code == "mainnet_testnet_mismatch"));
 
         let areq = PrivateAiFundQuoteRequestDto { target: PrivateAiFundingTarget::VeniceBaseUsdc, source_chain_id: ShieldedChainId::Ethereum, source_token_symbol: "USDC".into(), source_token_address: Some(USDC.into()), source_amount_decimal: "25".into(), max_slippage_bps: 50, require_isolated_tor_circuit: true, destination_deposit_address: None };
         let mut agood = PrivateAiFundQuoteDto { quote_id: "ai-q-1".into(), target: PrivateAiFundingTarget::VeniceBaseUsdc, source_chain_id: ShieldedChainId::Ethereum, destination_chain_id: ShieldedChainId::Base, source_token_symbol: "USDC".into(), source_token_address: Some(USDC.into()), source_amount_decimal: "25".into(), destination_token_symbol: "USDC".into(), fresh_ephemeral_address: EPH.into(), address_index: 7, isolated_tor_circuit_id: "tor-ai-1a2b3c4d".into(), route_summary: "Ethereum Shielded USDC -> Across -> Base Ephemeral USDC".into(), estimated_ai_credits_usd: "24.65".into(), min_received_decimal: "24.50".into(), fee_decimal: "0.35".into(), chainlink_reference_rate_decimal: "1.0".into(), chainlink_oracle: oracle("USDC / USD", "1.0", now - 60, "991"), expires_at_unix: now + 120, exact_quote_sha256: String::new(), privacy_guarantees: vec!["Funded from shielded RAILGUN pool over an isolated Tor circuit.".into()], residual_risks: vec!["Exact deposit timing and amount remain visible on the public Base destination.".into()], destination_deposit_address: None };

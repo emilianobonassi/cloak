@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, atomic::{AtomicI64, AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
+use base64::Engine as _;
 use cloak_core::{SecretStore, write_owner_only_atomically};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,12 +16,193 @@ use zeroize::Zeroizing;
 use crate::clipboard_guard::{AutoClearClipboard, ClipboardGuardState, SystemClipboardBacking};
 use crate::platform_io::{json_str_list, read_json, to_json_value};
 use crate::shielded_wallet::{ManagedJsonLineChild, ShieldedWalletTunnel, TransportModeDto, TunnelEndpoint, TunnelUpstream, WalletNetworkPolicy, force_kill_pid, is_valid_domain_host, locate_bundled_sidecar, resolve_zcash_network_policy, spawn_sleep_idle_loop, valid_sha256, verify_pinned_sidecar_binary};
-use crate::zcash_vault::{StrictSecretStoreProtector, ZcashNetwork, ZcashRecoveryMetadata, ZcashSecretBackingDto, ZcashSeedRecord, ZcashVaultError, ZcashWalletVault};
+use crate::zcash_vault::{MIN_UNLOCK_PASSPHRASE_CHARS, StrictSecretStoreProtector, ZcashNetwork, ZcashRecoveryMetadata, ZcashSecretBackingDto, ZcashSeedRecord, ZcashVaultError, ZcashWalletVault, is_valid_unlock_passphrase};
 use crate::{AppError, CloakRuntime};
 const ZCASH_SCHEMA_VERSION: u32 = 1;
 const CLIPBOARD_CLEAR_DELAY: Duration = Duration::from_secs(30);
 const REVIEW_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_REVIEWS: usize = 16;
+const MAX_ZCASH_MEMO_BYTES: usize = 512;
+const BECH32_CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+fn is_zip321_indexed_key(key: &str, base: &str) -> bool {
+    key == base
+        || key
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('.'))
+            .is_some_and(|idx| {
+                !idx.is_empty()
+                    && !idx.starts_with('0')
+                    && idx.len() <= 4
+                    && idx.bytes().all(|b| b.is_ascii_digit())
+            })
+}
+
+fn validate_shielded_ua(raw: &str, network: ZcashNetwork) -> Result<(), AppError> {
+    let addr = raw.trim();
+    if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "Enter a valid shielded Zcash Unified Address without whitespace.".into(),
+        ));
+    }
+    let has_upper = addr.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = addr.bytes().any(|b| b.is_ascii_lowercase());
+    if has_upper && has_lower {
+        return Err(AppError::InvalidInput(
+            "Shielded Zcash Unified Addresses cannot mix uppercase and lowercase characters.".into(),
+        ));
+    }
+    let lower = addr.to_ascii_lowercase();
+    if lower.starts_with("t1")
+        || lower.starts_with("t3")
+        || lower.starts_with("tm")
+        || lower.starts_with("t2")
+        || lower.starts_with("tex1")
+        || lower.starts_with("textest1")
+    {
+        return Err(AppError::InvalidInput(
+            "Transparent Zcash addresses are blocked in Cloak. Use a shielded Unified Address (utest1… on Testnet or u1… on Mainnet).".into(),
+        ));
+    }
+    if lower.starts_with("zs1") || lower.starts_with("ztestsapling1") {
+        return Err(AppError::InvalidInput(
+            "Legacy Sapling addresses are not supported. Use a shielded Unified Address (utest1… on Testnet or u1… on Mainnet).".into(),
+        ));
+    }
+    let expected_prefix = match network {
+        ZcashNetwork::Testnet => {
+            if lower.starts_with("u1") {
+                return Err(AppError::InvalidInput(
+                    "Mainnet Unified Addresses (u1…) cannot be used while Zcash Testnet is selected.".into(),
+                ));
+            }
+            "utest1"
+        }
+        ZcashNetwork::Mainnet => {
+            if lower.starts_with("utest1") {
+                return Err(AppError::InvalidInput(
+                    "Testnet Unified Addresses (utest1…) cannot be used while Zcash Mainnet is selected.".into(),
+                ));
+            }
+            "u1"
+        }
+    };
+    let Some(data) = lower.strip_prefix(expected_prefix) else {
+        return Err(AppError::InvalidInput(format!(
+            "Recipient must be a shielded Unified Address starting with '{expected_prefix}' for Zcash {}.",
+            network.as_str()
+        )));
+    };
+    if addr.len() < 48 || addr.len() > 512 || data.len() < 40 || !data.bytes().all(|b| BECH32_CHARSET.contains(&b)) {
+        return Err(AppError::InvalidInput(
+            "Recipient is not a valid shielded Bech32m Unified Address.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_zcash_recipient(raw: &str, network: ZcashNetwork) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "Enter a shielded Unified Address or ZIP-321 payment URI.".into(),
+        ));
+    }
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("zcash:") {
+        let rest = &trimmed[6..];
+        if rest.contains('#') {
+            return Err(AppError::InvalidInput(
+                "ZIP-321 payment URIs may not contain URL fragments.".into(),
+            ));
+        }
+        let (primary, query) = match rest.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (rest, None),
+        };
+        let mut recipient_count = 0usize;
+        if !primary.is_empty() {
+            validate_shielded_ua(primary, network)?;
+            recipient_count += 1;
+        }
+        if let Some(q) = query {
+            if q.is_empty() {
+                return Err(AppError::InvalidInput("Malformed ZIP-321 payment URI query.".into()));
+            }
+            for pair in q.split('&') {
+                let Some((key, val)) = pair.split_once('=') else {
+                    return Err(AppError::InvalidInput(
+                        "Malformed ZIP-321 payment URI parameter.".into(),
+                    ));
+                };
+                if is_zip321_indexed_key(key, "address") {
+                    validate_shielded_ua(val, network)?;
+                    recipient_count += 1;
+                } else if is_zip321_indexed_key(key, "memo") {
+                    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(val.as_bytes())
+                        .map_err(|_| {
+                            AppError::InvalidInput(
+                                "ZIP-321 memo must be valid unpadded base64url.".into(),
+                            )
+                        })?;
+                    if decoded.len() > MAX_ZCASH_MEMO_BYTES {
+                        return Err(AppError::InvalidInput(format!(
+                            "ZIP-321 encrypted memo exceeds the {MAX_ZCASH_MEMO_BYTES}-byte limit ({} bytes).",
+                            decoded.len()
+                        )));
+                    }
+                } else if key.starts_with("req-") {
+                    return Err(AppError::InvalidInput(format!(
+                        "Unsupported required ZIP-321 parameter '{key}'."
+                    )));
+                }
+            }
+        }
+        if recipient_count == 0 {
+            return Err(AppError::InvalidInput(
+                "ZIP-321 URI must include at least one shielded Unified Address.".into(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    validate_shielded_ua(trimmed, network)?;
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_zcash_memo(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > MAX_ZCASH_MEMO_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Encrypted Zcash memo exceeds the {MAX_ZCASH_MEMO_BYTES}-byte UTF-8 limit ({} bytes).",
+            trimmed.len()
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn initial_receive_address(opened: &Value) -> Option<Value> {
+    let ua = opened
+        .get("unifiedAddress")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(json!({
+        "unifiedAddress": ua,
+        "shieldedOnly": true,
+        "receivers": ["orchard"],
+    }))
+}
+
+pub fn extract_network_disagreement(sync_state: Option<&Value>) -> Option<String> {
+    sync_state?
+        .get("networkDisagreement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 pub fn parse_zatoshi_str(raw: &str) -> Option<u64> { crate::platform_io::parse_fixed_decimal_u128(raw, 8, true).and_then(|v| u64::try_from(v).ok()) }
 pub fn parse_zcash_endpoint(raw: &str) -> Option<TunnelEndpoint> {
     let c = raw.trim().strip_prefix("https://").or_else(|| raw.trim().strip_prefix("http://")).unwrap_or(raw.trim());
@@ -83,6 +265,7 @@ struct ZcashPersistedConfig { #[serde(default)] zcash_allow_direct_without_tor: 
 struct LiveZcashSession { client: ZcashEngineClient, network: ZcashNetwork, transport_mode: TransportModeDto, opened: Value, balances: Option<Value>, sync_state: Option<Value>, receive_address: Option<Value>, history: Vec<Value>, pending_txids: Vec<String>, route_epoch: String }
 camel_struct!(@plain pub struct ZcashWalletStatusDto {
     pub network: ZcashNetwork, pub mainnet_enabled: bool, pub has_wallet: bool, pub is_open: bool, pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub network_disagreement: Option<String>,
     pub transport_mode: TransportModeDto, pub zcash_allow_direct_without_tor: bool, pub endpoint: String, pub secret_backing: ZcashSecretBackingDto,
     pub sidecar_present: bool, pub sidecar_verified: bool, pub sidecar_message: Option<String>,
     pub opened: Option<Value>, pub balances: Option<Value>, pub sync_state: Option<Value>, pub receive_address: Option<Value>, pub history: Vec<Value>, pub pending_txids: Vec<String>,
@@ -174,7 +357,19 @@ impl ZcashWalletManager {
         let opened_res = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let opened = client.call(rpc_op, params)?;
             if let Some(id) = opened.get("walletId").and_then(Value::as_str) { client.wallet_id = id.to_string(); }
-            let (b, r, h, s) = (client.call("GetBalances", json!({})).ok(), client.call("NewReceiveAddress", json!({})).ok(), client.call("GetHistory", json!({ "limit": 50 })).ok().and_then(|v| v.get("items").and_then(Value::as_array).cloned()).unwrap_or_default(), client.call("GetSyncState", json!({})).ok());
+            let b = client.call("GetBalances", json!({})).ok();
+            let r = initial_receive_address(&opened).or_else(|| {
+                client
+                    .call("NewReceiveAddress", json!({}))
+                    .ok()
+                    .filter(|v| v.get("shieldedOnly").and_then(Value::as_bool) != Some(false))
+            });
+            let h = client
+                .call("GetHistory", json!({ "limit": 50 }))
+                .ok()
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let s = client.call("GetSyncState", json!({})).ok();
             Ok((client, opened, b, r, h, s))
         }).await?;
         let (client, opened, balances, receive_address, history, sync_state) = match opened_res {
@@ -207,11 +402,33 @@ impl ZcashWalletManager {
             self.active_child_pid.store(0, Ordering::SeqCst);
             self.invalidate_reviews();
         }
-        let (is_open, state, opened, balances, sync_state, receive_address, history, pending_txids) = match guard.as_ref() {
-            Some(l) => (true, if !l.pending_txids.is_empty() { "outcomeUnknown" } else if mode == TransportModeDto::Offline { "offline" } else { "ready" }.into(), Some(l.opened.clone()), l.balances.clone(), l.sync_state.clone(), l.receive_address.clone(), l.history.clone(), l.pending_txids.clone()),
-            None => (false, "locked".into(), None, None, None, None, Vec::new(), Vec::new()),
+        let (is_open, state, network_disagreement, opened, balances, sync_state, receive_address, history, pending_txids) = match guard.as_ref() {
+            Some(l) => {
+                let diag = extract_network_disagreement(l.sync_state.as_ref());
+                let state = if !l.pending_txids.is_empty() {
+                    "outcomeUnknown"
+                } else if diag.is_some() {
+                    "networkDisagreement"
+                } else if mode == TransportModeDto::Offline {
+                    "offline"
+                } else {
+                    "ready"
+                };
+                (
+                    true,
+                    state.into(),
+                    diag,
+                    Some(l.opened.clone()),
+                    l.balances.clone(),
+                    l.sync_state.clone(),
+                    l.receive_address.clone(),
+                    l.history.clone(),
+                    l.pending_txids.clone(),
+                )
+            }
+            None => (false, "locked".into(), None, None, None, None, None, Vec::new(), Vec::new()),
         };
-        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::new(&self.data_dir, net).probe_secret_backing_for(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
+        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, network_disagreement, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::new(&self.data_dir, net).probe_secret_backing_for(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
     }
     async fn spawn_client(&self, rt: &CloakRuntime, net: ZcashNetwork, online: bool) -> Result<(ZcashEngineClient, TransportModeDto, String), AppError> {
         let bin = locate_zcash_sidecar().ok_or_else(|| AppError::Runtime("cloak-zcash-wallet sidecar binary is not installed.".into()))?;
@@ -242,7 +459,7 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
     let require_terms = || if rt.door_state.config().anon_funds_terms_accepted() { Ok(()) } else { Err(AppError::SecurityProfileBlocked("Review and sign Cloak Private Funds Beta Terms locally first.".into())) };
     let make_prot = |net: ZcashNetwork, pass: Option<&str>| StrictSecretStoreProtector::for_vault(&ZcashWalletVault::new(&w.data_dir, net), &w.data_dir, pass, SecretStore::is_secret_service_available()).map_err(zcash_vault_err);
     match op.as_str() {
-        "status" | "setNetwork" | "setTransportPolicy" | "setEndpoint" | "restore" | "unlock" | "lock" | "sync" | "pauseSync" | "forget" => {
+        "status" | "setNetwork" | "setTransportPolicy" | "setEndpoint" | "restore" | "unlock" | "lock" | "sync" | "pauseSync" | "newReceiveAddress" | "forget" => {
             match op.as_str() {
                 "status" => {}
                 "setNetwork" => {
@@ -268,6 +485,10 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                 "unlock" => {
                     require_terms()?; let net = w.current_network(); let prot = make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?;
                     crate::funds::require_owner(&app, "Confirm it's you to unlock your Cloak Zcash wallet.", "Unlock was canceled.").await?;
+                    require_terms()?;
+                    if w.current_network() != net {
+                        return Err(AppError::InvalidInput("Zcash network changed during verification. Unlock again.".into()));
+                    }
                     let db_key = ZcashWalletVault::new(&w.data_dir, net).read_db_key_hex(&prot).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
                     w.open_session_with(rt, net, "OpenWallet", json!({ "dbKeyHex": &*db_key })).await?;
                 }
@@ -278,9 +499,23 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                     let rpc = if op == "sync" { "StartSync" } else { "PauseSync" };
                     w.with_live(Some(cur_mode), move |live| {
                         let s = live.client.call(rpc, json!({}))?;
+                        let has_diag = extract_network_disagreement(Some(&s)).is_some();
                         live.sync_state = Some(s);
-                        if let Ok(b) = live.client.call("GetBalances", json!({})) { live.balances = Some(b); }
-                        if let Ok(h) = live.client.call("GetHistory", json!({ "limit": 50 })) && let Some(a) = h.get("items").and_then(Value::as_array) { live.history = a.clone(); }
+                        if !has_diag {
+                            if let Ok(b) = live.client.call("GetBalances", json!({})) { live.balances = Some(b); }
+                            if let Ok(h) = live.client.call("GetHistory", json!({ "limit": 50 })) && let Some(a) = h.get("items").and_then(Value::as_array) { live.history = a.clone(); }
+                        }
+                        Ok(())
+                    }).await?;
+                }
+                "newReceiveAddress" => {
+                    require_terms()?;
+                    w.with_live(None, move |live| {
+                        let addr = live.client.call("NewReceiveAddress", json!({}))?;
+                        if addr.get("shieldedOnly").and_then(Value::as_bool) == Some(false) {
+                            return Err(AppError::Runtime("Refused non-shielded Zcash receive address from worker.".into()));
+                        }
+                        live.receive_address = Some(addr);
                         Ok(())
                     }).await?;
                 }
@@ -304,10 +539,20 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
         }
         "preparePayment" => {
             require_terms()?; let cur_mode = w.require_online_mode(rt)?;
-            let recipient = p.get("recipient").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let cur_net = w.current_network();
+            let recipient = validate_zcash_recipient(
+                p.get("recipient").and_then(Value::as_str).unwrap_or(""),
+                cur_net,
+            )?;
             let amount_zats = p.get("amountZatoshis").and_then(Value::as_u64).or_else(|| p.get("amountZec").and_then(Value::as_str).and_then(parse_zatoshi_str)).filter(|&v| v > 0).ok_or_else(|| AppError::InvalidInput("Enter a valid positive ZEC amount (integer zatoshis).".into()))?;
-            let memo = p.get("memo").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let memo = validate_zcash_memo(p.get("memo").and_then(Value::as_str))?;
             let (sgen, epoch, net, prepared) = w.with_live(Some(cur_mode), move |live| {
+                if live.network != cur_net {
+                    return Err(AppError::InvalidInput("Zcash network changed during payment preparation. Review again.".into()));
+                }
+                if extract_network_disagreement(live.sync_state.as_ref()).is_some() {
+                    return Err(AppError::SecurityProfileBlocked("Zcash server reported a network disagreement. Switch to a trusted endpoint before sending.".into()));
+                }
                 let r = live.client.call("PreparePayment", json!({ "recipient": recipient, "amountZatoshis": amount_zats, "memo": memo, "routeEpoch": live.route_epoch }))?;
                 Ok((live.client.session_generation, live.route_epoch.clone(), live.network, r))
             }).await?;
@@ -327,11 +572,15 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
         "authorizeAndSend" => {
             require_terms()?; let review_id = p.get("reviewId").and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput("Missing reviewId.".into()))?.to_string();
             crate::funds::require_owner(&app, "Confirm it's you to sign and broadcast this Zcash shielded transaction.", "Owner verification was canceled, so the Zcash transaction was not sent.").await?;
+            require_terms()?;
             let review = w.reviews.lock().map_err(|_| AppError::StateLock)?.remove(&review_id).filter(|r| r.created_at.elapsed() < REVIEW_TTL).ok_or_else(|| AppError::InvalidInput("Payment review expired or already consumed. Review again.".into()))?;
             let cur_mode = w.require_online_mode(rt)?;
             w.with_live(Some(cur_mode), move |live| {
                 if live.client.session_generation != review.session_generation || live.route_epoch != review.route_epoch || live.network != review.network || live.transport_mode != cur_mode || review.amount_zatoshis.checked_add(review.fee_zatoshis) != Some(review.total_zatoshis) {
                     return Err(AppError::InvalidInput("Route, transport, network, or session changed after review. Review again.".into()));
+                }
+                if extract_network_disagreement(live.sync_state.as_ref()).is_some() {
+                    return Err(AppError::SecurityProfileBlocked("Zcash server reported a network disagreement; broadcast aborted.".into()));
                 }
                 let _ = live.client.call("AuthorizePayment", json!({ "reviewId": review.review_id, "approvalToken": format!("os-owner-{}", review.review_id) }))?;
                 let signed = live.client.call("SignAndPersist", json!({ "reviewId": review.review_id }))?;
@@ -346,6 +595,31 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                     Err(err) => { merge_pending(&mut live.pending_txids, txids); Err(err) }
                 }
             }).await
+        }
+        "exportRecovery" => {
+            require_terms()?;
+            let pass = Zeroizing::new(
+                p.get("passphrase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            if !is_valid_unlock_passphrase(&pass) {
+                return Err(AppError::InvalidInput(format!(
+                    "Recovery backup passphrase must be at least {MIN_UNLOCK_PASSPHRASE_CHARS} non-whitespace characters."
+                )));
+            }
+            crate::funds::require_owner(
+                &app,
+                "Confirm it's you to export an encrypted Zcash recovery backup.",
+                "Owner verification was canceled; Zcash recovery backup was not exported.",
+            )
+            .await?;
+            require_terms()?;
+            w.with_live(None, move |live| {
+                live.client.call("ExportRecovery", json!({ "passphrase": &*pass }))
+            })
+            .await
         }
         "reconcile" => {
             require_terms()?; let cur_mode = w.require_online_mode(rt)?;
@@ -414,6 +688,68 @@ mod tests {
         *mgr.session.lock().await = Some(LiveZcashSession { client: mock, network: ZcashNetwork::Testnet, transport_mode: TransportModeDto::Tor, opened: json!({}), balances: None, sync_state: None, receive_address: None, history: Vec::new(), pending_txids: Vec::new(), route_epoch: "e1".into() });
         let after = mgr.status(&rt).await.unwrap();
         assert_eq!((after.is_open, after.state.as_str()), (false, "locked"));
+    }
+    #[tokio::test]
+    async fn zcash_validation_preserves_opened_ua_and_surfaces_network_disagreement() {
+        let valid_test_ua = format!("utest1{}", "q".repeat(90));
+        let valid_main_ua = format!("u1{}", "q".repeat(90));
+        assert!(validate_zcash_recipient(&valid_test_ua, ZcashNetwork::Testnet).is_ok());
+        assert!(validate_zcash_recipient(&valid_main_ua, ZcashNetwork::Mainnet).is_ok());
+        assert!(validate_zcash_recipient(&valid_main_ua, ZcashNetwork::Testnet).is_err());
+        assert!(validate_zcash_recipient(&valid_test_ua, ZcashNetwork::Mainnet).is_err());
+        for blocked in [
+            "t1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU",
+            "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd",
+            "tmKBPqa8qqKA7vrGq1AaXUBWV9AWtxebcSU",
+            "zs1z7rejlpsa98s2rrrfkwmaxu53e4ue0ulcrw0h4x5g8jl04tak0d3mm47vdtahatqrlkngh9sly",
+            "utest1INVALIDMIXEDCASEqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "utest1short",
+        ] {
+            assert!(validate_zcash_recipient(blocked, ZcashNetwork::Testnet).is_err(), "must reject {blocked}");
+        }
+        let ok_memo_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![b'a'; 512]);
+        let bad_memo_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![b'a'; 513]);
+        assert!(validate_zcash_recipient(&format!("zcash:{valid_test_ua}?amount=0.1&memo={ok_memo_b64}"), ZcashNetwork::Testnet).is_ok());
+        assert!(validate_zcash_recipient(&format!("zcash:?address={valid_test_ua}&amount=0.1"), ZcashNetwork::Testnet).is_ok());
+        assert!(validate_zcash_recipient(&format!("zcash:{valid_test_ua}?memo={bad_memo_b64}"), ZcashNetwork::Testnet).is_err());
+        assert!(validate_zcash_recipient(&format!("zcash:{valid_test_ua}?address.1=tmKBPqa8qqKA7vrGq1AaXUBWV9AWtxebcSU"), ZcashNetwork::Testnet).is_err());
+        assert!(validate_zcash_recipient("zcash:?amount=0.1", ZcashNetwork::Testnet).is_err());
+
+        let exact_512_utf8 = "€".repeat(170) + "ab";
+        assert_eq!(exact_512_utf8.len(), 512);
+        assert!(validate_zcash_memo(Some(&exact_512_utf8)).unwrap().is_some());
+        let over_513_utf8 = "€".repeat(171);
+        assert_eq!(over_513_utf8.len(), 513);
+        assert!(validate_zcash_memo(Some(&over_513_utf8)).is_err());
+        assert_eq!(validate_zcash_memo(Some("   ")).unwrap(), None);
+
+        let opened = json!({ "unifiedAddress": valid_test_ua, "birthdayHeight": 2_800_000 });
+        let init_addr = initial_receive_address(&opened).expect("preserves opened UA");
+        assert_eq!(init_addr["unifiedAddress"], json!(valid_test_ua));
+        assert_eq!(init_addr["shieldedOnly"], json!(true));
+        assert!(initial_receive_address(&json!({})).is_none());
+
+        let dir = crate::TempDirGuard::new("zcash-diag");
+        let rt = CloakRuntime::open_in_dir(dir.path().join("data"), dir.path().join("home"));
+        rt.door_state.update_config(|c| c.set_security_profile(cloak_core::SecurityProfile::PrivateCloud));
+        let mgr = ZcashWalletManager::new(&rt.data_dir);
+        let mock = ZcashEngineClient::new(Box::new(MockZcashTransport { handler: Box::new(|_| json!({})) }), ZcashNetwork::Testnet, "w", 1);
+        *mgr.session.lock().await = Some(LiveZcashSession {
+            client: mock,
+            network: ZcashNetwork::Testnet,
+            transport_mode: TransportModeDto::Tor,
+            opened: json!({ "unifiedAddress": valid_test_ua }),
+            balances: None,
+            sync_state: Some(json!({ "networkDisagreement": "server reported mainnet while testnet is active" })),
+            receive_address: initial_receive_address(&opened),
+            history: Vec::new(),
+            pending_txids: Vec::new(),
+            route_epoch: "e1".into(),
+        });
+        let st = mgr.status(&rt).await.unwrap();
+        assert!(st.is_open);
+        assert_eq!(st.state, "networkDisagreement");
+        assert_eq!(st.network_disagreement.as_deref(), Some("server reported mainnet while testnet is active"));
     }
     #[test]
     fn live_real_binary_child_transport_and_engine_client_testnet_qa() {
