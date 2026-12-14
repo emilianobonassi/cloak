@@ -36,6 +36,8 @@ struct AztecWalletTests {
         #expect(AztecBrokerPolicy.validateURL("https://0x7f000001/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://127.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://0177.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://0177.00.00.01/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://0x7f.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://0.1.2.3/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://100.64.0.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://224.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
@@ -185,7 +187,8 @@ struct AztecWalletTests {
 
             switch op {
             case "CreateAccount":
-                capturedApprovalHex.withLock { $0 = params["approvalKeyHex"] as? String }
+                let keyHex = params["approvalKeyHex"] as? String
+                capturedApprovalHex.withLock { $0 = keyHex }
                 return try JSONSerialization.data(withJSONObject: [
                     "schemaVersion": 1,
                     "opId": opId,
