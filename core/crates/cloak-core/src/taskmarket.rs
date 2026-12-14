@@ -612,7 +612,9 @@ pub struct EvmSecp256k1Signer { address: String, private_key_hex: Zeroizing<Stri
 impl EvmSecp256k1Signer {
     fn decode_key(key_hex: &str) -> Result<SigningKey, TaskmarketError> { let raw = Zeroizing::new(hex::decode(key_hex.trim().trim_start_matches("0x").trim_start_matches("0X")).map_err(|e| TaskmarketError::Adapter(format!("bad hex: {e}")))?,); SigningKey::from_slice(&raw).map_err(|e| TaskmarketError::Adapter(format!("bad secp256k1 key: {e}"))) }
     pub fn from_private_key_hex(private_key_hex: String) -> Result<Self, TaskmarketError> { let key_z = Zeroizing::new(private_key_hex); let address = derive_eip55_address(&Self::decode_key(&key_z)?); Ok(Self { address, private_key_hex: key_z }) }
+    pub fn address(&self) -> &str { &self.address }
     pub(crate) fn sign_digest_raw_65(&self, digest: &[u8; 32]) -> Result<[u8; 65], TaskmarketError> { let sk = Self::decode_key(&self.private_key_hex)?; let (sig, rec) = sk.sign_prehash_recoverable(digest).map_err(|e| TaskmarketError::Adapter(format!("sign: {e}")))?; let mut out = [0u8; 65]; out[..64].copy_from_slice(&sig.to_bytes()); out[64] = rec.to_byte() + 27; Ok(out) }
+    pub fn sign_prehash_hex(&self, digest: &[u8; 32]) -> Result<String, TaskmarketError> { self.sign_digest(digest) }
     fn sign_digest(&self, digest: &[u8; 32]) -> Result<String, TaskmarketError> { Ok(format!("0x{}", hex::encode(self.sign_digest_raw_65(digest)?))) }
     pub fn sign_message(&self, message: &str) -> Result<String, TaskmarketError> { self.sign_digest(&keccak256( format!("\x19Ethereum Signed Message:\n{}{}", message.len(), message).as_bytes(), )) }
     /// Bug 2: Always signs canonical `taskmarket:read:<lowercaseAddress>` for read-auth headers.

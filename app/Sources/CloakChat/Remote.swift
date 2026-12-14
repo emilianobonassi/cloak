@@ -1,4 +1,5 @@
 import CloakControl
+import CloakEVMSignerCore
 import CloakFFI
 import CloakHost
 import CryptoKit
@@ -7,15 +8,33 @@ import Security
 import Synchronization
 
 public struct EVMWalletKeychain: Sendable {
+    public let slot: EVMSignerSlot
     public let service: String, label: String
     private static let storeLock = NSLock()
-    public init(serviceName: String, label: String) { self.service = KeychainStore.service(serviceName); self.label = label }
+
+    public init(slot: EVMSignerSlot) {
+        self.slot = slot
+        self.service = KeychainStore.service(slot.baseKeychainService)
+        self.label = slot.keychainLabel
+    }
+
+    public init(serviceName: String, label: String) {
+        self.slot = EVMSignerSlot.fromBaseService(serviceName) ?? .boundless
+        self.service = KeychainStore.service(serviceName)
+        self.label = label
+    }
+
     private var base: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] }
 
     @concurrent public func address() async throws(Keychain.Failure) -> String? {
-        let r = KeychainStore.readAttributes(matching: base); if r.status == errSecItemNotFound { return nil }
-        guard r.status == errSecSuccess, let addr = r.attributes?[kSecAttrAccount as String] as? String else { throw Keychain.Failure(status: r.status) }
-        return addr
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.walletAddress(slot: slot)
+        } catch {
+            switch error {
+            case .keychainFailure(let status): throw Keychain.Failure(status: status)
+            default: throw Keychain.Failure(status: errSecInteractionNotAllowed)
+            }
+        }
     }
 
     public func key() throws(Keychain.Failure) -> Data {
@@ -25,39 +44,131 @@ public struct EVMWalletKeychain: Sendable {
     }
 
     @concurrent public func store(key: Data, address: String) async throws(Keychain.Failure) {
-        let status: OSStatus = Self.storeLock.withLock {
-            let ex = KeychainStore.readAttributes(matching: base)
-            if ex.status == errSecSuccess { return errSecDuplicateItem }
-            if ex.status != errSecItemNotFound { return ex.status }
-            var item = base; item[kSecAttrAccount as String] = address
-            return KeychainStore.addUnique(base: item, label: label, data: key)
+        var mutableKey = key
+        defer { Places.zeroize(&mutableKey) }
+        let hexKey = mutableKey.cloakHexString
+        do throws(EVMSignerError) {
+            _ = try await EVMSignerXPCClient.shared.importWallet(
+                slot: slot,
+                privateKeyHex: hexKey,
+                expectedAddress: address
+            )
+        } catch {
+            switch error {
+            case .walletAlreadyExists: throw Keychain.Failure(status: errSecDuplicateItem)
+            case .keychainFailure(let status): throw Keychain.Failure(status: status)
+            default: throw Keychain.Failure(status: errSecParam)
+            }
         }
-        guard status == errSecSuccess else { throw Keychain.Failure(status: status) }
+    }
+
+    @concurrent public func createInXPC() async throws(RemoteStop) -> String {
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.createWallet(slot: slot)
+        } catch {
+            throw RemoteStop(code: .failed, detail: error.localizedDescription)
+        }
+    }
+
+    @concurrent public func importInXPC(privateKeyHex: String) async throws(RemoteStop) -> String {
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.importWallet(slot: slot, privateKeyHex: privateKeyHex)
+        } catch {
+            throw RemoteStop(code: .failed, detail: error.localizedDescription)
+        }
+    }
+
+    @concurrent public func signDigest(
+        _ digestHex: String,
+        purpose: String,
+        expectedAddress: String? = nil
+    ) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.signDigest(
+                slot: slot,
+                digestHex: digestHex,
+                purpose: purpose,
+                expectedAddress: expectedAddress
+            )
+        } catch {
+            throw RemoteStop(code: .failed, detail: error.localizedDescription)
+        }
+    }
+
+    @concurrent public func signPersonalMessage(
+        _ message: String,
+        policy: EVMSignerPersonalSignPolicy = .general,
+        expectedAddress: String? = nil
+    ) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.signPersonalMessage(
+                slot: slot,
+                message: message,
+                policy: policy,
+                expectedAddress: expectedAddress
+            )
+        } catch {
+            throw RemoteStop(code: .failed, detail: error.localizedDescription)
+        }
+    }
+
+    @concurrent public func signTypedData(
+        _ typedData: Data,
+        policy: EVMSignerTypedDataPolicy,
+        expectedAddress: String? = nil
+    ) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        let jsonString = String(decoding: typedData, as: UTF8.self)
+        do throws(EVMSignerError) {
+            return try await EVMSignerXPCClient.shared.signTypedData(
+                slot: slot,
+                typedDataJSON: jsonString,
+                policy: policy,
+                expectedAddress: expectedAddress
+            )
+        } catch {
+            throw RemoteStop(code: .failed, detail: error.localizedDescription)
+        }
     }
 }
 
 public enum OfflineWalletProvision: Sendable { case create, importHex(String), importData(Data) }
 public protocol EVMWalletKeychainNamespace: Sendable { static var storage: EVMWalletKeychain { get } }
 public extension EVMWalletKeychainNamespace {
+    static var slot: EVMSignerSlot { storage.slot }
     static var service: String { storage.service }
     @concurrent static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
     static func key() throws(Keychain.Failure) -> Data { try storage.key() }
     @concurrent static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
+    @concurrent static func signDigest(_ digestHex: String, purpose: String, expectedAddress: String? = nil) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        try await storage.signDigest(digestHex, purpose: purpose, expectedAddress: expectedAddress)
+    }
+    @concurrent static func signPersonalMessage(_ message: String, policy: EVMSignerPersonalSignPolicy = .general, expectedAddress: String? = nil) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        try await storage.signPersonalMessage(message, policy: policy, expectedAddress: expectedAddress)
+    }
+    @concurrent static func signTypedData(_ typedData: Data, policy: EVMSignerTypedDataPolicy, expectedAddress: String? = nil) async throws(RemoteStop) -> EVMSignerSignatureResponse {
+        try await storage.signTypedData(typedData, policy: policy, expectedAddress: expectedAddress)
+    }
     static func provision(_ kind: OfflineWalletProvision) async throws(RemoteStop) -> String {
         let store = Self.storage
-        return switch kind {
-        case .create: try await Remote.createOffline { k, a in try await store.store(key: k, address: a) }
-        case .importHex(let h): try await Remote.importOffline(privateKeyHex: h) { k, a in try await store.store(key: k, address: a) }
-        case .importData(let d): try await Remote.importOffline(keyData: d) { k, a in try await store.store(key: k, address: a) }
+        switch kind {
+        case .create:
+            return try await store.createInXPC()
+        case .importHex(let h):
+            return try await store.importInXPC(privateKeyHex: h)
+        case .importData(let d):
+            guard d.count == 32 else { throw RemoteStop(code: .failed, detail: "Private key must be 32 bytes.") }
+            var copy = d
+            defer { Places.zeroize(&copy) }
+            return try await store.importInXPC(privateKeyHex: copy.cloakHexString)
         }
     }
 }
-public enum WalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.wallet", label: "Regents Cloak wallet") }
-public enum VeniceWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.venice-wallet", label: "Regents Cloak Venice wallet") }
-public enum SurplusWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.surplus-wallet", label: "Regents Cloak Surplus wallet") }
-public enum ArcWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.arc-wallet", label: "Regents Cloak Arc wallet") }
-public enum TaskmarketWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.taskmarket-wallet", label: "Regents Cloak Taskmarket wallet") }
-public enum OpenGradientWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.opengradient-wallet", label: "Regents Cloak OpenGradient Base wallet") }
+public enum WalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .boundless) }
+public enum VeniceWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .venice) }
+public enum SurplusWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .surplus) }
+public enum ArcWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .arc) }
+public enum TaskmarketWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .taskmarket) }
+public enum OpenGradientWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(slot: .opengradient) }
 
 public enum WalletPresence: Sendable, Equatable {
     case looking, unreadable, absent, creating, held(address: String)
@@ -299,6 +410,44 @@ public enum Remote {
     public static func surplusPermit2Typed(_ typed: Data, key: @escaping Key, exchange: Exchange) async throws(RemoteStop) -> String { (try await run(exchange) { ["op": "surplus_permit2_typed", "key": try hexKey(key), "typed": String(decoding: typed, as: UTF8.self)] } as Signed).signature }
     public static func veniceSigner(address: String, key: @escaping Key, exchange: @escaping Exchange) -> VeniceSigner {
         VeniceSigner(address: address, personal: { try await veniceSign($0, key: key, exchange: exchange) }, typed: { try await veniceTyped($0, key: key, exchange: exchange) })
+    }
+
+    /// XPC-isolated `VeniceSigner`: signs Venice SIWX personal messages and Base USDC EIP-3009
+    /// authorizations strictly inside `CloakEVMSigner.xpc` so raw private keys never enter the host UI process.
+    public static func xpcVeniceSigner(address: String, slot: EVMSignerSlot) -> VeniceSigner {
+        VeniceSigner(
+            address: address,
+            personal: { message in
+                try await EVMSignerXPCClient.shared.signPersonalMessage(
+                    slot: slot,
+                    message: message,
+                    policy: .veniceSignInOnly,
+                    expectedAddress: address
+                ).signatureHex
+            },
+            typed: { typedData in
+                try await EVMSignerXPCClient.shared.signTypedData(
+                    slot: slot,
+                    typedDataJSON: String(decoding: typedData, as: UTF8.self),
+                    policy: .baseUsdcEip3009,
+                    expectedAddress: address
+                ).signatureHex
+            }
+        )
+    }
+
+    /// XPC-isolated Surplus Base Permit2 `PermitWitnessTransferFrom` signer.
+    public static func xpcSurplusPermit2Typed(
+        _ typed: Data,
+        slot: EVMSignerSlot = .surplus,
+        expectedAddress: String? = nil
+    ) async throws -> String {
+        try await EVMSignerXPCClient.shared.signTypedData(
+            slot: slot,
+            typedDataJSON: String(decoding: typed, as: UTF8.self),
+            policy: .basePermit2Upto,
+            expectedAddress: expectedAddress
+        ).signatureHex
     }
 
     public static func veniceTransport(identity: String, stream: @escaping @Sendable (Data) async throws -> AsyncThrowingStream<Sender.Piece, any Error>) -> VeniceTransport {

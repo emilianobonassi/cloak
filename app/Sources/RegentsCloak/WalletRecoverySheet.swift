@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakEVMSignerCore
 import CloakFFI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -152,20 +153,39 @@ struct WalletRecoverySheet: View {
             let sealedData: Data
             let dataDir = Launch.layout.support.path
             do {
-                sealedData = try await Task.detached(priority: .userInitiated) {
-                    let entries: [WalletRecoveryVault.Entry] = try targets.map { item in
-                        if item.kind == .taskmarket {
-                            guard let tm = WalletRecoveryVault.exportTaskmarketEntry(dataDir: dataDir) else {
-                                throw WalletRecoveryVault.VaultError.invalidEntry("Taskmarket wallet is not sealed in vault.")
-                            }
-                            return tm
-                        }
-                        var keyData: Data = switch item.kind { case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .tempo: try WalletKeychain.key(); case .arc: try ArcWalletKeychain.key(); case .opengradient: try OpenGradientWalletKeychain.key(); case .taskmarket: Data() }
-                        defer { Places.zeroize(&keyData) }
-                        return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.cloakHexString)
+                let xpcSlots: [EVMSignerSlot] = targets.compactMap { item in
+                    switch item.kind {
+                    case .venice: .venice
+                    case .surplus: .surplus
+                    case .tempo: .boundless
+                    case .arc: .arc
+                    case .opengradient: .opengradient
+                    case .taskmarket: nil
                     }
-                    return try WalletRecoveryVault.seal(entries: entries, passphrase: secretPass)
-                }.value
+                }
+                let includesTaskmarket = targets.contains { $0.kind == .taskmarket }
+                if !includesTaskmarket && !xpcSlots.isEmpty {
+                    let res = try await EVMSignerXPCClient.shared.sealRecoveryVault(slots: xpcSlots, passphrase: secretPass)
+                    guard let decoded = Data(base64Encoded: res.vaultDataBase64) else {
+                        throw WalletRecoveryVault.VaultError.invalidEnvelope("Could not decode XPC-sealed recovery vault.")
+                    }
+                    sealedData = decoded
+                } else {
+                    sealedData = try await Task.detached(priority: .userInitiated) {
+                        let entries: [WalletRecoveryVault.Entry] = try targets.map { item in
+                            if item.kind == .taskmarket {
+                                guard let tm = WalletRecoveryVault.exportTaskmarketEntry(dataDir: dataDir) else {
+                                    throw WalletRecoveryVault.VaultError.invalidEntry("Taskmarket wallet is not sealed in vault.")
+                                }
+                                return tm
+                            }
+                            var keyData: Data = switch item.kind { case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .tempo: try WalletKeychain.key(); case .arc: try ArcWalletKeychain.key(); case .opengradient: try OpenGradientWalletKeychain.key(); case .taskmarket: Data() }
+                            defer { Places.zeroize(&keyData) }
+                            return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.cloakHexString)
+                        }
+                        return try WalletRecoveryVault.seal(entries: entries, passphrase: secretPass)
+                    }.value
+                }
             } catch { errorMessage = error.localizedDescription; return }
             let panel = NSSavePanel()
             let tag = ISO8601DateFormatter.string(from: .now, timeZone: .current, formatOptions: [.withFullDate])

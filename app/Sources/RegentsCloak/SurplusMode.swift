@@ -84,9 +84,8 @@ final class SurplusMode: EVMWalletMode {
         return Remote.surplusTransport(identity: identity) { [supervisor] in useTor ? try await supervisor.surplus($0) : try await supervisor.surplusDirect($0) }
     }
     private func walletAuth(_ address: String) -> SurplusAuth {
-        let ex = exchange
-        return .wallet(Remote.veniceSigner(address: address, key: { try SurplusWalletKeychain.key() }, exchange: ex)) { typed in
-            try await Remote.surplusPermit2Typed(typed, key: { try SurplusWalletKeychain.key() }, exchange: ex)
+        return .wallet(Remote.xpcVeniceSigner(address: address, slot: .surplus)) { typed in
+            try await Remote.xpcSurplusPermit2Typed(typed, slot: .surplus, expectedAddress: address)
         }
     }
 

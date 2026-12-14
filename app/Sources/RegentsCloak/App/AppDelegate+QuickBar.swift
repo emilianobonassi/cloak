@@ -197,8 +197,8 @@ extension AppDelegate {
                     allowanceMicro = status.permit2Allowance.units; beforeFunds = status.usdcBalance
                 }
                 auth = .wallet(
-                    Remote.veniceSigner(address: address, key: { try SurplusWalletKeychain.key() }, exchange: exchange),
-                    permit2Typed: { try await Remote.surplusPermit2Typed($0, key: { try SurplusWalletKeychain.key() }, exchange: exchange) })
+                    Remote.xpcVeniceSigner(address: address, slot: .surplus),
+                    permit2Typed: { try await Remote.xpcSurplusPermit2Typed($0, slot: .surplus, expectedAddress: address) })
             }
             let modelID = settings.surplusModel?.id.trimmingCharacters(in: .whitespacesAndNewlines)
             let chosenModel = (modelID?.isEmpty == false ? modelID! : Surplus.defaultModelID)
@@ -248,7 +248,7 @@ extension AppDelegate {
             guard let address = try await VeniceWalletKeychain.address() else {
                 throw LocalServerDiscovery.DiscoveryError.unreachable("Create and fund your Venice Base USDC wallet in Funds first.")
             }
-            auth = .wallet(Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: exchange))
+            auth = .wallet(Remote.xpcVeniceSigner(address: address, slot: .venice))
         }
         var veniceBody = payload
         let preferredModelID = settings.veniceModel?.id.trimmingCharacters(in: .whitespacesAndNewlines)

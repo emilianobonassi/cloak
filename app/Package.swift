@@ -36,11 +36,15 @@ let package = Package(
         .target(name: "CloakWidgetBridge"),
         .target(name: "CloakControl", dependencies: ["CloakFFI", "CloakWidgetBridge"]),
         .target(
+            name: "CloakEVMSignerCore",
+            dependencies: ["CloakFFI", "CloakControl"],
+            linkerSettings: [.linkedFramework("Security")]),
+        .target(
             name: "CloakSupervisor",
             dependencies: ["CloakFFI", "CloakControl", .product(name: "CloakHost", package: "host")]),
         .target(
             name: "CloakChat",
-            dependencies: ["CloakFFI", "CloakControl", .product(name: "CloakHost", package: "host")],
+            dependencies: ["CloakFFI", "CloakControl", "CloakEVMSignerCore", .product(name: "CloakHost", package: "host")],
             linkerSettings: [.linkedLibrary("sqlite3")]),
         .target(name: "CloakDarkbloom", dependencies: ["CloakControl"]),
         .target(name: "CloakAntseed", dependencies: ["CloakControl"]),
@@ -53,10 +57,13 @@ let package = Package(
         .executableTarget(
             name: "RegentsCloak",
             dependencies: [
-                "CloakFFI", "CloakControl", "CloakSupervisor", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor",
+                "CloakFFI", "CloakControl", "CloakEVMSignerCore", "CloakSupervisor", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ]),
+        .executableTarget(
+            name: "CloakEVMSignerXPC",
+            dependencies: ["CloakEVMSignerCore"]),
         .executableTarget(
             name: "CloakWidgets",
             dependencies: ["CloakWidgetBridge"]),
@@ -71,7 +78,7 @@ let package = Package(
         .testTarget(
             name: "CloakTests",
             dependencies: [
-                "CloakFFI", "CloakWidgetBridge", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor", "CloakSupervisor",
+                "CloakFFI", "CloakWidgetBridge", "CloakEVMSignerCore", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor", "CloakSupervisor",
                 .product(name: "CloakHost", package: "host"),
                 .product(name: "NewmeanPII", package: "pii"),
             ],

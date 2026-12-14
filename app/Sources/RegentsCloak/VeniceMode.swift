@@ -109,7 +109,7 @@ final class VeniceMode: EVMWalletMode {
         let useTor = settings.tokenTor
         return Remote.veniceTransport(identity: id) { [supervisor] in useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0) }
     }
-    private func signer(_ address: String) -> VeniceSigner { Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: exchange) }
+    private func signer(_ address: String) -> VeniceSigner { Remote.xpcVeniceSigner(address: address, slot: .venice) }
 
     var offered: [VeniceModel] { (models ?? []).filter { !$0.remapped && ($0.tier.isVenicePrivate || settings.veniceAllTiers) } }
     var effectiveChoice: VeniceChoice? {

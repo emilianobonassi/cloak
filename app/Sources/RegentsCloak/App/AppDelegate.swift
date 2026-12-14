@@ -286,7 +286,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeDoor() -> Door {
         let supervisor = Launch.supervisor, conversations = Launch.layout.conversations, manifest = Launch.manifest, near = self.near, nearMode = self.nearMode
-        let makeExchange: @Sendable (Bool) -> Exchange = { supervisor.tokenExchange(useTor: $0) }
         let makeVeniceTransport: @Sendable (Bool, String) -> VeniceTransport = { useTor, id in
             Remote.veniceTransport(identity: id) { useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0) }
         }
@@ -470,7 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         guard let address = try await VeniceWalletKeychain.address() else {
                             throw CloakDoor.Failure(402, "no_wallet", "Create and fund your Venice Base USDC wallet in Settings → Cloud → Venice first.")
                         }
-                        auth = .wallet(Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: makeExchange(useTor)))
+                        auth = .wallet(Remote.xpcVeniceSigner(address: address, slot: .venice))
                     }
                     return try await Venice(auth: auth, transport: makeVeniceTransport(useTor, identity)).complete(body: body)
                 },

@@ -40,7 +40,11 @@ use cloak_core::security_profile::{DoorRoute, SecurityProfile, evaluate_network_
 use cloak_core::spend_guard::SpendPolicy;
 use cloak_core::state::{DEFAULT_DOOR_PORT, SmartPrivatePreset};
 use cloak_core::storage::default_data_dir;
-use cloak_core::surplus::{SurplusPaymentResponse, SurplusX402Terms};
+use cloak_core::surplus::{
+    SURPLUS_BASE_CHAIN_ID, SURPLUS_BASE_USDC, SURPLUS_PERMIT2_CONTRACT, SURPLUS_USDC_TOKEN_NAME,
+    SURPLUS_USDC_TOKEN_VERSION, SurplusEip3009Transfer, SurplusPaymentResponse,
+    SurplusPermit2Transfer, SurplusX402Terms, sign_eip3009_exact, sign_permit2_upto,
+};
 use cloak_core::taskmarket::{CallerAuth, DeviceGrantPatch, EvmSecp256k1Signer, TaskmarketConfigPatch, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError, dispatch_taskmarket_action, is_shared_taskmarket_action, taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions};
 use cloak_core::trust_bundle::formal_verification_catalog;
 use cloak_core::vault::{VaultEntry, WalletRecoveryVault, derive_evm_address_from_key};
@@ -203,7 +207,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
     match op.split_once('.').map(|(ns, _)| ns).unwrap_or("") {
         "app_platform" => dispatch_app_platform(op, params),
         "privacy_shield" | "firewall" | "security_profile" | "scrub_engine" => dispatch_security(op, params),
-        "vault" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
+        "vault" | "evm_signer" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
         "agents" | "mcp_firewall" | "chat" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
         "local_ai" => dispatch_local_ai(op, params),
         "models" | "gguf" => dispatch_models(op, params),
@@ -344,6 +348,105 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
             let addr = derive_evm_address_from_key(&key).ok_or_else(|| FfiError::invalid("invalid secp256k1 private key"));
             key.zeroize();
             Ok(json!({ "address": addr? }))
+        }
+        "evm_signer.sign_digest" => {
+            let p = ffi_params!(params; private_key_hex: String, digest_hex: String);
+            let key_hex = Zeroizing::new(p.private_key_hex);
+            let digest_clean = p.digest_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+            let digest_raw = hex::decode(digest_clean).map_err(|e| FfiError::invalid(format!("invalid digest hex: {e}")))?;
+            let digest: [u8; 32] = digest_raw.as_slice().try_into().map_err(|_| FfiError::invalid("digest must be 32 bytes"))?;
+            let signer = EvmSecp256k1Signer::from_private_key_hex(key_hex.to_string())
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            let signature = signer.sign_prehash_hex(&digest).map_err(|e| FfiError::failed("evm_signer_error", e))?;
+            Ok(json!({ "address": signer.address(), "signature": signature }))
+        }
+        "evm_signer.sign_personal_message" => {
+            let p = ffi_params!(params; private_key_hex: String, message: String);
+            let key_hex = Zeroizing::new(p.private_key_hex);
+            let signer = EvmSecp256k1Signer::from_private_key_hex(key_hex.to_string())
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            let signature = signer.sign_message(&p.message).map_err(|e| FfiError::failed("evm_signer_error", e))?;
+            Ok(json!({ "address": signer.address(), "signature": signature }))
+        }
+        "evm_signer.sign_typed_data" => {
+            let p = ffi_params!(params; private_key_hex: String, policy: String, typed_json: String);
+            let key_hex = Zeroizing::new(p.private_key_hex);
+            let signer = EvmSecp256k1Signer::from_private_key_hex(key_hex.to_string())
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            let root: Value = serde_json::from_str(&p.typed_json)
+                .map_err(|e| FfiError::invalid(format!("invalid typed data JSON: {e}")))?;
+            let domain = root.get("domain").and_then(Value::as_object)
+                .ok_or_else(|| FfiError::invalid("typed data missing domain object"))?;
+            let msg = root.get("message").and_then(Value::as_object)
+                .ok_or_else(|| FfiError::invalid("typed data missing message object"))?;
+            let primary_type = root.get("primaryType").and_then(Value::as_str)
+                .ok_or_else(|| FfiError::invalid("typed data missing primaryType"))?;
+            let parse_u64 = |obj: &serde_json::Map<String, Value>, k: &str| -> FfiResult<u64> {
+                match obj.get(k) {
+                    Some(Value::Number(n)) => n.as_u64().ok_or_else(|| FfiError::invalid(format!("invalid {k}"))),
+                    Some(Value::String(s)) => s.trim().parse::<u64>().map_err(|_| FfiError::invalid(format!("invalid {k}"))),
+                    _ => Err(FfiError::invalid(format!("missing {k}"))),
+                }
+            };
+            let req_str = |obj: &serde_json::Map<String, Value>, k: &str| -> FfiResult<String> {
+                obj.get(k).and_then(Value::as_str).map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FfiError::invalid(format!("missing {k}")))
+            };
+            let chain_id = parse_u64(domain, "chainId")?;
+            let verifying = req_str(domain, "verifyingContract")?;
+            let domain_name = req_str(domain, "name")?;
+            let signature = match p.policy.as_str() {
+                "base_usdc_eip3009" => {
+                    let domain_ver = req_str(domain, "version")?;
+                    if primary_type != "TransferWithAuthorization"
+                        || chain_id != SURPLUS_BASE_CHAIN_ID
+                        || !verifying.eq_ignore_ascii_case(SURPLUS_BASE_USDC)
+                        || domain_name != SURPLUS_USDC_TOKEN_NAME
+                        || domain_ver != SURPLUS_USDC_TOKEN_VERSION
+                    {
+                        return Err(FfiError::invalid("typed data is not a Base USDC EIP-3009 TransferWithAuthorization"));
+                    }
+                    let transfer = SurplusEip3009Transfer {
+                        from: req_str(msg, "from")?,
+                        to: req_str(msg, "to")?,
+                        value_micro_usd: parse_u64(msg, "value")?,
+                        valid_after: parse_u64(msg, "validAfter")?,
+                        valid_before: parse_u64(msg, "validBefore")?,
+                        nonce_hex: req_str(msg, "nonce")?,
+                    };
+                    sign_eip3009_exact(&key_hex, &transfer, &domain_name, &domain_ver)
+                        .map_err(|e| FfiError::failed("evm_signer_error", e))?
+                }
+                "base_permit2_upto" => {
+                    if primary_type != "PermitWitnessTransferFrom"
+                        || chain_id != SURPLUS_BASE_CHAIN_ID
+                        || !verifying.eq_ignore_ascii_case(SURPLUS_PERMIT2_CONTRACT)
+                        || domain_name != "Permit2"
+                    {
+                        return Err(FfiError::invalid("typed data is not a Base Permit2 PermitWitnessTransferFrom"));
+                    }
+                    let permitted = msg.get("permitted").and_then(Value::as_object)
+                        .ok_or_else(|| FfiError::invalid("missing permitted object"))?;
+                    let witness = msg.get("witness").and_then(Value::as_object)
+                        .ok_or_else(|| FfiError::invalid("missing witness object"))?;
+                    let transfer = SurplusPermit2Transfer {
+                        from: signer.address().to_string(),
+                        token: req_str(permitted, "token")?,
+                        amount_micro_usd: parse_u64(permitted, "amount")?,
+                        spender: req_str(msg, "spender")?,
+                        nonce_decimal: req_str(msg, "nonce")?,
+                        deadline: parse_u64(msg, "deadline")?,
+                        to: req_str(witness, "to")?,
+                        facilitator: req_str(witness, "facilitator")?,
+                        valid_after: parse_u64(witness, "validAfter")?,
+                    };
+                    sign_permit2_upto(&key_hex, &transfer)
+                        .map_err(|e| FfiError::failed("evm_signer_error", e))?
+                }
+                _ => return Err(FfiError::invalid("unsupported EIP-712 signing policy")),
+            };
+            Ok(json!({ "address": signer.address(), "signature": signature }))
         }
 
         // ---- Cross-Rail Bridge ----

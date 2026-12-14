@@ -128,7 +128,7 @@ else
 	app="app/build/Cloak.app"
 fi
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/PlugIns" "$app/Contents/Resources/guest" \
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/PlugIns" "$app/Contents/XPCServices" "$app/Contents/Resources/guest" \
 	"$app/Contents/Resources/tor" "$app/Contents/Resources/near" "$app/Contents/Resources/sender" "$app/Contents/Resources/worker"
 cp "$bin/RegentsCloak" "$bin/cloak" "$app/Contents/MacOS/"
 strip -x "$app/Contents/MacOS/RegentsCloak" "$app/Contents/MacOS/cloak"
@@ -239,6 +239,18 @@ if [ -z "$dev" ] && [ -f "$bin/CloakWidgets" ]; then
 	strip -x "$appex/Contents/MacOS/CloakWidgets"
 	sed -e "s/RELEASE/$release/" -e "s/BUILD/$version/" app/CloakWidgets.Info.plist > "$appex/Contents/Info.plist"
 fi
+
+# Embed isolated EVM Signer XPC service (CloakEVMSigner.xpc) in both production and dev builds.
+# Its bundle ID is strictly parameterized from the enclosing app's bundle ID so concurrent
+# Cloak Dev A..Z builds never collide with each other or production Cloak.app.
+host_bundle_id="${dev_bundle_id:-sh.regents.cloak}"
+evm_xpc_bundle_id="${host_bundle_id}.evm-signer"
+evm_xpc="$app/Contents/XPCServices/CloakEVMSigner.xpc"
+mkdir -p "$evm_xpc/Contents/MacOS"
+cp "$bin/CloakEVMSignerXPC" "$evm_xpc/Contents/MacOS/CloakEVMSignerXPC"
+strip -x "$evm_xpc/Contents/MacOS/CloakEVMSignerXPC"
+sed -e "s/BUNDLE_ID/$evm_xpc_bundle_id/" -e "s/RELEASE/$release/" -e "s/BUILD/$version/" \
+	app/CloakEVMSigner.Info.plist > "$evm_xpc/Contents/Info.plist"
 
 # Extract App Intents metadata for Spotlight Actions, Shortcuts, Control Center & Widgets.
 ai_tool="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor"
@@ -535,6 +547,14 @@ sign "$sparkle"
 if [ -d "$app/Contents/PlugIns/CloakWidgets.appex" ]; then
 	sign --entitlements app/CloakWidgets.entitlements "$app/Contents/PlugIns/CloakWidgets.appex"
 fi
+evm_xpc_profile="${CLOAK_EVM_SIGNER_PROVISION_PROFILE:-app/CloakEVMSigner.provisionprofile}"
+if [ -z "$dev" ] && [ -f "$evm_xpc_profile" ]; then
+	cp "$evm_xpc_profile" "$evm_xpc/Contents/embedded.provisionprofile"
+	sign --identifier "$evm_xpc_bundle_id" --entitlements app/CloakEVMSigner.profiled.entitlements "$evm_xpc"
+else
+	sign --identifier "$evm_xpc_bundle_id" --entitlements app/CloakEVMSigner.entitlements "$evm_xpc"
+fi
+codesign --verify --deep --strict "$evm_xpc"
 sign "$app/Contents/MacOS/cloak"
 # Embed the Developer ID provisioning profile in production builds when present
 # so macOS authorizes the Data Protection Keychain with zero password prompts.
