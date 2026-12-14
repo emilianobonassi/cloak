@@ -68,9 +68,11 @@ pub mod opengradient;
 pub mod orbio;
 pub mod pearl;
 pub mod permissions;
+pub mod pin_updates;
 pub mod prime;
 pub mod privacy_guardrails;
 pub mod privacy_shield;
+pub mod privacy_watcher;
 pub mod private_inbox;
 pub mod projects;
 pub mod provider_catalog;
@@ -79,6 +81,7 @@ pub mod rag;
 pub mod regents_account;
 pub mod regents_work;
 pub mod remote_mcp;
+pub mod route_eligibility;
 pub mod library_archive;
 pub mod science;
 pub mod scrub_engine;
@@ -402,6 +405,17 @@ pub use privacy_guardrails::{
 pub use privacy_shield::{
     NeuralPIIFailurePolicy, PrivacyShield, PrivacyShieldError, PrivacyShieldPolicy, RedactionMap,
     RequestProtection, SecretFinding, StreamingUnscrubber,
+};
+pub use pin_updates::{
+    AcceptedMeasurementLogEntry, MeasurementEntry, PinBundleMetadata, PinUpdateError,
+    PinUpdateState, validate_and_apply_pin_update,
+};
+pub use privacy_watcher::{
+    PrivacyEvidenceSnapshot, PrivacyWatchOutcome, evaluate_privacy_snapshot,
+};
+pub use route_eligibility::{
+    AttestationScope, PlaintextBoundary, RetentionBasis, RetryPhase, RouteCandidate,
+    RouteEligibilityDecision, RouteRequirements, evaluate_route_eligibility, select_failover_route,
 };
 pub use projects::{
     PROJECT_LOCAL_NOTES_LIMIT, ProjectProfile, ProjectRoutePreference, effective_door_model,

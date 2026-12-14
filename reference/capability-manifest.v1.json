@@ -141,7 +141,7 @@
       "verificationEvidence": [
         "reference/provider-catalog.v1.json"
       ],
-      "statusTier": "documented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Filters eligible routes by explicit privacy/encryption/attestation/retention properties before optimizing latency/cost; prevents silent E2EE-to-gateway downgrade (e.g. NEAR -> Phala) and separates pre-accept vs post-accept retries."
     },
     {
@@ -171,7 +171,7 @@
       "verificationEvidence": [
         "core/crates/cloak-core/src/pin_updates.rs#tests"
       ],
-      "statusTier": "documented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Version rollback protection, metadata expiry/freshness, root rotation, min verifier version, and append-only accepted measurement log."
     },
     {
