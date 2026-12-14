@@ -11,6 +11,9 @@ struct BioMoleculeAirlockView: View {
     let openNotebook: @MainActor (String) -> Void
     @State private var isDropTargeted = false
     @State private var showInlineComposer = false
+    @State private var showRoleComposer = false
+    @State private var roleMemberID = ""
+    @State private var roleTarget = "contributor"
     @State private var labFilesLimit = 25
 
     private var labs: [MoleculeLabDTO] { activeSnap?.labs ?? [] }
@@ -123,7 +126,9 @@ struct BioMoleculeAirlockView: View {
             Text(verbatim: "Frozen SHA-256: \(staged.frozenSha256.prefix(24))…")
                 .font(.caption2.monospaced()).foregroundStyle(.secondary).help(staged.frozenSha256)
 
-            let allFindings = (scan?.findings ?? []) + (scan?.privateTermHits.map { "Private term matched: \($0)" } ?? [])
+            let allFindings = (scan?.findings ?? [])
+                + (scan?.privateTermHits.map { "Private term matched: \($0)" } ?? [])
+                + (scan?.corpusOverlapHits.map { "Private corpus overlap: \($0)" } ?? [])
             if !allFindings.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(allFindings.prefix(8).enumerated()), id: \.offset) { _, finding in
@@ -204,16 +209,46 @@ struct BioMoleculeAirlockView: View {
                         Image(systemName: "key.horizontal").font(.caption).foregroundStyle(.orange)
                         ScienceUI.wrappedNote("Key access map: Private files are encrypted locally with Contributors + Owner + Molecule key service (NOT zero-knowledge). Unknown visibility defaults to Local Confidential.", color: .orange)
                     }
-                    Button("Analyze Room in marimo") {
-                        Task {
-                            await store.analyzeInNotebook(
-                                title: "Lab Analysis: \(ScienceUI.nonEmpty(lab.name, lab.labId))",
-                                summary: lab.summary,
-                                citations: activeLabFiles.prefix(25).map { "\($0.path) (sha256:\($0.contentSha256.prefix(12)))" },
-                                onOpenNotebook: openNotebook
-                            )
+                    TMFlowLayout(spacing: 6) {
+                        Button("Analyze Room in marimo") {
+                            Task {
+                                await store.analyzeInNotebook(
+                                    title: "Lab Analysis: \(ScienceUI.nonEmpty(lab.name, lab.labId))",
+                                    summary: lab.summary,
+                                    citations: activeLabFiles.prefix(25).map { "\($0.path) (sha256:\($0.contentSha256.prefix(12)))" },
+                                    onOpenNotebook: openNotebook
+                                )
+                            }
+                        }.buttonStyle(.cloakPush).controlSize(.small)
+                        Button(showRoleComposer ? "Hide Role Proposal" : "Propose Role…") {
+                            showRoleComposer.toggle()
+                        }.buttonStyle(.cloakPush).controlSize(.small)
+                    }
+                    if showRoleComposer {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                TextField("Member handle or 0x address", text: $roleMemberID)
+                                    .textFieldStyle(.roundedBorder).font(.caption)
+                                Picker("Role", selection: $roleTarget) {
+                                    Text("Contributor").tag("contributor")
+                                    Text("Viewer").tag("viewer")
+                                    Text("Agent Contributor").tag("agentContributor")
+                                }.labelsHidden().controlSize(.small).fixedSize()
+                                Button("Queue") {
+                                    let member = roleMemberID
+                                    let role = roleTarget
+                                    roleMemberID = ""
+                                    Task { await store.proposeRoleChange(memberID: member, role: role) }
+                                }
+                                .buttonStyle(.cloakProminent).controlSize(.small)
+                                .disabled(roleMemberID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                            }
+                            Text("Owner role changes are blocked in automation and require direct human action.")
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
-                    }.buttonStyle(.cloakPush).controlSize(.small)
+                        .padding(8)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,7 +313,7 @@ struct BioMoleculeAirlockView: View {
             } else {
                 nil
             }
-            guard let url else { return }
+            guard let url, url.isFileURL else { return }
             Task { @MainActor in await store.stageLabFile(at: url) }
         }
         return true

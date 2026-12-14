@@ -1743,8 +1743,17 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
             val(c.propose_upload(req("labId")?, req("stageId")?, opt("visibility").unwrap_or("localConfidential")).map_err(err)?)
         }
+        "molecule.propose_role_change" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.propose_role_change(req("labId")?, req("memberId")?, req("role")?).map_err(err)?)
+        }
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
         "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
+        "science.approve_op" => {
+            let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
+            let human_confirmed = params.get("humanConfirmed").and_then(Value::as_bool).unwrap_or(false);
+            val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.approve_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
+        }
         "science.cancel_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
             val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.cancel_op(op_id, None).map_err(err)?)
@@ -1779,7 +1788,24 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             let cites = params.get("citations").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             val(svc()?.create_bio_analysis(req("title")?, opt("contextSummary").unwrap_or("Bio/Molecule synthesis."), cites).map_err(err)?)
         }
-        "notebooks.create_bioemu2_analysis" => val(svc()?.create_bioemu2_analysis(opt("title")).map_err(err)?),
+        "notebooks.create_bioemu2_analysis" => {
+            let mut s = svc()?;
+            let pdb_opt = opt("pdbPath").map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+            if let Some(ref pdb) = pdb_opt {
+                cloak_core::reject_any_symlink_in_path(pdb).map_err(err)?;
+                if cloak_core::taskmarket::is_safe_mcp_staging_path(&dir, pdb).is_none() {
+                    return Err(FfiError::new("unsafe_path", format!("sensitive path refused: {}", pdb.display())));
+                }
+            }
+            let doc = s.create_bioemu2_analysis(opt("title")).map_err(err)?;
+            if let Some(ref pdb) = pdb_opt {
+                let label = opt("pdbLabel").unwrap_or("BioEmu2 PDB");
+                s.attach_file(&doc.document_id, pdb, label, true, false, false).map_err(err)?;
+                val(s.get(&doc.document_id).map_err(err)?.clone())
+            } else {
+                val(doc)
+            }
+        }
         "notebooks.import_ipynb" => val(svc()?.import_ipynb(req("title")?, req("ipynbJson")?.as_bytes()).map_err(err)?),
         "notebooks.set_trust_and_runtime" => {
             let trust = params.get("trustState").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();

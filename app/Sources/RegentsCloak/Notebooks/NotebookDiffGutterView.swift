@@ -1,49 +1,6 @@
+import CloakChat
 import CloakControl
 import SwiftUI
-
-struct UnifiedDiffLine: Identifiable, Sendable {
-    enum Kind: Sendable { case context, added, removed }
-    let id: Int
-    let kind: Kind
-    let text: String
-}
-
-enum NotebookLineDiff {
-    static func compute(old: String, new: String, maxLines: Int = 60) -> [UnifiedDiffLine] {
-        let oldLines = old.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let newLines = new.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var prefix = 0
-        while prefix < oldLines.count && prefix < newLines.count && oldLines[prefix] == newLines[prefix] {
-            prefix += 1
-        }
-        var suffix = 0
-        while suffix < (oldLines.count - prefix) && suffix < (newLines.count - prefix)
-                && oldLines[oldLines.count - 1 - suffix] == newLines[newLines.count - 1 - suffix] {
-            suffix += 1
-        }
-        var out: [UnifiedDiffLine] = []
-        var nextID = 0
-        let ctxStart = max(0, prefix - 2)
-        for i in ctxStart..<prefix {
-            out.append(UnifiedDiffLine(id: nextID, kind: .context, text: oldLines[i]))
-            nextID += 1
-        }
-        for i in prefix..<(oldLines.count - suffix) {
-            out.append(UnifiedDiffLine(id: nextID, kind: .removed, text: oldLines[i]))
-            nextID += 1
-        }
-        for i in prefix..<(newLines.count - suffix) {
-            out.append(UnifiedDiffLine(id: nextID, kind: .added, text: newLines[i]))
-            nextID += 1
-        }
-        let tailEnd = min(newLines.count, newLines.count - suffix + 2)
-        for i in (newLines.count - suffix)..<tailEnd {
-            out.append(UnifiedDiffLine(id: nextID, kind: .context, text: newLines[i]))
-            nextID += 1
-        }
-        return Array(out.prefix(maxLines))
-    }
-}
 
 /// Upgrade #5: Cursor-style Inline Agent Diff Gutter inside marimo Notebooks.
 struct NotebookCellDiffCard: View {
@@ -56,7 +13,7 @@ struct NotebookCellDiffCard: View {
     let onDismiss: () -> Void
 
     private var diffLines: [UnifiedDiffLine] {
-        NotebookLineDiff.compute(old: existingCode, new: proposal.proposedCode)
+        UnifiedLineDiff.compute(old: existingCode, new: proposal.proposedCode)
     }
 
     var body: some View {
@@ -82,13 +39,13 @@ struct NotebookCellDiffCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(diffLines) { line in
                     HStack(spacing: 6) {
-                        Text(verbatim: line.kind == .added ? "+" : (line.kind == .removed ? "−" : " "))
+                        Text(verbatim: line.kind == .added ? "+" : (line.kind == .removed ? "−" : (line.kind == .truncated ? "…" : " ")))
                             .font(.system(.caption2, design: .monospaced).weight(.semibold))
                             .foregroundStyle(line.kind == .added ? .green : (line.kind == .removed ? .red : .secondary))
                             .frame(width: 12, alignment: .center)
                         Text(verbatim: line.text)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.primary)
+                            .font(line.kind == .truncated ? .caption2.italic() : .system(.caption2, design: .monospaced))
+                            .foregroundStyle(line.kind == .truncated ? .secondary : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 2)

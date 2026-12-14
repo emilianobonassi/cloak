@@ -115,6 +115,7 @@ struct NotebookDocumentDTO: Codable, Sendable, Identifiable {
     var id: String { documentId }
     let documentId: String
     let title: String
+    let sourcePath: String?
     let sourceSha256: String
     let trustState: String
     let runtimeKind: String
@@ -134,6 +135,7 @@ struct NotebookDocumentDTO: Codable, Sendable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         documentId = try c.decode(String.self, forKey: .documentId)
         title = try c.decode(String.self, forKey: .title)
+        sourcePath = try? c.decode(String.self, forKey: .sourcePath)
         sourceSha256 = try c.decode(String.self, forKey: .sourceSha256)
         trustState = try c.decode(String.self, forKey: .trustState)
         runtimeKind = try c.decode(String.self, forKey: .runtimeKind)

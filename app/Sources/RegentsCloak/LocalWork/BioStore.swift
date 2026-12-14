@@ -55,6 +55,7 @@ final class BioStore {
     let supervisor: Supervisor
     private var syncGeneration: UInt64 = 0
     private var envCheckGeneration: UInt64 = 0
+    private var stageGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
@@ -113,7 +114,13 @@ final class BioStore {
         let packDir = URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook")
         let pyOK = has([packDir.appendingPathComponent("bin/python3").path, "/opt/homebrew/bin/python3", "/usr/bin/python3"])
         let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", homeDir + "/.local/bin/uv"])
-        let marimoOK = has([packDir.appendingPathComponent("bin/marimo").path, "/opt/homebrew/bin/marimo", "/usr/local/bin/marimo"])
+        let marimoOK = has([
+            packDir.appendingPathComponent("bin/marimo").path,
+            homeDir + "/.local/bin/marimo",
+            homeDir + "/.local/share/uv/tools/marimo/bin/marimo",
+            "/opt/homebrew/bin/marimo",
+            "/usr/local/bin/marimo",
+        ])
         let packOK = fm.isExecutableFile(atPath: packDir.appendingPathComponent("bin/marimo").path)
         let siteCandidates = [
             packDir.appendingPathComponent("lib/python3.12/site-packages"),
@@ -179,6 +186,10 @@ final class BioStore {
     }
 
     func selectLab(_ labID: String) async {
+        if selectedLabID != labID {
+            stageGeneration &+= 1
+            stagedPayload = nil
+        }
         selectedLabID = labID
         await syncAndLoad()
     }
@@ -215,6 +226,9 @@ final class BioStore {
     }
 
     func stageLabFile(at url: URL) async {
+        stageGeneration &+= 1
+        let gen = stageGeneration
+        let targetLab = selectedLabID
         let ext = url.pathExtension.lowercased()
         let mime = switch ext {
         case "md": "text/markdown"
@@ -226,35 +240,38 @@ final class BioStore {
         default: "application/octet-stream"
         }
         var args: [String: Any] = [
-            "dataDir": dataDir, "labId": selectedLabID,
+            "dataDir": dataDir, "labId": targetLab,
             "fileName": url.lastPathComponent, "mimeType": mime, "sourcePath": url.path,
         ]
         let terms = parsedPrivateTerms()
         if !terms.isEmpty { args["privateTerms"] = terms }
         if let staged: StagedSciencePayloadDTO = await tracked({
             try await ScienceFFI.call("molecule.stage_upload", args)
-        }) {
+        }), gen == stageGeneration, selectedLabID == targetLab {
             stagedPayload = staged
             let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
             noticeText = staged.readyForReview
                 ? "X-Ray passed: \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(12))…) frozen for review."
-                : "X-Ray blocked \(staged.fileName): secrets or private terms detected."
+                : "X-Ray blocked \(staged.fileName): secrets, corpus overlap, or private terms detected."
         }
     }
 
     func stageInlineDraft() async {
         let text = inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        stageGeneration &+= 1
+        let gen = stageGeneration
+        let targetLab = selectedLabID
         let name = ScienceUI.nonEmpty(inlineDraftName, "assay-note.md")
         var args: [String: Any] = [
-            "dataDir": dataDir, "labId": selectedLabID,
+            "dataDir": dataDir, "labId": targetLab,
             "fileName": name, "mimeType": "text/markdown", "inlineContent": text,
         ]
         let terms = parsedPrivateTerms()
         if !terms.isEmpty { args["privateTerms"] = terms }
         if let staged: StagedSciencePayloadDTO = await tracked({
             try await ScienceFFI.call("molecule.stage_upload", args)
-        }) {
+        }), gen == stageGeneration, selectedLabID == targetLab {
             stagedPayload = staged
             noticeText = staged.readyForReview
                 ? "X-Ray passed for draft \(staged.fileName) — ready to queue for lab approval."
@@ -276,6 +293,34 @@ final class BioStore {
         }
     }
 
+    func proposeRoleChange(memberID: String, role: String) async {
+        let trimmed = memberID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let args: [String: Any] = [
+            "dataDir": dataDir, "labId": selectedLabID,
+            "memberId": trimmed, "role": role,
+        ]
+        if let op: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("molecule.propose_role_change", args)
+        }) {
+            noticeText = "Queued role proposal '\(op.summary)' (Owner role remains human-only)."
+            await syncAndLoad()
+        }
+    }
+
+    func approveOperation(_ op: ScienceOperationDTO) async {
+        let args: [String: Any] = [
+            "dataDir": dataDir, "opId": op.opId,
+            "expectedPayloadSha256": op.payloadSha256, "humanConfirmed": true,
+        ]
+        if let updated: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("science.approve_op", args)
+        }) {
+            noticeText = "Human-approved '\(updated.summary)' (sha256 \(updated.payloadSha256.prefix(12))… verified)."
+            await syncAndLoad()
+        }
+    }
+
     func cancelOperation(opID: String) async {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("science.cancel_op", ["dataDir": dataDir, "opId": opID])
@@ -293,11 +338,20 @@ final class BioStore {
         }
     }
 
-    func openBioEmu2Notebook(onOpenNotebook: @MainActor (String) -> Void) async {
+    func openBioEmu2Notebook(pdbURL: URL? = nil, summary: String? = nil, onOpenNotebook: @MainActor (String) -> Void) async {
         struct Created: Decodable, Sendable { let documentId: String }
+        var args: [String: Any] = ["dataDir": dataDir]
+        if let pdbURL {
+            args["title"] = "BioEmu2-MLX: \(pdbURL.lastPathComponent)"
+            args["pdbPath"] = pdbURL.path
+            args["pdbLabel"] = summary ?? pdbURL.lastPathComponent
+        }
         if let created: Created = await tracked({
-            try await ScienceFFI.call("notebooks.create_bioemu2_analysis", ["dataDir": dataDir])
+            try await ScienceFFI.call("notebooks.create_bioemu2_analysis", args)
         }) {
+            if let pdbURL {
+                noticeText = "Opened BioEmu2-MLX notebook with read-only grant to \(pdbURL.lastPathComponent)."
+            }
             onOpenNotebook(created.documentId)
         }
     }

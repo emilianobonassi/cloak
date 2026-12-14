@@ -10,7 +10,7 @@ use cloak_core::{
     RIGHTS_INTERPRETATION_NOT_COMPUTED, RemoteMcpLeaseOptions, ScienceController, ScienceError,
     ScienceIdentityKind, ScienceMcpContext, ScienceNetworkGate, ScienceOpJournal, ScienceOpKind,
     ScienceOpPhase, ScienceOperation, ScienceOutcomeTrack, SciencePaymentBinding,
-    SciencePrivacyProfile, SecurityProfile, UnverifiedProtocolEnvelope,
+    SciencePrivacyProfile, SecurityProfile, UnverifiedProtocolEnvelope, baseline_molecule_labs,
     build_research_disclosure_preview, create_remote_mcp_lease,
     dispatch_science_mcp_tool_with_context, science_eip55_checksum,
     science_mcp_tool_definitions, validate_scientific_safety_request,
@@ -256,4 +256,69 @@ fn state_machine_sm1_sm2_sm3_cancel_idempotency_and_prepared_reconcile_guard() {
     assert_eq!(journal.list().len(), 1);
     assert!(matches!(journal.reconcile_op(saved1.op_id, Some(true), None, false, None), Err(ScienceError::ApprovalRequired(_))));
     assert_eq!(journal.cancel_op(saved1.op_id, None).unwrap().phase, ScienceOpPhase::Cancelled);
+}
+
+#[test]
+fn molecule_lab_binding_private_terms_mcp_and_human_op_approval() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+    let labs = baseline_molecule_labs();
+    assert!(labs.len() >= 2);
+    let lab_a = &labs[0].lab_id;
+    let lab_b = &labs[1].lab_id;
+
+    let staged = ctrl
+        .stage_upload(lab_a, "report.md", "text/markdown", None, Some(b"Clean literature synthesis"), false, &[])
+        .unwrap();
+    assert_eq!(staged.lab_id.as_deref(), Some(lab_a.as_str()));
+    assert!(staged.ready_for_review);
+
+    // Cross-lab proposal must fail closed.
+    assert!(matches!(
+        ctrl.propose_upload(lab_b, &staged.stage_id, "localConfidential"),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // Same-lab proposal succeeds and human-only approval binds exact payload SHA-256.
+    let op = ctrl.propose_upload(lab_a, &staged.stage_id, "localConfidential").unwrap();
+    let mut journal = ScienceOpJournal::open(dir.path()).unwrap();
+    assert!(matches!(
+        journal.approve_op(op.op_id, &op.payload_sha256, true, true),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    assert!(matches!(
+        journal.approve_op(op.op_id, "deadbeef", true, false),
+        Err(ScienceError::ApprovalRequired(ref msg)) if msg.contains("hash changed")
+    ));
+    let approved = journal.approve_op(op.op_id, &op.payload_sha256, true, false).unwrap();
+    assert_eq!(approved.phase, ScienceOpPhase::Approved);
+
+    // MCP cloak_mol_stage_upload enforces optional privateTerms tripwire while preserving 12-tool count.
+    assert_eq!(science_mcp_tool_definitions().len(), 12);
+    let ctx = ScienceMcpContext { caller_label: Some("claude-code".into()), is_remote: false, ..Default::default() };
+    let res = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_stage_upload", &json!({
+        "labId": lab_a,
+        "fileName": "draft.md",
+        "inlineContent": "Preliminary biomarker notes for TARGET-901",
+        "privateTerms": ["TARGET-901"]
+    }), &ctx).unwrap();
+    assert_eq!(res["staged"]["readyForReview"], json!(false));
+
+    // Non-regular file (directory) rejected safely via bounded regular-file staging.
+    assert!(matches!(
+        ctrl.stage_upload(lab_a, "dir", "text/plain", Some(dir.path()), None, false, &[]),
+        Err(ScienceError::UnsafePath(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let fifo_path = dir.path().join("hang.fifo");
+        let c_path = CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            ctrl.stage_upload(lab_a, "hang.fifo", "text/plain", Some(&fifo_path), None, false, &[]),
+            Err(ScienceError::UnsafePath(_))
+        ));
+    }
 }

@@ -139,8 +139,8 @@ struct BioWorkspaceView: View {
         @Bindable var store = store
         let isLocalOnly = activeSnap?.networkGate.allowed != true
         BioHardwareGaugeStrip(store: store, openNotebook: openNotebook, onExternalURL: onExternalURL)
-        BioConformationStudioView(isLocalOnly: isLocalOnly) {
-            Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
+        BioConformationStudioView(isLocalOnly: isLocalOnly) { pdbURL, summary in
+            Task { await store.openBioEmu2Notebook(pdbURL: pdbURL, summary: summary, onOpenNotebook: openNotebook) }
         }
         openLabsIndexSection
         transportControlsCard
@@ -231,9 +231,18 @@ struct BioWorkspaceView: View {
                                 Text(verbatim: "sha256 \(op.payloadSha256.prefix(16))… · \(op.exactEffect)").font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if op.phase == "prepared" || op.phase == "approved" {
-                                Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
-                                    .buttonStyle(.cloakPush).controlSize(.mini)
+                            HStack(spacing: 6) {
+                                if op.phase == "prepared" {
+                                    Button("Approve") { Task { await store.approveOperation(op) } }
+                                        .buttonStyle(.cloakProminent).controlSize(.mini)
+                                        .disabled(store.isBusy)
+                                        .help("Human-only approval binding payload sha256:\(op.payloadSha256.prefix(12))…")
+                                }
+                                if op.phase == "prepared" || op.phase == "approved" {
+                                    Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
+                                        .buttonStyle(.cloakPush).controlSize(.mini)
+                                        .disabled(store.isBusy)
+                                }
                             }
                         }
                         .padding(8)

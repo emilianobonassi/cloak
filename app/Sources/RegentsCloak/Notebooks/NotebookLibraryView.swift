@@ -313,6 +313,12 @@ struct NotebookLibraryView: View {
                         LabeledContent("Python", value: doc.provenance.pythonVersion)
                         LabeledContent("Source SHA-256") { Text(verbatim: String(doc.sourceSha256.prefix(16)) + "…").font(.caption.monospaced()).help(doc.sourceSha256) }
                         LabeledContent("Executions", value: doc.executionHistory.count.formatted()).monospacedDigit()
+                        Button("X-Ray Stage .py for Molecule") {
+                            Task { await store.stageNotebookToMoleculeAirlock(doc: doc) }
+                        }
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                        .disabled(store.isBusy)
+                        .help("Scan durable .py for secrets/PII and freeze SHA-256 in the local Molecule IP X-Ray Airlock.")
                     }
                 case .agent:
                     Section("Least-Privilege Agent Policy") {
