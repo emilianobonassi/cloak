@@ -241,8 +241,8 @@ final class NearTraces {
         return candidates.first(where: { FileManager.default.fileExists(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
 
-    func openGatewayAppOrWebsite() {
+    func openGatewayAppOrWebsite(onExternalURL: (URL) -> Void) {
         if let appURL = installedGatewayAppURL { NSWorkspace.shared.openApplication(at: appURL, configuration: .init()) }
-        else { NSWorkspace.shared.open(Self.gatewayWebsiteURL) }
+        else { onExternalURL(Self.gatewayWebsiteURL) }
     }
 }
