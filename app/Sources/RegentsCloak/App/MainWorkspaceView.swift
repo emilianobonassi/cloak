@@ -10,7 +10,7 @@ import Observation
 import SwiftUI
 
 enum ConnectedAppsTab: String, CaseIterable, Identifiable {
-    case apps = "Apps & Rules", activity = "Live Activity", permissions = "Permissions"
+    case apps = "Apps & Rules", agentHome = "Agent Home", activity = "Live Activity", permissions = "Permissions"
     var id: Self { self }
 }
 
@@ -129,6 +129,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
 final class MainWindowSelection {
     var nav: CloakNavigationState
     var connectedAppsTab: ConnectedAppsTab = .apps { didSet { if connectedAppsTab != oldValue { Speed.untilDrawn("connected apps tab") } } }
+    var selectedAgentHomeProposalID: String?
     var localWorkTab: LocalWorkTab = .overview {
         didSet {
             if localWorkTab != oldValue { Speed.untilDrawn("local work tab") }
@@ -482,6 +483,9 @@ struct ConnectedAppsWorkspaceView: View {
         case .apps:
             AgentsView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showDoorSettings, showFunds: showFunds, pendingInspectRequestID: $settingsSelection.pendingInspectRequestID, selection: selection)
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .agentHome:
+            AgentHomeView(door: door, supervisor: supervisor, settings: settings, selection: selection)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .activity: ActivityDashboardView(door: door, settings: settings, openPermissions: { selection.connectedAppsTab = .permissions }, openConnectedApps: { selection.connectedAppsTab = .apps })
         case .permissions: PermissionsView(door: door, settings: settings, openConnectedApps: { selection.connectedAppsTab = .apps })
         }

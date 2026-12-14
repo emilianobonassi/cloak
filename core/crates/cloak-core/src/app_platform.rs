@@ -718,6 +718,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "agent_home",
+        display_name: "Agent Home",
+        sphere: "connectedApps",
+        tab_id: "agentHome",
+        posture_support: "localFirst",
+        prefixes: &["cloak_pack_"],
+        read_tools: &["cloak_pack_get", "cloak_pack_list_handoffs"],
+        propose_tools: &["cloak_pack_rehearse_handoff"],
+        corpus_tools: &[],
+        remote_safe: true,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -1053,6 +1067,18 @@ pub fn dispatch_domain_mcp_tool_sync(
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
+        "agent_home" => {
+            let actx = crate::agent_home::AgentHomeMcpContext {
+                principal_id: None,
+                caller_label: ctx.caller_label.clone().unwrap_or_else(|| "Connected Agent".into()),
+                harness_id: None,
+                is_remote: ctx.is_remote,
+                security_profile: ctx.security_profile,
+                offline_session_enforced: ctx.offline_session_enforced,
+            };
+            crate::agent_home::dispatch_agent_home_mcp_tool(data_dir, name, args, &actx)
+                .map_err(|e| (e.http_status(), e.code(), e.to_string()))
+        }
         other => Err((
             400,
             "async_domain_required",
@@ -1347,7 +1373,62 @@ pub fn collect_pending_proposals(
         }
     }
 
-    // 6. Optional forward-compatible Personal Agent Home proposals & Yukon pending receipt drift
+    // 6. Personal Agent Home proposals (`agent-home/packs.json` -> `proposals[]`, plus legacy `proposals.json`)
+    //    and Yukon pending receipt drift.
+    let mut seen_ah_ids: BTreeSet<String> = BTreeSet::new();
+    let persisted_ah_epoch = crate::agent_home::PolicyEpochStore::open(data_dir)
+        .current(now)
+        .ok()
+        .flatten()
+        .map(|s| s.policy_epoch)
+        .unwrap_or(0);
+    let effective_ah_epoch = policy_epoch.max(persisted_ah_epoch);
+
+    let ah_packs_path = data_dir.join("agent-home").join("packs.json");
+    if let Ok(Some(val)) = read_bounded_json::<Value>(&ah_packs_path, DEFAULT_JOURNAL_MAX_BYTES)
+        && let Some(props) = val.get("proposals").and_then(Value::as_array)
+    {
+        for p in props {
+            let st_raw = p.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(st_raw, "pending" | "stale") {
+                continue;
+            }
+            let id = p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").to_string();
+            if !seen_ah_ids.insert(id.clone()) {
+                continue;
+            }
+            let expired = p
+                .get("expiresAt")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|exp| exp.with_timezone(&Utc) <= now);
+            let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
+            let drifted = effective_ah_epoch > 0 && prop_epoch.is_some_and(|e| e != effective_ah_epoch);
+            let (status, stale_reason) = if expired {
+                (PendingProposalStatus::Stale, Some("Proposal expired — ask the agent to rehearse a fresh handoff.".into()))
+            } else if st_raw == "stale" || drifted {
+                (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(PendingProposalItem {
+                id: id.clone(),
+                domain_id: "agent_home".into(),
+                domain_title: "Agent Home".into(),
+                sphere: "connectedApps".into(),
+                tab_id: "agentHome".into(),
+                target_id: Some(id),
+                title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Project Handoff Proposal").into(),
+                exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Save verified handoff file (0600, non-overwriting).").into(),
+                proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),
+                status,
+                created_at: p.get("createdAt").or_else(|| p.get("expiresAt")).and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64),
+                stale_reason,
+            });
+        }
+    }
+
     let ah_path = data_dir.join("agent-home").join("proposals.json");
     if let Ok(Some(Value::Array(props))) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for p in props {
@@ -1355,16 +1436,20 @@ pub fn collect_pending_proposals(
             if !matches!(st_raw, "pending" | "stale") {
                 continue;
             }
+            let id = p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").to_string();
+            if !seen_ah_ids.insert(id.clone()) {
+                continue;
+            }
             let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
-            let drifted = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
+            let drifted = effective_ah_epoch > 0 && prop_epoch.is_some_and(|e| e != effective_ah_epoch);
             let status = if st_raw == "stale" || drifted { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending };
             items.push(PendingProposalItem {
-                id: p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").into(),
+                id: id.clone(),
                 domain_id: p.get("domain").and_then(Value::as_str).unwrap_or("agent_home").into(),
                 domain_title: "Agent Home".into(),
                 sphere: "connectedApps".into(),
-                tab_id: "permissions".into(),
-                target_id: None,
+                tab_id: "agentHome".into(),
+                target_id: Some(id),
                 title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Agent Proposal").into(),
                 exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Review proposed agent action.").into(),
                 proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),

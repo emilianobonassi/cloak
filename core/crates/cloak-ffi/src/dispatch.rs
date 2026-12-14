@@ -1907,6 +1907,21 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
         "agent_home.pack_list" => val(packs()?.list_packs().map_err(err)?),
         "agent_home.pack_upsert" => val(packs()?.upsert_pack(ffi_params!(params; pack: cloak_core::ProjectContextPack).pack, now).map_err(err)?),
         "agent_home.pack_get" => val(packs()?.get_pack(ffi_params!(params; project_id: Uuid).project_id).map_err(err)?),
+        "agent_home.pack_delete" => val(json!({ "deleted": packs()?.delete_pack(ffi_params!(params; project_id: Uuid).project_id).map_err(err)? })),
+        "agent_home.proposal_list" => val(packs()?.list_proposals().map_err(err)?),
+        "agent_home.proposal_draft" => val(packs()?.inspect_staged_handoff(ffi_params!(params; proposal_id: Uuid).proposal_id).map_err(err)?),
+        "agent_home.proposal_approve_handoff" => {
+            let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
+            val(packs()?.approve_staged_handoff_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.live_policy, now).map_err(err)?)
+        }
+        "agent_home.proposal_deny" => {
+            let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, reason: Option<String>);
+            val(packs()?.deny_proposal(p.proposal_id, &p.approver, p.reason.as_deref()).map_err(err)?)
+        }
+        "agent_home.receipt_list" => {
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            val(cloak_core::ExecutionReceiptRecord::list_verified(&dir, limit).map_err(err)?)
+        }
         "agent_home.handoff_rehearse" => {
             let p = ffi_params!(params; principal: cloak_core::Principal, policy: cloak_core::PolicySnapshot, project_id: Uuid, title: String, content: String);
             val(packs()?.rehearse_handoff(&p.principal, &p.policy, p.project_id, &p.title, &p.content, now).map_err(err)?)
@@ -2222,7 +2237,13 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 p.security_profile.unwrap_or(policy_state.security_profile),
                 p.offline_session_enforced,
             );
-            let epoch = p.policy_epoch.unwrap_or(policy_state.policy_epoch);
+            let persisted_epoch = cloak_core::PolicyEpochStore::open(&dir)
+                .current(Utc::now())
+                .ok()
+                .flatten()
+                .map(|s| s.policy_epoch)
+                .unwrap_or(0);
+            let epoch = p.policy_epoch.unwrap_or_else(|| policy_state.policy_epoch.max(persisted_epoch));
             val(cloak_core::collect_pending_proposals(&dir, profile, offline, epoch))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported app_platform op: {op}"))),

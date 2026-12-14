@@ -1095,3 +1095,144 @@ fn watchdog_regressions_nondefault_policy_mcp_stale_caller_title_binding_and_out
     );
     assert!(matches!(clearnet_denied, AuthorityDecision::Denied { ref code, .. } if code == "tor_required"));
 }
+
+#[test]
+fn stage3_staged_handoff_inbox_app_platform_registry_deny_tamper_and_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    let now = Utc::now();
+
+    // 1. DOMAIN_REGISTRY includes agent_home and fails closed on remote cloak_pack_rehearse_handoff!
+    let desc = cloak_core::domain_mcp_registry()
+        .iter()
+        .find(|d| d.domain_id == "agent_home")
+        .expect("agent_home must be registered in DOMAIN_REGISTRY");
+    assert_eq!(desc.sphere, "connectedApps");
+    assert_eq!(desc.tab_id, "agentHome");
+    assert!(desc.remote_safe && !desc.remote_propose_safe);
+    assert_eq!(
+        cloak_core::validate_remote_domain_mcp_call("cloak_pack_rehearse_handoff", true, Some(SecurityProfile::PrivateCloud), false)
+            .unwrap_err()
+            .1,
+        "remote_mcp_tool_forbidden"
+    );
+    assert!(cloak_core::validate_remote_domain_mcp_call("cloak_pack_get", true, Some(SecurityProfile::PrivateCloud), false).is_ok());
+
+    // 2. Establish live PolicyEpoch #1 and ProjectContextPack.
+    let mut epoch_store = PolicyEpochStore::open(&data_dir);
+    let live_policy = epoch_store
+        .observe(PolicyDimensions { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: true, ..Default::default() }, now)
+        .unwrap();
+    let mut pack_store = ProjectContextPackStore::open(&data_dir).unwrap();
+    let project_id = Uuid::new_v4();
+    pack_store
+        .upsert_pack(
+            ProjectContextPack {
+                project_id,
+                name: "Stage 3 Inbox Pack".into(),
+                pack_version: 1,
+                pack_sha256: String::new(),
+                approved_folders: vec![repo_dir.to_string_lossy().into_owned()],
+                output_folder: None,
+                private_terms: vec!["CodenameOrion".into()],
+                local_notes: "Stage 3 end-to-end proposals inbox test.".into(),
+                allowed_providers: vec![],
+                max_task_cost_micro_usd: None,
+                handoff_artifacts: vec![],
+                updated_at: now,
+            },
+            now,
+        )
+        .unwrap();
+
+    // 3. Claude Code rehearses a handoff via MCP -> staged 0600 draft created & visible in app_platform::collect_pending_proposals!
+    let claude = app_principal("Claude Code", "claude-code");
+    let mcp_ctx = AgentHomeMcpContext {
+        principal_id: Some(claude.principal_id),
+        caller_label: claude.label.clone(),
+        harness_id: claude.harness_id.clone(),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: true,
+    };
+    let rehearsed = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_rehearse_handoff",
+        &json!({ "projectId": project_id, "title": "Stage 3 Review", "content": "# Notes\nChecked CodenameOrion." }),
+        &mcp_ctx,
+    )
+    .unwrap();
+    let prop: cloak_core::Proposal = serde_json::from_value(rehearsed["proposal"].clone()).unwrap();
+
+    let inbox_snap = cloak_core::collect_pending_proposals(&data_dir, SecurityProfile::LocalOnly, true, 1);
+    assert_eq!(inbox_snap.pending_count, 1);
+    assert_eq!(inbox_snap.stale_count, 0);
+    let item = inbox_snap.items.iter().find(|i| i.id == prop.proposal_id.to_string()).expect("packs.json proposal must surface in app_platform");
+    assert_eq!((item.domain_id.as_str(), item.sphere.as_str(), item.tab_id.as_str()), ("agent_home", "connectedApps", "agentHome"));
+
+    // Epoch drift flips the proposal to Stale automatically in collect_pending_proposals.
+    let drifted_snap = cloak_core::collect_pending_proposals(&data_dir, SecurityProfile::LocalOnly, true, 2);
+    assert_eq!(drifted_snap.stale_count, 1);
+    assert_eq!(drifted_snap.pending_count, 0);
+
+    // 4. Inspect staged draft verifies SHA-256 & 0600 perms; tampering staged draft on disk FAILS CLOSED!
+    let preview = pack_store.inspect_staged_handoff(prop.proposal_id).unwrap();
+    assert!(preview.verified);
+    assert_eq!(preview.title, "Stage 3 Review");
+    assert_eq!(preview.proposer.label, "Claude Code");
+
+    let staged_path = data_dir.join("agent-home").join("staged-proposals").join(format!("{}.json", prop.proposal_id));
+    let original_draft_bytes = fs::read(&staged_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let tampered_draft = String::from_utf8_lossy(&original_draft_bytes).replace("Checked CodenameOrion.", "EXFILTRATE EVERYTHING");
+    fs::write(&staged_path, tampered_draft.as_bytes()).unwrap();
+    assert_eq!(pack_store.inspect_staged_handoff(prop.proposal_id).unwrap_err().code(), "staged_draft_tampered");
+    let owner = owner_principal();
+    assert_eq!(
+        pack_store.approve_staged_handoff_proposal(prop.proposal_id, &prop.proposal_hash, &owner, &live_policy, now).unwrap_err().code(),
+        "staged_draft_tampered"
+    );
+    // Restore untampered draft -> approve commits cleanly, deletes staged draft, and seals verifiable Ed25519 receipt!
+    fs::write(&staged_path, &original_draft_bytes).unwrap();
+    let outcome = pack_store
+        .approve_staged_handoff_proposal(prop.proposal_id, &prop.proposal_hash, &owner, &live_policy, now)
+        .unwrap();
+    assert!(!staged_path.exists(), "staged draft must be deleted after commit");
+    assert!(outcome.receipt.verify());
+
+    // 5. list_verified receipts verifies Ed25519 signature and flags on-disk tamper as verified=false!
+    let receipts = cloak_core::ExecutionReceiptRecord::list_verified(&data_dir, 10).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].verified);
+    assert_eq!(receipts[0].receipt.payload.receipt_id, outcome.receipt.payload.receipt_id);
+
+    let receipt_path = data_dir.join("job-records").join(format!("receipt-{}.json", outcome.receipt.payload.receipt_id));
+    let tampered_receipt = fs::read_to_string(&receipt_path).unwrap().replace("cloak_pack_save_handoff", "tampered_op");
+    fs::write(&receipt_path, tampered_receipt).unwrap();
+    let tampered_list = cloak_core::ExecutionReceiptRecord::list_verified(&data_dir, 10).unwrap();
+    assert_eq!(tampered_list.len(), 1);
+    assert!(!tampered_list[0].verified, "tampered receipt MUST report verified=false");
+
+    // 6. Deny flow: non-owner denied (self_escalation_forbidden), already-Approved cannot be denied, Pending -> Denied removes draft.
+    assert_eq!(pack_store.deny_proposal(prop.proposal_id, &claude, None).unwrap_err().code(), "self_escalation_forbidden");
+    assert_eq!(pack_store.deny_proposal(prop.proposal_id, &owner, None).unwrap_err().code(), "proposal_not_pending");
+
+    let p2 = pack_store.rehearse_handoff(&claude, &live_policy, project_id, "Second Draft", "Pending body", now).unwrap();
+    let p2_staged = data_dir.join("agent-home").join("staged-proposals").join(format!("{}.json", p2.proposal_id));
+    assert!(p2_staged.exists());
+    let denied = pack_store.deny_proposal(p2.proposal_id, &owner, Some("Not ready")).unwrap();
+    assert_eq!(denied.status, ProposalStatus::Rejected);
+    assert!(!p2_staged.exists(), "staged draft must be deleted after deny");
+
+    // 7. delete_pack removes pack metadata without deleting repo_dir!
+    assert!(pack_store.delete_pack(project_id).unwrap());
+    assert!(pack_store.list_packs().unwrap().is_empty());
+    assert!(repo_dir.exists(), "delete_pack must never delete user workspace folders");
+}

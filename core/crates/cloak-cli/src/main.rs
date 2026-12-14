@@ -126,6 +126,15 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+    /// Inspect and manage Personal Agent Home (PolicyEpoch, Project Context Packs, Proposals Inbox, Durable Jobs & Ed25519 Receipts).
+    Home {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: HomeAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -442,6 +451,33 @@ enum TaskmarketAction {
 #[derive(Debug, Subcommand)]
 enum TaskmarketWalletAction { Status, Create }
 
+#[derive(Debug, Subcommand)]
+enum HomeAction {
+    /// Show live PolicyEpoch, Project Context Pack count, pending/stale proposals, active jobs, and verified receipts.
+    Status,
+    /// List Project Context Packs.
+    Packs,
+    /// List Proposals Inbox entries (including cross-domain pending proposals when --all-domains is set).
+    Proposals { #[arg(long)] all_domains: bool },
+    /// Inspect and SHA-256-verify the staged handoff draft for a proposal ID.
+    Draft { proposal_id: String },
+    /// Owner-approve and commit a staged handoff proposal bound to exact --proposal-hash and live --epoch.
+    Approve {
+        proposal_id: String,
+        #[arg(long)] proposal_hash: String,
+        #[arg(long)] epoch: u64,
+    },
+    /// Owner-deny or dismiss a pending/stale proposal and remove its staged draft.
+    Deny {
+        proposal_id: String,
+        #[arg(long)] reason: Option<String>,
+    },
+    /// List Durable Jobs from JobJournal.
+    Jobs,
+    /// List and cryptographically verify Ed25519 ExecutionReceipts.
+    Receipts { #[arg(long, default_value_t = 30)] limit: usize },
+}
+
 #[derive(Debug)]
 struct CliErr(ExitCode, String);
 impl CliErr {
@@ -538,6 +574,7 @@ fn main() -> ExitCode {
         Commands::Record { json, action } => run_cli(|| run_record(action, json)),
         Commands::Pearl { data_dir: d, json, action } => run_cli(|| run_pearl(d, json, action)),
         Commands::Bench { data_dir: d, action } => run_cli(|| run_bench(d, action)),
+        Commands::Home { data_dir: d, json, action } => run_cli(|| run_home(d, action, json)),
     }
 }
 
@@ -1707,6 +1744,126 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_home(d: Option<PathBuf>, action: HomeAction, json_mode: bool) -> CliRes {
+    let dir = data_dir(d);
+    let now = chrono::Utc::now();
+    let cfg = CloakConfig::load_or_default(&dir.join("config.json"));
+    let owner = cloak_core::Principal {
+        principal_id: uuid::Uuid::nil(),
+        kind: cloak_core::PrincipalKind::Owner,
+        label: "Owner (CLI)".into(),
+        parent_principal_id: None,
+        harness_id: None,
+    };
+    match action {
+        HomeAction::Status => {
+            let live = cloak_core::PolicyEpochStore::open(&dir).current(now).ctx("cloak home status")?;
+            let packs = cloak_core::ProjectContextPackStore::open(&dir).ctx("cloak home status")?.list_packs().ctx("cloak home status")?;
+            let proposals = cloak_core::ProjectContextPackStore::open(&dir).ctx("cloak home status")?.list_proposals().ctx("cloak home status")?;
+            let jobs = cloak_core::JobJournal::open(&dir).ctx("cloak home status")?.list().ctx("cloak home status")?;
+            let receipts = cloak_core::ExecutionReceiptRecord::list_verified(&dir, 50).ctx("cloak home status")?;
+            let pending = proposals.iter().filter(|p| p.status == cloak_core::ProposalStatus::Pending).count();
+            let stale = proposals.iter().filter(|p| p.status == cloak_core::ProposalStatus::Stale).count();
+            let verified_receipts = receipts.iter().filter(|r| r.verified).count();
+            let out = json!({
+                "policy": live,
+                "packCount": packs.len(),
+                "pendingProposalCount": pending,
+                "staleProposalCount": stale,
+                "jobCount": jobs.len(),
+                "verifiedReceiptCount": verified_receipts,
+                "invalidReceiptCount": receipts.len().saturating_sub(verified_receipts),
+            });
+            Ok(emit_json_or(json_mode, &out, |_| {
+                let ep = live.as_ref().map(|s| format!("#{} ({})", s.policy_epoch, &s.posture_hash[..s.posture_hash.len().min(20)])).unwrap_or_else(|| "uninitialized".into());
+                println!("Personal Agent Home · PolicyEpoch {ep}");
+                println!("  Context packs: {} | Proposals: {} pending, {} stale | Jobs: {} | Receipts: {}/{} verified", packs.len(), pending, stale, jobs.len(), verified_receipts, receipts.len());
+            }))
+        }
+        HomeAction::Packs => {
+            let packs = cloak_core::ProjectContextPackStore::open(&dir).ctx("cloak home packs")?.list_packs().ctx("cloak home packs")?;
+            Ok(emit_json_or(json_mode, &packs, |list| {
+                println!("Project Context Packs ({}):", list.len());
+                for p in list {
+                    println!("  {} · {} (v{}, {} handoffs, {} folders)", p.project_id, p.name, p.pack_version, p.handoff_artifacts.len(), p.approved_folders.len());
+                }
+            }))
+        }
+        HomeAction::Proposals { all_domains } => {
+            if all_domains {
+                let epoch = cloak_core::PolicyEpochStore::open(&dir).current(now).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
+                let snap = cloak_core::collect_pending_proposals(&dir, cfg.security_profile(), cfg.offline_session_enforced, epoch);
+                Ok(emit_json_or(json_mode, &snap, |s| {
+                    println!("Cross-Sphere Proposals (epoch #{}, {} pending, {} stale):", s.policy_epoch, s.pending_count, s.stale_count);
+                    for i in &s.items {
+                        println!("  [{}] ({:?}) {}: {}", i.id, i.status, i.domain_title, i.title);
+                    }
+                }))
+            } else {
+                let props = cloak_core::ProjectContextPackStore::open(&dir).ctx("cloak home proposals")?.list_proposals().ctx("cloak home proposals")?;
+                Ok(emit_json_or(json_mode, &props, |list| {
+                    println!("Agent Home Proposals ({}):", list.len());
+                    for p in list {
+                        println!("  {} [{:?}] epoch={} hash={} — {}", p.proposal_id, p.status, p.policy_epoch, &p.proposal_hash[..p.proposal_hash.len().min(22)], p.plain_english_summary);
+                    }
+                }))
+            }
+        }
+        HomeAction::Draft { proposal_id } => {
+            let pid = parse_uuid_arg(&proposal_id, "proposal_id")?;
+            let preview = cloak_core::ProjectContextPackStore::open(&dir).ctx("cloak home draft")?.inspect_staged_handoff(pid).ctx("cloak home draft")?;
+            Ok(emit_json_or(json_mode, &preview, |p| {
+                println!("Staged Handoff {} (SHA-256 verified: {}, proposer: {})", p.proposal.proposal_id, p.verified, p.proposer.label);
+                println!("  Title: {} | Epoch: #{} | Hash: {}", p.title, p.proposal.policy_epoch, p.proposal.proposal_hash);
+                println!("---\n{}", p.content);
+            }))
+        }
+        HomeAction::Approve { proposal_id, proposal_hash, epoch } => {
+            let pid = parse_uuid_arg(&proposal_id, "proposal_id")?;
+            let live = cloak_core::PolicyEpochStore::open(&dir)
+                .current(now)
+                .ctx("cloak home approve")?
+                .ok_or_else(|| CliErr::fail("cloak home approve: no persisted PolicyEpoch snapshot found; sync posture before approving."))?;
+            if live.policy_epoch != epoch {
+                return Err(CliErr::fail(format!("cloak home approve: --epoch {epoch} does not match live persisted PolicyEpoch #{}. Re-inspect before approving.", live.policy_epoch)));
+            }
+            let outcome = cloak_core::ProjectContextPackStore::open(&dir)
+                .ctx("cloak home approve")?
+                .approve_staged_handoff_proposal(pid, &proposal_hash, &owner, &live, now)
+                .ctx("cloak home approve")?;
+            Ok(emit_json_or(json_mode, &outcome, |o| {
+                println!("Approved & saved handoff {} (0600, sha256:{}) · receipt {}", o.artifact.file_name, &o.artifact.sha256[..o.artifact.sha256.len().min(16)], o.receipt.payload.receipt_id);
+            }))
+        }
+        HomeAction::Deny { proposal_id, reason } => {
+            let pid = parse_uuid_arg(&proposal_id, "proposal_id")?;
+            let denied = cloak_core::ProjectContextPackStore::open(&dir)
+                .ctx("cloak home deny")?
+                .deny_proposal(pid, &owner, reason.as_deref())
+                .ctx("cloak home deny")?;
+            Ok(emit_json_or(json_mode, &denied, |p| println!("Denied proposal {}.", p.proposal_id)))
+        }
+        HomeAction::Jobs => {
+            let jobs = cloak_core::JobJournal::open(&dir).ctx("cloak home jobs")?.list().ctx("cloak home jobs")?;
+            Ok(emit_json_or(json_mode, &jobs, |list| {
+                println!("Durable Jobs ({}):", list.len());
+                for j in list {
+                    println!("  {} [{:?}] {} (updated {})", j.job_id, j.state, j.op_id, j.updated_at.to_rfc3339());
+                }
+            }))
+        }
+        HomeAction::Receipts { limit } => {
+            let receipts = cloak_core::ExecutionReceiptRecord::list_verified(&dir, limit).ctx("cloak home receipts")?;
+            Ok(emit_json_or(json_mode, &receipts, |list| {
+                println!("Signed Execution Receipts ({}):", list.len());
+                for r in list {
+                    println!("  {} [{}] {} epoch={} key={}", r.receipt.payload.receipt_id, if r.verified { "VERIFIED" } else { "INVALID" }, r.receipt.payload.op_id, r.receipt.payload.policy_epoch, &r.receipt.signer_key_id[..r.receipt.signer_key_id.len().min(12)]);
+                }
+            }))
+        }
+    }
+}
+
 fn run_profile(d: Option<PathBuf>, action: ProfileAction, json: bool) -> CliRes {
     let mut store = AiProfileStore::open(&data_dir(d));
     match action {
@@ -2372,6 +2529,14 @@ mod tests {
             &["cloak", "bench", "inspect", "receipt.json", "--json"],
             &["cloak", "bench", "verify", "receipt.json", "--json"],
             &["cloak", "bench", "submit", "receipt.json", "--yes", "--handle", "alice", "--x-handle", "alice_ai", "--api-url", "https://regents.sh"],
+            &["cloak", "home", "status", "--json"],
+            &["cloak", "home", "packs"],
+            &["cloak", "home", "proposals", "--all-domains"],
+            &["cloak", "home", "draft", "00000000-0000-0000-0000-000000000001"],
+            &["cloak", "home", "approve", "00000000-0000-0000-0000-000000000001", "--proposal-hash", "sha256:abc", "--epoch", "1"],
+            &["cloak", "home", "deny", "00000000-0000-0000-0000-000000000001", "--reason", "not needed"],
+            &["cloak", "home", "jobs"],
+            &["cloak", "home", "receipts", "--limit", "10"],
         ];
         for argv in cases { Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}")); }
     }
@@ -2530,5 +2695,60 @@ mod tests {
             .unwrap_err();
             assert!(err.1.contains("cannot widen"), "expected cannot-widen refusal for {cfg_profile:?}, got: {}", err.1);
         }
+    }
+
+    #[test]
+    fn home_cli_status_packs_proposals_draft_approve_deny_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let now = chrono::Utc::now();
+        let live = cloak_core::PolicyEpochStore::open(&data)
+            .observe(cloak_core::PolicyDimensions { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: true, ..Default::default() }, now)
+            .unwrap();
+        let mut packs = cloak_core::ProjectContextPackStore::open(&data).unwrap();
+        let pid = uuid::Uuid::new_v4();
+        packs
+            .upsert_pack(
+                cloak_core::ProjectContextPack {
+                    project_id: pid,
+                    name: "CLI Pack".into(),
+                    pack_version: 1,
+                    pack_sha256: String::new(),
+                    approved_folders: vec![],
+                    output_folder: None,
+                    private_terms: vec![],
+                    local_notes: "CLI test".into(),
+                    allowed_providers: vec![],
+                    max_task_cost_micro_usd: None,
+                    handoff_artifacts: vec![],
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+        let agent = cloak_core::Principal {
+            principal_id: uuid::Uuid::new_v4(),
+            kind: cloak_core::PrincipalKind::LocalApp,
+            label: "Claude Code".into(),
+            parent_principal_id: None,
+            harness_id: Some("claude-code".into()),
+        };
+        let p1 = packs.rehearse_handoff(&agent, &live, pid, "CLI Handoff", "# CLI\nVerified draft.", now).unwrap();
+        let p2 = packs.rehearse_handoff(&agent, &live, pid, "CLI Deny", "# Deny\nDrop me.", now).unwrap();
+
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Status, true).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Packs, true).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Proposals { all_domains: true }, true).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Draft { proposal_id: p1.proposal_id.to_string() }, true).unwrap(), ExitCode::SUCCESS);
+        // Wrong epoch MUST fail closed!
+        assert!(run_home(Some(data.clone()), HomeAction::Approve { proposal_id: p1.proposal_id.to_string(), proposal_hash: p1.proposal_hash.clone(), epoch: 99 }, true).is_err());
+        // Exact epoch + hash approves cleanly!
+        assert_eq!(
+            run_home(Some(data.clone()), HomeAction::Approve { proposal_id: p1.proposal_id.to_string(), proposal_hash: p1.proposal_hash, epoch: live.policy_epoch }, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Deny { proposal_id: p2.proposal_id.to_string(), reason: Some("no".into()) }, true).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_home(Some(data.clone()), HomeAction::Jobs, true).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_home(Some(data), HomeAction::Receipts { limit: 10 }, true).unwrap(), ExitCode::SUCCESS);
     }
 }

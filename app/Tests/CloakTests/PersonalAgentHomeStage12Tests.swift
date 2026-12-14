@@ -299,4 +299,117 @@ struct PersonalAgentHomeStage12Tests {
         let errObj = try #require(tamperedRoot["error"] as? [String: Any])
         #expect(errObj["code"] as? Int == -32003)
     }
+
+    @Test("Stage 3: Proposals Inbox staged-draft inspection, owner approve/deny, receipt verification & app_platform queue")
+    @MainActor
+    func stage3ProposalsInboxStagedApproveDenyAndReceipts() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-stage3-inbox-\(UUID().uuidString)")
+        let repoDir = root.appending(path: "Repo", directoryHint: .isDirectory)
+        let permDir = root.appending(path: "permissions", directoryHint: .isDirectory)
+        let walletDir = root.appending(path: "wallet", directoryHint: .isDirectory)
+        let agentsFile = root.appending(path: "agents")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let policy = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "localOnly", offlineSessionEnforced: true)
+        )
+        let pack = try await PersonalAgentHomeClient.upsertPack(
+            dataDir: root.path,
+            pack: ProjectContextPack(name: "Stage 3 Pack", approvedFolders: [repoDir.path], privateTerms: ["SecretTag9"])
+        )
+
+        let sealingKey = SymmetricKey(size: .bits256)
+        let permCenter = PermissionCenter(folder: permDir)
+        let snapshot = LocalContextSnapshot(
+            approvedFolders: [repoDir.path],
+            taskmarketDataDir: root.path,
+            taskmarketSecurityProfile: "localOnly",
+            offlineSessionEnforced: true
+        )
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { sealingKey },
+            macRoute: { .local },
+            routeAllowed: { $0 == .local ? nil : "Cloud blocked" },
+            contextProvider: { _ in snapshot }
+        )
+        let door = Door(file: agentsFile, wallet: walletDir, parts: parts, permissionCenter: permCenter, port: { 0 })
+        await door.open()
+        defer { Task { await door.close() } }
+
+        let claudeKey = try #require(await door.add("Claude Code"))
+        let claudeApp = try #require(door.apps.first { $0.name == "Claude Code" })
+        permCenter.grant(appID: claudeApp.id, appName: claudeApp.name, scopes: [.writeDrafts], duration: .oneHour)
+
+        // Agent rehearses handoff over live MCP -> staged draft stored & surfaced in listProposals + app_platform.pending_proposals.
+        let rehearseBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": [
+                "name": "cloak_pack_rehearse_handoff",
+                "arguments": [
+                    "projectId": pack.projectId.uuidString,
+                    "title": "Stage 3 Handoff",
+                    "content": "# Handoff\nContains SecretTag9 note for owner review.",
+                ],
+            ],
+        ])
+        _ = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: claudeKey, body: rehearseBody)
+
+        let proposals = try await PersonalAgentHomeClient.listProposals(dataDir: root.path)
+        let prop = try #require(proposals.first)
+        #expect(prop.status == .pending)
+        #expect(prop.redactedTermCount == 1)
+
+        // Verify staged draft preview directly through CloakControl FFI facade.
+        let preview = try await PersonalAgentHomeClient.inspectStagedHandoff(dataDir: root.path, proposalId: prop.proposalId)
+        #expect(preview.verified)
+        #expect(preview.title == "Stage 3 Handoff")
+        #expect(preview.content.contains("SecretTag9"))
+
+        // Approve directly from staged draft without caller re-supplying content bytes!
+        let owner = AgentPrincipal(kind: .owner, label: "Sean (Owner)")
+        let committed = try await PersonalAgentHomeClient.approveStagedHandoff(StagedHandoffApproveRequest(
+            dataDir: root.path,
+            proposalId: prop.proposalId,
+            expectedProposalHash: prop.proposalHash,
+            approver: owner,
+            livePolicy: policy
+        ))
+        #expect(committed.job.state == .completed)
+
+        // Verify readVerifiedHandoff and Ed25519 listReceipts round-trip cleanly.
+        let readBack = try await PersonalAgentHomeClient.readVerifiedHandoff(
+            dataDir: root.path,
+            projectId: pack.projectId,
+            artifactId: committed.artifact.artifactId
+        )
+        #expect(readBack.verifiedSha256 == committed.artifact.sha256)
+        let receipts = try await PersonalAgentHomeClient.listReceipts(dataDir: root.path, limit: 10)
+        #expect(receipts.contains { $0.receipt.payload.receiptId == committed.receipt.payload.receiptId && $0.verified })
+
+        // Rehearse a second handoff and deny it cleanly.
+        _ = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: claudeKey, body: rehearseBody)
+        let second = try #require(try await PersonalAgentHomeClient.listProposals(dataDir: root.path).first { $0.status == .pending })
+        let denied = try await PersonalAgentHomeClient.denyProposal(
+            dataDir: root.path,
+            proposalId: second.proposalId,
+            approver: owner,
+            reason: "Superseded"
+        )
+        #expect(denied.status == .rejected)
+
+        // Pack listing & deletion.
+        #expect(try await PersonalAgentHomeClient.listPacks(dataDir: root.path).count == 1)
+        #expect(try await PersonalAgentHomeClient.deletePack(dataDir: root.path, projectId: pack.projectId))
+        #expect(try await PersonalAgentHomeClient.listPacks(dataDir: root.path).isEmpty)
+    }
 }
