@@ -92,9 +92,9 @@ public enum AztecBrokerPolicy {
         return labels.allSatisfy { label in
             guard !label.isEmpty else { return false }
             if label.hasPrefix("0x") {
-                return label.count > 2 && label.dropFirst(2).allSatisfy(\.isHexDigit)
+                return label.count > 2 && label.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
             }
-            return label.allSatisfy(\.isNumber)
+            return label.allSatisfy { $0.isASCII && $0.isNumber }
         }
     }
 
@@ -223,7 +223,7 @@ public struct AztecWalletVault: Sendable {
 
 public enum AztecRPCOp: String, Codable, Sendable, CaseIterable {
     case Capabilities, CreateAccount, RestoreBackup, OpenAccount, LockAccount, SyncState, Balances
-    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile, Disconnect
+    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile, ExportBackup, Disconnect
 }
 
 public struct AztecAccountSummary: Codable, Equatable, Sendable {
@@ -291,6 +291,9 @@ public struct AztecTransport: Sendable {
     private struct OwnedReaderHandles: @unchecked Sendable {
         let stdout: FileHandle
         let wakeRead: FileHandle
+    }
+    private struct UncheckedProcessBox: @unchecked Sendable {
+        let process: Process
     }
     private final class PipeResources: @unchecked Sendable {
         let process: Process
@@ -360,7 +363,16 @@ public struct AztecTransport: Sendable {
             _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
             try? wakeWrite.close()
             try? stdin.close()
-            if process.isRunning { process.terminate() }
+            if process.isRunning {
+                process.terminate()
+                let box = UncheckedProcessBox(process: process)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) {
+                    let pid = box.process.processIdentifier
+                    if box.process.isRunning && pid > 0 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                }
+            }
         }
         deinit { terminate() }
     }
@@ -562,6 +574,36 @@ public actor AztecWalletEngine {
         guard keyHex.count == 64 else { throw AztecWalletError.stopped }
         struct Params: Encodable { let dbPath, dbKeyHex, approvalKeyHex: String }
         let res: AztecAccountSummary = try await call(create ? .CreateAccount : .OpenAccount, params: Params(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: keyHex))
+        walletId = res.walletId
+        if let gen = res.sessionGeneration { sessionGeneration = gen }
+        return res
+    }
+    public func restoreBackup(
+        dbPath: String,
+        dbKeyHex: String,
+        envelopeBase64: String,
+        passphrase: String
+    ) async throws -> AztecAccountSummary {
+        guard !stopped else { throw AztecWalletError.stopped }
+        let keyHex = approvalKeyHex
+        guard keyHex.count == 64 else { throw AztecWalletError.stopped }
+        struct Params: Encodable {
+            let dbPath: String
+            let dbKeyHex: String
+            let envelopeBase64: String
+            let passphrase: String
+            let approvalKeyHex: String
+        }
+        let res: AztecAccountSummary = try await call(
+            .RestoreBackup,
+            params: Params(
+                dbPath: dbPath,
+                dbKeyHex: dbKeyHex,
+                envelopeBase64: envelopeBase64,
+                passphrase: passphrase,
+                approvalKeyHex: keyHex
+            )
+        )
         walletId = res.walletId
         if let gen = res.sessionGeneration { sessionGeneration = gen }
         return res
