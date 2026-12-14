@@ -47,18 +47,7 @@ extension Chat {
         let external = settings.externalLocalSelection, builtInModel = answerDownload?.model
         guard external != nil || builtInModel != nil else { return }
         let supportsImages = localModelSupportsImages
-        let startIdx = min(activeStartIndex(in: conversation), index)
-        let priorSlice = conversation.turns[startIdx..<index]
-        let compactedHeader: [LocalMessage] = conversation.compactedCheckpointHeader.map { [.assistant($0)] } ?? []
-        let priorMessages: [LocalMessage] = compactedHeader + priorSlice.flatMap { earlier -> [LocalMessage] in
-            guard let answer = earlier.answer else { return earlier.handoffReviewedUser == true ? [.user(earlier.original)] : [] }
-            if earlier.handoffAssistantOnly == true { return [.assistant(answer)] }
-            let earlierAttachments = turnLocalAttachments[earlier.id] ?? []
-            let block = LocalContextBuilder.attachmentsBlock(for: earlierAttachments, visionIncluded: supportsImages)
-            let userContent = block.map { LocalContextBuilder.inject($0, into: earlier.original) } ?? earlier.original
-            let earlierImages: [Data] = supportsImages ? earlierAttachments.compactMap(\.imageData) : []
-            return [.user(userContent, images: earlierImages), .assistant(answer, thinking: earlier.thinking)]
-        }
+        let priorMessages = priorLocalMessages(in: conversation, before: index, supportsImages: supportsImages)
         let promptText = conversation.turns[index].original
         let threadUserPrompts = conversation.turns[...index].map(\.original)
         let isolated = conversation.isContextIsolated
@@ -124,28 +113,52 @@ extension Chat {
         answering[id] = Answering(requestID: requestID, turn: turn, started: .now, stage: warm ? .answering : .startingModel, didColdStart: !warm, partial: "", task: task)
     }
 
+    private func priorLocalMessages(in conversation: Conversation, before index: Int, supportsImages: Bool) -> [LocalMessage] {
+        let startIdx = min(activeStartIndex(in: conversation), index)
+        let priorSlice = conversation.turns[startIdx..<index]
+        let compactedHeader: [LocalMessage] = conversation.compactedCheckpointHeader.map { [.assistant($0)] } ?? []
+        return compactedHeader + priorSlice.flatMap { earlier -> [LocalMessage] in
+            guard let answer = earlier.answer else { return earlier.handoffReviewedUser == true ? [.user(earlier.original)] : [] }
+            if earlier.handoffAssistantOnly == true { return [.assistant(answer)] }
+            let earlierAttachments = turnLocalAttachments[earlier.id] ?? []
+            let block = LocalContextBuilder.attachmentsBlock(for: earlierAttachments, visionIncluded: supportsImages)
+            let userContent = block.map { LocalContextBuilder.inject($0, into: earlier.original) } ?? earlier.original
+            let earlierImages: [Data] = supportsImages ? earlierAttachments.compactMap(\.imageData) : []
+            return [.user(userContent, images: earlierImages), .assistant(answer, thinking: earlier.thinking)]
+        }
+    }
+
     func stopAnswer(in id: UUID) { answering[id]?.task.cancel() }
 
     /// Mid-stream Cut-Thought (#6): closes an open `<think>` block and immediately generates the answer.
     func cutThinkingInLocalAnswer(in id: UUID) {
         guard let active = answering[id], let conv = conversations.first(where: { $0.id == id }),
-              let turn = conv.turns.first(where: { $0.id == active.turn }) else { return }
+              let index = conv.turns.firstIndex(where: { $0.id == active.turn }) else { return }
+        let turn = conv.turns[index]
         let continuation = (try? CloakFFI.cutThoughtContinuation(partial: active.partial)) ?? "</think>\n\n"
-        active.task.cancel()
+        // SM-20: Cancel the in-flight task and await its completion before dispatching the
+        // cut-thought continuation, preserving prior conversation history so workers never collide.
+        let previousTask = active.task
+        previousTask.cancel()
         answering[id] = nil
         let external = settings.externalLocalSelection, builtIn = answerDownload?.model, lora = activeUnfilteredLora
         let modelName = activeModelName(for: .llama, conversation: conv)
+        let supportsImages = localModelSupportsImages
+        let priorMessages = priorLocalMessages(in: conv, before: index, supportsImages: supportsImages)
+        let currentAttachments = turnLocalAttachments[turn.id] ?? []
+        let currentImages: [Data] = supportsImages ? currentAttachments.compactMap(\.imageData) : []
         let prompt = "\(turn.original)\n\n[Partial thinking already completed — stop thinking and write the concise final answer now:]\n\(continuation)"
         let requestID = UUID()
         let task = Task { [weak self] in
-            guard let self else { return }
+            await previousTask.value
+            guard let self, !Task.isCancelled, self.answering[id]?.requestID == requestID else { return }
             let partialCoalescer = self.localPartials(in: id, requestID: requestID)
             defer { partialCoalescer.cancel() }
             let result = await self.runLocalAnswer(
                 external: external,
                 builtIn: builtIn,
                 lora: lora,
-                messages: [.user(prompt)],
+                messages: priorMessages + [.user(prompt, images: currentImages)],
                 reasoningEffort: .fast,
                 includeRich: false,
                 overrideThinking: active.partial,
@@ -292,7 +305,11 @@ extension Chat {
         ]
         if let maxTokens { payload["max_tokens"] = maxTokens }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
-        return try await LocalServerDiscovery.complete(baseURL: external.baseURL, modelID: external.modelID, body: body, onPartial: onPartial)
+        let kind = DiscoveredLocalModel.ServerKind(rawValue: external.serverName)
+        return try await LocalServerDiscovery.complete(
+            baseURL: external.baseURL, modelID: external.modelID, body: body,
+            serverKind: kind, onPartial: onPartial
+        )
     }
 
     private func answered(_ turn: UUID, in id: UUID, _ result: Result<LocalAnswer, AnswerStop>, model: String) {

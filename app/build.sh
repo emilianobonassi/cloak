@@ -388,12 +388,42 @@ if [ "$pack_mode" = "slim" ]; then
 			mv "$orbio_tmp" "$orbio_archive"
 		fi
 	fi
+	# Pack 6 (optional, Apple Silicon macOS 26.2+): Regents-repackaged mlx-serve v26.12.4+ runtime pack
+	# Upstream source: ddalcu/mlx-serve v26.12.4 mlx-serve-bin-macos-arm64.tar.gz (MIT + Apache-2.0/BSD NOTICE).
+	# Repackaged symlink-free and signed with Regents Developer ID hardened runtime; never bundled in slim Cloak.app.
+	mlx_serve_archive=""
+	if [ -n "${CLOAK_MLX_SERVE_DIR:-}" ] && [ -f "$CLOAK_MLX_SERVE_DIR/mlx-serve" ] && [ -f "$CLOAK_MLX_SERVE_DIR/lib/mlx.metallib" ]; then
+		if file -L "$CLOAK_MLX_SERVE_DIR/mlx-serve" | grep -q 'arm64'; then
+			mkdir -p "$packs_stage/mlx_serve/lib"
+			cp -L "$CLOAK_MLX_SERVE_DIR/mlx-serve" "$packs_stage/mlx_serve/mlx-serve"
+			chmod 755 "$packs_stage/mlx_serve/mlx-serve"
+			for lic in LICENSE LICENSE-APACHE-2.0 NOTICE; do
+				[ -f "$CLOAK_MLX_SERVE_DIR/$lic" ] && install -m 0644 "$CLOAK_MLX_SERVE_DIR/$lic" "$packs_stage/mlx_serve/$lic"
+			done
+			for f in "$CLOAK_MLX_SERVE_DIR/lib/"*.dylib "$CLOAK_MLX_SERVE_DIR/lib/mlx.metallib"; do
+				[ -f "$f" ] || continue
+				base_f=$(basename "$f")
+				cp -L "$f" "$packs_stage/mlx_serve/lib/$base_f"
+				chmod 644 "$packs_stage/mlx_serve/lib/$base_f"
+			done
+			find "$packs_stage/mlx_serve" -type l -delete
+			for dylib in "$packs_stage/mlx_serve/lib/"*.dylib; do
+				[ -f "$dylib" ] && sign "$dylib"
+			done
+			sign "$packs_stage/mlx_serve/mlx-serve"
+			mlx_serve_tmp="$packs_out/mlx_serve.tar.gz"
+			COPYFILE_DISABLE=1 tar -czf "$mlx_serve_tmp" -C "$packs_stage" mlx_serve
+			mlx_serve_sha8=$(shasum -a 256 "$mlx_serve_tmp" | awk '{print substr($1, 1, 8)}')
+			mlx_serve_archive="$packs_out/Cloak-Runtime-mlx-serve-$mlx_serve_sha8.tar.gz"
+			mv "$mlx_serve_tmp" "$mlx_serve_archive"
+		fi
+	fi
 	[ -n "$dev" ] || [ "${CLOAK_ALLOW_PARTIAL_PACKS:-0}" = "1" ] || { [ -f "$vm_archive" ] && [ -f "$vmlx_archive" ] && [ -f "$ppv2_archive" ] && [ -f "$orbio_archive" ]; } || { echo "ERROR: incomplete slim runtime packs (vm='$vm_archive' vmlx='$vmlx_archive' ppv2='$ppv2_archive' orbio='$orbio_archive')." >&2; exit 1; }
 
 	runtime_packs_manifest="$packs_out/packs.json"
-	python3 - "$runtime_packs_manifest" "$downloads_base" "$packs_stage" "$vmlx_archive" "$vm_archive" "$ppv2_archive" "$zcash_archive" "$orbio_archive" <<'PY'
+	python3 - "$runtime_packs_manifest" "$downloads_base" "$packs_stage" "$vmlx_archive" "$vm_archive" "$ppv2_archive" "$zcash_archive" "$orbio_archive" "$mlx_serve_archive" <<'PY'
 import json, os, sys
-out_path, base_url, stage_root, vmlx_archive, vm_archive, ppv2_archive, zcash_archive, orbio_archive = sys.argv[1:9]
+out_path, base_url, stage_root, vmlx_archive, vm_archive, ppv2_archive, zcash_archive, orbio_archive, mlx_serve_archive = sys.argv[1:10]
 packs = []
 if vmlx_archive:
     packs.append({
@@ -467,6 +497,20 @@ if orbio_archive:
         "part_files": {
             "orbio_node": "orbio_incognito/node",
             "orbio_worker": "orbio_incognito/worker/src/worker.mjs",
+        },
+    })
+if mlx_serve_archive:
+    packs.append({
+        "id": "mlx_serve",
+        "title": "mlx-serve Native Engine (macOS 26.2+)",
+        "summary": "Optional zero-Python Apple Silicon server (v26.12.4+, MIT) for batched Qwen4/oQ4e and multi-agent local chat.",
+        "archive_path": mlx_serve_archive,
+        "archive_url": f"{base_url}/{os.path.basename(mlx_serve_archive)}",
+        "staging_dir": stage_root,
+        "parts": ["mlx_serve_bin", "mlx_serve_metallib"],
+        "part_files": {
+            "mlx_serve_bin": "mlx_serve/mlx-serve",
+            "mlx_serve_metallib": "mlx_serve/lib/mlx.metallib",
         },
     })
 with open(out_path, "w", encoding="utf-8") as f:

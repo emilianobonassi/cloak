@@ -14,20 +14,22 @@ public struct Manifest: Codable, Sendable, Equatable {
         case orbioNode = "orbio_node", orbioWorker = "orbio_worker"
         case zcashWallet = "zcash_wallet", zcashSaplingSpend = "zcash_sapling_spend", zcashSaplingOutput = "zcash_sapling_output"
         case aztecHelper = "aztec_helper", aztecProver = "aztec_prover", aztecCrs = "aztec_crs"
+        case mlxServeBinary = "mlx_serve_bin", mlxServeMetallib = "mlx_serve_metallib"
         case near, sender
         static let core: [Part] = [.kernel, .initrd, .tor, .libevent, .worker, .near, .sender]
         public var installPermissions: Int {
             switch self {
-            case .worker, .vmlxWorker, .nanoWorker, .nanoEngine, .privacyPoolsNode, .orbioNode, .zcashWallet, .aztecHelper, .aztecProver, .tor, .near, .sender: 0o755
-            case .kernel, .initrd, .libevent, .vmlxMetallib, .nanoPreset, .privacyPoolsWorker, .orbioWorker, .zcashSaplingSpend, .zcashSaplingOutput, .aztecCrs: 0o644
+            case .worker, .vmlxWorker, .nanoWorker, .nanoEngine, .privacyPoolsNode, .orbioNode, .zcashWallet, .aztecHelper, .aztecProver, .mlxServeBinary, .tor, .near, .sender: 0o755
+            case .kernel, .initrd, .libevent, .vmlxMetallib, .nanoPreset, .privacyPoolsWorker, .orbioWorker, .zcashSaplingSpend, .zcashSaplingOutput, .aztecCrs, .mlxServeMetallib: 0o644
             }
         }
     }
     public enum RuntimePackID: String, Codable, Sendable, CaseIterable, Identifiable {
-        case vmlx, linuxVM = "linux_vm", privacyPoolsV2 = "anon_funds_ppv2", zcash = "anon_funds_zcash", aztec = "anon_funds_aztec", orbioIncognito = "orbio_incognito"
+        case vmlx, linuxVM = "linux_vm", privacyPoolsV2 = "anon_funds_ppv2", zcash = "anon_funds_zcash", aztec = "anon_funds_aztec", orbioIncognito = "orbio_incognito", mlxServe = "mlx_serve"
         public var id: String { rawValue }
-        public var isDirectoryPack: Bool { self == .privacyPoolsV2 || self == .zcash || self == .aztec || self == .orbioIncognito }
+        public var isDirectoryPack: Bool { self == .privacyPoolsV2 || self == .zcash || self == .aztec || self == .orbioIncognito || self == .mlxServe }
         public var isFundsPack: Bool { self == .privacyPoolsV2 || self == .zcash || self == .aztec }
+        public var requiresMacOS26_2Arm64: Bool { self == .mlxServe }
     }
     public struct RuntimePack: Codable, Sendable, Equatable, Identifiable {
         public var id: RuntimePackID
@@ -119,7 +121,7 @@ public struct Manifest: Codable, Sendable, Equatable {
         let hasBundledPPV2 = FileManager.default.isReadableFile(atPath: resources.appending(path: "anon_funds_ppv2/node").path)
         let hasBundledOrbio = FileManager.default.isReadableFile(atPath: resources.appending(path: "orbio_incognito/worker/src/worker.mjs").path)
         let bundledZcash: [Part] = FileManager.default.isReadableFile(atPath: resources.appending(path: "anon_funds_zcash/cloak-zcash-wallet").path) ? ([.zcashWallet] + (FileManager.default.isReadableFile(atPath: resources.appending(path: "anon_funds_zcash/params/sapling-spend.params").path) ? [.zcashSaplingSpend, .zcashSaplingOutput] : [])) : []
-        let expected = Part.core + (m.answerModels.contains { $0.engine == .vmlx } ? [.vmlxWorker, .vmlxMetallib] : []) + (m.answerModels.contains { $0.engine == .nano } ? [.nanoWorker, .nanoEngine, .nanoPreset] : []) + ((m.pack(.privacyPoolsV2) != nil || hasBundledPPV2) ? [.privacyPoolsNode, .privacyPoolsWorker] : []) + ((m.pack(.orbioIncognito) != nil || hasBundledOrbio) ? [.orbioNode, .orbioWorker] : []) + (m.pack(.zcash)?.parts ?? bundledZcash) + (m.pack(.aztec)?.parts ?? [])
+        let expected = Part.core + (m.answerModels.contains { $0.engine == .vmlx } ? [.vmlxWorker, .vmlxMetallib] : []) + (m.answerModels.contains { $0.engine == .nano } ? [.nanoWorker, .nanoEngine, .nanoPreset] : []) + ((m.pack(.privacyPoolsV2) != nil || hasBundledPPV2) ? [.privacyPoolsNode, .privacyPoolsWorker] : []) + ((m.pack(.orbioIncognito) != nil || hasBundledOrbio) ? [.orbioNode, .orbioWorker] : []) + (m.pack(.zcash)?.parts ?? bundledZcash) + (m.pack(.aztec)?.parts ?? []) + (m.pack(.mlxServe)?.parts ?? [])
         let pinned = Set(m.pins.map(\.part))
         guard m.pins.map(\.part).sorted(by: { $0.rawValue < $1.rawValue }) == expected.sorted(by: { $0.rawValue < $1.rawValue }),
               m.answerModels.contains(where: { $0.name == m.model }),
@@ -137,7 +139,7 @@ public struct Layout: Sendable {
     public func bundledURL(_ pin: Manifest.Pin) -> URL { bundle.appending(path: pin.path) }
     public func installedRuntimeURL(_ pin: Manifest.Pin) -> URL {
         switch pin.part {
-        case .privacyPoolsNode, .privacyPoolsWorker, .orbioNode, .orbioWorker, .zcashWallet, .zcashSaplingSpend, .zcashSaplingOutput, .aztecHelper, .aztecProver, .aztecCrs: runtimePacksRoot.appending(path: pin.path)
+        case .privacyPoolsNode, .privacyPoolsWorker, .orbioNode, .orbioWorker, .zcashWallet, .zcashSaplingSpend, .zcashSaplingOutput, .aztecHelper, .aztecProver, .aztecCrs, .mlxServeBinary, .mlxServeMetallib: runtimePacksRoot.appending(path: pin.path)
         default: runtimes.appending(path: pin.path)
         }
     }

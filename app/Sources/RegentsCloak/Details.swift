@@ -82,7 +82,11 @@ struct DetailsView: View {
     }
 
     private var runtimePacksSection: some View {
-        let stalePacks = supervisor.manifest.runtimePacks.filter { if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
+        let stalePacks = supervisor.manifest.runtimePacks.filter {
+            guard supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) else { return false }
+            if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }
+            return false
+        }
         let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
         return Section {
             if stalePacks.count > 1 {
@@ -133,13 +137,15 @@ struct DetailsView: View {
                 .tip(vmRunning ? "Stop Cloak before removing the Linux sandbox runtime." : "Remove downloaded runtime pack from disk.")
         case .stalePin:
             let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
+            let unsupported = !supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
             Button("Update \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }
-                .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
-                .tip(offline ? "Switch Connections out of Local only to update runtime packs." : "Download verified update from GitHub.")
+                .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline || unsupported)
+                .tip(unsupported ? "Requires Apple Silicon and macOS 26.2 or later." : (offline ? "Switch Connections out of Local only to update runtime packs." : "Download verified update from GitHub."))
         case .notInstalled, .failed:
             let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
-            Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline)
-                .tip(offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub.")
+            let unsupported = !supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
+            Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline || unsupported)
+                .tip(unsupported ? "Requires Apple Silicon and macOS 26.2 or later." : (offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub."))
         case .downloading, .extracting:
             Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
         }

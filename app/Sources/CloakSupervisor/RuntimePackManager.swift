@@ -152,7 +152,14 @@ public final class RuntimePackManager {
             states[id] = st
         }
     }
+    public func isPackEligibleOnThisMac(_ id: Manifest.RuntimePackID) -> Bool {
+        !id.requiresMacOS26_2Arm64 || MacHardwareProfile.supportsManagedMlxServe
+    }
     public func startDownload(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) {
+        guard isPackEligibleOnThisMac(id) else {
+            states[id] = .failed("mlx-serve runtime pack requires Apple Silicon and macOS 26.2 or later.")
+            return
+        }
         if let pack = manifest.pack(id), !state(for: id).isReady, !state(for: id).isBusy { _ = launchInstallTask(pack, explicitTransport: transport) }
     }
     public func isVerifiedOnDisk(_ id: Manifest.RuntimePackID) async -> Bool {
@@ -161,6 +168,9 @@ public final class RuntimePackManager {
         return await Self.allPinsVerified(pins, layout: layout)
     }
     public func ensureInstalled(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) async throws(Failure) {
+        guard isPackEligibleOnThisMac(id) else {
+            throw Failure(.partMissing, "\(id.rawValue): requires Apple Silicon and macOS 26.2 or later.")
+        }
         let pins = pinsForPack(id), version = versions[id]
         let verified = !pins.isEmpty && states[id]?.isBusy != true ? await Self.allPinsVerified(pins, layout: layout) : false
         let task: Task<Void, any Error>
@@ -177,6 +187,7 @@ public final class RuntimePackManager {
     }
     public func cancel(_ id: Manifest.RuntimePackID) {
         if let active = inflight[id], !active.task.isCancelled {
+            versions[id] = UUID()
             active.task.cancel()
             states[id] = active.prior
         }
@@ -195,7 +206,7 @@ public final class RuntimePackManager {
         states[id] = computeLocalState(for: id); logger.notice("removed on-demand runtime pack \(id.rawValue, privacy: .public)")
     }
     private func pinsForPack(_ id: Manifest.RuntimePackID) -> [Manifest.Pin] {
-        let fallback: [Manifest.Part] = switch id { case .vmlx: [.vmlxWorker, .vmlxMetallib]; case .linuxVM: [.kernel, .initrd]; case .privacyPoolsV2: [.privacyPoolsNode, .privacyPoolsWorker]; case .zcash: [.zcashWallet]; case .aztec: [.aztecHelper, .aztecProver, .aztecCrs]; case .orbioIncognito: [.orbioNode, .orbioWorker] }
+        let fallback: [Manifest.Part] = switch id { case .vmlx: [.vmlxWorker, .vmlxMetallib]; case .linuxVM: [.kernel, .initrd]; case .privacyPoolsV2: [.privacyPoolsNode, .privacyPoolsWorker]; case .zcash: [.zcashWallet]; case .aztec: [.aztecHelper, .aztecProver, .aztecCrs]; case .orbioIncognito: [.orbioNode, .orbioWorker]; case .mlxServe: [.mlxServeBinary, .mlxServeMetallib] }
         return (manifest.pack(id)?.parts ?? fallback).compactMap { manifest.pin(for: $0) }
     }
     private func computeLocalState(for id: Manifest.RuntimePackID) -> PackState {

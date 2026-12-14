@@ -26,6 +26,7 @@ public final class ModelDownload {
     public private(set) var isReplacing = false
     public private(set) var isVerifying = false
     public private(set) var verification: Verification?
+    public private(set) var removalError: String?
     public var secondsLeft: Double? { bytesPerSecond.flatMap { $0 > 0 ? Double(total - done) / $0 : nil } }
     private var inPlace: Set<String> = []; private var partial: [String: Int] = [:]; private var partialOnDisk: Set<String> = []; private var free: Int?
     private var willStage = false; private var stagingDone = 0
@@ -176,6 +177,7 @@ public final class ModelDownload {
             read()
         }
         guard blocked == nil else { return }
+        removalError = nil
         // A local import can finish without ever requesting a network transfer.
         pendingStart = { [onTransferStarted] transferring in
             if transferring { onTransferStarted?() }
@@ -219,24 +221,49 @@ public final class ModelDownload {
         precondition(!rewords, "the model that rewords is never removed")
         if isReplacing { cancel(); return }
         verification = nil
+        removalError = nil
         let cancellingTaskID = activeTaskID
         work?.cancel(); state = .stopped(nil)
         after { d in
             if let tid = cancellingTaskID { await d.waitForFFITaskStop(tid) }
             struct Req: Encodable { let modelsDir, modelId: String }; struct Res: Decodable { let removedFiles, preservedSidecars: [String] }
             let r: Res? = try? CloakFFI.invoke("models.delete_preserving_shared", params: Req(modelsDir: d.folder.deletingLastPathComponent().path, modelId: d.model.name))
-            if r == nil || (r?.removedFiles.isEmpty == true && r?.preservedSidecars.isEmpty == true) { try? FileManager.default.removeItem(at: d.folder) }
-            try? FileManager.default.removeItem(at: d.stagingFolder); d.read()
+            var deleteError: String?
+            if r == nil || (r?.removedFiles.isEmpty == true && r?.preservedSidecars.isEmpty == true) {
+                if FileManager.default.fileExists(atPath: d.folder.path) {
+                    do { try FileManager.default.removeItem(at: d.folder) }
+                    catch { deleteError = error.localizedDescription }
+                }
+            }
+            try? FileManager.default.removeItem(at: d.stagingFolder)
+            d.read()
+            d.syncStateFromDisk()
+            if let deleteError {
+                d.removalError = "Could not delete model files: \(deleteError)"
+            } else if d.done > 0 {
+                d.removalError = "Some model files could not be removed from disk."
+            }
         }
     }
     public func repair() {
         guard !isUnderWay else { return }
         let replace = FileManager.default.fileExists(atPath: installedFolder.path)
         guard hasSpace(in: replace ? stagingFolder : installedFolder) else { return }
+        // SM-3: Check post-read disk preconditions before committing `isReplacing` or state change.
+        let priorReplacing = isReplacing
+        let priorState = state
         isReplacing = replace
-        state = .stopped(nil)
         read()
-        if blocked == nil { begin() }
+        guard blocked == nil else {
+            isReplacing = priorReplacing
+            state = priorState
+            read()
+            syncStateFromDisk()
+            return
+        }
+        removalError = nil
+        state = .stopped(nil)
+        begin()
     }
 
     private func begin() { state = .downloading; after { await $0.download() } }
@@ -265,6 +292,9 @@ public final class ModelDownload {
                 state = .stopped(nil)
             }
         }
+        // SM-5: Refresh disk/partial state after awaiting prior queued work before starting transfer.
+        read()
+        guard blocked == nil else { return }
         var failures = 0
         while let file = files.first(where: { !Checks.isInPlace($0, in: folder) }) {
             if await LocalWeightCacheReuse.tryImportVerified(file: file, into: folder, searchRoots: reuseRoots) {
@@ -405,7 +435,14 @@ public final class ModelDownload {
     private func networkChanged(_ online: Bool) {
         self.online = online
         switch (state, online) {
-        case (.downloading, false), (.retrying, false): work?.cancel(); state = .waitingForNetwork
+        case (.downloading, false), (.retrying, false):
+            // SM-4: Wait for any in-flight FFI download task to quiesce before a reconnect begins a new one.
+            let cancellingTaskID = activeTaskID
+            work?.cancel()
+            state = .waitingForNetwork
+            if let cancellingTaskID {
+                after { d in await d.waitForFFITaskStop(cancellingTaskID) }
+            }
         case (.waitingForNetwork, true): begin()
         default: break
         }

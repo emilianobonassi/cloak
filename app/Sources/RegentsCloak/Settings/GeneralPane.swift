@@ -125,9 +125,15 @@ struct GeneralPane: View {
     private func runtimePackUpdatesSection(profile: SecurityProfile) -> some View {
         let packsBlocked = profile == .localOnly || settings.offlineSessionEnforced
         let allPacks = supervisor.manifest.runtimePacks
-        let stalePacks = allPacks.filter { if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
+        let stalePacks = allPacks.filter {
+            supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) &&
+            ({ if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false })()
+        }
         let activePacks = allPacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }
-        let failedPacks = allPacks.filter { if case .failed = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
+        let failedPacks = allPacks.filter {
+            supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) &&
+            ({ if case .failed = supervisor.runtimePacks.state(for: $0.id) { return true }; return false })()
+        }
         let visiblePacks = allPacks.filter { pack in
             switch supervisor.runtimePacks.state(for: pack.id) {
             case .stalePin, .downloading, .extracting, .failed: true
@@ -178,6 +184,7 @@ struct GeneralPane: View {
 
                 ForEach(visiblePacks) { pack in
                     let st = supervisor.runtimePacks.state(for: pack.id)
+                    let eligible = supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .center, spacing: 8) {
                             Text(pack.title).font(.callout.weight(.medium))
@@ -187,13 +194,15 @@ struct GeneralPane: View {
                             case .stalePin:
                                 Button("Update \(CloakByteFormat.string(pack.archiveSize))") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(packsBlocked)
+                                }.controlSize(.small).disabled(packsBlocked || !eligible)
+                                    .tip(eligible ? "Update \(pack.title)." : "Requires Apple Silicon and macOS 26.2 or later.")
                             case .downloading, .extracting:
                                 Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
                             case .failed:
                                 Button("Retry") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(packsBlocked)
+                                }.controlSize(.small).disabled(packsBlocked || !eligible)
+                                    .tip(eligible ? "Retry \(pack.title)." : "Requires Apple Silicon and macOS 26.2 or later.")
                             case .installed, .bundled, .notInstalled: EmptyView()
                             }
                         }

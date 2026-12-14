@@ -42,6 +42,37 @@ public struct MacHardwareProfile: Sendable, Equatable {
     public var isM5OrM5Max: Bool { generation == 5 && (tier == .base || tier == .max) }
     public var summaryBadge: String { "\(brandString) · \(memoryGiB) GB RAM" }
 
+    /// Authoritative usable physical memory ceiling:
+    /// `min(MTLDevice.recommendedMaxWorkingSetSize, physicalRAM - max(4 GiB, ceil(15%)))`.
+    public var authoritativeUsableMemoryBytes: UInt64 {
+        let fifteenPct = (memoryBytes / 100) * 15 + ((memoryBytes % 100) * 15 + 99) / 100
+        let reserve = max(UInt64(4) << 30, fifteenPct)
+        let ramCap = memoryBytes > reserve ? (memoryBytes - reserve) : 0
+        if let limit = graphicsLimitBytes, limit > 0 { return min(limit, ramCap) }
+        return ramCap
+    }
+
+    public var mlxServeGpuCeilingGiB: Int {
+        max(4, min(4096, Int(authoritativeUsableMemoryBytes >> 30)))
+    }
+
+    /// Upstream `mlx-serve` v26.12.4+ macOS binaries require Apple Silicon (`arm64`) and macOS 26.2+
+    /// (NAX Metal deployment target); macOS 15–26.1 stay on `vmlx-worker` / `llama-server`.
+    public static func supportsManagedMlxServe(isArm64: Bool, osVersion: OperatingSystemVersion) -> Bool {
+        guard isArm64 else { return false }
+        if osVersion.majorVersion != 26 { return osVersion.majorVersion > 26 }
+        return osVersion.minorVersion >= 2
+    }
+
+    public static var supportsManagedMlxServe: Bool {
+        #if arch(arm64)
+        let isArm64 = true
+        #else
+        let isArm64 = false
+        #endif
+        return supportsManagedMlxServe(isArm64: isArm64, osVersion: ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
     public func summaryBadge(freeDiskBytes: UInt64?) -> String {
         guard let freeDiskBytes else { return summaryBadge }
         let freeGB = Int((Double(freeDiskBytes) / 1_000_000_000.0).rounded())

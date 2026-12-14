@@ -42,6 +42,7 @@ public final class Supervisor {
     public private(set) var check: StatusDocument.Check?; public private(set) var problem: String?
     public private(set) var resting = false; public private(set) var commands: [[String]] = []; public private(set) var lastMemoryPressureUnload: Date?
     public let manifest: Manifest; public let runtimePacks: RuntimePackManager
+    @ObservationIgnored public let memoryGovernor: CloakFFIHandle?
     @ObservationIgnored public var door: ((Int32) -> Void)?
     public var allowStart: () -> Bool = { true }; public var allowDirectCloud: () -> Bool = { true }
     public var persistEncryptedKVCache: () -> Bool = { false }
@@ -93,7 +94,7 @@ public final class Supervisor {
         /// SHA-256 of each Sealed VM piece the start check verified, by name, for job records.
         var environment: [String: String] = [:]
     }
-    private struct Local { let model: String; let lora: String?; let relay: Relay; let ending: Ending; let follower: Task<Void, Never> }
+    private struct Local { let id = UUID(); let model: String; let lora: String?; let relay: Relay; let ending: Ending; let follower: Task<Void, Never> }
     internal final class Ending: Sendable {
         private let reason = Mutex<AnswerStop?>(nil)
         func record(_ stop: AnswerStop) { reason.withLock { $0 = $0 ?? stop } }
@@ -109,6 +110,13 @@ public final class Supervisor {
     init(manifest: Manifest, layout: Layout, hardware: Checks.Hardware, cover: @escaping @MainActor () -> Bool, restAfter: @escaping @Sendable () -> Duration?) throws {
         self.manifest = manifest; self.layout = layout; self.runtimePacks = RuntimePackManager(manifest: manifest, layout: layout)
         self.hardware = hardware; wantsCover = cover; self.restAfter = restAfter
+        let gov = try? CloakFFIHandle(kind: "memory_governor", config: ["heavyIdleTimeoutSecs": 120])
+        if let gov {
+            struct BudgetReq: Encodable { let usableRam, sealedVmBytes, darkbloomReserve, marginBytes: UInt64 }
+            let usable = MacHardwareProfile.current.authoritativeUsableMemoryBytes
+            let _: [String: Bool]? = try? gov.call("set_memory_budget", params: BudgetReq(usableRam: usable, sealedVmBytes: 0, darkbloomReserve: 0, marginBytes: 0))
+        }
+        self.memoryGovernor = gov
         try Places.makeOwnerOnly(layout.bootFiles); try Guest.removeBootFiles(in: layout.bootFiles)
         installMemoryPressureMonitor()
     }
@@ -250,6 +258,24 @@ public final class Supervisor {
                 if !t.isEmpty { h(t) }
             }
         }
+        var acquiredGovernorLease = false
+        if let gov = memoryGovernor {
+            struct AcqReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
+            struct AcqRes: Decodable { let blockedByInFlight: String? }
+            if let plan: AcqRes = try? gov.call("acquire_heavy", params: AcqReq(kind: "localChat", modelId: model.name, estimatedBytes: model.memory)) {
+                if let blocker = plan.blockedByInFlight {
+                    logger.warning("MemoryGovernor blocked overlapping heavy localChat load while \(blocker, privacy: .public) is active")
+                    throw .failed(.workerUnavailable)
+                }
+                acquiredGovernorLease = true
+            }
+        }
+        defer {
+            if acquiredGovernorLease, let gov = memoryGovernor {
+                struct RelReq: Encodable { let kind, modelId: String }
+                let _: [String: Bool]? = try? gov.call("release_heavy", params: RelReq(kind: "localChat", modelId: model.name))
+            }
+        }
         let raw = await relay.answer(
             to: request, as: .conversation,
             onWaking: onStage.map { h in { @Sendable in h(.startingModel) } },
@@ -310,12 +336,15 @@ public final class Supervisor {
             }
         }
         let relay = Relay(resting: .init(after: restAfter, start: start, changed: { change.yield(.relay($0)) }))
-        let follower = Task { for await c in changes { guard !Task.isCancelled else { return }; followLocal(c) } }
-        local = Local(model: model.name, lora: lora?.name, relay: relay, ending: ending, follower: follower)
+        let localID = UUID()
+        let follower = Task { for await c in changes { guard !Task.isCancelled else { return }; followLocal(id: localID, change: c) } }
+        local = Local(id: localID, model: model.name, lora: lora?.name, relay: relay, ending: ending, follower: follower)
         return (relay, ending)
     }
 
-    private func followLocal(_ change: LocalChange) {
+    private func followLocal(id: UUID, change: LocalChange) {
+        // SM-1: Ignore stale teardown callbacks from a replaced local worker instance.
+        guard local?.id == id else { return }
         switch change {
         case .loading: localWorker = .loading
         case .relay(.woke(let w)): logger.info("a worker is ready for Local chats"); localWorker = .up(w.processIdentifier)
@@ -328,7 +357,18 @@ public final class Supervisor {
     private func endLocal(_ reason: AnswerStop? = nil) {
         guard let local else { return }
         self.local = nil; localWorker = .none; if let reason { local.ending.record(reason) }; local.follower.cancel()
-        localEnding = Task { [before = localEnding, relay = local.relay] in await before?.value; await relay.finish() }
+        if let gov = memoryGovernor {
+            struct BeginReq: Encodable { let kind, modelId: String }
+            let _: [String: Bool]? = try? gov.call("begin_cancel", params: BeginReq(kind: "localChat", modelId: local.model))
+        }
+        localEnding = Task { [before = localEnding, relay = local.relay, gov = memoryGovernor, modelName = local.model] in
+            await before?.value
+            await relay.finish()
+            if let gov {
+                struct AdvReq: Encodable { let kind, modelId, phase: String }
+                let _: [String: Bool]? = try? gov.call("advance_cancel_phase", params: AdvReq(kind: "localChat", modelId: modelName, phase: "computeQuiescent"))
+            }
+        }
     }
 
     private func requireDirectAllowed() throws {
