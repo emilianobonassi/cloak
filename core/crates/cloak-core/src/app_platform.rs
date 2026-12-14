@@ -931,6 +931,7 @@ pub fn domain_catalog_json() -> Value {
             "readToolCount": d.read_tools.len(),
             "proposeToolCount": d.propose_tools.len(),
             "remoteSafe": d.remote_safe,
+            "remoteProposeSafe": d.remote_propose_safe,
         })).collect::<Vec<_>>()
     })
 }
@@ -1331,31 +1332,58 @@ pub fn collect_pending_proposals(
         }
     }
 
-    // 6. Optional forward-compatible Personal Agent Home proposals & Yukon pending receipt drift
-    let ah_path = data_dir.join("agent-home").join("proposals.json");
-    if let Ok(Some(Value::Array(props))) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) {
+    // 6. Personal Agent Home proposals (`agent-home/packs.json` live store + `agent-home/proposals.json`) & Yukon pending receipt drift
+    let mut seen_agent_home_ids: BTreeSet<String> = BTreeSet::new();
+    let ah_sources = [
+        (data_dir.join("agent-home").join("packs.json"), true),
+        (data_dir.join("agent-home").join("proposals.json"), false),
+    ];
+    for (ah_path, wrapped) in ah_sources {
+        let Ok(Some(raw)) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) else {
+            continue;
+        };
+        let props_opt = if wrapped {
+            raw.get("proposals").and_then(Value::as_array)
+        } else {
+            raw.as_array()
+        };
+        let Some(props) = props_opt else { continue };
         for p in props {
             let st_raw = p.get("status").and_then(Value::as_str).unwrap_or("");
             if !matches!(st_raw, "pending" | "stale") {
                 continue;
             }
+            let id = p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").to_string();
+            if !seen_agent_home_ids.insert(id.clone()) {
+                continue;
+            }
             let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
             let drifted = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
-            let status = if st_raw == "stale" || drifted { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending };
+            let expired = p.get("expiresAt")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) <= now);
+            let (status, stale_reason) = if expired {
+                (PendingProposalStatus::Stale, Some("Proposal expired before approval — rehearse again.".into()))
+            } else if st_raw == "stale" || drifted {
+                (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
             items.push(PendingProposalItem {
-                id: p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").into(),
+                id,
                 domain_id: p.get("domain").and_then(Value::as_str).unwrap_or("agent_home").into(),
                 domain_title: "Agent Home".into(),
                 sphere: "connectedApps".into(),
                 tab_id: "permissions".into(),
-                target_id: None,
+                target_id: p.get("projectId").and_then(Value::as_str).map(str::to_string),
                 title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Agent Proposal").into(),
                 exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Review proposed agent action.").into(),
-                proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),
+                proposed_by: p.get("principalLabel").or_else(|| p.get("destinationLabel")).and_then(Value::as_str).unwrap_or("Connected Agent").into(),
                 status,
-                created_at: p.get("createdAt").and_then(Value::as_str).unwrap_or("").into(),
-                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64),
-                stale_reason: (status == PendingProposalStatus::Stale).then(|| "Security posture changed after rehearsal — re-prepare.".into()),
+                created_at: p.get("createdAt").or_else(|| p.get("expiresAt")).and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64).filter(|&c| c > 0),
+                stale_reason,
             });
         }
     }

@@ -208,6 +208,23 @@ public struct HermesCloudFindingDTO: Codable, Equatable, Sendable, Identifiable 
 public struct HermesCloudAuditReportDTO: Codable, Equatable, Sendable { public let profileName: String; public let scannedFiles, secretFindingCount, piiFindingCount: Int; public let clean: Bool; public let findings: [HermesCloudFindingDTO]; public let summary: String }
 public struct HermesCloudBundleFileDTO: Codable, Equatable, Sendable, Identifiable { public let relativePath, sha256: String; public let byteLen, secretsRedacted, piiMasked: Int; public var id: String { relativePath } }
 public struct HermesCloudBundleExportDTO: Codable, Equatable, Sendable { public let profileName, outputDir, exportedAt, bundleSha256, summary: String; public let files: [HermesCloudBundleFileDTO]; public let excludedFiles: [String]; public let totalSecretsRedacted, totalPiiMasked: Int }
+public struct RemoteMCPDomainGrantDTO: Codable, Equatable, Sendable {
+    public var read: Bool
+    public var propose: Bool
+    public init(read: Bool = false, propose: Bool = false) {
+        self.read = read
+        self.propose = propose
+    }
+}
+public struct DomainMcpDescriptorDTO: Codable, Equatable, Sendable, Identifiable {
+    public let domainId, displayName, sphere, tabId, postureSupport: String
+    public let toolCount, readToolCount, proposeToolCount: Int
+    public let remoteSafe: Bool
+    public let remoteProposeSafe: Bool?
+    public var id: String { domainId }
+    public var allowsRemotePropose: Bool { remoteSafe && (remoteProposeSafe ?? false) && proposeToolCount > 0 }
+}
+public struct DomainCatalogDTO: Codable, Equatable, Sendable { public let domains: [DomainMcpDescriptorDTO] }
 public struct HermesRemoteMcpLeaseSummaryDTO: Codable, Equatable, Sendable, Identifiable { public let id, label, tokenPrefix, createdAt, expiresAt: String; public let remainingMinutes: Int64; public let allowedTools: [String]; public let callCount, secretsRedactedCount: UInt64 }
 public struct HermesRemoteMcpStatusDTO: Codable, Equatable, Sendable { public let allowedByProfile: Bool; public let blockedReason: String?; public let activeLeases: [HermesRemoteMcpLeaseSummaryDTO] }
 public struct HermesRemoteMcpCreateOutcomeDTO: Codable, Equatable, Sendable { public let lease: HermesRemoteMcpLeaseSummaryDTO; public let oneTimeToken, sshTunnelCommand, tailscaleServeCommand, remoteHermesYamlSnippet: String; public let remoteMcpJsonSnippet: String? }
@@ -296,7 +313,56 @@ public extension CloakFFI {
     static func exportHermesCloudBundle(profileName: String? = nil, home: String, outputDir: String, maskPII: Bool = true, privateWords: [String] = []) throws -> HermesCloudBundleExportDTO { struct R: Encodable { let profileName: String?; let home, outputDir: String; let maskPii: Bool; let privateWords: [String] }; return try invoke("agents.export_hermes_cloud_bundle", params: R(profileName: profileName, home: home, outputDir: outputDir, maskPii: maskPII, privateWords: privateWords)) }
     static func hermesRemoteMCPStatus(dataDir: String? = nil, securityProfile: String, offlineSessionEnforced: Bool) throws -> HermesRemoteMcpStatusDTO { struct R: Encodable { let dataDir: String?; let securityProfile: String; let offlineSessionEnforced: Bool }; return try invoke("agents.hermes_remote_mcp_status", params: R(dataDir: dataDir, securityProfile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)) }
     static func createHermesRemoteMCPLease(dataDir: String? = nil, doorPort: UInt16, label: String, ttlMinutes: UInt32 = 60, allowMemory: Bool = false, allowWriteDraft: Bool = false, securityProfile: String, offlineSessionEnforced: Bool) throws -> HermesRemoteMcpCreateOutcomeDTO { struct R: Encodable { let dataDir: String?; let doorPort: UInt16; let label: String; let ttlMinutes: UInt32; let allowMemory, allowWriteDraft: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }; return try invoke("agents.hermes_remote_mcp_create", params: R(dataDir: dataDir, doorPort: doorPort, label: label, ttlMinutes: ttlMinutes, allowMemory: allowMemory, allowWriteDraft: allowWriteDraft, securityProfile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)) }
-    static func createRemoteMCPLease(dataDir: String? = nil, doorPort: UInt16, label: String, ttlMinutes: UInt32 = 60, allowContextRead: Bool = true, allowMemory: Bool = false, allowWriteDraft: Bool = false, allowTaskmarketRead: Bool = false, allowTaskmarketPropose: Bool = false, securityProfile: String, offlineSessionEnforced: Bool) throws -> HermesRemoteMcpCreateOutcomeDTO { struct R: Encodable { let dataDir: String?; let doorPort: UInt16; let label: String; let ttlMinutes: UInt32; let allowContextRead, allowMemory, allowWriteDraft, allowTaskmarketRead, allowTaskmarketPropose: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }; return try invoke("agents.remote_mcp_create", params: R(dataDir: dataDir, doorPort: doorPort, label: label, ttlMinutes: ttlMinutes, allowContextRead: allowContextRead, allowMemory: allowMemory, allowWriteDraft: allowWriteDraft, allowTaskmarketRead: allowTaskmarketRead, allowTaskmarketPropose: allowTaskmarketPropose, securityProfile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)) }
+    static func appPlatformDomainCatalog() throws -> DomainCatalogDTO {
+        struct EmptyParams: Encodable {}
+        return try invoke("app_platform.domain_catalog", params: EmptyParams())
+    }
+    static func createRemoteMCPLease(
+        dataDir: String? = nil,
+        doorPort: UInt16,
+        label: String,
+        ttlMinutes: UInt32 = 60,
+        allowContextRead: Bool = true,
+        allowMemory: Bool = false,
+        allowWriteDraft: Bool = false,
+        allowTaskmarketRead: Bool = false,
+        allowTaskmarketPropose: Bool = false,
+        domainGrants: [String: RemoteMCPDomainGrantDTO] = [:],
+        securityProfile: String,
+        offlineSessionEnforced: Bool
+    ) throws -> HermesRemoteMcpCreateOutcomeDTO {
+        struct R: Encodable {
+            let dataDir: String?
+            let doorPort: UInt16
+            let label: String
+            let ttlMinutes: UInt32
+            let allowContextRead: Bool
+            let allowMemory: Bool
+            let allowWriteDraft: Bool
+            let allowTaskmarketRead: Bool
+            let allowTaskmarketPropose: Bool
+            let domainGrants: [String: RemoteMCPDomainGrantDTO]
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
+        return try invoke(
+            "agents.remote_mcp_create",
+            params: R(
+                dataDir: dataDir,
+                doorPort: doorPort,
+                label: label,
+                ttlMinutes: ttlMinutes,
+                allowContextRead: allowContextRead,
+                allowMemory: allowMemory,
+                allowWriteDraft: allowWriteDraft,
+                allowTaskmarketRead: allowTaskmarketRead,
+                allowTaskmarketPropose: allowTaskmarketPropose,
+                domainGrants: domainGrants,
+                securityProfile: securityProfile,
+                offlineSessionEnforced: offlineSessionEnforced
+            )
+        )
+    }
     static func buildHarnessLaunchPlan(toolID: String, toolName: String, toolPath: String, workspacePath: String, promptSeed: String, taskID: String, doorPort: UInt16, customTemplate: String? = nil) throws -> HarnessLaunchPlanDTO { struct T: Encodable { let id, name, path: String; let wired, wsl: Bool }; struct R: Encodable { let tool: T; let workspacePath, promptSeed, taskId: String; let doorPort: UInt16; let customTemplate: String? }; return try invoke("agents.build_harness_launch_plan", params: R(tool: T(id: toolID, name: toolName, path: toolPath, wired: false, wsl: false), workspacePath: workspacePath, promptSeed: promptSeed, taskId: taskID, doorPort: doorPort, customTemplate: customTemplate)) }
     @discardableResult static func revokeHermesRemoteMCPLease(dataDir: String? = nil, leaseID: String? = nil) throws -> Int { struct R: Encodable { let dataDir, leaseId: String? }; struct O: Decodable { let revoked: Int }; return try (invoke("agents.hermes_remote_mcp_revoke", params: R(dataDir: dataDir, leaseId: leaseID)) as O).revoked }
     static func validateHermesRemoteMCPToken(dataDir: String? = nil, token: String, securityProfile: String, offlineSessionEnforced: Bool) throws -> HermesRemoteMcpValidatedDTO? { struct R: Encodable { let dataDir: String?; let token, securityProfile: String; let offlineSessionEnforced: Bool }; return try invoke("agents.hermes_remote_mcp_validate", params: R(dataDir: dataDir, token: token, securityProfile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)) }

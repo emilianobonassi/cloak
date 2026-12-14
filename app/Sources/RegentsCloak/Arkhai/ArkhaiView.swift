@@ -1,5 +1,6 @@
 import CloakChat
 import CloakControl
+import CloakDoor
 import CloakSupervisor
 import SwiftUI
 
@@ -8,6 +9,7 @@ struct ArkhaiView: View {
     let chatAvailable: Bool
     var isVisible = true
     var supervisor: Supervisor? = nil
+    var door: Door? = nil
     var darkbloomRunning = false
     var antseedRunning = false
     var onExternalURL: ((URL) -> Void)? = nil
@@ -497,7 +499,8 @@ private struct ArkhaiPlanner: View {
             bountyComputeUSD: $bountyComputeUSD,
             onNotice: { postNotice($0, tone: $1) },
             onNavigateSphere: parent.onNavigateSphere,
-            onOpenWorkTab: parent.onOpenWorkTab
+            onOpenWorkTab: parent.onOpenWorkTab,
+            door: parent.door
         )
         Section("Isolated Local Chat review brief") {
             switch value.reviewState(in: rows) {

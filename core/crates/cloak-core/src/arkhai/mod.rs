@@ -3,8 +3,7 @@
 pub mod mcp;
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Duration, Utc};
@@ -14,12 +13,12 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::app_platform::{EgressTransport, OwnerOnlyJournal, evaluate_egress_policy};
 use crate::jcs::{MAX_JS_SAFE_INTEGER, sha256_prefixed_jcs};
 use crate::models::detect_system_memory_gib;
 use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 use crate::spend_guard::parse_usd_to_micro;
-use crate::storage;
 use crate::taskmarket::{scan_brief_for_prompt_injection, scan_for_disclosure};
 use crate::vault::is_valid_evm_address;
 
@@ -129,26 +128,33 @@ pub fn evaluate_arkhai_network_posture(
     offline_session_enforced: bool,
     has_tor_socket: bool,
 ) -> ArkhaiNetworkPosture {
-    let (allowed, via_tor, summary, reason) = if offline_session_enforced {
-        (false, false, "Offline Session · Local simulation", Some("Offline Session blocks Arkhai egress."))
+    let prefer_tor = security_profile == SecurityProfile::AnonCloud || has_tor_socket;
+    let dec = evaluate_egress_policy(
+        security_profile,
+        offline_session_enforced,
+        prefer_tor,
+        has_tor_socket,
+        EgressTransport::HttpsTorCapable,
+    );
+    let via_tor = !offline_session_enforced && (dec.use_tor || security_profile == SecurityProfile::AnonCloud);
+    let summary = if offline_session_enforced {
+        "Offline Session · Local simulation"
     } else {
         match security_profile {
-            SecurityProfile::LocalOnly => (false, false, "Local-only · Zero outbound", Some("Local-only Mode blocks outbound egress. Local simulation stays available.")),
-            SecurityProfile::AnonCloud => (
-                has_tor_socket, true,
-                if has_tor_socket { "Anon Cloud · Tor-routed" } else { "Anon Cloud · Waiting for Tor" },
-                (!has_tor_socket).then_some("Anon Cloud requires Tor — clearnet blocked."),
-            ),
-            SecurityProfile::PrivateCloud => (
-                true, has_tor_socket,
-                if has_tor_socket { "Private Cloud · Tor-assisted" } else { "Private Cloud · Policy-gated" },
-                None,
-            ),
+            SecurityProfile::LocalOnly => "Local-only · Zero outbound",
+            SecurityProfile::AnonCloud if dec.allowed => "Anon Cloud · Tor-routed",
+            SecurityProfile::AnonCloud => "Anon Cloud · Waiting for Tor",
+            SecurityProfile::PrivateCloud if via_tor => "Private Cloud · Tor-assisted",
+            SecurityProfile::PrivateCloud => "Private Cloud · Policy-gated",
         }
     };
     ArkhaiNetworkPosture {
-        security_profile, offline_session_enforced, allowed, via_tor,
-        summary: summary.into(), block_reason: reason.map(str::to_string),
+        security_profile,
+        offline_session_enforced,
+        allowed: dec.allowed,
+        via_tor,
+        summary: summary.into(),
+        block_reason: dec.reason,
     }
 }
 
@@ -687,7 +693,22 @@ fn parse_smi(raw: &str) -> (String, u32, u32, Option<bool>, Option<u32>, Option<
             let num = || l.chars().filter(|x| x.is_ascii_digit()).collect::<String>().parse::<u32>().ok();
             if let Some(v) = l.strip_suffix("mib").and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v.div_ceil(1024)); }
             else if let Some(v) = l.strip_suffix("gib").or_else(|| l.strip_suffix("gb")).and_then(|s| s.trim().parse::<u32>().ok()) { vram = vram.min(v); }
-            else if l.contains("ecc") { ecc = Some(l.contains("on") || l.contains("enabled") || l.contains("true")); }
+            else if l.contains("ecc") {
+                let on = l.contains("on") || l.contains("enabled") || l.contains("true");
+                if !on {
+                    ecc = Some(false);
+                } else if ecc.is_none() {
+                    ecc = Some(true);
+                }
+            }
+            else if l == "enabled" || l == "disabled" {
+                let on = l == "enabled";
+                if !on {
+                    ecc = Some(false);
+                } else if ecc.is_none() {
+                    ecc = Some(true);
+                }
+            }
             else if l.contains("nvlink") { nvl = num().or(nvl); }
             else if l.contains("tflops") { tf = num().or(tf); }
         }
@@ -784,36 +805,47 @@ pub fn check_bounty_compute_margin(_bounty_id: &str, payout: u64, cost: u64) -> 
 }
 
 pub struct ArkhaiJournal {
-    path: PathBuf,
+    journal: OwnerOnlyJournal<JournalState>,
 }
 
 impl ArkhaiJournal {
     pub fn open(data_dir: &Path) -> Result<Self, ArkhaiError> {
-        storage::make_owner_only_dir(data_dir)?;
-        Ok(Self { path: data_dir.join(JOURNAL_FILE) })
+        Ok(Self { journal: OwnerOnlyJournal::with_max_bytes(data_dir.join(JOURNAL_FILE), MAX_JOURNAL_BYTES) })
     }
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn path(&self) -> &Path { self.journal.path() }
 
-    fn load(&self) -> Result<JournalState, ArkhaiError> {
-        let meta = match fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JournalState::default()),
-            Err(e) => return Err(ArkhaiError::Io(e)),
-        };
-        ensure(!meta.file_type().is_symlink(), "invalid_input", "refusing symlinked Arkhai journal")?;
-        ensure(meta.len() <= MAX_JOURNAL_BYTES, "invalid_input", "Arkhai journal exceeds 4 MiB limit")?;
-        serde_json::from_slice(&fs::read(&self.path)?)
-            .map_err(|e| ArkhaiError::coded("serialization_error", format!("corrupt journal: {e}")))
+    fn map_io(e: std::io::Error) -> ArkhaiError {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return ArkhaiError::coded("invalid_input", format!("refusing symlinked Arkhai journal: {e}"));
+        }
+        let msg = e.to_string();
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
+                ArkhaiError::coded("invalid_input", msg)
+            }
+            std::io::ErrorKind::InvalidData if msg.contains("cap") => {
+                ArkhaiError::coded("invalid_input", msg)
+            }
+            std::io::ErrorKind::InvalidData => {
+                ArkhaiError::coded("serialization_error", format!("corrupt journal: {msg}"))
+            }
+            _ => ArkhaiError::Io(e),
+        }
     }
 
     fn mutate<T>(&self, f: impl FnOnce(&mut JournalState) -> Result<T, ArkhaiError>) -> Result<T, ArkhaiError> {
-        storage::with_file_lock(&self.path, || {
-            let mut st = self.load()?;
-            let out = f(&mut st)?;
-            let bytes = serde_json::to_vec_pretty(&st).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
-            storage::write_owner_only_atomically(&self.path, &bytes)?;
-            Ok(out)
-        })
+        let mut domain_err: Option<ArkhaiError> = None;
+        match self.journal.mutate(|st| match f(st) {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                domain_err = Some(e);
+                Err(std::io::Error::other("arkhai_domain_err"))
+            }
+        }) {
+            Ok(out) => Ok(out),
+            Err(io_err) => Err(domain_err.unwrap_or_else(|| Self::map_io(io_err))),
+        }
     }
 
     fn deal_mut<'a>(s: &'a mut JournalState, id: &str) -> Result<&'a mut AlkahestDeal, ArkhaiError> {
@@ -851,15 +883,7 @@ impl ArkhaiJournal {
     }
 
     pub fn snapshot(&self, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
-        let s = storage::with_file_lock(&self.path, || {
-            let mut st = self.load()?;
-            if Self::reconcile_st(&mut st, now) > 0 {
-                let bytes = serde_json::to_vec_pretty(&st)
-                    .map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
-                storage::write_owner_only_atomically(&self.path, &bytes)?;
-            }
-            Ok::<_, ArkhaiError>(st)
-        })?;
+        let (s, _) = self.journal.read_or_reconcile(|st| Self::reconcile_st(st, now) > 0).map_err(Self::map_io)?;
         let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
         Ok(ArkhaiSnapshot {
             evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
@@ -974,7 +998,7 @@ impl ArkhaiJournal {
     }
 
     pub fn get_deal(&self, deal_id: &str) -> Result<AlkahestDeal, ArkhaiError> {
-        let s = storage::with_file_lock(&self.path, || self.load())?;
+        let s = self.journal.load_read_only().map_err(Self::map_io)?;
         s.deals.into_iter().find(|d| d.deal_id == deal_id).ok_or_else(|| ArkhaiError::coded("not_found", deal_id))
     }
 

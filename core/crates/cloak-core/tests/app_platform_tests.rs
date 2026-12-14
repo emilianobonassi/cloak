@@ -500,3 +500,113 @@ fn state_machine_audit_regressions_journal_write_cap_arkhai_proposals_and_scienc
     let arkhai_anon = anon.items.iter().find(|i| i.id == "prop-live").expect("arkhai under AnonCloud");
     assert_eq!(arkhai_anon.status, PendingProposalStatus::Stale);
 }
+
+#[test]
+fn agent_home_live_packs_proposals_surfaced_with_expiry_epoch_drift_and_dedup() {
+    use chrono::Utc;
+    use cloak_core::agent_home::{
+        PolicyDimensions, PolicyEpochStore, Principal, PrincipalKind, ProjectContextPack,
+        ProjectContextPackStore,
+    };
+    use uuid::Uuid;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let approved_dir = d.join("approved-notes");
+    fs::create_dir_all(&approved_dir).unwrap();
+    let now = Utc::now();
+
+    let mut epoch_store = PolicyEpochStore::open(d);
+    let live_policy = epoch_store.observe(PolicyDimensions::default(), now).unwrap();
+    assert_eq!(live_policy.policy_epoch, 1);
+
+    let mut pack_store = ProjectContextPackStore::open(d).unwrap();
+    let project_id = Uuid::new_v4();
+    pack_store
+        .upsert_pack(
+            ProjectContextPack {
+                project_id,
+                name: "Platform Audit".into(),
+                pack_version: 1,
+                pack_sha256: String::new(),
+                approved_folders: vec![approved_dir.to_string_lossy().into_owned()],
+                output_folder: None,
+                private_terms: vec![],
+                local_notes: "Live packs proposal test".into(),
+                allowed_providers: vec![],
+                max_task_cost_micro_usd: None,
+                handoff_artifacts: vec![],
+                updated_at: now,
+            },
+            now,
+        )
+        .unwrap();
+
+    let claude = Principal {
+        principal_id: Uuid::new_v4(),
+        kind: PrincipalKind::LocalApp,
+        label: "Claude Code".into(),
+        parent_principal_id: None,
+        harness_id: Some("claude_code".into()),
+    };
+    let prop = pack_store
+        .rehearse_handoff(
+            &claude,
+            &live_policy,
+            project_id,
+            "Arch Handoff",
+            "Clean architecture summary.",
+            now,
+        )
+        .unwrap();
+    let prop_id = prop.proposal_id.to_string();
+
+    // Live proposal written by ProjectContextPackStore into `agent-home/packs.json` MUST surface as Pending.
+    let live = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, 1);
+    let item = live.items.iter().find(|i| i.id == prop_id).expect("live packs.json proposal");
+    assert_eq!(item.status, PendingProposalStatus::Pending);
+    assert_eq!(item.domain_id, "agent_home");
+    assert_eq!(item.target_id.as_deref(), Some(project_id.to_string().as_str()));
+    assert_eq!(item.cost_micro_usd, None);
+
+    // Epoch drift flips the live packs.json proposal to Stale fail-closed.
+    let drifted = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, 2);
+    let drifted_item = drifted.items.iter().find(|i| i.id == prop_id).expect("drifted proposal");
+    assert_eq!(drifted_item.status, PendingProposalStatus::Stale);
+
+    // Duplicate ID in legacy `proposals.json` is deduplicated; expired entry in `proposals.json` is Stale.
+    fs::write(
+        d.join("agent-home").join("proposals.json"),
+        serde_json::to_vec_pretty(&json!([
+            {
+                "proposalId": prop_id,
+                "domain": "agent_home",
+                "status": "pending",
+                "policyEpoch": 1,
+                "plainEnglishSummary": "Duplicate entry",
+                "exactEffect": "Should be deduplicated"
+            },
+            {
+                "proposalId": "prop-expired-ah",
+                "domain": "agent_home",
+                "status": "pending",
+                "policyEpoch": 1,
+                "expiresAt": "2020-01-01T00:00:00Z",
+                "plainEnglishSummary": "Expired rehearsal",
+                "exactEffect": "Expired before approval"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let combined = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, 1);
+    assert_eq!(combined.items.iter().filter(|i| i.id == prop_id).count(), 1);
+    let exp = combined
+        .items
+        .iter()
+        .find(|i| i.id == "prop-expired-ah")
+        .expect("expired proposal");
+    assert_eq!(exp.status, PendingProposalStatus::Stale);
+    assert!(exp.stale_reason.as_deref().unwrap_or("").contains("expired"));
+}

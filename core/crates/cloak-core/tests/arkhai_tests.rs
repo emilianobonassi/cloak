@@ -424,13 +424,37 @@ fn hardware_truth_handles_real_h200_h100_mib_and_journal_guards() {
     );
     assert!(!a100_40.passed && a100_40.delivered_vram_gb == 40);
 
-    // P1-5: Read-only snapshot on empty dir MUST NOT create arkhai_deals.json.
+    // P1-5: Read-only snapshot on empty dir MUST NOT create arkhai_deals.json or any .lock file.
     let empty_dir = tempdir().unwrap();
     let empty_j = ArkhaiJournal::open(empty_dir.path()).unwrap();
     let posture = evaluate_arkhai_network_posture(SecurityProfile::LocalOnly, false, false);
     let snap = empty_j.snapshot(posture.clone(), now).unwrap();
     assert!(snap.deals.is_empty());
     assert!(!empty_j.path().exists(), "read-only snapshot must not create journal file");
+    assert_eq!(std::fs::read_dir(empty_dir.path()).unwrap().count(), 0, "read-only snapshot must not leave lock files");
+
+    // Real `nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader` parsing + fail-closed ECC.
+    let real_smi_ok = cloak_core::evaluate_hardware_probe(
+        ArkhaiGpu::H200,
+        2,
+        &HardwareProbeInput {
+            raw_text: Some("NVIDIA H200, 143771 MiB, Enabled\nNVIDIA H200, 143771 MiB, Enabled".into()),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(real_smi_ok.passed && real_smi_ok.ecc_enabled == Some(true) && real_smi_ok.delivered_count == 2);
+
+    let real_smi_mixed_ecc = cloak_core::evaluate_hardware_probe(
+        ArkhaiGpu::H200,
+        2,
+        &HardwareProbeInput {
+            raw_text: Some("NVIDIA H200, 143771 MiB, Disabled\nNVIDIA H200, 143771 MiB, Enabled".into()),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(!real_smi_mixed_ecc.passed && real_smi_mixed_ecc.ecc_enabled == Some(false));
 
     // P2-3: Oversized (> 4 MiB) and symlinked journals fail closed.
     let big_dir = tempdir().unwrap();

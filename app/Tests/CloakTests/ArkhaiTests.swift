@@ -231,4 +231,24 @@ struct ArkhaiTests {
         #expect(huge.truncated)
         #expect(huge.text.split(whereSeparator: \.isNewline).count == 16)
     }
+
+    @Test("guardedHardwareProbeCommand strips newlines, control chars, and Unicode bidi overrides")
+    func guardedHardwareProbeCommandSanitizesShellComments() {
+        let cmd = ArkhaiDraft.guardedHardwareProbeCommand(
+            reference: "rack-west\nrm -rf /\u{202E}spoof\r\tbox",
+            dealId: "ark-123\nwhoami"
+        )
+        let lines = cmd.components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines[0].hasPrefix("# Arkhai SCM hardware probe"))
+        #expect(!lines[0].contains("\r"))
+        #expect(!lines[0].unicodeScalars.contains { $0.value == 0x202E })
+        #expect(lines[1] == "nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader")
+
+        let emptyMeta = ArkhaiDraft.guardedHardwareProbeCommand(reference: "   \n\t", dealId: "")
+        let emptyLines = emptyMeta.components(separatedBy: "\n")
+        #expect(emptyLines.count == 2)
+        #expect(emptyLines[0].hasPrefix("# Arkhai SCM hardware probe"))
+        #expect(emptyLines[1] == "nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader")
+    }
 }
