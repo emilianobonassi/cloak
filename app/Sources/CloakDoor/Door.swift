@@ -1321,6 +1321,7 @@ public final class Door {
             "pearl_redirect_refused", "pearl_unauthorized", "pearl_credit_exhausted",
             "pearl_model_not_found", "pearl_bad_request", "pearl_rate_limited",
             "pearl_spend_cap_exceeded", "pearl_tor_required", "pearl_schema_invalid",
+            "pearl_unsupported_control",
         ].contains(code)
     }
 
