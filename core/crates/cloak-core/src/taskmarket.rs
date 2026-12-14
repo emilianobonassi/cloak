@@ -2831,6 +2831,11 @@ pub fn read_safe_mcp_staging_bytes(
             "Refusing to stage sensitive credential, key, or Taskmarket internal paths.".into(),
         ));
     };
+    if std::fs::symlink_metadata(&canon).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(TaskmarketError::AuthorizationDenied(
+            "Refusing to read non-regular file (FIFO, socket, device, or directory).".into(),
+        ));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
