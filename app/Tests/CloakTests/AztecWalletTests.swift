@@ -709,6 +709,149 @@ struct AztecWalletTests {
         try await Task.sleep(for: .milliseconds(600))
         #expect(Darwin.kill(pid2, 0) != 0)
     }
+
+    @Test("Aztec broker sandbox and Tor URLSessions attach CloakNoRedirectDelegate and never follow HTTP 302 redirects")
+    func brokerSessionsBlock302RedirectsOnSandboxAndTor() async throws {
+        let trapServer = try LoopbackHTTPFixtureServer(
+            response: "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nLEAKED"
+        )
+        defer { trapServer.stop() }
+
+        let redirectLocation = "http://127.0.0.1:\(trapServer.port)/escaped"
+        let redirectServer = try LoopbackHTTPFixtureServer(
+            response: "HTTP/1.1 302 Found\r\nLocation: \(redirectLocation)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        defer { redirectServer.stop() }
+
+        let redirectURL = try #require(URL(string: "http://127.0.0.1:\(redirectServer.port)/rpc"))
+        let brokerReq = AztecBrokerRequest(
+            type: "broker_http",
+            id: 42,
+            role: "aztec_sync",
+            opId: "op-302",
+            method: "POST",
+            url: redirectURL.absoluteString,
+            headers: ["content-type": "application/json"],
+            bodyBase64: Data("{}".utf8).base64EncodedString()
+        )
+
+        // 1. Sandbox loopback session: verifies CloakNoRedirectDelegate + empty proxy dict + zero 302 follow.
+        let sandboxSession = AztecBrokerHTTP.makeSandboxLoopbackSession()
+        defer { sandboxSession.invalidateAndCancel() }
+        #expect(sandboxSession.delegate is CloakNoRedirectDelegate)
+        #expect(sandboxSession.configuration.connectionProxyDictionary?.isEmpty == true)
+
+        let (_, rawSandboxResp) = try await sandboxSession.data(for: URLRequest(url: redirectURL))
+        #expect((rawSandboxResp as? HTTPURLResponse)?.statusCode == 302)
+        #expect(trapServer.requestCount == 0)
+
+        let sandboxReply = await AztecBrokerHTTP.perform(brokerReq, url: redirectURL, session: sandboxSession)
+        #expect(sandboxReply.ok == nil)
+        #expect(sandboxReply.error?.code == "redirect_blocked")
+        #expect(trapServer.requestCount == 0)
+
+        // 2. RuntimePackManager Tor SOCKS5 session: verifies delegate wiring + Tor proxy dict.
+        let torBuilt = try await RuntimePackManager.makeSessionAsync(
+            for: .torSocks5(host: "127.0.0.1", port: 9050),
+            delegate: CloakNoRedirectDelegate.shared
+        )
+        defer { torBuilt.cleanup() }
+        #expect(torBuilt.session.delegate is CloakNoRedirectDelegate)
+        #expect(torBuilt.session.configuration.connectionProxyDictionary?["SOCKSEnable"] as? Int == 1)
+
+        // 3. RuntimePackManager session with CloakNoRedirectDelegate refuses live HTTP 302 without following.
+        let directBuilt = try await RuntimePackManager.makeSessionAsync(
+            for: .direct,
+            delegate: CloakNoRedirectDelegate.shared
+        )
+        defer { directBuilt.cleanup() }
+        #expect(directBuilt.session.delegate is CloakNoRedirectDelegate)
+
+        let (_, rawBuiltResp) = try await directBuilt.session.data(for: URLRequest(url: redirectURL))
+        #expect((rawBuiltResp as? HTTPURLResponse)?.statusCode == 302)
+        #expect(trapServer.requestCount == 0)
+
+        let builtReply = await AztecBrokerHTTP.perform(brokerReq, url: redirectURL, session: directBuilt.session)
+        #expect(builtReply.ok == nil)
+        #expect(builtReply.error?.code == "redirect_blocked")
+        #expect(trapServer.requestCount == 0)
+        #expect(redirectServer.requestCount == 4)
+    }
+}
+
+private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
+    let port: UInt16
+    private let state = OSAllocatedUnfairLock<(stopped: Bool, hits: Int)>(initialState: (false, 0))
+
+    init(response: String) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw AztecWalletError.stopped }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        addr.sin_port = 0
+        let boundOK = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard boundOK, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw AztecWalletError.stopped
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard gotName else {
+            Darwin.close(fd)
+            throw AztecWalletError.stopped
+        }
+        self.port = UInt16(bigEndian: bound.sin_port)
+        let sharedState = self.state
+        let responseBytes = Array(response.utf8)
+        DispatchQueue(label: "sh.regents.cloak.aztec.test.http.\(self.port)").async {
+            defer { Darwin.close(fd) }
+            while !sharedState.withLock({ $0.stopped }) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, 50)
+                if pr <= 0 { continue }
+                let clientFD = Darwin.accept(fd, nil, nil)
+                if clientFD < 0 { continue }
+                sharedState.withLock { $0.hits += 1 }
+                var reqBuf = [UInt8](repeating: 0, count: 4096)
+                var rpfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+                if Darwin.poll(&rpfd, 1, 500) > 0 {
+                    _ = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+                }
+                _ = responseBytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        return Darwin.write(clientFD, base, raw.count)
+                    }
+                    return 0
+                }
+                Darwin.close(clientFD)
+            }
+        }
+    }
+
+    var requestCount: Int {
+        state.withLock { $0.hits }
+    }
+
+    func stop() {
+        state.withLock { $0.stopped = true }
+    }
+
+    deinit {
+        stop()
+    }
 }
 
 private final class InMemoryAztecKeychain: ZcashKeychainBacking, @unchecked Sendable {

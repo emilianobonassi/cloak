@@ -178,6 +178,89 @@ public struct AztecBrokerReply: Codable, Equatable, Sendable {
     }
 }
 
+public enum AztecBrokerHTTP {
+    public static let blockedRequestHeaders: Set<String> = [
+        "host",
+        "cookie",
+        "proxy-authorization",
+        "proxy-connection",
+    ]
+    public static let maxResponseBytes = 12 << 20
+
+    /// Ephemeral, proxy-bypassing loopback `URLSession` with `CloakNoRedirectDelegate.shared`.
+    public static func makeSandboxLoopbackSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
+        URLSession.cloakEphemeralNoRedirect(
+            requestTimeout: 30,
+            resourceTimeout: 60,
+            bypassProxies: true
+        ) { cfg in
+            if let protocolClasses {
+                cfg.protocolClasses = protocolClasses
+            }
+        }
+    }
+
+    /// Executes an already-allowlisted broker HTTP request over a redirect-blocking `URLSession`.
+    public static func perform(
+        _ req: AztecBrokerRequest,
+        url: URL,
+        session: URLSession,
+        maxBytes: Int = maxResponseBytes
+    ) async -> AztecBrokerReply {
+        let method = req.method.uppercased()
+        guard AztecBrokerRequest.allowedMethods.contains(method) else {
+            return .failure(id: req.id, code: "disallowed_method", message: "Disallowed broker HTTP method.")
+        }
+        var urlReq = URLRequest(url: url)
+        urlReq.httpMethod = method
+        urlReq.timeoutInterval = 30
+        urlReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        urlReq.httpShouldHandleCookies = false
+        for (k, v) in req.resolvedHeaders where !blockedRequestHeaders.contains(k.lowercased()) {
+            urlReq.setValue(v, forHTTPHeaderField: k)
+        }
+        if let b64 = req.bodyBase64 {
+            guard let body = Data(base64Encoded: b64) else {
+                return .failure(
+                    id: req.id,
+                    code: "invalid_body",
+                    message: "Broker request bodyBase64 was invalid."
+                )
+            }
+            urlReq.httpBody = body
+        }
+        do {
+            let (data, http) = try await session.cloakBoundedData(
+                for: urlReq,
+                maxBytes: maxBytes,
+                validateResponse: { response in
+                    if (300...399).contains(response.statusCode) {
+                        throw AztecWalletError.worker(
+                            code: "redirect_blocked",
+                            message: "Blocked HTTP \(response.statusCode) redirect from Aztec broker endpoint."
+                        )
+                    }
+                }
+            )
+            let code = UInt16(clamping: max(0, http.statusCode))
+            return .success(id: req.id, status: code, body: data)
+        } catch let walletErr as AztecWalletError {
+            if case .worker(let code, let message) = walletErr {
+                return .failure(id: req.id, code: code, message: message)
+            }
+            return .failure(id: req.id, code: "broker_http_error", message: walletErr.localizedDescription)
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            return .failure(
+                id: req.id,
+                code: "response_too_large",
+                message: "Broker response exceeded 12 MiB cap."
+            )
+        } catch {
+            return .failure(id: req.id, code: "broker_http_error", message: error.localizedDescription)
+        }
+    }
+}
+
 public enum AztecApprovalToken {
     /// Computes HMAC-SHA256 `v1:<expiresAt>:<hex>` matching `cloak-aztec-helper/src/ipc.rs`.
     public static func compute(hmacKey: Data, reviewId: String, proposalDigest: String, expiresAt: Int64) -> String {

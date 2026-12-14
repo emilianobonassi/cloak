@@ -128,13 +128,6 @@ private struct AztecRecoveryEnvelopeHeader: Decodable {
 /// Dev-gated `@MainActor` coordinator for sandboxed Aztec Private Alpha (non-eager `ifInitialized`).
 @MainActor @Observable
 final class AztecWallet {
-    private nonisolated static let blockedRequestHeaders: Set<String> = [
-        "host",
-        "cookie",
-        "proxy-authorization",
-        "proxy-connection",
-    ]
-    private nonisolated static let maxBrokerResponseBytes = 12 << 20
     private nonisolated static let maxInspectRequestBytes = 16_384
     private nonisolated static let maxBackupEnvelopeBytes = 65_536
     private nonisolated static let minBackupPassphraseLength = 12
@@ -807,11 +800,7 @@ final class AztecWallet {
             let session: URLSession
             let cleanup: @Sendable () -> Void
             if network == .sandbox && url.scheme?.lowercased() == "http" && url.host?.lowercased() == "127.0.0.1" {
-                let localSession = URLSession.cloakEphemeralNoRedirect(
-                    requestTimeout: 30,
-                    resourceTimeout: 60,
-                    bypassProxies: true
-                )
+                let localSession = AztecBrokerHTTP.makeSandboxLoopbackSession()
                 session = localSession
                 cleanup = { localSession.invalidateAndCancel() }
             } else {
@@ -825,41 +814,15 @@ final class AztecWallet {
                         message: AztecWalletError.offline.localizedDescription
                     )
                 }
-                let built = try await RuntimePackManager.makeSessionAsync(for: torRoute)
+                let built = try await RuntimePackManager.makeSessionAsync(
+                    for: torRoute,
+                    delegate: CloakNoRedirectDelegate.shared
+                )
                 session = built.session
                 cleanup = built.cleanup
             }
             defer { cleanup() }
-            var urlReq = URLRequest(url: url)
-            urlReq.httpMethod = method
-            urlReq.timeoutInterval = 30
-            urlReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            urlReq.httpShouldHandleCookies = false
-            for (k, v) in req.resolvedHeaders where !blockedRequestHeaders.contains(k.lowercased()) {
-                urlReq.setValue(v, forHTTPHeaderField: k)
-            }
-            if let b64 = req.bodyBase64 {
-                guard let body = Data(base64Encoded: b64) else {
-                    return .failure(
-                        id: req.id,
-                        code: "invalid_body",
-                        message: "Broker request bodyBase64 was invalid."
-                    )
-                }
-                urlReq.httpBody = body
-            }
-            let (data, http) = try await session.cloakBoundedData(
-                for: urlReq,
-                maxBytes: maxBrokerResponseBytes
-            )
-            let code = UInt16(clamping: max(0, http.statusCode))
-            return .success(id: req.id, status: code, body: data)
-        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
-            return .failure(
-                id: req.id,
-                code: "response_too_large",
-                message: "Broker response exceeded 12 MiB cap."
-            )
+            return await AztecBrokerHTTP.perform(req, url: url, session: session)
         } catch {
             return .failure(id: req.id, code: "broker_http_error", message: error.localizedDescription)
         }
