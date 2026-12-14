@@ -96,7 +96,7 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
           {([
             ["1Password CLI", Boolean(snap?.opCliPath), snap?.opCliPath ?? "Install 1Password CLI (`op`) and enable 1Password Desktop CLI integration."],
             ["1Password SSH Agent", Boolean(snap?.onePasswordAgentAvailable), snap?.onePasswordAgentAvailable ? (snap.upstreamAgentPath ?? "") : "Enable Settings → Developer → Use the SSH agent in 1Password Desktop."],
-            [authLabel, authLabel !== "Unavailable", "Used for per-request owner approval."],
+            [authLabel, authLabel !== "Unavailable" && authLabel !== "Polkit policy missing", authLabel === "Polkit policy missing" ? "Install the .deb/.rpm package or copy sh.regents.cloak.policy into /usr/share/polkit-1/actions/." : "Used for per-request owner approval."],
             ["Local CLI", Boolean(snap?.localCliInstalled), "~/.local/bin/op-remote & git-ssh-sign"],
           ] as const).map(([label, ok, note]) => <Prereq key={label} label={label} ok={ok} note={note} />)}
         </div>

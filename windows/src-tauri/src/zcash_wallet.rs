@@ -211,7 +211,7 @@ impl ZcashWalletManager {
             Some(l) => (true, if !l.pending_txids.is_empty() { "outcomeUnknown" } else if mode == TransportModeDto::Offline { "offline" } else { "ready" }.into(), Some(l.opened.clone()), l.balances.clone(), l.sync_state.clone(), l.receive_address.clone(), l.history.clone(), l.pending_txids.clone()),
             None => (false, "locked".into(), None, None, None, None, Vec::new(), Vec::new()),
         };
-        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::probe_secret_backing(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
+        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::new(&self.data_dir, net).probe_secret_backing_for(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
     }
     async fn spawn_client(&self, rt: &CloakRuntime, net: ZcashNetwork, online: bool) -> Result<(ZcashEngineClient, TransportModeDto, String), AppError> {
         let bin = locate_zcash_sidecar().ok_or_else(|| AppError::Runtime("cloak-zcash-wallet sidecar binary is not installed.".into()))?;
@@ -240,7 +240,7 @@ fn zcash_vault_err(e: ZcashVaultError) -> AppError {
 pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, wallet: State<'_, Arc<ZcashWalletManager>>) -> Result<Value, AppError> {
     let (rt, w, p) = (&*runtime, &*wallet, payload.unwrap_or(Value::Null));
     let require_terms = || if rt.door_state.config().anon_funds_terms_accepted() { Ok(()) } else { Err(AppError::SecurityProfileBlocked("Review and sign Cloak Private Funds Beta Terms locally first.".into())) };
-    let make_prot = |pass: Option<&str>| StrictSecretStoreProtector::new_strict(&w.data_dir, pass, SecretStore::is_secret_service_available()).map_err(zcash_vault_err);
+    let make_prot = |net: ZcashNetwork, pass: Option<&str>| StrictSecretStoreProtector::for_vault(&ZcashWalletVault::new(&w.data_dir, net), &w.data_dir, pass, SecretStore::is_secret_service_available()).map_err(zcash_vault_err);
     match op.as_str() {
         "status" | "setNetwork" | "setTransportPolicy" | "setEndpoint" | "restore" | "unlock" | "lock" | "sync" | "pauseSync" | "forget" => {
             match op.as_str() {
@@ -259,14 +259,14 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                     w.reset_session_and(|| { let net = w.current_network(); if let Ok(mut c) = w.config.lock() { *(if net == ZcashNetwork::Testnet { &mut c.custom_testnet_endpoint } else { &mut c.custom_mainnet_endpoint }) = (!raw.is_empty()).then_some(raw); } w.persist_config(); }).await;
                 }
                 "restore" => {
-                    require_terms()?; let net = w.current_network(); let prot = make_prot(p.get("unlockPassphrase").and_then(Value::as_str))?; let bday = p.get("birthdayHeight").and_then(Value::as_u64);
+                    require_terms()?; let net = w.current_network(); let prot = make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?; let bday = p.get("birthdayHeight").and_then(Value::as_u64);
                     let rec = ZcashSeedRecord::normalized(p.get("mnemonic24").and_then(Value::as_str).unwrap_or(""), ZcashRecoveryMetadata { network: net, use_qsk: true, birthday_height: bday.unwrap_or(0), birthday_anchor: None, derivation_scheme: "zip32-nu7-ironwood".into(), account_index: 0 }, p.get("bip39Passphrase").and_then(Value::as_str)).map_err(zcash_vault_err)?;
                     let vault = ZcashWalletVault::new(&w.data_dir, net); vault.save_new_wallet(&rec, &prot).map_err(zcash_vault_err)?;
                     let db_key = vault.read_db_key_hex(&prot).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::CorruptVault))?;
                     if let Err(e) = w.open_session_with(rt, net, "RestoreWallet", json!({ "mnemonic24": &rec.mnemonic24, "dbKeyHex": &*db_key, "birthdayHeight": bday, "useQsk": null })).await { let _ = vault.forget_all(); return Err(e); }
                 }
                 "unlock" => {
-                    require_terms()?; let net = w.current_network(); let prot = make_prot(p.get("unlockPassphrase").and_then(Value::as_str))?;
+                    require_terms()?; let net = w.current_network(); let prot = make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?;
                     crate::funds::require_owner(&app, "Confirm it's you to unlock your Cloak Zcash wallet.", "Unlock was canceled.").await?;
                     let db_key = ZcashWalletVault::new(&w.data_dir, net).read_db_key_hex(&prot).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
                     w.open_session_with(rt, net, "OpenWallet", json!({ "dbKeyHex": &*db_key })).await?;
@@ -290,7 +290,7 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
             to_json_value(w.status(rt).await?)
         }
         "create" => {
-            require_terms()?; let net = w.current_network(); let prot = make_prot(p.get("unlockPassphrase").and_then(Value::as_str))?;
+            require_terms()?; let net = w.current_network(); let prot = make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?;
             let vault = ZcashWalletVault::new(&w.data_dir, net); if vault.exists().map_err(zcash_vault_err)? { return Err(zcash_vault_err(ZcashVaultError::AlreadySaved)); }
             w.stop_session().await;
             let mut db_key = Zeroizing::new([0u8; 32]); rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *db_key); let db_key_hex = Zeroizing::new(hex::encode(*db_key));
@@ -357,7 +357,8 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
         }
         "revealSeed" => {
             crate::funds::require_owner(&app, "Confirm it's you to reveal your isolated 24-word Zcash recovery seed.", "Owner verification was canceled; Zcash seed stays hidden.").await?;
-            let rec = ZcashWalletVault::new(&w.data_dir, w.current_network()).read_seed(&make_prot(p.get("unlockPassphrase").and_then(Value::as_str))?).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
+            let net = w.current_network();
+            let rec = ZcashWalletVault::new(&w.data_dir, net).read_seed(&make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
             Ok(json!({ "mnemonic24": rec.mnemonic24, "metadata": rec.metadata }))
         }
         "copySecret" => {

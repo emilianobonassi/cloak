@@ -58,7 +58,9 @@ fn secrets_broker_add_replace_remove_known_host_is_owner_only() {
     assert_eq!(replaced.len(), 1);
     assert_ne!(replaced[0].fingerprint, fp_a);
 
-    broker.remove_known_host("devbox").expect("remove known host");
+    broker
+        .remove_known_host("devbox")
+        .expect("remove known host");
     assert!(broker.list_known_hosts().is_empty());
 }
 
@@ -92,4 +94,123 @@ fn unix_socket_bind_sets_owner_only_permissions_without_temp_leftovers() {
     assert!(leftovers.is_empty(), "leftover temp sockets: {leftovers:?}");
 
     broker.stop();
+}
+
+#[test]
+fn in_flight_approval_rejected_when_broker_stops_or_revokes() {
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use cloak_core::secrets_broker::{OpReadFn, SecretsBrokerPolicy};
+    use serde_json::json;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sb-race")
+        .tempdir()
+        .expect("tempdir for in-flight revocation test");
+
+    for trigger_stop in [true, false] {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let g_app = Arc::clone(&gate);
+        let approver: ApproverFn = Arc::new(move |_, _| {
+            let (lock, cv) = &*g_app;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+            let (st_done, _) = cv
+                .wait_timeout_while(st, Duration::from_secs(5), |s| !s.1)
+                .unwrap();
+            assert!(st_done.1, "test gate timed out");
+            (true, "approved".into())
+        });
+        let op_calls = Arc::new(AtomicUsize::new(0));
+        let op_c = Arc::clone(&op_calls);
+        let op_read: OpReadFn = Arc::new(move |_, _| {
+            op_c.fetch_add(1, Ordering::SeqCst);
+            Ok("SECRET-VALUE".into())
+        });
+        let broker = Arc::new(SecretsBroker::new(tmp.path(), approver, None).with_op_read(op_read));
+        let mut policy = SecretsBrokerPolicy::starter("devbox");
+        policy.approval_cache_seconds = 300.0;
+        broker.save_policy(&policy).expect("save policy");
+
+        let b_req = Arc::clone(&broker);
+        let handle = std::thread::spawn(move || {
+            b_req.process_secrets_request(
+                &json!({"action": "read", "refs": ["op://Agents/App/token"], "why": "deploy"}),
+                &|| false,
+            )
+        });
+
+        {
+            let (lock, cv) = &*gate;
+            let st = lock.lock().unwrap();
+            let (mut st, _) = cv
+                .wait_timeout_while(st, Duration::from_secs(5), |s| !s.0)
+                .unwrap();
+            assert!(st.0, "approver did not start");
+            if trigger_stop {
+                broker.stop();
+            } else {
+                broker.revoke_all_approvals();
+            }
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        let resp = handle.join().expect("request thread joined");
+        assert_eq!(resp["ok"], false, "in-flight approval must fail closed");
+        let err = resp["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains(if trigger_stop {
+                "broker stopped"
+            } else {
+                "approvals revoked"
+            }),
+            "unexpected error: {err}"
+        );
+        assert_eq!(op_calls.load(Ordering::SeqCst), 0, "op_read must never run");
+        assert!(broker.active_timed_approvals().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_stop_disconnects_open_agent_stream_and_allows_rapid_restart() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sb-stop")
+        .tempdir_in("/tmp")
+        .expect("short tempdir in /tmp for macOS SUN_LEN");
+    let approver: ApproverFn = Arc::new(|_, _| (false, "denied".into()));
+    let broker = Arc::new(SecretsBroker::new(tmp.path(), approver, None));
+    broker.start("devbox").expect("start broker");
+
+    let mut client =
+        UnixStream::connect(broker.agent_socket_path()).expect("connect persistent agent stream");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+
+    broker.stop();
+    let mut byte = [0u8; 1];
+    let n = client
+        .read(&mut byte)
+        .expect("stopped broker should close idle agent stream promptly");
+    assert_eq!(n, 0, "expected EOF on agent stream after broker.stop()");
+
+    // Rapid restart immediately after stop must bind fresh sockets cleanly without old loop interference.
+    broker.start("devbox").expect("rapid restart broker");
+    assert!(broker.is_running());
+    assert!(broker.secrets_socket_path().exists());
+    assert!(broker.agent_socket_path().exists());
+    broker.stop();
+    assert!(!broker.secrets_socket_path().exists());
+    assert!(!broker.agent_socket_path().exists());
 }
