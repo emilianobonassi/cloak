@@ -14,6 +14,7 @@ struct DetailsView: View {
     @State private var recentCrash: DiagnosticReport.CrashInfo?
     @State private var showingDiagnostics = false; @State private var showingTrustProofs = false
     @State private var showVerifySteps = false; @State private var technical = false
+    @State private var confirmExternalURL: URL?
 
     var body: some View {
         let status = supervisor.status
@@ -66,6 +67,7 @@ struct DetailsView: View {
         .sheet(isPresented: $showingTrustProofs) {
             TrustProofsSheet(supervisor: supervisor, near: near, door: door, payer: payer, settings: settings, chatReceipts: { AppDelegate.current?.chatSentCloudReceipts ?? [] }, onClose: { showingTrustProofs = false })
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .task {
             supervisor.runtimePacks.refreshAsync()
             verification = await ReleaseVerification.inspectCurrentBundle()
@@ -181,8 +183,8 @@ struct DetailsView: View {
                 } else { LabeledContent("Release Key") { StatusPill("Not enrolled", .off) } }
                 LabeledContent("Compare") {
                     HStack(spacing: 8) {
-                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small)
-                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                        Button { confirmExternalURL = ReleaseVerification.githubReleasesURL } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                        Button { confirmExternalURL = ReleaseVerification.websiteInstallURL } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small)
                     }
                 }
                 DisclosureHeader("Terminal Commands", isExpanded: $showVerifySteps)

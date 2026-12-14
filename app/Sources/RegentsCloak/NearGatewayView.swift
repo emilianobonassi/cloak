@@ -64,6 +64,7 @@ struct NearGatewayTracesView: View {
     @Bindable var chat: Chat; let showNearSettings: () -> Void; let openChat: (UUID?) -> Void
     @State private var confirmingDisable = false
     @State private var displayLimit = 50
+    @State private var confirmExternalURL: URL?
     private var traces: NearTraces { chat.nearMode.traces }
     private var nearCandidates: [Conversation] {
         chat.conversations.filter { $0.isNear && !$0.isAgent && !chat.unsaved.contains($0.id) && $0.turns.contains { $0.answer != nil } }
@@ -124,7 +125,7 @@ struct NearGatewayTracesView: View {
                         InfoButton("Privacy", note: "NEAR AI chats stay end-to-end encrypted (\(Near.encryptionLabel)). Exported files use Letta Trajectory v1 (source \"cloak\", naming the chat's NEAR TEE model), hold only answered turns, and stay out of Time Machine and Spotlight. Trace Commons v1.0.19 also takes traces from Codex, Claude Code, OpenCode, Cline, Gemini CLI and Antigravity.")
                     }
                     Text("Cloak never uploads traces itself. \(Chat.Kind.llama.name), \(Chat.Kind.token.name), \(Chat.Kind.v.name) and \(Chat.Kind.agentName) chats are never exported.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Text("[Trace Commons on GitHub](https://github.com/TraceCommons/trace-commons)").font(.caption).foregroundStyle(.secondary)
+                    Button("Trace Commons on GitHub ↗") { confirmExternalURL = NearTraces.traceCommonsGitHubURL }.buttonStyle(.link).font(.caption)
                 }
             }.padding(20).frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity, alignment: .center)
         }
@@ -137,6 +138,7 @@ struct NearGatewayTracesView: View {
         } message: {
             Text("Deletes the \(traces.exportedCount.formatted()) \(traces.exportedCount == 1 ? "copy" : "copies") in Cloak's Traces folder. Traces the NEAR AI Gateway app already sent stay with Trace Commons until you withdraw them there.")
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var handoffSection: some View {
@@ -166,7 +168,7 @@ struct NearGatewayTracesView: View {
     }
 
     private func handoffGatewayButton(installed: Bool) -> some View {
-        Button { traces.openGatewayAppOrWebsite() } label: {
+        Button { traces.openGatewayAppOrWebsite { confirmExternalURL = $0 } } label: {
             Label(installed ? "Open NEAR AI Gateway" : "Get NEAR AI Gateway", systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square").fixedSize()
         }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
     }
@@ -293,6 +295,7 @@ private struct TraceChatRow: View {
 
 struct NearGatewayInsightsView: View {
     @Bindable var chat: Chat; let showNearSettings: () -> Void; let openChat: (UUID?) -> Void; let openTraces: () -> Void
+    @State private var confirmExternalURL: URL?
     private var nearChats: [Conversation] { chat.conversations.filter { $0.isNear && !chat.unsaved.contains($0.id) && $0.turns.contains { $0.answer != nil } } }
     private var totalCalls: Int { nearChats.reduce(0) { $0 + $1.turns.filter { $0.answer != nil }.count } }
     private var totalIn: Int { nearChats.compactMap(\.tokens).reduce(0) { $0 + $1.input } }
@@ -316,6 +319,7 @@ struct NearGatewayInsightsView: View {
                 gatewaySection
             }.padding(20).frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity, alignment: .center)
         }.background(Color(nsColor: .windowBackgroundColor)).onAppear { chat.nearMode.traces.refreshAsync() }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var statusSection: some View {
@@ -413,8 +417,8 @@ struct NearGatewayInsightsView: View {
         } content: {
             Text("NEAR's Gateway app adds NEAR AI Red models for security work, trace capture from coding agents, and NEAR AI credit.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button { chat.nearMode.traces.openGatewayAppOrWebsite() } label: { Label(installed ? "Open NEAR AI Gateway" : "Visit gateway.near.ai", systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square") }.controlSize(.small)
-                Button { NSWorkspace.shared.open(NearTraces.traceCommonsGitHubURL) } label: { Label("Trace Commons GitHub", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                Button { chat.nearMode.traces.openGatewayAppOrWebsite { confirmExternalURL = $0 } } label: { Label(installed ? "Open NEAR AI Gateway" : "Visit gateway.near.ai", systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square") }.controlSize(.small)
+                Button { confirmExternalURL = NearTraces.traceCommonsGitHubURL } label: { Label("Trace Commons GitHub", systemImage: "arrow.up.right.square") }.controlSize(.small)
                 Button("Open Traces", action: openTraces).controlSize(.small)
             }
         }

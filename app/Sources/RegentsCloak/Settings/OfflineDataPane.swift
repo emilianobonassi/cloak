@@ -6,16 +6,17 @@ import SwiftUI
 struct OfflineDataPane: View {
     @Bindable var settings: AppSettings
     @Bindable var manager: OfflineDataManager
+    @State private var confirmExternalURL: URL?
     private static let pmcRegistryURL = URL(string: "https://registry.opendata.aws/ncbi-pmc/")!
     private static let pmcSyncCommand = "aws s3 ls s3://pmc-oa-opendata/ --no-sign-request"
 
     var body: some View {
         Form {
-            ForEach(OfflineDataset.all) { OfflineDatasetSection(dataset: $0, settings: settings, manager: manager) }
+            ForEach(OfflineDataset.all) { OfflineDatasetSection(dataset: $0, settings: settings, manager: manager, onOpenExternalURL: { confirmExternalURL = $0 }) }
             Section {
                 ActionRow(title: "PubMed Central Open Access", subtitle: "About 8 million peer-reviewed medical articles. Copy the command to download them in Terminal.") {
                     CopyButton("Copy Command", side: 26, text: Self.pmcSyncCommand)
-                    Button { NSWorkspace.shared.open(Self.pmcRegistryURL) } label: { Label("Open", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                    Button { confirmExternalURL = Self.pmcRegistryURL } label: { Label("Open", systemImage: "arrow.up.right.square") }.controlSize(.small)
                 }
             } footer: {
                 Text("Downloads come straight from each public host, not through Tor, with no account. Kept on this Mac, out of Time Machine.").font(.caption).foregroundStyle(.secondary)
@@ -23,11 +24,12 @@ struct OfflineDataPane: View {
         }
         .onAppear { manager.refreshFromDiskAsync() }
         .onReturn { manager.refreshFromDiskAsync() }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 }
 
 private struct OfflineDatasetSection: View {
-    let dataset: OfflineDataset; @Bindable var settings: AppSettings; @Bindable var manager: OfflineDataManager
+    let dataset: OfflineDataset; @Bindable var settings: AppSettings; @Bindable var manager: OfflineDataManager; let onOpenExternalURL: (URL) -> Void
     @State private var confirmingRemove = false
 
     private var selected: Int { manager.selectedLevel[dataset.id] ?? dataset.minLevel }
@@ -56,7 +58,7 @@ private struct OfflineDatasetSection: View {
                         DownloadSourceLink(url: dataset.sourceURL)
                     }
                     Spacer(minLength: 8)
-                    Button { NSWorkspace.shared.open(dataset.websiteURL) } label: { Label(dataset.sourceLabel, systemImage: "arrow.up.right.square") }.controlSize(.small)
+                    Button { onOpenExternalURL(dataset.websiteURL) } label: { Label(dataset.sourceLabel, systemImage: "arrow.up.right.square") }.controlSize(.small)
                 }
                 if dataset.hasScaleSlider {
                     VStack(alignment: .leading, spacing: 4) {

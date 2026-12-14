@@ -86,6 +86,7 @@ struct FeedbackBugReportSheet: View {
     @State private var screenshotSentReceipt: FeedbackSubmissionReceipt?
     @State private var copiedKey: String?
     @State private var showingDiagnostics = false
+    @State private var confirmExternalURL: URL?
 
     private var totalAttachmentBytes: Int { attachments.reduce(0) { $0 + $1.data.count } }
     private var hasScreenAttached: Bool { attachments.contains(where: \.isCurrentScreen) }
@@ -113,7 +114,7 @@ struct FeedbackBugReportSheet: View {
 
     var body: some View {
         ActionSheetChrome(title: "Feedback & Bug Report", subtitle: "Cloak \(Self.release) · Nothing leaves your Mac without your action.", symbol: "ladybug.fill", symbolTint: .orange, width: 650, height: 600, onDismissRequest: onClose) {
-            Button { NSWorkspace.shared.open(Self.xURL) } label: {
+            Button { confirmExternalURL = Self.xURL } label: {
                 HStack(spacing: 5) { XBrandIcon(size: 12); Text("@regents_sh").font(.caption.weight(.medium)) }
                     .padding(.horizontal, 9).padding(.vertical, 5).background(Color.primary.opacity(0.08), in: Capsule())
             }
@@ -121,7 +122,7 @@ struct FeedbackBugReportSheet: View {
         } content: {
             Form { feedbackSection; bugReportSection }.formStyle(.grouped)
         } footer: {
-            Button { NSWorkspace.shared.open(Self.xURL) } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("x.com/regents_sh").font(.caption) }.padding(.horizontal, 6).padding(.vertical, 3) }
+            Button { confirmExternalURL = Self.xURL } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("x.com/regents_sh").font(.caption) }.padding(.horizontal, 6).padding(.vertical, 3) }
                 .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).foregroundStyle(.secondary).fixedSize().accessibilityLabel("Open x.com/regents_sh")
             Spacer(minLength: 8)
             if let statusMessage {
@@ -134,6 +135,7 @@ struct FeedbackBugReportSheet: View {
         .sheet(isPresented: $showingDiagnostics) {
             if let app = AppDelegate.current { DiagnosticReportSheet(supervisor: Launch.supervisor, negotiatedCryptoSummary: app.nearMode.negotiatedCryptoSummary) }
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var feedbackSection: some View {
@@ -326,7 +328,7 @@ struct FeedbackBugReportSheet: View {
             Clipboard.copy(agentPrompt); markCopied("agent", "Copied agent prompt for Patchbay")
         } label: { Label(copiedKey == "agent" ? "Copied" : "Agent copy", systemImage: copiedKey == "agent" ? "checkmark" : "doc.on.doc").fixedSize() }
             .controlSize(.small).fixedSize().tip("Copy a prompt for your AI agent to post this on Patchbay")
-        Button("Open Board…") { NSWorkspace.shared.open(Self.patchbayURL) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+        Button("Open Board…") { confirmExternalURL = Self.patchbayURL }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
     }
 
     private func toggleAttachScreen(_ shot: (image: NSImage, pngData: Data)) {
