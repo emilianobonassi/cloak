@@ -13,17 +13,21 @@
 //!    send; timeout/crash enters `CheckingSubmission` -> `NeedsAttention` and never auto-retries.
 
 use crate::{
-    SecurityProfile,
+    PrivacyShieldPolicy, SecurityProfile,
     agent_home::{PolicyDimensions, PolicySnapshot},
     app_platform::{
-        DEFAULT_GUARD_MAX_BYTES, OwnerOnlyJournal, guard_untrusted_text,
+        DEFAULT_GUARD_MAX_BYTES, OwnerOnlyJournal, guard_untrusted_text, reject_symlink_path,
     },
     approval_contract::{
         APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalStage,
         ExecutionRevalidationInput, verify_approval_binding_for_execution,
     },
     jcs::sha256_prefixed_jcs,
-    yukon::{YukonCheckoutEntry, YukonCheckoutInspectReply, YukonError, YukonReceipt},
+    taskmarket::collect_private_corpus_from_data_dir,
+    yukon::{
+        CHECKOUT_MAX_ENTRIES, PREFLIGHT_MAX_BYTES, YukonCheckoutEntry, YukonCheckoutInspectReply,
+        YukonError, YukonReceipt,
+    },
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -260,6 +264,50 @@ fn clean_short(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
+pub(crate) fn load_effective_private_terms(data_dir: &Path, extra: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_term = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 2 && seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    for term in extra {
+        for parsed in PrivacyShieldPolicy::parse_private_terms(term) {
+            push_term(&parsed);
+        }
+    }
+    let cfg_path = data_dir.join("config.json");
+    if reject_symlink_path(&cfg_path).is_ok()
+        && let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+        && meta.file_type().is_file()
+        && meta.len() <= 1_048_576
+        && let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        for key in ["privateWords", "private_words"] {
+            if let Some(s) = v.get(key).and_then(Value::as_str) {
+                for parsed in PrivacyShieldPolicy::parse_private_terms(s) {
+                    push_term(&parsed);
+                }
+            }
+        }
+        if let Some(projects) = v.get("projects").and_then(Value::as_array) {
+            for proj in projects {
+                for key in ["privateTerms", "private_terms"] {
+                    if let Some(s) = proj.get(key).and_then(Value::as_str) {
+                        for parsed in PrivacyShieldPolicy::parse_private_terms(s) {
+                            push_term(&parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn check_deadline_open(closes_at: Option<&str>, now: DateTime<Utc>) -> Result<(), YukonError> {
     if let Some(raw) = closes_at.map(str::trim).filter(|s| !s.is_empty())
         && let Ok(dt) = DateTime::parse_from_rfc3339(raw)
@@ -302,17 +350,29 @@ pub fn stage_candidate(
     if req.inspection.files.is_empty() {
         return Err(YukonError::new("yukon_inspect_failed", "Cannot stage an empty file inventory."));
     }
+    let mut files = req.inspection.files;
+    if files.len() > CHECKOUT_MAX_ENTRIES {
+        return Err(YukonError::new(
+            "yukon_oversized",
+            format!("Candidate file count ({}) exceeds Cloak safety limit ({CHECKOUT_MAX_ENTRIES}).", files.len()),
+        ));
+    }
+    files.sort_by(|a, b| a.id.cmp(&b.id));
+    let total_bytes: usize = files.iter().fold(0usize, |acc, f| acc.saturating_add(f.bytes));
+    if total_bytes > PREFLIGHT_MAX_BYTES {
+        return Err(YukonError::new(
+            "yukon_oversized",
+            format!("Candidate ({total_bytes} bytes) exceeds Cloak safety cap ({PREFLIGHT_MAX_BYTES} bytes)."),
+        ));
+    }
     if let Some(limit) = req.max_submission_bytes
-        && req.inspection.total_bytes > limit
+        && total_bytes > limit
     {
         return Err(YukonError::new(
             "yukon_oversized",
-            format!("Candidate ({} bytes) exceeds track upload budget ({limit} bytes).", req.inspection.total_bytes),
+            format!("Candidate ({total_bytes} bytes) exceeds track upload budget ({limit} bytes)."),
         ));
     }
-    let mut files = req.inspection.files;
-    files.sort_by(|a, b| a.id.cmp(&b.id));
-    let total_bytes: usize = files.iter().map(|f| f.bytes).sum();
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut op = YukonSubmissionOp {
         op_id: Uuid::new_v4(),
@@ -365,6 +425,7 @@ pub fn stage_candidate(
 pub fn propose_submission(
     data_dir: &Path,
     req: YukonProposeSubmissionInput,
+    private_terms: &[String],
     private_corpus: &[(String, String)],
     proposed_by: Option<String>,
 ) -> Result<YukonSubmissionOp, YukonError> {
@@ -373,11 +434,24 @@ pub fn propose_submission(
     if model.is_empty() || harness.is_empty() || model.eq_ignore_ascii_case("unknown") || harness.eq_ignore_ascii_case("unknown") {
         return Err(YukonError::new("invalid_params", "Explicit model and harness attribution are required (cannot be empty or Unknown)."));
     }
+    let coauthors: Vec<String> = req.coauthors.iter().map(|c| clean_short(c, 80)).filter(|s| !s.is_empty()).take(16).collect();
+    let disclosures: Vec<String> = req.disclosures.iter().map(|d| clean_short(d, 200)).filter(|s| !s.is_empty()).take(16).collect();
     let note_raw = req.public_note.trim();
+    let merged_terms = load_effective_private_terms(data_dir, private_terms);
+    let mut probe_parts: Vec<&str> = Vec::new();
+    if !note_raw.is_empty() { probe_parts.push(note_raw); }
+    for c in &coauthors { probe_parts.push(c.as_str()); }
+    for d in &disclosures { probe_parts.push(d.as_str()); }
+    let enriched_corpus = if probe_parts.is_empty() {
+        private_corpus.to_vec()
+    } else {
+        let probe: String = probe_parts.join(" ").chars().take(8_000).collect();
+        collect_private_corpus_from_data_dir(data_dir, &probe, private_corpus)
+    };
     let clean_note = if note_raw.is_empty() {
         String::new()
     } else {
-        let verdict = guard_untrusted_text(note_raw, DEFAULT_GUARD_MAX_BYTES, &[], private_corpus);
+        let verdict = guard_untrusted_text(note_raw, DEFAULT_GUARD_MAX_BYTES, &merged_terms, &enriched_corpus);
         if !verdict.allowed {
             return Err(YukonError::new(
                 "disclosure_guard_blocked",
@@ -386,8 +460,16 @@ pub fn propose_submission(
         }
         verdict.scrubbed_text.chars().take(4_000).collect()
     };
-    let coauthors: Vec<String> = req.coauthors.iter().map(|c| clean_short(c, 80)).filter(|s| !s.is_empty()).take(16).collect();
-    let disclosures: Vec<String> = req.disclosures.iter().map(|d| clean_short(d, 200)).filter(|s| !s.is_empty()).take(16).collect();
+    if !coauthors.is_empty() || !disclosures.is_empty() {
+        let meta_text = coauthors.iter().chain(disclosures.iter()).cloned().collect::<Vec<_>>().join("\n");
+        let meta_verdict = guard_untrusted_text(&meta_text, DEFAULT_GUARD_MAX_BYTES, &merged_terms, &enriched_corpus);
+        if !meta_verdict.allowed {
+            return Err(YukonError::new(
+                "disclosure_guard_blocked",
+                meta_verdict.findings.first().cloned().unwrap_or_else(|| "Submission metadata blocked by Cloak Privacy Shield.".into()),
+            ));
+        }
+    }
     let reused: Vec<Uuid> = req.reused_submission_ids.into_iter().take(16).collect();
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
@@ -641,6 +723,9 @@ pub fn reconcile_submission(
             out_err = Some(YukonError::new("yukon_invalid_phase", "Only dispatched or pending-reconciliation attempts can be reconciled."));
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
         }
+        if op.phase == YukonOpPhase::Rejected {
+            return Ok(op.clone());
+        }
         let matches: Vec<&YukonReceipt> = if let Some(rid) = op.remote_submission_id {
             receipts.iter().filter(|r| r.benchmark_id == op.track_id && r.id == rid).collect()
         } else if let (Some(sid), Some(rev)) = (solver_account_id, op.base_rev.as_deref()) {
@@ -655,6 +740,22 @@ pub fn reconcile_submission(
         } else {
             Vec::new()
         };
+        if op.phase == YukonOpPhase::Accepted {
+            if matches.len() == 1 {
+                let row = matches[0];
+                if row.promotion_status.as_deref().unwrap_or("").eq_ignore_ascii_case("promoted") {
+                    op.remote_submission_id = Some(row.id);
+                    if row.score.is_some() {
+                        op.official_score = row.score.clone();
+                    }
+                    op.promotion_status = row.promotion_status.clone();
+                    op.phase = YukonOpPhase::Promoted;
+                    op.status_note = Some(format!("Reconciled against Yukon receipt {}.", row.id));
+                    op.updated_at = now_iso.clone();
+                }
+            }
+            return Ok(op.clone());
+        }
         if matches.len() == 1 {
             let row = matches[0];
             op.remote_submission_id = Some(row.id);
@@ -826,6 +927,7 @@ pub fn dispatch_yukon_ops_action(
     profile: SecurityProfile,
     offline_session_enforced: bool,
     policy_epoch: u64,
+    private_terms: &[String],
 ) -> Result<Value, YukonError> {
     let parse_uuid = |key: &str| -> Result<Uuid, YukonError> {
         params.get(key).and_then(Value::as_str)
@@ -852,7 +954,7 @@ pub fn dispatch_yukon_ops_action(
             let input: YukonProposeSubmissionInput = serde_json::from_value(params.clone())
                 .map_err(|e| YukonError::new("invalid_params", format!("Invalid propose payload: {e}")))?;
             let by = params.get("proposedBy").and_then(Value::as_str).map(ToOwned::to_owned);
-            let op = propose_submission(data_dir, input, &[], by)?;
+            let op = propose_submission(data_dir, input, private_terms, &[], by)?;
             to_val(&serde_json::json!({ "op": op }))
         }
         "approve" => {

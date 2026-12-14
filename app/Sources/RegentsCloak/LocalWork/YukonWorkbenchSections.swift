@@ -407,9 +407,14 @@ struct YukonProposalsSection: View {
     let track: YukonTrack
     let defaultHarness: String
     let observedModel: String?
-    @State private var modelDraft = ""
-    @State private var harnessDraft = ""
-    @State private var noteDraft = ""
+    let privateTerms: [String]
+    @State private var modelDrafts: [UUID: String] = [:]
+    @State private var harnessDrafts: [UUID: String] = [:]
+    @State private var noteDrafts: [UUID: String] = [:]
+
+    private func draftBinding(_ map: Binding<[UUID: String]>, id: UUID, max: Int) -> Binding<String> {
+        Binding(get: { map.wrappedValue[id] ?? "" }, set: { map.wrappedValue[id] = String($0.prefix(max)) })
+    }
 
     var body: some View {
         let ops = store.stagedOps.filter { $0.trackId == track.id && $0.phase != "withdrawn" }
@@ -429,16 +434,32 @@ struct YukonProposalsSection: View {
                         }
                         if let note = op.statusNote { Text(verbatim: note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                         if op.phase == "staged" {
-                            TextField("Model (explicit, never guessed)", text: clamped($modelDraft, 128)).textFieldStyle(.roundedBorder).font(.caption)
-                            TextField("Harness", text: clamped($harnessDraft, 128)).textFieldStyle(.roundedBorder).font(.caption)
-                            TextField("Public note (Privacy Shield checked)", text: clamped($noteDraft, 600)).textFieldStyle(.roundedBorder).font(.caption)
+                            TextField("Model (explicit, never guessed)", text: draftBinding($modelDrafts, id: op.opId, max: 128)).textFieldStyle(.roundedBorder).font(.caption)
+                            TextField("Harness", text: draftBinding($harnessDrafts, id: op.opId, max: 128)).textFieldStyle(.roundedBorder).font(.caption)
+                            TextField("Public note (Privacy Shield checked)", text: draftBinding($noteDrafts, id: op.opId, max: 600)).textFieldStyle(.roundedBorder).font(.caption)
                             TMFlowLayout(spacing: 8) {
                                 Button("Prepare for review") {
-                                    let m = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (observedModel ?? "") : modelDraft
-                                    let h = harnessDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHarness : harnessDraft
-                                    Task { @MainActor in _ = await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: noteDraft) }
+                                    let rawModel = modelDrafts[op.opId] ?? ""
+                                    let rawHarness = harnessDrafts[op.opId] ?? ""
+                                    let rawNote = noteDrafts[op.opId] ?? ""
+                                    let m = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (observedModel ?? "") : rawModel
+                                    let h = rawHarness.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHarness : rawHarness
+                                    Task { @MainActor in
+                                        if await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: rawNote, privateTerms: privateTerms) != nil {
+                                            modelDrafts.removeValue(forKey: op.opId)
+                                            harnessDrafts.removeValue(forKey: op.opId)
+                                            noteDrafts.removeValue(forKey: op.opId)
+                                        }
+                                    }
                                 }.controlSize(.small)
-                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                                Button("Withdraw", role: .destructive) {
+                                    Task { @MainActor in
+                                        await store.withdrawProposal(opId: op.opId)
+                                        modelDrafts.removeValue(forKey: op.opId)
+                                        harnessDrafts.removeValue(forKey: op.opId)
+                                        noteDrafts.removeValue(forKey: op.opId)
+                                    }
+                                }.controlSize(.small)
                             }
                         } else if op.phase == "pendingOwnerApproval" {
                             TMFlowLayout(spacing: 8) {

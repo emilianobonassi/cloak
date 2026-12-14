@@ -466,6 +466,8 @@ fn inspect_checkout_supports_unpinned_editable_paths_blocks_traversal_env_symlin
 #[test]
 fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_roundtrip() {
     assert!(domain_mcp_registry().iter().any(|d| d.domain_id == "yukon" && !d.remote_safe));
+    assert!(cloak_core::domain_needs_private_corpus("cloak_yukon_propose_submission"));
+    assert!(cloak_core::domain_needs_private_corpus("cloak_yukon_ledger"));
     let defs = all_domain_mcp_tool_definitions();
     for tool in [
         "cloak_yukon_describe",
@@ -492,6 +494,7 @@ fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_ro
         offline_session_enforced: false,
         tor_socks_port: None,
         tor_socks_unix_path: None,
+        private_terms: vec![],
         private_corpus: vec![],
     };
     let remote_err = dispatch_domain_mcp_tool_sync(&data, &home, "cloak_yukon_describe", &json!({}), &remote_ctx).unwrap_err();
@@ -504,6 +507,7 @@ fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_ro
         offline_session_enforced: false,
         tor_socks_port: None,
         tor_socks_unix_path: None,
+        private_terms: vec![],
         private_corpus: vec![],
     };
     let desc = dispatch_domain_mcp_tool_sync(&data, &home, "cloak_yukon_describe", &json!({}), &local_ctx).unwrap();
@@ -779,6 +783,7 @@ fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
             disclosures: vec![],
         },
         &[],
+        &[],
         None,
     )
     .unwrap_err();
@@ -795,6 +800,7 @@ fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
             coauthors: vec![],
             disclosures: vec![],
         },
+        &[],
         &[],
         Some("Claude Code".into()),
     )
@@ -875,6 +881,11 @@ fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
     assert_eq!(reconciled.phase, YukonOpPhase::Rejected);
     assert_eq!(reconciled.official_score.as_deref(), Some("243.15"));
 
+    // Terminal Rejected verdict MUST NEVER regress on partial/empty receipt refresh.
+    let still_rejected = reconcile_submission(data, approved.op_id, &[], None).unwrap();
+    assert_eq!(still_rejected.phase, YukonOpPhase::Rejected);
+    assert_eq!(still_rejected.official_score.as_deref(), Some("243.15"));
+
     // 6. Change 0 sanitized CLI contract parsers verify version, dry-run archive equivalence, and receipt UUID.
     assert_eq!(parse_yukon_cli_version("yukon v0.4.2\n").unwrap(), "0.4.2");
     assert!(parse_yukon_trace_policy("yukon 0.4.2", "{}").is_err());
@@ -883,4 +894,184 @@ fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
     let dry_bad = format!(r#"{{"files":[{{"path":"solution-arm/lib.rs","sha256":"{}"}}]}}"#, "f".repeat(64));
     assert_eq!(parse_yukon_dry_run_manifest(&dry_bad, &[file_entry]).unwrap_err().code(), "yukon_dry_run_mismatch");
     assert_eq!(parse_yukon_submit_receipt_id(&format!(r#"{{"submissionId":"{remote_id}"}}"#)).unwrap(), remote_id);
+}
+
+#[test]
+fn yukon_ops_enforces_recomputed_size_cap_privacy_corpus_and_monotonic_accepted_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let track_id = Uuid::parse_str(LABINIUS_ARM_ID).unwrap();
+
+    // P1 #4: Forged inspection.total_bytes = 1 with files summing over max_submission_bytes MUST fail closed.
+    let forged_inspection = YukonCheckoutInspectReply {
+        inspected_at: "2026-12-14T12:00:00Z".into(),
+        scope_label: "solution-arm".into(),
+        manifest_sha256: None,
+        manifest_verified: false,
+        total_bytes: 1,
+        files: vec![
+            YukonCheckoutEntry {
+                id: "solution-arm/a.rs".into(),
+                digest: "a".repeat(64),
+                bytes: 2_000,
+                binary: false,
+                executable: Some(false),
+            },
+            YukonCheckoutEntry {
+                id: "solution-arm/b.rs".into(),
+                digest: "b".repeat(64),
+                bytes: 2_000,
+                binary: false,
+                executable: Some(false),
+            },
+        ],
+        preflight_findings: vec![],
+    };
+    let forged_err = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: None,
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(1_024),
+            inspection: forged_inspection,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(forged_err.code(), "yukon_oversized");
+
+    // Seed private memory (USER.md) and config.json privateWords on disk.
+    std::fs::create_dir_all(data.join("memory")).unwrap();
+    std::fs::write(
+        data.join("memory/USER.md"),
+        "Our confidential internal benchmark uses proprietary spectral lattice folding weights for ProjectHelios.",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("config.json"),
+        serde_json::to_vec(&json!({ "privateWords": "CedarRelay" })).unwrap(),
+    )
+    .unwrap();
+
+    let staged = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: Some("labinius.fast · ARM".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: Some("rev-mono".into()),
+            max_submission_bytes: Some(4_096),
+            inspection: YukonCheckoutInspectReply {
+                inspected_at: "2026-12-14T12:00:00Z".into(),
+                scope_label: "solution-arm".into(),
+                manifest_sha256: None,
+                manifest_verified: false,
+                total_bytes: 256,
+                files: vec![YukonCheckoutEntry {
+                    id: "solution-arm/lib.rs".into(),
+                    digest: "c".repeat(64),
+                    bytes: 256,
+                    binary: false,
+                    executable: Some(false),
+                }],
+                preflight_findings: vec![],
+            },
+        },
+        None,
+    )
+    .unwrap();
+
+    // P1 #3: Both config.json privateWords and memory/USER.md corpus overlap MUST block FFI/Tauri propose.
+    let term_err = cloak_core::yukon_ops::dispatch_yukon_ops_action(
+        data,
+        "propose",
+        json!({
+            "opId": staged.op_id,
+            "model": "claude-sonnet-4",
+            "harness": "claude",
+            "publicNote": "Built for CedarRelay benchmark run"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(term_err.code(), "disclosure_guard_blocked");
+
+    let corpus_err = cloak_core::yukon_ops::dispatch_yukon_ops_action(
+        data,
+        "propose",
+        json!({
+            "opId": staged.op_id,
+            "model": "claude-sonnet-4",
+            "harness": "claude",
+            "publicNote": "Our confidential internal benchmark uses proprietary spectral lattice folding weights"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(corpus_err.code(), "disclosure_guard_blocked");
+
+    // P1 #2: Accepted NEVER regresses to NeedsAttention/CheckingSubmission on empty receipts, and promotes monotonically.
+    let proposed = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: staged.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Reduced branch mispredictions in prover loop".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &["CedarRelay".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let cloud = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 1, now).unwrap();
+    let approved = approve_proposal(data, proposed.op_id, &cloud, Uuid::new_v4(), "mac-1", 300, now).unwrap();
+    let trace_off = parse_yukon_trace_policy("yukon 0.4.2", r#"{"traceCapture": false}"#).unwrap();
+    let _ = begin_single_dispatch(data, approved.op_id, &cloud, &approved.candidate_sha256, Some(&trace_off), now).unwrap();
+    let remote_id = Uuid::new_v4();
+    let _ = record_dispatch_outcome(data, approved.op_id, Some(remote_id), None).unwrap();
+
+    let accepted_row = YukonReceipt {
+        id: remote_id,
+        benchmark_id: track_id,
+        status: Some("accepted".into()),
+        decision: "Accepted".into(),
+        score: Some("198.40".into()),
+        promotion_status: Some("pending".into()),
+        ..YukonReceipt::default()
+    };
+    let acc = reconcile_submission(data, approved.op_id, &[accepted_row], None).unwrap();
+    assert_eq!(acc.phase, YukonOpPhase::Accepted);
+
+    let after_empty = reconcile_submission(data, approved.op_id, &[], None).unwrap();
+    assert_eq!(after_empty.phase, YukonOpPhase::Accepted);
+    assert_eq!(after_empty.official_score.as_deref(), Some("198.40"));
+
+    let promoted_row = YukonReceipt {
+        id: remote_id,
+        benchmark_id: track_id,
+        status: Some("accepted".into()),
+        decision: "Accepted".into(),
+        score: Some("198.40".into()),
+        promotion_status: Some("promoted".into()),
+        ..YukonReceipt::default()
+    };
+    let prom = reconcile_submission(data, approved.op_id, &[promoted_row], None).unwrap();
+    assert_eq!(prom.phase, YukonOpPhase::Promoted);
 }

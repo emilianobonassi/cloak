@@ -993,12 +993,20 @@ pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn guard_ledger_text(raw: &str, max_chars: usize, private_corpus: &[(String, String)]) -> Result<String, (u16, &'static str, String)> {
+fn guard_ledger_text(
+    data_dir: &Path,
+    raw: &str,
+    max_chars: usize,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+) -> Result<String, (u16, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &[], private_corpus);
+    let terms = crate::yukon_ops::load_effective_private_terms(data_dir, private_terms);
+    let enriched = crate::taskmarket::collect_private_corpus_from_data_dir(data_dir, trimmed, private_corpus);
+    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &terms, &enriched);
     if !verdict.allowed {
         return Err((
             400,
@@ -1160,7 +1168,13 @@ pub fn dispatch_yukon_mcp_tool(
         "cloak_yukon_propose_submission" => {
             let input: crate::yukon_ops::YukonProposeSubmissionInput = serde_json::from_value(args.clone())
                 .map_err(|e| (400, "invalid_params", format!("Invalid proposal parameters: {e}")))?;
-            let op = crate::yukon_ops::propose_submission(data_dir, input, &ctx.private_corpus, ctx.caller_label.clone())
+            let op = crate::yukon_ops::propose_submission(
+                data_dir,
+                input,
+                &ctx.private_terms,
+                &ctx.private_corpus,
+                ctx.caller_label.clone(),
+            )
                 .map_err(|e| (if e.code() == "disclosure_guard_blocked" { 403 } else { 400 }, e.code(), e.to_string()))?;
             Ok(json!({
                 "opId": op.op_id,
@@ -1194,8 +1208,8 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "count": items.len(), "entries": items }))
                 }
                 "add_hypothesis" => {
-                    let track_id = guard_ledger_text(args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_corpus)?;
-                    let hypothesis = guard_ledger_text(args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_corpus)?;
+                    let track_id = guard_ledger_text(data_dir, args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_terms, &ctx.private_corpus)?;
+                    let hypothesis = guard_ledger_text(data_dir, args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_terms, &ctx.private_corpus)?;
                     if track_id.is_empty() || hypothesis.is_empty() {
                         return Err((400, "invalid_params", "trackId and hypothesis are required.".into()));
                     }
@@ -1203,8 +1217,8 @@ pub fn dispatch_yukon_mcp_tool(
                         l @ ("profiler" | "transfer" | "systems" | "contrarian") => l.to_owned(),
                         _ => return Err((400, "invalid_params", "Unsupported lens.".into())),
                     };
-                    let target_file = guard_ledger_text(args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_corpus)?;
-                    let notes = guard_ledger_text(args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_corpus)?;
+                    let target_file = guard_ledger_text(data_dir, args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_terms, &ctx.private_corpus)?;
+                    let notes = guard_ledger_text(data_dir, args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_terms, &ctx.private_corpus)?;
                     let baseline_ms = args.get("baselineMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
                     let entry = YukonLedgerEntry {
                         id: Uuid::new_v4(), track_id,
@@ -1247,7 +1261,7 @@ pub fn dispatch_yukon_mcp_tool(
                         _ => return Err((400, "invalid_params", "Valid status is required.".into())),
                     };
                     let notes = match args.get("notes").and_then(Value::as_str) {
-                        Some(raw) => Some(guard_ledger_text(raw, 600, &ctx.private_corpus)?),
+                        Some(raw) => Some(guard_ledger_text(data_dir, raw, 600, &ctx.private_terms, &ctx.private_corpus)?),
                         None => None,
                     };
                     let updated = journal.mutate(|ledger| {

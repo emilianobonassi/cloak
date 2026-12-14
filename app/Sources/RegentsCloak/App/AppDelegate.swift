@@ -632,11 +632,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let memoryOn = AppSettings.localUseMemory(in: d)
                     let liveProfile = AppSettings.effectiveSecurityProfile(in: d).rawValue
                     let pearlKeySaved = ProviderKeychain.pearl.hasSync()
+                    let mergedTermsRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
+                        active: scoped,
+                        globalTermsRaw: d.string(forKey: AppSettings.Key.doorPrivateTerms.rawValue) ?? ""
+                    )
+                    let mergedTerms = PrivacyShieldPolicy.parsePrivateTerms(mergedTermsRaw)
                     return LocalContextSnapshot(
                         approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: scoped, globalFolders: AppSettings.localApprovedFolders(in: d)),
                         profile: PortableAIProfileStore.shared.load(), sharedProfileCategories: AppSettings.localSharedProfileCategories(in: d),
                         memoryEnabled: memoryOn, memory: memoryOn ? LocalMemoryStore().load(syncHermes: AppSettings.localSyncHermesMemory(in: d)) : .init(),
-                        scopedProject: scoped, ragIndex: .shared,
+                        scopedProject: scoped, privateTerms: mergedTerms, ragIndex: .shared,
                         taskmarketDataDir: tmDataDir,
                         taskmarketSecurityProfile: liveProfile,
                         offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),

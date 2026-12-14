@@ -103,7 +103,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const [draft, setDraft] = useState({ hyp: "", target: "", base: "" }), [trialDrafts, setTrialDrafts] = useState<Record<string, string>>({});
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({});
   const [activity, setActivity] = useState<ActivityEntryDto[]>([]), [stagedOps, setStagedOps] = useState<YukonSubmissionOp[]>([]);
-  const [opModel, setOpModel] = useState(""), [opHarness, setOpHarness] = useState(""), [opNote, setOpNote] = useState("");
+  const [opDrafts, setOpDrafts] = useState<Record<string, { model: string; harness: string; note: string }>>({});
   const activeReqId = useRef<string | null>(null), opToken = useRef(0);
   const { copy } = useCopyText(onAnnounce);
 
@@ -161,13 +161,15 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
     else setStagedOps([]);
   }, [selectedTrack?.id, subTab]);
 
-  const runOpsAction = async (action: string, payload: Record<string, unknown>, okMsg: string) => {
+  const runOpsAction = async (action: string, payload: Record<string, unknown>, okMsg: string): Promise<boolean> => {
     try {
       await cloakIpc.yukonOps<{ op: YukonSubmissionOp }>(action, payload);
       if (selectedTrack) await refreshOps(selectedTrack.id);
       setNotice(okMsg);
+      return true;
     } catch (e) {
       setNotice(errText(e));
+      return false;
     }
   };
 
@@ -433,7 +435,20 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
               {stagedOps.filter((o) => o.phase !== "withdrawn").length > 0 && (
                 <div className="space-y-2">
                   <h3 className="text-[12.5px] font-semibold">Staged candidates & frozen review</h3>
-                  {stagedOps.filter((o) => o.phase !== "withdrawn").slice(0, 10).map((op) => (
+                  {stagedOps.filter((o) => o.phase !== "withdrawn").slice(0, 10).map((op) => {
+                    const draft = opDrafts[op.opId] ?? { model: "", harness: "", note: "" };
+                    const setDraft = (field: "model" | "harness" | "note", value: string) =>
+                      setOpDrafts((prev) => ({
+                        ...prev,
+                        [op.opId]: { ...(prev[op.opId] ?? { model: "", harness: "", note: "" }), [field]: value },
+                      }));
+                    const clearDraft = () =>
+                      setOpDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[op.opId];
+                        return next;
+                      });
+                    return (
                     <SubtlePanel key={op.opId} className="space-y-2 text-[12px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold">{op.scopeLabel} · {op.files.length} files · {formatBytes(op.totalBytes)}</span>
@@ -445,13 +460,13 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       {op.phase === "staged" && (
                         <div className="space-y-1.5">
                           <div className="grid gap-1.5 sm:grid-cols-2">
-                            <input value={opModel} onChange={(e) => setOpModel(e.target.value)} placeholder={observedAttribution.models[0] || "Explicit model ID"} aria-label="Submission model" className="cloak-input text-[11.5px]" />
-                            <input value={opHarness} onChange={(e) => setOpHarness(e.target.value)} placeholder={agentCli} aria-label="Submission harness" className="cloak-input text-[11.5px]" />
+                            <input value={draft.model} onChange={(e) => setDraft("model", e.target.value)} placeholder={observedAttribution.models[0] || "Explicit model ID"} aria-label="Submission model" className="cloak-input text-[11.5px]" />
+                            <input value={draft.harness} onChange={(e) => setDraft("harness", e.target.value)} placeholder={agentCli} aria-label="Submission harness" className="cloak-input text-[11.5px]" />
                           </div>
-                          <input value={opNote} onChange={(e) => setOpNote(e.target.value)} placeholder="Public note (Privacy Shield checked)" aria-label="Public submission note" className="cloak-input w-full text-[11.5px]" />
+                          <input value={draft.note} onChange={(e) => setDraft("note", e.target.value)} placeholder="Public note (Privacy Shield checked)" aria-label="Public submission note" className="cloak-input w-full text-[11.5px]" />
                           <div className="flex flex-wrap gap-1.5">
-                            <button type="button" className="cloak-btn-primary text-[11.5px]" onClick={() => void runOpsAction("propose", { opId: op.opId, model: opModel.trim() || observedAttribution.models[0] || "", harness: opHarness.trim() || agentCli, publicNote: opNote }, "Proposal ready for owner review.")}>Prepare for review</button>
-                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
+                            <button type="button" className="cloak-btn-primary text-[11.5px]" onClick={() => void runOpsAction("propose", { opId: op.opId, model: draft.model.trim() || observedAttribution.models[0] || "", harness: draft.harness.trim() || agentCli, publicNote: draft.note }, "Proposal ready for owner review.").then((ok) => { if (ok) clearDraft(); })}>Prepare for review</button>
+                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.").then((ok) => { if (ok) clearDraft(); })}>Withdraw</button>
                           </div>
                         </div>
                       )}
@@ -471,7 +486,8 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                         <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void runOpsAction("reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
                       )}
                     </SubtlePanel>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
               {trackState.savedReceipt && (

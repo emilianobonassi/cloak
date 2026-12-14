@@ -361,7 +361,8 @@ struct YukonView: View {
                 store: store,
                 track: track,
                 defaultHarness: settings.yukonRunnerConfig.agentCLI,
-                observedModel: observedAttribution.models.first
+                observedModel: observedAttribution.models.first,
+                privateTerms: privateTermsList
             ).task(id: track.id) { await store.refreshOps(for: track.id) }
             if let pinned = state.savedReceipt {
                 let saved = pinned.receipt

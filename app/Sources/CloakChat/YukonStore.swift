@@ -126,6 +126,7 @@ public final class YukonStore {
     public typealias WriteStateHandler = @Sendable (_ data: Data, _ file: URL) throws -> Void
     public typealias WriteSkillHandler = @Sendable (_ content: String) throws -> [URL]
     public typealias PreflightHandler = @Sendable (_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply
+    public typealias OwnerAuthHandler = @Sendable (_ reason: String) async throws -> Void
 
     public var page = Page.challenges {
         didSet {
@@ -169,6 +170,7 @@ public final class YukonStore {
     private let writeState: WriteStateHandler
     private let writeSkill: WriteSkillHandler
     private let invokePreflight: PreflightHandler
+    private let authenticateOwner: OwnerAuthHandler
     private var stateFile: URL { directory.appending(path: "state.json") }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
@@ -229,7 +231,8 @@ public final class YukonStore {
         invokeCancel: CancelHandler? = nil,
         writeState: WriteStateHandler? = nil,
         writeSkill: WriteSkillHandler? = nil,
-        invokePreflight: PreflightHandler? = nil
+        invokePreflight: PreflightHandler? = nil,
+        authenticateOwner: OwnerAuthHandler? = nil
     ) {
         self.directory = directory
         self.opsDataDir = opsDataDir
@@ -239,6 +242,9 @@ public final class YukonStore {
         self.writeState = writeState ?? { try Places.writeOwnerOnlyAtomically($0, to: $1) }
         self.writeSkill = writeSkill ?? { try YukonRunner.writeSkill($0) }
         self.invokePreflight = invokePreflight ?? Self.defaultPreflight
+        self.authenticateOwner = authenticateOwner ?? { reason in
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+        }
     }
 
     public func isRateLimited(at date: Date? = nil) -> Bool {
@@ -763,7 +769,8 @@ public final class YukonStore {
         let payload: P
         let securityProfile: String
         let offlineSessionEnforced: Bool
-        let policyEpoch: UInt64
+        let policyEpoch: UInt64?
+        let privateTerms: [String]
     }
     private struct OpsListReply: Decodable, Sendable { let ops: [YukonSubmissionOpDTO] }
     private struct OpsSingleReply: Decodable, Sendable { let op: YukonSubmissionOpDTO }
@@ -772,7 +779,8 @@ public final class YukonStore {
         struct ListP: Encodable, Sendable { let trackId: String? }
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: "list", payload: ListP(trackId: (trackID ?? cache.selected?.id)?.uuidString.lowercased()),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: []
         )
         if let reply: OpsListReply = try? await CloakFFI.invokeDetached("yukon.ops", params: req) {
             stagedOps = reply.ops
@@ -807,7 +815,8 @@ public final class YukonStore {
                 trackId: track.id.uuidString.lowercased(), trackName: track.name, trackTitle: track.displayTitle,
                 closesAt: track.closesAt, maxSubmissionBytes: track.maxSubmissionBytes, inspection: insp
             ),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: []
         )
         do {
             let reply: OpsSingleReply = try await CloakFFI.invokeDetached("yukon.ops", params: req)
@@ -821,12 +830,19 @@ public final class YukonStore {
     }
 
     @discardableResult
-    public func proposeSubmission(opId: UUID, model: String, harness: String, publicNote: String) async -> YukonSubmissionOpDTO? {
+    public func proposeSubmission(
+        opId: UUID,
+        model: String,
+        harness: String,
+        publicNote: String,
+        privateTerms: [String] = []
+    ) async -> YukonSubmissionOpDTO? {
         struct ProposeP: Encodable, Sendable { let opId, model, harness, publicNote: String }
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: "propose",
             payload: ProposeP(opId: opId.uuidString.lowercased(), model: model, harness: harness, publicNote: publicNote),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: privateTerms
         )
         do {
             let reply: OpsSingleReply = try await CloakFFI.invokeDetached("yukon.ops", params: req)
@@ -841,11 +857,18 @@ public final class YukonStore {
 
     @discardableResult
     public func approveSubmission(opId: UUID) async -> YukonSubmissionOpDTO? {
+        do {
+            try await authenticateOwner("Approve frozen Yukon submission plan locally (no automatic CLI submit).")
+        } catch {
+            notice = error.localizedDescription
+            return nil
+        }
         struct ApproveP: Encodable, Sendable { let opId, approvingDeviceId: String; let ttlSecs: Int }
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: "approve",
             payload: ApproveP(opId: opId.uuidString.lowercased(), approvingDeviceId: "cloak-macos-owner", ttlSecs: 300),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: []
         )
         do {
             let reply: OpsSingleReply = try await CloakFFI.invokeDetached("yukon.ops", params: req)
@@ -862,7 +885,8 @@ public final class YukonStore {
         struct WithdrawP: Encodable, Sendable { let opId: String }
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: "withdraw", payload: WithdrawP(opId: opId.uuidString.lowercased()),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: []
         )
         do {
             let reply: OpsSingleReply = try await CloakFFI.invokeDetached("yukon.ops", params: req)
@@ -878,7 +902,8 @@ public final class YukonStore {
         let rows = trackState.history?.submissions ?? []
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: "reconcile", payload: ReconcileP(opId: opId.uuidString.lowercased(), receipts: rows),
-            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline, policyEpoch: 0
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: []
         )
         do {
             let reply: OpsSingleReply = try await CloakFFI.invokeDetached("yukon.ops", params: req)

@@ -3306,14 +3306,22 @@ async fn yukon_inspect_checkout(request: cloak_core::yukon::YukonCheckoutInspect
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn yukon_ops(action: String, payload: Value, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, String> {
+async fn yukon_ops(action: String, payload: Value, app: AppHandle, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, String> {
     if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
+    if action == "approve" {
+        let confirmed = crate::funds::confirm_owner_for(&app, "Confirm it's you to approve this frozen Yukon submission plan.").await
+            .map_err(|e| e.to_string())?;
+        if !confirmed {
+            return Err("Owner confirmation was cancelled.".into());
+        }
+    }
     let dir = runtime.data_dir.clone();
     let (profile, offline, _, _) = regents_ctx(&runtime);
+    let private_terms = cloak_core::PrivacyShieldPolicy::parse_private_terms(&runtime.door_state.config().effective_private_words(None));
     let epoch = cloak_core::agent_home::PolicyEpochStore::open(&dir)
         .current(Utc::now()).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
     tokio::task::spawn_blocking(move || {
-        cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &action, payload, profile, offline, epoch)
+        cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &action, payload, profile, offline, epoch, &private_terms)
     })
     .await
     .map_err(|e| e.to_string())?

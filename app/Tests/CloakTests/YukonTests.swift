@@ -1,4 +1,5 @@
 @testable import CloakChat
+import CloakControl
 import CloakFFI
 import Foundation
 import Synchronization
@@ -671,6 +672,18 @@ struct YukonTests {
 
         let proposed = try #require(await store.proposeSubmission(opId: staged.opId, model: "claude-sonnet-4", harness: "claude", publicNote: "Unrolled inner loop"))
         #expect(proposed.phase == "pendingOwnerApproval")
+
+        let deniedStore = YukonStore(
+            directory: tmp.appending(path: "state-denied"),
+            opsDataDir: tmp.appending(path: "data"),
+            invokeRead: { _, _ in YukonFFIReply(kind: "catalog", tracks: [track], fetchedAt: Date.now.ISO8601Format()) },
+            authenticateOwner: { _ in throw OwnerAuth.Failure.cancelled }
+        )
+        deniedStore.connect(Self.onlinePolicy)
+        await deniedStore.waitForIdle()
+        #expect(await deniedStore.approveSubmission(opId: staged.opId) == nil)
+        await store.refreshOps(for: track.id)
+        #expect(store.stagedOps.first(where: { $0.opId == staged.opId })?.phase == "pendingOwnerApproval")
 
         let approved = try #require(await store.approveSubmission(opId: staged.opId))
         #expect(approved.phase == "approved")

@@ -683,7 +683,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         prefixes: &["cloak_yukon_"],
         read_tools: crate::yukon::YUKON_MCP_READ_TOOLS,
         propose_tools: crate::yukon::YUKON_MCP_PROPOSE_TOOLS,
-        corpus_tools: &[],
+        corpus_tools: &["cloak_yukon_propose_submission", "cloak_yukon_ledger"],
         remote_safe: false,
         remote_propose_safe: false,
         remote_private_cloud_only: true,
@@ -964,6 +964,7 @@ pub struct DomainMcpCallContext {
     pub offline_session_enforced: bool,
     pub tor_socks_port: Option<u16>,
     pub tor_socks_unix_path: Option<String>,
+    pub private_terms: Vec<String>,
     pub private_corpus: Vec<(String, String)>,
 }
 
@@ -1043,7 +1044,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 offline_session_enforced: Some(ctx.offline_session_enforced),
                 has_tor_socket: ctx.tor_socks_port.is_some()
                     || ctx.tor_socks_unix_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                private_terms: Vec::new(),
+                private_terms: ctx.private_terms.clone(),
                 private_corpus: ctx.private_corpus.clone(),
             };
             dispatch_arkhai_mcp_tool_with_context(data_dir, name, args, &actx)

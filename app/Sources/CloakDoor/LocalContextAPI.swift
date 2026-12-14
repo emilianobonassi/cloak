@@ -9,6 +9,7 @@ public struct LocalContextSnapshot: Sendable {
     public let memoryEnabled: Bool
     public let memory: LocalMemoryStore.Contents
     public let scopedProject: ProjectProfile?
+    public let privateTerms: [String]
     public let ragIndex: LocalFolderRAGIndex
     public let inboxStore: PrivateInboxStore
     public let taskmarketDataDir: String?
@@ -25,7 +26,7 @@ public struct LocalContextSnapshot: Sendable {
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
         sharedProfileCategories: Set<AIProfileCategory> = Set(AIProfileCategory.allCases),
         memoryEnabled: Bool = false, memory: LocalMemoryStore.Contents = .init(),
-        scopedProject: ProjectProfile? = nil, ragIndex: LocalFolderRAGIndex = .shared,
+        scopedProject: ProjectProfile? = nil, privateTerms: [String] = [], ragIndex: LocalFolderRAGIndex = .shared,
         inboxStore: PrivateInboxStore = .shared,
         taskmarketDataDir: String? = nil, taskmarketSecurityProfile: String? = nil,
         offlineSessionEnforced: Bool = false,
@@ -37,6 +38,7 @@ public struct LocalContextSnapshot: Sendable {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
         self.memoryEnabled = memoryEnabled; self.memory = memory; self.scopedProject = scopedProject
+        self.privateTerms = privateTerms
         self.ragIndex = ragIndex; self.inboxStore = inboxStore
         self.taskmarketDataDir = taskmarketDataDir; self.taskmarketSecurityProfile = taskmarketSecurityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
@@ -604,22 +606,30 @@ enum LocalContextAPI {
         if isRemote && name == "cloak_pack_rehearse_handoff" {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
-        let scope: AgentPermissionScope = switch name {
-        case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
-        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout", "cloak_yukon_stage_candidate": .readLibraryFiles
-        case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): .readLibraryFiles
-        case "cloak_yukon_ledger" where (args["action"] as? String) != "list": .writeDrafts
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission": .writeDrafts
-        case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
-        default: .readProjects
+        let scopes: [AgentPermissionScope] = switch name {
+        case "cloak_mol_stage_upload": [(isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles]
+        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout": [.readLibraryFiles]
+        case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
+        case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
+        case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission": [.writeDrafts]
+        case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
+        default: [.readProjects]
         }
+        for preScope in scopes.dropLast() {
+            if case .denied(let c, let m) = await pc.authorize(appID: app.id, appName: app.name, scope: preScope, endpoint: endpoint, purpose: purpose ?? "Cloak MCP tool \(name)") {
+                return .failure(APIError(status: 403, code: c, message: m))
+            }
+        }
+        let primaryScope = scopes.last ?? .readProjects
         let result = await dispatchRawFFITool(
             name: name, encodeErr: "Could not encode MCP arguments for \(name).", defaultPurpose: "Cloak MCP tool \(name)",
-            endpoint: endpoint, scope: scope, purpose: purpose, app: app, pc: pc,
+            endpoint: endpoint, scope: primaryScope, purpose: purpose, app: app, pc: pc,
             buildPayload: {
                 var payload: [String: Any] = ["name": name, "arguments": args, "principalId": app.id.uuidString, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
                 if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
+                let effectiveTerms = !snapshot.privateTerms.isEmpty ? snapshot.privateTerms : (snapshot.scopedProject?.parsedPrivateTerms ?? [])
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
                 if op == "imd.mcp_call" { payload["viaTor"] = true }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
@@ -629,22 +639,21 @@ enum LocalContextAPI {
                 } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
                     probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
                 } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" {
-                    let terms = snapshot.scopedProject?.parsedPrivateTerms ?? []
-                    if !terms.isEmpty { payload["privateTerms"] = terms }
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     let urlPart = (args["proofUrl"] as? String) ?? ""
                     let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
                     probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if op != "imd.mcp_call", name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
+                    probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
                 } else {
                     probe = nil
                 }
                 if let probe {
-                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
-                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
-                } else if name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
-                    let probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
