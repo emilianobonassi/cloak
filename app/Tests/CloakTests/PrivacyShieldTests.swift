@@ -386,6 +386,7 @@ struct PrivacyShieldTests {
                 Data(#"{"id":"c-p2","object":"chat.completion","model":"qwen3-local","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":1000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":750}}}"#.utf8)
             },
             policy: { .disabled },
+            contextProvider: { _ in LocalContextSnapshot(taskmarketDataDir: dir.path, taskmarketSecurityProfile: "privateCloud") },
             remoteMCPPolicy: { (dataDir: dir.path, securityProfile: "privateCloud", offlineEnforced: false) })
         await door.open()
         let localKey = try #require(await door.add("Hermes"))
@@ -558,10 +559,11 @@ struct PrivacyShieldTests {
         localComplete: (@Sendable (Data) async throws -> Data)? = nil,
         policy: @escaping @Sendable () -> PrivacyShieldPolicy,
         neuralDetector: NeuralSpanDetector? = nil,
+        contextProvider: (@Sendable (UUID?) -> LocalContextSnapshot)? = nil,
         remoteMCPPolicy: (@Sendable () -> (dataDir: String, securityProfile: String, offlineEnforced: Bool))? = nil
     ) -> Door {
         let key = SymmetricKey(size: .bits256)
-        return Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(reword: { texts throws(RewriteStop) in texts }, queue: PayQueue(line: standIn.line), exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key }, macRoute: macRoute, localModels: localModels, localComplete: localComplete, privacyPolicy: policy, neuralDetector: neuralDetector, remoteMCPPolicy: remoteMCPPolicy), port: { 0 })
+        return Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(reword: { texts throws(RewriteStop) in texts }, queue: PayQueue(line: standIn.line), exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key }, macRoute: macRoute, localModels: localModels, localComplete: localComplete, privacyPolicy: policy, neuralDetector: neuralDetector, contextProvider: contextProvider ?? { _ in .empty }, remoteMCPPolicy: remoteMCPPolicy), port: { 0 })
     }
     private static func httpPost(port: UInt16, path: String, apiKeyHeader: String, body: String) async throws -> (status: Int, body: String) {
         let res = try await cloakTestHTTPPost(port: port, path: path, apiKeyHeader: apiKeyHeader, body: body); return (res.status, res.body)
