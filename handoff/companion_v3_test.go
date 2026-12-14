@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -119,6 +121,54 @@ func TestApprovalBindingV3LivePolicyEpochDriftAndMonotonicLockdown(t *testing.T)
 			ApprovingPrincipalID: "11111111-1111-4111-8111-111111111111",
 		},
 	}).(*approvalRecord)
+
+	// Verify GET /v1/approvals/pending signs its response with X-Cloak-Signature (HMAC-SHA256).
+	pw := wantStatus(t, doReq(srv, tok, "GET", "/v1/approvals/pending", nil), 200)
+	wantSig := companionSignature(digest(tok), pw.Body.Bytes())
+	if got := pw.Header().Get("X-Cloak-Signature"); got != wantSig {
+		t.Fatalf("expected signed GET /v1/approvals/pending (%s), got %q", wantSig, got)
+	}
+
+	// Verify P-256 ApprovalBindingV3 signatures with both current ("p256-der-base64:") and legacy ("ecdsa-p256-sha256=") prefixes.
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubRaw := make([]byte, 65)
+	pubRaw[0] = 0x04
+	p256Key.PublicKey.X.FillBytes(pubRaw[1:33])
+	p256Key.PublicKey.Y.FillBytes(pubRaw[33:65])
+	p256Pub := "p256-x963-base64:" + base64.StdEncoding.EncodeToString(pubRaw)
+	p256Binding := approvalBindingV3{
+		ApprovalID:           ap.ID,
+		ApprovingDeviceID:    "Companion Phone",
+		ApprovingPrincipalID: ap.ApprovingPrincipalID,
+		ArtifactOrArgsSha256: ap.ArtifactOrArgsSha256,
+		ChallengeNonce:       ap.ChallengeNonce,
+		Currency:             ap.Currency,
+		Destination:          ap.DestinationRail,
+		ExpiresAtRfc3339:     ap.ExpiresAt,
+		MaxCostMicroUsd:      ap.AmountMicroUSD,
+		OperationKind:        ap.Kind,
+		PolicyEpoch:          4,
+		PostureHash:          ap.PostureHash,
+		SchemaVersion:        3,
+		Stage:                ap.Stage,
+	}
+	p256Canon, err := canonicalApprovalBindingV3Bytes(p256Binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Digest := sha256.Sum256(append([]byte("v3|approved|"), p256Canon...))
+	derSig, err := ecdsa.SignASN1(rand.Reader, p256Key, p256Digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"p256-der-base64:", "ecdsa-p256-sha256="} {
+		if !verifyApprovalBindingV3Signature(p256Pub, prefix+base64.StdEncoding.EncodeToString(derSig), p256Binding, "approved") {
+			t.Fatalf("expected P-256 ApprovalBindingV3 signature with prefix %q to verify", prefix)
+		}
+	}
 
 	// Tighten Mac posture from epoch 4 -> 5 while approval is pending.
 	mustControl(t, srv, command{Command: "policy-epoch-set", PolicyEpoch: 5})

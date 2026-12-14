@@ -290,7 +290,7 @@ func loadOrCreateTLSConfig(storagePath, certPath, keyPath string) (*tls.Config, 
 
 func decodeKeyOrSigBytes(raw string) ([]byte, error) {
 	trimmed := strings.TrimSpace(raw)
-	for _, prefix := range []string{"p256-der-base64:", "p256-raw-base64:", "p256-x963-base64:", "p256-spki-base64:", "ed25519-base64:"} {
+	for _, prefix := range []string{"p256-der-base64:", "p256-raw-base64:", "p256-x963-base64:", "p256-spki-base64:", "ed25519-base64:", "ecdsa-p256-sha256="} {
 		if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
 			trimmed = strings.TrimSpace(trimmed[len(prefix):])
 			break
@@ -935,7 +935,8 @@ func (s *server) cancelApprovalLocked(id string) error {
 
 func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath string) {
 	if r.Method == "GET" && subpath == "pending" {
-		if _, ok := s.requirePairedLocked(w, r); !ok {
+		deviceHash, ok := s.requirePairedLocked(w, r)
+		if !ok {
 			return
 		}
 		defer s.mu.Unlock()
@@ -946,7 +947,12 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 				pendingList = append(pendingList, rec)
 			}
 		}
-		reply(w, 200, map[string]any{"approvals": pendingList})
+		raw, err := json.Marshal(map[string]any{"approvals": pendingList})
+		if err != nil {
+			http.Error(w, "could not encode approvals", 500)
+			return
+		}
+		writeSignedJSON(w, 200, deviceHash, raw)
 		return
 	}
 
