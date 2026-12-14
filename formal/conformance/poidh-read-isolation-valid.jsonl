@@ -1,0 +1,12 @@
+{"state":{"draftIsolated":false,"localContextInjected":false,"isolationViol":false,"activeToken":0,"staleInFlight":false,"staleOverwriteViol":false,"detailState":"none","briefEnabled":false,"resurrectViol":false,"confirmPromptOpen":false,"browserOpened":false,"clearnetViol":false}}
+{"action":"StartRead1","state":{"activeToken":1}}
+{"action":"CancelAndStartRead2","state":{"activeToken":2,"staleInFlight":true}}
+{"action":"StaleRead1Completes","state":{"staleInFlight":false}}
+{"action":"FinishRead2","state":{"activeToken":0}}
+{"action":"LoadDetailOk","state":{"detailState":"loaded","briefEnabled":true}}
+{"action":"OpenIsolatedDraft","state":{"draftIsolated":true}}
+{"action":"SendIsolatedTurn","state":{}}
+{"action":"DetailRefreshUnavailable","state":{"detailState":"unavailable","briefEnabled":false}}
+{"action":"RecentRefreshAfterUnavailable","state":{}}
+{"action":"ClickExternalLink","state":{"confirmPromptOpen":true}}
+{"action":"ConfirmExternalLink","state":{"confirmPromptOpen":false,"browserOpened":true}}

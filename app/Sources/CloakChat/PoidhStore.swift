@@ -2,27 +2,27 @@ import CloakControl
 import Foundation
 import Observation
 
-enum PoidhRead: Hashable, Sendable {
+public enum PoidhRead: Hashable, Sendable {
     case recent
     case detail(PoidhID)
 
-    var url: URL {
+    public var url: URL {
         switch self {
         case .recent: URL(string: "https://poidh.xyz/bounties/data?limit=100")!
         case .detail(let id): id.url.appending(path: "data")
         }
     }
 
-    var label: String {
+    public var label: String {
         switch self { case .recent: "Recent bounties"; case .detail(let id): id.label }
     }
 
-    enum Response {
+    public enum Response: Sendable {
         case recent(PoidhPage)
         case detail(PoidhBounty)
     }
 
-    @concurrent func fetch(using session: URLSession) async throws -> Response {
+    @concurrent public func fetch(using session: URLSession) async throws -> Response {
         try Task.checkCancellation()
         var request = URLRequest(url: url, timeoutInterval: 12)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -52,21 +52,21 @@ enum PoidhRead: Hashable, Sendable {
     }
 }
 
-struct PoidhPage: Decodable, Sendable {
-    var rows: [PoidhBounty] = []
-    let received: Date
+public struct PoidhPage: Decodable, Sendable {
+    public var rows: [PoidhBounty] = []
+    public let received: Date
     private var historical = 0, unsupported = 0, invalid = 0
-    var exclusions: String {
+    public var exclusions: String {
         [historical > 0 ? "\(historical.formatted()) Degen or v2" : nil,
          unsupported > 0 ? "\(unsupported.formatted()) on other networks" : nil,
          invalid > 0 ? "\(invalid.formatted()) inconsistent or incomplete" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    init(received: Date = .now) { self.received = received }
+    public init(received: Date = .now) { self.received = received }
 
     private enum CodingKeys: CodingKey { case items, url }
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         self.received = .now
         var items = try decoder.container(keyedBy: CodingKeys.self).nestedUnkeyedContainer(forKey: .items)
         var seen = Set<PoidhID>()
@@ -89,41 +89,45 @@ struct PoidhPage: Decodable, Sendable {
     }
 }
 
-struct PoidhPendingRead: Hashable, Sendable {
-    let id = UUID()
-    let read: PoidhRead
+public struct PoidhPendingRead: Hashable, Sendable {
+    public let id = UUID()
+    public let read: PoidhRead
+
+    public init(read: PoidhRead) { self.read = read }
 }
 
 @MainActor @Observable
-final class PoidhStore {
-    private(set) var page: PoidhPage?
-    var failure: (read: PoidhRead, reason: PoidhError)?
-    private(set) var pending: PoidhPendingRead?
-    var request: PoidhRead? { pending?.read }
-    var query = "" {
+public final class PoidhStore {
+    public private(set) var page: PoidhPage?
+    public var failure: (read: PoidhRead, reason: PoidhError)?
+    public private(set) var pending: PoidhPendingRead?
+    public var request: PoidhRead? { pending?.read }
+    public var query = "" {
         didSet {
             if query.count > 512 { query = String(query.prefix(512)) }
             if query != oldValue { failure = nil }
         }
     }
-    var network: PoidhID.Network? { didSet { if network != oldValue { failure = nil } } }
+    public var network: PoidhID.Network? { didSet { if network != oldValue { failure = nil } } }
     // A cached feed omits issuer corrections and can lag behind a cancellation.
     // Only an explicit detail read replaces an individual snapshot.
     private var details: [PoidhID: Result<PoidhBounty, PoidhError>] = [:]
     private var connection: WorkReadConnection = .hidden
     private var activeSession: URLSession?
-    private(set) var removedPin: PoidhID?
-    var pin: PoidhID? { didSet { removedPin = nil } }
-    var focus: PoidhID? { didSet { if focus != nil { removedPin = nil } } }
+    public private(set) var removedPin: PoidhID?
+    public var pin: PoidhID? { didSet { removedPin = nil } }
+    public var focus: PoidhID? { didSet { if focus != nil { removedPin = nil } } }
 
-    func start(_ read: PoidhRead) {
+    public init() {}
+
+    public func start(_ read: PoidhRead) {
         removedPin = nil
         pending = PoidhPendingRead(read: read)
     }
 
-    func cancel() { pending = nil }
+    public func cancel() { pending = nil }
 
-    func connect(_ next: WorkReadConnection) {
+    public func connect(_ next: WorkReadConnection) {
         guard connection != next else { return }
         connection = next
         pending = nil
@@ -131,28 +135,28 @@ final class PoidhStore {
         activeSession = next.session(.ephemeral)
     }
 
-    var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var isLink: Bool { search.contains("://") || search.lowercased().hasPrefix("poidh.xyz/") }
-    var lookup: Result<PoidhID, PoidhError> {
+    public var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    public var isLink: Bool { search.contains("://") || search.lowercased().hasPrefix("poidh.xyz/") }
+    public var lookup: Result<PoidhID, PoidhError> {
         do { return .success(try PoidhID(link: search)) }
         catch { return .failure(error) }
     }
-    var results: [PoidhBounty] {
+    public var results: [PoidhBounty] {
         let text = search
         return page?.rows.filter { (network == nil || $0.id.network == network) && $0.matches(text) } ?? []
     }
-    var pinned: PoidhBounty? { page?.rows.first { $0.id == pin } }
-    var pinHiddenByFilter: Bool {
+    public var pinned: PoidhBounty? { page?.rows.first { $0.id == pin } }
+    public var pinHiddenByFilter: Bool {
         guard let pin, pinned != nil else { return false }
         return !results.contains { $0.id == pin }
     }
-    var review: [PoidhBounty] {
+    public var review: [PoidhBounty] {
         guard let current = page?.rows.first(where: { $0.id == focus }) else { return [] }
         if let pinned, pinned.id != current.id { return [pinned, current] }
         return [current]
     }
 
-    func load(_ item: PoidhPendingRead, using session: URLSession? = nil) async {
+    public func load(_ item: PoidhPendingRead, using session: URLSession? = nil) async {
         let read = item.read
         guard !Task.isCancelled, pending == item else { return }
         guard let resolved = session ?? activeSession else { pending = nil; return }
@@ -207,7 +211,7 @@ final class PoidhStore {
                     details[id] = .failure(reason)
                     page?.rows.removeAll { $0.id == id }
                     if pin == id { pin = nil }
-                    focus = nil
+                    if focus == id { focus = nil }
                 }
             }
         }

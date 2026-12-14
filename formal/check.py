@@ -277,6 +277,11 @@ MODEL_CHECKS = [
     ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeEpochDrift", 12, "invariant", "NoCommitOnStalePolicyEpoch"),
     ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeTamperedHandoff", 12, "invariant", "NoDeliveryOfTamperedHandoff"),
     ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeLieStopped", 12, "invariant", "NoFalseStoppedWithoutConfirm"),
+    ("PoidhReadAndIsolation", "PoidhReadAndIsolation", 0, "ok", None),
+    ("PoidhReadAndIsolation", "PoidhUnsafeContextLeak", 12, "invariant", "NoLocalContextLeakToIsolatedDraft"),
+    ("PoidhReadAndIsolation", "PoidhUnsafeStaleRead", 12, "invariant", "NoStaleReadOverwrite"),
+    ("PoidhReadAndIsolation", "PoidhUnsafeDraftResurrect", 12, "invariant", "NoUnavailableDetailDraftingResurrection"),
+    ("PoidhReadAndIsolation", "PoidhUnsafeDirectLink", 12, "invariant", "NoClearnetOpenWithoutConfirm"),
 ]
 
 CONFORM_CHECKS = [
@@ -610,6 +615,11 @@ CONFORM_CHECKS = [
     ("ChatTurnAndDraftLifecycle", "ChatTurnAndDraftLifecycle", "chat-turn-draft-valid.jsonl", 0, None),
     ("ChatTurnAndDraftLifecycle", "ChatTurnAndDraftLifecycle", "chat-turn-resurrect-bug.jsonl", 20, None),
     ("ChatTurnAndDraftLifecycle", "ChatLifecycleUnsafeResurrect", "chat-turn-resurrect-bug.jsonl", 12, "DeletedChatNeverResurrects"),
+    ("PoidhReadAndIsolation", "PoidhReadAndIsolation", "poidh-read-isolation-valid.jsonl", 0, None),
+    ("PoidhReadAndIsolation", "PoidhReadAndIsolation", "poidh-context-leak-bug.jsonl", 20, None),
+    ("PoidhReadAndIsolation", "PoidhUnsafeContextLeak", "poidh-context-leak-bug.jsonl", 12, "NoLocalContextLeakToIsolatedDraft"),
+    ("PoidhReadAndIsolation", "PoidhReadAndIsolation", "poidh-direct-link-bug.jsonl", 20, None),
+    ("PoidhReadAndIsolation", "PoidhUnsafeDirectLink", "poidh-direct-link-bug.jsonl", 12, "NoClearnetOpenWithoutConfirm"),
 ]
 
 POLICY_BOUNDARY = "cloak-guest-boundary.yaml"

@@ -1,0 +1,2 @@
+{"state":{"draftIsolated":false,"localContextInjected":false,"isolationViol":false,"activeToken":0,"staleInFlight":false,"staleOverwriteViol":false,"detailState":"none","briefEnabled":false,"resurrectViol":false,"confirmPromptOpen":false,"browserOpened":false,"clearnetViol":false}}
+{"action":"ClickExternalLink","state":{"browserOpened":true,"clearnetViol":true}}

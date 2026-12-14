@@ -185,7 +185,12 @@ struct LocalWorkWorkspaceView: View {
         case .poidh:
             let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                 allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
-            PoidhWorkspaceView(store: poidh, connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
+            PoidhWorkspaceView(
+                store: poidh,
+                connection: poidhRoute,
+                chatAvailable: chatAvailable,
+                onExternalURL: { confirmExternalURL = $0 }
+            ) { id, brief in
                 let label = "POIDH \(id.label)"
                 if let brief, selection.sphere == .localWork {
                     openDraft(brief, from: label, tab: .poidh)
