@@ -143,7 +143,7 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_create", "cloak_notebook_get_cells",
             "cloak_notebook_propose_cell_edit", "cloak_notebook_commit_cell_edits", "cloak_notebook_run_cells",
             "cloak_notebook_interrupt", "cloak_notebook_get_outputs", "cloak_notebook_add_dependency",
-            "cloak_notebook_attach_file", "cloak_notebook_export",
+            "cloak_notebook_attach_file", "cloak_notebook_export", "cloak_notebook_publish_proposal",
             "cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff",
             "cloak_imd_status", "cloak_imd_list_workers", "cloak_imd_get_worker",
             "cloak_imd_list_activity", "cloak_imd_get_work_detail", "cloak_imd_draft_request",

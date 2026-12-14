@@ -1,12 +1,15 @@
 use std::fs;
 
 use cloak_core::{
-    AuxiliaryRuntimeKind, MARIMO_SANDBOX_HONESTY_NOTICE, MarimoExportFormat, MemoryGovernor,
-    MemoryPressureLevel, NotebookAgentPolicyPreset, NotebookConsumerOrigin, NotebookMcpContext,
-    NotebookNetworkPolicy, NotebookPermission, NotebookRuntimeKind, NotebookRuntimePackManifest,
-    NotebookService, NotebookTrustLevel, PINNED_MARIMO_VERSION, ScienceError, SecurityProfile,
+    AuxiliaryRuntimeKind, HubConflictChoice, HubExclusiveEditorLock, HubSyncPrecondition,
+    MARIMO_SANDBOX_HONESTY_NOTICE, MAX_HUB_EXTERNAL_JWT_TTL_SECS, MarimoExportFormat,
+    MemoryGovernor, MemoryPressureLevel, NotebookAgentPolicyPreset, NotebookConsumerOrigin,
+    NotebookFormat, NotebookMcpContext, NotebookNetworkPolicy, NotebookPermission,
+    NotebookPublishStatus, NotebookRuntimeKind, NotebookRuntimePackManifest, NotebookService,
+    NotebookTrustLevel, PINNED_MARIMO_VERSION, ScienceError, SecurityProfile,
     check_wasm_compatibility, dispatch_notebook_mcp_tool_with_context,
-    notebook_mcp_tool_definitions, sha256_hex_bytes,
+    evaluate_hub_sync_precondition, is_hub_excluded_path, notebook_mcp_tool_definitions,
+    sha256_hex_bytes, validate_self_hosted_hub_url,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -151,7 +154,7 @@ fn release_bar_15_16_17_memory_governor_bio_consumer_mcp_and_sm4_to_sm7() {
     let (_heavy, evict_aux) = gov.handle_memory_pressure(MemoryPressureLevel::Critical);
     assert!(evict_aux.contains(&AuxiliaryRuntimeKind::NotebookPython) && evict_aux.contains(&AuxiliaryRuntimeKind::NotebookWasm));
 
-    assert_eq!(notebook_mcp_tool_definitions().len(), 12);
+    assert_eq!(notebook_mcp_tool_definitions().len(), 13);
     let dir = tempdir().unwrap();
     let mut svc = NotebookService::open(dir.path()).unwrap();
     let doc = svc.create_bio_analysis("Senolytic Cohort Review", "Literature-only synthesis", vec!["DOI:10.1000/test".into()]).unwrap();
@@ -233,7 +236,7 @@ fn watchdog_p0_p1_python_injection_unicode_xss_mcp_permissions_and_launch_env() 
     svc.set_agent_permission(&safe.document_id, NotebookPermission {
         read_source: false, propose_edits: false, commit_edits: false,
         run_cells: false, install_packages: false, read_granted_files: false,
-        authorized_capability_fingerprint: None,
+        publish: false, authorized_capability_fingerprint: None,
     }).unwrap();
     let local_ctx = NotebookMcpContext { caller_label: Some("local".into()), is_remote: false, ..Default::default() };
     let listed = dispatch_notebook_mcp_tool_with_context(dir.path(), "cloak_notebook_list", &json!({}), &local_ctx).unwrap();
@@ -262,7 +265,7 @@ fn watchdog_p0_p1_python_injection_unicode_xss_mcp_permissions_and_launch_env() 
     svc.set_agent_permission(&safe.document_id, NotebookPermission {
         read_source: true, propose_edits: false, commit_edits: false,
         run_cells: false, install_packages: false, read_granted_files: true,
-        authorized_capability_fingerprint: None,
+        publish: false, authorized_capability_fingerprint: None,
     }).unwrap();
     let attached = dispatch_notebook_mcp_tool_with_context(
         dir.path(), "cloak_notebook_attach_file",
@@ -282,4 +285,149 @@ fn watchdog_p0_p1_python_injection_unicode_xss_mcp_permissions_and_launch_env() 
     let catalog = cloak_core::provider_registry::ProviderRegistry::bundled().integration_catalog(None);
     assert!(catalog.iter().any(|d| d.id == "bio_molecule" && d.category == "Science & Bio"));
     assert!(catalog.iter().any(|d| d.id == "marimo_notebooks" && !d.requires_cloud_profile));
+}
+
+#[test]
+fn release_cut_2_py_import_marimohub_disclosure_conflicts_and_precommit_safety() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+
+    // 1. .py / py:percent import extracts validated PEP 723 deps, splits cells, opens SourceOnly.
+    let py_src = concat!(
+        "# /// script\n",
+        "# dependencies = [\n",
+        "#   \"polars>=1.0\",\n",
+        "#   \"bad\\nimport os\",\n",
+        "# ]\n",
+        "# ///\n",
+        "# %% [markdown]\n",
+        "# # Imported Assay\n",
+        "# %%\n",
+        "x = 123\n",
+    );
+    let imported = svc.import_python_script("Percent Assay", py_src.as_bytes()).unwrap();
+    assert_eq!(imported.format, NotebookFormat::ScriptImport);
+    assert_eq!(imported.trust_state, NotebookTrustLevel::SourceOnly);
+    assert_eq!(imported.provenance.origin, NotebookConsumerOrigin::Import);
+    assert_eq!(imported.dependencies, vec!["polars>=1.0".to_string()]);
+    assert_eq!(imported.cells.len(), 2);
+
+    // 2. Self-hosted URL validation: HTTPS & loopback allowed; plain HTTP, userinfo, query, and hosted SaaS blocked.
+    assert_eq!(validate_self_hosted_hub_url("https://hub.lab.example/").unwrap(), "https://hub.lab.example");
+    assert_eq!(validate_self_hosted_hub_url("http://127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080");
+    assert!(matches!(validate_self_hosted_hub_url("http://hub.lab.example"), Err(ScienceError::NetworkGateBlocked(_))));
+    assert!(matches!(validate_self_hosted_hub_url("https://molab.marimo.io/org"), Err(ScienceError::NetworkGateBlocked(_))));
+    assert!(matches!(validate_self_hosted_hub_url("https://user:pass@hub.lab.example"), Err(ScienceError::UnsafePath(_))));
+    assert!(matches!(validate_self_hosted_hub_url("https://hub.lab.example/?token=leak"), Err(ScienceError::UnsafePath(_))));
+
+    // 3. Hub config enforces <= 3600s external JWT TTL, never stores refresh tokens, never echoes raw token.
+    assert!(matches!(
+        svc.configure_hub("https://hub.lab.example", "aging-lab", MAX_HUB_EXTERNAL_JWT_TTL_SECS + 1, Some("tok_secret_123456")),
+        Err(ScienceError::InvalidState(_))
+    ));
+    let cfg = svc.configure_hub("https://hub.lab.example", "aging-lab", 3600, Some("tok_secret_123456")).unwrap();
+    assert!(cfg.configured && !cfg.stores_hub_refresh_token && cfg.token_hint.is_some());
+    let snap_json = serde_json::to_string(&svc.snapshot()).unwrap();
+    assert!(!snap_json.contains("tok_secret_123456"), "raw marimoHub token leaked in snapshot");
+
+    // 4. Exclusion patterns & egress gate (LocalOnly / AnonCloud / strict offline blocked).
+    for excluded in [".env", ".env.local", ".venv/bin/python", "keys/id_ed25519", "vault.cloakvault", "bio.seal", "cert.pem"] {
+        assert!(is_hub_excluded_path(excluded), "expected {excluded} to be excluded");
+    }
+    assert!(!is_hub_excluded_path("assay_summary.csv"));
+    assert!(matches!(
+        svc.preview_hub_publish(&imported.document_id, None, None, &[], &[], SecurityProfile::LocalOnly, false),
+        Err(ScienceError::NetworkGateBlocked(_))
+    ));
+    assert!(matches!(
+        svc.preview_hub_publish(&imported.document_id, None, None, &[], &[], SecurityProfile::AnonCloud, false),
+        Err(ScienceError::NetworkGateBlocked(_))
+    ));
+    assert!(matches!(
+        svc.preview_hub_publish(&imported.document_id, None, None, &[], &[], SecurityProfile::PrivateCloud, true),
+        Err(ScienceError::NetworkGateBlocked(_))
+    ));
+
+    // 5. Disclosure blocks private terms and corpus overlap; clean preview passes.
+    let blocked_prev = svc.preview_hub_publish(
+        &imported.document_id, None, None, &["Percent Assay".into()], &[], SecurityProfile::PrivateCloud, false,
+    ).unwrap();
+    assert!(!blocked_prev.ready_for_publish);
+    let clean_prev = svc.preview_hub_publish(
+        &imported.document_id, None, None, &[], &[], SecurityProfile::PrivateCloud, false,
+    ).unwrap();
+    assert!(clean_prev.ready_for_publish && clean_prev.disclosure_notice.contains("Python kernel RAM is never synced"));
+
+    // 6. ETag & exclusive-editor conflict state machine never silently overwrites.
+    let drift = evaluate_hub_sync_precondition(2, Some("etag-v1"), Some("etag-v2"), true, None);
+    assert!(matches!(
+        drift,
+        HubSyncPrecondition::ConflictDiffRequired { ref choices, .. }
+            if choices.contains(&HubConflictChoice::KeepLocal)
+            && choices.contains(&HubConflictChoice::KeepRemote)
+            && choices.contains(&HubConflictChoice::ManualMerge)
+    ));
+    let locked = evaluate_hub_sync_precondition(
+        2, Some("etag-v1"), Some("etag-v1"), true,
+        Some(&HubExclusiveEditorLock { holder_label: "Dr. Chen".into(), session_id: "sess-9".into() }),
+    );
+    assert!(matches!(
+        locked,
+        HubSyncPrecondition::ExclusiveEditorTakeoverRequired { ref choices, .. }
+            if choices.contains(&HubConflictChoice::Cancel)
+            && choices.contains(&HubConflictChoice::TakeOverPreservingOther)
+            && choices.contains(&HubConflictChoice::StartTemporaryPrivateRuntime)
+    ));
+
+    // 7. 13th MCP tool cloak_notebook_publish_proposal requires independent `publish: true` (even Drive preset fails!).
+    svc.set_agent_permission(&imported.document_id, NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None)).unwrap();
+    let cloud_ctx = NotebookMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        private_corpus: vec![],
+    };
+    let denied = dispatch_notebook_mcp_tool_with_context(
+        dir.path(), "cloak_notebook_publish_proposal",
+        &json!({"documentId": imported.document_id}), &cloud_ctx,
+    ).unwrap_err();
+    assert_eq!(denied.1, "approval_required");
+
+    let mut pub_perm = NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None);
+    pub_perm.publish = true;
+    svc.set_agent_permission(&imported.document_id, pub_perm).unwrap();
+    let staged = dispatch_notebook_mcp_tool_with_context(
+        dir.path(), "cloak_notebook_publish_proposal",
+        &json!({"documentId": imported.document_id}), &cloud_ctx,
+    ).unwrap();
+    let prop_id = staged["proposal"]["proposalId"].as_str().unwrap().to_string();
+    let prop_sha = staged["proposal"]["payloadSha256"].as_str().unwrap().to_string();
+    assert_eq!(staged["proposal"]["status"], json!("prepared"));
+
+    // 8. Watchdog P0 invariant: rejected approve_publish_proposal (wrong SHA, ETag drift, exclusive lock, offline)
+    // MUST leave proposal status `Prepared` on disk (zero partial commits).
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+    assert!(matches!(
+        svc.approve_publish_proposal(&imported.document_id, &prop_id, "0000", None, None, SecurityProfile::PrivateCloud, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    assert!(matches!(
+        svc.approve_publish_proposal(&imported.document_id, &prop_id, &prop_sha, Some("remote-drifted-etag"), None, SecurityProfile::PrivateCloud, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    let lock = HubExclusiveEditorLock { holder_label: "Colleague".into(), session_id: "s-1".into() };
+    assert!(matches!(
+        svc.approve_publish_proposal(&imported.document_id, &prop_id, &prop_sha, None, Some(&lock), SecurityProfile::PrivateCloud, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    let reloaded = NotebookService::open(dir.path()).unwrap();
+    let still_prepared = reloaded.get(&imported.document_id).unwrap().publish_proposals.iter().find(|p| p.proposal_id == prop_id).unwrap();
+    assert_eq!(still_prepared.status, NotebookPublishStatus::Prepared);
+
+    // Valid approval transitions cleanly to Approved, and clear_hub_token removes secret cleanly.
+    let approved = svc.approve_publish_proposal(&imported.document_id, &prop_id, &prop_sha, None, None, SecurityProfile::PrivateCloud, false).unwrap();
+    assert_eq!(approved.status, NotebookPublishStatus::Approved);
+    let cleared = svc.clear_hub_token().unwrap();
+    assert!(cleared.token_hint.is_none());
 }

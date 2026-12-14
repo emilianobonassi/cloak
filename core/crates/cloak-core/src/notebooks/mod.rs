@@ -1,7 +1,9 @@
-//! First-class app-wide Cloak marimo Notebook document service (Release Cut 1: Local-First):
-//! `.py` / `.ipynb` / BioEmu2-MLX builders, WASM `MW` checks, crash recovery, SM-4..SM-7,
-//! and 12 strictly typed `cloak_notebook_*` MCP tools.
+//! First-class app-wide Cloak marimo Notebook document service (Release Cut 2):
+//! `.py` / `py:percent` / `.ipynb` / BioEmu2-MLX builders, WASM `MW` checks, crash recovery,
+//! self-hosted `marimoHub` connector (disclosure preview, ETag/exclusive-editor conflict engine,
+//! owner-only `<= 3600s` token custody), SM-4..SM-7, and all 13 typed `cloak_notebook_*` MCP tools.
 
+pub mod hub;
 pub mod runtime;
 
 use std::collections::HashSet;
@@ -13,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub use hub::{
+    HUB_EXCLUDED_PATTERNS, HubConflictChoice, HubDisclosurePreview, HubExclusiveEditorLock,
+    HubSyncPrecondition, MAX_HUB_EXTERNAL_JWT_TTL_SECS, MarimoHubConfig, NotebookPublishProposal,
+    NotebookPublishStatus, build_hub_disclosure_preview, clear_hub_token, configure_hub,
+    ensure_hub_egress_allowed, evaluate_hub_sync_precondition, is_hub_excluded_path,
+    load_hub_config, validate_self_hosted_hub_url,
+};
 pub use runtime::{
     MARIMO_SANDBOX_HONESTY_NOTICE, MarimoServerLaunchSpec, NotebookAgentPolicyPreset,
     NotebookNetworkPolicy, NotebookPermission, NotebookRuntimeKind, NotebookRuntimePackManifest,
@@ -36,6 +45,7 @@ pub enum NotebookFormat {
     #[default]
     MarimoPy,
     IpynbImport,
+    ScriptImport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -339,6 +349,105 @@ pub fn import_ipynb_bytes(title: &str, raw: &[u8]) -> Result<(Vec<NotebookCell>,
     Ok((cells, warnings))
 }
 
+/// Imports an existing `.py` marimo script or `py:percent` (`# %%`) Python file without executing it.
+/// Extracts validated PEP 723 dependencies and splits cells cleanly while keeping `SourceOnly` trust.
+pub fn import_python_script_bytes(
+    title: &str,
+    raw: &[u8],
+) -> Result<(Vec<NotebookCell>, Vec<String>, Vec<String>), ScienceError> {
+    if raw.len() > 4 * 1024 * 1024 {
+        return Err(ScienceError::InvalidState(
+            "Python import exceeds 4 MiB limit".into(),
+        ));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| ScienceError::InvalidState(format!("invalid UTF-8 Python file: {e}")))?;
+    let mut deps = Vec::new();
+    let mut warnings = Vec::new();
+    let mut in_pep723 = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "# /// script" {
+            in_pep723 = true;
+            continue;
+        }
+        if in_pep723 && t == "# ///" {
+            in_pep723 = false;
+            continue;
+        }
+        if in_pep723
+            && let Some(rest) = t.strip_prefix('#').map(str::trim)
+            && rest.starts_with('"')
+        {
+            let cleaned = rest.trim_end_matches(',').trim_matches('"');
+            if !cleaned.is_empty() && !cleaned.to_ascii_lowercase().starts_with("marimo==") {
+                if let Ok(valid) = validate_dependency_spec(cleaned) {
+                    if !deps.iter().any(|d: &String| d.eq_ignore_ascii_case(&valid)) {
+                        deps.push(valid);
+                    }
+                } else {
+                    warnings.push(format!("Skipped unsafe PEP 723 dependency spec '{cleaned}'."));
+                }
+            }
+        }
+    }
+
+    let mut cells: Vec<NotebookCell> = Vec::new();
+    let has_percent = text.lines().any(|l| l.trim_start().starts_with("# %%"));
+    if has_percent {
+        let mut cur_type = NotebookCellType::Python;
+        let mut cur_lines: Vec<String> = Vec::new();
+        let flush = |cells: &mut Vec<NotebookCell>, ct: NotebookCellType, lines: &mut Vec<String>| {
+            let body = lines.join("\n").trim().to_string();
+            lines.clear();
+            if !body.is_empty() {
+                let idx = cells.len() + 1;
+                cells.push(NotebookCell::new(
+                    &format!("cell-{idx}"),
+                    &format!("cell_{idx}"),
+                    ct,
+                    body,
+                ));
+            }
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(hdr) = trimmed.strip_prefix("# %%") {
+                flush(&mut cells, cur_type, &mut cur_lines);
+                cur_type = if hdr.to_ascii_lowercase().contains("[markdown]") {
+                    NotebookCellType::Markdown
+                } else {
+                    NotebookCellType::Python
+                };
+            } else if cur_type == NotebookCellType::Markdown {
+                cur_lines.push(line.strip_prefix("# ").or_else(|| line.strip_prefix('#')).unwrap_or(line).to_string());
+            } else {
+                cur_lines.push(line.to_string());
+            }
+        }
+        flush(&mut cells, cur_type, &mut cur_lines);
+    } else if !text.trim().is_empty() {
+        cells.push(NotebookCell::new(
+            "cell-1",
+            "imported_script",
+            NotebookCellType::Python,
+            text.trim(),
+        ));
+    }
+    if cells.is_empty() {
+        cells.push(NotebookCell::new(
+            "cell-1",
+            "intro",
+            NotebookCellType::Markdown,
+            format!("# {title}\n\nEmpty Python file imported as SourceOnly."),
+        ));
+    }
+    warnings.push(format!(
+        "Imported Python script '{title}' as SourceOnly (zero code executed on import)."
+    ));
+    Ok((cells, deps, warnings))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotebookDocument {
@@ -361,6 +470,16 @@ pub struct NotebookDocument {
     pub active_run_id: Option<String>,
     pub dirty_transient_outputs_lost: bool,
     pub conversion_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hub_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hub_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_etag: Option<String>,
+    #[serde(default)]
+    pub publish_proposals: Vec<NotebookPublishProposal>,
 }
 
 impl NotebookDocument {
@@ -386,6 +505,8 @@ pub struct NotebookLibrarySnapshot {
     pub notebooks: Vec<NotebookDocument>,
     pub pinned_marimo_version: String,
     pub sandbox_honesty_notice: String,
+    #[serde(default)]
+    pub hub_config: MarimoHubConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +526,7 @@ pub struct NotebookMcpContext {
     pub is_remote: bool,
     pub security_profile: Option<SecurityProfile>,
     pub offline_session_enforced: Option<bool>,
+    pub private_corpus: Vec<(String, String)>,
 }
 
 pub struct NotebookService {
@@ -444,6 +566,7 @@ impl NotebookService {
             notebooks: self.docs.clone(),
             pinned_marimo_version: PINNED_MARIMO_VERSION.into(),
             sandbox_honesty_notice: MARIMO_SANDBOX_HONESTY_NOTICE.into(),
+            hub_config: load_hub_config(&self.data_dir),
         }
     }
 
@@ -505,6 +628,11 @@ impl NotebookService {
             active_run_id: None,
             dirty_transient_outputs_lost: false,
             conversion_warnings: Vec::new(),
+            remote_hub_url: None,
+            remote_hub_project: None,
+            remote_hub_revision: None,
+            remote_etag: None,
+            publish_proposals: Vec::new(),
         };
         doc.rewrite_source(false)?;
         self.docs.insert(0, doc.clone());
@@ -548,6 +676,285 @@ impl NotebookService {
         }
         self.persist()?;
         Ok(doc)
+    }
+
+    pub fn import_python_script(
+        &mut self,
+        title: &str,
+        raw_py: &[u8],
+    ) -> Result<NotebookDocument, ScienceError> {
+        let (cells, deps, warnings) = import_python_script_bytes(title, raw_py)?;
+        let mut doc = self.create(title, NotebookConsumerOrigin::Import, deps, Some(cells))?;
+        doc.format = NotebookFormat::ScriptImport;
+        doc.trust_state = NotebookTrustLevel::SourceOnly;
+        doc.conversion_warnings = warnings;
+        if let Some(slot) = self.docs.iter_mut().find(|d| d.document_id == doc.document_id) {
+            *slot = doc.clone();
+        }
+        self.persist()?;
+        Ok(doc)
+    }
+
+    pub fn hub_config(&self) -> MarimoHubConfig {
+        load_hub_config(&self.data_dir)
+    }
+
+    pub fn configure_hub(
+        &self,
+        hub_url: &str,
+        default_project: &str,
+        token_ttl_secs: u32,
+        raw_token: Option<&str>,
+    ) -> Result<MarimoHubConfig, ScienceError> {
+        configure_hub(&self.data_dir, hub_url, default_project, token_ttl_secs, raw_token)
+    }
+
+    pub fn clear_hub_token(&self) -> Result<MarimoHubConfig, ScienceError> {
+        clear_hub_token(&self.data_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_hub_publish(
+        &self,
+        doc_id: &str,
+        hub_url_override: Option<&str>,
+        remote_project_override: Option<&str>,
+        private_terms: &[String],
+        private_corpus: &[(String, String)],
+        security_profile: SecurityProfile,
+        offline_enforced: bool,
+    ) -> Result<HubDisclosurePreview, ScienceError> {
+        ensure_hub_egress_allowed(security_profile, offline_enforced)?;
+        let doc = self.get(doc_id)?;
+        let cfg = load_hub_config(&self.data_dir);
+        let target_url = hub_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(doc.remote_hub_url.as_deref())
+            .or((!cfg.hub_url.is_empty()).then_some(cfg.hub_url.as_str()))
+            .ok_or_else(|| {
+                ScienceError::InvalidState(
+                    "Configure an explicit self-hosted marimoHub URL first.".into(),
+                )
+            })?;
+        let target_proj = remote_project_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(doc.remote_hub_project.as_deref())
+            .or((!cfg.default_project.is_empty()).then_some(cfg.default_project.as_str()))
+            .unwrap_or("default");
+        reject_any_symlink_in_path(&doc.source_path)?;
+        let src = fs::read_to_string(&doc.source_path)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        let supporting: Vec<String> = doc.file_grants.iter().map(|g| g.label.clone()).collect();
+        build_hub_disclosure_preview(
+            target_url,
+            target_proj,
+            &src,
+            &supporting,
+            &doc.dependencies,
+            private_terms,
+            private_corpus,
+        )
+    }
+
+    pub fn check_hub_sync_conflict(
+        &self,
+        doc_id: &str,
+        live_remote_etag: Option<&str>,
+        local_dirty: bool,
+        exclusive_lock: Option<&HubExclusiveEditorLock>,
+    ) -> Result<HubSyncPrecondition, ScienceError> {
+        let doc = self.get(doc_id)?;
+        Ok(evaluate_hub_sync_precondition(
+            doc.local_document_revision,
+            doc.remote_etag.as_deref(),
+            live_remote_etag,
+            local_dirty,
+            exclusive_lock,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_publish(
+        &mut self,
+        doc_id: &str,
+        hub_url_override: Option<&str>,
+        remote_project_override: Option<&str>,
+        proposed_by: &str,
+        private_terms: &[String],
+        private_corpus: &[(String, String)],
+        security_profile: SecurityProfile,
+        offline_enforced: bool,
+        enforce_agent_perm: bool,
+    ) -> Result<NotebookPublishProposal, ScienceError> {
+        if enforce_agent_perm {
+            let perm = &self.get(doc_id)?.permission;
+            if !perm.publish || !perm.read_source {
+                return Err(ScienceError::ApprovalRequired(
+                    "Publishing a notebook requires separate publish and readSource permissions.".into(),
+                ));
+            }
+        }
+        let disclosure = self.preview_hub_publish(
+            doc_id,
+            hub_url_override,
+            remote_project_override,
+            private_terms,
+            private_corpus,
+            security_profile,
+            offline_enforced,
+        )?;
+        if !disclosure.ready_for_publish {
+            return Err(ScienceError::DisclosureBlocked(
+                "Notebook publish blocked by Two-Way Disclosure Firewall (secrets, private terms, or corpus overlap detected).".into(),
+            ));
+        }
+        let doc = self.get_mut(doc_id)?;
+        let proposal = NotebookPublishProposal {
+            proposal_id: format!("pub-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            document_id: doc.document_id.clone(),
+            hub_url: disclosure.hub_url.clone(),
+            remote_project: disclosure.remote_project.clone(),
+            payload_sha256: disclosure.payload_sha256.clone(),
+            local_document_revision: doc.local_document_revision,
+            base_remote_etag: doc.remote_etag.clone(),
+            proposed_by: if proposed_by.trim().is_empty() {
+                "Cloak User".into()
+            } else {
+                proposed_by.trim().into()
+            },
+            status: NotebookPublishStatus::Prepared,
+            disclosure,
+            transport_note: "Awaiting human review of exact files, exclusions, and SHA-256 before Hub transfer.".into(),
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        doc.publish_proposals.insert(0, proposal.clone());
+        self.persist()?;
+        Ok(proposal)
+    }
+
+    /// Runs ALL fail-closed pre-checks (profile, hash match, live source match, ETag & exclusive-editor conflict)
+    /// BEFORE persisting `Approved` on disk so rejected approvals never partially commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_publish_proposal(
+        &mut self,
+        doc_id: &str,
+        proposal_id: &str,
+        expected_sha256: &str,
+        live_remote_etag: Option<&str>,
+        exclusive_lock: Option<&HubExclusiveEditorLock>,
+        security_profile: SecurityProfile,
+        offline_enforced: bool,
+    ) -> Result<NotebookPublishProposal, ScienceError> {
+        ensure_hub_egress_allowed(security_profile, offline_enforced)?;
+        let (proposal_snapshot, base_etag, local_rev) = {
+            let doc = self.get(doc_id)?;
+            let prop = doc
+                .publish_proposals
+                .iter()
+                .find(|p| p.proposal_id == proposal_id)
+                .ok_or_else(|| {
+                    ScienceError::InvalidState(format!("publish proposal '{proposal_id}' not found"))
+                })?;
+            if prop.status != NotebookPublishStatus::Prepared {
+                return Err(ScienceError::InvalidState(format!(
+                    "cannot approve publish proposal in status {:?}",
+                    prop.status
+                )));
+            }
+            if !prop.disclosure.ready_for_publish {
+                return Err(ScienceError::DisclosureBlocked(
+                    "Publish proposal failed disclosure check.".into(),
+                ));
+            }
+            if !prop.payload_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
+                return Err(ScienceError::ApprovalRequired(
+                    "Publish proposal SHA-256 mismatch; re-review before approving.".into(),
+                ));
+            }
+            (prop.clone(), doc.remote_etag.clone(), doc.local_document_revision)
+        };
+        let fresh = self.preview_hub_publish(
+            doc_id,
+            Some(&proposal_snapshot.hub_url),
+            Some(&proposal_snapshot.remote_project),
+            &[],
+            &[],
+            security_profile,
+            offline_enforced,
+        )?;
+        if !fresh.ready_for_publish {
+            return Err(ScienceError::DisclosureBlocked(
+                "Notebook failed live Two-Way Disclosure check; resolve findings before approving.".into(),
+            ));
+        }
+        if local_rev != proposal_snapshot.local_document_revision
+            || !fresh
+                .payload_sha256
+                .eq_ignore_ascii_case(&proposal_snapshot.payload_sha256)
+        {
+            return Err(ScienceError::ApprovalRequired(
+                "Notebook source changed since publish proposal was staged; stage a fresh disclosure review.".into(),
+            ));
+        }
+        match evaluate_hub_sync_precondition(
+            local_rev,
+            base_etag.as_deref(),
+            live_remote_etag,
+            true,
+            exclusive_lock,
+        ) {
+            HubSyncPrecondition::CleanFastForward { .. } => {}
+            HubSyncPrecondition::ConflictDiffRequired { honesty_notice, .. }
+            | HubSyncPrecondition::ExclusiveEditorTakeoverRequired { honesty_notice, .. } => {
+                return Err(ScienceError::ApprovalRequired(honesty_notice));
+            }
+        }
+        let now = Utc::now();
+        let doc = self.get_mut(doc_id)?;
+        let prop = doc
+            .publish_proposals
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| {
+                ScienceError::InvalidState(format!("publish proposal '{proposal_id}' not found"))
+            })?;
+        prop.status = NotebookPublishStatus::Approved;
+        prop.resolved_at = Some(now);
+        prop.transport_note = format!(
+            "Human-approved (sha256:{}). Live Hub /api/v1 upload activates once connected to {} /capabilities.",
+            &prop.payload_sha256[..12.min(prop.payload_sha256.len())],
+            prop.hub_url
+        );
+        doc.remote_hub_url = Some(prop.hub_url.clone());
+        doc.remote_hub_project = Some(prop.remote_project.clone());
+        let out = prop.clone();
+        self.persist()?;
+        Ok(out)
+    }
+
+    pub fn dismiss_publish_proposal(
+        &mut self,
+        doc_id: &str,
+        proposal_id: &str,
+    ) -> Result<NotebookDocument, ScienceError> {
+        let doc = self.get_mut(doc_id)?;
+        let prop = doc
+            .publish_proposals
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id && p.status == NotebookPublishStatus::Prepared)
+            .ok_or_else(|| {
+                ScienceError::InvalidState(format!(
+                    "pending publish proposal '{proposal_id}' not found"
+                ))
+            })?;
+        prop.status = NotebookPublishStatus::Dismissed;
+        prop.resolved_at = Some(Utc::now());
+        let cloned = doc.clone();
+        self.persist()?;
+        Ok(cloned)
     }
 
     pub fn set_trust_and_runtime(
@@ -875,6 +1282,7 @@ pub fn notebook_mcp_tool_definitions() -> Vec<Value> {
         mcp_tool_def("cloak_notebook_run_cells", "Execute approved cells (requires runCells).", json!({"documentId":{"type":"string"},"cellIds":{"type":"array","items":{"type":"string"}}}), &["documentId"]),
         mcp_tool_def("cloak_notebook_attach_file", "Grant read-only file mount (rejects symlinks & remote paths).", json!({"documentId":{"type":"string"},"sourcePath":{"type":"string"},"label":{"type":"string"},"readOnly":{"type":"boolean"}}), &["documentId", "sourcePath"]),
         mcp_tool_def("cloak_notebook_export", "Export notebook with provenance.", json!({"documentId":{"type":"string"},"format":{"type":"string","enum":["html","pdf","ipynb","script","markdown","wasmHtml","sessionSnapshot"]}}), &["documentId", "format"]),
+        mcp_tool_def("cloak_notebook_publish_proposal", "Stage self-hosted marimoHub publish proposal with disclosure preview (requires publish permission; human approval required).", json!({"documentId":{"type":"string"},"hubUrl":{"type":"string"},"remoteProject":{"type":"string"},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["documentId"]),
     ]);
     out
 }
@@ -961,6 +1369,25 @@ pub fn dispatch_notebook_mcp_tool_with_context(
             }
             let fmt = MarimoExportFormat::parse(req("format")?).map_err(err)?;
             json!({"export": svc.export(doc_id, fmt).map_err(err)?})
+        }
+        "cloak_notebook_publish_proposal" => {
+            let doc_id = req("documentId")?;
+            let terms = str_vec("privateTerms");
+            let actor = ctx.caller_label.as_deref().unwrap_or("mcp-agent");
+            let prop = svc
+                .propose_publish(
+                    doc_id,
+                    opt("hubUrl"),
+                    opt("remoteProject"),
+                    actor,
+                    &terms,
+                    &ctx.private_corpus,
+                    profile,
+                    offline,
+                    true,
+                )
+                .map_err(err)?;
+            json!({"proposal": prop})
         }
         _ => return Err((400, "unknown_tool", format!("Unknown notebook MCP tool '{name}'"))),
     };

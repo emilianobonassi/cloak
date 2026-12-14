@@ -82,6 +82,8 @@ pub struct NotebookPermission {
     pub run_cells: bool,
     pub install_packages: bool,
     pub read_granted_files: bool,
+    #[serde(default)]
+    pub publish: bool,
     pub authorized_capability_fingerprint: Option<String>,
 }
 

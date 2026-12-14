@@ -165,15 +165,20 @@ pub use remote_mcp::{
 };
 pub use arkhai::*;
 pub use notebooks::{
-    MARIMO_SANDBOX_HONESTY_NOTICE, MarimoExportFormat, MarimoServerLaunchSpec,
-    NotebookAgentPolicyPreset, NotebookCell, NotebookCellType, NotebookConsumerOrigin,
-    NotebookDocument, NotebookExecutionRecord, NotebookExportOutcome, NotebookFileGrant,
-    NotebookFormat, NotebookLibrarySnapshot, NotebookMcpContext, NotebookNetworkPolicy,
-    NotebookPermission, NotebookProvenance, NotebookRuntimeKind, NotebookRuntimePackManifest,
-    NotebookService, NotebookTrustLevel, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION,
-    ProposedCellEdit, WasmCompatibilityReport, build_pep723_header, check_wasm_compatibility,
-    compute_capability_fingerprint, dispatch_notebook_mcp_tool_with_context, import_ipynb_bytes,
-    notebook_mcp_tool_definitions, render_marimo_source, trust_allows_runtime,
+    HUB_EXCLUDED_PATTERNS, HubConflictChoice, HubDisclosurePreview, HubExclusiveEditorLock,
+    HubSyncPrecondition, MARIMO_SANDBOX_HONESTY_NOTICE, MAX_HUB_EXTERNAL_JWT_TTL_SECS,
+    MarimoExportFormat, MarimoHubConfig, MarimoServerLaunchSpec, NotebookAgentPolicyPreset,
+    NotebookCell, NotebookCellType, NotebookConsumerOrigin, NotebookDocument,
+    NotebookExecutionRecord, NotebookExportOutcome, NotebookFileGrant, NotebookFormat,
+    NotebookLibrarySnapshot, NotebookMcpContext, NotebookNetworkPolicy, NotebookPermission,
+    NotebookProvenance, NotebookPublishProposal, NotebookPublishStatus, NotebookRuntimeKind,
+    NotebookRuntimePackManifest, NotebookService, NotebookTrustLevel, PINNED_MARIMO_VERSION,
+    PINNED_PYTHON_VERSION, ProposedCellEdit, WasmCompatibilityReport, build_hub_disclosure_preview,
+    build_pep723_header, check_wasm_compatibility, clear_hub_token, compute_capability_fingerprint,
+    configure_hub, dispatch_notebook_mcp_tool_with_context, ensure_hub_egress_allowed,
+    evaluate_hub_sync_precondition, import_ipynb_bytes, import_python_script_bytes,
+    is_hub_excluded_path, load_hub_config, notebook_mcp_tool_definitions, render_marimo_source,
+    trust_allows_runtime, validate_self_hosted_hub_url,
 };
 pub use science::{
     BioAdapter, BioLaunchListing, BioResearchRequest, BiosResearchMode, BiosResearchResult,

@@ -62,7 +62,7 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     let allow_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: true, profile: SecurityProfile::LocalOnly, offline: false });
     let deny_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: false, profile: SecurityProfile::LocalOnly, offline: false });
 
-    // 1. tools/list exposes all 20 PRD science + 12 notebook tools.
+    // 1. tools/list exposes all 20 PRD science + 13 notebook tools.
     let list = call_mcp(&allow_b, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), None, false).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
@@ -73,7 +73,7 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
         "cloak_mol_get_tokenization", "cloak_mol_propose_tokenization",
         "cloak_science_list_ops", "cloak_science_get_op", "cloak_science_reconcile_op",
         "cloak_notebook_list", "cloak_notebook_create", "cloak_notebook_propose_cell_edit",
-        "cloak_notebook_run_cells", "cloak_notebook_export",
+        "cloak_notebook_run_cells", "cloak_notebook_export", "cloak_notebook_publish_proposal",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
@@ -82,7 +82,7 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     for tool in [
         "cloak_bio_search_research", "cloak_bio_stage_openlabs_post", "cloak_mol_list_labs",
         "cloak_mol_get_provenance", "cloak_mol_get_tokenization", "cloak_mol_propose_tokenization",
-        "cloak_notebook_list", "cloak_notebook_create",
+        "cloak_notebook_list", "cloak_notebook_create", "cloak_notebook_publish_proposal",
     ] {
         let denied = call_mcp(&deny_b, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"query":"x","title":"T","body":"B","labId":"mol-local-draft-lab"}}}), None, false).await;
         assert_eq!(denied["error"]["data"]["code"], json!("permission_denied"), "{tool} bypassed PermissionCenter");
@@ -132,12 +132,23 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     }), Some(&valid.allowed_tools), true).await;
     assert_eq!(remote_path_err["error"]["data"]["code"], json!("remote_host_path_forbidden"));
 
-    // Remote lease with allow_notebook_read ONLY cannot call cloak_notebook_create.
+    // Remote lease with allow_notebook_read ONLY cannot call cloak_notebook_create or cloak_notebook_publish_proposal.
     let remote_nb_forbidden = call_mcp(&cloud_b, json!({
         "jsonrpc":"2.0","id":7,"method":"tools/call",
         "params":{"name":"cloak_notebook_create","arguments":{"title":"Blocked"}}
     }), Some(&valid.allowed_tools), true).await;
     assert_eq!(remote_nb_forbidden["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+    let remote_pub_forbidden = call_mcp(&cloud_b, json!({
+        "jsonrpc":"2.0","id":70,"method":"tools/call",
+        "params":{"name":"cloak_notebook_publish_proposal","arguments":{"documentId":doc_id,"hubUrl":"https://hub.lab.example"}}
+    }), Some(&valid.allowed_tools), true).await;
+    assert_eq!(remote_pub_forbidden["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+    // Local call without independent `publish: true` permission fails closed with approval_required.
+    let local_pub_denied = call_mcp(&cloud_b, json!({
+        "jsonrpc":"2.0","id":71,"method":"tools/call",
+        "params":{"name":"cloak_notebook_publish_proposal","arguments":{"documentId":doc_id,"hubUrl":"https://hub.lab.example"}}
+    }), None, false).await;
+    assert_eq!(local_pub_denied["error"]["data"]["code"], json!("approval_required"));
 
     // Remote read-only bio lease can read tokenization/provenance/launches but cannot propose OpenLabs posts.
     let read_lease = create_remote_mcp_lease(dir.path(), 8742, &RemoteMcpLeaseOptions {

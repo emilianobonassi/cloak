@@ -99,6 +99,7 @@ final class NotebookStore {
             if oldValue != selectedNotebookID {
                 wasmReport = nil
                 lastExport = nil
+                hubDisclosurePreview = nil
                 errorText = nil
                 runtimeSetupSpec = nil
             }
@@ -108,6 +109,9 @@ final class NotebookStore {
     var showInspector = true
     var newNotebookTitle = ""
     var newDependencySpec = ""
+    var hubURLDraft = ""
+    var hubProjectDraft = ""
+    var hubDisclosurePreview: HubDisclosurePreviewDTO?
 
     var activeLaunchSpec: MarimoLaunchSpecDTO?
     var activeEditorURL: URL?
@@ -192,6 +196,10 @@ final class NotebookStore {
         guard let snap: NotebookLibrarySnapshotDTO = await call("notebooks.snapshot", [:]),
               gen == loadGeneration else { return }
         snapshot = snap
+        if let hub = snap.hubConfig, hub.configured {
+            if hubURLDraft.isEmpty { hubURLDraft = hub.hubUrl }
+            if hubProjectDraft.isEmpty { hubProjectDraft = hub.defaultProject }
+        }
         if let preferredID {
             selectedNotebookID = preferredID
         } else if selectedNotebookID == nil || !snap.notebooks.contains(where: { $0.documentId == selectedNotebookID }) {
@@ -209,15 +217,19 @@ final class NotebookStore {
         }
     }
 
-    func importIpynbFromPanel() async {
+    func importNotebookFromPanel() async {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipynb") ?? .json]
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "ipynb") ?? .json,
+            UTType.pythonScript,
+        ]
         panel.prompt = "Import Notebook"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         importGeneration &+= 1
         let gen = importGeneration
+        let isPython = url.pathExtension.lowercased() == "py"
         let readResult = await Task.detached(priority: .userInitiated) {
             SafeLocalFileReader.readUTF8(url: url, maxBytes: SafeLocalFileReader.defaultMaxBytes)
         }.value
@@ -226,11 +238,13 @@ final class NotebookStore {
         switch readResult {
         case .success(let text): raw = text
         case .failure(let err):
-            errorText = err.message(fileName: url.lastPathComponent, kindLabel: ".ipynb import")
+            errorText = err.message(fileName: url.lastPathComponent, kindLabel: isPython ? ".py import" : ".ipynb import")
             return
         }
-        let args: [String: Any] = ["title": url.deletingPathExtension().lastPathComponent, "ipynbJson": raw]
-        if let doc: NotebookDocumentDTO = await call("notebooks.import_ipynb", args) {
+        let op = isPython ? "notebooks.import_py" : "notebooks.import_ipynb"
+        let key = isPython ? "pythonSource" : "ipynbJson"
+        let args: [String: Any] = ["title": url.deletingPathExtension().lastPathComponent, key: raw]
+        if let doc: NotebookDocumentDTO = await call(op, args) {
             noticeText = doc.conversionWarnings.isEmpty
                 ? "Imported '\(doc.title)'."
                 : "Imported '\(doc.title)' (\(ScienceUI.plural(doc.conversionWarnings.count, "warning", "warnings")))."
@@ -277,10 +291,110 @@ final class NotebookStore {
         let isSuggest = preset == "suggest", isDrive = preset == "drive"
         let perm: [String: Any] = [
             "readSource": true, "proposeEdits": isSuggest || isDrive, "commitEdits": isDrive,
-            "runCells": isDrive, "installPackages": false, "readGrantedFiles": isDrive,
+            "runCells": isDrive, "installPackages": false, "readGrantedFiles": isDrive, "publish": false,
         ]
         if let _: NotebookDocumentDTO = await call("notebooks.set_agent_permission", ["documentId": docID, "permission": perm]) {
             noticeText = "Agent access set to \(preset.capitalized)."
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
+    private func authenticateOwner(reason: String) async -> Bool {
+        do {
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            return true
+        } catch {
+            if error != .cancelled {
+                errorText = error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    func saveHubConfiguration(token: String?) async -> Bool {
+        let url = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return false }
+        let cleanTok = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard await authenticateOwner(reason: "Save self-hosted marimoHub connection (\(url))") else {
+            return false
+        }
+        var args: [String: Any] = [
+            "hubUrl": url,
+            "defaultProject": ScienceUI.nonEmpty(hubProjectDraft, "default"),
+            "tokenTtlSecs": 3600,
+        ]
+        if let cleanTok, !cleanTok.isEmpty { args["token"] = cleanTok }
+        if let cfg: MarimoHubConfigDTO = await call("notebooks.hub_configure", args) {
+            hubURLDraft = cfg.hubUrl
+            hubProjectDraft = cfg.defaultProject
+            noticeText = "Saved self-hosted marimoHub config for \(cfg.hubUrl)."
+            await loadSnapshot(selecting: selectedNotebookID)
+            return true
+        }
+        return false
+    }
+
+    func clearHubToken() async {
+        guard await authenticateOwner(reason: "Clear saved marimoHub credential") else { return }
+        if let _: MarimoHubConfigDTO = await call("notebooks.hub_clear_token", [:]) {
+            noticeText = "Cleared saved marimoHub token."
+            await loadSnapshot(selecting: selectedNotebookID)
+        }
+    }
+
+    func previewHubPublish(docID: String) async {
+        var args: [String: Any] = [
+            "documentId": docID,
+            "securityProfile": settings.effectiveSecurityProfile.rawValue,
+            "offlineSessionEnforced": settings.offlineSessionEnforced,
+        ]
+        let u = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !u.isEmpty { args["hubUrl"] = u }
+        let p = hubProjectDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty { args["remoteProject"] = p }
+        if let prev: HubDisclosurePreviewDTO = await call("notebooks.hub_preview_publish", args),
+           selectedNotebookID == docID {
+            hubDisclosurePreview = prev
+        }
+    }
+
+    func proposeHubPublish(docID: String) async {
+        var args: [String: Any] = [
+            "documentId": docID,
+            "securityProfile": settings.effectiveSecurityProfile.rawValue,
+            "offlineSessionEnforced": settings.offlineSessionEnforced,
+        ]
+        let u = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !u.isEmpty { args["hubUrl"] = u }
+        let p = hubProjectDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty { args["remoteProject"] = p }
+        if let prop: NotebookPublishProposalDTO = await call("notebooks.hub_propose_publish", args) {
+            hubDisclosurePreview = nil
+            noticeText = "Queued marimoHub publish proposal (sha256 \(prop.payloadSha256.prefix(12))…) for approval."
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
+    func approvePublishProposal(docID: String, proposal: NotebookPublishProposalDTO) async {
+        guard await authenticateOwner(
+            reason: "Approve publishing notebook to \(proposal.hubUrl) (sha256:\(proposal.payloadSha256.prefix(12)))"
+        ) else { return }
+        let args: [String: Any] = [
+            "documentId": docID,
+            "proposalId": proposal.proposalId,
+            "expectedPayloadSha256": proposal.payloadSha256,
+            "securityProfile": settings.effectiveSecurityProfile.rawValue,
+            "offlineSessionEnforced": settings.offlineSessionEnforced,
+        ]
+        if let updated: NotebookPublishProposalDTO = await call("notebooks.hub_approve_publish", args) {
+            noticeText = updated.transportNote
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
+    func dismissPublishProposal(docID: String, proposalID: String) async {
+        if let _: NotebookDocumentDTO = await call("notebooks.hub_dismiss_publish", ["documentId": docID, "proposalId": proposalID]) {
+            noticeText = "Dismissed marimoHub publish proposal."
             await loadSnapshot(selecting: docID)
         }
     }

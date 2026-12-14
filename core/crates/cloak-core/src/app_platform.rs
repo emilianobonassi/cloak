@@ -30,8 +30,8 @@ use crate::local_ai_wave2::{
     LoraTrainingJob, dispatch_local_ai_mcp_tool, local_ai_mcp_tool_definitions,
 };
 use crate::notebooks::{
-    NotebookDocument, NotebookMcpContext, dispatch_notebook_mcp_tool_with_context,
-    notebook_mcp_tool_definitions,
+    NotebookDocument, NotebookMcpContext, NotebookPublishStatus,
+    dispatch_notebook_mcp_tool_with_context, notebook_mcp_tool_definitions,
 };
 use crate::pearl::{PEARL_MCP_READ_TOOLS, pearl_mcp_tool_definitions};
 use crate::poidh::{REMOTE_MCP_POIDH_READ_TOOLS, poidh_mcp_tool_definitions};
@@ -578,7 +578,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         prefixes: &["cloak_notebook_"],
         read_tools: REMOTE_MCP_NOTEBOOK_READ_TOOLS,
         propose_tools: REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS,
-        corpus_tools: &[],
+        corpus_tools: &["cloak_notebook_publish_proposal"],
         remote_safe: true,
         remote_propose_safe: true,
         remote_private_cloud_only: true,
@@ -1032,6 +1032,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 is_remote: ctx.is_remote,
                 security_profile: ctx.security_profile,
                 offline_session_enforced: Some(ctx.offline_session_enforced),
+                private_corpus: ctx.private_corpus.clone(),
             };
             dispatch_notebook_mcp_tool_with_context(data_dir, name, args, &nctx)
         }
@@ -1239,6 +1240,40 @@ pub fn collect_pending_proposals(
                     edit.proposal_id, ("notebooks", "Notebooks", "local", "notebooks"), Some(doc.document_id.clone()),
                     format!("Cell edit in {}", doc.title), effect, edit.proposed_by, PendingProposalStatus::Pending, "", None, None,
                 ));
+            }
+            let hub_blocked = offline_enforced || profile != SecurityProfile::PrivateCloud;
+            for prop in doc
+                .publish_proposals
+                .into_iter()
+                .filter(|p| p.status == NotebookPublishStatus::Prepared)
+            {
+                items.push(PendingProposalItem {
+                    id: prop.proposal_id,
+                    domain_id: "notebooks".into(),
+                    domain_title: "Notebooks".into(),
+                    sphere: "local".into(),
+                    tab_id: "notebooks".into(),
+                    target_id: Some(doc.document_id.clone()),
+                    title: format!("Publish '{}' to marimoHub", doc.title),
+                    exact_effect: format!(
+                        "Review {} file(s) (sha256:{}) before uploading to {} ({})",
+                        prop.disclosure.included_files.len(),
+                        &prop.payload_sha256[..12.min(prop.payload_sha256.len())],
+                        prop.hub_url,
+                        prop.remote_project
+                    ),
+                    proposed_by: prop.proposed_by,
+                    status: if hub_blocked {
+                        PendingProposalStatus::Stale
+                    } else {
+                        PendingProposalStatus::Pending
+                    },
+                    created_at: prop.created_at.to_rfc3339(),
+                    cost_micro_usd: None,
+                    stale_reason: hub_blocked.then(|| {
+                        "Self-hosted marimoHub sync requires All modes (PrivateCloud) with Strict Offline Session off.".into()
+                    }),
+                });
             }
         }
     }

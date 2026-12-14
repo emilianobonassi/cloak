@@ -631,8 +631,8 @@ enum LocalContextAPI {
                     ).sorted()
                     if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
-                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" || name == "cloak_notebook_publish_proposal" {
+                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? (args["remoteProject"] as? String) ?? ""
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
                 } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" {

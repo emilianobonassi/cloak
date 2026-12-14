@@ -48,7 +48,12 @@ pub const REMOTE_MCP_SCIENCE_PROPOSE_TOOLS: &[&str] = &[
     "cloak_science_reconcile_op",
 ];
 pub const REMOTE_MCP_NOTEBOOK_READ_TOOLS: &[&str] = &["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"];
-pub const REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS: &[&str] = &["cloak_notebook_create", "cloak_notebook_propose_cell_edit", "cloak_notebook_export"];
+pub const REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS: &[&str] = &[
+    "cloak_notebook_create",
+    "cloak_notebook_propose_cell_edit",
+    "cloak_notebook_export",
+    "cloak_notebook_publish_proposal",
+];
 pub const REMOTE_MCP_ARKHAI_READ_TOOLS: &[&str] = &["cloak_arkhai_compare_quotes", "cloak_arkhai_route_intent", "cloak_arkhai_verify_hardware", "cloak_arkhai_deal_status"];
 pub const REMOTE_MCP_ARKHAI_PROPOSE_TOOLS: &[&str] = &["cloak_arkhai_propose_deal"];
 

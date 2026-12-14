@@ -1934,6 +1934,82 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             }
         }
         "notebooks.import_ipynb" => val(svc()?.import_ipynb(req("title")?, req("ipynbJson")?.as_bytes()).map_err(err)?),
+        "notebooks.import_py" => val(svc()?.import_python_script(req("title")?, req("pythonSource")?.as_bytes()).map_err(err)?),
+        "notebooks.hub_configure" => {
+            let ttl = params
+                .get("tokenTtlSecs")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(cloak_core::MAX_HUB_EXTERNAL_JWT_TTL_SECS);
+            val(svc()?.configure_hub(req("hubUrl")?, opt("defaultProject").unwrap_or("default"), ttl, opt("token")).map_err(err)?)
+        }
+        "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
+        "notebooks.hub_preview_publish" => {
+            let terms = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            val(svc()?
+                .preview_hub_publish(
+                    req("documentId")?,
+                    opt("hubUrl"),
+                    opt("remoteProject"),
+                    &terms,
+                    &[],
+                    profile,
+                    offline,
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_check_conflict" => {
+            let dirty = params.get("localDirty").and_then(Value::as_bool).unwrap_or(true);
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            val(svc()?
+                .check_hub_sync_conflict(req("documentId")?, opt("liveRemoteEtag"), dirty, lock.as_ref())
+                .map_err(err)?)
+        }
+        "notebooks.hub_propose_publish" => {
+            let terms = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            val(svc()?
+                .propose_publish(
+                    req("documentId")?,
+                    opt("hubUrl"),
+                    opt("remoteProject"),
+                    opt("proposedBy").unwrap_or("Cloak User"),
+                    &terms,
+                    &[],
+                    profile,
+                    offline,
+                    false,
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_approve_publish" => {
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            val(svc()?
+                .approve_publish_proposal(
+                    req("documentId")?,
+                    req("proposalId")?,
+                    req("expectedPayloadSha256")?,
+                    opt("liveRemoteEtag"),
+                    lock.as_ref(),
+                    profile,
+                    offline,
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_dismiss_publish" => {
+            val(svc()?.dismiss_publish_proposal(req("documentId")?, req("proposalId")?).map_err(err)?)
+        }
         "notebooks.set_trust_and_runtime" => {
             let trust = params.get("trustState").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
             let rt = params.get("runtimeKind").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();

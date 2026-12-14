@@ -12,6 +12,7 @@ struct NotebookLibraryView: View {
     @State private var copiedLocalAddress = false
     @State private var confirmImportRunDoc: NotebookDocumentDTO?
     @State private var confirmExternalURL: URL?
+    @State private var hubTokenDraft = ""
 
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
         self.settings = settings
@@ -85,8 +86,8 @@ struct NotebookLibraryView: View {
                         .buttonStyle(.cloakProminent).controlSize(.small)
                         .accessibilityIdentifier("cloak.notebooks.createButton")
                 }
-                Button { Task { await store.importIpynbFromPanel() } } label: {
-                    Label("Import .ipynb…", systemImage: "square.and.arrow.down")
+                Button { Task { await store.importNotebookFromPanel() } } label: {
+                    Label("Import .ipynb / .py…", systemImage: "square.and.arrow.down")
                 }.buttonStyle(.cloakPush).controlSize(.small)
             }.padding(12)
             Divider()
@@ -538,6 +539,7 @@ struct NotebookLibraryView: View {
                         LabeledContent("Suggest / Apply Edits", value: "\(doc.permission.proposeEdits ? "Yes" : "No") / \(doc.permission.commitEdits ? "Yes" : "No")")
                         LabeledContent("Run Cells", value: doc.permission.runCells ? "Allowed" : "Blocked")
                         LabeledContent("Install Packages", value: doc.permission.installPackages ? "Yes" : "No")
+                        LabeledContent("Publish to Hub", value: (doc.permission.publish ?? false) ? "Allowed" : "Blocked")
                         Button("Preview Agent Edit") { Task { await store.proposeSampleAgentEdit(doc: doc) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
                             .help("Queue a sample agent cell diff to preview inline review.")
@@ -555,8 +557,123 @@ struct NotebookLibraryView: View {
                                 .font(.caption2.monospaced().monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }
+                case .hub:
+                    hubInspectorSections(doc)
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
+        }
+    }
+
+    @ViewBuilder
+    private func hubInspectorSections(_ doc: NotebookDocumentDTO) -> some View {
+        @Bindable var store = store
+        let hubCfg = activeSnapshot?.hubConfig
+        Section("Self-Hosted marimoHub") {
+            ScienceUI.wrappedNote("Connect only to a marimoHub server controlled by you or your organization. Cloak never silently redirects local notebooks to hosted SaaS.")
+            TextField("https://hub.your-org.example", text: $store.hubURLDraft)
+                .textFieldStyle(.roundedBorder)
+                .environment(\.layoutDirection, .leftToRight)
+            TextField("Project name", text: $store.hubProjectDraft)
+                .textFieldStyle(.roundedBorder)
+            SecureField("Optional external token (TTL ≤ 1 hr)", text: $hubTokenDraft)
+                .textFieldStyle(.roundedBorder)
+                .environment(\.layoutDirection, .leftToRight)
+            TMFlowLayout(spacing: 6) {
+                Button("Save Hub") {
+                    let raw = hubTokenDraft
+                    hubTokenDraft = ""
+                    Task { _ = await store.saveHubConfiguration(token: raw) }
+                }
+                .buttonStyle(.cloakProminent).controlSize(.small)
+                .disabled(store.hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                if hubCfg?.tokenHint != nil {
+                    Button("Clear Token") { Task { await store.clearHubToken() } }
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                        .disabled(store.isBusy)
+                }
+                if let urlStr = hubCfg?.hubUrl, !urlStr.isEmpty, let url = URL(string: urlStr), url.scheme == "https" {
+                    ScienceUI.externalLinkButton("Open Hub", url: url) { confirmExternalURL = $0 }
+                }
+            }
+            if let hint = hubCfg?.tokenHint {
+                LabeledContent("Credential", value: hint)
+            }
+            LabeledContent("Hub Refresh Tokens", value: "Never Stored")
+            LabeledContent("Local / Remote Rev", value: "v\(doc.localDocumentRevision) / \(doc.remoteHubRevision ?? "Local only")")
+        }
+
+        Section("Review & Publish") {
+            Button("Review What Leaves Mac") {
+                Task { await store.previewHubPublish(docID: doc.documentId) }
+            }
+            .buttonStyle(.cloakPush).controlSize(.small)
+            .disabled(store.isBusy)
+
+            if let prev = store.hubDisclosurePreview {
+                VStack(alignment: .leading, spacing: 5) {
+                    StatusPill(prev.readyForPublish ? "Disclosure Clear" : "Disclosure Blocked", prev.readyForPublish ? .ready : .blocked)
+                    if !prev.readyForPublish, let scan = prev.leakScan {
+                        let reasons = [
+                            scan.secretCount > 0 ? "\(scan.secretCount) secret(s)" : nil,
+                            !scan.privateTermHits.isEmpty ? "private terms: \(scan.privateTermHits.joined(separator: ", "))" : nil,
+                            !scan.corpusOverlapHits.isEmpty ? "\(scan.corpusOverlapHits.count) local corpus overlap(s)" : nil,
+                        ].compactMap { $0 }.joined(separator: " · ")
+                        if !reasons.isEmpty {
+                            Text(verbatim: "Blocked: \(reasons)")
+                                .font(.caption2).foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text(verbatim: "Destination: \(prev.hubUrl) · \(prev.remoteProject)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: "Included: \(prev.includedFiles.joined(separator: ", "))")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    Text(verbatim: "Auto-excluded: .env, .venv, .seal, .cloakvault, *.key")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: "SHA-256 \(prev.payloadSha256)")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .help(prev.payloadSha256)
+                    ScienceUI.wrappedNote(prev.disclosureNotice)
+                    Button("Queue Publish Proposal") {
+                        Task { await store.proposeHubPublish(docID: doc.documentId) }
+                    }
+                    .buttonStyle(.cloakProminent).controlSize(.small)
+                    .disabled(!prev.readyForPublish || store.isBusy)
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            let pendingProps = doc.publishProposals.filter { $0.status == "prepared" }
+            if !pendingProps.isEmpty {
+                ForEach(pendingProps.prefix(5)) { prop in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: "To \(prop.hubUrl) (\(prop.remoteProject))")
+                            .font(.caption.weight(.semibold))
+                        Text(verbatim: "By \(prop.proposedBy) · sha256 \(prop.payloadSha256.prefix(12))…")
+                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .leftToRight)
+                        TMFlowLayout(spacing: 6) {
+                            Button("Approve") {
+                                Task { await store.approvePublishProposal(docID: doc.documentId, proposal: prop) }
+                            }
+                            .buttonStyle(.cloakProminent).controlSize(.mini)
+                            .disabled(store.isBusy)
+                            Button("Dismiss") {
+                                Task { await store.dismissPublishProposal(docID: doc.documentId, proposalID: prop.proposalId) }
+                            }
+                            .buttonStyle(.cloakPush).controlSize(.mini)
+                            .disabled(store.isBusy)
+                        }
+                    }
+                    .padding(6)
+                    .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
+                }
+            } else if let latestApproved = doc.publishProposals.first(where: { $0.status == "approved" }) {
+                ScienceUI.wrappedNote(latestApproved.transportNote)
+            }
         }
     }
 

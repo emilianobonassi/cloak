@@ -117,7 +117,22 @@ final class BreakUIStore {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
-        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false]
+        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false, "publish": false]
+        let samplePub: [[String: Any]] = [[
+            "proposalId": "pub-0", "documentId": "nb-0",
+            "hubUrl": isW ? "https://hub.northwind-industries-holdings.example.com/benachrichtigungseinstellungen" : "https://hub.lab.example",
+            "remoteProject": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "aging-lab",
+            "payloadSha256": String(repeating: "c", count: 64), "localDocumentRevision": isW ? 1284 : 1,
+            "proposedBy": "Claude Code", "status": "prepared",
+            "disclosure": [
+                "hubUrl": "https://hub.lab.example", "remoteProject": "aging-lab",
+                "includedFiles": ["notebook.py"], "excludedFiles": [".env"],
+                "excludedPatterns": [".env", ".venv/"], "dependencies": ["polars>=1.0"],
+                "payloadSha256": String(repeating: "c", count: 64), "byteLen": 512,
+                "readyForPublish": !isW, "disclosureNotice": "Python kernel RAM is never synced to marimoHub.",
+            ],
+            "transportNote": "Awaiting human review before Hub transfer.",
+        ]]
         let docs: [[String: Any]] = (0..<n).map { i in [
             "documentId": "nb-\(i)", "title": isW ? (i == 0 ? "Benachrichtigungseinstellungen [x](https://evil.test)" : " ") : "BioEmu2 #\(i + 1)",
             "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",
@@ -126,8 +141,16 @@ final class BreakUIStore {
             "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": isW ? "# <script>alert(1)</script>" : "import marimo as mo"]],
             "proposedEdits": i == 0 ? [["proposalId": "p-0", "cellId": "c-0", "proposedCode": isW ? "# <script>alert(1)</script>\n# [x](https://evil.test)\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')", "rationale": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "Add local RMSD summary", "proposedBy": "Claude Code", "committed": false]] : [],
             "executionHistory": [], "dirtyTransientOutputsLost": isW, "conversionWarnings": isW ? ["%magic [link](https://evil.test)"] : [],
+            "remoteHubUrl": "https://hub.lab.example", "remoteHubProject": "aging-lab",
+            "remoteHubRevision": isW ? "rev-999999-benachrichtigungseinstellungen" : "rev-12",
+            "publishProposals": i == 0 ? samplePub : [],
         ] }
-        return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY."]))
+        let hubCfg: [String: Any] = [
+            "hubUrl": "https://hub.lab.example", "defaultProject": "aging-lab",
+            "tokenTtlSecs": 3600, "storesHubRefreshToken": false, "configured": true,
+            "tokenHint": "Token saved 2026-12-14 (TTL ≤ 3600s)",
+        ]
+        return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY.", "hubConfig": hubCfg]))
     }
 
     var skills: [SkillCatalogEntryDTO] {
