@@ -64,10 +64,12 @@ struct CloudModelMetadataTests {
 
     @Test func emptyFetchDoesNotPrematurelySeedProvider() {
         var ledger = CloudModelFreshnessLedger()
-        #expect(!ledger.observe(provider: "pearl", items: [], now: baseNow))
+        let changedEmpty = ledger.observe(provider: "pearl", items: [], now: baseNow)
+        #expect(!changedEmpty)
         #expect(!ledger.seededProviders.contains("pearl"))
 
-        #expect(ledger.observe(provider: "pearl", items: [.init(id: "existing-model")], now: baseNow))
+        let changedSeed = ledger.observe(provider: "pearl", items: [.init(id: "existing-model")], now: baseNow)
+        #expect(changedSeed)
         #expect(ledger.badge(provider: "pearl", modelID: "existing-model", now: baseNow) == nil)
     }
 
