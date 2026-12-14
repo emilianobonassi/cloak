@@ -311,11 +311,9 @@ struct ShieldedFundPrivateAIView: View {
             Section {
                 HStack(spacing: 8) {
                     ForEach(selectedTarget.presetSourceAmounts, id: \.self) { p in
-                        if amountText.trimmingCharacters(in: .whitespacesAndNewlines) == p {
-                            Button("\(p) \(sourceSymbol)") { amountText = p; invalidateQuote() }.controlSize(.small).buttonStyle(.cloakProminent)
-                        } else {
-                            Button("\(p) \(sourceSymbol)") { amountText = p; invalidateQuote() }.controlSize(.small).buttonStyle(.cloakPush)
-                        }
+                        Button("\(p) \(sourceSymbol)") { amountText = p; invalidateQuote() }
+                            .controlSize(.small)
+                            .buttonStyle(amountText.trimmingCharacters(in: .whitespacesAndNewlines) == p ? .cloakProminent : .cloakPush)
                     }
                     Spacer()
                 }.disabled(isSubmitting)
@@ -453,7 +451,7 @@ struct ShieldedFundPrivateAIView: View {
                 return
             }
             guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Private AI funding quote failed verification."; return }
-            func releaseReservation() async {
+            @MainActor func releaseReservation() async {
                 await ledger.releaseQuoteHash(sha)
                 if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
                 consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()

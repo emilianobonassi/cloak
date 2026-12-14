@@ -608,67 +608,18 @@ private struct WalletForm: View {
             case .ephemeralVaults: EphemeralVaultsSheet(wallet: wallet) { activeSheet = nil }
             case .recoveryPhrase(let phrase):
                 let words = phrase.split(whereSeparator: \.isWhitespace).map(String.init)
-                ActionSheetChrome(title: "Recovery phrase", width: 480, minWidth: 320, onDismissRequest: { ShieldedWalletClipboard.shared.clearNowIfOwned(); activeSheet = nil }) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            if words.isEmpty {
-                                ShieldedWalletProblemText(message: "Recovery phrase could not be loaded. Unlock your wallet and try again.")
-                            } else {
-                                PhraseGrid(words: words)
-                            }
-                            Text("Copied secrets clear automatically after 30 seconds, or immediately when you close this window or sleep your Mac.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }.padding(20)
-                    }.frame(maxHeight: 440)
-                } footer: {
-                    ShieldedCopyButton(text: phrase, sensitive: true, label: "Copy phrase").disabled(words.isEmpty).fixedSize()
-                    Spacer()
-                    Button("Done") { ShieldedWalletClipboard.shared.clearNowIfOwned(); activeSheet = nil }.keyboardShortcut(.defaultAction).fixedSize()
-                }.onDisappear { ShieldedWalletClipboard.shared.clearNowIfOwned() }
-            case .viewingKey(let vk):
-                ActionSheetChrome(
-                    title: "RAILGUN Viewing Key (Read-Only)",
-                    width: 520,
-                    minWidth: 320,
-                    onDismissRequest: {
-                        ShieldedWalletClipboard.shared.clearNowIfOwned()
-                        activeSheet = nil
+                ShieldedSecretRevealSheet(title: "Recovery phrase", width: 480, maxHeight: 440, secret: phrase, copyLabel: "Copy phrase", copyDisabled: words.isEmpty, onClose: { activeSheet = nil }) {
+                    if words.isEmpty {
+                        ShieldedWalletProblemText(message: "Recovery phrase could not be loaded. Unlock your wallet and try again.")
+                    } else {
+                        PhraseGrid(words: words)
                     }
-                ) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Anyone with this viewing key can inspect your shielded balances and transaction history, but cannot spend funds.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(verbatim: vk)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .privacySensitive()
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            Text("Copied secrets clear automatically after 30 seconds, or immediately when you close this window or sleep your Mac.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(20)
-                    }
-                    .frame(maxHeight: 380)
-                } footer: {
-                    ShieldedCopyButton(text: vk, sensitive: true, label: "Copy viewing key")
-                        .disabled(vk.isEmpty)
-                        .fixedSize()
-                    Spacer()
-                    Button("Done") {
-                        ShieldedWalletClipboard.shared.clearNowIfOwned()
-                        activeSheet = nil
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .fixedSize()
                 }
-                .onDisappear { ShieldedWalletClipboard.shared.clearNowIfOwned() }
+            case .viewingKey(let vk):
+                ShieldedSecretRevealSheet(title: "RAILGUN Viewing Key (Read-Only)", width: 520, maxHeight: 380, secret: vk, copyLabel: "Copy viewing key", copyDisabled: vk.isEmpty, onClose: { activeSheet = nil }) {
+                    Text("Anyone with this viewing key can inspect your shielded balances and transaction history, but cannot spend funds.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: vk).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).privacySensitive().padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
             }
         }
     }
@@ -709,25 +660,19 @@ private struct WalletForm: View {
                         if let vk { activeSheet = .viewingKey(vk) }
                     }
                 }.disabled(loadingViewingKey || loadingPhrase).fixedSize()
-                if opened.canSend {
-                    let phraseBtn = Button(loadingPhrase ? "Waiting for Touch ID…" : "Recovery phrase") {
-                        loadingPhrase = true
-                        Task {
-                            let loaded = await wallet.recoveryPhrase()
-                            loadingPhrase = false
-                            if let loaded { activeSheet = .recoveryPhrase(loaded) }
-                        }
-                    }.disabled(loadingPhrase || loadingViewingKey).fixedSize()
-                    TMFlowLayout(spacing: 8, lineSpacing: 8) {
-                        phraseBtn
-                        exportVkBtn
-                        if loadingPhrase || loadingViewingKey { ProgressView().controlSize(.small) }
+                TMFlowLayout(spacing: 8, lineSpacing: 8) {
+                    if opened.canSend {
+                        Button(loadingPhrase ? "Waiting for Touch ID…" : "Recovery phrase") {
+                            loadingPhrase = true
+                            Task {
+                                let loaded = await wallet.recoveryPhrase()
+                                loadingPhrase = false
+                                if let loaded { activeSheet = .recoveryPhrase(loaded) }
+                            }
+                        }.disabled(loadingPhrase || loadingViewingKey).fixedSize()
                     }
-                } else {
-                    HStack(spacing: 8) {
-                        exportVkBtn
-                        if loadingViewingKey { ProgressView().controlSize(.small) }
-                    }
+                    exportVkBtn
+                    if loadingPhrase || loadingViewingKey { ProgressView().controlSize(.small) }
                 }
                 ProblemText(wallet: wallet, place: .recoveryPhrase)
             }
@@ -756,15 +701,31 @@ private struct WalletForm: View {
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
     }
     private func responsiveAddressRow(_ title: String, address: String, copyLabel: String) -> some View {
-        ViewThatFits(in: .horizontal) {
-            LabeledContent(title) { ShieldedWalletAddress(address: address, copyLabel: copyLabel) }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ShieldedWalletAddress(address: address, copyLabel: copyLabel)
-            }
+        AdaptiveSplitRow(verticalSpacing: 4, minSpacer: 8) {
+            Text(title).foregroundStyle(.primary)
+        } trailing: {
+            ShieldedWalletAddress(address: address, copyLabel: copyLabel)
         }
+    }
+}
+private struct ShieldedSecretRevealSheet<Content: View>: View {
+    let title: String; let width: CGFloat; let maxHeight: CGFloat
+    let secret: String; let copyLabel: String; let copyDisabled: Bool
+    let onClose: () -> Void; @ViewBuilder let content: () -> Content
+    private func close() { ShieldedWalletClipboard.shared.clearNowIfOwned(); onClose() }
+    var body: some View {
+        ActionSheetChrome(title: title, width: width, minWidth: 320, onDismissRequest: close) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    content()
+                    Text("Copied secrets clear automatically after 30 seconds, or immediately when you close this window or sleep your Mac.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }.padding(20)
+            }.frame(maxHeight: maxHeight)
+        } footer: {
+            ShieldedCopyButton(text: secret, sensitive: true, label: copyLabel).disabled(copyDisabled).fixedSize()
+            Spacer()
+            Button("Done", action: close).keyboardShortcut(.defaultAction).fixedSize()
+        }.onDisappear { ShieldedWalletClipboard.shared.clearNowIfOwned() }
     }
 }
 private struct ShieldedBn254AdvisoryRow: View {
@@ -987,7 +948,7 @@ private struct ShieldedVaultHeroCard: View {
         let artifactReady = (wallet.artifactStatus ?? opened.artifacts).ready
         let hasSpendable = wallet.snapshot?.privateTokens.contains(where: { !$0.available.isZero }) ?? false
         VStack(alignment: .leading, spacing: 14) {
-            ShieldedAdaptivePair {
+            AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 2, minSpacer: 8) {
                 HStack(spacing: 8) {
                     Label(wallet.network.hasRailgunPool ? "Shielded Pool" : "Base Shielded Account", systemImage: "lock.shield.fill").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     if !opened.canSend { ShieldedWalletPill(words: "View only", color: .gray) }
@@ -1017,21 +978,11 @@ private struct ShieldedVaultHeroCard: View {
                     }
                 } else { Text("Sync to reveal private balances.").font(.title3.weight(.medium)).foregroundStyle(.secondary).padding(.vertical, 4) }
                 if opened.canSend {
-                    let depBtn = Group { if wallet.snapshot != nil { Button { onAction(.deposit) } label: { Label("Deposit", systemImage: "arrow.down.circle.fill") }.buttonStyle(.cloakProminent) } else { Button { onAction(.deposit) } label: { Label("Deposit", systemImage: "arrow.down.circle.fill") }.buttonStyle(.cloakPush) } }.fixedSize()
+                    let depBtn = Button { onAction(.deposit) } label: { Label("Deposit", systemImage: "arrow.down.circle.fill") }.buttonStyle(wallet.snapshot != nil ? .cloakProminent : .cloakPush).fixedSize()
                     let sendBtn = Button { onAction(.send) } label: { Label("Send", systemImage: "paperplane.fill") }.buttonStyle(.cloakPush).fixedSize().disabled(!hasSpendable).tip(hasSpendable ? "" : "Sync and hold a spendable shielded balance first.")
                     let wdBtn = Button { onAction(.withdraw) } label: { Label("Withdraw", systemImage: "arrow.up.circle") }.buttonStyle(.cloakPush).fixedSize().disabled(!hasSpendable).tip(hasSpendable ? "" : "Sync and hold a spendable shielded balance first.")
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            depBtn
-                            sendBtn
-                            wdBtn
-                            Spacer(minLength: 0)
-                        }
-                        TMFlowLayout(spacing: 8, lineSpacing: 8) {
-                            depBtn
-                            sendBtn
-                            wdBtn
-                        }
+                    TMFlowLayout(spacing: 10, lineSpacing: 8) {
+                        depBtn; sendBtn; wdBtn
                     }
                     .controlSize(.large)
                     .disabled(!wallet.online)

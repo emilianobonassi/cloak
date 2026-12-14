@@ -16,6 +16,8 @@ struct AdaptiveSplitRow<Leading: View, Trailing: View>: View {
     var minSpacer: CGFloat? = 8
     var leadingMinWidth: CGFloat? = nil
     var trailingWrap: AdaptiveWrapStyle = .leading
+    var stackedAlignment: HorizontalAlignment = .leading
+    var stackedTrailingPad: CGFloat = 0
     @ViewBuilder var leading: () -> Leading
     @ViewBuilder var trailing: () -> Trailing
 
@@ -32,15 +34,19 @@ struct AdaptiveSplitRow<Leading: View, Trailing: View>: View {
                 }
                 trailing()
             }
-            VStack(alignment: .leading, spacing: verticalSpacing) {
+            VStack(alignment: stackedAlignment, spacing: verticalSpacing) {
                 leading()
                 switch trailingWrap {
                 case .leading:
-                    trailing()
+                    trailing().padding(.leading, stackedTrailingPad)
                 case .trailing:
-                    HStack(spacing: spacing) {
-                        Spacer(minLength: 0)
+                    if stackedAlignment == .trailing {
                         trailing()
+                    } else {
+                        HStack(spacing: spacing) {
+                            Spacer(minLength: 0)
+                            trailing()
+                        }
                     }
                 case .flow:
                     TMFlowLayout(spacing: spacing) {
@@ -48,7 +54,10 @@ struct AdaptiveSplitRow<Leading: View, Trailing: View>: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(
+                maxWidth: stackedAlignment == .trailing ? nil : .infinity,
+                alignment: stackedAlignment == .trailing ? .trailing : .leading
+            )
         }
     }
 }

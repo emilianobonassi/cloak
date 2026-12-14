@@ -14,7 +14,7 @@ use std::{
 
 use cloak_wallet::{
     chain::QuorumRpc,
-    http::has_active_proxy,
+    http::{build_client, has_active_proxy},
     privacy_pools::PrivacyPoolsOpKind,
     privacy_pools_lifecycle::{
         PrivacyPoolsNoteStatus, PrivacyPoolsRecoveryRow, PrivacyPoolsVaultState,
@@ -23,7 +23,10 @@ use cloak_wallet::{
     privacy_pools_live::{
         PrivacyPoolsLiveSession, PrivacyPoolsSyncRequest, transition_note_status,
     },
-    stealth::{resolve_ens_over_tor, validate_ccip_gateway_url, validate_resolvable_ens_name},
+    stealth::{
+        MAX_CCIP_RESPONSE_BYTES, read_bounded_ccip_body, resolve_ens_over_tor,
+        validate_ccip_gateway_url, validate_resolvable_ens_name,
+    },
 };
 use serde_json::{Value, json};
 
@@ -74,15 +77,34 @@ fn ens_name_validation_and_ccip_ssrf_cgnat_ipv4_mapped_guards() {
     assert!(validate_resolvable_ens_name(&too_long).is_err());
 
     assert!(validate_ccip_gateway_url("https://ccip.ens.xyz/v1/{sender}/{data}.json").is_ok());
+    assert!(validate_ccip_gateway_url("https://[2606:4700:4700::1111]/v1/a").is_ok());
     for (url, expected_place) in [
         ("http://ccip.ens.xyz/a", "ens ccip_non_https"),
         ("https://user:pass@ccip.ens.xyz/a", "ens ccip_credentials"),
         ("https://service.internal/a", "ens ccip_ssrf_host"),
+        ("https://localhost./a", "ens ccip_ssrf_host"),
+        ("https://api.internal./a", "ens ccip_ssrf_host"),
+        ("https://printer.local./a", "ens ccip_ssrf_host"),
+        ("https://router.home.arpa./a", "ens ccip_ssrf_host"),
+        ("https://127.0.0.1./a", "ens ccip_ssrf_ip"),
+        ("https://0177.0.0.1/a", "ens ccip_ssrf_ip"),
+        ("https://2130706433/a", "ens ccip_ssrf_ip"),
+        ("https://0x7f000001/a", "ens ccip_ssrf_ip"),
+        ("https://127.1/a", "ens ccip_ssrf_ip"),
+        ("https://0.1.2.3/a", "ens ccip_ssrf_ip"),
+        ("https://240.0.0.1/a", "ens ccip_ssrf_ip"),
+        ("https://192.0.0.1/a", "ens ccip_ssrf_ip"),
+        ("https://198.18.0.1/a", "ens ccip_ssrf_ip"),
+        ("https://192.0.2.1/a", "ens ccip_ssrf_ip"),
         ("https://100.64.0.1/a", "ens ccip_ssrf_ip"),
         ("https://100.127.255.254/a", "ens ccip_ssrf_ip"),
+        ("https://[::127.0.0.1]/a", "ens ccip_ssrf_ip"),
         ("https://[::ffff:127.0.0.1]/a", "ens ccip_ssrf_ip"),
         ("https://[::ffff:100.64.0.1]/a", "ens ccip_ssrf_ip"),
         ("https://[::ffff:169.254.169.254]/a", "ens ccip_ssrf_ip"),
+        ("https://[fec0::1]/a", "ens ccip_ssrf_ip"),
+        ("https://[2001:db8::1]/a", "ens ccip_ssrf_ip"),
+        ("https://[64:ff9b::127.0.0.1]/a", "ens ccip_ssrf_ip"),
     ] {
         assert_eq!(
             validate_ccip_gateway_url(url).unwrap_err().place,
@@ -90,6 +112,68 @@ fn ens_name_validation_and_ccip_ssrf_cgnat_ipv4_mapped_guards() {
             "unexpected rejection for {url}"
         );
     }
+}
+
+#[tokio::test]
+async fn ccip_body_reader_rejects_oversized_content_length_and_chunked_streams() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (idx, mut stream) in listener.incoming().flatten().take(3).enumerate() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            match idx {
+                // 0: Oversized Content-Length declared upfront (body not even sent).
+                0 => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_CCIP_RESPONSE_BYTES + 1
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                }
+                // 1: Chunked stream with no Content-Length exceeding 64 KiB mid-stream.
+                1 => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    let chunk = vec![b'a'; 16 * 1024];
+                    for _ in 0..5 {
+                        let header = format!("{:x}\r\n", chunk.len());
+                        if stream.write_all(header.as_bytes()).is_err()
+                            || stream.write_all(&chunk).is_err()
+                            || stream.write_all(b"\r\n").is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
+                // 2: Exact 64 KiB boundary succeeds.
+                _ => {
+                    let payload = vec![b'z'; MAX_CCIP_RESPONSE_BYTES];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload);
+                }
+            }
+        }
+    });
+
+    let client = build_client("test-ccip-cap", Duration::from_secs(5)).unwrap();
+    let url = format!("http://127.0.0.1:{port}/ccip");
+
+    let r0 = client.get(&url).send().await.unwrap();
+    assert_eq!(read_bounded_ccip_body(r0).await.unwrap_err().place, "ens ccip_size");
+
+    let r1 = client.get(&url).send().await.unwrap();
+    assert_eq!(read_bounded_ccip_body(r1).await.unwrap_err().place, "ens ccip_size");
+
+    let r2 = client.get(&url).send().await.unwrap();
+    assert_eq!(read_bounded_ccip_body(r2).await.unwrap().len(), MAX_CCIP_RESPONSE_BYTES);
 }
 
 #[tokio::test]

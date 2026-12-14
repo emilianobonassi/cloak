@@ -138,27 +138,10 @@ struct ShieldedPrivacyAuditSheet: View {
             let copyBtn = Group { if let r = effectiveReport { ShieldedCopyButton(text: r.redactedProofSummary(torStatus: torStatusLabel, securityProfileTitle: wallet.securityProfile.title), sensitive: false, label: "Copy redacted proof").fixedSize() } }
             let rerunBtn = Button("Re-run") { Task { await runAudit() } }.disabled(isRunning || isWhirBusy).fixedSize()
             let doneBtn = Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(isRunning || isWhirBusy).fixedSize()
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    copyBtn
-                    Spacer(minLength: 4)
-                    rerunBtn
-                    doneBtn
-                }
-                VStack(alignment: .trailing, spacing: 6) {
-                    if effectiveReport != nil {
-                        HStack {
-                            copyBtn
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Spacer(minLength: 0)
-                        rerunBtn
-                        doneBtn
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4, trailingWrap: .trailing) {
+                copyBtn
+            } trailing: {
+                HStack(spacing: 8) { rerunBtn; doneBtn }
             }
         }.modalEditingGuard(isRunning || isWhirBusy).task { await runAudit() }.applyBreakUILayoutDirection()
     }
@@ -322,25 +305,14 @@ private struct EphemeralVaultRow: View {
     private var liveBalancesText: String { ShieldedEphemeralVaultFormatter.liveBalances(vault, includePrefix: true) }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 6, trailingWrap: .flow) {
                 HStack(spacing: 8) {
                     Text("#\(vault.addressIndex.formatted())").font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize()
-                    Text(verbatim: title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title).fixedSize()
-                    statusView
-                    Spacer(minLength: 6)
-                    ShieldedWalletAddress(address: vault.ephemeralAddress).fixedSize()
+                    Text(verbatim: title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text("#\(vault.addressIndex.formatted())").font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize()
-                        Text(verbatim: title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title)
-                        Spacer(minLength: 4)
-                    }
-                    TMFlowLayout(spacing: 8, lineSpacing: 4) {
-                        statusView
-                        ShieldedWalletAddress(address: vault.ephemeralAddress).fixedSize()
-                    }
-                }
+            } trailing: {
+                statusView
+                ShieldedWalletAddress(address: vault.ephemeralAddress).fixedSize()
             }
             let provider = vault.destinationDepositAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
             let hop2 = vault.activationTxHash?.trimmingCharacters(in: .whitespacesAndNewlines)
