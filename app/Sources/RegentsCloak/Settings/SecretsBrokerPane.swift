@@ -216,11 +216,15 @@ struct SecretsBrokerPane: View {
                     TMFlowLayout(spacing: 6) {
                         ForEach(service.policy.allowedVaults, id: \.self) { vault in
                             HStack(spacing: 4) {
-                                Text(verbatim: vault).font(.caption.monospaced())
+                                Text(verbatim: vault)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tip(vault)
                                 Button {
                                     var p = service.policy; p.allowedVaults.removeAll { $0 == vault }; service.savePolicy(p)
                                 } label: { Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary) }
-                                    .buttonStyle(.plain).accessibilityLabel("Remove vault \(vault)")
+                                    .buttonStyle(.plain).fixedSize().accessibilityLabel("Remove vault \(vault)")
                             }
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(Color.primary.opacity(0.06), in: Capsule())
@@ -246,7 +250,11 @@ struct SecretsBrokerPane: View {
                         let ks = service.policy.keySettings[keyName] ?? .init()
                         HStack(spacing: 8) {
                             Image(systemName: ks.gitSigningOnly ? "signature" : "key").font(.caption).foregroundStyle(.secondary)
-                            Text(verbatim: keyName).font(.callout.monospaced()).lineLimit(1)
+                            Text(verbatim: keyName)
+                                .font(.callout.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .tip(keyName)
                             Spacer(minLength: 6)
                             Toggle("Git signing only", isOn: Binding(
                                 get: { ks.gitSigningOnly },
@@ -258,12 +266,12 @@ struct SecretsBrokerPane: View {
                                     p.keySettings[keyName] = next
                                     service.savePolicy(p)
                                 }
-                            )).toggleStyle(.checkbox).controlSize(.small)
+                            )).toggleStyle(.checkbox).controlSize(.small).fixedSize()
                                 .tip("Restricts this key strictly to Git commit/tag signing (SSHSIG namespace \"git\") and refuses SSH logins.")
                             Button {
                                 var p = service.policy; p.sshKeys.removeAll { $0 == keyName }; p.keySettings.removeValue(forKey: keyName); service.savePolicy(p)
                             } label: { Image(systemName: "trash").font(.caption).foregroundStyle(.secondary) }
-                                .buttonStyle(.borderless).accessibilityLabel("Remove SSH key \(keyName)")
+                                .buttonStyle(.borderless).fixedSize().accessibilityLabel("Remove SSH key \(keyName)")
                         }
                     }
                 }
@@ -287,7 +295,11 @@ struct SecretsBrokerPane: View {
                     get: { Int(service.policy.approvalCacheSeconds) },
                     set: { var p = service.policy; p.approvalCacheSeconds = Double(max(0, min(3600, $0))); service.savePolicy(p) }
                 ), in: 0...3600, step: 60) {
-                    Text(service.policy.approvalCacheSeconds == 0 ? "Prompt every time" : "\(Int(service.policy.approvalCacheSeconds)) s").monospacedDigit()
+                    let secs = Int(service.policy.approvalCacheSeconds)
+                    let label = secs == 0
+                        ? "Prompt every time"
+                        : (secs % 60 == 0 ? "\(secs / 60) min" : "\(secs.formatted()) s")
+                    Text(label).monospacedDigit()
                 }
             }
             LabeledContent("Touch ID prompt timeout") {
@@ -325,19 +337,30 @@ struct SecretsBrokerPane: View {
                     }
                 }
             }
-            HStack(spacing: 6) {
-                TextField("Alias", text: $hostAlias, prompt: Text("Alias (e.g. web01)")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 135)
-                TextField("Host or IP", text: $hostAddress, prompt: Text("Host or IP")).labelsHidden().textFieldStyle(.roundedBorder)
-                TextField("Port", text: $hostPort, prompt: Text("22")).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 56)
-                Toggle("Replace", isOn: $hostReplace).toggleStyle(.checkbox).controlSize(.small)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField("Alias", text: $hostAlias, prompt: Text("Alias (e.g. web01)"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 90, maxWidth: 140)
+                    TextField("Host or IP", text: $hostAddress, prompt: Text("Host or IP"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 120)
+                    TextField("Port", text: $hostPort, prompt: Text("22"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 56)
+                }
                 let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
                 let scanRemoteBlocked = !remoteAllowed && !trimmedAddr.isEmpty && !["127.0.0.1", "localhost", "::1"].contains(trimmedAddr.lowercased())
-                Button("Scan & Pin") {
-                    service.addKnownHost(alias: hostAlias, address: hostAddress, port: hostPort, replace: hostReplace) {
-                        hostAlias = ""; hostAddress = ""; hostPort = ""
+                AdaptiveSplitRow(trailingWrap: .trailing) {
+                    Toggle("Replace existing key", isOn: $hostReplace).toggleStyle(.checkbox).controlSize(.small)
+                } trailing: {
+                    Button("Scan & Pin") {
+                        service.addKnownHost(alias: hostAlias, address: hostAddress, port: hostPort, replace: hostReplace) {
+                            hostAlias = ""; hostAddress = ""; hostPort = ""
+                        }
                     }
-                }.controlSize(.small).disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || trimmedAddr.isEmpty || service.busyMessage != nil || scanRemoteBlocked)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || trimmedAddr.isEmpty || service.busyMessage != nil || scanRemoteBlocked)
                     .tip(scanRemoteBlocked ? remoteBlockedReason : "Scans and pins the host's ED25519 SSH key.")
+                }
             }
         } header: { Text("Pinned SSH Hosts (`known_hosts`)") } footer: {
             Text("Timed SSH approvals bind cryptographically to these host keys via OpenSSH 8.9+ `publickey-hostbound-v00@openssh.com`.")
@@ -352,16 +375,28 @@ struct SecretsBrokerPane: View {
             } else {
                 TimelineView(.everyMinute) { _ in
                     ForEach(service.activeApprovals) { a in
-                        HStack(alignment: .top, spacing: 8) {
+                        AdaptiveSplitRow(trailingWrap: .trailing) {
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(verbatim: a.hosts.joined(separator: ", ")).font(.callout.weight(.medium))
-                                    StatusPill("\((a.secondsLeft + 59) / 60) min left", .ready)
+                                TMFlowLayout(spacing: 6) {
+                                    Text(verbatim: a.hosts.joined(separator: ", "))
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    let ttlLabel = a.secondsLeft == 0 ? "< 1 min" : "\(((a.secondsLeft + 59) / 60).formatted()) min left"
+                                    StatusPill(ttlLabel, a.secondsLeft == 0 ? .attention : .ready)
+                                        .monospacedDigit()
+                                        .fixedSize()
                                 }
-                                Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer(minLength: 6)
-                            Button("Revoke", role: .destructive) { service.revokeApproval(id: a.id) }.controlSize(.small)
+                        } trailing: {
+                            Button("Revoke", role: .destructive) { service.revokeApproval(id: a.id) }
+                                .controlSize(.small)
+                                .fixedSize()
                         }
                     }
                 }
@@ -386,7 +421,12 @@ struct SecretsBrokerPane: View {
                 }
             }
             HStack(spacing: 8) {
-                Button("Open audit.log") { service.openAuditLog() }.controlSize(.small)
+                Button("Open audit.log") { service.openAuditLog() }.controlSize(.small).fixedSize()
+                if service.recentAudit.count > 10 {
+                    Text("Showing 10 of \(service.recentAudit.count.formatted())")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text("0600 JSONL · never logs secret values · rotates at 10 MB").font(.caption2).foregroundStyle(.tertiary)
             }
@@ -421,7 +461,7 @@ struct SecretsBrokerPane: View {
     }
 
     private func addVault() {
-        let v = newVault.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = String(newVault.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         guard !v.isEmpty else { return }
         var p = service.policy
         if !p.allowedVaults.contains(v) { p.allowedVaults.append(v); service.savePolicy(p) }
@@ -429,7 +469,7 @@ struct SecretsBrokerPane: View {
     }
 
     private func addSSHKey() {
-        let k = newSSHKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = String(newSSHKey.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         guard !k.isEmpty else { return }
         var p = service.policy
         if !p.sshKeys.contains(k) { p.sshKeys.append(k); service.savePolicy(p) }

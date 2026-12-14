@@ -7,7 +7,6 @@ extension AgentsView {
     @ViewBuilder
     func firewallSection(snapshot: SpendSnapshot) -> some View {
         let firewall = settings.firewallLevel
-        let customNotes = firewall == .custom ? FirewallLevel.customHighlights(from: settings.firewallSnapshot) : []
         let neural = NeuralPIIManager.shared
         let dailyLimit = ArcUSDC.parseUSD(settings.spendDailyLimitUSD)?.microUnits ?? SpendPolicy.defaultDailyLimitMicroUSD
         let monthlyTrimmed = settings.spendMonthlyLimitUSD.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,25 +32,12 @@ extension AgentsView {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Picker("Firewall level", selection: Binding<FirewallPreset?>(
-                        get: { firewall.preset },
-                        set: { if let picked = $0 { settings.applyFirewallPreset(picked) } }
-                    )) { ForEach(FirewallPreset.allCases) { Text($0.title).tag(Optional($0)) } }
-                        .pickerStyle(.segmented).labelsHidden()
-                    if firewall == .custom {
-                        StatusPill("Custom", .attention)
-                        Button("Reset") { settings.applyFirewallPreset(.standard) }.controlSize(.small)
-                    }
-                }
-                Text(firewall.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                FirewallPresetBar(settings: settings, summaryFont: .caption, customTint: .orange)
                 HStack(spacing: 8) {
                     Button { activeSheet = .firewallTest } label: { Label("Test Firewall…", systemImage: "shield.lefthalf.filled") }
                         .controlSize(.small)
+                        .fixedSize()
                         .tip("Open the interactive local Firewall tester using your active rules (0 bytes leave this Mac).")
-                }
-                if !customNotes.isEmpty {
-                    Label(customNotes.joined(separator: " · "), systemImage: "slider.horizontal.3").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 if (firewall == .strict || firewall == .paranoid) && !settings.doorNeuralPII && !neural.isInstalledOnDisk {
                     HStack(spacing: 8) {
@@ -130,7 +116,7 @@ extension AgentsView {
                         usdField("Max per request", text: $settings.spendPerCallLimitUSD, prompt: "0.50", width: 96, valid: perCallValid, tip: "Enter a valid USD amount like 0.50")
                     }
                     LabeledContent {
-                        HStack(spacing: 6) {
+                        TMFlowLayout(spacing: 6) {
                             ForEach(PaymentNetwork.all) { net in
                                 let allowed = settings.spendAllowedNetworks.contains(net.id)
                                 Button {
@@ -143,7 +129,7 @@ extension AgentsView {
                                         .overlay(Capsule().strokeBorder(allowed ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 0.75))
                                         .foregroundStyle(allowed ? Color.primary : Color.secondary)
                                 }
-                                .buttonStyle(.plain).accessibilityAddTraits(allowed ? .isSelected : [])
+                                .buttonStyle(.plain).fixedSize().accessibilityAddTraits(allowed ? .isSelected : [])
                                 .tip("\(net.name) (chain \(net.chainID)\(net.circleDomain.map { ", Circle domain \($0)" } ?? "")): \(net.roleSummary)")
                             }
                         }
@@ -176,7 +162,15 @@ extension AgentsView {
                             }
                         }
                     }
-                    HStack { Spacer(); Button("Clear Receipts") { Task { await door.clearSpendReceipts() } }.buttonStyle(.borderless).font(.caption) }
+                    HStack {
+                        if snapshot.recentReceipts.count > 5 {
+                            Text("Showing 5 of \(snapshot.recentReceipts.count.formatted())")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        Button("Clear Receipts") { Task { await door.clearSpendReceipts() } }.buttonStyle(.borderless).font(.caption).fixedSize()
+                    }
                 }
             }
 

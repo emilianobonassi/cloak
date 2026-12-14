@@ -361,6 +361,27 @@ public final class Supervisor {
         }
     }
 
+    @discardableResult
+    public func releaseAuxiliary(kind: String) -> Bool {
+        guard let gov = memoryGovernor else { return false }
+        struct Req: Encodable { let kind: String }
+        struct Res: Decodable { let evictImmediately: Bool }
+        let res: Res? = try? gov.call("release_auxiliary", params: Req(kind: kind))
+        return res?.evictImmediately ?? false
+    }
+
+    public func updateSealedVmReservation(bytes: UInt64) {
+        guard case .ready(let usable) = memoryGovernorReadiness, let gov = memoryGovernor else { return }
+        struct BudgetReq: Encodable { let usableRam, sealedVmBytes, darkbloomReserve, marginBytes: UInt64 }
+        struct BudgetRes: Decodable { let updated: Bool }
+        if (try? gov.call(
+            "set_memory_budget",
+            params: BudgetReq(usableRam: usable, sealedVmBytes: bytes, darkbloomReserve: 0, marginBytes: 0)
+        ) as BudgetRes)?.updated != true {
+            logger.warning("MemoryGovernor failed to update sealedVmBytes reservation to \(bytes, privacy: .public)")
+        }
+    }
+
     /// Requests confirmed shutdown from every preempted background work runtime without holding
     /// any governor lock across asynchronous waits. Fails closed on missing handlers, stop failure,
     /// timeout, or task cancellation while preserving unconfirmed reservations in MemoryGovernor.
@@ -960,6 +981,7 @@ public final class Supervisor {
                 guest = try Guest(kernel: layout.url(.kernel, in: manifest), console: verification.console.fileHandleForWriting, bootFolder: layout.bootFiles, disk: disk)
                 try await guest.prepare(base: layout.url(.initrd, in: manifest), cases: Verification.cases, model: manifest.model, relay: relay, tor: tor, cover: false, serve: true, door: door)
                 stack.guest = guest; try await guest.start { verification.ended($0) }
+                updateSealedVmReservation(bytes: 2 * 1_073_741_824)
             } catch { throw Failure(.guestFailed, "cannot start the guest: \(error)") }
 
             startStep = .verifying
@@ -1037,7 +1059,7 @@ public final class Supervisor {
             await managedMlxServe.stop()
             clearManagedMlxSnapshotLocally()
             let s = self.stack; self.stack = Stack(); resting = false; cover = nil; for w in s.watches { w.cancel() }
-            try? await s.guest?.stop(); s.verification?.close(); await s.relay?.finish(); await s.tor?.stop()
+            try? await s.guest?.stop(); updateSealedVmReservation(bytes: 0); s.verification?.close(); await s.relay?.finish(); await s.tor?.stop()
             if case .stopping(.quit) = phase {
                 shredEncryptedKVCache()
                 memoryPressureSource?.cancel(); memoryPressureSource = nil; await directSender.stop(); quitting?()

@@ -1,4 +1,46 @@
+import CloakChat
 import SwiftUI
+
+/// Shared Firewall preset segmented bar with adaptive Custom/Reset wrapping across General & Connected Apps.
+struct FirewallPresetBar: View {
+    @Bindable var settings: AppSettings
+    var summaryFont: Font = .callout
+    var customTint: Color = .secondary
+
+    var body: some View {
+        let firewall = settings.firewallLevel
+        let customNotes = firewall == .custom ? FirewallLevel.customHighlights(from: settings.firewallSnapshot) : []
+        AdaptiveSplitRow(trailingWrap: .trailing) {
+            Picker("Firewall level", selection: Binding<FirewallPreset?>(
+                get: { firewall.preset },
+                set: { if let picked = $0 { settings.applyFirewallPreset(picked) } }
+            )) {
+                ForEach(FirewallPreset.allCases) { Text($0.title).tag(Optional($0)) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        } trailing: {
+            if firewall == .custom {
+                HStack(spacing: 6) {
+                    StatusPill("Custom", .attention).fixedSize()
+                    Button("Reset") { settings.applyFirewallPreset(.standard) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            }
+        }
+        Text(firewall.summary)
+            .font(summaryFont)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if !customNotes.isEmpty {
+            Label(customNotes.joined(separator: " · "), systemImage: "slider.horizontal.3")
+                .font(.caption)
+                .foregroundStyle(customTint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
 
 struct NeverReword: View {
     static let title = "Skip rewording (less private)"

@@ -17,8 +17,16 @@ struct GeneralPane: View {
 
     var body: some View {
         let profile = settings.securityProfile, effectiveProfile = settings.effectiveSecurityProfile, firewall = settings.firewallLevel
-        let customNotes = firewall == .custom ? FirewallLevel.customHighlights(from: settings.firewallSnapshot) : []
         Form {
+            if let govReason = supervisor.memoryGovernorUnavailableReason {
+                Section {
+                    InlineNoticeBanner(
+                        govReason,
+                        title: "Memory Coordinator Unavailable",
+                        tone: .blocked
+                    )
+                }
+            }
             UpdatesSection(updates: updates, profile: effectiveProfile)
             runtimePackUpdatesSection(profile: effectiveProfile)
             Section("Connections") {
@@ -65,19 +73,11 @@ struct GeneralPane: View {
 
             Section("Firewall") {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Picker("Firewall", selection: Binding<FirewallPreset?>(get: { firewall.preset }, set: { if let picked = $0 { settings.applyFirewallPreset(picked) } })) {
-                            ForEach(FirewallPreset.allCases) { Text($0.title).tag(Optional($0)) }
-                        }.pickerStyle(.segmented).labelsHidden()
-                        if firewall == .custom { StatusPill("Custom", .attention); Button("Reset") { settings.applyFirewallPreset(.standard) }.controlSize(.small) }
-                    }
-                    Text(firewall.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    FirewallPresetBar(settings: settings, summaryFont: .callout, customTint: .secondary)
                     if let preset = firewall.preset {
                         VStack(alignment: .leading, spacing: 4) { ForEach(preset.bullets, id: \.self) { Label($0, systemImage: "checkmark.shield.fill").font(.caption).foregroundStyle(.primary).symbolRenderingMode(.hierarchical).tint(.green) } }
-                    } else if !customNotes.isEmpty {
-                        Label(customNotes.joined(separator: " · "), systemImage: "slider.horizontal.3").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack { Text("Your local files and notes never leave this Mac.").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Firewall Rules…", action: openFirewall).controlSize(.small) }
+                    HStack { Text("Your local files and notes never leave this Mac.").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Firewall Rules…", action: openFirewall).controlSize(.small).fixedSize() }
                 }.padding(.vertical, 2)
             }
 
