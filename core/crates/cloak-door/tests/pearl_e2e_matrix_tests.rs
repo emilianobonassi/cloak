@@ -164,10 +164,16 @@ fn m6_e2e_split_utf8_sse_reasoning_cache_and_partial_eof() {
     );
     let partial = "data: {\"id\":\"m6-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Halfway\"},\"finish_reason\":null}]}\n\n";
     let partial_events = tr_eof.push_bytes(partial.as_bytes());
-    assert!(partial_events.iter().any(|e| matches!(e, StreamEvent::TextDelta { text } if text == "Halfway")));
+    assert!(
+        partial_events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta { text } if text == "Halfway"))
+    );
     let eof_events = tr_eof.finish_eof();
     assert!(
-        !eof_events.iter().any(|e| matches!(e, StreamEvent::Completed { .. })),
+        !eof_events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Completed { .. })),
         "premature EOF must never emit Completed"
     );
 }
@@ -220,7 +226,8 @@ async fn m6_e2e_door_error_matrix_secret_block_unsupported_paths_and_profile_gat
         .await
         .unwrap();
     assert!(
-        emb_resp.status() == StatusCode::FORBIDDEN || emb_resp.status() == StatusCode::SERVICE_UNAVAILABLE,
+        emb_resp.status() == StatusCode::FORBIDDEN
+            || emb_resp.status() == StatusCode::SERVICE_UNAVAILABLE,
         "expected local-only refusal on /v1/embeddings, got {}",
         emb_resp.status()
     );
@@ -240,14 +247,21 @@ async fn m6_e2e_door_error_matrix_secret_block_unsupported_paths_and_profile_gat
         .unwrap();
     assert_eq!(secret_resp.status(), StatusCode::BAD_REQUEST);
     let secret_body = secret_resp.text().await.unwrap();
-    assert!(!secret_body.contains(fake_key), "error body must never echo raw Pearl API key");
+    assert!(
+        !secret_body.contains(fake_key),
+        "error body must never echo raw Pearl API key"
+    );
     assert_eq!(upstream.complete_calls.load(Ordering::SeqCst), 0);
 
     // 3. HTTP error matrix propagation (400, 401, 402, 429, 503) with zero silent fallback.
     for (status, code, msg) in [
         (400u16, "pearl_bad_request", "Invalid sampling parameter"),
         (401u16, "pearl_unauthorized", "Invalid Pearl key"),
-        (402u16, "pearl_credit_exhausted", "Top up at platform.pearlresearch.ai"),
+        (
+            402u16,
+            "pearl_credit_exhausted",
+            "Top up at platform.pearlresearch.ai",
+        ),
         (429u16, "pearl_rate_limited", "Rate limit exceeded"),
         (503u16, "pearl_upstream_error", "Transient error"),
     ] {
@@ -284,7 +298,10 @@ async fn m6_e2e_door_error_matrix_secret_block_unsupported_paths_and_profile_gat
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
-    assert_eq!(upstream.complete_calls.load(Ordering::SeqCst), before_profile_block);
+    assert_eq!(
+        upstream.complete_calls.load(Ordering::SeqCst),
+        before_profile_block
+    );
 
     // 5. Restoring PrivateCloud allows Pearl completion cleanly.
     state.update_config(|c| c.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud);
@@ -308,35 +325,74 @@ struct MatrixMcpBackend {
 }
 
 impl ContextBackend for MatrixMcpBackend {
-    fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> PermissionCheckOutcome {
+    fn check_permission(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: ContextPermissionScope,
+    ) -> PermissionCheckOutcome {
         PermissionCheckOutcome::NeedsPrompt
     }
     fn prompt_user<'a>(
-        &'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str,
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: ContextPermissionScope,
+        _: &'a str,
     ) -> BoxFuture<'a, ContextPermissionDecision> {
         Box::pin(async move {
-            ContextPermissionDecision { allowed: true, duration: None, allowed_profile_categories: vec![] }
+            ContextPermissionDecision {
+                allowed: true,
+                duration: None,
+                allowed_profile_categories: vec![],
+            }
         })
     }
     fn record_grant_and_consume(
-        &self, _: Uuid, _: &str, _: ContextPermissionScope, _: &ContextPermissionDecision,
-    ) -> Result<Vec<AiProfileCategory>, String> { Ok(vec![]) }
-    fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
-    fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> { vec![] }
-    fn read_memory(&self) -> ContextMemorySnapshot {
-        ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() }
+        &self,
+        _: Uuid,
+        _: &str,
+        _: ContextPermissionScope,
+        _: &ContextPermissionDecision,
+    ) -> Result<Vec<AiProfileCategory>, String> {
+        Ok(vec![])
     }
-    fn read_projects(&self) -> Vec<ProjectProfile> { vec![] }
-    fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
-    fn taskmarket_data_dir(&self) -> PathBuf { self.data_dir.clone() }
+    fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+    fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> {
+        vec![]
+    }
+    fn read_memory(&self) -> ContextMemorySnapshot {
+        ContextMemorySnapshot {
+            user_md: String::new(),
+            memory_md: String::new(),
+        }
+    }
+    fn read_projects(&self) -> Vec<ProjectProfile> {
+        vec![]
+    }
+    fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> {
+        vec![]
+    }
+    fn taskmarket_data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
     fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
         Some((SecurityProfile::PrivateCloud, None, None))
     }
-    fn offline_session_enforced(&self) -> bool { false }
-    fn pearl_has_api_key(&self) -> bool { true }
+    fn offline_session_enforced(&self) -> bool {
+        false
+    }
+    fn pearl_has_api_key(&self) -> bool {
+        true
+    }
 }
 
-async fn mcp_call(backend: &Arc<dyn ContextBackend>, app_id: Uuid, agent: &str, body: Value) -> Value {
+async fn mcp_call(
+    backend: &Arc<dyn ContextBackend>,
+    app_id: Uuid,
+    agent: &str,
+    body: Value,
+) -> Value {
     let resp = handle_mcp_jsonrpc(backend, app_id, agent, body.to_string().as_bytes()).await;
     serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap()
 }
@@ -373,14 +429,30 @@ async fn m6_e2e_all_six_pearl_mcp_tools_local_vs_remote_lease() {
         quarantined_corrupt_path: None,
     };
     save_pearl_state(dir.path(), &state).unwrap();
-    let backend: Arc<dyn ContextBackend> = Arc::new(MatrixMcpBackend { data_dir: dir.path().to_path_buf() });
+    let backend: Arc<dyn ContextBackend> = Arc::new(MatrixMcpBackend {
+        data_dir: dir.path().to_path_buf(),
+    });
     let app_id = Uuid::new_v4();
 
     // 1. tools/list exposes all 6 cloak_pearl_* MCP tools.
-    let list = mcp_call(&backend, app_id, "M6 Agent", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
-    let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    let list = mcp_call(
+        &backend,
+        app_id,
+        "M6 Agent",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
     for expected in PEARL_MCP_TOOLS {
-        assert!(names.contains(expected), "missing Pearl MCP tool {expected}");
+        assert!(
+            names.contains(expected),
+            "missing Pearl MCP tool {expected}"
+        );
     }
 
     // 2. Local cloak_pearl_propose_run succeeds on EU endpoint.
@@ -389,7 +461,10 @@ async fn m6_e2e_all_six_pearl_mcp_tools_local_vs_remote_lease() {
         "params": {"name": "cloak_pearl_propose_run", "arguments": {"model": "pearl/eu-coder-v2", "prompt": "Review diff"}}
     })).await;
     let prop_val = &prop["result"]["structuredContent"];
-    assert_eq!(prop_val["endpoint"], format!("{PEARL_EU_BASE_URL}/chat/completions"));
+    assert_eq!(
+        prop_val["endpoint"],
+        format!("{PEARL_EU_BASE_URL}/chat/completions")
+    );
     assert_eq!(prop_val["status"], "pendingHumanApproval");
 
     // 3. Remote lease is strictly blocked from cloak_pearl_propose_run even if listed.
@@ -399,19 +474,39 @@ async fn m6_e2e_all_six_pearl_mcp_tools_local_vs_remote_lease() {
         "params": {"name": "cloak_pearl_propose_run", "arguments": {"model": "pearl/eu-coder-v2", "prompt": "hi"}}
     });
     let (remote_resp, _) = handle_mcp_jsonrpc_scoped(
-        &backend, app_id, "Remote Agent", remote_req.to_string().as_bytes(), Some(&allow), true,
-    ).await;
-    let remote_denied: Value = serde_json::from_slice(&to_bytes(remote_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
-    assert!(remote_denied.get("error").is_some(), "remote lease must never invoke cloak_pearl_propose_run");
+        &backend,
+        app_id,
+        "Remote Agent",
+        remote_req.to_string().as_bytes(),
+        Some(&allow),
+        true,
+    )
+    .await;
+    let remote_denied: Value = serde_json::from_slice(
+        &to_bytes(remote_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        remote_denied.get("error").is_some(),
+        "remote lease must never invoke cloak_pearl_propose_run"
+    );
 
     // 4. cloak_pearl_validate_json returns Validated by Cloak; cloak_pearl_check_tool_call gates shell_exec.
-    let val_res = mcp_call(&backend, app_id, "M6 Agent", json!({
-        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-        "params": {"name": "cloak_pearl_validate_json", "arguments": {
-            "schema": {"type": "object", "required": ["ok"]},
-            "candidate": "{\"ok\":true}"
-        }}
-    })).await;
+    let val_res = mcp_call(
+        &backend,
+        app_id,
+        "M6 Agent",
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "cloak_pearl_validate_json", "arguments": {
+                "schema": {"type": "object", "required": ["ok"]},
+                "candidate": "{\"ok\":true}"
+            }}
+        }),
+    )
+    .await;
     let val_json = &val_res["result"]["structuredContent"];
     assert_eq!(val_json["valid"], true);
     assert_eq!(val_json["validatedBy"], "Cloak");

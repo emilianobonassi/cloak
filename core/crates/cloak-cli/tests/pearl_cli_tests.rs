@@ -106,13 +106,22 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
     save_pearl_state(dir.path(), &state).unwrap();
 
     // 1. `cloak pearl status --json`
-    let status = run_ok_json(bin, &["pearl", "--data-dir", dir_str, "--json", "status"], "pearl status");
+    let status = run_ok_json(
+        bin,
+        &["pearl", "--data-dir", dir_str, "--json", "status"],
+        "pearl status",
+    );
     assert_eq!(status["provider"], "pearl");
     assert_eq!(status["residency"], "enterpriseEu");
     assert_eq!(status["resolvedBaseUrl"], PEARL_EU_BASE_URL);
     assert_eq!(status["cachedModelCount"], 2);
     assert_eq!(status["allowedBySecurityProfile"], true);
-    assert!(status["storePromptsNotice"].as_str().unwrap().contains("Unknown"));
+    assert!(
+        status["storePromptsNotice"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown")
+    );
 
     // 2. Human-readable `cloak pearl status`
     let human = run(bin, &["pearl", "--data-dir", dir_str, "status"]);
@@ -125,7 +134,15 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
     // 3. `cloak pearl models --query vision --json`
     let models = run_ok_json(
         bin,
-        &["pearl", "--data-dir", dir_str, "--json", "models", "--query", "vision"],
+        &[
+            "pearl",
+            "--data-dir",
+            dir_str,
+            "--json",
+            "models",
+            "--query",
+            "vision",
+        ],
         "pearl models",
     );
     assert_eq!(models["count"], 1);
@@ -135,9 +152,15 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
     let valid_json = run_ok_json(
         bin,
         &[
-            "pearl", "--data-dir", dir_str, "--json", "validate-json",
-            "--schema", r#"{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":1}}}"#,
-            "--candidate", r#"{"summary":"Ready"}"#,
+            "pearl",
+            "--data-dir",
+            dir_str,
+            "--json",
+            "validate-json",
+            "--schema",
+            r#"{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","minLength":1}}}"#,
+            "--candidate",
+            r#"{"summary":"Ready"}"#,
         ],
         "pearl validate-json valid",
     );
@@ -147,9 +170,15 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
     let invalid_json = run_ok_json(
         bin,
         &[
-            "pearl", "--data-dir", dir_str, "--json", "validate-json",
-            "--schema", r#"{"type":"object","required":["summary"],"additionalProperties":false}"#,
-            "--candidate", r#"{"extra":123}"#,
+            "pearl",
+            "--data-dir",
+            dir_str,
+            "--json",
+            "validate-json",
+            "--schema",
+            r#"{"type":"object","required":["summary"],"additionalProperties":false}"#,
+            "--candidate",
+            r#"{"extra":123}"#,
         ],
         "pearl validate-json invalid",
     );
@@ -159,12 +188,23 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
     // 5. `cloak pearl receipts --limit 5 --json` redacts any embedded Pearl key.
     let receipts = run_ok_json(
         bin,
-        &["pearl", "--data-dir", dir_str, "--json", "receipts", "--limit", "5"],
+        &[
+            "pearl",
+            "--data-dir",
+            dir_str,
+            "--json",
+            "receipts",
+            "--limit",
+            "5",
+        ],
         "pearl receipts",
     );
     assert_eq!(receipts["count"], 1);
     assert_eq!(receipts["spentTodayMicroUsd"], 250_000);
-    assert!(!receipts.to_string().contains(fake_key), "raw Pearl API key must never appear in CLI receipts");
+    assert!(
+        !receipts.to_string().contains(fake_key),
+        "raw Pearl API key must never appear in CLI receipts"
+    );
 
     // 6. Strict Offline Session honesty via CLI.
     cfg.offline_session_enforced = true;

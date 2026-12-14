@@ -6,14 +6,14 @@ use std::time::Instant;
 
 use chrono::Utc;
 use cloak_core::{
-    DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PEARL_EU_BASE_URL,
-    PEARL_GLOBAL_BASE_URL, PearlConnectionProfile, PearlError, PearlPersistedState,
-    PearlReceiptInput, PearlResidency, PearlSpendCapDecision, PearlUsageReceipt, PrivacyShield,
-    ProviderRegistry, SecurityProfile, StorePromptsPosture, ToolApprovalDecision, ToolRiskTier,
-    build_cache_stable_chat_request, canonicalize_and_gate_tool_call, check_pearl_spend_cap,
-    enforce_pearl_profile, load_pearl_state, map_http_status_error, parse_models_response,
-    pearl_state_path, redact_diagnostic_text, resolve_model_strict, sanitize_pearl_chat_body,
-    save_pearl_state, validate_json_against_schema, validate_pearl_endpoint_for_residency,
+    DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL,
+    PearlConnectionProfile, PearlError, PearlPersistedState, PearlReceiptInput, PearlResidency,
+    PearlSpendCapDecision, PearlUsageReceipt, PrivacyShield, ProviderRegistry, SecurityProfile,
+    StorePromptsPosture, ToolApprovalDecision, ToolRiskTier, build_cache_stable_chat_request,
+    canonicalize_and_gate_tool_call, check_pearl_spend_cap, enforce_pearl_profile,
+    load_pearl_state, map_http_status_error, parse_models_response, pearl_state_path,
+    redact_diagnostic_text, resolve_model_strict, sanitize_pearl_chat_body, save_pearl_state,
+    validate_json_against_schema, validate_pearl_endpoint_for_residency,
     validate_pearl_request_capabilities, validate_vision_image_data_uri,
 };
 use serde_json::json;
@@ -67,7 +67,10 @@ fn m6_ac16_local_mediation_p95_within_25ms_budget() {
     const ITERATIONS: usize = 200;
     let mut in_mem_micros = Vec::with_capacity(ITERATIONS);
     let mut with_persist_micros = Vec::with_capacity(ITERATIONS / 10);
-    let mut state = PearlPersistedState { profile: profile.clone(), ..Default::default() };
+    let mut state = PearlPersistedState {
+        profile: profile.clone(),
+        ..Default::default()
+    };
 
     for i in 0..ITERATIONS {
         let start = Instant::now();
@@ -140,9 +143,18 @@ fn m6_ac01_through_ac15_contract_traceability_matrix() {
     let reg = ProviderRegistry::bundled();
     let pearl_def = reg.get("pearl").expect("pearl provider definition");
     assert_eq!(pearl_def.door_route, Some(DoorRoute::Pearl));
-    assert_eq!(pearl_def.allowed_path_prefixes, vec!["/v1/models", "/v1/chat/completions", "/v1/completions"]);
+    assert_eq!(
+        pearl_def.allowed_path_prefixes,
+        vec!["/v1/models", "/v1/chat/completions", "/v1/completions"]
+    );
     let global = PearlConnectionProfile::default();
-    for unsupported in ["embeddings", "images/generations", "audio/speech", "batches", "assistants"] {
+    for unsupported in [
+        "embeddings",
+        "images/generations",
+        "audio/speech",
+        "batches",
+        "assistants",
+    ] {
         let url = format!("{PEARL_GLOBAL_BASE_URL}/{unsupported}");
         assert!(
             validate_pearl_endpoint_for_residency(&global, &url).is_err(),
@@ -199,7 +211,10 @@ fn m6_ac01_through_ac15_contract_traceability_matrix() {
     assert!(enforce_pearl_profile(SecurityProfile::PrivateCloud).is_ok());
 
     // AC-05 & AC-06: Honest Store prompts default + sk-prl-infapi-* secret redaction.
-    assert_eq!(global.store_prompts, StorePromptsPosture::UnknownUserDeclared);
+    assert_eq!(
+        global.store_prompts,
+        StorePromptsPosture::UnknownUserDeclared
+    );
     assert!(global.store_prompts.honesty_label().contains("Unknown"));
     let fake_key = "sk-prl-infapi-0123456789abcdef01234567";
     assert!(!PrivacyShield::detect_secrets(fake_key).is_empty());
@@ -211,7 +226,8 @@ fn m6_ac01_through_ac15_contract_traceability_matrix() {
     assert_eq!(err_307.code(), "pearl_redirect_refused");
     assert!(err_307.retry_delay_ms(0, false).is_none());
 
-    let err_402 = map_http_status_error(402, br#"{"error":{"message":"Balance empty"}}"#, None, None);
+    let err_402 =
+        map_http_status_error(402, br#"{"error":{"message":"Balance empty"}}"#, None, None);
     assert_eq!(err_402.code(), "pearl_credit_exhausted");
     assert!(err_402.to_string().contains(PEARL_DASHBOARD_URL));
     assert!(err_402.is_definite_pre_charge());
@@ -219,8 +235,16 @@ fn m6_ac01_through_ac15_contract_traceability_matrix() {
 
     let err_429 = map_http_status_error(429, br#"{"message":"Slow down"}"#, Some(7), None);
     assert_eq!(err_429.retry_delay_ms(0, false), Some(7_000));
-    assert_eq!(err_429.retry_delay_ms(0, true), None, "never retry after first token emitted");
-    assert_eq!(err_429.retry_delay_ms(2, false), None, "bounded at max 2 retries");
+    assert_eq!(
+        err_429.retry_delay_ms(0, true),
+        None,
+        "never retry after first token emitted"
+    );
+    assert_eq!(
+        err_429.retry_delay_ms(2, false),
+        None,
+        "bounded at max 2 retries"
+    );
 
     let err_503 = map_http_status_error(503, b"upstream down", None, None);
     assert!(!err_503.is_definite_pre_charge());
@@ -236,7 +260,10 @@ fn m6_ac01_through_ac15_contract_traceability_matrix() {
         None,
     );
     assert_eq!(secret_tool.risk_tier, ToolRiskTier::SecretBearing);
-    assert!(matches!(secret_tool.decision, ToolApprovalDecision::Blocked { .. }));
+    assert!(matches!(
+        secret_tool.decision,
+        ToolApprovalDecision::Blocked { .. }
+    ));
     assert!(!secret_tool.canonical_args_json.contains(fake_key));
 
     assert!(validate_vision_image_data_uri("https://evil.example/img.png").is_err());
