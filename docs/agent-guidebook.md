@@ -1,6 +1,6 @@
 # Regents Cloak — Engineering & Agent Guidebook
 
-> **Normative Requirements vs. Observed Status:** This guidebook defines **normative engineering contracts and architectural boundaries** for coding agents working on `regents-ai/cloak`, `regents.sh/cloak`, and Regents Mobile (`ios` / `android`).  
+> **Normative Requirements vs. Observed Status:** This guidebook defines **normative engineering contracts and architectural boundaries** for coding agents working on `regents-ai/cloak`, `regents.sh/cloak`, and Regents Mobile (`ios` / `android`).
 > For **release-specific, platform-specific observed capability status**, always read the machine-generated [reference/capability-manifest.v1.json](../reference/capability-manifest.v1.json) (verified by `python3 scripts/generate_capability_manifest.py --check`) and [formal/STATUS.md](../formal/STATUS.md). Never treat `documented`, `source_observed`, `implemented`, `released`, `active`, and `enforced` as interchangeable.
 
 ---
@@ -28,7 +28,7 @@ Every coding agent working on Cloak MUST enforce these exact technical distincti
 3. **Property-Matched Failover (Not Coarse "Attested" Tier):** Never auto-failover between providers simply because both display an `Attested` badge. For example, `provider-catalog.v1.json` distinguishes:
    - `near`: `enclaveAfterAttestedE2ee` + local TDX/GPU quote verification + contractual ZDR
    - `orbio_incognito`: `enclaveAfterAttestedE2ee` + local verification + account-linkage & key-custody caveats
-   - `phala`: `gatewayAndServingHost` (locally verified gateway hardware; downstream hosts vouched for by gateway) + contractual ZDR  
+   - `phala`: `gatewayAndServingHost` (locally verified gateway hardware; downstream hosts vouched for by gateway) + contractual ZDR
    Always filter eligible routes strictly by explicit request properties first (`plaintextAccess`, `attestationScope`, `encryptionBoundary`, `accountLinkage`, `paymentVisibility`, `transport`, `retentionBasis`, `capabilities`), reject unknown/stale evidence for strict requirements, never let Privacy Shield redaction authorize routing confidential material to a free/cheaper provider, and separate pre-accept retries from post-accept / streamed / tool-effectful failures.
 4. **Authoritative Policy Hashing:** Rust `PolicyDimensions::canonical_hash()` (RFC 8785 JCS in `core/crates/cloak-core/src/agent_home.rs`) is the **only** authoritative authorization hash. Swift consumes Rust-minted `AuthoritativePolicyHash` values; any local preview digest must throw on encode error (never silently hash empty `Data`) and be typed separately from authorization hashes.
 5. **Exact-Effect Approvals (`ApprovalBindingV3`):** Owner authentication (Touch ID / Hello / Polkit / Mobile Biometrics) and authorizing a specific effect are distinct steps. Every consequential approval binds to `(operationKind, stage, destination, artifactOrArgsSha256, maxCostMicroUSD, currency, expiresAt, policyEpoch, postureHash, challengeNonce, approvingPrincipalId, approvingDeviceId)` and is **revalidated immediately before execution**. Claim/funding approval (`ClaimOrFund`) and final publication approval (`FinalPublish`) are separate whenever the artifact did not exist at claim time.
