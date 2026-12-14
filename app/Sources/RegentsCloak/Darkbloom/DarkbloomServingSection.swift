@@ -9,6 +9,7 @@ struct DarkbloomServingSection: View {
     let mode: DarkbloomMode
     @Bindable var settings: AppSettings = .standard
     let onSelectMode: (DarkbloomMode.ServingMode) -> Void
+    @State private var confirmExternalURL: URL?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var showSendToPrivate = false
     #endif
@@ -170,10 +171,12 @@ struct DarkbloomServingSection: View {
                     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                     Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                     #endif
-                    Button { NSWorkspace.shared.open(Self.dashboard) } label: { Label("Dashboard & Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                    Button { confirmExternalURL = Self.dashboard } label: { HStack(spacing: 4) { Text("Dashboard & Payouts"); Image(systemName: "arrow.up.right").font(.caption2) } }
+                        .controlSize(.small).fixedSize().help(Self.dashboard.absoluteString)
                 }
             }
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom).applyBreakUILayoutDirection() }
         #endif

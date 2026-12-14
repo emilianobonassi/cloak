@@ -361,15 +361,20 @@ fn enrich_track(t: &mut YukonTrack) {
         (Some(t.name.clone()), false),
         (Some(id), true),
         (t.source_ref.as_ref().map(|r| format!("Revision · {r}")), true),
-        (t.max_submission_bytes.map(|n| {
-            let s = n.to_string();
-            let mut g = String::with_capacity(s.len() + s.len() / 3);
-            for (i, ch) in s.chars().enumerate() {
-                if i > 0 && (s.len() - i) % 3 == 0 { g.push(','); }
-                g.push(ch);
-            }
-            format!("Upload limit · {g} {}", if n == 1 { "byte" } else { "bytes" })
-        }), false),
+        (
+            t.max_submission_bytes.map(|n| {
+                let s = n.to_string();
+                let mut g = String::with_capacity(s.len() + s.len() / 3);
+                for (i, ch) in s.chars().enumerate() {
+                    if i > 0 && (s.len() - i) % 3 == 0 {
+                        g.push(',');
+                    }
+                    g.push(ch);
+                }
+                format!("Upload limit · {g} {}", if n == 1 { "byte" } else { "bytes" })
+            }),
+            false,
+        ),
         (t.dependency_declaration_required.filter(|&v| v).map(|_| "Declare reused work or explicitly declare none.".into()), false),
     ]);
 }

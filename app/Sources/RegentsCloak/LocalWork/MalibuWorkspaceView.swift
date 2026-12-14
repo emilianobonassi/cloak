@@ -162,8 +162,14 @@ struct MalibuWorkspaceView: View {
         let heading = Text(verbatim: label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
         let body = Text(verbatim: value).font(.caption).foregroundStyle(tone).fixedSize(horizontal: false, vertical: true)
         return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 8) { heading.frame(width: min(disclosureLabelWidth, 180), alignment: .leading); body.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading) }
-            VStack(alignment: .leading, spacing: 2) { heading; body }
+            HStack(alignment: .top, spacing: 8) {
+                heading.frame(width: min(disclosureLabelWidth, 180), alignment: .leading)
+                body.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                heading
+                body
+            }
         }
     }
 
@@ -289,7 +295,8 @@ struct MalibuWorkspaceView: View {
                 } trailing: {
                     TMFlowLayout(spacing: 8) {
                         Button("Save to Keychain") {
-                            let raw = inviteInput; inviteInput = ""
+                            let raw = inviteInput
+                            inviteInput = ""
                             Task {
                                 switch await store.saveInviteKey(raw) {
                                 case .success: inviteFeedback = "Invite saved to macOS Keychain (never logged or echoed)."
@@ -300,7 +307,10 @@ struct MalibuWorkspaceView: View {
                         .controlSize(.small).fixedSize().disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if store.hasInviteKey {
                             Button("Remove", role: .destructive) {
-                                Task { await store.removeInviteKey(); inviteFeedback = "Removed invite key from macOS Keychain." }
+                                Task {
+                                    await store.removeInviteKey()
+                                    inviteFeedback = "Removed invite key from macOS Keychain."
+                                }
                             }.controlSize(.small).fixedSize()
                         }
                     }

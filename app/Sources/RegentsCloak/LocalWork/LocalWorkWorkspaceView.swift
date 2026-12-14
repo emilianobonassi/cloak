@@ -656,6 +656,7 @@ struct TaskmarketView: View {
     @Bindable var store: TaskmarketStore
     var onExternalURL: (URL) -> Void = { _ in }
     @State private var showAdvanced = false; @State private var showFullApprovalDesc = false; @State private var overlapConfirmedOpID: String?
+    @State private var inspectorExternalURL: URL?
     @State private var pageLimits: [String: Int] = [:]
     @ScaledMetric(relativeTo: .body) private var fieldScale: CGFloat = 100
     private func limitBinding(_ key: String, default def: Int = 50) -> Binding<Int> {
@@ -1403,13 +1404,18 @@ struct TaskmarketView: View {
                     Button("Switch to \(elsewhere.name)") { Task { await store.switchNetwork(to: elsewhere) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).switchNetwork")
                     Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
                 } else {
-                    Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")") { Task { await store.workInPreferredHarness(taskID: t.id, rawJSON: rawJSON) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).workChat")
+                    Button { Task { await store.workInPreferredHarness(taskID: t.id, rawJSON: rawJSON) } } label: {
+                        Text(verbatim: "Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")")
+                    }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).workChat")
                     workInAgentMenu(taskID: t.id, rawJSON: rawJSON)
                     Button("Inspect Brief") { Task { await store.inspectTask(t.id) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
                     if t.isOpenClaim { Button("Prepare Claim") { store.manualAction = .claimTask; store.actionTaskID = t.id; Task { await store.prepareOp(kind: "claimTask", taskID: t.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!t.eligibility.eligible).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).claim") }
                     Button("Review Submissions") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: t.id, rewardMicro: t.rewardMicroUsd) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
-                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl), let host = url.host { Button(host) { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
+                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl) {
+                    Button { onExternalURL(url) } label: { HStack(spacing: 4) { Text("Open Website"); Image(systemName: "arrow.up.right").font(.caption2) } }
+                        .buttonStyle(.cloakPush).controlSize(.small).fixedSize().help(url.absoluteString)
+                }
             }
             .disabled(store.isBusy)
         }
@@ -1691,8 +1697,9 @@ struct TaskmarketView: View {
                         .buttonStyle(.cloakProminent).disabled(store.isBusy).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.switchNetwork")
                     Text("Runs on \(elsewhere.name)").font(.caption).foregroundStyle(.secondary).fixedSize()
                 } else {
-                    Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Cloak Chat")") { Task { await store.workInPreferredHarness(taskID: s.id, rawJSON: state.rawJSON) } }
-                        .buttonStyle(.cloakProminent).disabled(store.isBusy).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.workChat")
+                    Button { Task { await store.workInPreferredHarness(taskID: s.id, rawJSON: state.rawJSON) } } label: {
+                        Text(verbatim: "Work in \(store.preferredHarnessTool?.name ?? "Isolated Cloak Chat")")
+                    }.buttonStyle(.cloakProminent).disabled(store.isBusy).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.workChat")
                     workInAgentMenu(taskID: s.id, rawJSON: state.rawJSON).disabled(store.isBusy)
                     if s.isOpenClaim {
                         Button("Prepare Claim") { Task { await store.prepareOp(kind: "claimTask", taskID: s.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }
@@ -1702,11 +1709,13 @@ struct TaskmarketView: View {
                         .buttonStyle(.cloakPush).disabled(store.isBusy).fixedSize()
                 }
                 TaskJSONCopyButton(json: state.rawJSON).id(state.id)
-                if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl), let host = url.host {
-                    Button("Open on \(host)") { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).fixedSize()
+                if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl) {
+                    Button { inspectorExternalURL = url } label: { HStack(spacing: 4) { Text("Open Website"); Image(systemName: "arrow.up.right").font(.caption2) } }
+                        .buttonStyle(.cloakPush).fixedSize().help(url.absoluteString)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+        .cloakExternalBrowserSheet($inspectorExternalURL)
         .modalEditingGuard(store.isBusy)
         .onAppear { pageLimits["inspectorChecks"] = 50 }
     }

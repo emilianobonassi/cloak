@@ -421,3 +421,62 @@ async fn poidh_mcp_tools_are_registered_read_only_and_block_remote_and_sensitive
     let anon_status = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &anon_ctx).await.unwrap();
     assert_eq!(anon_status["egress"]["allowed"], json!(false));
 }
+
+#[test]
+fn preflight_proof_bytes_pluralizes_blocker_counts_cleanly() {
+    let one_term = vec!["ProjectOrion".to_string()];
+    let (_bytes, one_report) = preflight_proof_bytes(
+        b"Proof note mentioning ProjectOrion and key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcd",
+        "text/plain",
+        "proof.txt",
+        &one_term,
+        &[],
+    )
+    .unwrap();
+    assert!(!one_report.ready);
+    assert!(
+        one_report
+            .blockers
+            .iter()
+            .any(|b| b == "Blocked: 1 secret finding detected."),
+        "expected singular secret finding blocker, got: {:?}",
+        one_report.blockers
+    );
+    assert!(
+        one_report
+            .blockers
+            .iter()
+            .any(|b| b == "Blocked: 1 private project term matched."),
+        "expected singular private term blocker, got: {:?}",
+        one_report.blockers
+    );
+    for b in &one_report.blockers {
+        assert!(!b.contains("(s)"), "unexpected pseudo-plural in blocker: {b}");
+    }
+
+    let two_terms = vec!["ProjectOrion".to_string(), "SecretMolecule".to_string()];
+    let (_bytes2, multi_report) = preflight_proof_bytes(
+        b"ProjectOrion SecretMolecule sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcd ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
+        "text/plain",
+        "proof2.txt",
+        &two_terms,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        multi_report
+            .blockers
+            .iter()
+            .any(|b| b == "Blocked: 2 secret findings detected."),
+        "expected plural secret findings blocker, got: {:?}",
+        multi_report.blockers
+    );
+    assert!(
+        multi_report
+            .blockers
+            .iter()
+            .any(|b| b == "Blocked: 2 private project terms matched."),
+        "expected plural private terms blocker, got: {:?}",
+        multi_report.blockers
+    );
+}
