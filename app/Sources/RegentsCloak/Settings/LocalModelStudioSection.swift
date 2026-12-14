@@ -48,9 +48,10 @@ struct LocalModelStudioSection: View {
     @State private var showImportRecipe = false; @State private var recipeDraft = ""; @State private var showingDataRecipe = false
     @State private var showingPowerTools = false; @State private var paretoRanks: [QuantParetoRankDTO] = []; @State private var showLoraPlan = false
     @State private var pinnedLimit = 20; @State private var pinnedFilter = ""; @State private var showAllHits = false
+    @State private var blockedOnlineAction: (label: String, resume: () -> Void)?
     private enum StudioFormat: String, CaseIterable, Identifiable { case gguf = "GGUF", mlx = "Apple Silicon MLX"; var id: Self { self } }
     private var isBusy: Bool { !activeActions.isEmpty }
-    private var onlineAllowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile != .anonCloud }
+    private var onlineAllowed: Bool { settings.effectiveSecurityProfile.allowsDirectModelDownloads }
     private var hardwareRamBytes: UInt64 { UInt64(max(MacHardwareProfile.current.memoryGiB, 1)) * 1_073_741_824 }
     private var dataDirPath: String { Launch.layout.support.path }
     private var modelsDirPath: String { Launch.layout.support.appending(path: "models").path }
@@ -98,29 +99,44 @@ struct LocalModelStudioSection: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
+                if let blocked = blockedOnlineAction {
+                    InlineDownloadModeBar(
+                        settings: settings,
+                        targetLabel: blocked.label,
+                        onContinue: {
+                            let resume = blocked.resume
+                            blockedOnlineAction = nil
+                            resume()
+                        },
+                        onDismiss: { blockedOnlineAction = nil }
+                    )
+                }
                 HStack(spacing: 6) {
                     TextField("Hugging Face repo", text: $repoInput, prompt: Text(studioFormat == .gguf ? "Inspect HF GGUF repo (e.g. Qwen/Qwen3-8B-GGUF)" : "Inspect HF MLX repo (e.g. mlx-community/Qwen3-8B-4bit)"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
-                        .disabled(!onlineAllowed || activeActions.contains("inspect"))
+                        .disabled(activeActions.contains("inspect"))
                         .onSubmit { studioFormat == .gguf ? inspectHFRepo() : inspectHFMLXRepo() }
                     Button(activeActions.contains("inspect") ? "Inspecting…" : "Inspect") { studioFormat == .gguf ? inspectHFRepo() : inspectHFMLXRepo() }
                         .controlSize(.small).fixedSize()
-                        .disabled(!onlineAllowed || activeActions.contains("inspect") || repoInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(activeActions.contains("inspect") || repoInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 HStack(spacing: 6) {
                     TextField("Search Hugging Face", text: $searchQuery, prompt: Text(studioFormat == .gguf ? "Search supported GGUF repos on Hugging Face" : "Search Apple Silicon MLX repos on Hugging Face"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
-                        .disabled(!onlineAllowed || activeActions.contains("search"))
+                        .disabled(activeActions.contains("search"))
                         .onSubmit { searchHF() }
                     Button(activeActions.contains("search") ? "Searching…" : "Search") { searchHF() }
                         .controlSize(.small).fixedSize()
-                        .disabled(!onlineAllowed || activeActions.contains("search") || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(activeActions.contains("search") || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if settings.offlineSessionEnforced {
                     Label("Offline Session is on. Import a GGUF file or MLX folder. Turn off Offline Session for Hugging Face lookups.", systemImage: "airplane.circle")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if settings.securityProfile == .localOnly {
+                    Label("Local only enforces zero external egress. Import a local GGUF file or MLX folder, or switch to All modes for Hugging Face lookups.", systemImage: "lock.laptopcomputer")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else if settings.securityProfile == .anonCloud {
-                    Label("Hugging Face lookups are paused in Anon only. Switch to Local only or All modes, or import a GGUF file or MLX folder.", systemImage: "hand.raised")
+                    Label("Hugging Face lookups use direct HTTPS and are paused in Anon only. Switch to All modes, or import a GGUF file or MLX folder.", systemImage: "hand.raised")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text("Direct HTTPS lookup to huggingface.co. Chat prompts are never sent.")
@@ -157,7 +173,7 @@ struct LocalModelStudioSection: View {
                             }
                             Spacer(minLength: 6)
                             Button("Inspect") { repoInput = hit.repoId; studioFormat == .gguf ? inspectHFRepo() : inspectHFMLXRepo() }
-                                .controlSize(.small).fixedSize().disabled(!onlineAllowed || activeActions.contains("inspect"))
+                                .controlSize(.small).fixedSize().disabled(activeActions.contains("inspect"))
                         }
                     }
                     if !showAllHits && searchResults.hits.count > 6 {
@@ -241,6 +257,9 @@ struct LocalModelStudioSection: View {
             diagnosticTask?.cancel(); diagnosticTask = nil; activeActions.remove("diagnostic")
             comparisonTask?.cancel(); comparisonTask = nil; activeActions.remove("compare")
         }
+        .onChange(of: onlineAllowed) { _, allowed in
+            if !allowed, downloadTaskID != nil { cancelActiveDownload() }
+        }
         .onChange(of: studioFormat) {
             searchSeq += 1
             inspectSeq += 1
@@ -323,7 +342,7 @@ struct LocalModelStudioSection: View {
                     if let cand = insp.candidates.first(where: { $0.id == (selectedCandidateID ?? insp.selectedCandidateId) }), !cand.downloadSpecs.isEmpty, insp.compatibility.isInstallable, !insp.gated {
                         Button("Install & Pin GGUF") { startInstallAndPin(artifact: art, specs: cand.downloadSpecs) }
                             .controlSize(.small).buttonStyle(.borderedProminent)
-                            .disabled(startingDownload || downloadTaskID != nil || !onlineAllowed)
+                            .disabled(startingDownload || downloadTaskID != nil)
                     } else if insp.compatibility.isInstallable {
                         Button("Pin Metadata Only") { pinArtifactOnly(art) }
                             .controlSize(.small)
@@ -445,7 +464,12 @@ struct LocalModelStudioSection: View {
 
     private func inspectHFRepo(preferredFile: String? = nil) {
         let ref = repoInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ref.isEmpty, onlineAllowed, !activeActions.contains("inspect") else { return }
+        guard !ref.isEmpty, !activeActions.contains("inspect") else { return }
+        guard onlineAllowed else {
+            blockedOnlineAction = (ref, { inspectHFRepo(preferredFile: preferredFile) })
+            return
+        }
+        blockedOnlineAction = nil
         inspectSeq += 1
         let seq = inspectSeq
         mlxInspection = nil
@@ -462,7 +486,12 @@ struct LocalModelStudioSection: View {
 
     private func searchHF() {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, onlineAllowed, !activeActions.contains("search") else { return }
+        guard !q.isEmpty, !activeActions.contains("search") else { return }
+        guard onlineAllowed else {
+            blockedOnlineAction = ("Hugging Face search", { searchHF() })
+            return
+        }
+        blockedOnlineAction = nil
         searchSeq += 1
         let seq = searchSeq
         let profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, isMLX = studioFormat == .mlx
@@ -500,7 +529,7 @@ struct LocalModelStudioSection: View {
                 HStack(spacing: 8) {
                     if !insp.downloadSpecs.isEmpty && insp.compatibility.isInstallable && !insp.gated {
                         Button("Install & Pin MLX") { startInstallAndPin(artifact: art, specs: insp.downloadSpecs) }
-                            .controlSize(.small).buttonStyle(.borderedProminent).disabled(startingDownload || downloadTaskID != nil || !onlineAllowed)
+                            .controlSize(.small).buttonStyle(.borderedProminent).disabled(startingDownload || downloadTaskID != nil)
                     } else if insp.compatibility.isInstallable {
                         Button("Pin Metadata Only") { pinArtifactOnly(art) }.controlSize(.small)
                     }
@@ -525,7 +554,12 @@ struct LocalModelStudioSection: View {
 
     private func inspectHFMLXRepo() {
         let ref = repoInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ref.isEmpty, onlineAllowed, !activeActions.contains("inspect") else { return }
+        guard !ref.isEmpty, !activeActions.contains("inspect") else { return }
+        guard onlineAllowed else {
+            blockedOnlineAction = (ref, { inspectHFMLXRepo() })
+            return
+        }
+        blockedOnlineAction = nil
         inspectSeq += 1
         let seq = inspectSeq
         inspection = nil; selectedCandidateID = nil; paretoRanks = []
@@ -774,7 +808,12 @@ struct LocalModelStudioSection: View {
     }
 
     private func startInstallAndPin(artifact: ModelArtifactDTO, specs: [ModelFileSpecDTO]) {
-        guard !startingDownload, downloadTaskID == nil, onlineAllowed else { return }
+        guard !startingDownload, downloadTaskID == nil else { return }
+        guard onlineAllowed else {
+            blockedOnlineAction = (artifact.displayName, { startInstallAndPin(artifact: artifact, specs: specs) })
+            return
+        }
+        blockedOnlineAction = nil
         startingDownload = true
         errorText = nil
         statusText = nil

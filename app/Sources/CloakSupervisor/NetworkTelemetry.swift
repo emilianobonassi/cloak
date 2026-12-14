@@ -280,7 +280,6 @@ public final class NetworkTrafficMonitor {
         }
         if profileRaw == "localOnly" {
             if anyExternal {
-                if provisioningActive && !p2pDownloadGrantActive && !p2pSharingGrantActive { return (.authorizedProvisioning, nil) }
                 let t = externalSockets.first.map { "\($0.processName) → \($0.remoteAddress):\($0.remotePort)" } ?? "Cloak process tree"
                 return (.localOnlyLeak, "Unexpected external network activity observed while Local Only is enabled (\(t)).")
             }
@@ -296,6 +295,7 @@ public final class NetworkTrafficMonitor {
         if directBps > 0 || !directSockets.isEmpty {
             if p2pSharingGrantActive { return (.authorizedModelSharing, nil) }
             if p2pDownloadGrantActive { return (.authorizedP2pTransfer, nil) }
+            if provisioningActive { return (.authorizedProvisioning, nil) }
             return (.directActive, nil)
         }
         return (torState == .on || torBps > 0 || !externalSockets.isEmpty) ? (.torActive, nil) : (.quiet, nil)

@@ -5368,6 +5368,8 @@ mod tests {
         cfg.set_security_profile(SecurityProfile::AnonCloud);
         assert!(matches!(require_clearnet_session(&cfg, "Update check"), Err(AppError::SecurityProfileBlocked(_))));
         assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Offline dataset download").is_err());
+        cfg.set_security_profile(SecurityProfile::LocalOnly);
+        assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Hugging Face model download").is_err());
     }
 
     #[test]

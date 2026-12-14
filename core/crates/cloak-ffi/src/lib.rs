@@ -460,9 +460,15 @@ mod tests {
     #[test]
     fn local_model_studio_and_network_policy_ffi_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
-        // 1. Network policy verdict distinguishes LocalOnly provisioning vs leak vs offline session
-        let prov = call_ok("security_profile.evaluate_network_policy", json!({
+        // 1. Network policy verdict enforces strict zero egress under LocalOnly and authorizes PrivateCloud provisioning
+        let local_leak = call_ok("security_profile.evaluate_network_policy", json!({
             "profile": "localOnly", "torState": "off", "torBps": 0, "directBps": 4096,
+            "hasExternalSocket": true, "hasDirectSocket": true, "firstSocketLabel": "cloak -> huggingface.co:443",
+            "provisioningActive": true, "offlineSessionEnforced": false
+        }));
+        assert_eq!((&local_leak["verdict"], &local_leak["isAnomaly"]), (&json!("localOnlyLeak"), &json!(true)));
+        let prov = call_ok("security_profile.evaluate_network_policy", json!({
+            "profile": "privateCloud", "torState": "off", "torBps": 0, "directBps": 4096,
             "hasExternalSocket": true, "hasDirectSocket": true, "firstSocketLabel": "cloak -> huggingface.co:443",
             "provisioningActive": true, "offlineSessionEnforced": false
         }));

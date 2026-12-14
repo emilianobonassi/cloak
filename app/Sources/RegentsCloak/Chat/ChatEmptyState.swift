@@ -97,7 +97,17 @@ struct EmptyChat: View {
 private struct LocalOnboardingCard: View {
     let chat: Chat; let download: ModelDownload; let showLlamaSettings: () -> Void
     @State private var confirmingCancel = false
+    @State private var blockedDownload: (label: String, resume: () -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func guardDownload(label: String, action: @escaping () -> Void) {
+        guard chat.settings.effectiveSecurityProfile.allowsDirectModelDownloads else {
+            blockedDownload = (label, action)
+            return
+        }
+        blockedDownload = nil
+        action()
+    }
 
     var body: some View {
         Card {
@@ -139,6 +149,18 @@ private struct LocalOnboardingCard: View {
                 }
             }
             ModelDownloadStatusFooter(download: download, showPartialProgress: true)
+            if let blocked = blockedDownload, !download.isUnderWay {
+                InlineDownloadModeBar(
+                    settings: chat.settings,
+                    targetLabel: blocked.label,
+                    onContinue: {
+                        let resume = blocked.resume
+                        blockedDownload = nil
+                        resume()
+                    },
+                    onDismiss: { blockedDownload = nil }
+                )
+            }
             HStack(spacing: 10) {
                 if download.isUnderWay {
                     Button("Pause") { download.pause() }; Button("Cancel") { confirmingCancel = true }; Spacer(minLength: 0)
@@ -147,7 +169,10 @@ private struct LocalOnboardingCard: View {
                         else if Notifier.shared.permission == .allowed { StatusPill("Will notify", .ready) }
                     }
                 } else {
-                    Button(download.state == .installed ? "Use" : download.resumeTitle) { chat.downloadNeededLocalModel() }.buttonStyle(.cloakProminent).disabled(download.state != .installed && download.blocked != nil)
+                    Button(download.state == .installed ? "Use" : download.resumeTitle) {
+                        if download.state == .installed { chat.downloadNeededLocalModel() }
+                        else { guardDownload(label: download.model.label) { chat.downloadNeededLocalModel() } }
+                    }.buttonStyle(.cloakProminent).disabled(download.state != .installed && download.blocked != nil)
                     if download.hasPartials || download.state == .stopped(.paused) { Button("Cancel") { confirmingCancel = true } }
                     Spacer(minLength: 0)
                     Button("More Models…") { showLlamaSettings() }.buttonStyle(.link).font(.callout)
@@ -164,8 +189,10 @@ private struct LocalOnboardingCard: View {
                         }
                         Spacer(minLength: 8)
                         Button(alt.resumeTitle) {
-                            chat.chooseLocalModel(alt)
-                            alt.start()
+                            guardDownload(label: alt.model.label) {
+                                chat.chooseLocalModel(alt)
+                                alt.start()
+                            }
                         }
                         .controlSize(.small).disabled(alt.blocked != nil)
                     }
@@ -216,11 +243,23 @@ private struct StarterChips: View {
 
 private struct BetterModelCard: View {
     let chat: Chat; let download: ModelDownload
+    @State private var showModeBar = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let installed = download.state == .installed
         Card {
+            if showModeBar && !installed && !download.isUnderWay {
+                InlineDownloadModeBar(
+                    settings: chat.settings,
+                    targetLabel: download.model.label,
+                    onContinue: {
+                        showModeBar = false
+                        download.start()
+                    },
+                    onDismiss: { showModeBar = false }
+                )
+            }
             HStack(spacing: 10) {
                 if installed { DoneTick() }
                 VStack(alignment: .leading, spacing: 2) {
@@ -233,7 +272,16 @@ private struct BetterModelCard: View {
                 Spacer(minLength: 8)
                 if installed { Button("Switch") { chat.chooseLocalModel(download) }.buttonStyle(.cloakProminent) }
                 else if download.isUnderWay { Button("Pause") { download.pause() } }
-                else { Button(download.resumeTitle) { download.start() }.disabled(download.blocked != nil) }
+                else {
+                    Button(download.resumeTitle) {
+                        if chat.settings.effectiveSecurityProfile.allowsDirectModelDownloads {
+                            showModeBar = false
+                            download.start()
+                        } else {
+                            showModeBar = true
+                        }
+                    }.disabled(download.blocked != nil)
+                }
                 CloseXButton { chat.settings.betterModelOfferClosed = true }
             }
             ModelDownloadStatusFooter(download: download, showPartialProgress: false)

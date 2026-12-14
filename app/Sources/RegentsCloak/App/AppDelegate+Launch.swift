@@ -304,6 +304,9 @@ extension AppDelegate {
                     OfflineDataManager.ifInitialized?.cancelAll()
                     NeuralPIIManager.shared.cancelDownload()
                     LoraTrainer.shared.stopActive()
+                    for download in self.downloads where download.isUnderWay { download.pause() }
+                    for download in self.adapterDownloads.values where download.isUnderWay { download.pause() }
+                    if LocalVoice.modelDownload?.isUnderWay == true { LocalVoice.modelDownload?.pause() }
                     self.madeChat?.arcMode.clearSensitiveState()
                 } else if AppSettings.standard.walletTermsAccepted {
                     Task { await self.madeChat?.arcMode.refresh() }

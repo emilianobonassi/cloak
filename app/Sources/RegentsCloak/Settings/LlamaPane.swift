@@ -44,8 +44,19 @@ struct LlamaPane: View {
     @State private var requestedModel: String?
     @State private var freeDiskBytes: UInt64? = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
     @State private var matrixResolution: MachineMatrixResolutionDTO?
+    @State private var blockedDownload: BlockedDownload?
     @ScaledMetric(relativeTo: .body) private var roleSymbolWidth: CGFloat = 16
     private static let featuredAvailableTopID = "qwen4-35b-a3b-ud-q3"
+
+    private enum DownloadSectionAnchor: Equatable {
+        case recommended, installed, available, rewriter
+    }
+
+    private struct BlockedDownload {
+        let anchor: DownloadSectionAnchor
+        let label: String
+        let resume: () -> Void
+    }
 
     private static func ranked(_ models: [ModelDownload], prioritizeFeatured: Bool = false) -> [ModelDownload] {
         func statusRank(_ s: TestedModelRecord.QualificationStatus?) -> Int {
@@ -138,15 +149,16 @@ struct LlamaPane: View {
             let currentVersion = "v\(Launch.manifest.release)"
 
             Section {
+                downloadModeBar(for: .installed)
                 if installedModels.isEmpty {
                     Text("No built-in models downloaded yet. Pick a recommended model above or install one below.")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
                     let pinnedInstalled = installedModels.filter { pinnedSet.contains($0.model.name) }
                     let otherInstalled = installedModels.filter { !pinnedSet.contains($0.model.name) }
-                    ForEach(pinnedInstalled, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
+                    ForEach(pinnedInstalled, id: \.model.name) { modelRow($0, anchor: .installed, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
                     if !pinnedInstalled.isEmpty && !otherInstalled.isEmpty { Divider().opacity(0.45) }
-                    ForEach(otherInstalled, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
+                    ForEach(otherInstalled, id: \.model.name) { modelRow($0, anchor: .installed, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
                 }
             } header: {
                 HStack(spacing: 6) {
@@ -191,18 +203,19 @@ struct LlamaPane: View {
                 let pinnedAvailable = availableModels.filter { !newSet.contains($0.model.name) && pinnedSet.contains($0.model.name) }
                 let otherAvailable = availableModels.filter { !newSet.contains($0.model.name) && !pinnedSet.contains($0.model.name) }
                 Section {
+                    downloadModeBar(for: .available)
                     let rowTransition: AnyTransition = reduceMotion ? .identity : .asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity)
                     ForEach(extraMatrixModels) { entry in
                         NewMatrixModelRow(entry: entry).transition(rowTransition)
                     }
                     ForEach(newlyAddedDownloads, id: \.model.name) { download in
-                        modelRow(download, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: pinnedSet.contains(download.model.name), isNew: true)
+                        modelRow(download, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: pinnedSet.contains(download.model.name), isNew: true)
                             .transition(rowTransition)
                     }
                     if (!extraMatrixModels.isEmpty || !newlyAddedDownloads.isEmpty) && (!pinnedAvailable.isEmpty || !otherAvailable.isEmpty) { Divider().opacity(0.45) }
-                    ForEach(pinnedAvailable, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
+                    ForEach(pinnedAvailable, id: \.model.name) { modelRow($0, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
                     if !pinnedAvailable.isEmpty && !otherAvailable.isEmpty { Divider().opacity(0.45) }
-                    ForEach(otherAvailable, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
+                    ForEach(otherAvailable, id: \.model.name) { modelRow($0, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
                 } header: {
                     let countBadge = Text("\(availableModels.count + extraMatrixModels.count)").font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule()).fixedSize()
@@ -283,7 +296,19 @@ struct LlamaPane: View {
             }
             if let rewriterDownload {
                 Section {
-                    ModelRow(download: rewriterDownload, chosen: false, best: false, selectable: false) {}
+                    downloadModeBar(for: .rewriter)
+                    ModelRow(
+                        download: rewriterDownload,
+                        chosen: false,
+                        best: false,
+                        selectable: false,
+                        onStartDownload: {
+                            guardDownload(label: rewriterDownload.model.label, anchor: .rewriter) { rewriterDownload.start() }
+                        },
+                        onStartRepair: {
+                            guardDownload(label: rewriterDownload.model.label, anchor: .rewriter) { rewriterDownload.repair() }
+                        }
+                    ) {}
                 } header: { Text("Prompt Rewriter") } footer: {
                     Text("Rewrites prompts on this Mac before Private Cloud, Anon Inference, Connected Apps and agents send them over Tor.")
                 }
@@ -313,6 +338,7 @@ struct LlamaPane: View {
         externalSelection: AppSettings.ExternalLocalSelection?, chosenBuiltIn: String?
     ) -> some View {
         Section {
+            downloadModeBar(for: .recommended)
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             let effMatrix = BreakUIStore.shared.isActive ? BreakUIStore.shared.matrixResolution : matrixResolution
             let effBadge = BreakUIStore.shared.hardwareBadgeOverride ?? hardware.summaryBadge(freeDiskBytes: freeDiskBytes)
@@ -388,8 +414,12 @@ struct LlamaPane: View {
                             } else if matching.isUnderWay {
                                 StatusPill(matching.stateWord.text, matching.stateWord.tone)
                             } else {
-                                Button(matching.hasTransfer ? matching.resumeTitle : "Install") { installRecommendation(matching) }
-                                    .controlSize(.small).fixedSize().buttonStyle(.cloakProminent).disabled(matching.blocked != nil)
+                                Button(matching.hasTransfer ? matching.resumeTitle : "Install") {
+                                    guardDownload(label: matching.model.label, anchor: .recommended) {
+                                        installRecommendation(matching)
+                                    }
+                                }
+                                .controlSize(.small).fixedSize().buttonStyle(.cloakProminent).disabled(matching.blocked != nil)
                             }
                         } else if let url = rec.repositoryURL {
                             Link(destination: url) { Label("Open on Hugging Face", systemImage: "arrow.up.right.square").labelStyle(.iconOnly) }.help("View \(rec.repo) on Hugging Face")
@@ -744,7 +774,36 @@ struct LlamaPane: View {
         return nil
     }
 
-    private func modelRow(_ download: ModelDownload, chosenBuiltIn: String?, externalSelection: AppSettings.ExternalLocalSelection?, best: String?, pinned: Bool, isNew: Bool) -> some View {
+    @ViewBuilder
+    private func downloadModeBar(for anchor: DownloadSectionAnchor) -> some View {
+        if let blocked = blockedDownload, blocked.anchor == anchor {
+            InlineDownloadModeBar(
+                settings: settings,
+                targetLabel: blocked.label,
+                onContinue: {
+                    let resume = blocked.resume
+                    blockedDownload = nil
+                    resume()
+                },
+                onDismiss: { blockedDownload = nil }
+            )
+        }
+    }
+
+    private func guardDownload(label: String, anchor: DownloadSectionAnchor, action: @escaping () -> Void) {
+        if DownloadModeBlockReason.evaluate(
+            profile: settings.securityProfile,
+            offlineSessionEnforced: settings.offlineSessionEnforced
+        ) != nil {
+            let show = { blockedDownload = BlockedDownload(anchor: anchor, label: label, resume: action) }
+            if reduceMotion { show() } else { withAnimation(Motion.settle, show) }
+            return
+        }
+        blockedDownload = nil
+        action()
+    }
+
+    private func modelRow(_ download: ModelDownload, anchor: DownloadSectionAnchor, chosenBuiltIn: String?, externalSelection: AppSettings.ExternalLocalSelection?, best: String?, pinned: Bool, isNew: Bool) -> some View {
         let selected = externalSelection == nil && download.model.name == chosenBuiltIn
         let selectModel = { self.selectModel(download.model.name) }
         return ModelRow(download: download, chosen: selected, best: download.model.name == best,
@@ -753,6 +812,10 @@ struct LlamaPane: View {
                         isNew: isNew, chatRequirement: chatRequirement(for: download, selected: selected), onOpenChat: {
             selectModel()
             AppDelegate.current?.openNewChat(mode: .llama)
+        }, onStartDownload: {
+            guardDownload(label: download.model.label, anchor: anchor) { download.start() }
+        }, onStartRepair: {
+            guardDownload(label: download.model.label, anchor: anchor) { download.repair() }
         }, choose: selectModel)
     }
     private func publisherState(for installed: [ModelDownload]) -> UpdateCheckState {
@@ -898,13 +961,37 @@ struct LlamaPane: View {
 
 private struct UnfilteredAdapterSection: View {
     @Bindable var settings: AppSettings; let adapter: Manifest.Model.Adapter; let download: ModelDownload
+    @State private var showModeBar = false
+
+    private func startAdapterDownload() {
+        guard settings.effectiveSecurityProfile.allowsDirectModelDownloads else {
+            showModeBar = true
+            return
+        }
+        showModeBar = false
+        download.start()
+    }
+
     var body: some View {
         let size = DownloadSection.text(download.total)
         let repoURL = adapter.repositoryURL ?? URL(string: "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF")!
         Section {
             Toggle("Unfiltered", isOn: Binding(get: { settings.unfilteredLocal }, set: { on in
-                settings.unfilteredLocal = on; if on, download.state != .installed, !download.isUnderWay { download.start() }
+                settings.unfilteredLocal = on
+                if on, download.state != .installed, !download.isUnderWay { startAdapterDownload() }
+                if !on { showModeBar = false }
             }))
+            if showModeBar && download.state != .installed && !download.isUnderWay {
+                InlineDownloadModeBar(
+                    settings: settings,
+                    targetLabel: download.model.label,
+                    onContinue: {
+                        showModeBar = false
+                        download.start()
+                    },
+                    onDismiss: { showModeBar = false }
+                )
+            }
             if settings.unfilteredLocal && download.state != .installed {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -914,7 +1001,7 @@ private struct UnfilteredAdapterSection: View {
                             Spacer(); Button("Pause") { download.pause() }.controlSize(.small)
                         } else {
                             Text(DownloadSection.note(download) ?? "Adapter download required (\(size)).").font(.callout).foregroundStyle(.secondary)
-                            Spacer(); Button(download.done > 0 ? "Continue" : "Download") { download.start() }.controlSize(.small).disabled(download.blocked != nil)
+                            Spacer(); Button(download.done > 0 ? "Continue" : "Download") { startAdapterDownload() }.controlSize(.small).disabled(download.blocked != nil)
                         }
                     }
                     DownloadSourceLink(url: adapter.file.url)

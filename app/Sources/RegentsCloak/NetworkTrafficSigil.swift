@@ -197,7 +197,7 @@ struct NetworkTrafficInspectorPopover: View {
             return snapshot.policyRaw == "localOnly"
                 ? "No external traffic observed from monitored Cloak processes during this interval (loopback excluded)."
                 : "Watching Cloak’s process tree — no external traffic observed right now."
-        case .authorizedProvisioning: return "Authorized model or offline-data download in progress (permitted under Local only)."
+        case .authorizedProvisioning: return "Authorized model or offline-data download in progress (All modes)."
         case .authorizedP2pTransfer: return "Authorized peer-to-peer model download in progress (verified-first, upload disabled; All modes)."
         case .authorizedModelSharing: return "Authorized public model sharing active under user grant and QoS budget (All modes)."
         case .torActive: return "External traffic is routed through Tor."
