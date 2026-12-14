@@ -10,6 +10,7 @@ struct FeedbackPane: View {
     @State private var capturedScreen: (image: NSImage, pngData: Data)?
     @State private var recentCrash: DiagnosticReport.CrashInfo?
     @State private var copiedAgentPrompt = false
+    @State private var confirmExternalURL: URL?
 
     private static let release = FeedbackBugReportSheet.release
     private static let email = FeedbackBugReportSheet.email
@@ -43,21 +44,22 @@ struct FeedbackPane: View {
                         Task { try? await Task.sleep(for: .seconds(1.5)); copiedAgentPrompt = false }
                     } label: { Label(copiedAgentPrompt ? "Copied" : "Agent copy", systemImage: copiedAgentPrompt ? "checkmark" : "doc.on.doc") }
                         .controlSize(.small).tip("Copy a ready-to-paste prompt for your AI agent to post feedback on Patchbay.")
-                    Button("Open Patchbay…") { NSWorkspace.shared.open(Self.patchbayURL) }.buttonStyle(.cloakProminent)
+                    Button("Open Patchbay…") { confirmExternalURL = Self.patchbayURL }.buttonStyle(.cloakProminent)
                 }
                 ActionRow(title: "Email", subtitle: Self.email) {
                     CopyButton("Copy Email", side: 26, text: Self.email)
                     Button("Email…") { NSWorkspace.shared.open(Self.emailURL) }
                 }
                 ActionRow(title: "X", subtitle: "x.com/regents_sh") {
-                    Button { NSWorkspace.shared.open(Self.xURL) } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("Open…") } }
+                    Button { confirmExternalURL = Self.xURL } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("Open…") } }
                 }
-                ActionRow(title: "GitHub", subtitle: "github.com/regents-ai/cloak") { Button("Open…") { NSWorkspace.shared.open(Self.githubURL) } }
+                ActionRow(title: "GitHub", subtitle: "github.com/regents-ai/cloak") { Button("Open…") { confirmExternalURL = Self.githubURL } }
             }
             Section { Text("Patchbay, X and GitHub are public. Leave out keys, recovery phrases, wallet addresses and chats.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
         .sheet(isPresented: $showingDiagnostics) { DiagnosticReportSheet(supervisor: supervisor, negotiatedCryptoSummary: near.negotiatedCryptoSummary) }
         .sheet(isPresented: $showingFeedbackSheet) { FeedbackBugReportSheet(initialScreenCapture: capturedScreen, onClose: { showingFeedbackSheet = false }) }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .task { recentCrash = await Task.detached(priority: .utility) { DiagnosticReport.latestCrash() }.value }
     }
 }

@@ -48,6 +48,7 @@ struct ModelRow: View {
     @State private var cancelling = false
     @State private var checkingFiles = false
     @State private var checkError: String?
+    @State private var confirmExternalURL: URL?
 
     private var needsRepair: Bool {
         if case .mismatch = download.verification { return true }
@@ -79,7 +80,7 @@ struct ModelRow: View {
                     SymbolButton(pinned ? "Unpin model" : "Pin favorite", symbol: pinned ? "pin.fill" : "pin", action: onTogglePin).overhanging()
                 }
                 if let repoURL = download.model.repositoryURL {
-                    SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") { NSWorkspace.shared.open(repoURL) }.overhanging()
+                    SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") { confirmExternalURL = repoURL }.overhanging()
                 }
             }
             if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
@@ -190,6 +191,7 @@ struct ModelRow: View {
             Button("Remove", role: .destructive) { download.remove() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("Its files are deleted from this Mac. You can download it again.") }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var subtitle: String? {
