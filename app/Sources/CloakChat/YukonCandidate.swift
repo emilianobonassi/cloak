@@ -25,15 +25,18 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
     public let manifest, folder: String
     public var reviewedAt: Date?
     public let preflightFindings: [YukonPreflightFinding]?
+    public let manifestVerified: Bool?
 
     public static let supportedManifest = "626ddcd8618c9b691a783655fd26c6a99abe8d63ea79d318229ad2627d7c900a"
+
+    public var isManifestVerified: Bool { manifestVerified ?? (manifest == Self.supportedManifest) }
 
     public var totalBytes: Int {
         files.reduce(0) { $0 + $1.bytes }
     }
 
     public func matches(arm: Bool) -> Bool {
-        folder == (arm ? "solution-arm" : "solution") && manifest == Self.supportedManifest
+        isManifestVerified && folder == (arm ? "solution-arm" : "solution") && manifest == Self.supportedManifest
             && !files.isEmpty && files.allSatisfy { $0.id.hasPrefix(folder + "/") }
     }
 
@@ -103,7 +106,32 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
         ) as YukonPreflightReply)?.findings
         return Self(
             date: .now, files: files.sorted { $0.id < $1.id },
-            manifest: hash, folder: folder, reviewedAt: nil, preflightFindings: findings
+            manifest: hash, folder: folder, reviewedAt: nil, preflightFindings: findings, manifestVerified: true
+        )
+    }
+
+    /// Hardened read-only unpinned pre-flight inspection over track-declared `editablePaths`
+    /// via `cloak-core::yukon::inspect_checkout`. Never verifies manifest or authorizes review/publication.
+    @concurrent public static func inspectUnpinned(_ root: URL, editablePaths: [String]) async throws -> Self {
+        struct InspectReq: Encodable, Sendable {
+            let rootDir: String
+            let editablePaths: [String]
+        }
+        struct InspectReply: Decodable, Sendable {
+            let scopeLabel: String
+            let manifestSha256: String?
+            let manifestVerified: Bool
+            let files: [Entry]
+            let preflightFindings: [YukonPreflightFinding]
+        }
+        let reply: InspectReply = try CloakFFI.invoke(
+            "yukon.inspect_checkout",
+            params: InspectReq(rootDir: root.path, editablePaths: editablePaths)
+        )
+        return Self(
+            date: .now, files: reply.files.sorted { $0.id < $1.id },
+            manifest: reply.manifestSha256 ?? "unpinned", folder: reply.scopeLabel,
+            reviewedAt: nil, preflightFindings: reply.preflightFindings, manifestVerified: reply.manifestVerified
         )
     }
 

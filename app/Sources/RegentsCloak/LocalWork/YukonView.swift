@@ -22,7 +22,7 @@ struct YukonView: View {
     private var policy: YukonStore.TransportPolicy {
         .init(
             visible: visible,
-            securityProfile: settings.securityProfile.rawValue,
+            securityProfile: settings.effectiveSecurityProfile.rawValue,
             offline: settings.offlineSessionEnforced,
             viaTor: settings.tokenTor,
             torProxy: supervisor.torProxyURL(enabled: settings.tokenTor)
@@ -310,6 +310,14 @@ struct YukonView: View {
                         openDraft("Plan one local labinius.fast \(arm ? "ARM" : "x86") experiment for benchmark \(track.id.uuidString).\nOnly \(arm ? "solution-arm/" : "solution/") is editable. Minimize median prover time over five trials.\n\(track.requirements)\nPropose one hypothesis, a baseline and a stop condition. Keep estimates separate from official results.\nThis is planning only. Do not run tools, change files or publish.")
                     }.disabled(!chatAvailable)
                     if !chatAvailable { YukonLine(text: "Open Local Chat first, then return to draft a brief.", secondary: true) }
+                } else if let paths = track.editablePaths, !paths.isEmpty {
+                    YukonLine(text: "Unpinned pre-flight inspection checks \(paths.joined(separator: ", ")) for upload byte budget, SHA-256 inventory, and Privacy Shield secrets. Source revision remains unverified and no code runs.")
+                    if store.canPreflightInspect {
+                        inspectButton(track, label: "Inspect checkout (unpinned pre-flight)…")
+                    }
+                    Button("Draft a Local Chat brief") {
+                        openDraft("Plan one local Yukon experiment for \(track.title) (\(track.id.uuidString)).\nEditable paths: \(paths.joined(separator: ", ")). Metric: \(track.measure).\nPropose one falsifiable hypothesis, a baseline, and a stop condition. Keep local estimates separate from official results.\nThis is planning only. Do not run tools, change files or publish.")
+                    }.disabled(!chatAvailable)
                 }
             }
             if let current = store.trackState.candidates.first {
@@ -318,9 +326,11 @@ struct YukonView: View {
                     if let reviewed = current.reviewedAt {
                         YukonLine(text: "Past inventory review · \(reviewed.formatted(date: .abbreviated, time: .standard)). Inspect again to check for later edits.")
                         Button("Withdraw review") { store.withdrawReview() }.disabled(store.isBusy || store.pickingFolder)
-                    } else if store.canInspect {
+                    } else if current.isManifestVerified && store.canInspect {
                         YukonLine(text: "Review the file list, then choose the checkout again. Only matching files can be marked reviewed.")
                         inspectButton(track, reviewing: current)
+                    } else if !current.isManifestVerified {
+                        YukonLine(text: "Unpinned pre-flight inventory only. Source manifest is unverified; formal review requires a pinned track.")
                     } else {
                         YukonLine(text: "Historical inventory only. Review unavailable for this catalog entry.")
                     }
@@ -497,8 +507,8 @@ struct YukonView: View {
         YukonLine(text: "Official score · \(receipt.score ?? "Unavailable") · Promotion · \(receipt.promotionStatus ?? "Unreported")", digits: true)
     }
 
-    private func inspectButton(_ track: YukonTrack, reviewing: YukonCandidate? = nil) -> some View {
-        Button(reviewing == nil ? "Inspect checkout…" : "Recheck and mark reviewed…") {
+    private func inspectButton(_ track: YukonTrack, reviewing: YukonCandidate? = nil, label: String? = nil) -> some View {
+        Button(label ?? (reviewing == nil ? "Inspect checkout…" : "Recheck and mark reviewed…")) {
             guard !store.pickingFolder, !store.isBusy else { return }
             store.pickingFolder = true
             Task { @MainActor in
@@ -561,7 +571,7 @@ private struct YukonInventory: View {
                 }
             }
             DisclosureGroup("File list and SHA-256") {
-                YukonLine(text: "benchmark.json · \(current.manifest)", mono: true)
+                YukonLine(text: current.isManifestVerified ? "benchmark.json · \(current.manifest)" : "Manifest · Unpinned (local editablePaths pre-flight only)", mono: true)
                 TextField("Filter by path", text: $filter).onChange(of: filter) { _, _ in fileLimit = 50 }
                 let matches = current.files.filter { filter.isEmpty || $0.id.localizedCaseInsensitiveContains(filter) }
                 if matches.isEmpty { YukonLine(text: "No matching files. Clear the path filter.") }

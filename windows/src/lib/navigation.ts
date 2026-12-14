@@ -3,7 +3,7 @@ import type { SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
-export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai";
+export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon";
 export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab = "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes" | "orbio" | "opengradient" | "zkapi";

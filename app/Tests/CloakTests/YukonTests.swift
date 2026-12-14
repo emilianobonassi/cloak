@@ -573,4 +573,58 @@ struct YukonTests {
         #expect(diff.removed == 1)
         #expect(diff.byteDelta == -100)
     }
+
+    @MainActor
+    @Test("Next-release polish: experiment notes persistence, Track Brief export, and unpinned manifestVerified decoding")
+    func experimentNotesTrackBriefAndUnpinnedManifestSafety() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-next-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let mlxTrack: YukonTrack = try Self.decode([
+            "id": "070c4841-7475-4a61-8971-de8bbecc0d20",
+            "name": "eigenlabs/mlxfast-inkling2-mini",
+            "status": "open",
+            "title": "MLX.fast · Inkling 2 Mini",
+            "requirements": "Apple silicon",
+            "measure": "Lower wins",
+            "evalKey": "1:scalar:-",
+            "pilot": "inkling",
+            "editablePaths": ["Sources/ContinuousBatchingV2.swift"],
+            "crypto": false,
+            "linuxRequired": false,
+            "canInspect": false,
+            "summaryLines": [],
+            "ruleLines": [],
+        ])
+        let store = YukonStore(
+            directory: tmp,
+            invokeRead: { _, _ in
+                YukonFFIReply(kind: "catalog", tracks: [mlxTrack], fetchedAt: Date.now.ISO8601Format())
+            },
+            invokePreflight: { notes, _ in YukonPreflightReply(scrubbedNotes: notes, scrubbedCount: 0) }
+        )
+        store.connect(Self.onlinePolicy)
+        await store.waitForIdle()
+        store.select(mlxTrack)
+        #expect(!store.canInspect)
+        #expect(store.canPreflightInspect)
+
+        let exp = try #require(store.addExperiment(lens: .systems, hypothesis: "Fuse KV stride copy"))
+        store.updateExperimentNotes(String(repeating: "x", count: 700), for: exp.id)
+        #expect(store.trackState.experiments.first?.notes.count == 600)
+
+        let brief = try #require(await store.buildScrubbedExport(kind: .trackBrief, track: mlxTrack, experiment: store.trackState.experiments.first))
+        #expect(brief.text.contains("## Yukon Track research brief"))
+        #expect(brief.text.contains("Actual solver model: Unknown"))
+
+        // Unpinned candidates explicitly fail matches(arm:) so they can never impersonate a pinned labinius review.
+        let unpinned: YukonCandidate = try Self.decode([
+            "date": 300.0,
+            "files": [["id": "Sources/ContinuousBatchingV2.swift", "digest": "abc", "bytes": 42, "binary": false]],
+            "manifest": "unpinned",
+            "folder": "Sources/ContinuousBatchingV2.swift",
+            "manifestVerified": false,
+        ])
+        #expect(!unpinned.isManifestVerified)
+        #expect(!unpinned.matches(arm: true))
+    }
 }

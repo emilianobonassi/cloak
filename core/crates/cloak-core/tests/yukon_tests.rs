@@ -1,11 +1,13 @@
 use axum::{Router, http::{HeaderMap, StatusCode}, routing::get};
 use cloak_core::{
-    SecurityProfile,
+    DomainMcpCallContext, SecurityProfile, all_domain_mcp_tool_definitions,
+    dispatch_domain_mcp_tool_sync, domain_mcp_registry,
     yukon::{
-        LABINIUS_ARM_ID, LABINIUS_X86_ID, PREFLIGHT_MAX_BYTES, YukonPreflightFile,
-        YukonPreflightRequest, YukonReceipt, YukonReply, YukonRequest,
-        cancel_request, decode_catalog_bytes, decode_history_bytes,
+        LABINIUS_ARM_ID, LABINIUS_X86_ID, PREFLIGHT_MAX_BYTES, YukonCheckoutInspectRequest,
+        YukonPreflightFile, YukonPreflightRequest, YukonReceipt, YukonReply, YukonRequest,
+        cancel_request, decode_catalog_bytes, decode_history_bytes, inspect_checkout,
         parse_retry_after_seconds, preflight_scan, rank_leaderboard, run_with_base,
+        valid_external_url,
     },
 };
 use serde_json::json;
@@ -372,4 +374,236 @@ async fn tor_socks_proxy_validation_rejects_non_loopback_and_traversal() {
         .await;
         assert_eq!(res.unwrap_err().code(), "yukon_needs_tor", "expected rejection for {bad_proxy}");
     }
+}
+
+#[test]
+fn valid_external_url_enforces_strict_https_allowlist() {
+    assert!(valid_external_url("https://www.yukon.org/labinius"));
+    assert!(valid_external_url("https://yukon.org/leaderboard"));
+    assert!(valid_external_url("https://regents.sh/keyfleet/skills/yukon/SKILL.md"));
+    assert!(valid_external_url("https://github.com/Layr-Labs/labinius-fast-challenge"));
+
+    for bad in [
+        "",
+        "http://www.yukon.org/labinius",
+        "https://evil.example/labinius",
+        "https://user:pass@www.yukon.org/labinius",
+        "https://www.yukon.org:8443/labinius",
+        "https://www.yukon.org/labinius?x=1",
+        "https://www.yukon.org/labinius#frag",
+        "https://github.com/only-owner",
+        "https://regents.sh/other/path",
+        "https://www.yukon.org/labinius\n",
+    ] {
+        assert!(!valid_external_url(bad), "expected rejection for {bad:?}");
+    }
+}
+
+#[test]
+fn inspect_checkout_supports_unpinned_editable_paths_blocks_traversal_env_symlinks_and_detects_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let fake_gh = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    std::fs::write(root.join("src/kernel.rs"), format!("// line 1\nconst K: &str = \"{fake_gh}\";\n")).unwrap();
+    std::fs::write(root.join("benchmark.json"), "{}").unwrap();
+
+    // Unpinned editablePaths pre-flight succeeds, deduplicates repeated entries, marks manifest_verified=false, and flags secrets without echoing raw values.
+    let reply = inspect_checkout(YukonCheckoutInspectRequest {
+        root_dir: root.to_path_buf(),
+        arm: None,
+        editable_paths: vec!["src".into(), "src/kernel.rs".into()],
+    })
+    .unwrap();
+    assert!(!reply.manifest_verified);
+    assert_eq!(reply.files.len(), 1);
+    assert_eq!(reply.files[0].id, "src/kernel.rs");
+    assert_eq!(reply.preflight_findings.len(), 1);
+    assert_eq!(reply.preflight_findings[0].line, 2);
+    assert!(!serde_json::to_string(&reply).unwrap().contains(&fake_gh));
+
+    // Pinned labinius mode rejects unpinned benchmark.json.
+    let bad_manifest = inspect_checkout(YukonCheckoutInspectRequest {
+        root_dir: root.to_path_buf(),
+        arm: Some(true),
+        editable_paths: vec![],
+    });
+    assert_eq!(bad_manifest.unwrap_err().code(), "yukon_manifest_mismatch");
+
+    // Traversal and .env / .git scopes fail closed.
+    for bad_scope in ["../outside", "/etc/passwd", ".env", ".env.local", ".git/config"] {
+        let err = inspect_checkout(YukonCheckoutInspectRequest {
+            root_dir: root.to_path_buf(),
+            arm: None,
+            editable_paths: vec![bad_scope.into()],
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "yukon_invalid_scope", "expected rejection for {bad_scope}");
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("benchmark.json"), root.join("src/link.rs")).unwrap();
+        let sym_err = inspect_checkout(YukonCheckoutInspectRequest {
+            root_dir: root.to_path_buf(),
+            arm: None,
+            editable_paths: vec!["src".into()],
+        })
+        .unwrap_err();
+        assert_eq!(sym_err.code(), "yukon_inspect_failed");
+    }
+}
+
+#[test]
+fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_roundtrip() {
+    assert!(domain_mcp_registry().iter().any(|d| d.domain_id == "yukon" && !d.remote_safe));
+    let defs = all_domain_mcp_tool_definitions();
+    for tool in [
+        "cloak_yukon_describe",
+        "cloak_yukon_preflight_scan",
+        "cloak_yukon_inspect_checkout",
+        "cloak_yukon_ledger",
+    ] {
+        assert!(defs.iter().any(|d| d["name"] == tool), "missing MCP tool {tool}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    // Remote MCP call MUST be denied fail-closed.
+    let remote_ctx = DomainMcpCallContext {
+        caller_label: Some("remote-agent".into()),
+        is_remote: true,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: false,
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_corpus: vec![],
+    };
+    let remote_err = dispatch_domain_mcp_tool_sync(&data, &home, "cloak_yukon_describe", &json!({}), &remote_ctx).unwrap_err();
+    assert_eq!(remote_err.1, "remote_mcp_tool_forbidden");
+
+    let local_ctx = DomainMcpCallContext {
+        caller_label: Some("Claude Code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: false,
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_corpus: vec![],
+    };
+    let desc = dispatch_domain_mcp_tool_sync(&data, &home, "cloak_yukon_describe", &json!({}), &local_ctx).unwrap();
+    assert_eq!(desc["domain"], "yukon");
+    assert_eq!(desc["egress"]["allowed"], false);
+    assert_eq!(desc["disclosures"]["traceCapture"], "Unknown");
+    assert_eq!(desc["disclosures"]["actualSolverModel"], "Unknown");
+
+    // Secret in hypothesis is rejected by disclosure guard.
+    let fake_gh = format!("ghp_{}", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2");
+    let secret_err = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "add_hypothesis", "trackId": LABINIUS_ARM_ID, "hypothesis": format!("Use token {fake_gh}") }),
+        &local_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(secret_err.1, "disclosure_guard_blocked");
+
+    // Ledger add -> record 3 trials -> set_status -> list round-trip.
+    let added = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "add_hypothesis", "trackId": LABINIUS_ARM_ID, "lens": "systems", "hypothesis": "Eliminate KV copy in hot loop", "targetFile": "solution-arm/lib.rs" }),
+        &local_ctx,
+    )
+    .unwrap();
+    let entry_id = added["entry"]["id"].as_str().unwrap().to_owned();
+    for ms in [230.0, 210.0, 220.0] {
+        let rec = dispatch_domain_mcp_tool_sync(
+            &data,
+            &home,
+            "cloak_yukon_ledger",
+            &json!({ "action": "record_trial", "entryId": entry_id, "trialMs": ms }),
+            &local_ctx,
+        )
+        .unwrap();
+        if ms == 220.0 {
+            assert_eq!(rec["medianMs"], 220.0);
+        }
+    }
+    let updated = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "set_status", "entryId": entry_id, "status": "win", "notes": "Verified local 5-trial delta" }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(updated["entry"]["status"], "win");
+
+    let listed = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "list", "trackId": LABINIUS_ARM_ID, "status": "win" }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["entries"][0]["medianMs"], 220.0);
+    assert_eq!(listed["entries"][0]["recordedBy"], "Claude Code");
+
+    // MCP checkout inspection MUST confine rootDir inside a user workspace below home_dir,
+    // blocking Cloak data_dir, ~/.ssh, Keychains, home root itself, and system paths.
+    let ssh_dir = home.join(".ssh");
+    let keychain_dir = home.join("Library/Keychains");
+    let nested_data = home.join("Library/Application Support/RegentsCloak");
+    let in_home_data = home.join("cloak-data");
+    let workspace = home.join("projects/mlx-fast");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&keychain_dir).unwrap();
+    std::fs::create_dir_all(&nested_data).unwrap();
+    std::fs::create_dir_all(&in_home_data).unwrap();
+    std::fs::create_dir_all(workspace.join("Sources")).unwrap();
+    std::fs::write(ssh_dir.join("id_ed25519"), "fake").unwrap();
+    std::fs::write(data.join("vault.json"), "{}").unwrap();
+    std::fs::write(in_home_data.join("vault.json"), "{}").unwrap();
+    std::fs::write(workspace.join("Sources/kernel.swift"), "// ok\n").unwrap();
+
+    for (label, cur_data, bad_root, eps) in [
+        ("data_dir_outside_home", data.as_path(), data.as_path(), vec!["vault.json"]),
+        ("data_dir_inside_home", in_home_data.as_path(), in_home_data.as_path(), vec!["vault.json"]),
+        ("ssh_dir", data.as_path(), ssh_dir.as_path(), vec!["id_ed25519"]),
+        ("keychain_dir", data.as_path(), keychain_dir.as_path(), vec!["login.keychain-db"]),
+        ("app_support", data.as_path(), nested_data.as_path(), vec!["vault.json"]),
+        ("home_root", data.as_path(), home.as_path(), vec!["projects"]),
+        ("outside_home", data.as_path(), tmp.path(), vec!["data"]),
+    ] {
+        let err = dispatch_domain_mcp_tool_sync(
+            cur_data,
+            &home,
+            "cloak_yukon_inspect_checkout",
+            &json!({ "rootDir": bad_root, "editablePaths": eps }),
+            &local_ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, "yukon_path_forbidden", "expected confinement block for {label}");
+    }
+
+    // Legitimate workspace subdirectory inside home_dir succeeds.
+    let ok = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_inspect_checkout",
+        &json!({ "rootDir": workspace, "editablePaths": ["Sources"] }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(ok["manifestVerified"], false);
+    assert_eq!(ok["files"][0]["id"], "Sources/kernel.swift");
 }

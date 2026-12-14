@@ -187,6 +187,9 @@ public final class YukonStore {
     public var unsavedReceipt: YukonReceipt? { cache.selected.flatMap { pendingReceipts[$0.id]?.receipt } }
     public var isBusy: Bool { activeOp != .idle }
     public var canInspect: Bool { cache.selected?.canInspect == true && selectedInCatalog }
+    public var canPreflightInspect: Bool {
+        canInspect || (selectedInCatalog && (cache.selected?.editablePaths?.isEmpty == false))
+    }
 
     public var bestLocalMedianMs: Double? {
         let medians = trackState.experiments.compactMap(\.medianMs)
@@ -327,7 +330,7 @@ public final class YukonStore {
         if !stoppedOp { notice = nil }
         if changingTrack {
             resultQuery = ""
-            if let existing = cache.byTrack[track.id], !existing.candidates.allSatisfy({ $0.matches(arm: track.isArmPilot) }) {
+            if track.labinius, let existing = cache.byTrack[track.id], !existing.candidates.allSatisfy({ $0.matches(arm: track.isArmPilot) }) {
                 cache.byTrack[track.id]?.candidates = []
                 notice = "Saved inspection doesn’t match this track. Inspect the checkout again."
             }
@@ -423,6 +426,13 @@ public final class YukonStore {
         persistCache()
     }
 
+    public func updateExperimentNotes(_ notes: String, for experimentID: UUID) {
+        guard let trackID = cache.selected?.id,
+              let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
+        cache.byTrack[trackID]?.experiments[idx].notes = String(notes.prefix(600))
+        persistCache()
+    }
+
     public func deleteExperiment(_ experimentID: UUID) {
         guard let trackID = cache.selected?.id else { return }
         cache.byTrack[trackID]?.experiments.removeAll { $0.id == experimentID }
@@ -514,15 +524,21 @@ public final class YukonStore {
     }
 
     public func inspect(_ root: URL, for track: YukonTrack, reviewing: YukonCandidate? = nil) {
-        guard activeOp == .idle, track.id == cache.selected?.id, canInspect else { return }
+        let pinnedMode = canInspect
+        let unpinnedPaths = track.editablePaths ?? []
+        guard activeOp == .idle, track.id == cache.selected?.id, pinnedMode || (reviewing == nil && !unpinnedPaths.isEmpty && selectedInCatalog) else { return }
         if let reviewing, reviewing != trackState.candidates.first { return }
         startOp(.inspect(reviewing != nil)) { token in
             do {
-                var cand = try await YukonCandidate.inspect(root, arm: track.isArmPilot)
+                var cand = if pinnedMode {
+                    try await YukonCandidate.inspect(root, arm: track.isArmPilot)
+                } else {
+                    try await YukonCandidate.inspectUnpinned(root, editablePaths: unpinnedPaths)
+                }
                 guard self.isCurrent(token), self.cache.selected?.id == track.id else { return }
                 var list = self.cache.byTrack[track.id]?.candidates ?? []
                 if let prev = list.first, prev.files == cand.files {
-                    cand.reviewedAt = reviewing == nil ? prev.reviewedAt : cand.date
+                    cand.reviewedAt = (pinnedMode && reviewing != nil) ? cand.date : prev.reviewedAt
                     list[0] = cand
                 } else {
                     if reviewing != nil || list.first?.reviewedAt != nil {
@@ -534,7 +550,9 @@ public final class YukonStore {
                 self.persistCache()
             } catch {
                 guard self.isCurrent(token) else { return }
-                self.notice = "Inspection failed. Choose the supported benchmark.json and solution folder. Links, environment files, nested Git metadata and folders over 16 MiB or 4,096 entries aren’t supported. Previous inspections remain historical."
+                self.notice = pinnedMode
+                    ? "Inspection failed. Choose the supported benchmark.json and solution folder. Links, environment files, nested Git metadata and folders over 16 MiB or 4,096 entries aren’t supported. Previous inspections remain historical."
+                    : "Pre-flight inspection failed. Choose the repository folder containing the track’s editable paths. Symlinks, hard links, .env files, .git metadata, and scopes over 16 MiB or 4,096 entries are blocked."
             }
         }
     }

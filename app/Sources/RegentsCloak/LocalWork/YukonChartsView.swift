@@ -86,6 +86,9 @@ struct YukonFrontierChartView: View {
                         legendDot(.orange, String(format: "Local dev p50 · %.2f%@ (unverified)", local, unitSuffix))
                     }
                 }
+                YukonChartKeyboardControls(count: pts.count, hoveredIndex: $hoveredIndex) { idx in
+                    if pts.indices.contains(idx) { onSelectReceipt(pts[idx].id) }
+                }
             }
         }
     }
@@ -141,6 +144,9 @@ struct YukonParetoChartView: View {
                         let c = coords[idx], r: CGFloat = hoveredIndex == idx ? 5.5 : (pt.onFrontier ? 4.2 : 2.8)
                         ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(pt.promoted ? .green : (pt.onFrontier ? .accentColor : .secondary.opacity(0.4))))
                     }
+                }
+                YukonChartKeyboardControls(count: pts.count, hoveredIndex: $hoveredIndex) { idx in
+                    if pts.indices.contains(idx) { onSelectReceipt(pts[idx].id) }
                 }
             }
         }
@@ -261,5 +267,30 @@ private func legendDot(_ color: Color, _ label: String) -> some View {
     HStack(spacing: 5) {
         Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
         Text(verbatim: label).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+    }
+}
+
+private struct YukonChartKeyboardControls: View {
+    let count: Int
+    @Binding var hoveredIndex: Int?
+    let onOpen: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Spacer(minLength: 4)
+            Button { step(-1) } label: { Image(systemName: "chevron.left") }
+                .controlSize(.small).accessibilityLabel("Previous plotted submission")
+            Button { step(1) } label: { Image(systemName: "chevron.right") }
+                .controlSize(.small).accessibilityLabel("Next plotted submission")
+            if let idx = hoveredIndex, idx >= 0, idx < count {
+                Button("Inspect receipt") { onOpen(idx) }.controlSize(.small)
+            }
+        }
+    }
+
+    private func step(_ delta: Int) {
+        guard count > 0 else { return }
+        let cur = hoveredIndex ?? (delta > 0 ? -1 : count)
+        hoveredIndex = (cur + delta + count) % count
     }
 }
