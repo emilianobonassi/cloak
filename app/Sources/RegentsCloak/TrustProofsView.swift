@@ -25,6 +25,7 @@ struct TrustProofsSheet: View {
     @State private var showFormalSpecs = false; @State private var showVerifyCommands = false; @State private var showBundledPins = false
     @State private var fileBusy = false
     @State private var regentsAccountStatus: RegentsAccountStatus?
+    @State private var confirmExternalURL: URL?
 
     private var allReceipts: [SentCloudReceipt] {
         var seen = Set<UUID>()
@@ -47,7 +48,7 @@ struct TrustProofsSheet: View {
             symbol: "checkmark.shield.fill", symbolTint: .green, width: 620, height: 660,
             onDismissRequest: onClose
         ) {
-            StatusPill(settings.securityProfile.title, settings.securityProfile == .localOnly ? .ready : .working)
+            StatusPill(settings.offlineSessionEnforced ? "Offline Session" : settings.securityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .working)
         } content: {
             Form {
                 teeSection
@@ -70,8 +71,9 @@ struct TrustProofsSheet: View {
                 await refreshNotifications(); reloadRegentsAccountStatus()
             }
         }
-        .onChange(of: settings.securityProfile) { _, _ in reloadRegentsAccountStatus() }
+        .onChange(of: settings.effectiveSecurityProfile) { _, _ in reloadRegentsAccountStatus() }
         .sheet(item: $inspectedReceipt) { receipt in SentCloudReceiptSheet(receipt: receipt) { inspectedReceipt = nil } }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private func refreshVerificationAndAlerts() async {
@@ -83,7 +85,7 @@ struct TrustProofsSheet: View {
         reloadRegentsAccountStatus(); await refreshNotifications()
     }
 
-    private func reloadRegentsAccountStatus() { regentsAccountStatus = try? RegentsAccountClient().status(in: settings.securityProfile) }
+    private func reloadRegentsAccountStatus() { regentsAccountStatus = try? RegentsAccountClient().status(in: settings.effectiveSecurityProfile) }
     private func refreshNotifications() async {
         notifPermission = await ExpiryNotificationPermission.check()
         pendingExpiryAlerts = await ExpiryNotificationPermission.pendingReminderCount(for: activeExpiry)
@@ -93,15 +95,20 @@ struct TrustProofsSheet: View {
 
     private var teeSection: some View {
         Section("Secure Hardware") {
-            if !settings.securityProfile.allowsNear {
-                Label("\(settings.securityProfile.title) turns off NEAR AI, so Cloak makes no hardware checks.", systemImage: "lock.laptopcomputer")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !settings.effectiveSecurityProfile.allowsNear {
+                Label(
+                    settings.offlineSessionEnforced
+                        ? "Offline Session is on, so Cloak makes no NEAR AI hardware checks."
+                        : "\(settings.securityProfile.title) turns off NEAR AI, so Cloak makes no hardware checks.",
+                    systemImage: settings.offlineSessionEnforced ? "wifi.slash" : "lock.laptopcomputer"
+                ).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 let statusBlock = Group {
                     if let proof = near.proof {
+                        let stale = near.isProofStale()
                         VStack(alignment: .leading, spacing: 3) {
-                            StatusPill("Verified", .ready).fixedSize()
-                            Text("\(near.selectedModel.name) · \(proof.modelServers.formatted()) server\(proof.modelServers == 1 ? "" : "s"), \(proof.gpus.formatted()) GPU\(proof.gpus == 1 ? "" : "s") · checked \(proof.passedAt.formatted(.relative(presentation: .named)))")
+                            StatusPill(stale ? "Stale" : "Verified", stale ? .attention : .ready).fixedSize()
+                            Text("\(near.selectedModel.name) · \(proof.modelServers.formatted()) server\(proof.modelServers == 1 ? "" : "s"), \(proof.gpus.formatted()) GPU\(proof.gpus == 1 ? "" : "s") · checked \(proof.passedAt.formatted(.relative(presentation: .named)))\(stale ? " (rechecks before next send)" : "")")
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     } else if near.checking != nil { StatusPill("Checking", .working).fixedSize() }
@@ -125,7 +132,7 @@ struct TrustProofsSheet: View {
                         if supervisor.phase.state == .preparing {
                             HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Starting…").font(.caption).foregroundStyle(.secondary) }.fixedSize()
                         } else {
-                            Button("Start Tor") { _ = supervisor.send(.start) }.controlSize(.small).fixedSize().disabled(settings.securityProfile == .localOnly)
+                            Button("Start Tor") { _ = supervisor.send(.start) }.controlSize(.small).fixedSize().disabled(settings.effectiveSecurityProfile == .localOnly)
                         }
                     } else {
                         Button(near.checking != nil ? "Checking…" : "Check Now") { Task { await near.check(fresh: true) } }
@@ -210,8 +217,8 @@ struct TrustProofsSheet: View {
 
                 LabeledContent("Compare") {
                     TMFlowLayout(spacing: 8) {
-                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
-                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                        Button { confirmExternalURL = ReleaseVerification.githubReleasesURL } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                        Button { confirmExternalURL = ReleaseVerification.websiteInstallURL } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
                     }
                 }
 
@@ -438,7 +445,7 @@ struct TrustProofsSheet: View {
         panel.nameFieldStringValue = "cloak-trust-receipts-\(ISO8601DateFormatter().string(from: .now).replacingOccurrences(of: ":", with: "-")).json"
         guard await panel.presentAsync() == .OK, let destination = panel.url else { return }
         let posture = CloudReceiptBundle.BuildPosture(
-            release: supervisor.status.release, securityProfile: settings.securityProfile.title,
+            release: supervisor.status.release, securityProfile: settings.offlineSessionEnforced ? "Offline Session" : settings.securityProfile.title,
             binarySHA256: verification?.binarySHA256, appleCDHash: verification?.cdHash,
             appleTeamID: verification?.teamID, pqKeyFingerprint: verification?.pqPublicKeyFingerprint)
         let tee = near.proof.map {

@@ -115,6 +115,11 @@ final class NearMode: NearKeyedMode {
     var allowedModelIDs: Set<String> { Set(NearModel.defaultCatalog.map(\.id)).union(models.map(\.id)).union([selectedModelID]) }
     var proof: NearProof? { proofsByModel[selectedModelID] }
     func proof(for modelID: String) -> NearProof? { proofsByModel[modelID] }
+    func isProofStale(for modelID: String? = nil, now: Date = .now) -> Bool {
+        guard let p = proofsByModel[modelID ?? selectedModelID] else { return false }
+        let limit: TimeInterval = settings.proofFreshness == .everyMessage ? 300 : TimeInterval(settings.proofFreshness.rawValue)
+        return now.timeIntervalSince(p.passedAt) >= limit
+    }
 
     var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsNear, useTor: settings.nearTor) }
 
@@ -133,7 +138,10 @@ final class NearMode: NearKeyedMode {
         } catch {
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
             modeLogger.error("NEAR model catalog refresh stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
-            modelsError = "Couldn't refresh live NEAR catalog; showing verified default models."
+            rotateTorIfNeeded(after: error, useTor: settings.nearTor)
+            modelsError = settings.nearTor && [.fetch, .connect, .send, .status].contains(error.kind)
+                ? "Couldn't reach NEAR over Tor; showing verified default models. Try again for a fresh circuit."
+                : "Couldn't refresh live NEAR catalog; showing verified default models."
         }
     }
 
@@ -154,10 +162,10 @@ final class NearMode: NearKeyedMode {
         defer { if checks > 0 { checks -= 1 }; if checks == 0 { checking = nil } }
         do throws(NearStop) {
             let verified = try await near.check(model: target, route: route, proofAge: proofAge)
-            guard gen == checkGeneration, !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route == route, !Task.isCancelled else { return }
             proofsByModel[target] = verified; recordCryptoSession(from: verified, route: route); checkStop = nil
         } catch {
-            guard gen == checkGeneration, !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route == route, !Task.isCancelled else { return }
             modeLogger.error("a NEAR check stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
             rotateTorIfNeeded(after: error, useTor: settings.nearTor)
             proofsByModel.removeValue(forKey: target); checkStop = error
@@ -181,8 +189,8 @@ final class NearMode: NearKeyedMode {
                 rotateTorIfNeeded(after: error, useTor: settings.nearTor)
                 switch error.kind {
                 case .fetch, .refused, .pin, .helper, .ended: proofsByModel.removeValue(forKey: target); checkStop = error
-                case .key: keyVerification = .rejected
-                case .reply, .receipt, .line, .request, .connect, .send, .status: break
+                case .status where [401, 403].contains(error.code): keyVerification = .rejected
+                case .key, .reply, .receipt, .line, .request, .connect, .send, .status: break
                 }
             }
             throw error

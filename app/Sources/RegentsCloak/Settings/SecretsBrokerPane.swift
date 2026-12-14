@@ -19,17 +19,15 @@ struct SecretsBrokerPane: View {
     @State private var copiedSnippet = false
     @State private var showSockets = false
     @State private var hostLabelDraft = ""
+    @State private var confirmExternalURL: URL?
     @FocusState private var hostLabelFocused: Bool
 
-    private var remoteAllowed: Bool {
-        settings.effectiveSecurityProfile.allowsCloudIntegrations
-    }
+    private var remoteAllowed: Bool { settings.effectiveSecurityProfile.allowsCloudIntegrations }
 
     private var remoteBlockedReason: String {
-        if settings.offlineSessionEnforced {
-            return "Disabled while Offline Session is enabled."
-        }
-        return "Requires \(SecurityProfile.privateCloud.title) in Settings → General."
+        settings.offlineSessionEnforced
+            ? "Disabled while Offline Session is enabled."
+            : "Requires \(SecurityProfile.privateCloud.title) in Settings → General."
     }
 
     var body: some View {
@@ -55,6 +53,7 @@ struct SecretsBrokerPane: View {
         .onChange(of: hostLabelFocused) { _, focused in
             if !focused { commitHostLabel() }
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var statusSection: some View {
@@ -125,7 +124,7 @@ struct SecretsBrokerPane: View {
         } footer: {
             HStack(spacing: 4) {
                 Text("Built on the design and wire protocol of")
-                Link("nearai/op-broker", destination: URL(string: "https://github.com/nearai/op-broker")!)
+                Button("nearai/op-broker ↗") { confirmExternalURL = URL(string: "https://github.com/nearai/op-broker") }.buttonStyle(.link)
                 Text("(MIT License).")
             }
         }
@@ -331,10 +330,14 @@ struct SecretsBrokerPane: View {
                 TextField("Host or IP", text: $hostAddress, prompt: Text("Host or IP")).labelsHidden().textFieldStyle(.roundedBorder)
                 TextField("Port", text: $hostPort, prompt: Text("22")).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 56)
                 Toggle("Replace", isOn: $hostReplace).toggleStyle(.checkbox).controlSize(.small)
+                let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                let scanRemoteBlocked = !remoteAllowed && !trimmedAddr.isEmpty && !["127.0.0.1", "localhost", "::1"].contains(trimmedAddr.lowercased())
                 Button("Scan & Pin") {
-                    service.addKnownHost(alias: hostAlias, address: hostAddress, port: hostPort, replace: hostReplace)
-                    hostAlias = ""; hostAddress = ""; hostPort = ""
-                }.controlSize(.small).disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || hostAddress.trimmingCharacters(in: .whitespaces).isEmpty || service.busyMessage != nil)
+                    service.addKnownHost(alias: hostAlias, address: hostAddress, port: hostPort, replace: hostReplace) {
+                        hostAlias = ""; hostAddress = ""; hostPort = ""
+                    }
+                }.controlSize(.small).disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || trimmedAddr.isEmpty || service.busyMessage != nil || scanRemoteBlocked)
+                    .tip(scanRemoteBlocked ? remoteBlockedReason : "Scans and pins the host's ED25519 SSH key.")
             }
         } header: { Text("Pinned SSH Hosts (`known_hosts`)") } footer: {
             Text("Timed SSH approvals bind cryptographically to these host keys via OpenSSH 8.9+ `publickey-hostbound-v00@openssh.com`.")

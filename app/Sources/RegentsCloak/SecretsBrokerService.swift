@@ -42,15 +42,12 @@ final class SecretsBrokerService {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshGeneration: UInt64 = 0
 
-    private var remoteAllowed: Bool {
-        AppSettings.standard.securityProfile.allowsCloudIntegrations && !AppSettings.standard.offlineSessionEnforced
-    }
+    private var remoteAllowed: Bool { AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations }
 
     private func remoteRefusalMessage(for action: String) -> String {
-        if AppSettings.standard.offlineSessionEnforced {
-            return "\(action) is disabled while Offline Session is enabled."
-        }
-        return "\(action) requires \(SecurityProfile.privateCloud.title) in Settings → General."
+        AppSettings.standard.offlineSessionEnforced
+            ? "\(action) is disabled while Offline Session is enabled."
+            : "\(action) requires \(SecurityProfile.privateCloud.title) in Settings → General."
     }
 
     private init() {
@@ -93,18 +90,10 @@ final class SecretsBrokerService {
         refreshTask = Task { [weak self] in
             let snap = await Task.detached(priority: .userInitiated) {
                 let fm = FileManager.default
-                let running = broker.isRunning
                 let policy = fm.fileExists(atPath: broker.policyURL.path)
                     ? broker.loadPolicy()
                     : .starter(hostLabel: fallbackHostLabel)
-                let knownHosts = broker.listKnownHosts()
-                let approvals = broker.activeTimedApprovals()
-                let audit = broker.recentAuditEntries(limit: 16)
-                let opPath = SecretsBroker.resolveOpPath(configured: policy.opPath)
-                let agentAvail = fm.fileExists(atPath: broker.upstreamAgentPath)
                 let home = fm.homeDirectoryForCurrentUser
-                let localInstalled = fm.isExecutableFile(atPath: home.appending(path: ".local/bin/op-remote").path)
-                    && fm.isExecutableFile(atPath: home.appending(path: ".local/bin/git-ssh-sign").path)
                 let ctx = LAContext()
                 var err: NSError?
                 let bio: String
@@ -116,14 +105,15 @@ final class SecretsBrokerService {
                     bio = "Unavailable"
                 }
                 return RefreshSnapshot(
-                    isRunning: running,
+                    isRunning: broker.isRunning,
                     policy: policy,
-                    knownHosts: knownHosts,
-                    activeApprovals: approvals,
-                    recentAudit: audit,
-                    opCLIPath: opPath,
-                    onePasswordAgentAvailable: agentAvail,
-                    localCLIInstalled: localInstalled,
+                    knownHosts: broker.listKnownHosts(),
+                    activeApprovals: broker.activeTimedApprovals(),
+                    recentAudit: broker.recentAuditEntries(limit: 16),
+                    opCLIPath: SecretsBroker.resolveOpPath(configured: policy.opPath),
+                    onePasswordAgentAvailable: fm.fileExists(atPath: broker.upstreamAgentPath),
+                    localCLIInstalled: fm.isExecutableFile(atPath: home.appending(path: ".local/bin/op-remote").path)
+                        && fm.isExecutableFile(atPath: home.appending(path: ".local/bin/git-ssh-sign").path),
                     biometricsLabel: bio
                 )
             }.value
@@ -152,21 +142,14 @@ final class SecretsBrokerService {
     func savePolicy(_ next: SecretsBrokerPolicy) { errorMessage = nil; do { try broker.savePolicy(next); refresh() } catch { errorMessage = error.localizedDescription } }
     func revokeAllApprovals() { broker.revokeAllApprovals(); statusMessage = "Revoked all active approvals."; refresh() }
     func revokeApproval(id: String) { _ = broker.revokeApproval(id: id); refresh() }
-    func openPolicyInEditor() {
-        errorMessage = nil
-        do {
-            try broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost)
-            NSWorkspace.shared.open(broker.policyURL)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
+    func openPolicyInEditor() { openStateFile(broker.policyURL) }
+    func openAuditLog() { openStateFile(broker.auditURL) }
 
-    func openAuditLog() {
+    private func openStateFile(_ url: URL) {
         errorMessage = nil
         do {
             try broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost)
-            NSWorkspace.shared.open(broker.auditURL)
+            NSWorkspace.shared.open(url)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -193,6 +176,7 @@ final class SecretsBrokerService {
     }
 
     func installOnRemoteHost(_ rawHost: String) {
+        guard busyMessage == nil else { return }
         guard remoteAllowed else { errorMessage = remoteRefusalMessage(for: "Remote host install"); return }
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty, !host.hasPrefix("-"), !host.contains(where: \.isWhitespace) else {
@@ -225,11 +209,12 @@ final class SecretsBrokerService {
         }
     }
 
-    func addKnownHost(alias rawAlias: String, address rawAddr: String, port rawPort: String, replace: Bool) {
+    func addKnownHost(alias rawAlias: String, address rawAddr: String, port rawPort: String, replace: Bool, onSuccess: (@MainActor @Sendable () -> Void)? = nil) {
+        guard busyMessage == nil else { return }
         let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines)
         let addr = rawAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard remoteAllowed || addr == "127.0.0.1" || addr == "localhost" else {
+        guard remoteAllowed || ["127.0.0.1", "localhost", "::1"].contains(addr.lowercased()) else {
             errorMessage = remoteRefusalMessage(for: "Scanning remote SSH host keys")
             return
         }
@@ -265,7 +250,7 @@ final class SecretsBrokerService {
             let fp = SecretsBroker.fingerprint(keyBlob)
             do {
                 try broker.addKnownHostLine(alias: alias, line: line, replace: replace)
-                await MainActor.run { self.busyMessage = nil; self.statusMessage = "Pinned \(alias) (\(fp)). Verify this fingerprint against the host."; self.refresh() }
+                await MainActor.run { self.busyMessage = nil; self.statusMessage = "Pinned \(alias) (\(fp)). Verify this fingerprint against the host."; onSuccess?(); self.refresh() }
             } catch { await MainActor.run { self.busyMessage = nil; self.errorMessage = error.localizedDescription } }
         }
     }
@@ -334,16 +319,26 @@ final class SecretsBrokerService {
 
     func stopTunnel() { tunnelTask?.cancel(); tunnelTask = nil; if let proc = tunnelProcess, proc.isRunning { proc.terminate() }; tunnelProcess = nil; tunnelState = .stopped }
 
+    private nonisolated static func biometricFailureDetail(_ error: Error?) -> String {
+        guard let laError = error as? LAError else { return error?.localizedDescription ?? "denied" }
+        switch laError.code {
+        case .userCancel, .appCancel, .systemCancel: return "cancelled by user"
+        case .biometryLockout: return "biometry locked; unlock this Mac to retry"
+        case .passcodeNotSet: return "Mac login password not set"
+        default: return laError.localizedDescription
+        }
+    }
+
     private nonisolated static func nativeBiometricApprove(reason: String, timeoutSeconds: Int) -> (Bool, String) {
         let ctx = LAContext(); ctx.localizedCancelTitle = "Deny"; var canErr: NSError?
-        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canErr) else { return (false, "auth unavailable: \(canErr?.localizedDescription ?? "unknown")") }
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canErr) else { return (false, "auth unavailable: \(biometricFailureDetail(canErr))") }
         let sem = DispatchSemaphore(value: 0)
         final class Box: @unchecked Sendable {
             let lock = NSLock(); var finished = false, ok = false, detail = "denied"
             func finish(ok: Bool, detail: String) -> Bool { lock.lock(); defer { lock.unlock() }; guard !finished else { return false }; finished = true; self.ok = ok; self.detail = detail; return true }
         }
         let box = Box()
-        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in if box.finish(ok: ok, detail: ok ? "approved" : (err?.localizedDescription ?? "denied")) { sem.signal() } }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in if box.finish(ok: ok, detail: ok ? "approved" : biometricFailureDetail(err)) { sem.signal() } }
         if sem.wait(timeout: .now() + .seconds(max(5, timeoutSeconds))) == .timedOut { ctx.invalidate(); _ = box.finish(ok: false, detail: "timeout") }
         box.lock.lock(); defer { box.lock.unlock() }; return (box.ok, box.detail)
     }
@@ -356,15 +351,19 @@ final class SecretsBrokerService {
         return env
     }
     private nonisolated static func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-    private nonisolated static func waitForTunnelExit(_ proc: Process, stderr readHandle: FileHandle, into errTail: BoundedStderrBuffer) -> Int32 {
-        let drainGroup = DispatchGroup()
-        drainGroup.enter()
+    private nonisolated static func drainStderr(_ readHandle: FileHandle, into buffer: BoundedStderrBuffer) -> DispatchGroup {
+        let group = DispatchGroup()
+        group.enter()
         DispatchQueue.global(qos: .utility).async {
             while let chunk = try? readHandle.read(upToCount: 4_096), !chunk.isEmpty {
-                errTail.append(chunk)
+                buffer.append(chunk)
             }
-            drainGroup.leave()
+            group.leave()
         }
+        return group
+    }
+    private nonisolated static func waitForTunnelExit(_ proc: Process, stderr readHandle: FileHandle, into errTail: BoundedStderrBuffer) -> Int32 {
+        let drainGroup = drainStderr(readHandle, into: errTail)
         proc.waitUntilExit()
         _ = drainGroup.wait(timeout: .now() + .seconds(2))
         try? readHandle.close()
@@ -374,14 +373,7 @@ final class SecretsBrokerService {
         let p = Process(); p.executableURL = URL(filePath: path); p.arguments = args; if let env { p.environment = env }
         let out = Pipe(), err = Pipe(); p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
         do { try p.run() } catch { return (-1, "", error.localizedDescription) }
-        let group = DispatchGroup(), errBox = BoundedStderrBuffer()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            while let chunk = try? err.fileHandleForReading.read(upToCount: 4_096), !chunk.isEmpty {
-                errBox.append(chunk)
-            }
-            group.leave()
-        }
+        let errBox = BoundedStderrBuffer(), group = drainStderr(err.fileHandleForReading, into: errBox)
         let od = out.fileHandleForReading.readDataToEndOfFile()
         group.wait(); p.waitUntilExit()
         return (p.terminationStatus, String(decoding: od, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), errBox.string().trimmingCharacters(in: .whitespacesAndNewlines))

@@ -496,8 +496,16 @@ fn expand_tilde(s: &str) -> String {
 pub fn default_op_read(op_path: &str, r: &str) -> Result<String, String> {
     let mut cmd = Command::new(op_path); cmd.args(["read", "--no-newline", r]);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
-    let out = cmd.output().map_err(|_| format!("1Password CLI not found at '{op_path}'"))?;
-    if !out.status.success() { let e = String::from_utf8_lossy(&out.stderr); return Err(e.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| format!("op exit {:?}", out.status.code()), |l| l.trim().into())); }
+    let out = cmd.output().map_err(|_| format!("1Password CLI not found at '{op_path}'. Install 1Password CLI (op) and enable Desktop app integration."))?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        let tail: String = e.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| format!("op exit {:?}", out.status.code()), |l| l.trim().into());
+        let lower = tail.to_ascii_lowercase();
+        if ["not signed in", "locked", "cannot connect to 1password", "authorization"].iter().any(|k| lower.contains(k)) {
+            return Err(format!("1Password is locked or CLI integration is off — unlock 1Password Desktop and try again ({tail})"));
+        }
+        return Err(tail);
+    }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 fn ref_regex() -> &'static Regex { static R: OnceLock<Regex> = OnceLock::new(); R.get_or_init(|| Regex::new(r"^op://[^/\x00-\x1f]+/[^/\x00-\x1f]+/[^\x00-\x1f]+$").unwrap()) }
@@ -535,10 +543,18 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     use std::{fs::{self, Permissions}, io, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::Path, sync::atomic::{AtomicBool, Ordering}, time::Duration};
     pub type BrokerStream = UnixStream; pub type UpstreamAgent = UnixStream;
     pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
-        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() { let _ = crate::storage::make_owner_only_dir(parent); }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(p) = parent { crate::storage::make_owner_only_dir(p)?; }
         if fs::symlink_metadata(path).is_ok() {
             if UnixStream::connect(path).is_ok() { return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active")); }
-            let _ = fs::remove_file(path);
+            fs::remove_file(path)?;
+        }
+        if let Some(p) = parent && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) && let Ok(entries) = fs::read_dir(p) {
+            let prefix = format!("{stem}.sock.tmp.");
+            for entry in entries.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))) {
+                let p = entry.path();
+                if UnixStream::connect(&p).is_err() { let _ = fs::remove_file(&p); }
+            }
         }
         let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
         let _ = fs::remove_file(&tmp);
