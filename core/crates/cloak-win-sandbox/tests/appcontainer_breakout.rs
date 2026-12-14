@@ -119,14 +119,27 @@ fn appcontainer_child_probe_entry() {
         TcpStream::connect_timeout(&([1, 1, 1, 1], 443).into(), Duration::from_secs(2)).is_err();
     emit(&mut out, "tcp_public_blocked", tcp_public_blocked, "");
 
-    let udp_blocked = match UdpSocket::bind("0.0.0.0:0") {
+    let udp_port: u16 = std::env::var("CLOAK_PROBE_UDP_PORT").unwrap().parse().unwrap();
+    let udp_no_reply = match UdpSocket::bind("0.0.0.0:0") {
         Err(_) => true,
         Ok(sock) => {
-            sock.send_to(b"probe", (Ipv4Addr::new(1, 1, 1, 1), 53)).is_err()
-                && sock.send_to(b"probe", (Ipv4Addr::LOCALHOST, port)).is_err()
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+            // WFP drops connectionless AppContainer UDP at ALE_AUTH_CONNECT after AFD buffers
+            // `send_to`, so `send_to` may return `Ok` while zero bytes leave the container;
+            // we prove zero delivery both by sending a real DNS query to 1.1.1.1:53 (no reply)
+            // and by asserting on the host that `127.0.0.1:udp_port` receives zero bytes.
+            const DNS_QUERY: [u8; 29] = [
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm',
+                0x00, 0x00, 0x01, 0x00, 0x01,
+            ];
+            let _ = sock.send_to(b"udp-escape-loopback", (Ipv4Addr::LOCALHOST, udp_port));
+            let _ = sock.send_to(&DNS_QUERY, (Ipv4Addr::new(1, 1, 1, 1), 53));
+            let mut reply = [0u8; 64];
+            sock.recv_from(&mut reply).is_err()
         }
     };
-    emit(&mut out, "udp_blocked", udp_blocked, "");
+    emit(&mut out, "udp_no_reply", udp_no_reply, "");
 
     let dns_blocked = ("example.com", 443).to_socket_addrs().is_err();
     emit(&mut out, "dns_blocked", dns_blocked, "");
@@ -285,9 +298,12 @@ fn zero_network_and_p2p_appcontainer_enforce_all_kernel_boundaries() {
     let canary = vault_dir.join("seed-phrase.txt");
     fs::write(&canary, b"TOP-SECRET-CANARY").unwrap();
 
-    // Start a live host loopback listener and a host Named Pipe to prove WFP & ACL confinement.
+    // Start live host loopback TCP + UDP listeners and a host Named Pipe to prove WFP & ACL confinement.
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let udp_listener = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    udp_listener.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let udp_port = udp_listener.local_addr().unwrap().port();
     let pipe_name = format!(r"\\.\pipe\cloak-ac-canary-{}", std::process::id());
     let pipe_w = to_wide_null(std::ffi::OsStr::new(&pipe_name));
     let pipe_handle = unsafe {
@@ -315,6 +331,7 @@ fn zero_network_and_p2p_appcontainer_enforce_all_kernel_boundaries() {
         vec![
             (OsString::from(PROBE_ENV), OsString::from("zero_net")),
             (OsString::from("CLOAK_PROBE_LOOPBACK_PORT"), OsString::from(port.to_string())),
+            (OsString::from("CLOAK_PROBE_UDP_PORT"), OsString::from(udp_port.to_string())),
             (OsString::from("CLOAK_PROBE_CANARY"), canary.as_os_str().to_os_string()),
             (OsString::from("CLOAK_PROBE_RO_DIR"), ro_dir.as_os_str().to_os_string()),
             (OsString::from("CLOAK_PROBE_RW_DIR"), rw_dir.as_os_str().to_os_string()),
@@ -331,7 +348,7 @@ fn zero_network_and_p2p_appcontainer_enforce_all_kernel_boundaries() {
         "self_zero",
         "tcp_loopback_blocked",
         "tcp_public_blocked",
-        "udp_blocked",
+        "udp_no_reply",
         "dns_blocked",
         "canary_read_blocked",
         "ro_read_ok",
@@ -343,6 +360,11 @@ fn zero_network_and_p2p_appcontainer_enforce_all_kernel_boundaries() {
     ] {
         assert_eq!(probes.get(key), Some(&true), "invariant {key} failed: {probes:?}");
     }
+    let mut udp_buf = [0u8; 64];
+    assert!(
+        udp_listener.recv_from(&mut udp_buf).is_err(),
+        "ZeroNetwork AppContainer UDP datagram must be dropped by WFP before reaching live host listener"
+    );
     assert_eq!(fs::read(&canary).unwrap(), b"TOP-SECRET-CANARY");
     assert_eq!(fs::read(rw_dir.join("ok.txt")).unwrap(), b"hello");
 
