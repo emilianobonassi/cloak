@@ -1,8 +1,9 @@
 // Pure domain helpers for Shielded Wallet: BigInt unit math, Privacy Hints, redacted CSV/JSON export, Phase 3B/4C helpers.
 import { formatCount, formatCountdown, graphemes } from "./format.ts";
 import type {
-  PoolBucketDto, PrivacyAuditReportDto, ShieldedActionKind, ShieldedActivityEntryDto,
-  ShieldedBridgeRail, ShieldedChainId, ShieldedNoteDto, ShieldedWalletNetwork, SupportedChainInfoDto, TransportMode,
+  ClearSignPreviewResponseDto, ClearSignUnsignedTxDto, PoolBucketDto, PrivacyAuditReportDto,
+  ShieldedActionKind, ShieldedActivityEntryDto, ShieldedBridgeRail, ShieldedChainId,
+  ShieldedNoteDto, ShieldedWalletNetwork, SupportedChainInfoDto, TransportMode,
 } from "../types/shieldedWallet.ts";
 
 const CHAINS: ReadonlyArray<[ShieldedChainId, ShieldedWalletNetwork, string, string, boolean, boolean, ShieldedBridgeRail[], string[]]> = [
@@ -220,3 +221,51 @@ export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto, onlineAllow
     auditRow("ephemeral-isolation", "Ephemeral vault & main EOA separation", r.ephemeralReuseCount === 0 && r.mainEoaCollisionCount === 0, `${formatCount(r.ephemeralVaultCount, "vault", "vaults")} · ${r.ephemeralReuseCount} reused · ${r.mainEoaCollisionCount} EOA collisions · ${formatCount(r.consumedQuoteCount, "single-use quote", "single-use quotes")}`),
   ];
 };
+
+export const HARDWARE_TX_SIGNING_DISCLOSURE =
+  "USB HID transaction and EIP-712 framing (Ledger 0x04/0x0C, Trezor 452/464) has been verified with protocol unit tests and mock HID vectors, and has NOT yet been independently verified on real hardware devices.";
+
+export const isMainnetChainId = (chainId: number): boolean =>
+  chainId === 1 || chainId === 42161 || chainId === 137 || chainId === 8453;
+
+export function hasClearSignTxChanged(
+  reviewed: ClearSignUnsignedTxDto,
+  current: ClearSignUnsignedTxDto,
+): boolean {
+  return (
+    reviewed.chainId !== current.chainId
+    || reviewed.nonce !== current.nonce
+    || reviewed.gasLimit !== current.gasLimit
+    || reviewed.maxFeePerGasWei !== current.maxFeePerGasWei
+    || reviewed.maxPriorityFeePerGasWei !== current.maxPriorityFeePerGasWei
+    || reviewed.to.toLowerCase() !== current.to.toLowerCase()
+    || reviewed.valueWei !== current.valueWei
+    || reviewed.dataHex.toLowerCase() !== current.dataHex.toLowerCase()
+  );
+}
+
+export interface ClearSignApprovalGateInput {
+  chainId: number;
+  preview: Pick<ClearSignPreviewResponseDto, "requiresExplicitRiskAck" | "binding">;
+  mutated: boolean;
+  isOffline: boolean;
+  allowMainnet: boolean;
+  riskAcknowledged: boolean;
+  isPreviewOnly?: boolean;
+}
+
+export function evaluateClearSignApprovalGate(input: ClearSignApprovalGateInput): string | null {
+  if (input.isOffline) {
+    return "Offline mode is active — network signing and broadcast are paused.";
+  }
+  if (input.mutated || input.chainId !== input.preview.binding.chainId) {
+    return "Transaction changed after review. Close and re-verify before confirming.";
+  }
+  if (!input.isPreviewOnly && isMainnetChainId(input.chainId) && !input.allowMainnet) {
+    return "Mainnet broadcast is off by default. Enable mainnet opt-in above to continue.";
+  }
+  if (input.preview.requiresExplicitRiskAck && !input.riskAcknowledged) {
+    return "Confirm that you understand the safety warning above first.";
+  }
+  return null;
+}

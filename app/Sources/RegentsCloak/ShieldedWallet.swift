@@ -718,8 +718,9 @@ final class ShieldedWallet {
     func buildAllowanceRevoke(
         token: String,
         spender: String,
-        nonce: UInt64 = 0,
-        simulate: Bool = false
+        nonce: UInt64? = nil,
+        simulate: Bool = false,
+        populateLiveParams: Bool = true
     ) async throws -> WalletAllowanceRevokeBuildResponse {
         let req = WalletAllowanceRevokeBuildRequest(
             chainId: network.chainId,
@@ -727,9 +728,10 @@ final class ShieldedWallet {
             spender: spender,
             nonce: nonce,
             simulate: simulate,
+            populateLiveParams: populateLiveParams && canRunTorAllowanceRPC,
             securityProfile: securityProfile.rawValue
         )
-        if simulate {
+        if simulate || req.populateLiveParams {
             guard online else { throw ShieldedWalletProblem.offline }
             guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
             return try await engine().allowanceRevokeBuild(req)
@@ -737,12 +739,57 @@ final class ShieldedWallet {
         return try await runStateless { try await $0.allowanceRevokeBuild(req) }
     }
 
+    func broadcastAllowanceRevoke(
+        _ req: Eip1559SignAndBroadcastRequest
+    ) async throws -> Eip1559SignAndBroadcastResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+        return try await engine().allowanceRevokeBroadcast(req)
+    }
+
+    func signAndBroadcastEip1559(
+        _ req: Eip1559SignAndBroadcastRequest
+    ) async throws -> Eip1559SignAndBroadcastResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+        return try await engine().eip1559SignAndBroadcast(req)
+    }
+
     func previewSafeTx(_ req: SafeTxPreviewRequest) async throws -> SafeTxPreviewResponse {
         try await runStateless { try await $0.safeTxPreview(req) }
     }
 
+    func fetchSafeState(safeAddress: String) async throws -> SafeStateResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+        return try await engine().safeState(
+            SafeStateRequest(safeAddress: safeAddress, securityProfile: securityProfile.rawValue)
+        )
+    }
+
+    func executeSafeTx(_ req: SafeTxExecuteRequest) async throws -> SafeTxExecuteResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+        return try await engine().safeTxExecute(req)
+    }
+
     func hardwareSignTx(_ req: HardwareSignTxRequest) async throws -> HardwareSignTxResponse {
         try await runStateless { try await $0.hardwareSignTx(req) }
+    }
+
+    func readDefiState(_ req: DefiReadStateRequest) async throws -> DefiReadStateResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+        return try await engine().defiReadState(req)
+    }
+
+    func buildDefiPlan(_ req: DefiBuildPlanRequest) async throws -> DefiBuildPlanResponse {
+        if req.simulate || req.populateLiveParams {
+            guard online else { throw ShieldedWalletProblem.offline }
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+            return try await engine().defiBuildPlan(req)
+        }
+        return try await runStateless { try await $0.defiBuildPlan(req) }
     }
 
     func deriveAndSaveHardwareWallet(_ req: HardwareDeriveWalletRequest) async throws {

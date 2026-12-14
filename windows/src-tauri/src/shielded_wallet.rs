@@ -33,13 +33,14 @@ const BAD_WALLET_REPLY: &str = "The wallet sent an answer Cloak couldn’t read.
 const WALLET_STOPPED: &str = "The wallet stopped unexpectedly. Try again.";
 const COMMON_ALLOWED_SERVICES: &[&str] = &[
     "rail-squid.squids.live", "ppoi.fdi.network", "raw.githubusercontent.com", "api.cow.fi", "app.across.to",
-    "iris-api.circle.com", "api-v2.0xbow.io", "api-dev.0xbow.io",
+    "iris-api.circle.com", "api-v2.0xbow.io", "api-dev.0xbow.io", "ethereum-rpc.publicnode.com",
     "relayer-v2-prod-149184580131.us-east1.run.app", "relayer-v2-staging-149184580131.us-east1.run.app", "gateway.pinata.cloud",
 ];
 const TERMS_OPS: &[&str] = &[
     "newPhrase", "create", "import", "open", "unlock", "sync", "quote", "send", "faucet",
     "exportViewingKey", "privateSwapQuote", "privateSwapExecute", "fundAiQuote", "fundAiExecute",
-    "hardwareDerive", "sweepEphemeral", "prewarmArtifacts",
+    "hardwareDerive", "hardwareSignTx", "sweepEphemeral", "prewarmArtifacts",
+    "allowanceScan", "allowanceRevokeBroadcast", "eip1559SignAndBroadcast", "safeState", "safeTxExecute", "defiReadState",
     "privacyPoolsPrewarm", "privacyPoolsSync", "privacyPoolsPrepare", "privacyPoolsExecute", "privacyPoolsReconcile",
 ];
 
@@ -448,12 +449,17 @@ pub trait WalletEngineTransport: Send {
     fn tunnel_shutdown(&self) -> Option<watch::Sender<bool>> { None }
 }
 
-fn build_sidecar_proxy_env(tunnel_port: Option<u16>, test_chain_port: Option<u16>, artifact_port: u16) -> Vec<(&'static str, String)> {
+fn build_sidecar_proxy_env(tunnel_port: Option<u16>, test_chain_port: Option<u16>, artifact_port: u16, tor_active: bool) -> Vec<(&'static str, String)> {
     let mut bypass = Vec::with_capacity(4);
     if let Some(p) = test_chain_port { bypass.extend([format!("127.0.0.1:{p}"), format!("localhost:{p}")]); }
     bypass.extend([format!("127.0.0.1:{artifact_port}"), format!("localhost:{artifact_port}")]);
     let no_proxy = bypass.join(",");
-    let mut env = vec![("CLOAK_WALLET_ARTIFACT_PORT", artifact_port.to_string()), ("CLOAK_WALLET_NO_PROXY", no_proxy.clone()), ("NO_PROXY", no_proxy)];
+    let mut env = vec![
+        ("CLOAK_WALLET_ARTIFACT_PORT", artifact_port.to_string()),
+        ("CLOAK_WALLET_NO_PROXY", no_proxy.clone()),
+        ("NO_PROXY", no_proxy),
+        ("CLOAK_WALLET_TOR_ACTIVE", if tor_active { "1" } else { "0" }.into()),
+    ];
     if let Some(p) = tunnel_port { env.push(("HTTPS_PROXY", format!("http://127.0.0.1:{p}"))); }
     else { env.extend([("HTTPS_PROXY", "http://127.0.0.1:9".into()), ("HTTP_PROXY", "http://127.0.0.1:9".into())]); }
     env
@@ -517,12 +523,12 @@ impl Drop for ManagedJsonLineChild { fn drop(&mut self) { self.stop(); } }
 
 pub struct ChildWalletTransport(ManagedJsonLineChild);
 impl ChildWalletTransport {
-    pub fn spawn(verified: &VerifiedSidecar, tunnel: Option<ShieldedWalletTunnel>, test_chain_port: Option<u16>, data_dir: &Path) -> Result<Self, AppError> {
+    pub fn spawn(verified: &VerifiedSidecar, tunnel: Option<ShieldedWalletTunnel>, test_chain_port: Option<u16>, data_dir: &Path, tor_active: bool) -> Result<Self, AppError> {
         let artifact_port = std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| AppError::Runtime("Cloak couldn’t reserve a loopback artifact port for the wallet.".into()))?;
         let mut cmd = Command::new(&verified.path);
         cmd.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("CLOAK_APP_SUPPORT_DIR", data_dir);
         #[cfg(unix)] if let Ok(path) = std::env::var("PATH") { cmd.env("PATH", path); }
-        for (k, v) in build_sidecar_proxy_env(tunnel.as_ref().map(|t| t.port()), test_chain_port, artifact_port) { cmd.env(k, v); }
+        for (k, v) in build_sidecar_proxy_env(tunnel.as_ref().map(|t| t.port()), test_chain_port, artifact_port, tor_active) { cmd.env(k, v); }
         Ok(Self(ManagedJsonLineChild::spawn(cmd, "The wallet engine", tunnel)?))
     }
 }
@@ -796,7 +802,7 @@ impl ShieldedWalletManager {
                 WalletNetworkPolicy::DirectDegraded => (Some(ShieldedWalletTunnel::start(nc.allowed_hosts.clone(), TunnelUpstream::Direct).await?), nc.test_chain_port, TransportModeDto::DirectDegraded),
             },
         };
-        Ok((ShieldedEngineClient::new(Box::new(ChildWalletTransport::spawn(&verified, tunnel, test_port, &self.data_dir)?)), mode))
+        Ok((ShieldedEngineClient::new(Box::new(ChildWalletTransport::spawn(&verified, tunnel, test_port, &self.data_dir, mode == TransportModeDto::Tor)?)), mode))
     }
     fn register_broadcast_https_hosts(&self, broadcast: Option<&Value>) {
         let Some(obj) = broadcast.and_then(Value::as_object) else { return };
@@ -1177,6 +1183,40 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             let need_online = !matches!(op.as_str(), "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan");
             w.run_live_op(rt, engine_op, need_online, move |l| { let s = progress_sink(app); Ok(l.client.call_op(engine_op, &params, with_prog.then_some(&s as &ProgressSink))?) }).await
         }
+        "clearSignPreview" | "allowanceScan" | "allowanceRevokeBuild" | "allowanceRevokeBroadcast" | "eip1559SignAndBroadcast" | "safeTxPreview" | "safeState" | "safeTxExecute" | "hardwareSignTx" | "defiReadState" | "defiBuildPlan" => {
+            if op == "hardwareSignTx" {
+                validate_hardware_tx_policy(&p).map_err(hw_err)?;
+            }
+            let is_broadcast = matches!(op.as_str(), "allowanceRevokeBroadcast" | "eip1559SignAndBroadcast" | "safeTxExecute");
+            if is_broadcast {
+                w.require_owner_stable(
+                    &app,
+                    "Confirm it's you to sign and broadcast this clear-signed transaction.",
+                    "Owner verification was canceled, so nothing was broadcast.",
+                    "Network or wallet session changed during verification. Review the transaction again.",
+                ).await?;
+            }
+            let mut params = match p { Value::Object(m) => m, _ => serde_json::Map::new() };
+            let cfg = rt.door_state.config();
+            let effective_profile = if cfg.offline_session_enforced { CoreSecurityProfile::LocalOnly } else { cfg.security_profile() };
+            let profile_str = match effective_profile {
+                CoreSecurityProfile::LocalOnly => "localOnly",
+                CoreSecurityProfile::AnonCloud => "anonCloud",
+                CoreSecurityProfile::PrivateCloud => "privateCloud",
+            };
+            params.insert("securityProfile".into(), Value::String(profile_str.into()));
+            let wants_live = is_broadcast
+                || matches!(op.as_str(), "allowanceScan" | "safeState" | "defiReadState")
+                || params.get("simulate").and_then(Value::as_bool).unwrap_or(false)
+                || params.get("populateLiveParams").and_then(Value::as_bool).unwrap_or(false);
+            let body = Value::Object(params);
+            let op_name = op.clone();
+            if wants_live {
+                w.run_live_op(rt, "Wallet signer op", true, move |l| Ok(l.client.call_op(&op_name, &body, None)?)).await
+            } else {
+                w.run_offline_engine(rt, "Wallet signer preview", move |c| Ok(c.call_op(&op_name, &body, None)?)).await
+            }
+        }
         other => Err(AppError::InvalidInput(format!("Unknown Cloak Private Funds op '{other}'."))),
     }
 }
@@ -1235,9 +1275,39 @@ mod tests {
         for (raw, exp) in [(&b"CONNECT Ethereum-RPC.PublicNode.com:443 HTTP/1.1\r\nHost: x"[..], Some("ethereum-rpc.publicnode.com")), (b"CONNECT ethereum-rpc.publicnode.com:80 HTTP/1.1", None), (b"GET https://ethereum-rpc.publicnode.com HTTP/1.1", None), (b"CONNECT 127.0.0.1:443 HTTP/1.1", None)] { assert_eq!(parse_connect_request(raw).map(|r| r.host).as_deref(), exp); }
 
         let has = |env: &[(&str, String)], k: &str, v: &str| env.iter().any(|(ek, ev)| *ek == k && ev == v);
-        let (online, offline, np) = (build_sidecar_proxy_env(Some(41_000), Some(8545), 52_000), build_sidecar_proxy_env(None, None, 53_000), "127.0.0.1:8545,localhost:8545,127.0.0.1:52000,localhost:52000");
-        assert!(has(&online, "HTTPS_PROXY", "http://127.0.0.1:41000") && !online.iter().any(|(k, _)| *k == "ALL_PROXY") && has(&online, "CLOAK_WALLET_ARTIFACT_PORT", "52000") && has(&online, "CLOAK_WALLET_NO_PROXY", np) && has(&online, "NO_PROXY", np));
-        assert!(has(&offline, "HTTPS_PROXY", "http://127.0.0.1:9") && has(&offline, "HTTP_PROXY", "http://127.0.0.1:9") && !offline.iter().any(|(k, _)| *k == "ALL_PROXY"));
+        let (online, direct, offline, np) = (
+            build_sidecar_proxy_env(Some(41_000), Some(8545), 52_000, true),
+            build_sidecar_proxy_env(Some(41_000), None, 52_000, false),
+            build_sidecar_proxy_env(None, None, 53_000, false),
+            "127.0.0.1:8545,localhost:8545,127.0.0.1:52000,localhost:52000",
+        );
+        assert!(has(&online, "HTTPS_PROXY", "http://127.0.0.1:41000") && has(&online, "CLOAK_WALLET_TOR_ACTIVE", "1") && !online.iter().any(|(k, _)| *k == "ALL_PROXY") && has(&online, "CLOAK_WALLET_ARTIFACT_PORT", "52000") && has(&online, "CLOAK_WALLET_NO_PROXY", np) && has(&online, "NO_PROXY", np));
+        assert!(has(&direct, "CLOAK_WALLET_TOR_ACTIVE", "0"));
+        assert!(has(&offline, "HTTPS_PROXY", "http://127.0.0.1:9") && has(&offline, "HTTP_PROXY", "http://127.0.0.1:9") && has(&offline, "CLOAK_WALLET_TOR_ACTIVE", "0") && !offline.iter().any(|(k, _)| *k == "ALL_PROXY"));
+        assert!(COMMON_ALLOWED_SERVICES.contains(&"ethereum-rpc.publicnode.com"));
+        for op in ["allowanceScan", "allowanceRevokeBroadcast", "eip1559SignAndBroadcast", "safeState", "safeTxExecute", "hardwareSignTx", "defiReadState"] {
+            assert!(TERMS_OPS.contains(&op), "TERMS_OPS must gate {op}");
+        }
+        assert!(validate_hardware_tx_policy(&json!({
+            "vendor": "ledger", "model": "nano_x", "transport": "usb_hid",
+            "firmwareVersion": "2.2.4", "appVersion": "1.12.0",
+            "deviceAddress": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        })).is_ok());
+        assert!(validate_hardware_tx_policy(&json!({
+            "vendor": "ledger", "model": "nano_x", "transport": "bluetooth",
+            "firmwareVersion": "2.2.4", "appVersion": "1.12.0",
+            "deviceAddress": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        })).is_err());
+        assert!(validate_hardware_tx_policy(&json!({
+            "vendor": "ledger", "model": "nano_s", "transport": "usb_hid",
+            "firmwareVersion": "2.1.0", "appVersion": "1.12.0",
+            "deviceAddress": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        })).is_err());
+        assert!(validate_hardware_tx_policy(&json!({
+            "vendor": "ledger", "model": "nano_x", "transport": "usb_hid",
+            "firmwareVersion": "2.2.4", "appVersion": "1.12.0",
+            "deviceAddress": "0x0000000000000000000000000000000000000000"
+        })).is_err());
 
         let pool_j = json!({"ok":{"chainId":1,"asOfUnix":1_765_000_000i64,"staleAfterSeconds":900,"buckets":[{"tokenSymbol":"USDC","bucketAmountDecimal":"100","depositCount":14,"exitCount":9,"windowDays":30}],"isDistinctDepositorEstimate":false,"disclaimer":"Engine pool disclaimer"}}).to_string();
         let notes_j = json!({"ok":{"chainId":1,"asOfBlock":21_500_000u64,"asOfUnix":1_765_000_000i64,"notes":[{"id":"note-poi","tokenSymbol":"ETH","amountDecimal":"0.1","chainId":1,"lockReason":{"kind":"poiStandby","remainingSeconds":1800,"standbyEndsAtUnix":1_765_001_800i64},"receivedAtUnix":1_764_998_200i64,"commitmentPrefix":"0xabcd1234"},{"id":"note-spent","tokenSymbol":"ETH","amountDecimal":"0.5","chainId":1,"lockReason":{"kind":"spent"},"receivedAtUnix":1_764_900_000i64,"commitmentPrefix":"0xdeadbeef"}]}}).to_string();

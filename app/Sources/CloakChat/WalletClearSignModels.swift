@@ -27,18 +27,6 @@ public struct ClearSignRiskFlag: Codable, Equatable, Sendable, Identifiable {
     public let detail: String
 
     public var id: String { "\(code):\(title)" }
-
-    public init(
-        severity: ClearSignRiskSeverity,
-        code: String,
-        title: String,
-        detail: String
-    ) {
-        self.severity = severity
-        self.code = code
-        self.title = title
-        self.detail = detail
-    }
 }
 
 public struct ClearSignUnsignedTx: ShieldedRPCModel, Equatable, Sendable {
@@ -92,36 +80,6 @@ public struct ClearSignDecodedIntent: ShieldedRPCModel, Equatable, Sendable {
     public let verifiedDescriptor: Bool
     public let blindCalldataWarning: Bool
     public let subcalls: [ClearSignDecodedIntent]?
-
-    public init(
-        protocol: String,
-        action: String,
-        summary: String,
-        selectorHex: String,
-        target: String,
-        targetLabel: String? = nil,
-        spenderOrRecipient: String? = nil,
-        tokenSymbol: String? = nil,
-        amountRaw: String? = nil,
-        amountFormatted: String? = nil,
-        verifiedDescriptor: Bool,
-        blindCalldataWarning: Bool,
-        subcalls: [ClearSignDecodedIntent]? = nil
-    ) {
-        self.protocol = `protocol`
-        self.action = action
-        self.summary = summary
-        self.selectorHex = selectorHex
-        self.target = target
-        self.targetLabel = targetLabel
-        self.spenderOrRecipient = spenderOrRecipient
-        self.tokenSymbol = tokenSymbol
-        self.amountRaw = amountRaw
-        self.amountFormatted = amountFormatted
-        self.verifiedDescriptor = verifiedDescriptor
-        self.blindCalldataWarning = blindCalldataWarning
-        self.subcalls = subcalls
-    }
 }
 
 public struct ClearSignHumanIntent: ShieldedRPCModel, Equatable, Sendable {
@@ -133,26 +91,6 @@ public struct ClearSignHumanIntent: ShieldedRPCModel, Equatable, Sendable {
     public let maxNetworkFeeWei: String
     public let protocolProfileId: String
     public let cryptoPosture: ShieldedCryptoPosture?
-
-    public init(
-        actionSummary: String,
-        chainId: UInt64,
-        recipientDisplay: String,
-        assetSymbol: String,
-        amountDecimal: String,
-        maxNetworkFeeWei: String,
-        protocolProfileId: String,
-        cryptoPosture: ShieldedCryptoPosture? = nil
-    ) {
-        self.actionSummary = actionSummary
-        self.chainId = chainId
-        self.recipientDisplay = recipientDisplay
-        self.assetSymbol = assetSymbol
-        self.amountDecimal = amountDecimal
-        self.maxNetworkFeeWei = maxNetworkFeeWei
-        self.protocolProfileId = protocolProfileId
-        self.cryptoPosture = cryptoPosture
-    }
 }
 
 public struct ClearSignReviewBinding: ShieldedRPCModel, Equatable, Sendable {
@@ -161,20 +99,6 @@ public struct ClearSignReviewBinding: ShieldedRPCModel, Equatable, Sendable {
     public let txFieldsDigestHex: String
     public let localClearSigningDigestHex: String
     public let humanIntent: ClearSignHumanIntent
-
-    public init(
-        chainId: UInt64,
-        txSigningHashHex: String,
-        txFieldsDigestHex: String,
-        localClearSigningDigestHex: String,
-        humanIntent: ClearSignHumanIntent
-    ) {
-        self.chainId = chainId
-        self.txSigningHashHex = txSigningHashHex
-        self.txFieldsDigestHex = txFieldsDigestHex
-        self.localClearSigningDigestHex = localClearSigningDigestHex
-        self.humanIntent = humanIntent
-    }
 }
 
 public struct ClearSignSimulationReport: ShieldedRPCModel, Equatable, Sendable {
@@ -186,26 +110,6 @@ public struct ClearSignSimulationReport: ShieldedRPCModel, Equatable, Sendable {
     public let tokenBalanceRaw: String?
     public let currentAllowanceRaw: String?
     public let outflowSummary: String
-
-    public init(
-        status: String,
-        routedViaTor: Bool,
-        recipientIsContract: Bool? = nil,
-        ensResolvedAddress: String? = nil,
-        revertReason: String? = nil,
-        tokenBalanceRaw: String? = nil,
-        currentAllowanceRaw: String? = nil,
-        outflowSummary: String
-    ) {
-        self.status = status
-        self.routedViaTor = routedViaTor
-        self.recipientIsContract = recipientIsContract
-        self.ensResolvedAddress = ensResolvedAddress
-        self.revertReason = revertReason
-        self.tokenBalanceRaw = tokenBalanceRaw
-        self.currentAllowanceRaw = currentAllowanceRaw
-        self.outflowSummary = outflowSummary
-    }
 }
 
 public struct ClearSignPreviewRequest: ShieldedRPCModel, Equatable, Sendable {
@@ -233,20 +137,6 @@ public struct ClearSignPreviewResponse: ShieldedRPCModel, Equatable, Sendable {
     public let binding: ClearSignReviewBinding
     public let simulation: ClearSignSimulationReport?
     public let requiresExplicitRiskAck: Bool
-
-    public init(
-        decoded: ClearSignDecodedIntent,
-        risks: [ClearSignRiskFlag],
-        binding: ClearSignReviewBinding,
-        simulation: ClearSignSimulationReport? = nil,
-        requiresExplicitRiskAck: Bool
-    ) {
-        self.decoded = decoded
-        self.risks = risks
-        self.binding = binding
-        self.simulation = simulation
-        self.requiresExplicitRiskAck = requiresExplicitRiskAck
-    }
 }
 
 public struct WalletAllowanceTargetSpec: ShieldedRPCModel, Equatable, Sendable {
@@ -292,30 +182,6 @@ public struct WalletAllowanceEntry: ShieldedRPCModel, Equatable, Sendable, Ident
     public var id: String {
         "\(chainId):\(token.lowercased()):\(spender.lowercased())"
     }
-
-    public init(
-        chainId: UInt64,
-        token: String,
-        tokenSymbol: String,
-        tokenDecimals: UInt8,
-        spender: String,
-        spenderLabel: String,
-        allowanceRaw: String,
-        allowanceFormatted: String,
-        isUnlimited: Bool,
-        ownerBalanceRaw: String? = nil
-    ) {
-        self.chainId = chainId
-        self.token = token
-        self.tokenSymbol = tokenSymbol
-        self.tokenDecimals = tokenDecimals
-        self.spender = spender
-        self.spenderLabel = spenderLabel
-        self.allowanceRaw = allowanceRaw
-        self.allowanceFormatted = allowanceFormatted
-        self.isUnlimited = isUnlimited
-        self.ownerBalanceRaw = ownerBalanceRaw
-    }
 }
 
 public struct WalletAllowanceScanResponse: ShieldedRPCModel, Equatable, Sendable {
@@ -329,24 +195,26 @@ public struct WalletAllowanceRevokeBuildRequest: ShieldedRPCModel, Equatable, Se
     public let chainId: UInt64
     public let token: String
     public let spender: String
-    public let nonce: UInt64
-    public let gasLimit: UInt64
-    public let maxFeePerGasWei: String
-    public let maxPriorityFeePerGasWei: String
+    public let nonce: UInt64?
+    public let gasLimit: UInt64?
+    public let maxFeePerGasWei: String?
+    public let maxPriorityFeePerGasWei: String?
     public let from: String?
     public let simulate: Bool
+    public let populateLiveParams: Bool
     public let securityProfile: String?
 
     public init(
         chainId: UInt64,
         token: String,
         spender: String,
-        nonce: UInt64 = 0,
-        gasLimit: UInt64 = 65_000,
-        maxFeePerGasWei: String = "2000000000",
-        maxPriorityFeePerGasWei: String = "100000000",
+        nonce: UInt64? = nil,
+        gasLimit: UInt64? = nil,
+        maxFeePerGasWei: String? = nil,
+        maxPriorityFeePerGasWei: String? = nil,
         from: String? = nil,
         simulate: Bool = false,
+        populateLiveParams: Bool = false,
         securityProfile: String? = nil
     ) {
         self.chainId = chainId
@@ -358,8 +226,48 @@ public struct WalletAllowanceRevokeBuildRequest: ShieldedRPCModel, Equatable, Se
         self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei
         self.from = from
         self.simulate = simulate
+        self.populateLiveParams = populateLiveParams
         self.securityProfile = securityProfile
     }
+}
+
+public struct Eip1559SignAndBroadcastRequest: ShieldedRPCModel, Equatable, Sendable {
+    public let tx: ClearSignUnsignedTx
+    public let binding: ClearSignReviewBinding
+    public let allowMainnet: Bool
+    public let riskAcknowledged: Bool
+    public let hardwareSignatureHex: String?
+    public let hardwareSignerAddress: String?
+    public let securityProfile: String?
+
+    public init(
+        tx: ClearSignUnsignedTx,
+        binding: ClearSignReviewBinding,
+        allowMainnet: Bool = false,
+        riskAcknowledged: Bool = false,
+        hardwareSignatureHex: String? = nil,
+        hardwareSignerAddress: String? = nil,
+        securityProfile: String? = nil
+    ) {
+        self.tx = tx
+        self.binding = binding
+        self.allowMainnet = allowMainnet
+        self.riskAcknowledged = riskAcknowledged
+        self.hardwareSignatureHex = hardwareSignatureHex
+        self.hardwareSignerAddress = hardwareSignerAddress
+        self.securityProfile = securityProfile
+    }
+}
+
+public struct Eip1559SignAndBroadcastResponse: ShieldedRPCModel, Equatable, Sendable {
+    public let status: String
+    public let chainId: UInt64
+    public let txHash: String
+    public let signerAddress: String
+    public let signerMode: String
+    public let routedViaTor: Bool
+    public let reviewBindingDigestHex: String
+    public let actionSummary: String
 }
 
 public struct WalletAllowanceRevokeBuildResponse: ShieldedRPCModel, Equatable, Sendable {
@@ -490,6 +398,242 @@ public struct SafeTxPreviewResponse: ShieldedRPCModel, Equatable, Sendable {
     public let binding: ClearSignReviewBinding
     public let policyDecision: SafePolicyDecisionModel?
     public let requiresExplicitRiskAck: Bool
+
+    public func asClearSignPreview(displayTx: ClearSignUnsignedTx) -> ClearSignPreviewResponse {
+        ClearSignPreviewResponse(
+            decoded: decoded,
+            risks: risks,
+            binding: ClearSignReviewBinding(
+                chainId: displayTx.chainId,
+                txSigningHashHex: safeTxHashHex,
+                txFieldsDigestHex: WalletClearSignGuard.txFieldsDigestHex(for: displayTx) ?? structHashHex,
+                localClearSigningDigestHex: binding.localClearSigningDigestHex,
+                humanIntent: binding.humanIntent
+            ),
+            simulation: nil,
+            requiresExplicitRiskAck: requiresExplicitRiskAck
+        )
+    }
+}
+
+public struct SafeStateRequest: ShieldedRPCModel, Equatable, Sendable {
+    public let safeAddress: String
+    public let securityProfile: String?
+
+    public init(safeAddress: String, securityProfile: String? = nil) {
+        self.safeAddress = safeAddress
+        self.securityProfile = securityProfile
+    }
+}
+
+public struct SafeStateResponse: ShieldedRPCModel, Equatable, Sendable {
+    public let chainId: UInt64
+    public let safeAddress: String
+    public let nonce: UInt64
+    public let threshold: UInt64
+    public let owners: [String]
+    public let routedViaTor: Bool
+}
+
+public struct SafeSignatureInputModel: ShieldedRPCModel, Equatable, Sendable {
+    public let kind: String
+    public let signer: String?
+    public let signatureHex: String?
+    public let signatureDataHex: String?
+
+    public static var localWallet: Self {
+        Self(kind: "local_wallet", signer: nil, signatureHex: nil, signatureDataHex: nil)
+    }
+
+    public init(
+        kind: String,
+        signer: String? = nil,
+        signatureHex: String? = nil,
+        signatureDataHex: String? = nil
+    ) {
+        self.kind = kind
+        self.signer = signer
+        self.signatureHex = signatureHex
+        self.signatureDataHex = signatureDataHex
+    }
+}
+
+public struct SafeTxExecuteRequest: ShieldedRPCModel, Equatable, Sendable {
+    public let safeTx: SafeTxInputModel
+    public let binding: ClearSignReviewBinding
+    public let signatures: [SafeSignatureInputModel]
+    public let policy: ZodiacDailyCapPolicyModel?
+    public let allowMainnet: Bool
+    public let riskAcknowledged: Bool
+    public let securityProfile: String?
+
+    public init(
+        safeTx: SafeTxInputModel,
+        binding: ClearSignReviewBinding,
+        signatures: [SafeSignatureInputModel] = [.localWallet],
+        policy: ZodiacDailyCapPolicyModel? = nil,
+        allowMainnet: Bool = false,
+        riskAcknowledged: Bool = false,
+        securityProfile: String? = nil
+    ) {
+        self.safeTx = safeTx
+        self.binding = binding
+        self.signatures = signatures
+        self.policy = policy
+        self.allowMainnet = allowMainnet
+        self.riskAcknowledged = riskAcknowledged
+        self.securityProfile = securityProfile
+    }
+}
+
+public struct SafeTxExecuteResponse: ShieldedRPCModel, Equatable, Sendable {
+    public let status: String
+    public let chainId: UInt64
+    public let safeAddress: String
+    public let safeTxHashHex: String
+    public let txHash: String
+    public let nonce: UInt64
+    public let signers: [String]
+    public let routedViaTor: Bool
+    public let actionSummary: String
+}
+
+public struct DefiReadStateRequest: ShieldedRPCModel, Equatable, Sendable {
+    public let module: String
+    public let owner: String?
+    public let vaultAddress: String?
+    public let morphoMarketIdHex: String?
+    public let ensName: String?
+    public let securityProfile: String?
+
+    public init(
+        module: String,
+        owner: String? = nil,
+        vaultAddress: String? = nil,
+        morphoMarketIdHex: String? = nil,
+        ensName: String? = nil,
+        securityProfile: String? = nil
+    ) {
+        self.module = module
+        self.owner = owner
+        self.vaultAddress = vaultAddress
+        self.morphoMarketIdHex = morphoMarketIdHex
+        self.ensName = ensName
+        self.securityProfile = securityProfile
+    }
+}
+
+public struct DefiStateFieldModel: ShieldedRPCModel, Equatable, Sendable, Identifiable {
+    public let label: String
+    public let value: String
+    public var id: String { label }
+}
+
+public struct DefiReadStateResponse: ShieldedRPCModel, Equatable, Sendable {
+    public let module: String
+    public let chainId: UInt64
+    public let owner: String
+    public let routedViaTor: Bool
+    public let summary: String
+    public let fields: [DefiStateFieldModel]
+}
+
+public struct DefiBuildPlanRequest: ShieldedRPCModel, Equatable, Sendable {
+    public let module: String
+    public let action: String
+    public let chainId: UInt64
+    public let from: String?
+    public let receiver: String?
+    public let safeAddress: String?
+    public let safeNonce: UInt64
+    public let resetApprovalAfter: Bool
+    public let vaultAddress: String?
+    public let assetToken: String?
+    public let amountRaw: String?
+    public let sellToken: String?
+    public let buyToken: String?
+    public let partSellAmountRaw: String?
+    public let minPartLimitRaw: String?
+    public let numParts: UInt64?
+    public let frequencySeconds: UInt64?
+    public let orderHashHex: String?
+    public let ensName: String?
+    public let ensResolver: String?
+    public let ensTargetAddress: String?
+    public let ensTextKey: String?
+    public let ensTextValue: String?
+    public let simulate: Bool
+    public let populateLiveParams: Bool
+    public let securityProfile: String?
+
+    public init(
+        module: String,
+        action: String,
+        chainId: UInt64,
+        from: String? = nil,
+        receiver: String? = nil,
+        safeAddress: String? = nil,
+        safeNonce: UInt64 = 0,
+        resetApprovalAfter: Bool = false,
+        vaultAddress: String? = nil,
+        assetToken: String? = nil,
+        amountRaw: String? = nil,
+        sellToken: String? = nil,
+        buyToken: String? = nil,
+        partSellAmountRaw: String? = nil,
+        minPartLimitRaw: String? = nil,
+        numParts: UInt64? = nil,
+        frequencySeconds: UInt64? = nil,
+        orderHashHex: String? = nil,
+        ensName: String? = nil,
+        ensResolver: String? = nil,
+        ensTargetAddress: String? = nil,
+        ensTextKey: String? = nil,
+        ensTextValue: String? = nil,
+        simulate: Bool = false,
+        populateLiveParams: Bool = false,
+        securityProfile: String? = nil
+    ) {
+        self.module = module
+        self.action = action
+        self.chainId = chainId
+        self.from = from
+        self.receiver = receiver
+        self.safeAddress = safeAddress
+        self.safeNonce = safeNonce
+        self.resetApprovalAfter = resetApprovalAfter
+        self.vaultAddress = vaultAddress
+        self.assetToken = assetToken
+        self.amountRaw = amountRaw
+        self.sellToken = sellToken
+        self.buyToken = buyToken
+        self.partSellAmountRaw = partSellAmountRaw
+        self.minPartLimitRaw = minPartLimitRaw
+        self.numParts = numParts
+        self.frequencySeconds = frequencySeconds
+        self.orderHashHex = orderHashHex
+        self.ensName = ensName
+        self.ensResolver = ensResolver
+        self.ensTargetAddress = ensTargetAddress
+        self.ensTextKey = ensTextKey
+        self.ensTextValue = ensTextValue
+        self.simulate = simulate
+        self.populateLiveParams = populateLiveParams
+        self.securityProfile = securityProfile
+    }
+}
+
+public struct DefiBuildPlanResponse: ShieldedRPCModel, Equatable, Sendable {
+    public let module: String
+    public let action: String
+    public let executionMode: String
+    public let atomicBatch: Bool
+    public let tx: ClearSignUnsignedTx?
+    public let clearSignPreview: ClearSignPreviewResponse?
+    public let safeTx: SafeTxInputModel?
+    public let safePreview: SafeTxPreviewResponse?
+    public let orderHashHex: String?
+    public let notes: [String]
 }
 
 public struct HardwareSignTxRequest: ShieldedRPCModel, Equatable, Sendable {
@@ -573,38 +717,37 @@ public struct WalletDeFiModuleDescriptor: Identifiable, Equatable, Sendable {
         .init(
             id: "allowance-revoker",
             title: "Token Allowances",
-            summary:
-                "Inspect active ERC-20 spending approvals over Tor and verify clear-signed revoke plans (on-chain broadcast not yet enabled).",
-            statusLabel: "Live scan · preview revoke",
+            summary: "Inspect active ERC-20 approvals over Tor and broadcast clear-signed revokes.",
+            statusLabel: "Live scan · live revoke",
             isActive: true
         ),
         .init(
             id: "morpho",
             title: "Morpho Earn & Borrow",
-            summary: "Atomic exact-amount approve + vault supply via Safe MultiSendCallOnly.",
-            statusLabel: "Planned",
-            isActive: false
+            summary: "ERC-4626 vaults and Morpho Blue with atomic exact-amount Safe MultiSendCallOnly batches.",
+            statusLabel: "Live · Clear-Sign + Safe",
+            isActive: true
         ),
         .init(
             id: "stake-eth",
             title: "Stake ETH",
-            summary: "Direct native staking with Clear-Signing review and pre-sign simulation.",
-            statusLabel: "Planned",
-            isActive: false
+            summary: "Lido stETH/wstETH and Rocket Pool rETH with live rates and Clear-Signing.",
+            statusLabel: "Live · Lido & Rocket Pool",
+            isActive: true
         ),
         .init(
             id: "cow-orders",
             title: "CoW Standing Orders",
-            summary: "TWAP, daily DCA, and stop-loss orders with ComposableCoW Clear-Signing.",
-            statusLabel: "Planned",
-            isActive: false
+            summary: "ComposableCoW TWAP and daily DCA orders with exact-budget Safe batching.",
+            statusLabel: "Live · ComposableCoW",
+            isActive: true
         ),
         .init(
             id: "ens-manager",
             title: "ENS Manager",
-            summary: "Tor-routed ENS resolution and reverse primary name updates.",
-            statusLabel: "Planned",
-            isActive: false
+            summary: "Tor-routed forward/reverse lookup and primary name, address, or text updates.",
+            statusLabel: "Live · Tor ENS",
+            isActive: true
         ),
     ]
 }
@@ -660,17 +803,26 @@ public enum WalletClearSignGuard {
         preview.risks.map(\.severity).max()
     }
 
+    public static func isMainnetChain(_ chainId: UInt64) -> Bool {
+        chainId == 1 || chainId == 42_161 || chainId == 137 || chainId == 8_453
+    }
+
     public static func approveDisabledReason(
         preview: ClearSignPreviewResponse,
         tx: ClearSignUnsignedTx,
         isOffline: Bool,
-        riskAcknowledged: Bool
+        riskAcknowledged: Bool,
+        allowMainnet: Bool = true,
+        isPreviewOnly: Bool = false
     ) -> String? {
         if isOffline {
             return "Offline mode is active — network signing is paused."
         }
         if isMutated(tx: tx, against: preview.binding) {
             return "Transaction changed after review. Close and re-verify before confirming."
+        }
+        if !isPreviewOnly && isMainnetChain(tx.chainId) && !allowMainnet {
+            return "Mainnet broadcast is off by default. Enable mainnet opt-in above to continue."
         }
         if preview.requiresExplicitRiskAck && !riskAcknowledged {
             return "Confirm that you understand the safety warning above first."
@@ -682,13 +834,17 @@ public enum WalletClearSignGuard {
         preview: ClearSignPreviewResponse,
         tx: ClearSignUnsignedTx,
         isOffline: Bool,
-        riskAcknowledged: Bool
+        riskAcknowledged: Bool,
+        allowMainnet: Bool = true,
+        isPreviewOnly: Bool = false
     ) -> Bool {
         approveDisabledReason(
             preview: preview,
             tx: tx,
             isOffline: isOffline,
-            riskAcknowledged: riskAcknowledged
+            riskAcknowledged: riskAcknowledged,
+            allowMainnet: allowMainnet,
+            isPreviewOnly: isPreviewOnly
         ) == nil
     }
 

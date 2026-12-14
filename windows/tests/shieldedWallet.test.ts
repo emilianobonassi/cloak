@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   FALLBACK_SHIELDED_CHAINS,
+  HARDWARE_TX_SIGNING_DISCLOSURE,
   buildActivityCsv,
   buildActivityReceiptJson,
   chainDisplayName,
   chainIdToNetworkKey,
+  evaluateClearSignApprovalGate,
   evaluatePhase3SwapHints,
   evaluatePrivacyAuditChecks,
   evaluatePrivacyHints,
@@ -16,6 +18,8 @@ import {
   formatShieldedCeiling,
   formatShieldedEntry,
   formatShieldedUnits,
+  hasClearSignTxChanged,
+  isMainnetChainId,
   isQuoteExpired,
   isSweepDestinationAllowed0zk,
   networkKeyToChainId,
@@ -236,4 +240,73 @@ test("Audit hardening & break-ui formatters handle positive sub-micro dust, NaN,
   const personaHints = evaluatePrivacyHints({ kind: "withdraw", symbol: "USDC", decimals: 6, amountUnits: "100000000", transportMode: "tor", buckets: [], recentActivity: [], notes: [], recipientAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", knownPersonas: [{ label: "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen", address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }] });
   assert.ok(personaHints.find((h) => h.id === "persona-collision")?.title.includes("…"));
   assert.equal(snapToCleanBucket(12_345_678.9, "USDC")?.rem, "12,344,678.90 USDC");
+});
+
+test("Windows/Linux clear-sign approval gate enforces mainnet opt-in, mutation guard, risk ack, and honest hardware disclosure", () => {
+  assert.equal(isMainnetChainId(1), true);
+  assert.equal(isMainnetChainId(8453), true);
+  assert.equal(isMainnetChainId(42161), true);
+  assert.equal(isMainnetChainId(137), true);
+  assert.equal(isMainnetChainId(31337), false);
+  assert.equal(isMainnetChainId(11155111), false);
+
+  const tx = {
+    chainId: 1,
+    nonce: 4,
+    maxPriorityFeePerGasWei: "100000000",
+    maxFeePerGasWei: "2000000000",
+    gasLimit: 65000,
+    to: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+    valueWei: "0",
+    dataHex: "0x095ea7b3",
+  };
+  const preview = {
+    requiresExplicitRiskAck: false,
+    binding: {
+      chainId: 1,
+      txSigningHashHex: "0x11",
+      txFieldsDigestHex: "0x22",
+      localClearSigningDigestHex: "0x33",
+      humanIntent: {
+        actionSummary: "Revoke USDC allowance",
+        chainId: 1,
+        recipientDisplay: "0xC92E8bdf79f0507f65a392b0ab4667716BFE0110",
+        assetSymbol: "USDC",
+        amountDecimal: "0",
+        maxNetworkFeeWei: "130000000000000",
+        protocolProfileId: "cloak-eip1559-erc7730/v1",
+      },
+    },
+  };
+
+  assert.match(
+    evaluateClearSignApprovalGate({ chainId: 1, preview, mutated: false, isOffline: false, allowMainnet: false, riskAcknowledged: false }) ?? "",
+    /Mainnet broadcast is off by default/,
+  );
+  assert.equal(
+    evaluateClearSignApprovalGate({ chainId: 1, preview, mutated: false, isOffline: false, allowMainnet: true, riskAcknowledged: false }),
+    null,
+  );
+  const sepoliaPreview = { ...preview, binding: { ...preview.binding, chainId: 11155111 } };
+  assert.equal(
+    evaluateClearSignApprovalGate({ chainId: 11155111, preview: sepoliaPreview, mutated: false, isOffline: false, allowMainnet: false, riskAcknowledged: false }),
+    null,
+  );
+  assert.match(
+    evaluateClearSignApprovalGate({ chainId: 1, preview, mutated: false, isOffline: true, allowMainnet: true, riskAcknowledged: true }) ?? "",
+    /Offline mode/,
+  );
+  assert.match(
+    evaluateClearSignApprovalGate({ chainId: 1, preview: { ...preview, requiresExplicitRiskAck: true }, mutated: false, isOffline: false, allowMainnet: true, riskAcknowledged: false }) ?? "",
+    /safety warning/,
+  );
+  assert.equal(hasClearSignTxChanged(tx, { ...tx }), false);
+  assert.equal(hasClearSignTxChanged(tx, { ...tx, nonce: 5 }), true);
+  assert.equal(hasClearSignTxChanged(tx, { ...tx, valueWei: "1" }), true);
+  assert.equal(hasClearSignTxChanged(tx, { ...tx, dataHex: "0x095ea7b4" }), true);
+  assert.match(
+    evaluateClearSignApprovalGate({ chainId: 1, preview, mutated: true, isOffline: false, allowMainnet: true, riskAcknowledged: true }) ?? "",
+    /changed after review/,
+  );
+  assert.match(HARDWARE_TX_SIGNING_DISCLOSURE, /NOT yet been independently verified on real hardware/);
 });

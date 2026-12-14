@@ -2,19 +2,87 @@ import CloakChat
 import CloakControl
 import SwiftUI
 
-/// Native macOS Token Allowance Inspector & Clear-Signing Revoke Previewer,
-/// plus Safe Vault guardrails and native local DeFi module catalog (zero webview, zero mkcert).
+/// Native macOS Signer & Local DeFi Hub (zero webview, zero mkcert):
+/// 1. Live ERC-20 Token Allowance Scanner & Clear-Signed Broadcast Revoker
+/// 2. Gnosis Safe v1.4.1 Vault State, Zodiac Roles Guardrails & `execTransaction`
+/// 3. Native Local DeFi Modules: Morpho Earn/Borrow, Stake ETH, CoW Standing Orders, ENS Manager
 struct WalletAllowanceView: View {
     let wallet: ShieldedWallet
 
+    private enum ToolTab: String, CaseIterable, Identifiable {
+        case allowances = "Allowances"
+        case safeVault = "Safe Vault"
+        case defi = "DeFi Tools"
+        var id: Self { self }
+    }
+
+    private enum DefiKind: String, CaseIterable, Identifiable {
+        case morpho = "Morpho"
+        case stakeEth = "Stake ETH"
+        case cowOrders = "CoW Orders"
+        case ens = "ENS"
+        var id: Self { self }
+        var moduleKey: String {
+            switch self {
+            case .morpho: "morpho"
+            case .stakeEth: "stake_eth"
+            case .cowOrders: "cow_orders"
+            case .ens: "ens"
+            }
+        }
+    }
+
+    private struct OutcomeBanner: Equatable {
+        enum Kind { case confirmed, submitted, reverted, preview }
+        let kind: Kind
+        let title: String
+        let detail: String
+        let txHash: String?
+    }
+
+    private struct ReviewSheetItem: Identifiable {
+        enum Mode {
+            case allowanceRevoke(WalletAllowanceRevokeBuildResponse)
+            case defiEoa(ClearSignUnsignedTx, ClearSignPreviewResponse)
+            case safeExec(SafeTxInputModel, SafeTxPreviewResponse)
+        }
+        let mode: Mode
+        var id: String {
+            switch mode {
+            case .allowanceRevoke(let r): r.preview.binding.localClearSigningDigestHex
+            case .defiEoa(_, let p): p.binding.localClearSigningDigestHex
+            case .safeExec(_, let p): p.binding.localClearSigningDigestHex
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
+    @State private var tab: ToolTab = .allowances
     @State private var allowances: [WalletAllowanceEntry] = []
     @State private var scanning = false
     @State private var scannedOnce = false
-    @State private var buildingRevokeId: String?
-    @State private var pendingRevoke: WalletAllowanceRevokeBuildResponse?
-    @State private var previewNotice: String?
+    @State private var busyActionId: String?
+    @State private var reviewItem: ReviewSheetItem?
+    @State private var outcome: OutcomeBanner?
     @State private var errorMessage: String?
+
+    // Safe Vault state
+    @State private var safeAddress = ""
+    @State private var safeState: SafeStateResponse?
+    @State private var safeUseMode = false
+
+    // Local DeFi state
+    @State private var defiKind: DefiKind = .stakeEth
+    @State private var defiState: DefiReadStateResponse?
+    @State private var defiAmountRaw = ""
+    @State private var defiVaultOrTarget = ""
+    @State private var defiTokenA = ""
+    @State private var defiTokenB = ""
+    @State private var defiMinOutRaw = ""
+    @State private var defiParts = "7"
+    @State private var defiFreqSecs = "86400"
+    @State private var defiEnsName = ""
+    @State private var defiAction = "lido_stake"
 
     private var canRunNetworkChecks: Bool {
         wallet.hasOpenedSession && wallet.canRunTorAllowanceRPC
@@ -22,141 +90,56 @@ struct WalletAllowanceView: View {
 
     private var unavailableReason: (title: String, message: String)? {
         if !wallet.hasOpenedSession {
-            return (
-                "Wallet not opened",
-                "Open your Private Funds wallet first to scan active token approvals over Tor."
-            )
+            return ("Wallet not opened", "Open your Private Funds wallet first to inspect allowances, Safe vaults, or live DeFi state over Tor.")
         }
         if !wallet.online {
-            return (
-                "Offline mode",
-                "Local only pauses network allowance checks. Switch to Anon Cloud or Private Cloud with Tor to scan."
-            )
+            return ("Offline mode", "Local only pauses network reads and broadcasts. Switch to Anon Cloud or Private Cloud with Tor to continue.")
         }
-        if wallet.isTransportOffline {
-            return (
-                "Tor required",
-                "Tor is not connected yet. Wait for Tor to finish connecting to scan token allowances."
-            )
-        }
-        if !wallet.canRunTorAllowanceRPC {
-            return (
-                "Tor required",
-                "Allowance scans and pre-sign simulation require Tor routing. Enable Tor routing in Security Profile settings to scan."
-            )
+        if wallet.isTransportOffline || !wallet.canRunTorAllowanceRPC {
+            return ("Tor required", "Live reads, simulation, and broadcasts require Tor routing (except on local test chain).")
         }
         return nil
     }
 
     var body: some View {
         ActionSheetChrome(
-            title: "Token Allowances & Signer",
-            subtitle: "Inspect active token approvals over Tor and preview clear-signed revokes.",
+            title: "Signer, Safe & Local DeFi",
+            subtitle: "Clear-signed revokes, Safe v1.4.1 execution, and local DeFi over Tor.",
             symbol: "hand.raised.shield.fill",
-            width: 600,
-            minWidth: 360,
-            height: 560,
+            width: 640,
+            minWidth: 380,
+            height: 600,
             onDismissRequest: { dismiss() }
         ) {
-            HStack(spacing: 6) {
-                if scanning {
-                    ProgressView().controlSize(.mini)
+            Picker("Section", selection: $tab) {
+                ForEach(ToolTab.allCases) { item in
+                    Text(item.rawValue).tag(item)
                 }
-                Button(scanning ? "Scanning…" : "Scan Allowances") {
-                    Task { await scan() }
-                }
-                .controlSize(.small)
-                .disabled(!canRunNetworkChecks || scanning)
-                .fixedSize()
-                .help(
-                    unavailableReason?.message
-                        ?? "Check active ERC-20 spending approvals over Tor."
-                )
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 280)
         } content: {
             Form {
                 if let unavailable = unavailableReason {
                     Section {
-                        InlineNoticeBanner(
-                            unavailable.message,
-                            title: unavailable.title,
-                            tone: .off
-                        )
+                        InlineNoticeBanner(unavailable.message, title: unavailable.title, tone: .off)
                     }
                 }
 
-                Section("Active Token Approvals") {
-                    if allowances.isEmpty {
-                        Text(
-                            scannedOnce
-                                ? "No active token spending approvals found for your wallet."
-                                : "Click Scan Allowances to check active ERC-20 approvals for CoW, Permit2, Uniswap, and Morpho over Tor."
-                        )
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(allowances) { entry in
-                            AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(entry.spenderLabel)
-                                            .font(.callout.weight(.medium))
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .help(entry.spender)
-                                        if entry.isUnlimited {
-                                            ShieldedWalletPill(words: "Unlimited", color: .red)
-                                        }
-                                    }
-                                    Text(entry.allowanceFormatted)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            } trailing: {
-                                Button(
-                                    buildingRevokeId == entry.id
-                                        ? "Preparing…"
-                                        : "Preview Revoke…"
-                                ) {
-                                    Task { await prepareRevoke(entry) }
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.cloakProminent)
-                                .disabled(!canRunNetworkChecks || buildingRevokeId != nil)
-                                .fixedSize()
-                            }
-                        }
-                    }
-                }
-
-                Section("Safe Vault Guardrails") {
-                    Text(
-                        "Safe v1.4.1 batches use MultiSendCallOnly (zero delegatecall), enforce exact-amount approvals, apply Zodiac Roles daily spending caps for Touch ID, and require a 7-day cancel window for social recovery."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                    ForEach(WalletDeFiModuleDescriptor.catalog) { module in
-                        LabeledContent(module.title) {
-                            Text(module.statusLabel)
-                                .font(.caption)
-                                .foregroundStyle(module.isActive ? .orange : .secondary)
-                        }
-                        .help(module.summary)
-                    }
-                }
-
-                if let previewNotice {
+                if let outcome {
                     Section {
-                        InlineNoticeBanner(
-                            previewNotice,
-                            title: "Preview only — not broadcast on-chain",
-                            tone: .attention
-                        )
+                        outcomeBannerView(outcome)
                     }
+                }
+
+                switch tab {
+                case .allowances:
+                    allowancesSections
+                case .safeVault:
+                    safeVaultSections
+                case .defi:
+                    defiSections
                 }
 
                 if let errorMessage {
@@ -168,84 +151,467 @@ struct WalletAllowanceView: View {
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
         } footer: {
+            Text(
+                WalletClearSignGuard.isMainnetChain(wallet.network.chainId)
+                    ? "Mainnet (Chain \(wallet.network.chainId)): opt-in required per tx"
+                    : "Test network (Chain \(wallet.network.chainId)): broadcast enabled"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
             Spacer()
             Button("Done") { dismiss() }
                 .keyboardShortcut(.defaultAction)
                 .fixedSize()
         }
         .textSelection(.enabled)
-        .sheet(
-            item: Binding<RevokeSheetItem?>(
-                get: { pendingRevoke.map(RevokeSheetItem.init) },
-                set: { pendingRevoke = $0?.payload }
-            )
-        ) { item in
-            WalletClearSignSheet(
-                tx: item.payload.tx,
-                preview: item.payload.preview,
-                isOffline: wallet.isTransportOffline,
-                isPreviewOnly: true
-            ) { signer, usbDevice in
-                let lockPrefix = item.payload.preview.binding.localClearSigningDigestHex.prefix(14)
-                switch signer {
-                case .eoaTouchID:
-                    try await OwnerAuth.authenticateForSigning(
-                        reason: "verify local revoke preview (not yet broadcast on-chain)",
-                        bypassGrace: true
-                    )
-                    previewNotice =
-                        "Revoke preview verified locally with Touch ID and bound to review lock \(lockPrefix)… — NOT broadcast on-chain yet. Your on-chain allowance is still active."
-                case .usbHardware:
-                    guard let device = usbDevice, device.versionAllowed else {
-                        throw WalletAllowancePreviewError.noAllowedHardwareDevice
-                    }
-                    guard let publicAddress = wallet.openedPublicAddress else {
-                        throw WalletAllowancePreviewError.missingPublicAddress
-                    }
-                    let hwRequest = HardwareSignTxRequest(
-                        vendor: device.vendor,
-                        model: device.model,
-                        transport: device.transport,
-                        firmwareVersion: device.firmwareVersion,
-                        appVersion: device.appVersion,
-                        accountIndex: 0,
-                        deviceAddress: publicAddress,
-                        binding: item.payload.preview.binding,
-                        tx: item.payload.tx
-                    )
-                    let hwResponse = try await wallet.hardwareSignTx(hwRequest)
-                    previewNotice =
-                        "Prepared \(hwResponse.hidPacketsHex.count) USB HID signing packet(s) for \(device.vendor.capitalized) \(device.model) bound to review lock \(lockPrefix)… — NOT signed on physical hardware or broadcast on-chain yet. Your on-chain allowance is still active."
-                case .safeSecureEnclave:
-                    throw WalletAllowancePreviewError.safeExecutionNotWired
+        .onChange(of: defiKind) { _, next in
+            defiState = nil
+            switch next {
+            case .morpho: defiAction = "earn_deposit"
+            case .stakeEth: defiAction = "lido_stake"
+            case .cowOrders: defiAction = "create_twap"
+            case .ens: defiAction = "set_primary_name"
+            }
+        }
+        .sheet(item: $reviewItem) { item in
+            reviewSheet(for: item)
+        }
+    }
+
+    @ViewBuilder
+    private func outcomeBannerView(_ banner: OutcomeBanner) -> some View {
+        let tone: Tone = switch banner.kind {
+        case .confirmed: .ready
+        case .submitted, .preview: .attention
+        case .reverted: .blocked
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            InlineNoticeBanner(banner.detail, title: banner.title, tone: tone)
+            if let txHash = banner.txHash {
+                HStack(spacing: 6) {
+                    Text(txHash)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(txHash)
+                    ShieldedCopyButton(text: txHash, sensitive: false, label: "Copy Tx Hash")
+                        .fixedSize()
                 }
             }
         }
     }
 
-    private enum WalletAllowancePreviewError: LocalizedError {
-        case noAllowedHardwareDevice
-        case missingPublicAddress
-        case safeExecutionNotWired
+    @ViewBuilder
+    private var allowancesSections: some View {
+        Section {
+            HStack {
+                Text("Check active ERC-20 spending approvals over Tor and broadcast exact zero-allowance revokes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(scanning ? "Scanning…" : "Scan Allowances") {
+                    Task { await scanAllowances() }
+                }
+                .controlSize(.small)
+                .disabled(!canRunNetworkChecks || scanning)
+                .fixedSize()
+            }
+        } header: {
+            Text("Active Token Approvals")
+        }
 
-        var errorDescription: String? {
-            switch self {
-            case .noAllowedHardwareDevice:
-                "Connect an allowed USB Ledger or Trezor device to prepare USB signing packets."
-            case .missingPublicAddress:
-                "Open a spend-capable wallet with an Ethereum address to prepare USB signing packets."
-            case .safeExecutionNotWired:
-                "Safe Vault on-chain execution is not wired yet."
+        Section {
+            if allowances.isEmpty {
+                Text(
+                    scannedOnce
+                        ? "No active token spending approvals found for your wallet."
+                        : "Click Scan Allowances to inspect CoW, Permit2, Uniswap, and Morpho approvals over Tor."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(allowances) { entry in
+                    AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(entry.spenderLabel)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(entry.spender)
+                                if entry.isUnlimited {
+                                    ShieldedWalletPill(words: "Unlimited", color: .red)
+                                }
+                            }
+                            Text(entry.allowanceFormatted)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } trailing: {
+                        Button(busyActionId == entry.id ? "Preparing…" : "Revoke Access…") {
+                            Task { await prepareRevoke(entry) }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.cloakProminent)
+                        .disabled(!canRunNetworkChecks || busyActionId != nil)
+                        .fixedSize()
+                    }
+                }
             }
         }
     }
 
-    private struct RevokeSheetItem: Identifiable {
-        let payload: WalletAllowanceRevokeBuildResponse
-        var id: String { payload.preview.binding.localClearSigningDigestHex }
+    @ViewBuilder
+    private var safeVaultSections: some View {
+        Section("Gnosis Safe v1.4.1 Vault") {
+            TextField("Safe address (0x…)", text: $safeAddress)
+                .font(.callout.monospaced())
+            HStack {
+                Toggle("Route DeFi plans through this Safe (atomic MultiSendCallOnly)", isOn: $safeUseMode)
+                    .toggleStyle(.checkbox)
+                    .disabled(safeAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button(busyActionId == "safe-state" ? "Loading…" : "Inspect Safe") {
+                    Task { await loadSafeState() }
+                }
+                .controlSize(.small)
+                .disabled(!canRunNetworkChecks || safeAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busyActionId != nil)
+                .fixedSize()
+            }
+
+            if let safeState {
+                LabeledContent("On-chain nonce") { Text("\(safeState.nonce)").monospacedDigit() }
+                LabeledContent("Threshold") { Text("\(safeState.threshold) of \(safeState.owners.count)").monospacedDigit() }
+                ForEach(Array(safeState.owners.enumerated()), id: \.offset) { idx, owner in
+                    LabeledContent("Owner \(idx + 1)") {
+                        Text(owner).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
+        }
+
+        Section("Safe Guardrails & Modules") {
+            Text(
+                "Safe batches strictly use MultiSendCallOnly (zero inner delegatecall), exact-amount approvals, per-spender Zodiac Roles daily cap accounting, and a 7-day recovery cancel window."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            ForEach(WalletDeFiModuleDescriptor.catalog) { module in
+                LabeledContent(module.title) {
+                    Text(module.statusLabel)
+                        .font(.caption)
+                        .foregroundStyle(module.isActive ? .green : .secondary)
+                }
+                .help(module.summary)
+            }
+        }
     }
 
-    private func scan() async {
+    @ViewBuilder
+    private var defiSections: some View {
+        Section("Local DeFi Module") {
+            Picker("Module", selection: $defiKind) {
+                ForEach(DefiKind.allCases) { kind in
+                    Text(kind.rawValue).tag(kind)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            switch defiKind {
+            case .morpho:
+                Picker("Action", selection: $defiAction) {
+                    Text("Vault Deposit (Earn)").tag("earn_deposit")
+                    Text("Vault Withdraw").tag("earn_withdraw")
+                }
+                TextField("MetaMorpho Vault address (0x…)", text: $defiVaultOrTarget).font(.callout.monospaced())
+                TextField("Asset token address for Safe batch (optional 0x…)", text: $defiTokenA).font(.callout.monospaced())
+                TextField("Exact amount (raw token units)", text: $defiAmountRaw).font(.callout.monospaced())
+            case .stakeEth:
+                Picker("Provider", selection: $defiAction) {
+                    Text("Lido Stake ETH → stETH").tag("lido_stake")
+                    Text("Lido Wrap stETH → wstETH").tag("lido_wrap")
+                    Text("Lido Unwrap wstETH → stETH").tag("lido_unwrap")
+                    Text("Rocket Pool Stake ETH → rETH").tag("rocketpool_stake")
+                }
+                TextField("Exact amount (wei)", text: $defiAmountRaw).font(.callout.monospaced())
+            case .cowOrders:
+                Picker("Order Action", selection: $defiAction) {
+                    Text("Create TWAP / Daily DCA").tag("create_twap")
+                    Text("Cancel Standing Order").tag("cancel_order")
+                }
+                if defiAction == "create_twap" {
+                    TextField("Sell token (0x…)", text: $defiTokenA).font(.callout.monospaced())
+                    TextField("Buy token (0x…)", text: $defiTokenB).font(.callout.monospaced())
+                    TextField("Sell amount per part (raw units)", text: $defiAmountRaw).font(.callout.monospaced())
+                    TextField("Minimum buy per part (raw units)", text: $defiMinOutRaw).font(.callout.monospaced())
+                    HStack {
+                        TextField("Parts (1–365)", text: $defiParts).font(.callout.monospaced())
+                        TextField("Interval (sec)", text: $defiFreqSecs).font(.callout.monospaced())
+                    }
+                } else {
+                    TextField("Order hash (0x… 32 bytes)", text: $defiVaultOrTarget).font(.callout.monospaced())
+                }
+            case .ens:
+                Picker("ENS Action", selection: $defiAction) {
+                    Text("Set Primary Reverse Name").tag("set_primary_name")
+                    Text("Set Forward Address").tag("set_addr")
+                    Text("Set Text Record").tag("set_text")
+                }
+                TextField("ENS name (e.g. alice.eth)", text: $defiEnsName)
+                if defiAction != "set_primary_name" {
+                    TextField("Resolver contract (0x…)", text: $defiVaultOrTarget).font(.callout.monospaced())
+                }
+                if defiAction == "set_addr" {
+                    TextField("Target Ethereum address (0x…)", text: $defiTokenA).font(.callout.monospaced())
+                } else if defiAction == "set_text" {
+                    TextField("Record key (e.g. url)", text: $defiTokenA)
+                    TextField("Record value", text: $defiTokenB)
+                }
+            }
+
+            HStack {
+                Button(busyActionId == "defi-read" ? "Checking…" : "Check Live State") {
+                    Task { await readDefiState() }
+                }
+                .controlSize(.small)
+                .disabled(!canRunNetworkChecks || busyActionId != nil)
+                .fixedSize()
+                Spacer()
+                Button(busyActionId == "defi-build" ? "Building…" : "Review Clear-Sign Plan…") {
+                    Task { await buildDefiPlan() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.cloakProminent)
+                .disabled(busyActionId != nil)
+                .fixedSize()
+            }
+        }
+
+        if let defiState {
+            Section(defiState.summary) {
+                ForEach(defiState.fields) { field in
+                    LabeledContent(field.label) {
+                        Text(field.value)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(field.value)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reviewSheet(for item: ReviewSheetItem) -> some View {
+        switch item.mode {
+        case .allowanceRevoke(let payload):
+            WalletClearSignSheet(
+                tx: payload.tx,
+                preview: payload.preview,
+                isOffline: wallet.isTransportOffline,
+                isPreviewOnly: false
+            ) { signer, usbDevice, allowMainnet, riskAck in
+                try await handleEip1559Confirm(
+                    tx: payload.tx,
+                    preview: payload.preview,
+                    isRevoke: true,
+                    signer: signer,
+                    usbDevice: usbDevice,
+                    allowMainnet: allowMainnet,
+                    riskAck: riskAck
+                )
+            }
+        case .defiEoa(let tx, let preview):
+            WalletClearSignSheet(
+                tx: tx,
+                preview: preview,
+                isOffline: wallet.isTransportOffline,
+                isPreviewOnly: false
+            ) { signer, usbDevice, allowMainnet, riskAck in
+                try await handleEip1559Confirm(
+                    tx: tx,
+                    preview: preview,
+                    isRevoke: false,
+                    signer: signer,
+                    usbDevice: usbDevice,
+                    allowMainnet: allowMainnet,
+                    riskAck: riskAck
+                )
+            }
+        case .safeExec(let safeTx, let safePreview):
+            let displayTx = ClearSignUnsignedTx(
+                chainId: safeTx.chainId,
+                nonce: safeTx.nonce,
+                to: safeTx.to,
+                valueWei: safeTx.valueWei,
+                dataHex: safeTx.dataHex
+            )
+            let previewAdapter = safePreview.asClearSignPreview(displayTx: displayTx)
+            WalletClearSignSheet(
+                tx: displayTx,
+                preview: previewAdapter,
+                isOffline: wallet.isTransportOffline,
+                isPreviewOnly: false,
+                initialSigner: .safeSecureEnclave
+            ) { signer, usbDevice, allowMainnet, riskAck in
+                try await handleSafeConfirm(
+                    safeTx: safeTx,
+                    safePreview: safePreview,
+                    signer: signer,
+                    usbDevice: usbDevice,
+                    allowMainnet: allowMainnet,
+                    riskAck: riskAck
+                )
+            }
+        }
+    }
+
+    private func handleEip1559Confirm(
+        tx: ClearSignUnsignedTx,
+        preview: ClearSignPreviewResponse,
+        isRevoke: Bool,
+        signer: WalletSignerMethod,
+        usbDevice: HardwareDeviceInfo?,
+        allowMainnet: Bool,
+        riskAck: Bool
+    ) async throws {
+        switch signer {
+        case .eoaTouchID:
+            try await OwnerAuth.authenticateForSigning(
+                reason: isRevoke ? "sign and broadcast token allowance revoke" : "sign and broadcast clear-signed transaction",
+                bypassGrace: true
+            )
+            let req = Eip1559SignAndBroadcastRequest(
+                tx: tx,
+                binding: preview.binding,
+                allowMainnet: allowMainnet,
+                riskAcknowledged: riskAck,
+                securityProfile: wallet.securityProfile.rawValue
+            )
+            let resp = isRevoke
+                ? try await wallet.broadcastAllowanceRevoke(req)
+                : try await wallet.signAndBroadcastEip1559(req)
+            setOutcome(status: resp.status, summary: resp.actionSummary, txHash: resp.txHash, viaTor: resp.routedViaTor)
+            if isRevoke && resp.status == "confirmed" {
+                await scanAllowances()
+            }
+        case .usbHardware:
+            guard let device = usbDevice, device.versionAllowed else {
+                throw WalletToolError.noAllowedHardwareDevice
+            }
+            guard let publicAddress = wallet.openedPublicAddress else {
+                throw WalletToolError.missingPublicAddress
+            }
+            let hwResp = try await wallet.hardwareSignTx(
+                HardwareSignTxRequest(
+                    vendor: device.vendor,
+                    model: device.model,
+                    transport: device.transport,
+                    firmwareVersion: device.firmwareVersion,
+                    appVersion: device.appVersion,
+                    accountIndex: 0,
+                    deviceAddress: publicAddress,
+                    binding: preview.binding,
+                    tx: tx
+                )
+            )
+            outcome = OutcomeBanner(
+                kind: .preview,
+                title: "USB HID packets prepared (not broadcast)",
+                detail: "Prepared \(hwResp.hidPacketsHex.count) USB HID packet(s) for \(device.vendor.capitalized) \(device.model). \(ShieldedHardwareDisclosure.txSigningNotice)",
+                txHash: nil
+            )
+        case .safeSecureEnclave:
+            throw WalletToolError.useSafeTab
+        }
+    }
+
+    private func handleSafeConfirm(
+        safeTx: SafeTxInputModel,
+        safePreview: SafeTxPreviewResponse,
+        signer: WalletSignerMethod,
+        usbDevice: HardwareDeviceInfo?,
+        allowMainnet: Bool,
+        riskAck: Bool
+    ) async throws {
+        if signer == .usbHardware {
+            guard let device = usbDevice, device.versionAllowed else {
+                throw WalletToolError.noAllowedHardwareDevice
+            }
+            guard let publicAddress = wallet.openedPublicAddress else {
+                throw WalletToolError.missingPublicAddress
+            }
+            let hwResp = try await wallet.hardwareSignTx(
+                HardwareSignTxRequest(
+                    vendor: device.vendor,
+                    model: device.model,
+                    transport: device.transport,
+                    firmwareVersion: device.firmwareVersion,
+                    appVersion: device.appVersion,
+                    accountIndex: 0,
+                    deviceAddress: publicAddress,
+                    binding: safePreview.binding,
+                    safeTx: safeTx
+                )
+            )
+            outcome = OutcomeBanner(
+                kind: .preview,
+                title: "Safe EIP-712 USB HID packets prepared (not broadcast)",
+                detail: "Prepared \(hwResp.hidPacketsHex.count) EIP-712 USB HID packet(s) for Safe hash \(safePreview.safeTxHashHex.prefix(14))…. \(ShieldedHardwareDisclosure.txSigningNotice)",
+                txHash: nil
+            )
+            return
+        }
+        try await OwnerAuth.authenticateForSigning(reason: "sign and execute Gnosis Safe transaction", bypassGrace: true)
+        let resp = try await wallet.executeSafeTx(
+            SafeTxExecuteRequest(
+                safeTx: safeTx,
+                binding: safePreview.binding,
+                signatures: [.localWallet],
+                allowMainnet: allowMainnet,
+                riskAcknowledged: riskAck,
+                securityProfile: wallet.securityProfile.rawValue
+            )
+        )
+        setOutcome(status: resp.status, summary: resp.actionSummary, txHash: resp.txHash, viaTor: resp.routedViaTor)
+    }
+
+    private func setOutcome(status: String, summary: String, txHash: String, viaTor: Bool) {
+        let route = viaTor ? "via Tor" : "on local test chain"
+        switch status {
+        case "confirmed":
+            outcome = OutcomeBanner(kind: .confirmed, title: "Confirmed on-chain", detail: "\(summary) (\(route)).", txHash: txHash)
+        case "reverted":
+            outcome = OutcomeBanner(kind: .reverted, title: "Transaction reverted on-chain", detail: "\(summary) reverted during execution (\(route)).", txHash: txHash)
+        default:
+            outcome = OutcomeBanner(kind: .submitted, title: "Broadcast submitted (confirmation pending)", detail: "\(summary) was sent (\(route)). Check your tx hash or sync shortly.", txHash: txHash)
+        }
+    }
+
+    private enum WalletToolError: LocalizedError {
+        case noAllowedHardwareDevice
+        case missingPublicAddress
+        case useSafeTab
+
+        var errorDescription: String? {
+            switch self {
+            case .noAllowedHardwareDevice:
+                "Connect an allowed USB Ledger or Trezor device first."
+            case .missingPublicAddress:
+                "Open a spend-capable wallet first."
+            case .useSafeTab:
+                "Enable Safe Vault mode in the Safe Vault tab to build and execute a Safe transaction."
+            }
+        }
+    }
+
+    private func scanAllowances() async {
         scanning = true
         errorMessage = nil
         defer {
@@ -260,15 +626,98 @@ struct WalletAllowanceView: View {
     }
 
     private func prepareRevoke(_ entry: WalletAllowanceEntry) async {
-        buildingRevokeId = entry.id
+        busyActionId = entry.id
         errorMessage = nil
-        defer { buildingRevokeId = nil }
+        defer { busyActionId = nil }
         do {
-            pendingRevoke = try await wallet.buildAllowanceRevoke(
+            let built = try await wallet.buildAllowanceRevoke(
                 token: entry.token,
                 spender: entry.spender,
-                simulate: wallet.canRunTorAllowanceRPC
+                simulate: wallet.canRunTorAllowanceRPC,
+                populateLiveParams: wallet.canRunTorAllowanceRPC
             )
+            reviewItem = ReviewSheetItem(mode: .allowanceRevoke(built))
+        } catch {
+            errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
+        }
+    }
+
+    private func loadSafeState() async {
+        busyActionId = "safe-state"
+        errorMessage = nil
+        defer { busyActionId = nil }
+        do {
+            safeState = try await wallet.fetchSafeState(safeAddress: safeAddress.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
+        }
+    }
+
+    private func readDefiState() async {
+        busyActionId = "defi-read"
+        errorMessage = nil
+        defer { busyActionId = nil }
+        do {
+            let trimmedTarget = defiVaultOrTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedEns = defiEnsName.trimmingCharacters(in: .whitespacesAndNewlines)
+            defiState = try await wallet.readDefiState(
+                DefiReadStateRequest(
+                    module: defiKind.moduleKey,
+                    owner: safeUseMode && !safeAddress.isEmpty ? safeAddress : wallet.openedPublicAddress,
+                    vaultAddress: defiKind == .morpho && trimmedTarget.count == 42 ? trimmedTarget : nil,
+                    morphoMarketIdHex: defiKind == .morpho && trimmedTarget.count == 66 ? trimmedTarget : nil,
+                    ensName: defiKind == .ens && !trimmedEns.isEmpty ? trimmedEns : nil,
+                    securityProfile: wallet.securityProfile.rawValue
+                )
+            )
+        } catch {
+            errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
+        }
+    }
+
+    private func buildDefiPlan() async {
+        busyActionId = "defi-build"
+        errorMessage = nil
+        defer { busyActionId = nil }
+        do {
+            let cleanSafe = safeUseMode ? safeAddress.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let cleanTarget = defiVaultOrTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanA = defiTokenA.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanB = defiTokenB.trimmingCharacters(in: .whitespacesAndNewlines)
+            let plan = try await wallet.buildDefiPlan(
+                DefiBuildPlanRequest(
+                    module: defiKind.moduleKey,
+                    action: defiAction,
+                    chainId: wallet.network.chainId,
+                    from: wallet.openedPublicAddress,
+                    safeAddress: cleanSafe.isEmpty ? nil : cleanSafe,
+                    safeNonce: safeState?.nonce ?? 0,
+                    resetApprovalAfter: true,
+                    vaultAddress: defiKind == .morpho && !cleanTarget.isEmpty ? cleanTarget : nil,
+                    assetToken: defiKind == .morpho && !cleanA.isEmpty ? cleanA : nil,
+                    amountRaw: defiKind != .cowOrders && defiKind != .ens ? defiAmountRaw.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+                    sellToken: defiKind == .cowOrders && !cleanA.isEmpty ? cleanA : nil,
+                    buyToken: defiKind == .cowOrders && !cleanB.isEmpty ? cleanB : nil,
+                    partSellAmountRaw: defiKind == .cowOrders ? defiAmountRaw.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+                    minPartLimitRaw: defiKind == .cowOrders ? defiMinOutRaw.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+                    numParts: defiKind == .cowOrders ? UInt64(defiParts.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+                    frequencySeconds: defiKind == .cowOrders ? UInt64(defiFreqSecs.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+                    orderHashHex: defiKind == .cowOrders && defiAction == "cancel_order" ? cleanTarget : nil,
+                    ensName: defiKind == .ens ? defiEnsName.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+                    ensResolver: defiKind == .ens && !cleanTarget.isEmpty ? cleanTarget : nil,
+                    ensTargetAddress: defiKind == .ens && defiAction == "set_addr" ? cleanA : nil,
+                    ensTextKey: defiKind == .ens && defiAction == "set_text" ? cleanA : nil,
+                    ensTextValue: defiKind == .ens && defiAction == "set_text" ? cleanB : nil,
+                    simulate: canRunNetworkChecks && cleanSafe.isEmpty,
+                    populateLiveParams: canRunNetworkChecks && cleanSafe.isEmpty,
+                    securityProfile: wallet.securityProfile.rawValue
+                )
+            )
+            if let tx = plan.tx, let preview = plan.clearSignPreview {
+                reviewItem = ReviewSheetItem(mode: .defiEoa(tx, preview))
+            } else if let stx = plan.safeTx, let sp = plan.safePreview {
+                reviewItem = ReviewSheetItem(mode: .safeExec(stx, sp))
+            }
         } catch {
             errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
         }

@@ -2,24 +2,48 @@ import CloakChat
 import SwiftUI
 
 /// Human-first Clear-Signing review sheet with Ambire post-review mutation guard,
-/// danger escalation, pre-sign simulation summary, and Touch ID / Safe / USB Hardware signer options.
+/// explicit mainnet broadcast opt-in, danger escalation, pre-sign simulation summary,
+/// and Touch ID / Safe / USB Hardware signer options.
 struct WalletClearSignSheet: View {
     let tx: ClearSignUnsignedTx
     let preview: ClearSignPreviewResponse
     let isOffline: Bool
     var isPreviewOnly: Bool = false
-    var onConfirm: (WalletSignerMethod, HardwareDeviceInfo?) async throws -> Void
+    var initialSigner: WalletSignerMethod = .eoaTouchID
+    var onConfirm: (WalletSignerMethod, HardwareDeviceInfo?, Bool, Bool) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var signer: WalletSignerMethod = .eoaTouchID
+    @State private var signer: WalletSignerMethod
+    @State private var allowMainnet = false
     @State private var riskAcknowledged = false
     @State private var showDetails = false
     @State private var usbDevices: [HardwareDeviceInfo] = []
     @State private var working = false
     @State private var errorMessage: String?
 
+    init(
+        tx: ClearSignUnsignedTx,
+        preview: ClearSignPreviewResponse,
+        isOffline: Bool,
+        isPreviewOnly: Bool = false,
+        initialSigner: WalletSignerMethod = .eoaTouchID,
+        onConfirm: @escaping (WalletSignerMethod, HardwareDeviceInfo?, Bool, Bool) async throws -> Void
+    ) {
+        self.tx = tx
+        self.preview = preview
+        self.isOffline = isOffline
+        self.isPreviewOnly = isPreviewOnly
+        self.initialSigner = initialSigner
+        self.onConfirm = onConfirm
+        _signer = State(initialValue: initialSigner)
+    }
+
     private var isMutated: Bool {
         WalletClearSignGuard.isMutated(tx: tx, against: preview.binding)
+    }
+
+    private var isMainnet: Bool {
+        WalletClearSignGuard.isMainnetChain(tx.chainId)
     }
 
     private var allowedUSBDevice: HardwareDeviceInfo? {
@@ -34,25 +58,26 @@ struct WalletClearSignSheet: View {
             preview: preview,
             tx: tx,
             isOffline: isOffline,
-            riskAcknowledged: riskAcknowledged
+            riskAcknowledged: riskAcknowledged,
+            allowMainnet: allowMainnet,
+            isPreviewOnly: isPreviewOnly
         ) {
             return baseReason
         }
         if signer == .usbHardware && allowedUSBDevice == nil {
             return "Connect an allowed USB Ledger or Trezor device first."
         }
-        if isPreviewOnly && signer == .safeSecureEnclave {
-            return
-                "Safe Vault on-chain execution is not wired yet — choose Touch ID preview or USB Hardware."
-        }
         return nil
     }
 
     private var primaryButtonTitle: String {
         if signer == .usbHardware {
-            return isPreviewOnly ? "Prepare USB Packets" : "Prepare USB Signature"
+            return "Prepare USB Packets"
         }
-        return isPreviewOnly ? "Verify Revoke Plan" : "Confirm with Touch ID"
+        if isPreviewOnly {
+            return "Verify Preview"
+        }
+        return signer == .safeSecureEnclave ? "Execute Safe Tx" : "Sign & Broadcast"
     }
 
     private var destinationLabel: String {
@@ -73,7 +98,7 @@ struct WalletClearSignSheet: View {
             symbolTint: isMutated || preview.requiresExplicitRiskAck ? .red : .accentColor,
             width: 520,
             minWidth: 340,
-            height: 540,
+            height: 560,
             onDismissRequest: {
                 if !working {
                     dismiss()
@@ -96,10 +121,24 @@ struct WalletClearSignSheet: View {
                 if isPreviewOnly {
                     Section {
                         InlineNoticeBanner(
-                            "Verifies the clear-signed revoke payload locally without broadcasting on-chain. Your on-chain allowance stays active until signed broadcast is sent.",
+                            "Verifies this clear-signed payload locally without broadcasting on-chain.",
                             title: "Local preview only",
                             tone: .attention
                         )
+                    }
+                } else if isMainnet {
+                    Section("Mainnet broadcast safety") {
+                        InlineNoticeBanner(
+                            "Local test chain and Sepolia work by default. Broadcasting on mainnet (Chain \(tx.chainId)) spends real funds and requires explicit opt-in below.",
+                            title: "Mainnet opt-in required",
+                            tone: .attention
+                        )
+                        Toggle(
+                            "Enable live mainnet broadcast on Chain \(tx.chainId)",
+                            isOn: $allowMainnet
+                        )
+                        .toggleStyle(.checkbox)
+                        .disabled(working || isMutated)
                     }
                 }
 
@@ -209,13 +248,6 @@ struct WalletClearSignSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                        } else if isPreviewOnly && signer == .safeSecureEnclave {
-                            Text(
-                                "Safe Vault on-chain execution is not wired yet. Switch to Touch ID or USB Hardware to verify this revoke plan."
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                         }
 
                         LabeledContent("Review lock") {
@@ -235,11 +267,9 @@ struct WalletClearSignSheet: View {
                         }
 
                         LabeledContent("Network & selector") {
-                            Text(
-                                "Chain \(tx.chainId) · Nonce \(tx.nonce) · \(preview.decoded.selectorHex)"
-                            )
-                            .font(.caption.monospaced())
-                            .monospacedDigit()
+                            Text("Chain \(tx.chainId) · Nonce \(tx.nonce) · \(preview.decoded.selectorHex)")
+                                .font(.caption.monospaced())
+                                .monospacedDigit()
                         }
 
                         if let subcalls = preview.decoded.subcalls, !subcalls.isEmpty {
@@ -277,7 +307,7 @@ struct WalletClearSignSheet: View {
             .keyboardShortcut(.defaultAction)
             .disabled(disabledReason != nil)
             .fixedSize()
-            .help(disabledReason ?? "Review and verify this clear-signed plan.")
+            .help(disabledReason ?? "Review and confirm this clear-signed transaction.")
         }
         .textSelection(.enabled)
         .onChange(of: signer) { _, next in
@@ -297,7 +327,7 @@ struct WalletClearSignSheet: View {
         Task {
             defer { working = false }
             do {
-                try await onConfirm(signer, selectedDevice)
+                try await onConfirm(signer, selectedDevice, allowMainnet, riskAcknowledged)
                 dismiss()
             } catch {
                 errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription

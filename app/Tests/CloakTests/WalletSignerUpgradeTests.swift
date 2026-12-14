@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 import Testing
 
@@ -21,7 +21,7 @@ struct WalletSignerUpgradeTests {
         let intent = ClearSignHumanIntent(
             actionSummary: summary, chainId: tx.chainId, recipientDisplay: Self.cowRelayer,
             assetSymbol: "USDC", amountDecimal: "100000000", maxNetworkFeeWei: "130000000000000",
-            protocolProfileId: "cloak-eip1559-erc7730/v1"
+            protocolProfileId: "cloak-eip1559-erc7730/v1", cryptoPosture: nil
         )
         let binding = ClearSignReviewBinding(
             chainId: tx.chainId,
@@ -32,9 +32,10 @@ struct WalletSignerUpgradeTests {
         )
         let decoded = ClearSignDecodedIntent(
             protocol: verified ? "ERC-20" : "Unverified Contract", action: action, summary: summary,
-            selectorHex: String(tx.dataHex.prefix(10)), target: tx.to, spenderOrRecipient: Self.cowRelayer,
-            tokenSymbol: verified ? "USDC" : nil, amountRaw: "100000000", amountFormatted: "100 USDC",
-            verifiedDescriptor: verified, blindCalldataWarning: !verified
+            selectorHex: String(tx.dataHex.prefix(10)), target: tx.to, targetLabel: nil,
+            spenderOrRecipient: Self.cowRelayer, tokenSymbol: verified ? "USDC" : nil,
+            amountRaw: "100000000", amountFormatted: "100 USDC",
+            verifiedDescriptor: verified, blindCalldataWarning: !verified, subcalls: nil
         )
         return ClearSignPreviewResponse(decoded: decoded, risks: risks, binding: binding, simulation: simulation, requiresExplicitRiskAck: requiresAck)
     }
@@ -162,7 +163,8 @@ struct WalletSignerUpgradeTests {
         #expect(WalletClearSignGuard.txFieldsDigestHex(for: lowGasTx) == nil)
         let failedSim = ClearSignSimulationReport(
             status: "reverted", routedViaTor: true, recipientIsContract: true, ensResolvedAddress: Self.otherAddr,
-            revertReason: "ERC20: insufficient allowance", outflowSummary: "Revert test"
+            revertReason: "ERC20: insufficient allowance", tokenBalanceRaw: nil, currentAllowanceRaw: nil,
+            outflowSummary: "Revert test"
         )
         let simFlag = ClearSignRiskFlag(severity: .high, code: "simulation_reverted", title: "Transaction simulation reverted", detail: "ERC20: insufficient allowance")
         let simPreview = try makePreview(tx: hugeTx, risks: [simFlag], simulation: failedSim, requiresAck: true)
@@ -174,15 +176,27 @@ struct WalletSignerUpgradeTests {
             chainId: 1, token: Self.usdc, tokenSymbol: "USDC", tokenDecimals: 6,
             spender: Self.cowRelayer, spenderLabel: longEns,
             allowanceRaw: "115792089237316195423570985008687907853269984665640564039457584007913129639935",
-            allowanceFormatted: "UNLIMITED (uint256.max) USDC", isUnlimited: true
+            allowanceFormatted: "UNLIMITED (uint256.max) USDC", isUnlimited: true, ownerBalanceRaw: nil
         )
         #expect(entry.isUnlimited && entry.id.contains(Self.usdc.lowercased()))
         #expect(
             WalletDeFiModuleDescriptor.catalog.contains(where: {
-                $0.id == "allowance-revoker" && $0.isActive && $0.statusLabel == "Live scan · preview revoke"
+                $0.id == "allowance-revoker" && $0.isActive && $0.statusLabel == "Live scan · live revoke"
             })
         )
-        #expect(WalletDeFiModuleDescriptor.catalog.contains(where: { $0.id == "morpho" && !$0.isActive }))
+        #expect(WalletDeFiModuleDescriptor.catalog.allSatisfy { $0.isActive })
+
+        // Phase 2 mainnet opt-in safety posture: testchain & Sepolia allowed by default; mainnet blocked until opted in
+        #expect(WalletClearSignGuard.isMainnetChain(1) && WalletClearSignGuard.isMainnetChain(8_453))
+        #expect(!WalletClearSignGuard.isMainnetChain(31_337) && !WalletClearSignGuard.isMainnetChain(11_155_111))
+        let mainnetTx = ClearSignUnsignedTx(chainId: 1, nonce: 1, to: Self.usdc, valueWei: "0", dataHex: "0x")
+        let mainnetClean = try makePreview(tx: mainnetTx, risks: [], requiresAck: false)
+        #expect(!WalletClearSignGuard.canApprove(preview: mainnetClean, tx: mainnetTx, isOffline: false, riskAcknowledged: false, allowMainnet: false, isPreviewOnly: false))
+        #expect(WalletClearSignGuard.canApprove(preview: mainnetClean, tx: mainnetTx, isOffline: false, riskAcknowledged: false, allowMainnet: true, isPreviewOnly: false))
+        #expect(WalletClearSignGuard.canApprove(preview: mainnetClean, tx: mainnetTx, isOffline: false, riskAcknowledged: false, allowMainnet: false, isPreviewOnly: true))
+        let sepoliaTx = ClearSignUnsignedTx(chainId: 11_155_111, nonce: 1, to: Self.usdc, valueWei: "0", dataHex: "0x")
+        let sepoliaClean = try makePreview(tx: sepoliaTx, risks: [], requiresAck: false)
+        #expect(WalletClearSignGuard.canApprove(preview: sepoliaClean, tx: sepoliaTx, isOffline: false, riskAcknowledged: false, allowMainnet: false, isPreviewOnly: false))
     }
 
     @Test("Live Rust cloak-wallet subprocess RPC round-trip: clearSignPreview, allowanceRevokeBuild, safeTxPreview, hardwareSignTx, and LocalOnly block")
@@ -294,5 +308,24 @@ struct WalletSignerUpgradeTests {
             envOverrides: ["HTTPS_PROXY": "http://127.0.0.1:9999", "CLOAK_WALLET_TOR_ACTIVE": "0"]
         )
         #expect((directSimObj["error"] as? [String: Any])?["code"] as? String == "rejected")
+
+        // 7. Phase 2 defiBuildPlan live subprocess round-trip (Stake ETH Lido + CoW TWAP Safe atomic batch)
+        let lidoJson = """
+        {"op":"defiBuildPlan","module":"stake_eth","action":"lido_stake","chainId":1,"from":"\(Self.otherAddr)","amountRaw":"100000000000000000","nonce":1,"simulate":false}
+        """
+        let lidoResp = try rpc(lidoJson)
+        let lidoOk = try #require(lidoResp["ok"] as? [String: Any])
+        let lidoPreview = try #require(lidoOk["clearSignPreview"] as? [String: Any])
+        let lidoDecoded = try #require(lidoPreview["decoded"] as? [String: Any])
+        #expect((lidoDecoded["protocol"] as? String) == "Lido")
+        #expect((lidoDecoded["verifiedDescriptor"] as? Bool) == true)
+
+        let cowSafeJson = """
+        {"op":"defiBuildPlan","module":"cow_orders","action":"create_twap","chainId":1,"from":"\(Self.otherAddr)","safeAddress":"\(Self.cowRelayer)","sellToken":"\(Self.usdc)","buyToken":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","partSellAmountRaw":"10000000","minPartLimitRaw":"1000000000000000","numParts":7,"frequencySeconds":86400,"simulate":false}
+        """
+        let cowSafeResp = try rpc(cowSafeJson)
+        let cowOk = try #require(cowSafeResp["ok"] as? [String: Any])
+        #expect((cowOk["atomicBatch"] as? Bool) == true)
+        #expect((cowOk["executionMode"] as? String) == "safe_vault")
     }
 }

@@ -217,6 +217,24 @@ final class ShieldedWalletEngine {
         )
     }
 
+    func allowanceRevokeBroadcast(
+        _ req: Eip1559SignAndBroadcastRequest
+    ) async throws -> Eip1559SignAndBroadcastResponse {
+        try decodeRPC(
+            await request("allowanceRevokeBroadcast", merging: try req.encodeRPC()),
+            Eip1559SignAndBroadcastResponse.decodeRPC
+        )
+    }
+
+    func eip1559SignAndBroadcast(
+        _ req: Eip1559SignAndBroadcastRequest
+    ) async throws -> Eip1559SignAndBroadcastResponse {
+        try decodeRPC(
+            await request("eip1559SignAndBroadcast", merging: try req.encodeRPC()),
+            Eip1559SignAndBroadcastResponse.decodeRPC
+        )
+    }
+
     func safeTxPreview(_ req: SafeTxPreviewRequest) async throws -> SafeTxPreviewResponse {
         try decodeRPC(
             await request("safeTxPreview", merging: try req.encodeRPC()),
@@ -224,10 +242,38 @@ final class ShieldedWalletEngine {
         )
     }
 
+    func safeState(_ req: SafeStateRequest) async throws -> SafeStateResponse {
+        try decodeRPC(
+            await request("safeState", merging: try req.encodeRPC()),
+            SafeStateResponse.decodeRPC
+        )
+    }
+
+    func safeTxExecute(_ req: SafeTxExecuteRequest) async throws -> SafeTxExecuteResponse {
+        try decodeRPC(
+            await request("safeTxExecute", merging: try req.encodeRPC()),
+            SafeTxExecuteResponse.decodeRPC
+        )
+    }
+
     func hardwareSignTx(_ req: HardwareSignTxRequest) async throws -> HardwareSignTxResponse {
         try decodeRPC(
             await request("hardwareSignTx", merging: try req.encodeRPC()),
             HardwareSignTxResponse.decodeRPC
+        )
+    }
+
+    func defiReadState(_ req: DefiReadStateRequest) async throws -> DefiReadStateResponse {
+        try decodeRPC(
+            await request("defiReadState", merging: try req.encodeRPC()),
+            DefiReadStateResponse.decodeRPC
+        )
+    }
+
+    func defiBuildPlan(_ req: DefiBuildPlanRequest) async throws -> DefiBuildPlanResponse {
+        try decodeRPC(
+            await request("defiBuildPlan", merging: try req.encodeRPC()),
+            DefiBuildPlanResponse.decodeRPC
         )
     }
 

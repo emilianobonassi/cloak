@@ -138,6 +138,22 @@ pub fn validate_hardware_derive_request(req: &HardwareDeriveRequestDto) -> Resul
     Ok(())
 }
 
+pub fn validate_hardware_tx_policy(payload: &Value) -> Result<(), HardwareCustodyError> {
+    let get_str = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let vendor_raw = get_str("vendor");
+    let vendor = HardwareVendor::from_str_strict(vendor_raw).ok_or_else(|| HardwareCustodyError::ModelBlocked(format!("Unsupported hardware vendor '{vendor_raw}'. Only Ledger and Trezor over USB are supported.")))?;
+    let model = get_str("model");
+    let transport = HardwareTransport::parse_loose(get_str("transport"));
+    let fw = get_str("firmwareVersion");
+    let app = payload.get("appVersion").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    evaluate_hardware_policy(vendor, model, transport, (!fw.is_empty()).then_some(fw), app)?;
+    let addr = get_str("deviceAddress");
+    if addr.strip_prefix("0x").or_else(|| addr.strip_prefix("0X")).is_some_and(|h| h.bytes().all(|b| b == b'0')) || to_eip55_checksum(addr).as_deref() != Some(addr) {
+        return Err(HardwareCustodyError::InvalidInput("Device Ethereum address must be a valid non-zero EIP-55 checksummed 0x address.".into()));
+    }
+    Ok(())
+}
+
 pub struct WindowsUsbHidEnumerator;
 impl HidDeviceEnumerator for WindowsUsbHidEnumerator {
     fn enumerate(&self) -> Vec<RawHidDescriptor> { #[cfg(windows)] { enumerate_windows_hid_registry() } #[cfg(not(windows))] { Vec::new() } }

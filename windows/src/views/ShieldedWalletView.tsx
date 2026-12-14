@@ -32,14 +32,16 @@ const ShieldedPrivateSwapPanel = lazy(() => loadSwaps().then((m) => ({ default: 
 const ShieldedFundAiPanel = lazy(() => loadSwaps().then((m) => ({ default: m.ShieldedFundAiPanel })));
 const ShieldedVaultAuditPanel = lazy(() => import("../components/ShieldedVaultAuditPanel").then((m) => ({ default: m.ShieldedVaultAuditPanel })));
 const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHardwareCustodyCard").then((m) => ({ default: m.ShieldedHardwareCustodyCard })));
+const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
 
-type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "vaultsAudit" | "pool" | "activity";
+type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
 const SUB_TABS: Array<{ id: SubTab; label: string; icon: typeof ShieldCheck }> = [
   { id: "overview", label: "Overview", icon: ShieldCheck }, { id: "privacyPools", label: "Privacy Pools v2", icon: Shield },
   { id: "swaps", label: "Private Swaps", icon: ArrowLeftRight }, { id: "fundAi", label: "Fund Private AI", icon: Sparkles },
-  { id: "vaultsAudit", label: "Vaults & Audit", icon: Vault }, { id: "pool", label: "Pool", icon: BarChart3 }, { id: "activity", label: "Activity", icon: History },
+  { id: "signerDeFi", label: "Signer & DeFi", icon: KeyRound }, { id: "vaultsAudit", label: "Vaults & Audit", icon: Vault },
+  { id: "pool", label: "Pool", icon: BarChart3 }, { id: "activity", label: "Activity", icon: History },
 ];
 const PPV2_CHAINS = new Set<number>([1, 8453, 11155111]);
 const ACTIVITY_FILTERS = [["all", "All"], ["deposit", "Shielded"], ["send", "Private sends"], ["withdraw", "Unshielded"]] as const;
@@ -403,6 +405,7 @@ export function ShieldedWalletView({
               )}
               {subTab === "swaps" && <ShieldedPrivateSwapPanel chains={chains} activeChainId={activeChainId} transportMode={status.transportMode} onlineAllowed={onlineAllowed} sidecarVerified={status.sidecarVerified} canSend={Boolean(status.opened?.canSend)} onCompleted={() => void refreshStatus()} onAnnounce={onAnnounce} />}
               {subTab === "fundAi" && <ShieldedFundAiPanel chains={chains} activeChainId={activeChainId} transportMode={status.transportMode} onlineAllowed={onlineAllowed} sidecarVerified={status.sidecarVerified} canSend={Boolean(status.opened?.canSend)} onCopyAddress={(a, l) => copySecret(a, l, false)} onCompleted={() => void refreshStatus()} onAnnounce={onAnnounce} />}
+              {subTab === "signerDeFi" && <WalletSignerToolsPanel activeChainId={activeChainId} transportMode={status.transportMode} onlineAllowed={onlineAllowed} canSend={Boolean(status.opened?.canSend)} publicAddress={status.opened?.publicAddress ?? null} onCopyText={copySecret} onAnnounce={onAnnounce} />}
               {subTab === "vaultsAudit" && <ShieldedVaultAuditPanel ownPrivateAddress={status.opened?.privateAddress ?? null} activeChainId={activeChainId} onlineAllowed={onlineAllowed} canSend={Boolean(status.opened?.canSend)} onCopyAddress={(a, l) => copySecret(a, l, false)} onCompleted={() => void refreshStatus()} onAnnounce={onAnnounce} />}
             </div>
           </>
