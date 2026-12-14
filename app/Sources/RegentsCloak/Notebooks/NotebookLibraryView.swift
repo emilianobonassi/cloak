@@ -10,6 +10,7 @@ struct NotebookLibraryView: View {
     @State private var showAllWarnings = false
     @State private var copiedInstallCommand = false
     @State private var copiedLocalAddress = false
+    @State private var confirmImportRunDoc: NotebookDocumentDTO?
     @State private var confirmExternalURL: URL?
 
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
@@ -48,7 +49,26 @@ struct NotebookLibraryView: View {
         }
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
-        .onDisappear { store.stopActiveSession() }
+        .onDisappear {
+            store.stopActiveSession()
+            store.cancelRuntimeInstall()
+        }
+        .alert(
+            "Run imported notebook?",
+            isPresented: Binding(
+                get: { confirmImportRunDoc != nil },
+                set: { if !$0 { confirmImportRunDoc = nil } }
+            ),
+            presenting: confirmImportRunDoc
+        ) { doc in
+            Button("Cancel", role: .cancel) { confirmImportRunDoc = nil }
+            Button("Run Locally") {
+                confirmImportRunDoc = nil
+                Task { await store.runNotebook(doc) }
+            }
+        } message: { doc in
+            Text("“\(ScienceUI.nonEmpty(doc.title, "Untitled Notebook"))” was imported from outside Cloak and will run through local marimo on your Mac (network proxy off by default). Review the code first if you do not trust its source.")
+        }
         .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
@@ -184,13 +204,19 @@ struct NotebookLibraryView: View {
             Spacer()
 
             Button {
+                guard let authedURL = NotebookLaunchDefaults.validatedLoopbackURL(
+                    loopbackURL: spec.loopbackUrl,
+                    port: spec.port,
+                    isRunning: true
+                ) else { return }
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("http://127.0.0.1:\(spec.port)", forType: .string)
+                NSPasteboard.general.setString(authedURL.absoluteString, forType: .string)
                 copiedLocalAddress = true
             } label: {
                 Label(copiedLocalAddress ? "Copied" : "Copy Address", systemImage: copiedLocalAddress ? "checkmark" : "doc.on.doc")
             }
             .buttonStyle(.cloakPush).controlSize(.mini)
+            .help("Copy the local notebook URL (includes this session's one-time access token).")
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
         .background(Color.primary.opacity(0.03))
@@ -200,18 +226,8 @@ struct NotebookLibraryView: View {
         let blockedReason = store.runtimeInstallBlockedReason
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
-                Button {
-                    store.openLoopbackInBrowser(spec: spec)
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(verbatim: "View notebook running locally at 127.0.0.1:\(spec.port)")
-                        Image(systemName: "arrow.up.forward.square").font(.caption)
-                    }
-                    .font(.callout.weight(.medium))
-                }
-                .buttonStyle(.link)
-                .help("Open http://127.0.0.1:\(spec.port) in your browser")
-
+                Label("Notebook Runtime needed to run locally", systemImage: "shippingbox")
+                    .font(.callout.weight(.semibold))
                 Spacer(minLength: 8)
                 Button {
                     store.runtimeSetupSpec = nil
@@ -247,7 +263,7 @@ struct NotebookLibraryView: View {
                     }
                 }
             case .idle, .installed:
-                Text("Install the Notebook Runtime once to open notebooks automatically inside Cloak, or copy the command to install marimo yourself.")
+                Text(verbatim: "Install Cloak's Notebook Runtime once to open this notebook automatically on 127.0.0.1:\(spec.port), or copy the command to install marimo yourself.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let blockedReason {
@@ -351,10 +367,16 @@ struct NotebookLibraryView: View {
                     Button("Stop") { Task { await store.interruptActiveRun(docID: doc.documentId) } }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 } else {
-                    Button("Run") { Task { await store.runNotebook(doc) } }
+                    Button("Run") {
+                        if doc.provenance.origin == "import" && doc.trustState == "sourceOnly" {
+                            confirmImportRunDoc = doc
+                        } else {
+                            Task { await store.runNotebook(doc) }
+                        }
+                    }
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .disabled(store.isBusy || store.runtimeInstallState.isInstalling)
-                        .help("Run privately on this Mac with network off by default. Change runtime mode in Inspector → Runtime.")
+                        .help("Run on this Mac with network proxy off by default. Adjust runtime policy in Inspector → Runtime.")
                         .accessibilityIdentifier("cloak.notebooks.runButton")
                 }
                 Button { store.showInspector.toggle() } label: { Image(systemName: "sidebar.right") }
@@ -441,27 +463,27 @@ struct NotebookLibraryView: View {
                 case .runtime:
                     Section("Run Mode & Privacy") {
                         Picker("Run Mode", selection: selectedMode) {
-                            Text("Sandboxed (WASM)")
-                                .help("Strongest isolation in a browser sandbox with no access to Mac files or internet.")
+                            Text("WASM Policy (Default)")
+                                .help("Marks notebook for WASM-compatible packages. Live preview on macOS currently launches local marimo with network proxy off; export wasmHtml for browser WASM.")
                                 .tag(NotebookRuntimeOption.wasm)
-                            Text("Sealed VM")
-                                .help("Runs Python inside Cloak's isolated Linux microVM with no internet access.")
+                            Text("Sealed VM Policy")
+                                .help("Marks notebook for Sealed VM policy (network off). Live preview on macOS currently launches local marimo with network proxy off.")
                                 .tag(NotebookRuntimeOption.sealedVm)
-                            Text("This Mac (Offline)")
-                                .help("Runs directly on Apple Silicon (required for Metal GPU models like BioEmu2-MLX). Network stays off by default.")
+                            Text("This Mac (Local Python)")
+                                .help("Local Apple Silicon Python via marimo (needed for Metal GPU models like BioEmu2-MLX); network proxy stays off by default.")
                                 .tag(NotebookRuntimeOption.localPython)
                         }
-                        .help("Choose how Cloak isolates this notebook when you click Run.")
+                        .help("Choose the runtime policy for this notebook.")
                         Text(verbatim: runtimeModeSummary(selectedMode.wrappedValue))
                             .font(.caption2).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         LabeledContent("Network", value: doc.networkPolicy.label)
                         LabeledContent("Wallet Access", value: "Blocked")
-                        Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.secondary)
-                        Button("Check Sandboxed (WASM) Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
+                        Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.orange)
+                        Button("Check WASM Export Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
                         if let rep = store.wasmReport {
-                            StatusPill(rep.compatible ? "WASM Compatible" : "Needs Local or Sealed (\(rep.incompatiblePackages.joined(separator: ", ")))", rep.compatible ? .ready : .attention)
+                            StatusPill(rep.compatible ? "WASM Compatible" : "Needs Local Python (\(rep.incompatiblePackages.joined(separator: ", ")))", rep.compatible ? .ready : .attention)
                             Text(verbatim: rep.equivalenceNotice).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -477,9 +499,9 @@ struct NotebookLibraryView: View {
                         }
                     }
                 case .access:
-                    Section("File Access (Private by Default)") {
+                    Section("Agent File Grants") {
                         if doc.fileGrants.isEmpty {
-                            ScienceUI.wrappedNote("Only this notebook's folder is visible. No Mac folders are shared.")
+                            ScienceUI.wrappedNote("No extra files granted to agents yet. Explicit read-only grants control which files agents can reference; local marimo runs in this workspace directory.")
                         } else {
                             ForEach(doc.fileGrants.prefix(25)) { g in
                                 VStack(alignment: .leading) {
@@ -541,11 +563,11 @@ struct NotebookLibraryView: View {
     private func runtimeModeSummary(_ mode: NotebookRuntimeOption) -> String {
         switch mode {
         case .wasm:
-            "Sandboxed (WASM): Strongest isolation for standard Python; no access to your Mac's files or internet."
+            "WASM Policy: Keeps dependencies WASM-compatible (export wasmHtml for browser WASM). Live editor preview on macOS currently runs local marimo with network proxy off."
         case .sealedVm:
-            "Sealed VM: Isolated Linux microVM with no internet access."
+            "Sealed VM Policy: Marks this notebook for Sealed VM policy (network off). Live editor preview on macOS currently runs local marimo with network proxy off."
         case .localPython:
-            "This Mac (Offline): Runs on Apple Silicon (needed for Metal GPU models like BioEmu2-MLX); internet stays off by default."
+            "This Mac (Local Python): Runs directly on Apple Silicon via local marimo (needed for Metal GPU models like BioEmu2-MLX) with network proxy off by default."
         }
     }
 }

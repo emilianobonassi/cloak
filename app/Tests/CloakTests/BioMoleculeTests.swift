@@ -370,15 +370,27 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(truncated.last?.kind == .truncated)
     }
 
-    @Test("NotebookLaunchDefaults selects privacy-first WASM default, Apple Silicon for MLX, and pins loopback URLs")
+    @Test("NotebookLaunchDefaults selects privacy-first WASM default, blocks import auto-escalation, and pins live loopback URLs")
     func notebookLaunchDefaultsAndLoopbackValidation() {
-        let standard = NotebookLaunchDefaults.defaultMode(trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["polars"])
+        let standard = NotebookLaunchDefaults.defaultMode(
+            origin: "bio", trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["polars"]
+        )
         #expect(standard.trust == "wasm" && standard.runtime == "wasm")
 
-        let mlx = NotebookLaunchDefaults.defaultMode(trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["mlx"])
+        let mlx = NotebookLaunchDefaults.defaultMode(
+            origin: "bio", trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["mlx"]
+        )
         #expect(mlx.trust == "localTrusted" && mlx.runtime == "localPython")
 
-        let explicitSealed = NotebookLaunchDefaults.defaultMode(trustState: "sealed", runtimeKind: "sealedVm", dependencies: [])
+        // External .ipynb imports NEVER auto-promote to localTrusted even when mlx/bioemu appears in deps.
+        let importedMlx = NotebookLaunchDefaults.defaultMode(
+            origin: "import", trustState: "sourceOnly", runtimeKind: "localPython", dependencies: ["mlx", "bioemu"]
+        )
+        #expect(importedMlx.trust == "wasm" && importedMlx.runtime == "wasm")
+
+        let explicitSealed = NotebookLaunchDefaults.defaultMode(
+            origin: "library", trustState: "sealed", runtimeKind: "sealedVm", dependencies: []
+        )
         #expect(explicitSealed.trust == "sealed" && explicitSealed.runtime == "sealedVm")
 
         #expect(NotebookLaunchDefaults.sanitizedVersion("0.26.1") == "0.26.1")
@@ -389,10 +401,10 @@ struct BioMoleculeAndNotebookFFITests {
         )
         #expect(okRunning?.absoluteString == "http://127.0.0.1:51705/?access_token=abc")
 
-        let okIdle = NotebookLaunchDefaults.validatedLoopbackURL(
+        // Never returns a dead-port URL when the local server is not running.
+        #expect(NotebookLaunchDefaults.validatedLoopbackURL(
             loopbackURL: "http://127.0.0.1:51705/?access_token=abc", port: 51705, isRunning: false
-        )
-        #expect(okIdle?.absoluteString == "http://127.0.0.1:51705")
+        ) == nil)
 
         // Rejects non-loopback host, port mismatch, and non-http scheme.
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "https://evil.example:51705/", port: 51705, isRunning: true) == nil)
