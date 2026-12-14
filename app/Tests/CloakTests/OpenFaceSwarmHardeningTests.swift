@@ -192,7 +192,8 @@ struct OpenFaceSwarmHardeningTests {
         #expect(!torRunning.needsStartTor)
         #expect(!torRunning.httpsAllowed)
         #expect(!torRunning.p2pAllowed)
-        #expect(torRunning.httpsBlockedReason?.contains("Local only or All modes") == true)
+        #expect(torRunning.httpsBlockedReason?.contains("Switch to All modes") == true)
+        #expect(torRunning.httpsBlockedReason?.contains("Local only") == false)
     }
 
     @Test("All modes handles helper-missing, Offline Session pause, and unknown profile fail-closed accurately")
