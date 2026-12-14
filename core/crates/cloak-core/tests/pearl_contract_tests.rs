@@ -191,6 +191,22 @@ fn dynamic_metadata_and_capability_gated_controls() {
         assert_eq!(err.code(), "pearl_unsupported_control");
         assert_eq!(err.http_status(), 422);
     }
+
+    // Watchdog P1 regression: model advertising only `supported_parameters: ["reasoning_effort"]`
+    // must accept both `reasoning: {effort}` and `reasoning_effort`, matching macOS PearlTypes.swift.
+    let effort_snap = parse_models_response(
+        br#"{"data":[{"id":"pearl/effort-only","supported_parameters":["reasoning_effort"]}]}"#,
+        PearlResidency::Global,
+        "inference.pearlresearch.ai".into(),
+        "abcdef123456".into(),
+        Utc::now(),
+    ).unwrap();
+    let effort_model = resolve_model_strict(&effort_snap, "pearl/effort-only").unwrap();
+    assert!(effort_model.supports_parameter("reasoning"));
+    assert!(effort_model.supports_parameter("reasoning_effort"));
+    assert!(validate_pearl_request_capabilities(effort_model, &json!({"reasoning": {"effort": "high"}})).is_ok());
+    assert!(validate_pearl_request_capabilities(effort_model, &json!({"reasoning_effort": "high"})).is_ok());
+    assert!(validate_pearl_request_capabilities(effort_model, &json!({"top_k": 20})).is_err());
 }
 
 #[test]

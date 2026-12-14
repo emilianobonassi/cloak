@@ -54,7 +54,8 @@ impl PearlModelRecord {
             return true;
         }
         matches!(want.as_str(), "reasoning" | "reasoning_effort")
-            && self.capabilities.contains(&PearlCapability::Reasoning)
+            && (self.capabilities.contains(&PearlCapability::Reasoning)
+                || self.supported_parameters.iter().any(|p| p == "reasoning" || p == "reasoning_effort"))
     }
 }
 
@@ -93,7 +94,7 @@ fn infer_capabilities(entry: &Value) -> Vec<PearlCapability> {
         (PearlCapability::Completions, flag("/capabilities/completions") || flag("/supports_completions") || has_str("/endpoints", "/v1/completions")),
         (PearlCapability::Vision, flag("/capabilities/vision") || flag("/supports_vision") || has_str("/modalities", "image") || has_str("/input_modalities", "image")),
         (PearlCapability::Tools, flag("/capabilities/tools") || flag("/supports_tools") || flag("/capabilities/function_calling") || has_str("/supported_parameters", "tools")),
-        (PearlCapability::Reasoning, flag("/capabilities/reasoning") || flag("/supports_reasoning") || has_str("/supported_parameters", "reasoning")),
+        (PearlCapability::Reasoning, flag("/capabilities/reasoning") || flag("/supports_reasoning") || has_str("/supported_parameters", "reasoning") || has_str("/supported_parameters", "reasoning_effort")),
         (PearlCapability::StructuredJson, flag("/capabilities/structured_outputs") || flag("/supports_response_schema") || has_str("/supported_parameters", "response_format")),
     ];
     let mut caps = vec![PearlCapability::Chat];

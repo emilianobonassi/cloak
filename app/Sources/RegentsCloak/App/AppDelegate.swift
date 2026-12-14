@@ -890,21 +890,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 throw CompatStreamFailure(failure: f, retryAfterSecs: retryAfter)
             }
         }
+        let maxLineBytes = 4 * 1024 * 1024
         if respHeaders["content-type"]?.lowercased().contains("application/json") == true {
             var jsonBytes = Data()
             for try await b in bytes {
                 try Task.checkCancellation()
                 jsonBytes.append(b)
-                if jsonBytes.count >= 4 * 1024 * 1024 { break }
+                if jsonBytes.count > maxLineBytes {
+                    throw CompatStreamFailure(failure: CloakDoor.Failure(502, "pearl_stream_line_too_large", "Pearl JSON response exceeded 4 MiB limit."), retryAfterSecs: nil)
+                }
             }
             if !jsonBytes.isEmpty {
                 await onLine(String(decoding: jsonBytes, as: UTF8.self))
             }
             return
         }
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            await onLine(line)
+        var lineBuf = Data()
+        lineBuf.reserveCapacity(1024)
+        for try await b in bytes {
+            if b == 0x0A {
+                try Task.checkCancellation()
+                if !lineBuf.isEmpty {
+                    await onLine(String(decoding: lineBuf, as: UTF8.self))
+                    lineBuf.removeAll(keepingCapacity: true)
+                }
+                continue
+            }
+            lineBuf.append(b)
+            if lineBuf.count > maxLineBytes {
+                throw CompatStreamFailure(failure: CloakDoor.Failure(502, "pearl_stream_line_too_large", "Pearl SSE frame exceeded 4 MiB line limit."), retryAfterSecs: nil)
+            }
+            if (lineBuf.count & 0x0FFF) == 0 { try Task.checkCancellation() }
+        }
+        try Task.checkCancellation()
+        if !lineBuf.isEmpty {
+            await onLine(String(decoding: lineBuf, as: UTF8.self))
         }
     }
 
