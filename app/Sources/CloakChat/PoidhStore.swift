@@ -132,6 +132,7 @@ public final class PoidhStore {
     public private(set) var walletStatus: PoidhWalletStatusDTO?
     public private(set) var walletBalances: [PoidhID.Network: PoidhChainBalanceDTO] = [:]
     public private(set) var loadingWallet = false
+    public private(set) var loadingBalanceNetworks: Set<PoidhID.Network> = []
     public var walletError: String?
     public private(set) var ops: [PoidhOpRecordDTO] = []
     public private(set) var preparedOp: PoidhOpRecordDTO?
@@ -178,6 +179,7 @@ public final class PoidhStore {
             withdrawalToken = nil
             checkingWithdrawal = false
             balanceTokens.removeAll()
+            loadingBalanceNetworks.removeAll()
             prepareToken = nil
             preparingTx = false
             reconcilingOpIDs.removeAll()
@@ -412,8 +414,13 @@ public final class PoidhStore {
         guard connection.canRead else { return }
         let token = UUID()
         balanceTokens[network] = token
-        loadingWallet = true
+        loadingBalanceNetworks.insert(network)
         walletError = nil
+        defer {
+            if balanceTokens[network] == token {
+                loadingBalanceNetworks.remove(network)
+            }
+        }
         struct Req: Encodable, Sendable {
             let network, securityProfile: String
             let dataDir, torSocksProxy: String?
@@ -435,7 +442,6 @@ public final class PoidhStore {
             guard balanceTokens[network] == token else { return }
             walletError = Self.ffiErrorMessage(error)
         }
-        if balanceTokens[network] == token { loadingWallet = false }
     }
 
     public func refreshOps(policy: PoidhPolicyContext) async {

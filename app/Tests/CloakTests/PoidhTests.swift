@@ -432,6 +432,7 @@ struct PoidhTests {
     }
 
     @Test("POIDH M3 wallet, balance, op record DTOs, action request encoding, and WalletKind.poidh")
+    @MainActor
     func m3DtosActionEncodingAndWalletKind() throws {
         #expect(WalletRecoveryVault.WalletKind.allCases.contains(.poidh))
         #expect(WalletRecoveryVault.WalletKind.poidh.rawValue == "poidh")
@@ -531,5 +532,10 @@ struct PoidhTests {
         let op = try JSONDecoder().decode(PoidhOpRecordDTO.self, from: opJSON)
         #expect(op.status == .dispatching && op.status.needsReconciliation && op.status.label == "Sending…")
         #expect(op.nonce == 7 && op.verifiedViaTor)
+
+        let store = PoidhStore()
+        #expect(store.loadingBalanceNetworks.isEmpty)
+        store.connect(.hidden)
+        #expect(store.loadingBalanceNetworks.isEmpty)
     }
 }

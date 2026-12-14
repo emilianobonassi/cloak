@@ -636,10 +636,10 @@ fn eth_call_req(id: u64, to: &str, data: String) -> Value {
     )
 }
 
-fn mutate_op(
+fn try_mutate_and_persist(
     data_dir: &Path,
     op_id: &str,
-    f: impl FnOnce(&mut PoidhOpRecord) -> Result<(), PoidhError>,
+    f: impl FnOnce(&mut PoidhOpRecord) -> Result<bool, PoidhError>,
 ) -> Result<PoidhOpRecord, PoidhError> {
     with_poidh_lock(data_dir, || {
         let mut ops = load_ops_journal(data_dir)?;
@@ -647,7 +647,9 @@ fn mutate_op(
             .iter_mut()
             .find(|o| o.op_id == op_id)
             .ok_or_else(|| PoidhError::Journal("POIDH transaction record not found.".into()))?;
-        f(op)?;
+        if !f(op)? {
+            return Ok(op.clone());
+        }
         op.updated_at_utc = Utc::now().to_rfc3339();
         let updated = op.clone();
         save_ops_journal(data_dir, &ops)?;
@@ -860,10 +862,9 @@ fn verify_live_preconditions(
         );
         return Ok(());
     }
-    let id = prepared
-        .canonical_id
-        .as_ref()
-        .expect("bounty action has id");
+    let id = prepared.canonical_id.as_ref().ok_or_else(|| {
+        PoidhError::TxRejected("Missing canonical bounty ID for bounty transaction.".into())
+    })?;
     let bounty_bytes = decode_hex_result(&extract_result_hex(by_id, 7, "bounties")?)?;
     if bounty_bytes.is_empty() {
         return Err(PoidhError::TxRejected(
@@ -994,8 +995,9 @@ pub async fn prepare_poidh_tx(
         .unwrap_or(1_000_000)
         .max(MIN_PRIORITY_FEE_WEI);
     let max_fee = base_fee
-        .saturating_mul(2)
-        .saturating_add(prio_fee)
+        .checked_mul(2)
+        .and_then(|doubled| doubled.checked_add(prio_fee))
+        .ok_or_else(|| PoidhError::RpcDecode("RPC fee quote overflows u128.".into()))?
         .max(prio_fee);
 
     verify_live_preconditions(&req.action, &mut prep, &payer, &state_by_id)?;
@@ -1040,8 +1042,13 @@ pub async fn prepare_poidh_tx(
         .saturating_mul(120)
         .div_ceil(100)
         .clamp(MIN_GAS_LIMIT, MAX_GAS_LIMIT);
-    let est_fee_wei = (gas_limit as u128).saturating_mul(max_fee);
-    let total_req = prep.value_wei.saturating_add(est_fee_wei);
+    let est_fee_wei = u128::from(gas_limit)
+        .checked_mul(max_fee)
+        .ok_or_else(|| PoidhError::RpcDecode("Estimated max gas fee overflows u128.".into()))?;
+    let total_req = prep
+        .value_wei
+        .checked_add(est_fee_wei)
+        .ok_or_else(|| PoidhError::RpcDecode("Total required ETH overflows u128.".into()))?;
     if balance_wei < total_req {
         return Err(PoidhError::TxRejected(format!(
             "Insufficient ETH on {} ({} available; need at least {} including gas).",
@@ -1195,7 +1202,7 @@ pub async fn execute_prepared_poidh_tx(
     let expected_tx_hash = format!("0x{}", hex::encode(keccak256(&signed_raw)));
     let signed_hex = format!("0x{}", hex::encode(&signed_raw));
 
-    mutate_op(req.data_dir, req.op_id, |r| {
+    try_mutate_and_persist(req.data_dir, req.op_id, |r| {
         if r.status != PoidhOpStatus::Prepared {
             return Err(PoidhError::TxRejected(
                 "Transaction already claimed for dispatch.".into(),
@@ -1206,7 +1213,7 @@ pub async fn execute_prepared_poidh_tx(
         r.rpc_endpoint = rpc_endpoint;
         r.verified_via_tor = verified_via_tor;
         r.last_error = None;
-        Ok(())
+        Ok(true)
     })?;
 
     let send_batch = vec![rpc_req(1, "eth_sendRawTransaction", json!([signed_hex]))];
@@ -1219,16 +1226,25 @@ pub async fn execute_prepared_poidh_tx(
                 let msg = decode_poidh_revert_message(err_obj);
                 let low = msg.to_ascii_lowercase();
                 if low.contains("already known") || low.contains("already imported") {
-                    return mutate_op(req.data_dir, req.op_id, |r| {
+                    return try_mutate_and_persist(req.data_dir, req.op_id, |r| {
+                        if !matches!(
+                            r.status,
+                            PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+                        ) {
+                            return Ok(false);
+                        }
                         r.status = PoidhOpStatus::Submitted;
                         r.last_error = None;
-                        Ok(())
+                        Ok(true)
                     });
                 }
-                let _ = mutate_op(req.data_dir, req.op_id, |r| {
+                let _ = try_mutate_and_persist(req.data_dir, req.op_id, |r| {
+                    if r.status != PoidhOpStatus::Dispatching {
+                        return Ok(false);
+                    }
                     r.status = PoidhOpStatus::FailedPreSend;
                     r.last_error = Some(msg.clone());
-                    Ok(())
+                    Ok(true)
                 });
                 return Err(PoidhError::TxRejected(format!(
                     "Transaction rejected by RPC: {msg}"
@@ -1240,17 +1256,29 @@ pub async fn execute_prepared_poidh_tx(
                 .filter(|h| h.starts_with("0x") && h.len() == 66)
                 .map(str::to_string)
                 .unwrap_or(expected_tx_hash);
-            mutate_op(req.data_dir, req.op_id, |r| {
+            try_mutate_and_persist(req.data_dir, req.op_id, |r| {
+                if !matches!(
+                    r.status,
+                    PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+                ) {
+                    return Ok(false);
+                }
                 r.status = PoidhOpStatus::Submitted;
                 r.tx_hash = Some(tx_hash);
                 r.last_error = None;
-                Ok(())
+                Ok(true)
             })
         }
         Err(err) => {
-            let _ = mutate_op(req.data_dir, req.op_id, |r| {
+            let _ = try_mutate_and_persist(req.data_dir, req.op_id, |r| {
+                if !matches!(
+                    r.status,
+                    PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+                ) {
+                    return Ok(false);
+                }
                 r.last_error = Some(err.to_string());
-                Ok(())
+                Ok(true)
             });
             Err(err)
         }
@@ -1287,7 +1315,13 @@ pub async fn reconcile_poidh_op(
     let (rpc_endpoint, verified_via_tor, by_id) = send_rpc_batch(op.network, policy, batch).await?;
     verify_rpc_chain_id(&by_id, op.chain_id)?;
 
-    mutate_op(data_dir, op_id, |r| {
+    try_mutate_and_persist(data_dir, op_id, |r| {
+        if !matches!(
+            r.status,
+            PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+        ) {
+            return Ok(false);
+        }
         r.rpc_endpoint = rpc_endpoint;
         r.verified_via_tor = verified_via_tor;
         if let Some(rcpt) = by_id
@@ -1317,6 +1351,6 @@ pub async fn reconcile_poidh_op(
         } else {
             r.last_error = Some("Transaction not yet confirmed or indexed by RPC.".into());
         }
-        Ok(())
+        Ok(true)
     })
 }

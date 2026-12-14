@@ -15,7 +15,7 @@ use cloak_core::poidh::{
     is_allowed_m3_selector, list_poidh_ops, poidh_mcp_tool_definitions, poidh_wallet_status,
     prepare_poidh_tx, query_poidh_wallet_balance, reconcile_poidh_op,
 };
-use cloak_core::storage::SecretStore;
+use cloak_core::storage::{FINANCIAL_STATE_REL_PATHS, SecretStore};
 use cloak_core::taskmarket::is_blocked_sensitive_path;
 use cloak_core::vault::{VaultEntry, WalletKind, WalletRecoveryVault};
 use serde_json::{Value, json};
@@ -131,7 +131,7 @@ fn poidh_wallet_create_idempotent_import_refuses_overwrite_and_cloakvault_roundt
     let err = import_poidh_wallet(dir.path(), other_key).unwrap_err();
     assert!(matches!(err, PoidhError::Wallet(_)));
 
-    // Sensitive path defense blocks staging data_dir/poidh/wallet.seal and ops.json.
+    // Sensitive path defense & uninstaller preservation protect data_dir/poidh/wallet.seal & ops.json.
     let seal_path = dir.path().join("poidh/wallet.seal");
     assert!(seal_path.is_file());
     assert!(is_blocked_sensitive_path(dir.path(), &seal_path));
@@ -139,6 +139,8 @@ fn poidh_wallet_create_idempotent_import_refuses_overwrite_and_cloakvault_roundt
         dir.path(),
         &dir.path().join("poidh/ops.json")
     ));
+    assert!(FINANCIAL_STATE_REL_PATHS.contains(&"poidh/wallet.seal"));
+    assert!(FINANCIAL_STATE_REL_PATHS.contains(&"poidh/ops.json"));
 
     // WalletKind::Poidh accepts Ethereum (1), Base (8453), Arbitrum (42161) only.
     assert!(WalletKind::Poidh.accepts_chain_id(1));
@@ -603,6 +605,228 @@ async fn prepare_execute_reconcile_full_lifecycle_and_safety_gates() {
     assert_eq!(status["readOnly"], json!(true));
     assert_eq!(status["canSign"], json!(false));
     assert_eq!(status["canSubmit"], json!(false));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_reconcile_never_regresses_confirmed_state_and_hostile_fee_overflow_fails_closed()
+ {
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let slow_started_srv = Arc::clone(&slow_started);
+    let release_slow_srv = Arc::clone(&release_slow);
+    let pending_eth = format!("0x{}", hex::encode(pad_u64(250_000_000_000_000_000)));
+    let pending_eth_overflow = pending_eth.clone();
+
+    let app = Router::new()
+        .route(
+            "/rpc",
+            post(move |Json(reqs): Json<Vec<Value>>| {
+                let pw = pending_eth.clone();
+                async move {
+                    let out: Vec<Value> = reqs
+                        .into_iter()
+                        .map(|req| {
+                            let id = req["id"].as_u64().unwrap();
+                            match req["method"].as_str().unwrap_or("") {
+                                "eth_chainId" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"})
+                                }
+                                "eth_getCode" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x"})
+                                }
+                                "eth_getBalance" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0xde0b6b3a7640000"})
+                                }
+                                "eth_getTransactionCount" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x1"})
+                                }
+                                "eth_getBlockByNumber" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"baseFeePerGas": "0x3b9aca00"}})
+                                }
+                                "eth_maxPriorityFeePerGas" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0xf4240"})
+                                }
+                                "eth_estimateGas" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x30d40"})
+                                }
+                                "eth_sendRawTransaction" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"})
+                                }
+                                "eth_getTransactionReceipt" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"status": "0x1", "blockNumber": "0x2a"}})
+                                }
+                                "eth_getTransactionByHash" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
+                                }
+                                "eth_call" => {
+                                    let is_sim = req["params"][0].get("from").is_some();
+                                    json!({"jsonrpc": "2.0", "id": id, "result": if is_sim { "0x" } else { pw.as_str() }})
+                                }
+                                _ => json!({"jsonrpc": "2.0", "id": id, "result": "0x"}),
+                            }
+                        })
+                        .collect();
+                    Json(Value::Array(out))
+                }
+            }),
+        )
+        .route(
+            "/lagging-rpc",
+            post(move |Json(reqs): Json<Vec<Value>>| {
+                let started = Arc::clone(&slow_started_srv);
+                let release = Arc::clone(&release_slow_srv);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    let out: Vec<Value> = reqs
+                        .into_iter()
+                        .map(|req| {
+                            let id = req["id"].as_u64().unwrap();
+                            match req["method"].as_str().unwrap_or("") {
+                                "eth_chainId" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"})
+                                }
+                                "eth_getTransactionReceipt" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
+                                }
+                                "eth_getTransactionByHash" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"hash": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}})
+                                }
+                                _ => json!({"jsonrpc": "2.0", "id": id, "result": "0x"}),
+                            }
+                        })
+                        .collect();
+                    Json(Value::Array(out))
+                }
+            }),
+        )
+        .route(
+            "/overflow-fee-rpc",
+            post(move |Json(reqs): Json<Vec<Value>>| {
+                let pw = pending_eth_overflow.clone();
+                async move {
+                    let out: Vec<Value> = reqs
+                        .into_iter()
+                        .map(|req| {
+                            let id = req["id"].as_u64().unwrap();
+                            match req["method"].as_str().unwrap_or("") {
+                                "eth_chainId" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"})
+                                }
+                                "eth_getCode" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x"})
+                                }
+                                "eth_getBalance" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0xde0b6b3a7640000"})
+                                }
+                                "eth_getTransactionCount" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0x1"})
+                                }
+                                "eth_getBlockByNumber" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"baseFeePerGas": "0xffffffffffffffffffffffffffffffff"}})
+                                }
+                                "eth_maxPriorityFeePerGas" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": "0xf4240"})
+                                }
+                                "eth_call" => {
+                                    json!({"jsonrpc": "2.0", "id": id, "result": pw})
+                                }
+                                _ => json!({"jsonrpc": "2.0", "id": id, "result": "0x"}),
+                            }
+                        })
+                        .collect();
+                    Json(Value::Array(out))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    create_poidh_wallet(data_dir).unwrap();
+
+    let fast_policy = PoidhRpcPolicy {
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        rpc_url_override: Some(format!("http://{addr}/rpc")),
+        allow_loopback_rpc_for_test: true,
+    };
+
+    // Hostile RPC baseFeePerGas = u128::MAX must fail closed with RpcDecode rather than saturating.
+    let mut overflow_policy = fast_policy.clone();
+    overflow_policy.rpc_url_override = Some(format!("http://{addr}/overflow-fee-rpc"));
+    let overflow_req = PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::Withdraw {
+            network: PoidhNetwork::Base,
+        },
+        policy: &overflow_policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        prepare_poidh_tx(&overflow_req).await,
+        Err(PoidhError::RpcDecode(_))
+    ));
+
+    // Prepare and broadcast withdraw tx -> Submitted.
+    let prep = prepare_poidh_tx(&PoidhPrepareTxRequest {
+        data_dir,
+        action: PoidhTxAction::Withdraw {
+            network: PoidhNetwork::Base,
+        },
+        policy: &fast_policy,
+        private_terms: &[],
+        private_corpus: &[],
+    })
+    .await
+    .unwrap();
+    let submitted = execute_prepared_poidh_tx(&PoidhExecuteTxRequest {
+        data_dir,
+        op_id: &prep.op_id,
+        reviewed_intent_hash: &prep.reviewed_intent_hash,
+        human_approved: true,
+        policy: &fast_policy,
+    })
+    .await
+    .unwrap();
+    assert_eq!(submitted.status, PoidhOpStatus::Submitted);
+
+    // Launch lagging reconcile (will return stale mempool tx after fast reconcile confirms).
+    let mut lagging_policy = fast_policy.clone();
+    lagging_policy.rpc_url_override = Some(format!("http://{addr}/lagging-rpc"));
+    let slow_dir = data_dir.to_path_buf();
+    let slow_op_id = prep.op_id.clone();
+    let slow_task =
+        tokio::spawn(
+            async move { reconcile_poidh_op(&slow_dir, &slow_op_id, &lagging_policy).await },
+        );
+    slow_started.notified().await;
+
+    // Fast reconcile confirms at block 42 (0x2a).
+    let confirmed = reconcile_poidh_op(data_dir, &prep.op_id, &fast_policy)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status, PoidhOpStatus::Confirmed);
+    assert_eq!(confirmed.block_number, Some(42));
+    let journal_bytes_after_confirm = std::fs::read(data_dir.join("poidh/ops.json")).unwrap();
+
+    // Release lagging reconcile and verify it does NOT regress status or rewrite ops.json!
+    release_slow.notify_one();
+    let lagging_result = slow_task.await.unwrap().unwrap();
+    assert_eq!(lagging_result.status, PoidhOpStatus::Confirmed);
+    assert_eq!(lagging_result.block_number, Some(42));
+    assert_eq!(
+        std::fs::read(data_dir.join("poidh/ops.json")).unwrap(),
+        journal_bytes_after_confirm
+    );
 
     server.abort();
 }

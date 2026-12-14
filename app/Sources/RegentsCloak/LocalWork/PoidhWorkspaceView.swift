@@ -583,11 +583,12 @@ struct PoidhBrowser: View {
                         }
                         .labelsHidden()
                         .fixedSize()
-                        Button(store.loadingWallet ? "Checking…" : "Check Balance") {
+                        let checkingBalance = store.loadingBalanceNetworks.contains(walletNetwork)
+                        Button(checkingBalance ? "Checking…" : "Check Balance") {
                             Task { await store.refreshWalletBalance(network: walletNetwork, policy: policy) }
                         }
                         .controlSize(.small)
-                        .disabled(store.loadingWallet || networkNotice != nil)
+                        .disabled(checkingBalance || networkNotice != nil)
                         .fixedSize()
                     }
                 }
