@@ -33,12 +33,15 @@ struct SurplusFundsSections: View {
 
         Section {
             HStack(spacing: 6) {
-                LabeledContent("Model") { Text(surplus.effectiveChoice?.name ?? Surplus.defaultModelID).foregroundStyle(.secondary) }
+                let modelName = surplus.effectiveChoice?.name ?? Surplus.defaultModelID
+                LabeledContent("Model") {
+                    Text(verbatim: modelName).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(modelName)
+                }
                 if let count = surplus.models?.count, count > 0 { StatusPill("\(count.formatted()) live", .ready).fixedSize() }
                 if running {
                     if surplus.reading > 0 { ProgressView().controlSize(.mini) }
                     Button { Task { await surplus.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
-                        .controlSize(.small).disabled(surplus.reading > 0).tip("Refresh live Surplus model catalog and ZDR availability.")
+                        .controlSize(.small).fixedSize().disabled(surplus.reading > 0).tip("Refresh live Surplus model catalog and ZDR availability.")
                 }
             }
             Picker("Routing goal", selection: $settings.surplusRouteObjective) { ForEach(SurplusRouteObjective.allCases) { Text($0.name).tag($0) } }
@@ -47,7 +50,8 @@ struct SurplusFundsSections: View {
                 subtitle: "Restricts order-book matches to Surplus's curated trusted upstream provider list.",
                 isOn: $settings.surplusTrustedOnly
             )
-            Picker("Upstream privacy", selection: $settings.surplusPrivacyLevel) { ForEach(SurplusPrivacyLevel.allCases) { Text($0.name).tag($0) } }
+            Picker("Upstream privacy", selection: $settings.surplusPrivacyLevel) { ForEach(SurplusPrivacyLevel.allCases) { Text($0.shortName).tag($0) } }
+            Text(settings.surplusPrivacyLevel.about).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Toggle(isOn: $settings.surplusRequireZDR) {
                 let textBlock = VStack(alignment: .leading, spacing: 2) {
                     Text("Require Zero Data Retention (ZDR)")
@@ -59,10 +63,10 @@ struct SurplusFundsSections: View {
                 } else { textBlock }
             }
             if settings.surplusRequireZDR, let c = surplus.providerCatalog, !c.zdrRoutingAvailable {
-                Label("Surplus currently reports `zdr_routing_available = false`. Cloak will refuse sending while ZDR is required rather than silently downgrading.", systemImage: "hand.raised.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Label("Zero Data Retention routing is currently reported unavailable upstream. Cloak will refuse sending while ZDR is required rather than silently downgrading.", systemImage: "hand.raised.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if settings.surplusPrivacyLevel != .default, let c = surplus.providerCatalog, !c.minPrivacyAvailable {
-                Label("Surplus currently reports `min_privacy_available = false`. Cloak will refuse sending at \(settings.surplusPrivacyLevel.shortName) rather than silently downgrading.", systemImage: "hand.raised.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Label("Upstream privacy-level enforcement is currently reported unavailable. Cloak will refuse sending at \(settings.surplusPrivacyLevel.shortName) rather than silently downgrading.", systemImage: "hand.raised.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         } header: { Text("Routing & Privacy") } footer: {
             Text("Surplus runs listing gates, spot checks, tokenizer anomaly checks, and divergence probes on sellers, but Cloak cannot cryptographically verify remote weights or hardware. Cloak's local Privacy Shield strips secrets and PII on this Mac before sending.").foregroundStyle(.secondary)
@@ -79,19 +83,19 @@ struct SurplusFundsSections: View {
                         : (surplus.isBaseNetworkBlocked ? "Base is disabled in Spend Guardrails." : (surplus.presence.address == nil ? "Create a Surplus Base USDC wallet first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : nil)))))
             let probeBtn = Button(surplus.probing ? "Testing…" : "Run Check") { Task { await surplus.runRouteProbe() } }.controlSize(.small).fixedSize().disabled(probeBlocked != nil || surplus.probing).tip(probeBlocked ?? "Send a tiny zero-PII probe prompt (capped at $0.05).")
             AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 8, leadingMinWidth: 160, trailingWrap: .trailing) { probeInfo } trailing: { probeBtn }
-            if let stop = surplus.probeStop { Label(stop.message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            if let stop = surplus.probeStop { Label { Text(verbatim: stop.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             if let r = surplus.probeResult {
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 6) {
                         StatusPill(r.modelMatched ? "Model ID Matched" : "Model ID Mismatch", r.modelMatched ? .ready : .attention)
                         if let fam = r.receipt.providerFamily { StatusPill(fam, .ready) }
-                        if let ms = r.receipt.routingDecisionMs { Text("\(ms.formatted()) ms").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
+                        if let ms = r.receipt.routingDecisionMs { Text(verbatim: "\(ms.formatted()) ms").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
                         CopyActionButton("Copy Report", text: r.receipt.mismatchReportText()).controlSize(.mini).fixedSize()
                     }
                     if let buyer = r.receipt.buyerCostMicro {
                         let savings = r.receipt.savingsPercent.flatMap { $0 > 0 ? " (-\($0.formatted())% vs list)" : nil } ?? ""
                         let reqID = r.receipt.requestID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        Text("Cost: \(Money.dollars(microUSD: buyer))\(savings)\(reqID.isEmpty ? "" : " · Request ID: \(reqID)")").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: "Cost: \(Money.dollars(microUSD: buyer))\(savings)\(reqID.isEmpty ? "" : " · Request ID: \(reqID)")").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }.padding(.vertical, 2)
             }
@@ -139,10 +143,10 @@ struct SurplusFundsSections: View {
             }
             Picker("Max spend per turn", selection: $settings.surplusMaxTurnMicroUSD) { ForEach(Self.turnCapPresets, id: \.microUSD) { Text($0.label).tag($0.microUSD) } }
             permit2BillingRows
-            if let notice = surplus.paymentSettledNotice { Label(notice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
+            if let notice = surplus.paymentSettledNotice { Label { Text(verbatim: notice) } icon: { Image(systemName: "checkmark.circle.fill") }.font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
             if surplus.paymentUncertain { Label("A signed Base USDC payment is pending confirmation; new sends are locked until it settles or expires.", systemImage: "clock.badge.exclamationmark").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         }
-        if let stop = surplus.walletStop { Label(stop.detail, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+        if let stop = surplus.walletStop { Label { Text(verbatim: stop.detail) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
     }
 
     @ViewBuilder private var permit2BillingRows: some View {
@@ -177,7 +181,7 @@ struct SurplusFundsSections: View {
                     CopyButton("Copy Permit2 approval transaction hash", side: 20, text: tx)
                 }
             }
-            if let stop = surplus.permit2Stop { Label(stop.detail, systemImage: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            if let stop = surplus.permit2Stop { Label { Text(verbatim: stop.detail) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         }.padding(.vertical, 2)
     }
 
@@ -195,7 +199,7 @@ struct SurplusFundsSections: View {
                 Button("Cancel", role: .cancel) {}
             } message: { Text("Surplus API key billing stops until you save a key again or switch to Base USDC wallet.") }
         } else {
-            let keyField = SecureField("Surplus API Key", text: $keyInput, prompt: Text("Paste key (inf_…)")).labelsHidden().textFieldStyle(.roundedBorder).focused($keyFocused)
+            let keyField = SecureField("Surplus API Key", text: $keyInput, prompt: Text("Paste key (inf_…)")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).focused($keyFocused)
             let saveBtn = Button(savingKey ? "Saving…" : "Save") {
                 savingKey = true; keyError = nil; let raw = keyInput
                 Task {
@@ -215,7 +219,7 @@ struct SurplusFundsSections: View {
                 }
             }
         }
-        if let keyError { Label(keyError, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-        if let stop = surplus.keyAccountStop { Label(stop.message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+        if let keyError { Label { Text(verbatim: keyError) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+        if let stop = surplus.keyAccountStop { Label { Text(verbatim: stop.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
     }
 }

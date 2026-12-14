@@ -91,7 +91,11 @@ struct LocalWorkspaceView: View {
                 compareWithAgent: { folder, question, existingHits, onStage, onPartial in try await runApprovedRecipeComparison(folder: folder, question: question, existingHits: existingHits, onStage: onStage, onPartial: onPartial) })
         case .voiceNotes: VoiceNotesView(supervisor: supervisor, downloads: downloads, openInChat: { AppDelegate.current?.openLocalChatWithDraft($0) }, openModels: { openModelsFromCurrentPage() }).formStyle(.grouped)
         case .media: MediaLibraryView()
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .secretsBroker: SecretsBrokerPane(settings: chat.settings, service: BreakUIStore.shared.cloudSecretsBroker ?? .shared).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
+        #else
         case .secretsBroker: SecretsBrokerPane(settings: chat.settings, service: .shared).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
+        #endif
         case .localAccess: LocalAccessPane(settings: chat.settings).formStyle(.grouped)
         case .datasets: OfflineDataPane(settings: chat.settings, manager: .shared).formStyle(.grouped)
         case .archive: LibraryArchiveView(settings: chat.settings)

@@ -16,6 +16,39 @@ enum ConcealedClipboard {
     }
 }
 
+/// Safe timestamp formatting that avoids 1970 epoch artifacts and clock-skewed relative dates.
+enum CloakDateFormat {
+    static let minValidUnix: TimeInterval = 1_577_836_800 // 2020-01-01T00:00:00Z
+
+    static func isPlausible(_ date: Date) -> Bool {
+        date.timeIntervalSince1970 >= minValidUnix
+    }
+
+    static func timestamp(_ date: Date) -> String {
+        guard isPlausible(date) else { return "Unknown" }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    static func relative(_ date: Date, now: Date = .now) -> String {
+        guard isPlausible(date) else { return "Unknown" }
+        let delta = now.timeIntervalSince(date)
+        if delta < -45 || abs(delta) > 7 * 86_400 {
+            return date.formatted(date: .abbreviated, time: .shortened)
+        }
+        if delta < 45 { return "just now" }
+        return date.formatted(.relative(presentation: .named))
+    }
+
+    static func freshness(checkedAt: Date, now: Date = .now) -> String {
+        guard isPlausible(checkedAt) else { return "check time unknown" }
+        let e = Int(now.timeIntervalSince(checkedAt))
+        if e < -45 { return "checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))" }
+        if e < 45 { return "checked just now" }
+        if e < 3600 { return "checked \(max(1, e / 60))m ago" }
+        return e / 3600 < 24 ? "checked \(e / 3600)h ago" : "checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+}
+
 /// Zero-safe byte-count formatting (avoids Foundation's "Zero KB" and UInt64->Int64 overflow).
 enum CloakByteFormat {
     static func string(_ bytes: UInt64) -> String {
@@ -300,20 +333,22 @@ struct CodeSnippetBox: View {
 
 /// Animated rotating-chevron disclosure button with built-in Reduce Motion support.
 struct DisclosureHeader<Trailing: View>: View {
-    let title: String; @Binding var isExpanded: Bool; var secondaryTitle = false; @ViewBuilder var trailing: () -> Trailing
+    let title: String; @Binding var isExpanded: Bool; var secondaryTitle = false; var symbol: String? = nil; @ViewBuilder var trailing: () -> Trailing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @ScaledMetric(relativeTo: .caption) private var chevronWidth: CGFloat = 12
     var body: some View {
         Button { withAnimation(reduceMotion ? nil : Motion.settle) { isExpanded.toggle() } } label: {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).flipsForRightToLeftLayoutDirection(true).rotationEffect(.degrees(isExpanded ? 90 : 0)).frame(width: chevronWidth).accessibilityHidden(true)
-                Text(title).font(secondaryTitle ? .callout : .body).foregroundStyle(secondaryTitle ? .secondary : .primary); Spacer(minLength: 0); trailing()
-            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption.weight(.semibold)).foregroundStyle(.secondary).rotationEffect(.degrees(isExpanded ? 90 : 0)).frame(width: chevronWidth).accessibilityHidden(true)
+                if let symbol { Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true) }
+                Text(title).font(secondaryTitle ? .callout : .body).foregroundStyle(secondaryTitle ? .secondary : .primary).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4); trailing()
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect).textSelection(.disabled)
         }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.99, hoverOpacity: 0.08, outset: 4)).accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
     }
 }
 
 extension DisclosureHeader where Trailing == EmptyView {
-    init(_ title: String, isExpanded: Binding<Bool>, secondaryTitle: Bool = false) { self.init(title: title, isExpanded: isExpanded, secondaryTitle: secondaryTitle) { EmptyView() } }
+    init(_ title: String, isExpanded: Binding<Bool>, secondaryTitle: Bool = false, symbol: String? = nil) { self.init(title: title, isExpanded: isExpanded, secondaryTitle: secondaryTitle, symbol: symbol) { EmptyView() } }
 }
 
 /// Compact capsule chip for counts, RAM budgets, and capability tags.
@@ -453,7 +488,7 @@ struct LocalOnlyDisabledPane: View {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: profile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) { Text(title).font(.headline); if showOffPill { StatusPill("Off", .off).fixedSize() } }
+                        TMFlowLayout(spacing: 8) { Text(title).font(.headline); if showOffPill { StatusPill("Off", .off).fixedSize() } }
                         Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let showGeneral {
                             let btn = Button("Open Connections…", action: showGeneral).buttonStyle(.cloakProminent).controlSize(.small)

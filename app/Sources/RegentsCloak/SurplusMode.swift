@@ -46,6 +46,9 @@ final class SurplusMode: EVMWalletMode {
     @ObservationIgnored private var modelsGeneration: UInt64 = 0
     @ObservationIgnored private var balancesGeneration: UInt64 = 0
     @ObservationIgnored private var keyGeneration: UInt64 = 0
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var breakUIFrozen = false
+    #endif
     @ObservationIgnored private var walletSendInFlight = false
     private(set) var partial: [UUID: Partial] = [:]
     private(set) var stops: [UUID: SurplusStop] = [:]
@@ -151,6 +154,9 @@ final class SurplusMode: EVMWalletMode {
     func didProvisionWallet() async { if running { await refreshBalances() } }
     func didFailProvisionWallet(_ error: RemoteStop) { walletStop = error }
     func findKey() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if breakUIFrozen { return }
+        #endif
         keyGeneration &+= 1; let gen = keyGeneration
         do { let ok = try await ProviderKeychain.surplus.has(); if gen == keyGeneration { hasKey = ok } }
         catch { if gen == keyGeneration { hasKey = false } }
@@ -359,6 +365,7 @@ final class SurplusMode: EVMWalletMode {
     func effectiveTurnCapMicroUSD() -> UInt64 { Self.effectiveTurnCapMicroUSD(surplusMaxTurnMicroUSD: settings.surplusMaxTurnMicroUSD, spendPolicy: AppSettings.spendPolicy(in: .standard)) }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     func applyBreakUIFixture(presence: WalletPresence, hasKey: Bool?, models: [SurplusModel]?, providerCatalog: SurplusProviderCatalog?, keyAccount: SurplusAccount?, funds: Amount?, permit2Allowance: Amount?, hasPermit2Gas: Bool, probeResult: SurplusProbeResult?, uncertain: SurplusPaymentGuard?, walletStop: RemoteStop?) {
+        breakUIFrozen = true; keyGeneration &+= 1; balancesGeneration &+= 1; modelsGeneration &+= 1
         self.presence = presence; self.hasKey = hasKey; self.models = models; self.providerCatalog = providerCatalog; self.keyAccount = keyAccount
         self.funds = funds; self.permit2Allowance = permit2Allowance; self.hasPermit2Gas = hasPermit2Gas; self.probeResult = probeResult
         self.uncertainPayment = uncertain; self.walletStop = walletStop

@@ -17,7 +17,7 @@ struct DarkbloomMonitorSection: View {
                     if snapshot.state == "running" {
                         if mode.setup.job?.mode == .onlyMe { StatusPill("Healthy", .ready) }
                         else if routableCount > 0 {
-                            HStack(spacing: 6) { StatusPill("Live", .ready); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
+                            HStack(spacing: 6) { StatusPill("Live", .ready).fixedSize(); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
                         } else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention) }
                         else if let status = Self.cleanStatus(snapshot.providerStatus) { StatusPill(status, .attention) }
                         else { StatusPill("Joining", .working) }

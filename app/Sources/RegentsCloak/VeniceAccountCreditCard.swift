@@ -58,11 +58,12 @@ struct VeniceAccountCreditSection: View {
 
     @ViewBuilder private func creditBody(now: Date) -> some View {
         let readiness = venice.accountReadiness(at: now), account = venice.keyAccount
-                let statusSide = HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let staleKeychainState = readiness == .keychainUnreadable && account != nil
+                let statusSide = TMFlowLayout(spacing: 6) {
                     statusPill(for: readiness).fixedSize()
-                    if venice.checkingKeyAccount { ProgressView().controlSize(.mini); Text("Checking…").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                    else if let checkedAt = account?.checkedAt { Text(Self.freshnessText(checkedAt: checkedAt, now: now)).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                    else if case .uncheckedSaved = readiness { Text(running ? "Not checked yet" : "Start Tor or turn Tor off to check").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    if venice.checkingKeyAccount { HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Checking…").font(.caption).foregroundStyle(.secondary).lineLimit(1) }.fixedSize() }
+                    else if let checkedAt = account?.checkedAt { Text(Self.freshnessText(checkedAt: checkedAt, now: now)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    else if case .uncheckedSaved = readiness { Text(running ? "Not checked yet" : "Start Tor or turn Tor off to check").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 }
                 let actionSide = HStack(spacing: 6) {
                     if !running { TorControlButton() }
@@ -71,51 +72,61 @@ struct VeniceAccountCreditSection: View {
                 }
                 AdaptiveSplitRow(alignment: .firstTextBaseline, spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) { statusSide } trailing: { actionSide }.padding(.vertical, 1)
 
-                infoRow("DIEM credits available") {
-                    if let diem = account?.diem {
-                        let main = Text("\(Self.formatDIEM(diem)) DIEM").font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-                        let sub = diem > 0 ? Text("(\(diem.formatted(.currency(code: "USD"))) daily credit)").font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1) : nil
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) { main.fixedSize(horizontal: true, vertical: false); if let sub { sub.fixedSize(horizontal: true, vertical: false) } }
-                            VStack(alignment: .trailing, spacing: 2) { main; if let sub { sub } }
-                        }
-                    } else { Text("—").foregroundStyle(.secondary) }
+                if staleKeychainState {
+                    InlineNoticeBanner("Showing last checked values — Keychain unavailable. Unlock Keychain and refresh to confirm live Venice credits.", tone: .attention)
                 }
-                if let epoch = account?.nextEpochBegins, let txt = account?.nextRefreshText(now: now) {
-                    infoRow("Next refresh") { Text(txt).monospacedDigit().foregroundStyle(.secondary).help("Next daily credit epoch: \(epoch.formatted(date: .abbreviated, time: .shortened))") }
-                }
-                infoRow("USD credits") {
-                    if let usd = account?.usd { Text(usd.formatted(.currency(code: "USD"))).monospacedDigit().lineLimit(1) } else { Text("—").foregroundStyle(.secondary) }
-                }
-                if let b = account?.bundledCredits { infoRow("Bundled credits") { Text(b.formatted(.currency(code: "USD"))).monospacedDigit().lineLimit(1) } }
-                if let exp = account?.keyExpiration {
-                    let expired = exp <= now, soon = !expired && exp.timeIntervalSince(now) <= 7 * 86_400
-                    infoRow("Key expiry") {
-                        HStack(spacing: 6) {
-                            Text(exp.formatted(date: .abbreviated, time: .shortened)).monospacedDigit().foregroundStyle(expired ? .red : (soon ? .orange : .secondary)).lineLimit(1)
-                            if expired { StatusPill("Expired", .blocked).fixedSize() } else if soon { StatusPill("Soon", .attention).fixedSize() }
+
+                Group {
+                    infoRow("DIEM credits available") {
+                        if let diem = account?.diem {
+                            let main = Text("\(Self.formatDIEM(diem)) DIEM").font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                            let sub = diem > 0 ? Text("(\(diem.formatted(.currency(code: "USD"))) daily credit)").font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1) : nil
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) { main.fixedSize(horizontal: true, vertical: false); if let sub { sub.fixedSize(horizontal: true, vertical: false) } }
+                                VStack(alignment: .trailing, spacing: 2) { main; if let sub { sub } }
+                            }
+                        } else { Text("—").foregroundStyle(.secondary) }
+                    }
+                    if let epoch = account?.nextEpochBegins, CloakDateFormat.isPlausible(epoch), let txt = account?.nextRefreshText(now: now) {
+                        infoRow("Next refresh") { Text(txt).monospacedDigit().foregroundStyle(.secondary).help("Next daily credit epoch: \(CloakDateFormat.timestamp(epoch))") }
+                    }
+                    infoRow("USD credits") {
+                        if let usd = account?.usd { Text(usd.formatted(.currency(code: "USD"))).monospacedDigit().lineLimit(1) } else { Text("—").foregroundStyle(.secondary) }
+                    }
+                    if let b = account?.bundledCredits { infoRow("Bundled credits") { Text(b.formatted(.currency(code: "USD"))).monospacedDigit().lineLimit(1) } }
+                    if let exp = account?.keyExpiration, CloakDateFormat.isPlausible(exp) {
+                        let expired = exp <= now, soon = !expired && exp.timeIntervalSince(now) <= 7 * 86_400
+                        infoRow("Key expiry") {
+                            HStack(spacing: 6) {
+                                Text(CloakDateFormat.timestamp(exp)).monospacedDigit().foregroundStyle(expired ? .red : (soon ? .orange : .secondary)).lineLimit(1)
+                                if expired { StatusPill("Expired", .blocked).fixedSize() } else if soon { StatusPill("Soon", .attention).fixedSize() }
+                            }
                         }
                     }
+                    if let activeID = activeModelID, let m = account?.rateLimits.first(where: { $0.model == activeID }), let s = Self.formatRateLimit(m) {
+                        infoRow("Model rate limit") { Text(s).font(.callout).monospacedDigit().foregroundStyle(.secondary) }
+                    }
                 }
-                if let activeID = activeModelID, let m = account?.rateLimits.first(where: { $0.model == activeID }), let s = Self.formatRateLimit(m) {
-                    infoRow("Model rate limit") { Text(s).font(.callout).monospacedDigit().foregroundStyle(.secondary) }
-                }
+                .opacity(staleKeychainState ? 0.55 : 1)
                 if !compact, let limits = account?.rateLimits, !limits.isEmpty {
                     let sortedLimits = limits.sorted { $0.model < $1.model }
                     let shown = Array(sortedLimits.prefix(rateLimitsLimit))
-                    DisclosureGroup("Model rate limits (\(limits.count.formatted()))", isExpanded: $showAllRateLimits) {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(shown, id: \.model) { e in
-                                if let t = Self.formatRateLimit(e) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(e.model).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(e.model)
-                                        Spacer(minLength: 8)
-                                        Text(t).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 0) {
+                        DisclosureHeader("Model rate limits (\(limits.count.formatted()))", isExpanded: $showAllRateLimits, secondaryTitle: true)
+                        if showAllRateLimits {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(shown.enumerated()), id: \.offset) { _, e in
+                                    if let t = Self.formatRateLimit(e) {
+                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                            Text(verbatim: e.model).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(e.model)
+                                            Spacer(minLength: 8)
+                                            Text(t).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
+                                        }
                                     }
                                 }
-                            }
-                            PagedListFooter(total: sortedLimits.count, visible: $rateLimitsLimit, style: .pushFullWidth)
-                        }.padding(.top, 4)
+                                PagedListFooter(total: sortedLimits.count, visible: $rateLimitsLimit, style: .pushFullWidth)
+                            }.padding(.top, 6)
+                        }
                     }.font(.callout)
                 }
                 if let stop = venice.keyAccountStop {
@@ -131,33 +142,36 @@ struct VeniceAccountCreditSection: View {
     }
 
     private func onChainHoldingsDisclosure(now: Date) -> some View {
-        DisclosureGroup("On-chain Base holdings (VVV · sVVV · DIEM)", isExpanded: $showOnChainHoldings) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Read-only Base Mainnet balances for any staking address — separate from Venice API daily DIEM credits and Base USDC x402 credit.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 6) {
-                    TextField("Base address (0x…)", text: $watchAddressInput, prompt: Text("Base address (0x…)")).labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder).accessibilityLabel("Base staking watch address")
-                    Button("Check") {
-                        let t = watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        venice.settings.veniceStakingWatchAddress = t; Task { await venice.refreshOnChainHoldings(address: t) }
-                    }.controlSize(.small).fixedSize().disabled(venice.checkingHoldings || watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if let local = venice.presence.address, watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != local.lowercased() {
-                    Button("Use Cloak Venice Base wallet") {
-                        watchAddressInput = local; venice.settings.veniceStakingWatchAddress = local; Task { await venice.refreshOnChainHoldings(address: local) }
-                    }.buttonStyle(.link).font(.caption)
-                }
-                if venice.checkingHoldings {
-                    HStack(spacing: 6) { ProgressView().controlSize(.mini); Text(venice.settings.tokenTor ? "Reading Base balances over Tor…" : "Reading Base balances…").font(.caption).foregroundStyle(.secondary) }
-                } else if let h = venice.onChainHoldings {
-                    VStack(alignment: .leading, spacing: 4) {
-                        KeyValueRow("VVV (liquid)", value: "\(h.formattedVVV) VVV").monospacedDigit()
-                        KeyValueRow("sVVV (staked VVV)", value: "\(h.formattedSVVV) sVVV").monospacedDigit()
-                        KeyValueRow("DIEM (liquid token)", value: "\(h.formattedDIEM) DIEM").monospacedDigit()
-                        Text("Base Mainnet · \(h.viaTor ? "Tor" : "Direct") · \(Self.freshnessText(checkedAt: h.checkedAt, now: now))").font(.caption2).foregroundStyle(.tertiary)
-                    }.padding(.top, 2)
-                }
-                if let err = venice.holdingsError { Label(err, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.caption).fixedSize(horizontal: false, vertical: true) }
-            }.padding(.top, 4)
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureHeader("On-chain Base holdings (VVV · sVVV · DIEM)", isExpanded: $showOnChainHoldings, secondaryTitle: true)
+            if showOnChainHoldings {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Read-only Base Mainnet balances for any staking address — separate from Venice API daily DIEM credits and Base USDC x402 credit.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        TextField("Base address (0x…)", text: $watchAddressInput, prompt: Text("Base address (0x…)")).labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).accessibilityLabel("Base staking watch address")
+                        Button("Check") {
+                            let t = watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            venice.settings.veniceStakingWatchAddress = t; Task { await venice.refreshOnChainHoldings(address: t) }
+                        }.controlSize(.small).fixedSize().disabled(venice.checkingHoldings || watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let local = venice.presence.address, watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != local.lowercased() {
+                        Button("Use Cloak Venice Base wallet") {
+                            watchAddressInput = local; venice.settings.veniceStakingWatchAddress = local; Task { await venice.refreshOnChainHoldings(address: local) }
+                        }.buttonStyle(.link).font(.caption)
+                    }
+                    if venice.checkingHoldings {
+                        HStack(spacing: 6) { ProgressView().controlSize(.mini); Text(venice.settings.tokenTor ? "Reading Base balances over Tor…" : "Reading Base balances…").font(.caption).foregroundStyle(.secondary) }
+                    } else if let h = venice.onChainHoldings {
+                        VStack(alignment: .leading, spacing: 4) {
+                            KeyValueRow("VVV (liquid)", value: "\(h.formattedVVV) VVV").monospacedDigit()
+                            KeyValueRow("sVVV (staked VVV)", value: "\(h.formattedSVVV) sVVV").monospacedDigit()
+                            KeyValueRow("DIEM (liquid token)", value: "\(h.formattedDIEM) DIEM").monospacedDigit()
+                            Text("Base Mainnet · \(h.viaTor ? "Tor" : "Direct") · \(Self.freshnessText(checkedAt: h.checkedAt, now: now))").font(.caption2).foregroundStyle(.tertiary)
+                        }.padding(.top, 2)
+                    }
+                    if let err = venice.holdingsError { Label { Text(verbatim: err) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.symbolRenderingMode(.multicolor).font(.caption).fixedSize(horizontal: false, vertical: true) }
+                }.padding(.top, 6)
+            }
         }.font(.callout).onAppear { if watchAddressInput.isEmpty { watchAddressInput = venice.settings.veniceStakingWatchAddress } }
     }
 
@@ -182,9 +196,6 @@ struct VeniceAccountCreditSection: View {
         return n >= 1_000 ? fmt(Double(n) / 1_000, "K") : "\(n)"
     }
     static func freshnessText(checkedAt: Date, now: Date) -> String {
-        let e = Int(now.timeIntervalSince(checkedAt))
-        if e < 45 { return "checked just now" }
-        if e < 3600 { return "checked \(max(1, e / 60))m ago" }
-        return e / 3600 < 24 ? "checked \(e / 3600)h ago" : "checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))"
+        CloakDateFormat.freshness(checkedAt: checkedAt, now: now)
     }
 }

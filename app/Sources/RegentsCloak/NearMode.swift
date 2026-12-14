@@ -191,6 +191,14 @@ final class NearMode: NearKeyedMode {
 
     func didSaveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; checkStop = nil }
     func didRemoveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; proofsByModel = [:]; checkStop = nil }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    func applyBreakUIFixture(hasKey: Bool?, keyVerification: KeyVerification, models: [NearModel], modelsError: String?, proof: NearProof?, checkStop: NearStop?) {
+        keyGeneration &+= 1; checkGeneration += 1
+        self.hasKey = hasKey; self.keyVerification = keyVerification; self.models = models; self.hasLoadedLiveModels = true; self.modelsError = modelsError
+        self.proofsByModel = proof.map { [selectedModelID: $0] } ?? [:]; self.checkStop = checkStop
+    }
+    #endif
 }
 
 extension ProofFreshness {

@@ -7,6 +7,7 @@ struct CloudActivityView: View {
     let conversations: [Conversation]; let initialSpendReceipts: [SpendReceipt]; let loadAllSpendReceipts: (() async -> [SpendReceipt])?
     @State private var timeframe: CloudSpendAnalytics.Timeframe = .thirtyDays
     @State private var provider: CloudSpendAnalytics.ProviderFilter = .all
+    @State private var eventsShown = 50
     @State private var loadedReceipts: [SpendReceipt]?; @State private var exportStatus: String?; @State private var exportFailed = false
 
     private var summary: CloudSpendAnalytics.Summary {
@@ -91,31 +92,35 @@ struct CloudActivityView: View {
             if current.events.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("No cloud activity in \(timeframe.title.lowercased())", systemImage: "tray").font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                    Text("Completed cloud chats (Venice, Boundless, NEAR AI, Anon Inference) and External Apps requests appear here with exact funding rails and accounting status.")
+                    Text("Completed cloud chats and Connected Apps requests appear here with exact funding rails and accounting status.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.vertical, 6)
             } else {
-                ForEach(current.events.prefix(60)) { ev in
+                ForEach(current.events.prefix(eventsShown)) { ev in
+                    let hasService = ev.source == .connectedApp && !ev.serviceLabel.isEmpty
+                    let tipParts = [hasService ? ev.serviceLabel : nil, ev.note ?? ev.railLabel].compactMap { $0 }
                     HStack(alignment: .top, spacing: 8) {
                         providerIcon(for: ev.providerID, size: 16).padding(.top, 2)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(ev.providerName).font(.callout.weight(.medium)).lineLimit(1).layoutPriority(1)
+                                Text(verbatim: ev.providerName).font(.callout.weight(.medium)).lineLimit(1).layoutPriority(1)
                                 Text(ev.source.label).font(.caption2.weight(.medium)).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule())
-                                if ev.source == .connectedApp && !ev.serviceLabel.isEmpty { Text(ev.serviceLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail) }
                             }
-                            Text(ev.railLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            let ts = ev.timestamp.formatted(date: .abbreviated, time: .shortened)
+                            if hasService {
+                                Text(verbatim: ev.serviceLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            }
+                            Text(verbatim: ev.railLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            let ts = CloakDateFormat.timestamp(ev.timestamp)
                             Text(ev.promptTokens.flatMap { i in ev.answerTokens.map { "\(i.formatted(.number)) in / \($0.formatted(.number)) out tokens · \(ts)" } } ?? ts)
                                 .font(.caption2).foregroundStyle(.tertiary).monospacedDigit().lineLimit(1)
                         }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .trailing, spacing: 4) {
-                            Text(ev.formattedAmount).font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(ev.isUnresolved ? .orange : .primary)
+                            Text(verbatim: ev.formattedAmount).font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(ev.isUnresolved ? .orange : .primary)
                             StatusPill(ev.statusDisplay, tone(for: ev)).fixedSize(horizontal: true, vertical: false)
                         }.fixedSize(horizontal: true, vertical: false)
-                    }.padding(.vertical, 2).help(ev.note ?? ev.railLabel)
+                    }.padding(.vertical, 2).help(tipParts.joined(separator: " · "))
                 }
-                if current.events.count > 60 { Text("Showing latest 60 of \(current.events.count.formatted()) events. Export CSV or JSON for the complete list.").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                PagedListFooter(total: current.events.count, visible: $eventsShown, step: 50, suffix: "left")
             }
         } header: {
             HStack {
@@ -125,6 +130,8 @@ struct CloudActivityView: View {
         } footer: {
             Text("Activity exports contain only timestamps, provider rails, token counts, and credit totals — never prompts, replies, chat titles, or keys. Saved with owner-only (0600) permissions.").foregroundStyle(.secondary)
         }
+        .onChange(of: timeframe) { _, _ in eventsShown = 50 }
+        .onChange(of: provider) { _, _ in eventsShown = 50 }
     }
 
     private func exportReport(_ s: CloudSpendAnalytics.Summary, csv: Bool) {
@@ -160,14 +167,31 @@ struct CloudActivityView: View {
         switch id.lowercased() {
         case "boundless": CloudProviderLogo(provider: .boundless, size: size)
         case "near": CloudProviderLogo(provider: .near, size: size)
+        case "phala": CloudProviderLogo(provider: .phala, size: size)
         case "pearl": CloudProviderLogo(provider: .pearl, size: size)
         case "surplus": CloudProviderLogo(provider: .surplus, size: size)
         case "venice": CloudProviderLogo(provider: .venice, size: size)
         case "zkapi": CloudProviderLogo(provider: .zkapi, size: size)
+        case "orbio", "orbio_incognito", "orbio_gateway": CloudProviderLogo(provider: .orbio, size: size)
+        case "opengradient", "open_gradient", "opengradient_private", "opengradient_verified": CloudProviderLogo(provider: .openGradient, size: size)
+        case "chutes": CloudProviderLogo(provider: .chutes, size: size)
+        case "prime_inference", "prime": CloudProviderLogo(provider: .primeInference, size: size)
+        case "openrouter": CloudProviderLogo(provider: .openRouter, size: size)
+        case "engy": CloudProviderLogo(provider: .engy, size: size)
+        case "deepinfra": CloudProviderLogo(provider: .deepInfra, size: size)
+        case "akashml": CloudProviderLogo(provider: .akashMl, size: size)
+        case "malibu": CloudProviderLogo(provider: .malibu, size: size)
         default: Image(systemName: "cloud").font(.caption).foregroundStyle(tint(for: id)).frame(width: size).accessibilityHidden(true)
         }
     }
-    private func tint(for id: String) -> Color { switch id { case "venice": .purple; case "boundless": .blue; case "near": .teal; case "pearl": .mint; case "zkapi": .indigo; default: .secondary } }
+    private func tint(for id: String) -> Color {
+        switch id.lowercased() {
+        case "venice": .purple; case "boundless": .blue; case "near": .teal; case "phala": .green
+        case "pearl": .mint; case "zkapi": .indigo; case "surplus": .orange; case "orbio", "orbio_incognito", "orbio_gateway": .cyan
+        case "opengradient", "open_gradient", "opengradient_private", "opengradient_verified": .pink
+        default: .secondary
+        }
+    }
     private func tone(for ev: CloudSpendAnalytics.Event) -> Tone {
         if ev.isUnresolved { return .attention }
         switch ev.status { case "settled": return ev.costSource == .estimated ? .off : .ready; case "reserved": return .attention; case "failed": return .blocked; default: return .off }

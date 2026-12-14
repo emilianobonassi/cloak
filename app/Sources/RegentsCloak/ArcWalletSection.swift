@@ -107,10 +107,14 @@ struct ArcFundsSections: View {
             Section {
                 WalletAddressRow(address: address, qrWarning: Self.onlyArcUSDC)
                 LabeledContent("Network") {
-                    HStack(spacing: 6) {
-                        Text("Arc Mainnet · chainID 5042 · Circle domain 26").font(.callout)
-                        if let block = arc.status?.blockNumber { Text("#\(block.formatted())").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                    }
+                    let net = Text("Arc Mainnet · chainID 5042 · Circle domain 26").font(.callout).multilineTextAlignment(.trailing)
+                    if let block = arc.status?.blockNumber {
+                        let blk = Text("#\(block.formatted())").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) { net.lineLimit(1).fixedSize(); blk.fixedSize() }
+                            VStack(alignment: .trailing, spacing: 2) { net.fixedSize(horizontal: false, vertical: true); blk }
+                        }
+                    } else { net.fixedSize(horizontal: false, vertical: true) }
                 }
                 LabeledContent("Balance") {
                     if let st = arc.status {
@@ -126,8 +130,8 @@ struct ArcFundsSections: View {
                         if let total = st.gatewayTotalUSDC {
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text("\(total.formattedUSD) USDC").monospacedDigit()
-                                let ethPart = (st.gatewayEthUnits?.units ?? 0) > 0 ? " · Eth \(ArcUSDC(microUnits: st.gatewayEthUnits?.units ?? 0).formattedUSD)" : ""
-                                Text("Arc \(ArcUSDC(microUnits: st.gatewayArcUnits?.units ?? 0).formattedUSD) · Base \(ArcUSDC(microUnits: st.gatewayBaseUnits?.units ?? 0).formattedUSD)\(ethPart)").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                let ethPart = (st.gatewayEthUnits?.units ?? 0) > 0 ? " · Eth\u{00A0}\(ArcUSDC(microUnits: st.gatewayEthUnits?.units ?? 0).formattedUSD)" : ""
+                                Text(verbatim: "Arc\u{00A0}\(ArcUSDC(microUnits: st.gatewayArcUnits?.units ?? 0).formattedUSD) · Base\u{00A0}\(ArcUSDC(microUnits: st.gatewayBaseUnits?.units ?? 0).formattedUSD)\(ethPart)").font(.caption2).foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
                             }
                         } else {
                             VStack(alignment: .trailing, spacing: 2) {
@@ -174,14 +178,25 @@ struct ArcFundsSections: View {
                     if let p = ArcUSDC.parseUSD(gatewayDepositText), p.microUnits > 0 { confirmingAction = .depositGateway(p) }
                 }
             }
-            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
-                Text("Base Recipient").fixedSize()
-            } trailing: {
-                HStack(spacing: 6) {
-                    TextField("Base recipient address", text: $bridgeRecipient, prompt: Text("0x… Base address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced()).frame(minWidth: 140, maxWidth: 230)
+            let recipientField = TextField("Base recipient address", text: $bridgeRecipient, prompt: Text("0x… Base address")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).font(.caption.monospaced())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("Base Recipient").fixedSize()
+                    Spacer(minLength: 8)
+                    recipientField.frame(minWidth: 160, maxWidth: 260)
                     if let veniceAddress, bridgeRecipient.lowercased() != veniceAddress.lowercased() {
                         Button("Use Venice Wallet") { bridgeRecipient = veniceAddress }.controlSize(.small).fixedSize()
                     }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Base Recipient").font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if let veniceAddress, bridgeRecipient.lowercased() != veniceAddress.lowercased() {
+                            Button("Use Venice Wallet") { bridgeRecipient = veniceAddress }.controlSize(.small).fixedSize()
+                        }
+                    }
+                    recipientField
                 }
             }
             let label = arc.activeAction == .estimatingGateway ? "Quoting Fee…" : ((arc.activeAction == .bridgingGateway || arc.activeAction == .bridgingCCTP) ? "Signing…" : (bridgeProtocol == .gateway ? "Bridge (Gateway)" : "Burn (CCTP V2)"))
@@ -222,17 +237,20 @@ struct ArcFundsSections: View {
             if !arc.queuedCCTPBurns.isEmpty {
                 let shownBurns = Array(arc.queuedCCTPBurns.prefix(burnsLimit))
                 let burnsTitle = Text("Pending CCTP V2 Burns (\(arc.queuedCCTPBurns.count.formatted()))").font(.caption.weight(.semibold)).monospacedDigit()
-                let gasPicker = Picker("Base mint gas wallet", selection: $mintGasWallet) { ForEach(ArcMode.MintGasWallet.allCases) { Text($0.title).tag($0) } }
-                    .labelsHidden().controlSize(.small).frame(minWidth: 140, maxWidth: 200)
-                    .help("Choose which local wallet pays Base ETH gas for MessageTransmitterV2.receiveMessage (USDC always mints to the burn's recipient).")
+                let gasPicker = HStack(spacing: 6) {
+                    Text("Base gas wallet").font(.caption2).foregroundStyle(.secondary).fixedSize()
+                    Picker("Base mint gas wallet", selection: $mintGasWallet) { ForEach(ArcMode.MintGasWallet.allCases) { Text($0.title).tag($0) } }
+                        .labelsHidden().controlSize(.small).frame(minWidth: 120, maxWidth: 180)
+                        .help("Choose which local wallet pays Base ETH gas for MessageTransmitterV2.receiveMessage (USDC always mints to the burn's recipient).")
+                }
                 VStack(alignment: .leading, spacing: 10) {
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) { burnsTitle.fixedSize() } trailing: { gasPicker }
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .leading) { burnsTitle.fixedSize() } trailing: { gasPicker }
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(shownBurns, id: \.burnTxHash) { rec in
                             let att = arc.attestation(for: rec.burnTxHash)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text("Burn: \(rec.amount.microUnits > 0 ? "\(rec.amount.formattedUSD) " : "")USDC → Base").font(.caption.weight(.medium)).monospacedDigit(); Spacer()
+                                    Text(verbatim: "Burn: \(rec.amount.microUnits > 0 ? "\(rec.amount.formattedUSD) " : "")USDC → Base").font(.caption.weight(.medium)).monospacedDigit(); Spacer()
                                     Button("Clear") { clearingBurnTxHash = rec.burnTxHash }.buttonStyle(.borderless).font(.caption2).foregroundStyle(.secondary).fixedSize()
                                 }
                                 HStack(spacing: 6) {
@@ -269,14 +287,17 @@ struct ArcFundsSections: View {
                 PagedListFooter(total: arc.recentGatewayTransfers.count, visible: $gatewayLimit, style: .pushFullWidth)
             }
             if bridgeProtocol == .cctpV2 {
-                DisclosureGroup("Resume Burn", isExpanded: $showRecoveryInput) {
-                    HStack(spacing: 6) {
-                        TextField("Arc burn transaction hash", text: $recoveryBurnTxHash, prompt: Text("0x… 66-char Arc burn txHash")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced())
-                        Button("Check IRIS") { Task { await arc.recoverCCTPBurn(txHash: recoveryBurnTxHash) } }.controlSize(.small).fixedSize()
-                            .disabled(arc.working || !ArcClient.isValidTxHash(recoveryBurnTxHash))
-                            .tip(!ArcClient.isValidTxHash(recoveryBurnTxHash) ? "Paste a valid 66-character 0x Arc burn transaction hash." : "Query Circle IRIS v2 attestation for this burn.")
-                    }.padding(.top, 4)
-                }.font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 0) {
+                    DisclosureHeader("Resume Burn", isExpanded: $showRecoveryInput, secondaryTitle: true)
+                    if showRecoveryInput {
+                        HStack(spacing: 6) {
+                            TextField("Arc burn transaction hash", text: $recoveryBurnTxHash, prompt: Text("0x… 66-char Arc burn txHash")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).font(.caption.monospaced())
+                            Button("Check IRIS") { Task { await arc.recoverCCTPBurn(txHash: recoveryBurnTxHash) } }.controlSize(.small).fixedSize()
+                                .disabled(arc.working || !ArcClient.isValidTxHash(recoveryBurnTxHash))
+                                .tip(!ArcClient.isValidTxHash(recoveryBurnTxHash) ? "Paste a valid 66-character 0x Arc burn transaction hash." : "Query Circle IRIS v2 attestation for this burn.")
+                        }.padding(.top, 6)
+                    }
+                }
             }
         } header: { Text("Circle Bridge") } footer: {
             let feeNote = arc.status?.cctpArcToBaseFastFeeBps.map { "Fast bridge fee to Base right now: \($0.formatted()) bps." } ?? "Circle settles Arc deposits in about 0.5 s and sends the USDC to Base."
@@ -294,7 +315,7 @@ struct ArcFundsSections: View {
         } trailing: {
             HStack(spacing: 6) {
                 Text("$").foregroundStyle(.secondary)
-                TextField(fieldLabel, text: text, prompt: Text(prompt)).labelsHidden().textFieldStyle(.roundedBorder)
+                TextField(fieldLabel, text: text, prompt: Text(prompt)).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
                     .font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
                 Button(buttonTitle, action: action)
                     .buttonStyle(prominent ? .cloakProminent : .cloakPush)
@@ -321,7 +342,7 @@ struct ArcFundsSections: View {
 
     private var transferSection: some View {
         Section("Transfer") {
-            LabeledContent("Recipient") { TextField("Arc recipient address", text: $sendRecipient, prompt: Text("0x… Arc address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced()).frame(maxWidth: 260) }
+            LabeledContent("Recipient") { TextField("Arc recipient address", text: $sendRecipient, prompt: Text("0x… Arc address")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).font(.caption.monospaced()).frame(maxWidth: 260) }
             let sendDisabledTip = arcDisabledTip(
                 amountText: sendAmountText,
                 availableMicros: arc.status?.erc20USDC.microUnits,
