@@ -384,6 +384,11 @@ struct CloudProviderTopBar: View {
         }.menuStyle(.button).buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: !onOverview)).menuIndicator(.hidden)
             .accessibilityLabel(onOverview ? "Providers" : "Provider: \(selection.title)").accessibilityIdentifier("cloak.cloud.providerMenu")
 
+        let compactOverviewButton = Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
+            Image(systemName: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
+                .padding(.horizontal, 9).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
+        }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize().accessibilityLabel("Overview").accessibilityIdentifier("cloak.cloud.overviewTab")
+
         VStack(spacing: 0) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -395,12 +400,18 @@ struct CloudProviderTopBar: View {
                     Spacer(minLength: 12); RegentsAgentsButton(); NetworkTrafficSigil()
                 }
                 HStack(spacing: 6) {
-                    Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
-                        Image(systemName: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
-                            .padding(.horizontal, 9).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
-                    }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize().accessibilityLabel("Overview").accessibilityIdentifier("cloak.cloud.overviewTab")
-                    providerMenu.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    RegentsAgentsButton(); NetworkTrafficSigil()
+                    compactOverviewButton
+                    providerMenu.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 6); RegentsAgentsButton(); NetworkTrafficSigil()
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        compactOverviewButton
+                        providerMenu.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 6) {
+                        Spacer(minLength: 0); RegentsAgentsButton(); NetworkTrafficSigil()
+                    }
                 }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()

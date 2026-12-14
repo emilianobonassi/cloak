@@ -67,8 +67,9 @@ struct PrivacyFactMatrixView: View {
     var body: some View {
         if let info {
             let m = info.privacyMatrix
+            let policyFull = "Policy source: \(m.retentionPolicy.policySource) (checked \(m.retentionPolicy.checkedAt))"
             VStack(alignment: .leading, spacing: 6) {
-                Text("Privacy Fact Matrix · \(info.displayName)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(verbatim: "Privacy Fact Matrix · \(info.displayName)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 fact("Execution", formatCamel(m.executionLocation))
                 fact("Account linkage", formatCamel(m.accountLinkage))
                 fact("Retention", m.retentionPolicy.kind.label)
@@ -76,14 +77,16 @@ struct PrivacyFactMatrixView: View {
                 fact("Verification", formatCamel(m.verificationStatus))
                 fact("Cancellation", formatCamel(info.cancellationSemantics))
                 if let modes = info.modes, !modes.isEmpty { Divider().padding(.vertical, 2); ProviderPrivacyModesView(modes: modes) }
-                Text(verbatim: "Policy source: \(m.retentionPolicy.policySource) (checked \(m.retentionPolicy.checkedAt))")
+                Text(verbatim: policyFull)
                     .font(.caption2).foregroundStyle(.tertiary)
-                    .lineLimit(2).truncationMode(.middle)
-                    .help(m.retentionPolicy.policySource)
+                    .lineLimit(3).truncationMode(.middle)
+                    .help(policyFull)
                 if let disclaimer = info.localSpendCapDisclaimer {
                     Text(verbatim: disclaimer).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }.padding(.vertical, 2)
+        } else {
+            Text("Privacy details unavailable for this provider.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 2)
         }
     }
 
@@ -115,7 +118,12 @@ struct PrivacyFactMatrixView: View {
             spaced.append(ch)
             prev = ch
         }
-        return spaced.split(separator: " ").map { acronyms[$0.lowercased()] ?? $0.capitalized }.joined(separator: " ")
+        let words = spaced.split(separator: " ")
+        return words.enumerated().map { idx, tok in
+            let lower = tok.lowercased()
+            if let acr = acronyms[lower] { return acr }
+            return idx == 0 ? lower.prefix(1).uppercased() + lower.dropFirst() : lower
+        }.joined(separator: " ")
     }
 }
 

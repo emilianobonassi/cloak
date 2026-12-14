@@ -19,6 +19,9 @@ struct SecretsBrokerPane: View {
     @State private var copiedSnippet = false
     @State private var showSockets = false
     @State private var hostLabelDraft = ""
+    @State private var sshKeysLimit = 20
+    @State private var knownHostsLimit = 20
+    @State private var approvalsLimit = 20
     @FocusState private var hostLabelFocused: Bool
 
     private var remoteAllowed: Bool {
@@ -59,34 +62,38 @@ struct SecretsBrokerPane: View {
 
     private var statusSection: some View {
         Section {
-            HStack(alignment: .top, spacing: 10) {
+            let titleBlock = HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "key.viewfinder")
                     .font(.title3).foregroundStyle(.tint)
                     .frame(width: 32, height: 32)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("Secrets & SSH Broker").font(.headline)
-                        StatusPill(service.isRunning ? "Running" : "Stopped", service.isRunning ? .ready : .off)
-                        if service.policy.error != nil { StatusPill("Policy error", .attention) }
+                VStack(alignment: .leading, spacing: 4) {
+                    TMFlowLayout(spacing: 6) {
+                        Text("Secrets & SSH Broker").font(.headline).fixedSize(horizontal: false, vertical: true)
+                        StatusPill(service.isRunning ? "Running" : "Stopped", service.isRunning ? .ready : .off).fixedSize()
+                        if service.policy.error != nil { StatusPill("Policy error", .attention).fixedSize() }
                     }
                     Text("Touch ID approval on this Mac for 1Password secrets, hostbound SSH keys, and Git signing — zero plaintext credentials stored on agents or remote VMs.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    if service.isRunning {
-                        Button("Stop") { service.stopBroker() }.controlSize(.small)
-                        Button("Revoke Approvals") { service.revokeAllApprovals() }
-                            .controlSize(.small).disabled(service.activeApprovals.isEmpty)
-                            .tip("Immediately clears all in-memory timed SSH and cached approvals.")
-                    } else {
-                        Button("Start Broker") { service.startBroker() }.buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                    Button { service.refresh() } label: { Image(systemName: "arrow.clockwise").font(.caption) }
-                        .controlSize(.small).accessibilityLabel("Refresh broker status").tip("Refresh prerequisites, policy, and audit trail.")
+            }
+            let statusActions = TMFlowLayout(spacing: 6) {
+                if service.isRunning {
+                    Button("Stop") { service.stopBroker() }.controlSize(.small).fixedSize()
+                    Button("Revoke Approvals") { service.revokeAllApprovals() }
+                        .controlSize(.small).fixedSize().disabled(service.activeApprovals.isEmpty)
+                        .tip("Immediately clears all in-memory timed SSH and cached approvals.")
+                } else {
+                    Button("Start Broker") { service.startBroker() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                 }
+                Button { service.refresh() } label: { Image(systemName: "arrow.clockwise").font(.caption) }
+                    .controlSize(.small).fixedSize().accessibilityLabel("Refresh broker status").tip("Refresh prerequisites, policy, and audit trail.")
+            }
+            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 180, trailingWrap: .trailing) {
+                titleBlock
+            } trailing: {
+                statusActions
             }
             .padding(.vertical, 2)
 
@@ -102,11 +109,11 @@ struct SecretsBrokerPane: View {
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let err = service.policy.error {
-                Label("Failing closed (0 vaults / 0 keys): \(err)", systemImage: "exclamationmark.triangle.fill")
+                Label { Text(verbatim: "Failing closed (0 vaults / 0 keys): \(err)") } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let busy = service.busyMessage {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.caption).foregroundStyle(.secondary) }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text(verbatim: busy).font(.caption).foregroundStyle(.secondary) }
             }
             if let msg = service.statusMessage {
                 Text(verbatim: msg).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
@@ -115,7 +122,8 @@ struct SecretsBrokerPane: View {
                 Text(verbatim: err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
 
-            DisclosureGroup("Local Socket Paths & Directory", isExpanded: $showSockets) {
+            DisclosureHeader("Local Socket Paths & Directory", isExpanded: $showSockets, secondaryTitle: true)
+            if showSockets {
                 LabeledContent("Secrets socket") { Copyable(text: service.broker.secretsSocketURL.path) }
                 LabeledContent("SSH agent socket") { Copyable(text: service.broker.agentSocketURL.path) }
                 LabeledContent("Broker dir") { Copyable(text: service.broker.baseDir.path) }
@@ -123,56 +131,58 @@ struct SecretsBrokerPane: View {
         } header: {
             Text("Overview")
         } footer: {
-            HStack(spacing: 4) {
-                Text("Built on the design and wire protocol of")
-                Link("nearai/op-broker", destination: URL(string: "https://github.com/nearai/op-broker")!)
-                Text("(MIT License).")
-            }
+            Text("Built on the design and wire protocol of [nearai/op-broker](https://github.com/nearai/op-broker) (MIT License).")
         }
     }
 
     private var targetsSection: some View {
         Section {
-            HStack(spacing: 8) {
+            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 180, trailingWrap: .trailing) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Local Agents on This Mac").font(.callout.weight(.medium))
                     Text("Installs `op-remote` and `git-ssh-sign` into `~/.local/bin` and links `~/.op-broker` sockets. Works offline in Local-only mode.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
-                Button(service.localCLIInstalled ? "Reinstall Local CLI" : "Install Local CLI") { service.installLocalCLI() }.controlSize(.small)
-                Button(copiedSnippet ? "Copied" : "Copy Agent Prompt") {
-                    Clipboard.copy(SecretsBrokerService.agentInstructionsSnippet)
-                    copiedSnippet = true
-                    Task { try? await Task.sleep(for: .seconds(1.5)); copiedSnippet = false }
-                }.controlSize(.small).tip("Copy the CLAUDE.md / AGENTS.md snippet from nearai/op-broker.")
+            } trailing: {
+                TMFlowLayout(spacing: 6) {
+                    Button(service.localCLIInstalled ? "Reinstall Local CLI" : "Install Local CLI") { service.installLocalCLI() }.controlSize(.small).fixedSize()
+                    Button(copiedSnippet ? "Copied" : "Copy Agent Prompt") {
+                        Clipboard.copy(SecretsBrokerService.agentInstructionsSnippet)
+                        copiedSnippet = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copiedSnippet = false }
+                    }.controlSize(.small).fixedSize().tip("Copy the CLAUDE.md / AGENTS.md snippet from nearai/op-broker.")
+                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Remote Linux / Cloud VM (Reverse SSH Tunnel)").font(.callout.weight(.medium))
-                    StatusPill(service.tunnelState.badgeTitle, service.tunnelState.badgeTone)
-                    Spacer()
+                TMFlowLayout(spacing: 6) {
+                    Text("Remote Linux / Cloud VM (Reverse SSH Tunnel)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                    StatusPill(service.tunnelState.badgeTitle, service.tunnelState.badgeTone).fixedSize()
                 }
                 let trimmedHost = service.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
                 let hostInvalid = !trimmedHost.isEmpty && (trimmedHost.hasPrefix("-") || trimmedHost.contains(where: \.isWhitespace))
                 let noPrereq = service.opCLIPath == nil && !service.onePasswordAgentAvailable
-                HStack(spacing: 8) {
-                    TextField("SSH host alias", text: $service.remoteHost, prompt: Text("SSH host alias (e.g. devbox)"))
-                        .labelsHidden().textFieldStyle(.roundedBorder)
-                        .tip("Host alias or user@host from ~/.ssh/config. Tunnel runs with ForwardAgent=no and ControlMaster=no.")
+                let hostField = TextField("SSH host alias", text: $service.remoteHost, prompt: Text("SSH host alias (e.g. devbox)"))
+                    .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+                    .tip("Host alias or user@host from ~/.ssh/config. Tunnel runs with ForwardAgent=no and ControlMaster=no.")
+                let tunnelActions = TMFlowLayout(spacing: 6) {
                     if service.tunnelState.isActive {
-                        Button("Stop Tunnel") { service.stopTunnel() }.controlSize(.small)
+                        Button("Stop Tunnel") { service.stopTunnel() }.controlSize(.small).fixedSize()
                     } else {
                         Button("Start Tunnel") { service.startTunnel() }
-                            .buttonStyle(.cloakProminent).controlSize(.small)
+                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             .disabled(!remoteAllowed || trimmedHost.isEmpty || hostInvalid || noPrereq)
                             .tip(!remoteAllowed ? remoteBlockedReason : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : (noPrereq ? "Install 1Password CLI or enable the 1Password SSH Agent first." : "Opens a hardened reverse SSH tunnel forwarding only secrets.sock and agent.sock.")))
                     }
                     Button("Install Remote CLI…") { service.installOnRemoteHost(service.remoteHost) }
-                        .controlSize(.small)
+                        .controlSize(.small).fixedSize()
                         .disabled(!remoteAllowed || service.busyMessage != nil || trimmedHost.isEmpty || hostInvalid)
                         .tip(!remoteAllowed ? remoteBlockedReason : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : "Installs op-remote, op symlink, and git-ssh-sign into ~/.local/bin on the remote host."))
+                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: nil, leadingMinWidth: 160, trailingWrap: .trailing) {
+                    hostField
+                } trailing: {
+                    tunnelActions
                 }
                 if hostInvalid {
                     Text("SSH host alias cannot start with '-' or contain spaces.").font(.caption).foregroundStyle(.orange)
@@ -201,6 +211,7 @@ struct SecretsBrokerPane: View {
                 TextField("Host label", text: $hostLabelDraft, prompt: Text("devbox"))
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
                     .frame(maxWidth: 180)
                     .focused($hostLabelFocused)
                     .onSubmit(commitHostLabel)
@@ -215,23 +226,23 @@ struct SecretsBrokerPane: View {
                     Text("None (fail-closed). Add a vault name such as Agents.").font(.caption).foregroundStyle(.secondary)
                 } else {
                     TMFlowLayout(spacing: 6) {
-                        ForEach(service.policy.allowedVaults, id: \.self) { vault in
+                        ForEach(Array(service.policy.allowedVaults.enumerated()), id: \.offset) { _, vault in
                             HStack(spacing: 4) {
-                                Text(verbatim: vault).font(.caption.monospaced())
+                                Text(verbatim: vault).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(vault)
                                 Button {
                                     var p = service.policy; p.allowedVaults.removeAll { $0 == vault }; service.savePolicy(p)
                                 } label: { Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary) }
-                                    .buttonStyle(.plain).accessibilityLabel("Remove vault \(vault)")
+                                    .buttonStyle(.plain).fixedSize().accessibilityLabel("Remove vault \(vault)")
                             }
                             .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                     }
                 }
                 HStack(spacing: 6) {
                     TextField("Vault name", text: $newVault, prompt: Text("Vault name (e.g. Agents)"))
-                        .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(addVault)
-                    Button("Add Vault", action: addVault).controlSize(.small).disabled(newVault.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).onSubmit(addVault)
+                    Button("Add Vault", action: addVault).controlSize(.small).fixedSize().disabled(newVault.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
 
@@ -243,35 +254,40 @@ struct SecretsBrokerPane: View {
                 if service.policy.sshKeys.isEmpty {
                     Text("None configured. Add exact 1Password SSH Key item titles below.").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    ForEach(service.policy.sshKeys, id: \.self) { keyName in
+                    ForEach(Array(service.policy.sshKeys.prefix(sshKeysLimit).enumerated()), id: \.offset) { _, keyName in
                         let ks = service.policy.keySettings[keyName] ?? .init()
-                        HStack(spacing: 8) {
-                            Image(systemName: ks.gitSigningOnly ? "signature" : "key").font(.caption).foregroundStyle(.secondary)
-                            Text(verbatim: keyName).font(.callout.monospaced()).lineLimit(1)
-                            Spacer(minLength: 6)
-                            Toggle("Git signing only", isOn: Binding(
-                                get: { ks.gitSigningOnly },
-                                set: { on in
-                                    var p = service.policy
-                                    var next = p.keySettings[keyName] ?? .init()
-                                    next.gitSigningOnly = on
-                                    if on && next.cacheSeconds == nil { next.cacheSeconds = 900 }
-                                    p.keySettings[keyName] = next
-                                    service.savePolicy(p)
-                                }
-                            )).toggleStyle(.checkbox).controlSize(.small)
-                                .tip("Restricts this key strictly to Git commit/tag signing (SSHSIG namespace \"git\") and refuses SSH logins.")
-                            Button {
-                                var p = service.policy; p.sshKeys.removeAll { $0 == keyName }; p.keySettings.removeValue(forKey: keyName); service.savePolicy(p)
-                            } label: { Image(systemName: "trash").font(.caption).foregroundStyle(.secondary) }
-                                .buttonStyle(.borderless).accessibilityLabel("Remove SSH key \(keyName)")
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 6, leadingMinWidth: 140, trailingWrap: .trailing) {
+                            HStack(spacing: 6) {
+                                Image(systemName: ks.gitSigningOnly ? "signature" : "key").font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: keyName).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle).help(keyName)
+                            }
+                        } trailing: {
+                            HStack(spacing: 8) {
+                                Toggle("Git signing only", isOn: Binding(
+                                    get: { ks.gitSigningOnly },
+                                    set: { on in
+                                        var p = service.policy
+                                        var next = p.keySettings[keyName] ?? .init()
+                                        next.gitSigningOnly = on
+                                        if on && next.cacheSeconds == nil { next.cacheSeconds = 900 }
+                                        p.keySettings[keyName] = next
+                                        service.savePolicy(p)
+                                    }
+                                )).toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                                    .tip("Restricts this key strictly to Git commit/tag signing (SSHSIG namespace \"git\") and refuses SSH logins.")
+                                Button {
+                                    var p = service.policy; p.sshKeys.removeAll { $0 == keyName }; p.keySettings.removeValue(forKey: keyName); service.savePolicy(p)
+                                } label: { Image(systemName: "trash").font(.caption).foregroundStyle(.secondary) }
+                                    .buttonStyle(.borderless).fixedSize().accessibilityLabel("Remove SSH key \(keyName)")
+                            }
                         }
                     }
+                    PagedListFooter(total: service.policy.sshKeys.count, visible: $sshKeysLimit, step: 20, suffix: "left")
                 }
                 HStack(spacing: 6) {
                     TextField("SSH key title", text: $newSSHKey, prompt: Text("1Password SSH key title (e.g. devbox-ssh)"))
-                        .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(addSSHKey)
-                    Button("Add Key", action: addSSHKey).controlSize(.small).disabled(newSSHKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).onSubmit(addSSHKey)
+                    Button("Add Key", action: addSSHKey).controlSize(.small).fixedSize().disabled(newSSHKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
 
@@ -314,27 +330,39 @@ struct SecretsBrokerPane: View {
                 Text("No pinned hosts yet. Pin ED25519 host keys here to allow hostbound timed SSH approvals (`op ssh-request`).")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                ForEach(service.knownHosts) { host in
+                ForEach(service.knownHosts.prefix(knownHostsLimit)) { host in
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: host.alias).font(.callout.weight(.medium))
-                            Text(verbatim: "\(host.keyType) · \(host.fingerprint)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        }
-                        Spacer(minLength: 6)
+                            Text(verbatim: host.alias).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(host.alias)
+                            Text(verbatim: "\(host.keyType) · \(host.fingerprint)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help("\(host.keyType) · \(host.fingerprint)")
+                        }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         Button { service.removeKnownHost(alias: host.alias) } label: { Image(systemName: "trash").font(.caption).foregroundStyle(.secondary) }
-                            .buttonStyle(.borderless).accessibilityLabel("Remove pinned host \(host.alias)")
+                            .buttonStyle(.borderless).fixedSize().accessibilityLabel("Remove pinned host \(host.alias)")
                     }
                 }
+                PagedListFooter(total: service.knownHosts.count, visible: $knownHostsLimit, step: 20, suffix: "left")
             }
-            HStack(spacing: 6) {
-                TextField("Alias", text: $hostAlias, prompt: Text("Alias (e.g. web01)")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 135)
-                TextField("Host or IP", text: $hostAddress, prompt: Text("Host or IP")).labelsHidden().textFieldStyle(.roundedBorder)
-                TextField("Port", text: $hostPort, prompt: Text("22")).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 56)
-                Toggle("Replace", isOn: $hostReplace).toggleStyle(.checkbox).controlSize(.small)
+            let aliasField = TextField("Alias", text: $hostAlias, prompt: Text("Alias (e.g. web01)")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+            let addressField = TextField("Host or IP", text: $hostAddress, prompt: Text("Host or IP")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+            let portField = TextField("Port", text: $hostPort, prompt: Text("22")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(width: 56)
+            let pinControls = HStack(spacing: 8) {
+                Toggle("Replace", isOn: $hostReplace).toggleStyle(.checkbox).controlSize(.small).fixedSize()
                 Button("Scan & Pin") {
                     service.addKnownHost(alias: hostAlias, address: hostAddress, port: hostPort, replace: hostReplace)
                     hostAlias = ""; hostAddress = ""; hostPort = ""
-                }.controlSize(.small).disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || hostAddress.trimmingCharacters(in: .whitespaces).isEmpty || service.busyMessage != nil)
+                }.controlSize(.small).fixedSize().disabled(hostAlias.trimmingCharacters(in: .whitespaces).isEmpty || hostAddress.trimmingCharacters(in: .whitespaces).isEmpty || service.busyMessage != nil)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    aliasField.frame(minWidth: 110, maxWidth: 140)
+                    addressField.frame(minWidth: 130)
+                    portField
+                    pinControls
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) { aliasField; addressField; portField }
+                    HStack { Spacer(minLength: 0); pinControls }
+                }
             }
         } header: { Text("Pinned SSH Hosts (`known_hosts`)") } footer: {
             Text("Timed SSH approvals bind cryptographically to these host keys via OpenSSH 8.9+ `publickey-hostbound-v00@openssh.com`.")
@@ -348,19 +376,20 @@ struct SecretsBrokerPane: View {
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 TimelineView(.everyMinute) { _ in
-                    ForEach(service.activeApprovals) { a in
-                        HStack(alignment: .top, spacing: 8) {
+                    ForEach(service.activeApprovals.prefix(approvalsLimit)) { a in
+                        AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6, minSpacer: 6, leadingMinWidth: 160, trailingWrap: .trailing) {
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(verbatim: a.hosts.joined(separator: ", ")).font(.callout.weight(.medium))
-                                    StatusPill("\((a.secondsLeft + 59) / 60) min left", .ready)
+                                TMFlowLayout(spacing: 6) {
+                                    Text(verbatim: a.hosts.joined(separator: ", ")).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(a.hosts.joined(separator: ", "))
+                                    StatusPill("\((a.secondsLeft + 59) / 60) min left", .ready).fixedSize()
                                 }
-                                Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer(minLength: 6)
-                            Button("Revoke", role: .destructive) { service.revokeApproval(id: a.id) }.controlSize(.small)
+                        } trailing: {
+                            Button("Revoke", role: .destructive) { service.revokeApproval(id: a.id) }.controlSize(.small).fixedSize()
                         }
                     }
+                    PagedListFooter(total: service.activeApprovals.count, visible: $approvalsLimit, step: 20, suffix: "left")
                 }
             }
         } header: { Text("Active Timed SSH Approvals") }
@@ -373,19 +402,19 @@ struct SecretsBrokerPane: View {
             } else {
                 ForEach(service.recentAudit.prefix(10)) { e in
                     HStack(spacing: 8) {
-                        StatusPill(e.decision, auditTone(e.decision))
+                        StatusPill(e.decision, auditTone(e.decision)).fixedSize()
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: e.summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                            Text(verbatim: "\(e.kind) · \(e.host) · \(e.ts)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                            Text(verbatim: e.summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(e.summary)
+                            Text(verbatim: "\(e.kind) · \(e.host) · \(e.ts)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength: 0)
                     }
                 }
             }
-            HStack(spacing: 8) {
-                Button("Open audit.log") { service.openAuditLog() }.controlSize(.small)
-                Spacer()
-                Text("0600 JSONL · never logs secret values · rotates at 10 MB").font(.caption2).foregroundStyle(.tertiary)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8, trailingWrap: .leading) {
+                Button("Open audit.log") { service.openAuditLog() }.controlSize(.small).fixedSize()
+            } trailing: {
+                Text("0600 JSONL · never logs secret values · rotates at 10 MB").font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             }
         } header: { Text("Audit Trail") }
     }

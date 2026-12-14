@@ -107,9 +107,17 @@ struct OpenGradientPane: View {
         Section("Track 1 · OpenGradient Private (Confidential OHTTP · No Wallet)") {
             Text("HPKE-encrypts your prompt client-side to an on-chain registered TEE (`DHKEM-X25519 + ChaCha20-Poly1305`) and verifies the enclave's RSA-PSS signature locally before releasing plaintext. Relay sees account/IP + ciphertext only; commercial upstream LLM providers (OpenAI, Anthropic, Google, xAI) still receive plaintext from the proxy enclave.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             LabeledContent("Auth Status", value: authStatusLabel(og.status?.authKind))
-            if let email = og.status?.accountEmail, !email.isEmpty { CopyableMonoRow(label: "Account", value: email) }
-            CopyableMonoRow(label: "OHTTP Relay", value: og.status?.relayUrl ?? "https://chat-api.memchat.io/api/v1/developer/ohttp")
-            let keyField = SecureField("Developer API Key", text: $apiKeyDraft, prompt: Text("Paste key (df_sk_…)")).labelsHidden().textFieldStyle(.roundedBorder).focused($apiKeyFocused)
+            if let email = og.status?.accountEmail, !email.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Account").font(.caption).foregroundStyle(.secondary)
+                    CopyableAddressRow(value: email, copyTitle: "Copy account email")
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("OHTTP Relay").font(.caption).foregroundStyle(.secondary)
+                CopyableAddressRow(value: og.status?.relayUrl ?? "https://chat-api.memchat.io/api/v1/developer/ohttp", copyTitle: "Copy OHTTP relay URL")
+            }
+            let keyField = SecureField("Developer API Key", text: $apiKeyDraft, prompt: Text("Paste key (df_sk_…)")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).focused($apiKeyFocused)
                 .onSubmit { guard og.busyMessage == nil, !apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty else { return }; og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }
             let saveBtn = Button("Save Key") { og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(og.busyMessage != nil || apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
@@ -120,9 +128,9 @@ struct OpenGradientPane: View {
                     saveBtn
                 }
             }
-            HStack(spacing: 8) {
-                Button("Sign in via Browser (/cli-auth)…") { og.openBrowserCliAuth() }.controlSize(.small).disabled(og.busyMessage != nil || !(og.status?.allowedInCurrentProfile ?? true))
-                if og.isPrivateConfigured { Button("Disconnect", role: .destructive) { og.disconnectPrivate() }.controlSize(.small).disabled(og.busyMessage != nil) }
+            TMFlowLayout(spacing: 8) {
+                Button("Sign in via Browser (/cli-auth)…") { og.openBrowserCliAuth() }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil || !(og.status?.allowedInCurrentProfile ?? true))
+                if og.isPrivateConfigured { Button("Disconnect", role: .destructive) { og.disconnectPrivate() }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil) }
             }
         }
         Section("Test Verified OHTTP Prompt") { modelAndPromptControls(verifiedX402: false) }
@@ -152,42 +160,42 @@ struct OpenGradientPane: View {
                     if let w = og.opgWallet {
                         LabeledContent("$OPG Balance", value: w.opgBalanceDisplay)
                         let allowance = formatPermit2Allowance(w.permit2AllowanceDisplay)
-                        if allowance.isUnlimited { CopyableMonoRow(label: "Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG") }
+                        if allowance.isUnlimited { LabeledContent("Permit2 Allowance", value: "Unlimited").help("Raw allowance: \(w.permit2AllowanceDisplay) OPG") }
                         else { LabeledContent("Permit2 Allowance", value: allowance.display) }
                         LabeledContent("Base ETH Gas", value: w.hasMinimumGas ? "Ready" : "Low ETH for Permit2 gas")
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text("Bounded $OPG cap:").font(.caption).foregroundStyle(.secondary)
-                            TextField("2.0", text: $opgCapDraft, prompt: Text("2.0")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 90, maxWidth: 130)
+                            TextField("2.0", text: $opgCapDraft, prompt: Text("2.0")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(minWidth: 90, maxWidth: 130)
                             Spacer(minLength: 0)
                         }
                         if let capErr = opgCapError { Text(capErr).font(.caption).foregroundStyle(.red) }
-                        HStack(spacing: 8) {
-                            let baseBlocked = AppSettings.spendPolicy(in: .standard).enabled && !AppSettings.spendPolicy(in: .standard).allowedNetworks.contains(.base)
-                            let lowGas = og.opgWallet?.hasMinimumGas == false
-                            let permit2BlockTip: String? = torBlocked ? "Start Tor or disable Tor routing first."
-                                : (baseBlocked ? "Base is disabled in Spend Guardrails."
-                                    : (lowGas ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 gas." : nil))
+                        let baseBlocked = AppSettings.spendPolicy(in: .standard).enabled && !AppSettings.spendPolicy(in: .standard).allowedNetworks.contains(.base)
+                        let lowGas = og.opgWallet?.hasMinimumGas == false
+                        let permit2BlockTip: String? = torBlocked ? "Start Tor or disable Tor routing first."
+                            : (baseBlocked ? "Base is disabled in Spend Guardrails."
+                                : (lowGas ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 gas." : nil))
+                        TMFlowLayout(spacing: 8) {
                             Button("Approve Permit2 Cap") { og.approvePermit2(opgCap: opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                                .controlSize(.small)
+                                .controlSize(.small).fixedSize()
                                 .disabled(og.busyMessage != nil || permit2BlockTip != nil || opgCapError != nil || og.status?.paymentUncertainPending == true)
                                 .tip(permit2BlockTip ?? "Approve a bounded $OPG Permit2 cap.")
                             if let w = og.opgWallet, w.permit2AllowanceWei != "0" {
                                 Button("Revoke", role: .destructive) { og.approvePermit2(opgCap: "0") }
-                                    .controlSize(.small)
+                                    .controlSize(.small).fixedSize()
                                     .disabled(og.busyMessage != nil || permit2BlockTip != nil || og.status?.paymentUncertainPending == true)
                                     .tip(permit2BlockTip ?? "Revoke $OPG Permit2 allowance (set to 0).")
                             }
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
-                                .controlSize(.small)
+                                .controlSize(.small).fixedSize()
                                 .disabled(og.busyMessage != nil || torBlocked)
                         }
                     }
                 } else {
-                    HStack(spacing: 8) {
-                        Button("Create Isolated OpenGradient Base Wallet") { og.createIsolatedBaseWallet() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(og.busyMessage != nil)
-                        Button("Use Existing…") { showExistingWallet = true }.controlSize(.small).disabled(og.busyMessage != nil)
+                    TMFlowLayout(spacing: 8) {
+                        Button("Create Isolated OpenGradient Base Wallet") { og.createIsolatedBaseWallet() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(og.busyMessage != nil)
+                        Button("Use Existing…") { showExistingWallet = true }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil)
                     }.sheet(isPresented: $showExistingWallet) {
                         ExistingWalletSheet(targetName: "OpenGradient", excludeSlot: "OpenGradient", onImportHex: { try await og.importWallet(privateKeyHex: $0) }, onImportData: { try await og.importWallet(keyData: $0) })
                     }
@@ -197,9 +205,13 @@ struct OpenGradientPane: View {
                 get: { og.status?.settlementMode ?? "private" },
                 set: { og.setSettlementMode($0) }
             )) {
-                Text("PRIVATE (payment only · no on-chain hashes — default)").tag("private")
-                Text("BATCH_HASHED (Merkle hashes & signatures on-chain)").tag("batchHashed")
+                Text("Private (default)").tag("private")
+                Text("Batch hashed").tag("batchHashed")
             }
+            Text((og.status?.settlementMode ?? "private") == "private"
+                ? "Private mode settles Base $OPG payment only without publishing prompt or reply hashes on-chain."
+                : "Batch hashed mode publishes Merkle proof hashes and enclave signatures on-chain.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         Section("Test Verified $OPG x402 Prompt") {
             modelAndPromptControls(verifiedX402: true)
@@ -211,7 +223,7 @@ struct OpenGradientPane: View {
             Text("Leave blank to accept any active enclave from `TEERegistry`. Pin a 32-byte AWS Nitro `pcrHash` to refuse any enclave whose code measurement differs.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            let pcrField = TextField("0x… 64-hex PCR hash (optional)", text: $pcrPinDraft, prompt: Text("0x… 64-hex PCR hash (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
+            let pcrField = TextField("0x… 64-hex PCR hash (optional)", text: $pcrPinDraft, prompt: Text("0x… 64-hex PCR hash (optional)")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
             let pcrBtns = HStack(spacing: 6) {
                 Button("Save Pin") { og.savePcrPin(pcrPinDraft) }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil || pcrPinError != nil)
                 if og.status?.expectedPcrHash != nil { Button("Clear") { pcrPinDraft = ""; og.savePcrPin("") }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil) }
@@ -228,7 +240,7 @@ struct OpenGradientPane: View {
             Section("Active On-Chain TEEs (\(og.activeTees.count.formatted()))") {
                 if og.activeTees.count > 5 {
                     TextField("Filter enclaves by endpoint, ID, or PCR…", text: $teeQuery, prompt: Text("Filter enclaves by endpoint, ID, or PCR…"))
-                        .labelsHidden().textFieldStyle(.roundedBorder)
+                        .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
                         .onChange(of: teeQuery) { _, _ in shownTees = 20 }
                 }
                 if visible.isEmpty {
@@ -246,7 +258,7 @@ struct OpenGradientPane: View {
                                     .controlSize(.mini)
                                     .help(tee.pcrHash)
                             }
-                            Text("TEE \(cloakShortMiddle(tee.teeId)) · PCR \(cloakShortMiddle(tee.pcrHash)) · OHTTP: \(tee.hasOhttp ? "yes" : "no") · TLS pin: \(tee.hasTlsPin ? "yes" : "no")")
+                            Text(verbatim: "TEE \(cloakShortMiddle(tee.teeId)) · PCR \(cloakShortMiddle(tee.pcrHash)) · OHTTP: \(tee.hasOhttp ? "yes" : "no") · TLS pin: \(tee.hasTlsPin ? "yes" : "no")")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle)
                                 .help("TEE: \(tee.teeId)\nPCR: \(tee.pcrHash)\nPayTo: \(tee.paymentAddress)")
@@ -275,7 +287,7 @@ struct OpenGradientPane: View {
                                 .foregroundStyle(r.verifiedLocally ? .green : .red)
                                 .fixedSize()
                         }
-                        Text("TEE \(cloakShortMiddle(r.teeId)) · req \(cloakShortMiddle(r.requestHash)) · out \(cloakShortMiddle(r.outputHash))")
+                        Text(verbatim: "TEE \(cloakShortMiddle(r.teeId)) · req \(cloakShortMiddle(r.requestHash)) · out \(cloakShortMiddle(r.outputHash))")
                             .font(.caption2.monospaced()).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                             .help("TEE: \(r.teeId)\nReq: \(r.requestHash)\nOut: \(r.outputHash)")
@@ -301,7 +313,7 @@ struct OpenGradientPane: View {
             }
             if og.models.count > 50 { Text("Showing first 50 of \(og.models.count.formatted()) models.").font(.caption2).foregroundStyle(.secondary) }
         }
-        TextField("Ask OpenGradient…", text: $promptDraft, prompt: Text("Ask OpenGradient…"), axis: .vertical).labelsHidden().textFieldStyle(.roundedBorder).lineLimit(2...5)
+        TextField("Ask OpenGradient…", text: $promptDraft, prompt: Text("Ask OpenGradient…"), axis: .vertical).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).lineLimit(2...5)
         if promptDraft.count > Self.maxPromptChars {
             Text("Prompt exceeds \(Self.maxPromptChars.formatted()) characters (\(promptDraft.count.formatted())).")
                 .font(.caption).foregroundStyle(.red)

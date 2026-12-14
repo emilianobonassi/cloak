@@ -96,10 +96,6 @@ struct TacitWorkspaceView: View {
     @State private var showContracts = false
     @State private var visibleMoveLimit = 20
 
-    private static let pillGrid = [
-        GridItem(.adaptive(minimum: 120), spacing: 6, alignment: .leading)
-    ]
-
     var body: some View {
         VStack(spacing: 0) {
             adaptiveRow(spacing: 10) {
@@ -267,14 +263,16 @@ struct TacitWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    DisclosureGroup(
+                    DisclosureHeader(
                         "Verified Ethereum Mainnet \(Self.plural(contracts.count, "Contract"))",
-                        isExpanded: $showContracts
-                    ) {
+                        isExpanded: $showContracts,
+                        secondaryTitle: true
+                    )
+                    if showContracts {
                         ForEach(contracts) { contract in
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(alignment: .top, spacing: 8) {
-                                    Text(contract.label)
+                                    Text(verbatim: contract.label)
                                         .font(.callout.weight(.medium))
                                         .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -286,7 +284,7 @@ struct TacitWorkspaceView: View {
                                     )
                                 }
                                 ShieldedWalletAddress(address: contract.address, sensitive: false)
-                                Text(contract.note)
+                                Text(verbatim: contract.note)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -342,7 +340,7 @@ struct TacitWorkspaceView: View {
             Text("Proof Legs & Alpha Caps (10 bps exit fee stays in pool)")
                 .font(.callout.weight(.medium))
                 .fixedSize(horizontal: false, vertical: true)
-            LazyVGrid(columns: Self.pillGrid, alignment: .leading, spacing: 6) {
+            TMFlowLayout(spacing: 6) {
                 ShieldedWalletPill(words: "Ziren (Hash / WHIR)", color: .green, flexible: true)
                 ShieldedWalletPill(words: "SP1 (Groth16 BN254)", color: .blue, flexible: true)
                 ForEach(TacitAsset.allCases) { asset in
@@ -369,14 +367,13 @@ struct TacitWorkspaceView: View {
         }
         if let dropIdx = snap.droppingVerifier {
             let leg = dropIdx == 0 ? "Ziren (Hash / WHIR)" : "SP1 (Groth16 BN254)"
-            let when = Date(timeIntervalSince1970: TimeInterval(snap.dropAtUnix))
-                .formatted(date: .abbreviated, time: .shortened)
+            let when = CloakDateFormat.timestamp(Date(timeIntervalSince1970: TimeInterval(snap.dropAtUnix)))
             ShieldedWalletProblemText(
                 message: "Scheduled 7-day verifier drop: \(leg) eligible at \(when)."
             )
         }
 
-        LazyVGrid(columns: Self.pillGrid, alignment: .leading, spacing: 6) {
+        TMFlowLayout(spacing: 6) {
             ShieldedWalletPill(
                 words: snap.zirenActive ? "Ziren Active" : "Ziren Dropped",
                 color: snap.zirenActive ? .green : .red,
@@ -698,7 +695,7 @@ struct TacitWorkspaceView: View {
             }
 
             Section("BLS12-381 Phase-1 Ceremony Pre-Flight & Sandboxed Runner") {
-                LazyVGrid(columns: Self.pillGrid, alignment: .leading, spacing: 6) {
+                TMFlowLayout(spacing: 6) {
                     ShieldedWalletPill(
                         words: pre.diskReady ? "Disk ≥ 22 GB" : "Low Disk (< 22 GB)",
                         color: pre.diskReady ? .green : .red,
@@ -873,9 +870,9 @@ struct TacitWorkspaceView: View {
 
     private func vanityBestCard(_ result: VanityBatchResultDTO) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            LazyVGrid(columns: Self.pillGrid, alignment: .leading, spacing: 6) {
+            TMFlowLayout(spacing: 6) {
                 ShieldedWalletPill(
-                    words: "\(result.leadingZeroBits) leading zero bits",
+                    words: "\(result.leadingZeroBits.formatted()) leading zero bits",
                     color: result.leadingZeroBits >= 16 ? .green : .blue,
                     flexible: true
                 )
@@ -1042,9 +1039,9 @@ struct TacitWorkspaceView: View {
 
     @ViewBuilder
     private func pqCoverageReportView(_ report: PQCoverageReportDTO) -> some View {
-        LazyVGrid(columns: Self.pillGrid, alignment: .leading, spacing: 6) {
+        TMFlowLayout(spacing: 6) {
             ShieldedWalletPill(
-                words: "\(report.protectedCount)/\(report.totalChains) Chains Protected",
+                words: "\(report.protectedCount.formatted())/\(report.totalChains.formatted()) Chains Protected",
                 color: report.protectedCount == report.totalChains
                     ? .green
                     : (report.protectedCount > 0 ? .orange : .secondary),
@@ -1052,7 +1049,7 @@ struct TacitWorkspaceView: View {
             )
             if report.contestedCount > 0 {
                 ShieldedWalletPill(
-                    words: "\(report.contestedCount) Contested Dispute",
+                    words: "\(report.contestedCount.formatted()) Contested Dispute",
                     color: .red,
                     flexible: true
                 )

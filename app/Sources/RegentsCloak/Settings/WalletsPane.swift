@@ -22,9 +22,9 @@ struct WalletsPane: View {
     private enum OverviewStatus { case amount(String), state(String, Tone) }
 
     private var boundlessStatus: OverviewStatus {
-        if let d = wallet.look?.deposit, d.gone != true, d.left.units > 0 { return .amount("\(d.left.text) active") }
+        if let d = wallet.look?.deposit, d.gone != true, d.left.units > 0 { return .amount("\(ArcUSDC(microUnits: d.left.units).formattedUSD) active") }
         if wallet.rootKeyRetired { return .state("Key retired", .attention) }
-        if let b = wallet.look?.balance { return .amount("\(b.text) Tempo") }
+        if let b = wallet.look?.balance { return .amount("\(ArcUSDC(microUnits: b.units).formattedUSD) Tempo") }
         return wallet.readStop != nil ? .state("Check failed", .attention) : Self.walletState(wallet.presence)
     }
     private var nearStatus: OverviewStatus {
@@ -109,10 +109,12 @@ struct WalletsPane: View {
                         if termsAccepted {
                             UnifiedBalanceCard(summary: unified, primaryActionTitle: (running || tokenReady) ? "Refresh All" : nil, primaryActionBusy: refreshingAll, lastRefreshedAt: lastRefreshedAt, arrivalTarget: .cloudAndFundsOverview, primaryAction: (running || tokenReady) ? { Task { await refreshAll() } } : nil, embeddedInForm: false)
                         } else {
-                            HStack(spacing: 10) {
-                                Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text("API-key and OAuth providers work right away. Accept Beta Wallet Terms to create or spend from self-custodial wallets.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 8)
+                            AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
+                                    Text("API-key and OAuth providers work right away. Accept Beta Wallet Terms to create or spend from self-custodial wallets.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            } trailing: {
                                 Button("Review Terms…") { activeSheet = .terms }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             }.cloudOverviewSurface()
                         }
@@ -126,13 +128,16 @@ struct WalletsPane: View {
                         if settings.effectiveSecurityProfile == .privateCloud { secretsBrokerCard }
                         if termsAccepted { inspectBridgeAndBackupCard }
                         if settings.effectiveSecurityProfile == .anonCloud {
-                            HStack(spacing: 8) {
-                                Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text("Other cloud providers are hidden under \(SecurityProfile.anonCloud.title).").font(.caption).foregroundStyle(.secondary)
-                                Spacer(); Button("Change…", action: showGeneral).controlSize(.small)
+                            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
+                                    Text("Other cloud providers are hidden under \(SecurityProfile.anonCloud.title).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            } trailing: {
+                                Button("Change…", action: showGeneral).controlSize(.small).fixedSize()
                             }.cloudOverviewSurface()
                         }
-                    }.frame(maxWidth: 960).padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity)
+                    }.frame(maxWidth: 960).padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 52).frame(maxWidth: .infinity)
                 }
                 .onChange(of: "\(selectedTypes.map(\.rawValue).sorted().joined(separator: ","))|\(q)") { _, _ in
                     AccessibilityNotification.Announcement("\(visibleProviders.count) of \(allowedProviders.count) cloud providers shown").post()
@@ -142,8 +147,8 @@ struct WalletsPane: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .terms: WalletTermsGateView(settings: settings, readOnly: settings.walletTermsAccepted) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
-            case .recovery: WalletRecoverySheet(wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode)
-            case .crossRailBridge: CrossRailBridgeSheet(supervisor: supervisor, settings: settings, wallet: wallet, veniceMode: veniceMode, arcMode: arcMode, payer: payer, openZkAPITab: { activeSheet = nil; openCloudProvider(.zkapi) }, onClose: { activeSheet = nil })
+            case .recovery: WalletRecoverySheet(wallet: breakUIBoundlessWallet ?? wallet, veniceMode: breakUIVeniceMode ?? veniceMode, surplusMode: breakUISurplusMode ?? surplusMode, arcMode: breakUIArcMode ?? arcMode)
+            case .crossRailBridge: CrossRailBridgeSheet(supervisor: supervisor, settings: settings, wallet: breakUIBoundlessWallet ?? wallet, veniceMode: breakUIVeniceMode ?? veniceMode, arcMode: breakUIArcMode ?? arcMode, payer: breakUIZkAPIPayer ?? payer, openZkAPITab: { activeSheet = nil; openCloudProvider(.zkapi) }, onClose: { activeSheet = nil })
             }
         }
         .cloakExternalBrowserSheet($confirmExternalURL)
@@ -170,7 +175,7 @@ struct WalletsPane: View {
             AdaptiveSplitRow(trailingWrap: .trailing) {
                 HStack(spacing: 8) {
                     Text("Cloud Providers").font(.subheadline.weight(.semibold))
-                    Text(activeFilter.isEmpty && providerQuery.isEmpty ? "\(allowed.count)" : "\(visible.count) of \(allowed.count)")
+                    Text(activeFilter.isEmpty && providerQuery.isEmpty ? "\(allowed.count.formatted())" : "\(visible.count.formatted()) of \(allowed.count.formatted())")
                         .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1.5).background(Color.primary.opacity(0.07), in: Capsule())
                     if !activeFilter.isEmpty || !providerQuery.isEmpty {
@@ -203,23 +208,25 @@ struct WalletsPane: View {
             }
             let canUnlockZDR = activeFilter.contains(.zdr) && settings.effectiveSecurityProfile == .privateCloud && (!settings.openrouterRequireZDR || !settings.engyRequireZDR || !settings.surplusRequireZDR)
             if canUnlockZDR {
-                HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
                     Label("ZDR enforcement is off for some providers (OpenRouter, Engy, or Surplus).", systemImage: "slider.horizontal.3").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
+                } trailing: {
                     Button("Enable ZDR") { settings.openrouterRequireZDR = true; settings.engyRequireZDR = true; settings.surplusRequireZDR = true }.controlSize(.small).buttonStyle(.cloakProminent).fixedSize()
                 }.cloudOverviewSurface()
             }
             if visible.isEmpty {
-                HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
                     Text(settings.effectiveSecurityProfile != .privateCloud
                          ? "No provider matches these filters under \(settings.effectiveSecurityProfile.title). Switch to All modes or clear filters."
                          : "No provider matches the selected filters.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    if settings.effectiveSecurityProfile != .privateCloud && !settings.offlineSessionEnforced {
-                        Button("Switch to All modes") { settings.securityProfile = .privateCloud }.controlSize(.small).buttonStyle(.cloakProminent).fixedSize()
+                } trailing: {
+                    TMFlowLayout(spacing: 8) {
+                        if settings.effectiveSecurityProfile != .privateCloud && !settings.offlineSessionEnforced {
+                            Button("Switch to All modes") { settings.securityProfile = .privateCloud }.controlSize(.small).buttonStyle(.cloakProminent).fixedSize()
+                        }
+                        Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.controlSize(.small).fixedSize()
                     }
-                    Button("Show All") { withAnimation(reduceMotion ? nil : Motion.quick) { selectedTypes.removeAll(); providerQuery = "" } }.controlSize(.small).fixedSize()
                 }.cloudOverviewSurface()
             } else {
                 LazyVGrid(columns: Self.galleryColumns, spacing: 10) { ForEach(visible) { providerCard(for: $0, activeFilter: activeFilter, taxonomy: taxonomy) } }
@@ -229,7 +236,7 @@ struct WalletsPane: View {
     }
 
     private var secretsBrokerCard: some View {
-        let sb = SecretsBrokerService.ifInitialized
+        let sb = breakUISecretsBroker ?? SecretsBrokerService.ifInitialized
         let tunnelActive = sb?.tunnelState.isActive ?? false
         let remoteHost = sb?.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let brokerRunning = sb?.isRunning ?? false
@@ -257,43 +264,42 @@ struct WalletsPane: View {
     }
 
     private var inspectBridgeAndBackupCard: some View {
-        DisclosureGroup(isExpanded: Binding(get: { showInspectBridgeAndBackup }, set: { next in withAnimation(reduceMotion ? nil : Motion.settle) { showInspectBridgeAndBackup = next } })) {
-            VStack(alignment: .leading, spacing: 10) {
-                BetaWalletNotice(includeZkAPILimit: true)
-                Text("All Cloak wallets stay on this Mac only (never synced to iCloud).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                TMFlowLayout(spacing: 8) {
-                    if settings.effectiveSecurityProfile == .privateCloud {
-                        Button { activeSheet = .crossRailBridge } label: { Label("Bridge…", systemImage: "arrow.left.arrow.right") }
-                            .buttonStyle(.cloakProminent).controlSize(.small)
-                            .tip("Move funds between Arc USDC, Venice Base USDC (gasless outbound), Boundless Tempo USDC.e and Anon Inference ETH in 1–5 seconds through Relay.link.")
-                    }
-                    Button {
-                        let isAnon = settings.effectiveSecurityProfile == .anonCloud
-                        ShieldedWallet.shared.pendingPrivateFund = .init(network: isAnon ? .ethereum : .base, target: isAnon ? "zkapi" : "venice")
-                        AppDelegate.current?.showShieldedWallet()
-                    } label: { Label("Fund Privately…", systemImage: "lock.shield") }
-                        .controlSize(.small).tip("Top up Venice, Surplus, OpenGradient, or zkAPI from Privacy Pools Wallet via a fresh zero-ETH ephemeral address over Tor.")
-                    Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
-                        .controlSize(.small).tip("Export or restore a password-encrypted .cloakvault backup of your self-custodial EVM wallets.")
-                    Button("Terms & Privacy") { activeSheet = .terms }.controlSize(.small)
-                }
-                if settings.effectiveSecurityProfile == .privateCloud {
-                    Divider()
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "arrow.triangle.2.circlepath.circle").font(.title3).foregroundStyle(.tint).frame(width: 24).padding(.top, 1).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Arc").font(.headline)
-                            Text("A USDC wallet on Arc, with a quick bridge to Base. Arc is a public ledger.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 0) {
+            DisclosureHeader(title: "Inspect, Bridge & Backup", isExpanded: $showInspectBridgeAndBackup, symbol: "arrow.left.arrow.right.circle") {
+                Text("Arc · Cross-Rail · .cloakvault").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            }
+            if showInspectBridgeAndBackup {
+                VStack(alignment: .leading, spacing: 10) {
+                    BetaWalletNotice(includeZkAPILimit: true)
+                    Text("All Cloak wallets stay on this Mac only (never synced to iCloud).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TMFlowLayout(spacing: 8) {
+                        if settings.effectiveSecurityProfile == .privateCloud {
+                            Button { activeSheet = .crossRailBridge } label: { Label("Bridge…", systemImage: "arrow.left.arrow.right") }
+                                .buttonStyle(.cloakProminent).controlSize(.small)
+                                .tip("Move funds between Arc USDC, Venice Base USDC (gasless outbound), Boundless Tempo USDC.e and Anon Inference ETH in 1–5 seconds through Relay.link.")
                         }
-                    }.padding(.vertical, 2)
-                    ArcFundsSections(arc: arcMode, veniceAddress: veniceMode.presence.address, settings: settings)
-                }
-            }.padding(.top, 10)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.left.arrow.right.circle").foregroundStyle(.secondary)
-                Text("Inspect, Bridge & Backup").fontWeight(.medium); Spacer()
-                Text("Arc · Cross-Rail · .cloakvault").font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            let isAnon = settings.effectiveSecurityProfile == .anonCloud
+                            ShieldedWallet.shared.pendingPrivateFund = .init(network: isAnon ? .ethereum : .base, target: isAnon ? "zkapi" : "venice")
+                            AppDelegate.current?.showShieldedWallet()
+                        } label: { Label("Fund Privately…", systemImage: "lock.shield") }
+                            .controlSize(.small).tip("Top up Venice, Surplus, OpenGradient, or zkAPI from Privacy Pools Wallet via a fresh zero-ETH ephemeral address over Tor.")
+                        Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
+                            .controlSize(.small).tip("Export or restore a password-encrypted .cloakvault backup of your self-custodial EVM wallets.")
+                        Button("Terms & Privacy") { activeSheet = .terms }.controlSize(.small)
+                    }
+                    if settings.effectiveSecurityProfile == .privateCloud {
+                        Divider()
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle").font(.title3).foregroundStyle(.tint).frame(width: 24).padding(.top, 1).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Arc").font(.headline)
+                                Text("A USDC wallet on Arc, with a quick bridge to Base. Arc is a public ledger.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }.padding(.vertical, 2)
+                        ArcFundsSections(arc: breakUIArcMode ?? arcMode, veniceAddress: (breakUIVeniceMode ?? veniceMode).presence.address, settings: settings)
+                    }
+                }.padding(.top, 10)
             }
         }.cloudOverviewSurface()
     }
@@ -339,8 +345,14 @@ struct WalletsPane: View {
     private var breakUIBypassTerms: Bool { BreakUIStore.shared.isActive }
     private var breakUIUnified: UnifiedBalanceSummary? { BreakUIStore.shared.cloudUnifiedSummary }
     private var breakUIVeniceMode: VeniceMode? { BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) }
+    private var breakUISurplusMode: SurplusMode? { BreakUIStore.shared.cloudSurplusMode(supervisor: supervisor, settings: settings) }
+    private var breakUIArcMode: ArcMode? { BreakUIStore.shared.cloudArcMode(supervisor: supervisor, settings: settings) }
+    private var breakUIBoundlessWallet: Wallet? { BreakUIStore.shared.cloudBoundlessWallet(supervisor: supervisor, settings: settings) }
+    private var breakUIZkAPIPayer: Payer? { BreakUIStore.shared.cloudZkAPIPayer(queue: payer.queue) }
+    private var breakUISecretsBroker: SecretsBrokerService? { BreakUIStore.shared.cloudSecretsBroker }
     #else
     private var breakUIBypassTerms: Bool { false }; private var breakUIUnified: UnifiedBalanceSummary? { nil }; private var breakUIVeniceMode: VeniceMode? { nil }
+    private var breakUISurplusMode: SurplusMode? { nil }; private var breakUIArcMode: ArcMode? { nil }; private var breakUIBoundlessWallet: Wallet? { nil }; private var breakUIZkAPIPayer: Payer? { nil }; private var breakUISecretsBroker: SecretsBrokerService? { nil }
     #endif
 
     private func providerCard(for provider: SettingsView.CloudProviderTab, activeFilter: Set<SettingsView.CloudPrivacyTag>, taxonomy: SettingsView.CloudPrivacyTaxonomy.Snapshot) -> some View {
@@ -385,34 +397,56 @@ private struct CloudProviderGalleryCard: View {
     let isPinned: Bool; let onTogglePin: () -> Void
     let onConfigure: () -> Void; let onOpenWebsite: () -> Void
     @State private var isHovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme; @FocusState private var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let active = previewHovered || isHovered || isFocused, tags = displayMode?.enforcedTags ?? [.standard]
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 6) {
-                CloudProviderLogo(provider: provider, size: 19).frame(width: 32, height: 32).background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Spacer(minLength: 4)
-                HStack(spacing: 3) {
-                    ForEach(tags) { kind in
-                        let dim = !activeFilter.isEmpty && !activeFilter.contains(kind)
-                        let modeNote = displayMode.map { " (\($0.label))" } ?? ""
-                        Capsule().fill(kind.color(for: colorScheme).opacity(dim ? 0.25 : 0.95)).frame(width: 12, height: 5).tip("\(kind.title)\(modeNote): \(kind.summary)").accessibilityLabel("\(kind.title)\(modeNote)")
+        let active = previewHovered || isHovered, tags = displayMode?.enforcedTags ?? [.standard]
+        let railText = showModeLabel && displayMode != nil ? "Via \(displayMode!.label)" : rail
+        let utilityReserve: CGFloat = provider.websiteURL != nil ? 54 : 28
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onConfigure) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 6) {
+                        CloudProviderLogo(provider: provider, size: 19).frame(width: 32, height: 32).background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            ForEach(tags) { kind in
+                                let dim = !activeFilter.isEmpty && !activeFilter.contains(kind)
+                                let modeNote = displayMode.map { " (\($0.label))" } ?? ""
+                                Capsule().fill(kind.color(for: colorScheme).opacity(dim ? 0.25 : 0.95)).frame(width: 12, height: 5).tip("\(kind.title)\(modeNote): \(kind.summary)").accessibilityLabel("\(kind.title)\(modeNote)")
+                            }
+                        }.padding(.top, 3)
                     }
-                }.padding(.top, 3)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Text(verbatim: provider.title).font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 2)
+                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor).opacity(active ? 0.9 : 0)
+                        }
+                        Text(verbatim: railText).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true).frame(minHeight: 30, alignment: .topLeading).help(railText)
+                    }
+                    Spacer(minLength: 2)
+                    HStack(alignment: .center, spacing: 5) {
+                        if let statusAmount {
+                            Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82).truncationMode(.tail).help(statusAmount)
+                        } else if let statusPill {
+                            StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false)
+                        }
+                        Spacer(minLength: 4)
+                        Color.clear.frame(width: utilityReserve, height: 22)
+                    }
+                }
+                .padding(12).frame(maxWidth: .infinity, minHeight: 146, alignment: .topLeading)
+                .background(Color.primary.opacity(active ? 0.075 : 0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.085), lineWidth: active ? 1 : 0.75))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .textSelection(.disabled)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: provider.title).font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
-                ZStack(alignment: .topLeading) {
-                    Text(verbatim: showModeLabel && displayMode != nil ? "Via \(displayMode!.label)" : rail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).opacity(active ? 0 : 1)
-                    if active { Button("Configure…", action: onConfigure).buttonStyle(.cloakProminent).controlSize(.small).transition(.opacity).accessibilityIdentifier("cloak.cloud.configure.\(provider.rawValue)") }
-                }.frame(minHeight: 30, alignment: .topLeading)
-            }
-            Spacer(minLength: 2)
-            HStack(alignment: .bottom, spacing: 5) {
-                Spacer(minLength: 0)
-                if let statusAmount { Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
-                else if let statusPill { StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false) }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Configure \(provider.title)")
+            .accessibilityIdentifier("cloak.cloud.configure.\(provider.rawValue)")
+
+            HStack(spacing: 5) {
                 PinToggleButton(pinned: isPinned, title: provider.title, action: onTogglePin)
                 if provider.websiteURL != nil {
                     Button(action: onOpenWebsite) {
@@ -421,13 +455,10 @@ private struct CloudProviderGalleryCard: View {
                     }.buttonStyle(.plain).tip("Open \(provider.websiteURL?.host() ?? provider.title) in default browser…").accessibilityLabel("Open \(provider.title) website").accessibilityIdentifier("cloak.cloud.openSite.\(provider.rawValue)")
                 }
             }
+            .padding(.trailing, 12).padding(.bottom, 12)
         }
-        .padding(12).frame(maxWidth: .infinity, minHeight: 146, alignment: .topLeading)
-        .background(Color.primary.opacity(active ? 0.075 : 0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.085), lineWidth: active ? 1 : 0.75))
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .focusable().focused($isFocused).onKeyPress(.return) { onConfigure(); return .handled }.onKeyPress(.space) { onConfigure(); return .handled }.onTapGesture { onConfigure() }.onHover { isHovered = $0 }.onDisappear { isHovered = false }
-        .accessibilityElement(children: .contain).accessibilityAction(named: "Configure") { onConfigure() }.animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
+        .onHover { isHovered = $0 }.onDisappear { isHovered = false }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
     }
 }
 

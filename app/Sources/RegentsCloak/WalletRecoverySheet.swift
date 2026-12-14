@@ -35,7 +35,7 @@ struct WalletRecoverySheet: View {
                         ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
                     }
                 }
-                Section { InlineNoticeBanner(WalletRecoveryVault.zcashNonOverlapWarning, tone: .working) }
+                Section { InlineNoticeBanner(WalletRecoveryVault.zcashNonOverlapWarning, tone: .working, symbol: "info.circle.fill") }
                 if let errorMessage { Section { InlineNoticeBanner(errorMessage, tone: .attention) } }
                 if let successMessage { Section { InlineNoticeBanner(successMessage, tone: .ready) } }
                 if mode == .export { exportSections } else { restoreSections }
@@ -126,7 +126,7 @@ struct WalletRecoverySheet: View {
                             .buttonStyle(.cloakProminent).fixedSize().disabled(busy || !payload.entries.contains { existingStatus(for: $0).canImport })
                     }
                 }
-            } header: { Text("In Backup") } footer: { Text("Backed up \(payload.exportedAt.formatted(date: .abbreviated, time: .shortened)). Cloak never replaces a different wallet already on this Mac.") }
+            } header: { Text("In Backup") } footer: { Text("Backed up \(CloakDateFormat.timestamp(payload.exportedAt)). Cloak never replaces a different wallet already on this Mac.") }
         }
     }
     private func existingStatus(for entry: WalletRecoveryVault.Entry) -> (label: String, tone: Tone, canImport: Bool) {

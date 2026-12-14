@@ -107,6 +107,13 @@ struct CrossRailBridgeSheet: View {
         .textSelection(.enabled)
         .modalEditingGuard(quoting || executing || quoteState.activeQuote != nil || !customRecipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .onAppear {
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if let ov = BreakUIStore.shared.cloudBridgeOverlay {
+                records = ov.records; errorMessage = ov.error; successNotice = ov.notice; journalCorruption = nil
+                pickBestInitialOrigin()
+                return
+            }
+            #endif
             let loaded = journal.loadChecked(); records = loaded.records; journalCorruption = loaded.corruption
             pickBestInitialOrigin()
             resumePollingForPendingRecords()
@@ -146,7 +153,7 @@ struct CrossRailBridgeSheet: View {
                 let presets = ForEach(origin.defaultPresets, id: \.self) { p in
                     Button(origin.isUSDStablecoin ? "$\(p)" : "\(p) ETH") { amountText = p }.controlSize(.small).buttonStyle(.cloakPush).tint(amountText == p ? .accentColor : nil).fixedSize().disabled(executing)
                 }
-                let field = TextField("Amount", text: $amountText, prompt: Text(origin.defaultPresets[0])).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).disabled(executing)
+                let field = TextField("Amount", text: $amountText, prompt: Text(origin.defaultPresets[0])).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).font(.callout.monospacedDigit()).disabled(executing)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) { presets; field.frame(minWidth: 88, idealWidth: 108, maxWidth: 140) }
                     VStack(alignment: .trailing, spacing: 6) { TMFlowLayout(spacing: 6) { presets }; field.frame(minWidth: 96, idealWidth: 120, maxWidth: 180) }
@@ -159,7 +166,7 @@ struct CrossRailBridgeSheet: View {
             if useCustomRecipient {
                 LabeledContent("Recipient (0x)") {
                     TextField("Recipient address", text: $customRecipient, prompt: Text("0x…"))
-                        .labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder).disabled(executing)
+                        .labelsHidden().font(.caption.monospaced()).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).disabled(executing)
                 }
             } else {
                 LabeledContent("Destination wallet") {
@@ -266,7 +273,7 @@ struct CrossRailBridgeSheet: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(r.origin.shortLabel) → \(r.destination.shortLabel)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                        Text(verbatim: "\(r.amountInDisplay) → \(r.amountOutDisplay) · fee \(r.feeUSD) · \(r.createdAt.formatted(.relative(presentation: .named)))")
+                        Text(verbatim: "\(r.amountInDisplay) → \(r.amountOutDisplay) · fee \(r.feeUSD) · \(CloakDateFormat.relative(r.createdAt))")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
