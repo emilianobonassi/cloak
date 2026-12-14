@@ -97,7 +97,7 @@ public final class Supervisor {
         /// SHA-256 of each Sealed VM piece the start check verified, by name, for job records.
         var environment: [String: String] = [:]
     }
-    private struct Local { let id = UUID(); let model: String; let lora: String?; let relay: Relay; let ending: Ending; let follower: Task<Void, Never> }
+    private struct Local { let id: UUID; let model: String; let lora: String?; let relay: Relay; let ending: Ending; let follower: Task<Void, Never> }
     internal final class Ending: Sendable {
         private let reason = Mutex<AnswerStop?>(nil)
         func record(_ stop: AnswerStop) { reason.withLock { $0 = $0 ?? stop } }

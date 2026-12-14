@@ -125,14 +125,16 @@ struct GeneralPane: View {
     private func runtimePackUpdatesSection(profile: SecurityProfile) -> some View {
         let packsBlocked = profile == .localOnly || settings.offlineSessionEnforced
         let allPacks = supervisor.manifest.runtimePacks
-        let stalePacks = allPacks.filter {
-            supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) &&
-            ({ if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false })()
+        let stalePacks = allPacks.filter { pack in
+            guard supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id) else { return false }
+            if case .stalePin = supervisor.runtimePacks.state(for: pack.id) { return true }
+            return false
         }
         let activePacks = allPacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }
-        let failedPacks = allPacks.filter {
-            supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) &&
-            ({ if case .failed = supervisor.runtimePacks.state(for: $0.id) { return true }; return false })()
+        let failedPacks = allPacks.filter { pack in
+            guard supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id) else { return false }
+            if case .failed = supervisor.runtimePacks.state(for: pack.id) { return true }
+            return false
         }
         let visiblePacks = allPacks.filter { pack in
             switch supervisor.runtimePacks.state(for: pack.id) {

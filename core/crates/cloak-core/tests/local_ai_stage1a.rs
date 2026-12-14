@@ -73,6 +73,10 @@ async fn m0_smoke_v2_streaming_timings_and_warming_503_inconclusive() {
     let sse_app = Router::new()
         .route("/health", get(|| async { (StatusCode::OK, r#"{"status":"ok"}"#) }))
         .route(
+            "/v1/models",
+            get(|| async { r#"{"object":"list","data":[{"id":"qwen4-35b-a3b"}]}"# }),
+        )
+        .route(
             "/v1/chat/completions",
             post(|| async {
                 let body = concat!(

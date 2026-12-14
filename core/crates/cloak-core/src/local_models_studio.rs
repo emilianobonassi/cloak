@@ -871,8 +871,6 @@ pub(crate) async fn probe_loopback_health(client: &reqwest::Client, base: &str) 
 pub(crate) struct StreamingProbeResult {
     pub validity: MeasurementValidity,
     pub content: String,
-    pub reasoning: String,
-    pub echoed_model: Option<String>,
     pub wall_ms: u64,
     pub first_gen_token_ms: Option<u64>,
     pub first_visible_token_ms: Option<u64>,
@@ -881,7 +879,6 @@ pub(crate) struct StreamingProbeResult {
     pub completion_tokens: Option<u64>,
     pub decode_tok_per_sec: Option<f64>,
     pub usage_estimated_from_chunks: bool,
-    pub raw_json: Option<serde_json::Value>,
 }
 
 struct SseProbeAccumulator {
@@ -891,8 +888,6 @@ struct SseProbeAccumulator {
     last_delta_at: Option<Instant>,
     chunk_deltas: u64,
     content: String,
-    reasoning: String,
-    echoed_model: Option<String>,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
 }
@@ -901,7 +896,7 @@ impl SseProbeAccumulator {
     fn new(started: Instant) -> Self {
         Self {
             started, first_gen_at: None, first_vis_at: None, last_delta_at: None, chunk_deltas: 0,
-            content: String::new(), reasoning: String::new(), echoed_model: None, prompt_tokens: None, completion_tokens: None,
+            content: String::new(), prompt_tokens: None, completion_tokens: None,
         }
     }
 
@@ -909,11 +904,6 @@ impl SseProbeAccumulator {
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" { return; }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else { return; };
-        if self.echoed_model.is_none()
-            && let Some(m) = v.get("model").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty())
-        {
-            self.echoed_model = Some(m.to_string());
-        }
         if let Some(u) = v.get("usage") {
             if let Some(pt) = u.get("prompt_tokens").and_then(|n| n.as_u64()) { self.prompt_tokens = Some(pt); }
             if let Some(ct) = u.get("completion_tokens").and_then(|n| n.as_u64()) { self.completion_tokens = Some(ct); }
@@ -923,7 +913,6 @@ impl SseProbeAccumulator {
             let rc = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|s| s.as_str()).unwrap_or("");
             let ct = delta.get("content").and_then(|s| s.as_str()).unwrap_or("");
             let has_tools = delta.get("tool_calls").and_then(|a| a.as_array()).is_some_and(|a| !a.is_empty());
-            if !rc.is_empty() { self.reasoning.push_str(rc); }
             if !ct.is_empty() { self.content.push_str(ct); }
             if !rc.is_empty() || !ct.is_empty() || has_tools {
                 if self.first_gen_at.is_none() { self.first_gen_at = Some(now); }
@@ -962,14 +951,12 @@ pub(crate) async fn execute_streaming_chat_probe(
         let wall_ms = started.elapsed().as_millis() as u64;
         let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
         let content = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/content")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let reasoning = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/reasoning_content")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let echoed_model = parsed.as_ref().and_then(|v| v.get("model")).and_then(|v| v.as_str()).map(str::to_string);
         let prompt_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/prompt_tokens")).and_then(|v| v.as_u64());
         let completion_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/completion_tokens")).and_then(|v| v.as_u64());
         return Ok(StreamingProbeResult {
-            validity: MeasurementValidity::LegacyWallClockNonStreaming, content, reasoning, echoed_model, wall_ms,
+            validity: MeasurementValidity::LegacyWallClockNonStreaming, content, wall_ms,
             first_gen_token_ms: None, first_visible_token_ms: None, decode_ms_excl_prefill: None,
-            prompt_tokens, completion_tokens, decode_tok_per_sec: None, usage_estimated_from_chunks: false, raw_json: parsed,
+            prompt_tokens, completion_tokens, decode_tok_per_sec: None, usage_estimated_from_chunks: false,
         });
     }
     let (mut buf, mut total_read) = (Vec::<u8>::new(), 0usize);
@@ -1003,9 +990,9 @@ pub(crate) async fn execute_streaming_chat_probe(
         _ => None,
     };
     Ok(StreamingProbeResult {
-        validity: MeasurementValidity::MonotonicStreamingV2, content: acc.content, reasoning: acc.reasoning, echoed_model: acc.echoed_model, wall_ms,
+        validity: MeasurementValidity::MonotonicStreamingV2, content: acc.content, wall_ms,
         first_gen_token_ms, first_visible_token_ms, decode_ms_excl_prefill,
-        prompt_tokens: acc.prompt_tokens, completion_tokens: effective_toks, decode_tok_per_sec, usage_estimated_from_chunks, raw_json: None,
+        prompt_tokens: acc.prompt_tokens, completion_tokens: effective_toks, decode_tok_per_sec, usage_estimated_from_chunks,
     })
 }
 
@@ -1196,11 +1183,21 @@ fn detect_mlx_tensor_encoding(
     local_dir: Option<&Path>,
 ) -> TensorEncoding {
     let v = serde_json::from_slice::<serde_json::Value>(cfg_raw).ok();
-    if let Some(oqh) = v.as_ref().and_then(|root| root.get("omlx_oqh")) {
-        let ver = oqh.get("version").and_then(|n| n.as_u64()).unwrap_or(1);
+    let oqh_block = v.as_ref().and_then(|root| {
+        root.get("omlx_oqh").or_else(|| {
+            root.get("quantization")
+                .or_else(|| root.get("quantization_config"))
+                .filter(|q| q.get("mode").and_then(|m| m.as_str()).is_some_and(|m| m.eq_ignore_ascii_case("omlx_oqh")))
+        })
+    });
+    if let Some(oqh) = oqh_block {
+        let variant_str = oqh.get("variant").or_else(|| oqh.get("code_type")).and_then(|s| s.as_str()).unwrap_or("");
+        let ver = oqh.get("version").and_then(|n| n.as_u64()).unwrap_or_else(|| {
+            if variant_str.to_ascii_lowercase().contains("v2") || variant_str.to_ascii_lowercase().contains("trellis") { 2 } else { 1 }
+        });
         let avg_x100 = oqh.get("avg_bits").or_else(|| oqh.get("bpw")).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
         if ver >= 2 {
-            let variant = oqh.get("variant").or_else(|| oqh.get("code_type")).and_then(|s| s.as_str()).unwrap_or("trellis-v2").to_string();
+            let variant = if variant_str.is_empty() { "trellis-v2".to_string() } else { variant_str.to_string() };
             let bits = oqh.get("trellis_bits").or_else(|| oqh.get("bits")).and_then(|n| n.as_u64()).map(|n| n as u32);
             return TensorEncoding::OqhTrellisV2 { variant, trellis_bits: bits };
         }
@@ -1222,7 +1219,14 @@ fn detect_mlx_tensor_encoding(
         let manifest = local_dir.and_then(|d| fs::read(d.join("mlx-exl3-v2.json")).ok())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         let avg_bpw_x100 = manifest.as_ref().and_then(|m| m.get("avg_bpw").or_else(|| m.get("bpw"))).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
-        let overlay_sha256 = manifest.as_ref().and_then(|m| m.get("overlay_sha256")).and_then(|s| s.as_str()).unwrap_or("").to_string();
+        let mut overlay_sha256 = manifest.as_ref().and_then(|m| m.get("overlay_sha256")).and_then(|s| s.as_str()).unwrap_or("").to_string();
+        if overlay_sha256.is_empty()
+            && let Some(overlay_path) = local_dir.map(|d| d.join("q6_overlay.safetensors")).filter(|p| p.is_file())
+            && fs::metadata(&overlay_path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
+            && let Ok(bytes) = fs::read(&overlay_path)
+        {
+            overlay_sha256 = hex::encode(Sha256::digest(&bytes));
+        }
         let overlay_tensor_count = manifest.as_ref().and_then(|m| m.get("overlay_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(160) as u32;
         let total_tensor_count = manifest.as_ref().and_then(|m| m.get("total_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(480) as u32;
         return TensorEncoding::Exl3MlxQ6Overlay { avg_bpw_x100, overlay_sha256, overlay_tensor_count, total_tensor_count };
