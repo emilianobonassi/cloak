@@ -36,10 +36,12 @@ BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
 # Production-only ceiling for the `beta` Wave 2 integration branch (origin/main
-# remains strictly at 242_000 prod LOC). Tests, formal specs, and Dev harnesses
-# stay uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict and zero LOC
-# gaming is enforced; ratchet down after Wave 2 simplification.
-MAX_PROD_LOC = 275_000
+# remains strictly at 242_000 prod LOC). Raised to 282_000 for Wave #13
+# (Cloak Local Benchmarks V1); Benchmarks Rust/Swift FFI consolidation
+# (-1,000..-1,550 prod LOC) is queued post-beta so this ceiling can ratchet
+# back down cleanly. Tests, formal specs, and Dev harnesses stay uncapped;
+# MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict and zero LOC gaming is enforced.
+MAX_PROD_LOC = 282_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
