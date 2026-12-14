@@ -633,7 +633,8 @@ pub use pearl::{
     key_fingerprint_prefix, load_pearl_state, map_http_status_error, parse_models_response,
     pearl_mcp_tool_definitions, pearl_state_path, resolve_model_strict, sanitize_pearl_chat_body,
     save_pearl_state, validate_custom_base_url, validate_json_against_schema,
-    validate_pearl_endpoint_for_residency, validate_vision_image_data_uri,
+    validate_pearl_endpoint_for_residency, validate_pearl_request_capabilities,
+    validate_vision_image_data_uri,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,

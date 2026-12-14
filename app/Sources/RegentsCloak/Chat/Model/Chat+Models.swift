@@ -252,7 +252,8 @@ extension Chat {
                 if let pt = dec(p["prompt"]), let ct = dec(p["completion"]) {
                     inP = pt < 0.01 ? pt * 1_000_000 : pt; outP = ct < 0.01 ? ct * 1_000_000 : ct
                 } else {
-                    inP = dec(p["input"]); outP = dec(p["output"])
+                    inP = dec(p["input_per_million"]) ?? dec(p["input"])
+                    outP = dec(p["output_per_million"]) ?? dec(p["output"])
                 }
             }
             var tags: [String] = []

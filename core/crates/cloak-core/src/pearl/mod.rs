@@ -26,7 +26,7 @@ use crate::storage::{self, SecretStore};
 
 pub use catalog::{
     PearlCapability, PearlCatalogSnapshot, PearlModelRecord, parse_models_response,
-    resolve_model_strict,
+    resolve_model_strict, validate_pearl_request_capabilities,
 };
 pub use mcp::{
     PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS, PearlMcpDispatchContext, dispatch_pearl_mcp_tool,
@@ -180,6 +180,8 @@ pub enum PearlError {
     TorRequired,
     #[error("Pearl JSON Schema validation failed: {0}")]
     SchemaInvalid(String),
+    #[error("Unsupported Pearl model capability or parameter: {0}")]
+    UnsupportedControl(String),
     #[error("Strict Offline Session is active: {0}")]
     NetworkGateBlocked(String),
     #[error("Pearl network error: {0}")]
@@ -204,6 +206,7 @@ impl PearlError {
             Self::SpendCapExceeded(_) => "pearl_spend_cap_exceeded",
             Self::TorRequired => "pearl_tor_required",
             Self::SchemaInvalid(_) => "pearl_schema_invalid",
+            Self::UnsupportedControl(_) => "pearl_unsupported_control",
             Self::NetworkGateBlocked(_) => "network_gate_blocked",
             Self::Network(_) => "pearl_network_error",
             Self::Storage(_) => "pearl_storage_error",
@@ -217,6 +220,7 @@ impl PearlError {
             Self::CreditExhausted(_) | Self::SpendCapExceeded(_) => 402,
             Self::ModelNotFound(_) => 404,
             Self::BadRequest(_) | Self::SchemaInvalid(_) => 400,
+            Self::UnsupportedControl(_) => 422,
             Self::RateLimited { .. } => 429,
             Self::RedirectRefused => 502,
             Self::TorRequired | Self::Network(_) => 503,

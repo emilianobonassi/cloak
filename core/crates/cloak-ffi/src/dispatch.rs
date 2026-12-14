@@ -2257,7 +2257,8 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
     match op {
         "pearl.load_state" => val(cloak_core::load_pearl_state(&dir)),
         "pearl.save_profile" => {
-            let profile: cloak_core::PearlConnectionProfile = parse_params(params.get("profile").cloned().unwrap_or(params))?;
+            let mut profile: cloak_core::PearlConnectionProfile = parse_params(params.get("profile").cloned().unwrap_or(params))?;
+            profile.max_concurrency = profile.effective_concurrency();
             if profile.residency == cloak_core::PearlResidency::EnterpriseCustom {
                 let _ = profile.resolved_base_url().map_err(pearl_err)?;
             }
@@ -2300,6 +2301,13 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
             st.recent_receipts.insert(0, receipt);
             cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
             Ok(json!({ "recorded": true, "count": st.recent_receipts.len() }))
+        }
+        "pearl.clear_receipts" => {
+            let mut st = cloak_core::load_pearl_state(&dir);
+            let removed = st.recent_receipts.len();
+            st.recent_receipts.clear();
+            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            Ok(json!({ "cleared": true, "removedCount": removed }))
         }
         "pearl.mcp_tools" => Ok(json!({ "tools": cloak_core::pearl_mcp_tool_definitions() })),
         "pearl.mcp_dispatch" => {

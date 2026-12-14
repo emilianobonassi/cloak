@@ -1383,6 +1383,14 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         log_door_failure(&state, &admitted, route, Some(model_label.clone()), endpoint, "blocked", &err, masked_count, Vec::new(), summary, started);
         err.into_http_response(anthropic)
     };
+    if route == DoorRoute::Pearl
+        && let Ok(snap) = cloak_core::parse_models_response(&list, cloak_core::PearlResidency::Global, String::new(), String::new(), Utc::now())
+        && let Ok(rec) = cloak_core::resolve_model_strict(&snap, &model)
+        && let Ok(req_val) = serde_json::from_slice::<Value>(&outbound_bytes)
+        && let Err(e) = cloak_core::validate_pearl_request_capabilities(rec, &req_val)
+    {
+        return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), e.to_string()), None);
+    }
     if route.uses_spend_ledger() {
         let perm_rem = admitted.app_id().and_then(|id| state.context_backend.get().and_then(|b| b.active_inference_budget_remaining_micro_usd(id)));
         if perm_rem == Some(0) {
