@@ -424,8 +424,8 @@ fn verify_process_token(
         }
         let groups_ptr = unsafe { grp_buf.as_ptr().cast::<u8>().add(groups_offset).cast::<SID_AND_ATTRIBUTES>() };
         let groups = unsafe { std::slice::from_raw_parts(groups_ptr, actual_count) };
-        for i in 0..expected_caps.count {
-            let exp_sid: PSID = expected_caps.sids[i].as_ptr().cast_mut().cast();
+        for sid_buf in expected_caps.sids.iter().take(expected_caps.count) {
+            let exp_sid: PSID = sid_buf.as_ptr().cast_mut().cast();
             if !groups.iter().any(|g| (g.Attributes & (SE_GROUP_ENABLED as u32)) != 0 && unsafe { EqualSid(g.Sid, exp_sid) } != 0) {
                 return Err(SandboxError::VerificationFailed("token capability SID mismatch".into()));
             }
