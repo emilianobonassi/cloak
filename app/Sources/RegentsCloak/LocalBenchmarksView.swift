@@ -59,6 +59,7 @@ struct LocalBenchmarksView: View {
     @State private var runError: String?
     @State private var lastNotice: String?
     @State private var sheetReceipt: StoredBenchmarkReceipt?
+    @State private var shareArtifact: CloakShareArtifact?
     @State private var confirmExternalURL: URL?
 
     private var macHardware: MacHardwareProfile { MacHardwareProfile.current }
@@ -159,6 +160,9 @@ struct LocalBenchmarksView: View {
                 store: store,
                 onUpdated: { reloadReceipts() }
             )
+        }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
         }
         .cloakExternalBrowserSheet($confirmExternalURL)
     }
@@ -501,6 +505,10 @@ struct LocalBenchmarksView: View {
                             .controlSize(.small)
                             .buttonStyle(.borderedProminent)
 
+                            CloakShareTriggerButton(title: "Share Film") {
+                                shareArtifact = .benchmark(receipt: item)
+                            }
+
                             if let sub = item.submission, let url = URL(string: sub.permalink) {
                                 Button("Open Machine Card") {
                                     confirmExternalURL = url
@@ -735,6 +743,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
     @State private var submissionResult: CloakBenchSubmissionReceipt?
     @State private var copiedFeedback: String?
     @State private var confirmExternalURL: URL?
+    @State private var shareArtifact: CloakShareArtifact?
 
     init(
         receipt: StoredBenchmarkReceipt,
@@ -980,6 +989,9 @@ struct BenchmarkSubmissionPreviewSheet: View {
         }
         .frame(width: 640, height: 640)
         .cloakExternalBrowserSheet($confirmExternalURL)
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
+        }
     }
 
     private var previewIsValid: Bool {
@@ -1016,21 +1028,9 @@ struct BenchmarkSubmissionPreviewSheet: View {
                     copiedFeedback = "Copied permalink."
                 }
                 .controlSize(.small)
-                Button("Copy X Share Link") {
-                    let text = "\(receipt.payload.model.displayName): \(receipt.payload.metrics.headlineValue) on \(receipt.payload.hardware.summaryLabel) (Cloak Signed)"
-                    var comps = URLComponents(string: "https://x.com/intent/tweet")
-                    comps?.queryItems = [
-                        URLQueryItem(name: "text", value: text),
-                        URLQueryItem(name: "url", value: sub.permalink),
-                    ]
-                    if let shareURL = comps?.url?.absoluteString {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(shareURL, forType: .string)
-                        copiedFeedback = "Copied X share link."
-                    }
+                CloakShareTriggerButton(title: "Share Film / Card") {
+                    shareArtifact = .benchmark(receipt: receipt, submission: sub)
                 }
-                .controlSize(.small)
             }
         }
         .padding(12)

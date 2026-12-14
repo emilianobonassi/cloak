@@ -113,6 +113,7 @@ struct SentCloudReceiptSheet: View {
     @State private var exportedStatus: String?
     @State private var exportFailed = false
     @State private var isExporting = false
+    @State private var shareArtifact: CloakShareArtifact?
 
     var body: some View {
         ActionSheetChrome(title: "Receipt", subtitle: "Recorded outgoing request to \(receipt.destination)", symbol: "doc.text.magnifyingglass", width: 560, height: 560, onDismissRequest: { if !isExporting { onClose() } }) {
@@ -212,12 +213,35 @@ struct SentCloudReceiptSheet: View {
             }
         } footer: {
             Button(action: exportSingleReceipt) { Label("Export Receipt…", systemImage: "square.and.arrow.up") }.disabled(isExporting).fixedSize()
+            CloakShareTriggerButton(title: "Share Proof Card") {
+                let teeVerified = receipt.phala != nil || receipt.nearSignature?.isVerified == true
+                let teeLabel: String? = {
+                    if let phala = receipt.phala { return "Phala TEE · \(phala.proof.commit.prefix(8))" }
+                    if let sig = receipt.nearSignature, sig.isVerified { return sig.kind == .providerTee ? "Provider TEE signed" : "Gateway signed" }
+                    return nil
+                }()
+                let costStr = receipt.usage?.computeValueMicroUSD.map { ArcUSDC(microUnits: $0).formattedUSD }
+                let digest = receipt.phala?.receipt.id ?? receipt.nearSignature?.requestHash ?? receipt.turnID.uuidString
+                shareArtifact = .cloudReceipt(
+                    destination: receipt.destination,
+                    transport: receipt.transport,
+                    rewrittenLocally: receipt.rewrittenLocally,
+                    replacementCount: receipt.replacementCount,
+                    restoredCount: receipt.restoredPlaceholderCount,
+                    teeVerified: teeVerified,
+                    teeLabel: teeLabel,
+                    paymentMethod: receipt.spending.method,
+                    costFormatted: costStr,
+                    fingerprint: digest
+                )
+            }
             if let exportedStatus {
                 Text(exportedStatus).font(.caption).foregroundStyle(exportFailed ? Color.red : .secondary).lineLimit(1).truncationMode(.tail).help(exportedStatus)
             }
             Spacer(minLength: 4)
             Button("Done", action: onClose).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(isExporting).fixedSize()
         }.textSelection(.enabled).modalEditingGuard(isExporting).onExitCommand { if !isExporting { onClose() } }
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
     }
 
     private func exportSingleReceipt() {

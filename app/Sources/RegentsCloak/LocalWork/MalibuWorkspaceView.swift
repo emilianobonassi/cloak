@@ -15,6 +15,7 @@ struct MalibuWorkspaceView: View {
     @State private var showScriptPreview = false
     @State private var confirmDryRunScript = false
     @State private var confirmExecuteScript = false
+    @State private var shareArtifact: CloakShareArtifact?
     @ScaledMetric(relativeTo: .caption) private var disclosureLabelWidth: CGFloat = 124
     @ScaledMetric(relativeTo: .caption) private var logBoxHeight: CGFloat = 160
 
@@ -92,6 +93,9 @@ struct MalibuWorkspaceView: View {
                 Text(verbatim: "Cloak will re-verify SHA-256 \(Self.shortSHA(script.sha256Hex)) via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s under a stripped environment.\(inviteNote)")
             }
         }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
+        }
     }
 
     // MARK: - Header
@@ -132,6 +136,21 @@ struct MalibuWorkspaceView: View {
                         .controlSize(.small).buttonStyle(.borderedProminent).fixedSize()
                     Button { onExternalURL(MalibuEndpoints.hostPortalURL) } label: { Label("malibu.tech/host", systemImage: "arrow.up.right").environment(\.layoutDirection, .leftToRight) }
                         .controlSize(.small).fixedSize()
+                    if store.hostDaemonRunning || store.status != nil {
+                        CloakShareTriggerButton(title: "Share Film") {
+                            let hostCount = store.status?.pool.ready ?? 0
+                            let modelName = store.status?.models.first?.id ?? "Apple Silicon MLX Host"
+                            shareArtifact = .idleEarnings(
+                                network: "Malibu",
+                                modelName: modelName,
+                                tokensServed: 0,
+                                requestsServed: hostCount,
+                                uptimeLabel: store.hostDaemonRunning ? "Host running" : "\(hostCount) ready hosts",
+                                throughputTPS: nil,
+                                earnedUSDFormatted: nil
+                            )
+                        }
+                    }
                 }
             }
         }

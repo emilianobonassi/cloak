@@ -95,6 +95,7 @@ struct TacitWorkspaceView: View {
     #endif
     @State private var showContracts = false
     @State private var visibleMoveLimit = 20
+    @State private var shareArtifact: CloakShareArtifact?
 
     private static let pillGrid = [
         GridItem(.adaptive(minimum: 120), spacing: 6, alignment: .leading)
@@ -121,6 +122,7 @@ struct TacitWorkspaceView: View {
             showContracts = false
             visibleMoveLimit = 20
         }
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
     }
 
     private func adaptiveRow<Leading: View, Trailing: View>(
@@ -216,10 +218,30 @@ struct TacitWorkspaceView: View {
 
                 let notice = effectiveRegistry?.quantumStatusNotice
                     ?? TacitPreviewSession.fallbackQuantumNotice
-                Text(verbatim: "PQAI Scope (docs/QUANTUM-STATUS.md): \(notice)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 8) {
+                    Text(verbatim: "PQAI Scope (docs/QUANTUM-STATUS.md): \(notice)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    CloakShareTriggerButton(title: "Share PQAI Card") {
+                        let verifiedReport: StarfishArchiveReportDTO? = {
+                            if case .verified(let r) = effectiveArchiveState { return r }
+                            return nil
+                        }()
+                        let chainText: String = {
+                            if case .loaded(let snap) = effectiveLiveState { return "Height \(snap.height.formatted()) · \(snap.zirenActive ? "Ziren Active" : "Standby")" }
+                            if let r = verifiedReport { return "Chain \(r.chainId)" }
+                            return "Ethereum · Tor"
+                        }()
+                        shareArtifact = .pqaiStarfish(
+                            chainLabel: chainText,
+                            zirenLegLabel: "Ziren (Hash / WHIR)",
+                            verifiedBlocks: verifiedReport?.blockCount,
+                            verifiedMoves: verifiedReport?.moves.count
+                        )
+                    }
+                }
             }
 
             Section("Offline Successor Migration Archive Verifier") {

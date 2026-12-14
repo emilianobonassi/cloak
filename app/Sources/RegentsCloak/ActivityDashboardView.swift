@@ -7,6 +7,7 @@ struct ActivityDashboardView: View {
     private enum Filter: String, CaseIterable, Identifiable { case all = "All", contextAPI = "Context API", firewallCloud = "Firewall", blocked = "Blocked", spend = "Spend"; var id: Self { self } }
     @State private var filter: Filter = .all; @State private var showingFirewallTest = false; @State private var handledFirewallTestToken: UInt64 = 0
     @State private var inspectingReceipt: SentCloudReceipt?; @State private var cachedSummary: ActivityDashboardSummary?
+    @State private var shareArtifact: CloakShareArtifact?
     private struct SummaryKey: Equatable { let appCount, reqCount, auditCount, grantCount: Int; let lastReqID, lastAuditID: UUID?; let spendSnapshot: SpendSnapshot; let route: Door.MacRoute }
     private var summaryKey: SummaryKey {
         SummaryKey(appCount: door.apps.count, reqCount: door.requests.count, auditCount: door.permissionCenter.auditLog.count, grantCount: door.permissionCenter.activeGrants.count, lastReqID: door.requests.last?.id, lastAuditID: door.permissionCenter.auditLog.last?.id, spendSnapshot: door.spendSnapshot, route: settings.doorPayment.macRoute)
@@ -42,6 +43,7 @@ struct ActivityDashboardView: View {
         .onChange(of: summaryKey) { _, _ in cachedSummary = buildSummary() }
         .onAppear { openFirewallTestIfRequested() }.onChange(of: ArrivalCueStore.shared.firewallTestToken) { _, _ in openFirewallTestIfRequested() }
         .sheet(item: $inspectingReceipt) { SentCloudReceiptSheet(receipt: $0) { inspectingReceipt = nil } }
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
         .sheet(isPresented: $showingFirewallTest) { FirewallTestSheet(settings: settings, onOpenFirewallSettings: { showingFirewallTest = false; AppDelegate.current?.showFirewallRules() }, onClose: { showingFirewallTest = false }) }
     }
     private func openFirewallTestIfRequested() {
@@ -59,6 +61,17 @@ struct ActivityDashboardView: View {
             Spacer()
             Button("Test firewall…") { showingFirewallTest = true }.buttonStyle(.cloakProminent).arrivalPulse(.activityTimeline, cornerRadius: 7)
                 .tip("Run an interactive local test of secret blocking and PII masking with zero network traffic.")
+            CloakShareTriggerButton(title: "Share Shield", symbol: "shield.checkmark") {
+                shareArtifact = .shieldSummary(
+                    totalRequests: summary.totalRequests,
+                    localRequests: summary.localRequests,
+                    cloudRequests: summary.cloudRequests,
+                    entitiesMasked: summary.totalEntitiesMasked,
+                    secretsBlocked: summary.totalSecretsBlocked,
+                    placeholdersRestored: summary.totalPlaceholdersRestored,
+                    connectedAppCount: summary.appSummaries.count
+                )
+            }
             Button("Permissions", action: openPermissions)
         }
     }

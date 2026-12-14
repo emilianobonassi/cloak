@@ -72,6 +72,7 @@ struct RegentsWorkspaceView: View {
     @State private var activeRequestID: String?
     @State private var problem: String?
     @State private var catalogFilter = ""
+    @State private var shareArtifact: CloakShareArtifact?
     @FocusState private var focused: String?
     private var slug: String { session.slug }
     private var chosen: RegentsItem? { session.detail[slug]?.item }
@@ -125,6 +126,11 @@ struct RegentsWorkspaceView: View {
             }
         }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.json]) { if case .success(let url) = $0 { inspect(url) } }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact, allowRemoteVideo: online && !settings.tokenTor) {
+                shareArtifact = nil
+            }
+        }
     }
 
     private var sidebar: some View {
@@ -340,6 +346,25 @@ struct RegentsWorkspaceView: View {
                 Text(item.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 TMFlowLayout(spacing: 8) {
                     if slug != "siwa", !item.op.isEmpty { action(item.op == "pulse" ? "Load fleet activity" : "Load details", item.op, item.input, detail: true) }
+                    if ["autolaunch", "protocol", "techtree", "patchbay", "keyfleet"].contains(slug) {
+                        CloakShareTriggerButton(title: slug == "autolaunch" ? "Share Film" : "Share Card") {
+                            if slug == "autolaunch" {
+                                shareArtifact = .autolaunch(
+                                    title: item.title,
+                                    detail: item.detail,
+                                    publicURLString: item.url
+                                )
+                            } else {
+                                shareArtifact = .regentsHighlight(
+                                    slug: slug,
+                                    title: item.title,
+                                    detail: item.detail,
+                                    kind: item.kind,
+                                    publicURLString: item.url
+                                )
+                            }
+                        }
+                    }
                     web(item.url, "Open item")
                 }
             }

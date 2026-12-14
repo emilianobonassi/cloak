@@ -1336,6 +1336,7 @@ struct ModelSharingSection: View {
     @State private var crossSeedIngestingV2 = Set<String>()
     @State private var crossSeedError: String?
     @State private var confirmExternalURL: URL?
+    @State private var shareArtifact: CloakShareArtifact?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private let pinnedBreakUIMode: Bool
     @State private var breakUIMode: BreakUIFixtureMode
@@ -1716,6 +1717,19 @@ struct ModelSharingSection: View {
                     if let live = st.liveTransfers, live.contains(where: { Self.stoppablePhases.contains($0.phase) }) {
                         Button(stoppingAll ? "Stopping…" : "Stop All") { stopTransfer(id: nil) }
                             .controlSize(.mini).fixedSize().tint(.red).disabled(stoppingAll)
+                    }
+                    let installs = Array((st.coordinator.installs ?? [:]).values)
+                    let activeSeeds = (st.liveTransfers ?? []).filter { $0.kind == "seed" && Self.livePhases.contains($0.phase) }.count
+                    if activeSeeds > 0 || !installs.isEmpty {
+                        CloakShareTriggerButton(title: "Share Swarm", controlSize: .mini) {
+                            let bytes = installs.reduce(UInt64(0)) { $0 &+ $1.totalBytes }
+                            shareArtifact = .swarmImpact(
+                                seedingCount: activeSeeds,
+                                verifiedCount: installs.count,
+                                totalBytesLabel: fmtBytes(bytes),
+                                engineLabel: "\(st.capabilities.engineName) \(st.capabilities.engineVersion)"
+                            )
+                        }
                     }
                 }
                 if let warn = st.fsProbe?.warning, !warn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2651,6 +2665,7 @@ struct ModelSharingSection: View {
                 )
             }
         }
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
     }
 
     private func invokeShareFFI<P: Encodable & Sendable, R: Decodable & Sendable>(

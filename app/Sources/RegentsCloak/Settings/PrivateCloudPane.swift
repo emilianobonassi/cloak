@@ -28,6 +28,7 @@ struct PrivateCloudPane: View {
     @State private var primeTeamDraft = ""
     @State private var engyRegionsDraft = ""
     @State private var routingWarning: String?
+    @State private var shareArtifact: CloakShareArtifact?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var allowedProviders: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) } }
@@ -80,6 +81,13 @@ struct PrivateCloudPane: View {
                             let modes = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running).modes(for: activeProvider)
                             if !modes.isEmpty { Section { ProviderPrivacyModesView(modes: modes) } }
                         }
+                        if activeProvider != .wallets {
+                            let tax = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running)
+                            let tier = tax.displayMode(for: activeProvider, selected: [])?.label ?? activeProvider.title
+                            CloudProviderLifetimeShareSection(provider: activeProvider, privacyTier: tier) {
+                                shareArtifact = $0
+                            }
+                        }
                     }
                     .onChange(of: payer.review) { _, review in guard activeProvider == .zkapi, review != nil else { return }; DispatchQueue.main.async { withAnimation(reduceMotion ? nil : Motion.settle) { proxy.scrollTo("v-review-actions", anchor: .bottom) } } }
                     .onChange(of: payer.stop) { _, stop in guard activeProvider == .zkapi, stop != nil else { return }; DispatchQueue.main.async { withAnimation(reduceMotion ? nil : Motion.settle) { proxy.scrollTo("v-stop-banner", anchor: .center) } } }
@@ -100,6 +108,7 @@ struct PrivateCloudPane: View {
             Button("Remove Traces", role: .destructive) { traces.setEnabled(false, deleteFiles: true) }; Button("Cancel", role: .cancel) {}
         } message: { Text("The copies in Cloak's Traces folder are deleted. Traces already sent stay with Trace Commons until you withdraw them there.") }
         .cloakExternalBrowserSheet($pendingExternalURL)
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
     }
 
     @ViewBuilder private func tokenRail<Content: View>(_ spec: IntegrationCardSpec, ready: Bool, requiresWalletTerms: Bool = true, @ViewBuilder content: () -> Content) -> some View {

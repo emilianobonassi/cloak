@@ -13,6 +13,7 @@ struct ShieldedPrivacyAuditSheet: View {
     @State private var whirResult: LeanPcsWhirResponse?
     @State private var whirRunning = false
     @State private var whirError: String?
+    @State private var shareArtifact: CloakShareArtifact?
     private let previewOnly: Bool
     init(wallet: ShieldedWallet, previewReport: PrivacyAuditReport? = nil) {
         self.wallet = wallet
@@ -115,6 +116,9 @@ struct ShieldedPrivacyAuditSheet: View {
                                         detail: "evidence \(levelLabel)\(revTag) · commit \(fmtMs(w.commitTimeUs))ms · open \(fmtMs(w.openTimeUs))ms · verify \(fmtMs(w.verifyTimeUs))ms · wire \(w.claimWireBytes.formatted()) B · RSS \(rssMb) MB",
                                         passed: w.verifiedByUpstreamWhir && !w.isZeroKnowledge && levelLabel == "pcs_opening_verified"
                                     )
+                                    CloakShareTriggerButton(title: "Share PQAI Card") {
+                                        shareWhir(w, levelLabel: levelLabel)
+                                    }
                                 }
                             } else {
                                 Text("Experimental leanPCS WHIR is disabled in this engine build (compile cloak-wallet with --features lean-pcs-experimental to run synthetic benchmarks).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -144,6 +148,9 @@ struct ShieldedPrivacyAuditSheet: View {
                 HStack(spacing: 8) { rerunBtn; doneBtn }
             }
         }.modalEditingGuard(isRunning || isWhirBusy).task { await runAudit() }.applyBreakUILayoutDirection()
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
+        #endif
     }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private var whirVariablesPicker: some View {
@@ -156,6 +163,19 @@ struct ShieldedPrivacyAuditSheet: View {
             .controlSize(.small).buttonStyle(.cloakProminent).disabled(whirRunning).fixedSize()
     }
     private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+    private func shareWhir(_ w: LeanPcsWhirResponse, levelLabel: String) {
+        shareArtifact = .pqaiWhirLab(
+            numVariables: w.numVariables,
+            committedWords: UInt64(max(0, w.committedWords)),
+            commitMs: Double(w.commitTimeUs) / 1000.0,
+            openMs: Double(w.openTimeUs) / 1000.0,
+            verifyMs: Double(w.verifyTimeUs) / 1000.0,
+            wireBytes: UInt64(max(0, w.claimWireBytes)),
+            peakRssMB: Double(w.peakRssBytes) / 1_048_576.0,
+            evidenceLevel: levelLabel,
+            backendRevision: w.backendRevision
+        )
+    }
     #endif
     private func rpcDetail(_ r: PrivacyAuditReport) -> String {
         if r.rpcQuorumCount == 0 { return "No RPCs configured" }

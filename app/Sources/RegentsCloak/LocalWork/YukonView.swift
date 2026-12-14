@@ -15,6 +15,7 @@ struct YukonView: View {
     @State private var expandedDescriptions: Set<UUID> = []
     @State private var tools: YukonToolStatus?
     @State private var toolCheckToken = 0
+    @State private var shareArtifact: CloakShareArtifact?
 
     private static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi"]
     private static let teeRoutes: Set<Door.MacRoute> = [.phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified]
@@ -81,6 +82,9 @@ struct YukonView: View {
         }
         .onChange(of: policy, initial: true) { _, new in store.connect(new) }
         .onDisappear { store.disconnect() }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
+        }
     }
 
     private var header: some View {
@@ -215,6 +219,21 @@ struct YukonView: View {
         TMFlowLayout(spacing: 8) {
             Button("Leaderboard and results") { store.page = .submissions }
             Button("Open research lab") { store.page = .runs }
+            if let history = store.trackState.history, !history.leaderboard.frontier.isEmpty {
+                CloakShareTriggerButton(title: "Share Frontier") {
+                    let pts = history.leaderboard.frontier.filter { $0.scoreValue.isFinite }
+                    let best = pts.last(where: \.isRecord)?.scoreText ?? pts.last?.scoreText ?? "Live"
+                    let url = track.page.flatMap { URL(string: "https://www.yukon.org/\($0)") } ?? URL(string: "https://www.yukon.org")!
+                    shareArtifact = .yukonClimb(
+                        trackTitle: track.displayTitle,
+                        hostLabel: track.host.rawValue,
+                        measureLabel: track.measure,
+                        scores: pts.map(\.scoreValue),
+                        bestScoreLabel: best,
+                        publicURL: url
+                    )
+                }
+            }
             if online, let page = track.page, let url = URL(string: "https://www.yukon.org/\(page)") {
                 externalLink("Challenge", url: url)
             }

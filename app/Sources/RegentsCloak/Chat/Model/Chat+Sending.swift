@@ -267,6 +267,16 @@ extension Chat {
         usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil
     ) {
         if let usage { applyUsageReceipt(usage, for: turn) }
+        if let conv = conversations.first(where: { $0.id == id }), !conv.isLlama {
+            let inferred = conv.isNear ? "near" : (conv.isSurplus ? "surplus" : (conv.isVenice ? "venice" : (conv.isToken ? (conv.tokenProvider ?? "boundless") : "zkapi")))
+            let pid = CloudProviderTokenLedger.canonicalProviderID(usage?.railLabel ?? inferred)
+            CloudProviderTokenLedger.shared.record(
+                providerID: pid,
+                inputTokens: tokens?.input ?? usage?.promptTokens,
+                outputTokens: tokens?.output ?? usage?.completionTokens,
+                cachedTokens: usage?.cachedInputTokens
+            )
+        }
         let restored = restoreAnswer(rawText, turn: turn, using: restoreMap)
         finish(turn, in: id, .success(restored), tokens: tokens, nearSignature: nearSignature, cloudUsage: usage, surplusReceipt: surplusReceipt)
     }

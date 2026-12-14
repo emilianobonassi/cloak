@@ -17,6 +17,7 @@ struct WalletsPane: View {
     @State private var compatKeys: [SettingsView.CloudProviderTab: Bool] = [:]
     @State private var selectedTypes: Set<SettingsView.CloudPrivacyTag> = []
     @State private var providerQuery = ""
+    @State private var shareArtifact: CloakShareArtifact?
     var previewHoveredProvider: SettingsView.CloudProviderTab? = nil; var previewSelectedTypes: Set<SettingsView.CloudPrivacyTag>? = nil; var previewBypassTerms = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
     private enum OverviewStatus { case amount(String), state(String, Tone) }
@@ -147,6 +148,7 @@ struct WalletsPane: View {
             }
         }
         .cloakExternalBrowserSheet($confirmExternalURL)
+        .sheet(item: $shareArtifact) { CloakShareSheet(artifact: $0) { shareArtifact = nil } }
         .onChange(of: settings.walletTermsAccepted) { _, accepted in if accepted, case .terms = activeSheet { activeSheet = nil } }
         .task(id: "\(settings.walletTermsAccepted)-\(settings.effectiveSecurityProfile.rawValue)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
         .onReturn { Task { await refreshOnActive(running: running, tokenReady: tokenReady) } }
@@ -360,6 +362,12 @@ struct WalletsPane: View {
             isPinned: settings.isSphereAppPinned(pinKey),
             onTogglePin: { settings.toggleSphereAppPin(pinKey) },
             onConfigure: { openCloudProvider(provider) },
+            onShare: {
+                shareArtifact = CloakShareCloudProviderBuilder.artifact(
+                    for: provider,
+                    privacyTier: mode?.label ?? rail
+                )
+            },
             onOpenWebsite: { if let url = provider.websiteURL { confirmExternalURL = url } })
     }
 
@@ -383,7 +391,7 @@ private struct CloudProviderGalleryCard: View {
     let statusAmount: String?; let statusPill: (String, Tone)?
     let activeFilter: Set<SettingsView.CloudPrivacyTag>; let previewHovered: Bool
     let isPinned: Bool; let onTogglePin: () -> Void
-    let onConfigure: () -> Void; let onOpenWebsite: () -> Void
+    let onConfigure: () -> Void; let onShare: () -> Void; let onOpenWebsite: () -> Void
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme; @FocusState private var isFocused: Bool
 
@@ -414,6 +422,12 @@ private struct CloudProviderGalleryCard: View {
                 if let statusAmount { Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
                 else if let statusPill { StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false) }
                 PinToggleButton(pinned: isPinned, title: provider.title, action: onTogglePin)
+                Button(action: onShare) {
+                    Image(systemName: "film").font(.caption2.weight(.semibold)).foregroundStyle(active ? Color.primary : Color.secondary)
+                        .frame(width: 22, height: 22).background(Color.primary.opacity(active ? 0.11 : 0.055), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }.buttonStyle(.plain)
+                    .tip("Share \(provider.title) lifetime token film · \(CloudProviderTokenLedger.localOnlyTooltip)")
+                    .accessibilityLabel("Share \(provider.title) lifetime token film")
                 if provider.websiteURL != nil {
                     Button(action: onOpenWebsite) {
                         Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)).foregroundStyle(active ? Color.primary : Color.secondary)

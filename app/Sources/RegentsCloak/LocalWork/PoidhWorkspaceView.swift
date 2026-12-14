@@ -48,6 +48,7 @@ struct PoidhBrowser: View {
     @State private var compactCompareIndex = 0
     @State private var noteLimits: [PoidhID: Int] = [:]
     @State private var expandedBodies: Set<String> = []
+    @State private var shareArtifact: CloakShareArtifact?
     private var busy: Bool { store.request != nil }
     private var validWithdrawalAddress: Bool { withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /0x[0-9A-Fa-f]{40}/) != nil }
     private func validDate(_ d: Date) -> Date? { d.timeIntervalSince1970 >= 1_577_836_800 ? d : nil }
@@ -93,6 +94,9 @@ struct PoidhBrowser: View {
             }
         }
         .buttonStyle(.cloakPush)
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
+        }
         .onChange(of: store.query) { _, _ in visibleLimit = 50 }
         .onChange(of: store.network) { _, _ in visibleLimit = 50 }
         .onChange(of: store.focus) { _, _ in compactCompareIndex = 0 }
@@ -344,6 +348,18 @@ struct PoidhBrowser: View {
                     Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") { Task { await store.verifyOnChain(bounty, policy: policy) } }
                         .controlSize(.small).disabled(busy || store.verifyingIDs.contains(bounty.id)).fixedSize()
                         .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
+                }
+                CloakShareTriggerButton(title: "Share Bounty") {
+                    shareArtifact = .bounty(
+                        platform: "POIDH",
+                        title: bounty.displayTitle,
+                        rewardLabel: bounty.compactReward,
+                        networkLabel: bounty.id.network.name,
+                        statusLabel: bounty.stage.rawValue,
+                        referenceCode: bounty.id.label,
+                        publicURL: bounty.id.url,
+                        isProofOfWork: bounty.stage == .completed || bounty.stage == .accepted
+                    )
                 }
             }
             Divider()

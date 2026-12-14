@@ -1,4 +1,5 @@
 import CloakAntseed
+import CloakChat
 import SwiftUI
 
 /// Selling inference: list a local model on Antseed, free or paid, and run Antseed's seller.
@@ -10,6 +11,7 @@ struct AntseedServeSection: View {
     @State private var check: Task<Void, Never>?
     @State private var checkFailure: AntseedFailure?
     @State private var publicAddress = ""
+    @State private var shareArtifact: CloakShareArtifact?
 
     private static let plugin = URL(string: "https://www.npmjs.com/package/@antseed/provider-local-llm")!
     private static let sellerPage = URL(string: "http://127.0.0.1:3120")!
@@ -124,7 +126,7 @@ struct AntseedServeSection: View {
     }
 
     private var serving: some View {
-        Section("Serving") {
+        Section {
             AntseedProcessRow(mode: mode, role: .seller, canStart: !nothingListed && !saving) {
                 mode.startSeller(paymentsOff: !paid)
             }
@@ -159,6 +161,29 @@ struct AntseedServeSection: View {
                 LabeledContent("Dashboard") { Link(destination: Self.sellerPage) { Text(verbatim: Self.sellerPage.absoluteString).monospaced() }.environment(\.layoutDirection, .leftToRight) }
             }
             AntseedLog(lines: mode.log[.seller] ?? [])
+        } header: {
+            HStack {
+                Text("Serving")
+                Spacer()
+                if let status = mode.sellerStatus, mode.seller == .on || mode.seller == .outside {
+                    CloakShareTriggerButton(title: "Share Idle Film") {
+                        let modelLabel = listed.keys.sorted().first ?? "Antseed Local Seller"
+                        let usd = status.earningsToday.flatMap(Double.init).flatMap { $0 > 0 ? AntseedFormat.usd($0) : nil }
+                        shareArtifact = .idleEarnings(
+                            network: "Antseed",
+                            modelName: modelLabel,
+                            tokensServed: status.tokensToday ?? 0,
+                            requestsServed: status.activeChannels ?? 0,
+                            uptimeLabel: "\(status.peerCount ?? 0) peers",
+                            throughputTPS: nil,
+                            earnedUSDFormatted: usd
+                        )
+                    }
+                }
+            }
+        }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
         }
     }
 

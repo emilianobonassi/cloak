@@ -657,6 +657,7 @@ struct TaskmarketView: View {
     var onExternalURL: (URL) -> Void = { _ in }
     @State private var showAdvanced = false; @State private var showFullApprovalDesc = false; @State private var overlapConfirmedOpID: String?
     @State private var inspectorExternalURL: URL?
+    @State private var shareArtifact: CloakShareArtifact?
     @State private var pageLimits: [String: Int] = [:]
     @ScaledMetric(relativeTo: .body) private var fieldScale: CGFloat = 100
     private func limitBinding(_ key: String, default def: Int = 50) -> Binding<Int> {
@@ -744,6 +745,9 @@ struct TaskmarketView: View {
                 case .legalConsent: legalConsentSheet; case .tour: TaskmarketTourSheet(store: store, onExternalURL: onExternalURL); case .sendToPrivate: SendToPrivateWalletSheet(initialSourceKind: .taskmarket); case .recoveryCode(let info): recoveryCodeSheet(info); case .withdraw: withdrawSheet
                 }
             }.applyBreakUILayoutDirection()
+        }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
         }
     }
     // MARK: - Always-Visible Compact Readiness Header & Sub-Tab Picker
@@ -1415,6 +1419,22 @@ struct TaskmarketView: View {
                 if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl) {
                     Button { onExternalURL(url) } label: { HStack(spacing: 4) { Text("Open Website"); Image(systemName: "arrow.up.right").font(.caption2) } }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize().help(url.absoluteString)
+                }
+                CloakShareTriggerButton(title: "Share Bounty") {
+                    let reward = t.netRewardUnknown == true ? "Auction (TBD)" : TaskmarketHelpers.formatMicro(t.netRewardMicroUsd)
+                    let netName = t.network?.name ?? (TaskmarketNetwork(rawValue: store.activeChainID)?.name ?? "Base")
+                    let status = (t.status ?? "open").capitalized
+                    let publicURL = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl) ?? URL(string: "https://regents.sh/cloak")!
+                    shareArtifact = .bounty(
+                        platform: "Taskmarket",
+                        title: t.displayTitle,
+                        rewardLabel: reward,
+                        networkLabel: netName,
+                        statusLabel: status,
+                        referenceCode: t.referenceCode ?? t.id,
+                        publicURL: publicURL,
+                        isProofOfWork: status.lowercased() == "completed" || status.lowercased() == "settled"
+                    )
                 }
             }
             .disabled(store.isBusy)

@@ -1177,6 +1177,14 @@ public final class Door {
             }
             let parsedUsage = Self.parseTokenUsage(from: completionData)
             if let u = parsedUsage {
+                if ready.way.route != .local {
+                    CloudProviderTokenLedger.shared.record(
+                        providerID: ready.way.route.providerName,
+                        inputTokens: u.prompt,
+                        outputTokens: u.completion,
+                        cachedTokens: u.cached
+                    )
+                }
                 note(ready.listed) { e in
                     e.promptTokens = u.prompt; e.completionTokens = u.completion
                     e.cachedPromptTokens = u.cached; e.cacheWriteTokens = u.cacheWrite; e.cacheHitPercent = u.hitPct

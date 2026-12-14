@@ -1,4 +1,5 @@
 #if DARKBLOOM
+import CloakChat
 import CloakDarkbloom
 import SwiftUI
 
@@ -6,13 +7,14 @@ import SwiftUI
 struct DarkbloomMonitorSection: View {
     let mode: DarkbloomMode
     var idleMaxRAMGB: Int = 0
+    @State private var shareArtifact: CloakShareArtifact?
 
     var body: some View {
         if let snapshot = mode.snapshot {
             let routableCount = snapshot.models.filter { $0.registration == "routable" }.count
             let memoryUsed = snapshot.models.filter(\.loaded).compactMap(\.memoryGb).filter { $0.isFinite && $0 >= 0 }.reduce(0, +)
             let live = snapshot.liveMetrics
-            Section("Live Monitor") {
+            Section {
                 LabeledContent("Health") {
                     if snapshot.state == "running" {
                         if mode.setup.job?.mode == .onlyMe { StatusPill("Healthy", .ready) }
@@ -66,6 +68,32 @@ struct DarkbloomMonitorSection: View {
                         LabeledContent("Last Update") { Text(verbatim: Self.ageText(age, beat: beat)).monospacedDigit().foregroundStyle(age > 15 ? .orange : .secondary) }
                     }
                 }
+            } header: {
+                HStack {
+                    Text("Live Monitor")
+                    Spacer()
+                    CloakShareTriggerButton(title: "Share Idle Film") {
+                        let loadedModel = snapshot.models.first(where: \.loaded)?.resolvedDisplayName ?? "Darkbloom MLX Node"
+                        let servedReq = live?.resolvedRequests ?? snapshot.activity?.resolvedRequests ?? 0
+                        let servedTok = snapshot.activity?.resolvedTokens ?? 0
+                        let uptimeText = live?.uptimeSeconds.map {
+                            Duration.seconds($0).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated))
+                        } ?? "Active"
+                        let usd = (snapshot.activity?.earningsMicroUsd).flatMap { $0 > 0 ? DarkbloomCloudEarnings.formatMicroUSD($0) : nil }
+                        shareArtifact = .idleEarnings(
+                            network: "Darkbloom",
+                            modelName: loadedModel,
+                            tokensServed: Int(servedTok),
+                            requestsServed: Int(servedReq),
+                            uptimeLabel: uptimeText,
+                            throughputTPS: live?.resolvedTPS,
+                            earnedUSDFormatted: usd
+                        )
+                    }
+                }
+            }
+            .sheet(item: $shareArtifact) { artifact in
+                CloakShareSheet(artifact: artifact) { shareArtifact = nil }
             }
         }
     }

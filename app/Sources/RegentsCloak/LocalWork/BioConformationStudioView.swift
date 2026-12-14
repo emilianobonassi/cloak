@@ -137,6 +137,7 @@ struct BioConformationStudioView: View {
     @State private var isDropTargeted = false
     @State private var loadError: String?
     @State private var pdbLoadGeneration: UInt64 = 0
+    @State private var shareArtifact: CloakShareArtifact?
 
     private var canScrub: Bool { loadedPDB?.isTrajectory ?? true }
     private var totalFrames: Int { loadedPDB?.frameCount ?? preset.frameCount }
@@ -204,6 +205,14 @@ struct BioConformationStudioView: View {
                     .onChange(of: preset) { _, _ in pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
                     Button { pickLocalPDB() } label: { Label("Load Local .pdb…", systemImage: "cube") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                    CloakShareTriggerButton(title: "Share 3D Film") {
+                        shareArtifact = .bioProtein(
+                            preset: preset,
+                            loadedPDB: loadedPDB,
+                            rmsdSeries: rmsdSeries,
+                            isLocalOnly: isLocalOnly
+                        )
+                    }
                     if loadedPDB != nil {
                         Button("Reset Preset") { pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
@@ -240,6 +249,9 @@ struct BioConformationStudioView: View {
             }
         }
         .onDisappear { isPlaying = false }
+        .sheet(item: $shareArtifact) { artifact in
+            CloakShareSheet(artifact: artifact) { shareArtifact = nil }
+        }
     }
 
     private var viewport3D: some View {
