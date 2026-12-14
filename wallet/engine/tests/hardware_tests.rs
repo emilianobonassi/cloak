@@ -1,3 +1,9 @@
+use alloy::{
+    primitives::{Address, U256},
+    transports::http::reqwest::Url,
+};
+use cloak_wallet::broadcast::{OracleFeeds, check_broadcaster_fee_sanity};
+use cloak_wallet::chain::QuorumRpc;
 use cloak_wallet::hardware::{HARDWARE_CUSTODY_DISCLOSURE, validate_device_policy};
 use cloak_wallet::keys::{from_phrase, from_viewing_key};
 
@@ -26,4 +32,28 @@ fn viewing_key_export_round_trips_as_view_only_wallet() {
         keys.railgun.address().to_string()
     );
     assert!(reimported.public.is_none());
+}
+
+#[tokio::test]
+async fn broadcaster_usdc_fee_sanity_fails_closed_when_usdc_oracle_missing() {
+    let sepolia_feeds = OracleFeeds::for_chain(11_155_111, None, None);
+    assert!(sepolia_feeds.eth_usd.is_some());
+    assert!(sepolia_feeds.usdc_usd.is_none());
+
+    let rpc = QuorumRpc::new(&[Url::parse("http://127.0.0.1:1").unwrap()]).unwrap();
+    let weth = Address::repeat_byte(0x11);
+    let usdc = Address::repeat_byte(0x22);
+    let err = check_broadcaster_fee_sanity(
+        &rpc,
+        sepolia_feeds,
+        usdc,
+        weth,
+        usdc,
+        U256::from(100_000_000_000_000u64),
+        1_000_000,
+        5_000_000,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.place, "chainlink usdc missing");
 }

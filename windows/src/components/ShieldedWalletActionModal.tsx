@@ -28,7 +28,7 @@ export function useKnownPersonas(active: boolean) {
 /** Shared 3-step form -> review -> confirmed modal shell for Shielded & Privacy Pools txs. */
 export function ShieldedTxStepModal({ open, title, subtitle, busy, onClose, step, form, review, done }: {
   open: boolean; title: string; subtitle: string; busy: boolean; onClose: () => void; step: "form" | "review" | "done";
-  form: { slot: ReactNode; footerLeft?: ReactNode; error?: string | null; submitLabel: string; busyLabel: string; busy: boolean; onSubmit: (e: React.FormEvent) => void };
+  form: { slot: ReactNode; footerLeft?: ReactNode; error?: string | null; submitLabel: string; busyLabel: string; disabled?: boolean; busy: boolean; onSubmit: (e: React.FormEvent) => void };
   review: { rows: ReviewRow[]; extra?: ReactNode; error?: string | null; status?: string | null; confirmLabel: string; busyLabel: string; icon?: ReactNode; disabled?: boolean; busy: boolean; onBack: () => void; onConfirm: () => void };
   done: { title: string; tone?: "ok" | "warn" | "err"; body: ReactNode; hashes: string[]; hashLabel?: string; onCopyHash: (h: string) => void };
 }) {
@@ -66,7 +66,7 @@ export function ShieldedTxStepModal({ open, title, subtitle, busy, onClose, step
           <TechnicalErrorBanner error={form.error ?? null} />
           <div className="flex items-center justify-between gap-3 pt-1">
             <div>{form.footerLeft}</div>
-            <div className="flex items-center gap-2"><button type="button" className="cloak-btn-secondary" disabled={form.busy} onClick={onClose}>Cancel</button><button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={form.busy}>{form.busy && <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />}<span>{form.busy ? form.busyLabel : form.submitLabel}</span></button></div>
+            <div className="flex items-center gap-2"><button type="button" className="cloak-btn-secondary" disabled={form.busy} onClick={onClose}>Cancel</button><button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={form.busy || form.disabled}>{form.busy && <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />}<span>{form.busy ? form.busyLabel : form.submitLabel}</span></button></div>
           </div>
         </form>
       )}
@@ -112,6 +112,7 @@ export function ShieldedWalletActionModal({
   const hints = useMemo(() => !selectedToken ? [] : evaluatePrivacyHints({ kind, symbol: selectedToken.symbol, decimals: selectedToken.decimals, amountUnits: parsedAmount?.ok ? parsedAmount.units ?? null : null, transportMode, buckets, recentActivity, notes, recipientAddress: kind === "withdraw" ? recipient : null, ownDepositAddress: opened.publicAddress, knownPersonas, availableBalanceUnits: kind === "withdraw" ? selectedToken.balanceUnits : null, usesRelayer: broadcastMode !== "self_eoa" }), [selectedToken, kind, parsedAmount, transportMode, buckets, recentActivity, notes, recipient, opened.publicAddress, knownPersonas, broadcastMode]);
   const needsRiskAck = hints.some((h) => h.requiresAck);
   const onlineAllowed = transportMode === "tor" || transportMode === "directDegraded", copy = ACTION_COPY[kind], ActionIcon = copy.Icon;
+  const isMainnetRailgunLocked = network === "ethereum" || network === "arbitrum" || network === "polygon";
 
   const quoteAct = useAsyncAction(async (action: ShieldedAction, token: TokenChoice, broadcast?: import("../types/shieldedWallet").ShieldedBroadcastOptionsDto) => { setReview({ handle: await shieldedWalletIpc.quote(action, broadcast), token }); }, (message) => setFieldError({ field: "general", message }));
   const sendAct = useAsyncAction(async () => {
@@ -124,7 +125,7 @@ export function ShieldedWalletActionModal({
 
   const handleRequestQuote = (e: React.FormEvent) => {
     e.preventDefault();
-    if (quoteAct.busy || sendAct.busy || allocFresh || review || hashes.length) return;
+    if (isMainnetRailgunLocked || quoteAct.busy || sendAct.busy || allocFresh || review || hashes.length) return;
     setFieldError(null);
     if (!onlineAllowed) return setFieldError({ field: "general", message: transportMode === "torRequiredUnavailable" ? "Start Tor in Cloud AI before quoting or broadcasting." : "Allowed connections is set to Local only. Switch to zkAPI only (with Tor) or Cloud allowed to continue." });
     if (!selectedToken) return setFieldError({ field: "general", message: "Sync the wallet first to load available token balances." });
@@ -171,13 +172,18 @@ export function ShieldedWalletActionModal({
       review={{
         rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <button type="button" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" onClick={() => destAddr && copySecret(destAddr, "Destination address copied (auto-clears in 30s)", false)}>Copy</button> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
         extra: <><p className="text-[12px] leading-relaxed text-sec">{copy.visibility}</p><PrivacyHintsList hints={hints} title="Privacy hints (non-blocking)" /></>,
-        error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed, busy: sendAct.busy,
+        error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: isMainnetRailgunLocked ? "Mainnet Locked (Audit Pending)" : copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed || isMainnetRailgunLocked, busy: sendAct.busy,
         onBack: () => { setReview(null); setFieldError(null); }, onConfirm: () => void sendAct.run(),
       }}
       form={{
-        error: fieldError?.field === "general" ? fieldError.message : null, submitLabel: "Review quote", busyLabel: "Quoting…", busy: quoteAct.busy, onSubmit: handleRequestQuote,
+        error: fieldError?.field === "general" ? fieldError.message : null, submitLabel: isMainnetRailgunLocked ? "Mainnet Locked (Audit Pending)" : "Review quote", busyLabel: "Quoting…", disabled: isMainnetRailgunLocked, busy: quoteAct.busy, onSubmit: handleRequestQuote,
         footerLeft: <StatusPill tone={transportMode === "tor" ? "green" : transportMode === "directDegraded" ? "amber" : "neutral"}>{transportMode === "tor" ? "Tor SOCKS5" : transportMode === "directDegraded" ? "Direct · Degraded" : "Offline"}</StatusPill>,
         slot: <>
+          {isMainnetRailgunLocked && (
+            <AlertBanner tone="warn" title="Mainnet RAILGUN execution is locked pending audit">
+              Mainnet RAILGUN shielding, private sends, and unshields are compile-time locked until independent cryptographic and protocol audit completes. Use <strong>Test Chain</strong> or <strong>Sepolia</strong> for RAILGUN testing, or <strong>Privacy Pools v2</strong> for relayed ETH withdrawals.
+            </AlertBanner>
+          )}
           <FormRow label="Token" htmlFor={`${id}-token`}>
             {!tokens.length ? <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"><p className="text-[12.5px] text-sec">Sync first to load available balances on this network.</p>{onSyncNow && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 shrink-0" disabled={syncing || !onlineAllowed} onClick={onSyncNow}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} /><span>{syncing ? "Syncing…" : "Sync now"}</span></button>}</SubtlePanel>
               : <select id={`${id}-token`} value={selectedToken?.id ?? ""} onChange={(e) => setTokenId(e.target.value)} className="cloak-input w-full">{tokens.map((t) => <option key={t.id} value={t.id}>{t.symbol} — Available {formatShieldedUnits(t.balanceUnits, t.decimals, t.symbol)}</option>)}</select>}

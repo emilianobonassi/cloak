@@ -38,7 +38,7 @@ const COMMON_ALLOWED_SERVICES: &[&str] = &[
 ];
 const TERMS_OPS: &[&str] = &[
     "newPhrase", "create", "import", "open", "unlock", "sync", "quote", "send", "faucet",
-    "privateSwapQuote", "privateSwapExecute", "fundAiQuote", "fundAiExecute",
+    "exportViewingKey", "privateSwapQuote", "privateSwapExecute", "fundAiQuote", "fundAiExecute",
     "hardwareDerive", "sweepEphemeral", "prewarmArtifacts",
     "privacyPoolsPrewarm", "privacyPoolsSync", "privacyPoolsPrepare", "privacyPoolsExecute", "privacyPoolsReconcile",
 ];
@@ -602,6 +602,12 @@ impl ShieldedEngineClient {
     }
 
     pub fn phrase(&mut self) -> Result<Zeroizing<String>, AppError> { self.call_op("phrase", &json!({}), None)?.get("phrase").and_then(Value::as_str).map(|s| Zeroizing::new(s.into())).ok_or_else(|| AppError::Runtime(BAD_WALLET_REPLY.into())) }
+    pub fn export_viewing_key(&mut self) -> Result<Zeroizing<String>, AppError> {
+        let reply = self.call_op("exportViewingKey", &json!({}), None)?;
+        reply.get("viewingKey").or_else(|| reply.get("viewing_key")).and_then(Value::as_str)
+            .map(|s| Zeroizing::new(s.into()))
+            .ok_or_else(|| AppError::Runtime(BAD_WALLET_REPLY.into()))
+    }
     pub fn open(&mut self, secret_json_bytes: &[u8], network_json: &Value, state_directory: &Path) -> Result<ShieldedOpenedDto, AppError> {
         let (net_s, dir_s) = (serde_json::to_string(network_json).map_err(|_| AppError::Runtime("Could not serialize network config.".into()))?, serde_json::to_string(&state_directory.to_string_lossy().as_ref()).map_err(|_| AppError::Runtime("Could not serialize state directory.".into()))?);
         let req = Zeroizing::new([br#"{"op":"open","secret":"#.as_slice(), secret_json_bytes, br#","network":"#, net_s.as_bytes(), br#","stateDirectory":"#, dir_s.as_bytes(), b"}"].concat());
@@ -836,7 +842,7 @@ impl ShieldedWalletManager {
         net_cfg.allowed_hosts.extend(extra_hosts.iter().cloned());
         let (mut client, mode) = self.spawn_engine_for_network(rt, Some(&net_cfg), require_online).await?;
         self.record_active_handles(&client);
-        let (mut client, opened_res, folder, suffix) = tokio::task::spawn_blocking(move || { let o = client.open(&secret_bytes, &net_cfg.network_json, &folder); (client, o, folder, net_cfg.state_suffix) }).await.map_err(|e| AppError::Runtime(format!("Wallet open worker failed: {e}")))?;
+        let (mut client, opened_res, folder, suffix) = run_blocking("Wallet open", move || { let o = client.open(&secret_bytes, &net_cfg.network_json, &folder); (client, o, folder, net_cfg.state_suffix) }).await?;
         if self.session_generation() != session_gen || self.lock_reason().is_some() {
             client.stop(); self.terminate_active_handles();
             return Err(AppError::Runtime("Wallet session was interrupted. Try again.".into()));
@@ -851,7 +857,7 @@ impl ShieldedWalletManager {
         let mut guard = self.session.lock().await;
         let session_gen = self.session_generation();
         let Some(mut live) = guard.take() else { return Err(AppError::Runtime("Wallet session is not open.".into())); };
-        let (mut live, res) = tokio::task::spawn_blocking(move || { let out = f(&mut live); (live, out) }).await.map_err(|e| AppError::Runtime(format!("{label} worker failed: {e}")))?;
+        let (mut live, res) = run_blocking(label, move || { let out = f(&mut live); (live, out) }).await?;
         if self.session_generation() == session_gen && self.lock_reason().is_none() && live.client.is_alive() {
             *guard = Some(live);
         } else {
@@ -879,8 +885,12 @@ impl ShieldedWalletManager {
     }
     async fn run_offline_engine<T: Send + 'static>(&self, rt: &CloakRuntime, label: &str, f: impl FnOnce(&mut ShieldedEngineClient) -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
         let (mut client, _) = self.spawn_engine_for_network(rt, None, false).await?;
-        tokio::task::spawn_blocking(move || { let r = f(&mut client); client.stop(); r }).await.map_err(|e| AppError::Runtime(format!("{label} worker failed: {e}")))?
+        run_blocking(label, move || { let r = f(&mut client); client.stop(); r }).await?
     }
+}
+
+async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> T + Send + 'static) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| AppError::Runtime(format!("{label} worker failed: {e}")))
 }
 
 use crate::funds::require_owner;
@@ -1050,10 +1060,18 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "revealPhrase" => {
             require_owner(&app, "Confirm it's you to show your Cloak Private Funds recovery phrase.", "Owner verification was canceled, so the recovery phrase stays hidden.").await?;
-            match w.vault.read_secret().map_err(vault_err)?.ok_or_else(|| AppError::InvalidInput("No wallet is saved on this device.".into()))? {
+            let mgr = Arc::clone(&wallet);
+            let secret = run_blocking("Vault read", move || mgr.vault.read_secret()).await?.map_err(vault_err)?
+                .ok_or_else(|| AppError::InvalidInput("No wallet is saved on this device.".into()))?;
+            match secret {
                 ShieldedSecret::Phrase(ref phrase) => to_val(phrase),
                 ShieldedSecret::ViewingKey(_) => Err(AppError::InvalidInput("This wallet was added with a viewing key, so it has no recovery phrase.".into())),
             }
+        }
+        "exportViewingKey" => {
+            require_owner(&app, "Confirm it's you to export your Cloak Private Funds read-only viewing key.", "Owner verification was canceled, so the viewing key stays hidden.").await?;
+            let vk = w.run_live_op(rt, "Export viewing key", false, |l| l.client.export_viewing_key()).await?;
+            Ok(json!({ "viewingKey": &*vk }))
         }
         "poolStats" => { let (net, proto) = (w.current_network(), p.get("protocol").and_then(Value::as_str).map(str::to_string)); w.live_or_unavail(rt, "Pool stats", empty_pool_stats(net), move |l| l.client.pool_stats_with_protocol(net, proto.as_deref())).await }
         "notesAndUtxos" => w.live_or_unavail(rt, "Notes", json!({ "asOfBlock": null, "notes": [] }), |l| l.client.notes_and_utxos()).await,
@@ -1089,8 +1107,12 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         "privateSwapExecute" | "fundAiExecute" => handle_phase3_execute(w, rt, &app, op == "fundAiExecute", p).await,
         "hardwareDevices" => {
             let idx = p.get("accountIndex").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let active = load_custody_metadata(&w.data_dir);
-            let local_scan = scan_local_hardware_devices(&WindowsUsbHidEnumerator, idx, false, None, active.clone());
+            let data_dir = w.data_dir.clone();
+            let (active, local_scan) = run_blocking("Hardware scan", move || {
+                let active = load_custody_metadata(&data_dir);
+                let scan = scan_local_hardware_devices(&WindowsUsbHidEnumerator, idx, false, None, active.clone());
+                (active, scan)
+            }).await?;
             match w.run_offline_engine(rt, "Hardware device scan", move |c| c.hardware_devices(idx)).await {
                 Ok(Some(mut resp)) => {
                     let mut merged: Vec<_> = resp.devices.into_iter().map(enforce_device_policy).collect();
@@ -1108,7 +1130,10 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         "hardwareDerive" => {
             let req: HardwareDeriveRequestDto = parse_payload(Some(p))?;
             validate_hardware_derive_request(&req).map_err(hw_err)?;
-            if w.vault.exists().map_err(vault_err)? { return Err(AppError::InvalidInput("A Cloak Private Funds wallet is already saved on this device. Forget it first before deriving a hardware-backed wallet.".into())); }
+            let mgr_check = Arc::clone(&wallet);
+            if run_blocking("Vault check", move || mgr_check.vault.exists()).await?.map_err(vault_err)? {
+                return Err(AppError::InvalidInput("A Cloak Private Funds wallet is already saved on this device. Forget it first before deriving a hardware-backed wallet.".into()));
+            }
             let rc = req.clone();
             let reply = w.run_offline_engine(rt, "Hardware derive", move |c| c.hardware_derive_wallet(&rc)).await?.ok_or_else(|| AppError::Runtime("This cloak-wallet build does not expose hardwareDeriveWallet yet. Stage the Phase 4B engine binary first.".into()))?;
             let meta = HardwareCustodyMetadataDto {
@@ -1117,7 +1142,8 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                 derivation_path: reply.derivation_path.clone().unwrap_or_else(|| hardware_derivation_path(req.account_index)), device_address: req.device_address.trim().into(),
                 derived_at_unix: chrono::Utc::now().timestamp(), disclosure_summary: reply.disclosure_summary.clone().unwrap_or_else(|| HW_DISCLOSURE_SUMMARY.into()),
             };
-            wrap_hardware_derived_seed_in_vault(&w.vault, &w.data_dir, Zeroizing::new(reply.phrase.clone()), &meta).map_err(hw_err)?;
+            let (mgr_wrap, phrase_z, meta_wrap) = (Arc::clone(&wallet), Zeroizing::new(reply.phrase.clone()), meta.clone());
+            run_blocking("Vault write", move || wrap_hardware_derived_seed_in_vault(&mgr_wrap.vault, &mgr_wrap.data_dir, phrase_z, &meta_wrap)).await?.map_err(hw_err)?;
             w.stop_session().await; let _ = w.ensure_open_session(rt, false).await;
             to_val(HardwareDeriveResultDto { wallet_id: reply.wallet_id.clone(), private_address: reply.private_address.clone(), public_address: reply.public_address.clone(), custody: meta })
         }
@@ -1263,7 +1289,8 @@ mod tests {
         let vaults = json!({"ok":{"vaults":[{"addressIndex":1,"ephemeralAddress":EPH,"target":"veniceBaseUsdc","destinationChainId":8453,"tokenSymbol":"USDC","fundedAmountDecimal":"25.00","liveUsdcDecimal":"12.40","liveEthDecimal":"0.0005","fundingTxHash":"0xaa11","createdAtUnix":1780000100,"status":"funded"}]}}).to_string();
         let sweep = json!({"ok":{"addressIndex":1,"ephemeralAddress":EPH,"sweptTokenSymbol":"USDC","sweptAmountDecimal":"12.40","destinationPrivateAddress":OWN_0ZK,"txHash":"0xbb22","status":"swept"}}).to_string();
         let audit = json!({"ok":{"chainId":1,"auditedAtUnix":1780000200,"stateFileEncryptedV2":true,"statePermissionsOctal":"0600","opaqueStateFilename":true,"artifactsVerifiedCount":6,"artifactsTotalPinned":6,"tamperedArtifactPaths":[],"rpcQuorumCount":3,"rpcQuorumAgreed":true,"chainlinkLive":true,"ethUsdPrice":"2500.10","usdcUsdPrice":"1.0001","oracleAgeSeconds":42,"poiPosture":"enforced","tlsResumptionDisabled":true,"ephemeralVaultCount":1,"ephemeralReuseCount":0,"mainEoaCollisionCount":0,"consumedQuoteCount":1}}).to_string();
-        let mut p4 = mock(&[&[INV], &[&hw_dev], &[&hw_der], &[&vaults], &[&sweep], &[&audit], &[INV], &[INV]]);
+        let vk_ok = json!({"ok":{"viewingKey":"0zk-view-key-example"}}).to_string();
+        let mut p4 = mock(&[&[INV], &[&hw_dev], &[&hw_der], &[&vaults], &[&sweep], &[&audit], &[INV], &[INV], &[&vk_ok]]);
         let hw = p4.hardware_devices(0).unwrap().expect("hw devices");
         assert!(hw.usb_only && hw.bluetooth_blocked && hw.devices.len() == 1 && hw.devices[0].model == "nano_x");
         let der = p4.hardware_derive_wallet(&HardwareDeriveRequestDto { vendor: "ledger".into(), model: "nano_x".into(), transport: "usb_hid".into(), firmware_version: "2.2.4".into(), app_version: Some("1.12.0".into()), account_index: 0, device_address: EPH.into(), signature_hex: format!("0x{}", "cd".repeat(65)), disclosure_acknowledged: true }).unwrap().expect("derived wallet");
@@ -1276,6 +1303,8 @@ mod tests {
         assert!(rep["stateFileEncryptedV2"] == true && rep["tlsResumptionDisabled"] == true && rep["ephemeralReuseCount"] == 0 && rep["mainEoaCollisionCount"] == 0);
         let un = p4.privacy_audit().unwrap();
         assert!(un["status"] == "unavailable" && un["report"].is_null());
+        assert_eq!(p4.export_viewing_key().unwrap().as_str(), "0zk-view-key-example");
+        assert!(TERMS_OPS.contains(&"exportViewingKey"));
 
         let state = ShieldedWalletManager::new(dir.path().to_path_buf());
         assert!(!state.dev_toggle_available() && state.is_dev_enabled() == (true, "public-beta".into()));
