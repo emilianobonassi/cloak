@@ -10,6 +10,7 @@ on:
   push:
     branches:
       - main
+      - beta
     paths:
       - "formal/lean/**"
       - "formal/check.py"

@@ -2,7 +2,7 @@ name: Linux CI
 
 on:
   push:
-    branches: [main, "linux/**", "feat/linux-*", "refactor/linux-*"]
+    branches: [main, beta, "linux/**", "feat/linux-*", "refactor/linux-*"]
   pull_request:
     paths: ["core/**", "handoff/**", "wallet/**", "windows/**", "guest/near/**", "guest/sender/**", "scripts/linux/**", "reference/**", ".github/workflows/linux-ci.yml"]
   workflow_dispatch:

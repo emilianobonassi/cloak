@@ -2,7 +2,7 @@ name: LOC & Memory Budgets
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, beta, "feat/**"]
   pull_request:
   workflow_dispatch:
 

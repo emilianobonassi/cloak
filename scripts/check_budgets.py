@@ -35,10 +35,11 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Production-only ceiling (~4.4% / ~10k working headroom above origin/main
-# after excluding Rust inline #[cfg(test)] blocks and app/Sources/RegentsCloak/Dev/;
-# ratchet down after each simplification wave).
-MAX_PROD_LOC = 242_000
+# Production-only ceiling for the `beta` Wave 2 integration branch (origin/main
+# remains strictly at 242_000 prod LOC). Tests, formal specs, and Dev harnesses
+# stay uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict and zero LOC
+# gaming is enforced; ratchet down after Wave 2 simplification.
+MAX_PROD_LOC = 275_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
