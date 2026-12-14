@@ -324,6 +324,7 @@ type SecretRuleSpec = (&'static str, &'static str, fn(&str) -> bool, RuleFilter)
 const SECRET_RULE_SPECS: &[SecretRuleSpec] = &[
     ("AWS Access Key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", |s| s.contains("AKIA") || s.contains("ASIA"), RuleFilter::None),
     ("Anthropic API Key", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", |s| s.contains("sk-ant-"), RuleFilter::None),
+    ("Pearl API Key", r"\bsk-prl-infapi-[A-Za-z0-9_-]{12,}\b", |s| s.contains("sk-prl-infapi-"), RuleFilter::None),
     ("OpenAI API Key", r"\bsk-(?:proj-|svcacct-|live-)?[A-Za-z0-9_-]{20,}\b", |s| s.contains("sk-"), RuleFilter::ExcludeAnthropicPrefix),
     ("GitHub Token", r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b", |s| ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"].iter().any(|p| s.contains(p)), RuleFilter::None),
     ("Stripe Live Key", r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b", |s| s.contains("_live_"), RuleFilter::None),
@@ -567,7 +568,7 @@ fn collect_rule_spans(rule: &SecretRule, text: &str, stop_at_first: bool) -> Vec
     match rule.filter {
         RuleFilter::None | RuleFilter::ExcludeAnthropicPrefix => {
             for m in rule.regex.find_iter(text) {
-                if matches!(rule.filter, RuleFilter::ExcludeAnthropicPrefix) && m.as_str().starts_with("sk-ant-") { continue; }
+                if matches!(rule.filter, RuleFilter::ExcludeAnthropicPrefix) && (m.as_str().starts_with("sk-ant-") || m.as_str().starts_with("sk-prl-infapi-")) { continue; }
                 out.push((m.start(), m.end())); if stop_at_first { break; }
             }
         }

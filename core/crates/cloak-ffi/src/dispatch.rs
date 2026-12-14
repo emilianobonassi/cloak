@@ -203,6 +203,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "rag" | "library_archive" | "private_inbox" | "regents_account" | "secrets_broker" => dispatch_workspace_and_account(op, params),
         "local_server" | "failover" | "neural_pii" | "decisions" | "kv_cache" => dispatch_runtime(op, params),
         "providers" | "prime" | "catalog" | "openrouter" => dispatch_providers(op, params),
+        "pearl" => dispatch_pearl(op, params),
         "opengradient" => dispatch_opengradient(op, params),
         "taskmarket" => dispatch_taskmarket(op, params),
         "bio" | "molecule" | "science" => dispatch_science(op, params),
@@ -1217,6 +1218,9 @@ struct CompatSettingsParams {
     openrouter_require_zdr: bool, openrouter_allowed_hosts: Vec<String>, openrouter_attribution: bool,
     engy_require_zdr: bool, engy_allowed_regions: Vec<String>, engy_request_toploc: bool, chutes_e2ee_enabled: bool,
     security_profile: SecurityProfile,
+    pearl_residency: cloak_core::PearlResidency,
+    pearl_custom_base_url: Option<String>,
+    pearl_tor: bool,
 }
 impl Default for CompatSettingsParams {
     fn default() -> Self {
@@ -1231,6 +1235,9 @@ impl Default for CompatSettingsParams {
             engy_request_toploc: false,
             chutes_e2ee_enabled: false,
             security_profile: SecurityProfile::LocalOnly,
+            pearl_residency: cloak_core::PearlResidency::Global,
+            pearl_custom_base_url: None,
+            pearl_tor: false,
         }
     }
 }
@@ -1247,6 +1254,9 @@ impl CompatSettingsParams {
             engy_request_toploc: self.engy_request_toploc,
             chutes_e2ee_enabled: self.chutes_e2ee_enabled,
             security_profile: self.security_profile,
+            pearl_residency: self.pearl_residency,
+            pearl_custom_base_url: self.pearl_custom_base_url,
+            pearl_tor: self.pearl_tor,
             ..Default::default()
         }
     }
@@ -2185,5 +2195,70 @@ fn dispatch_arkhai(op: &str, params: Value) -> FfiResult {
             cloak_core::dispatch_arkhai_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx).map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported arkhai op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
+    let pearl_err = |e: cloak_core::PearlError| FfiError::new(e.code(), e.to_string());
+    let dir = params.get("dataDir").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    match op {
+        "pearl.load_state" => val(cloak_core::load_pearl_state(&dir)),
+        "pearl.save_profile" => {
+            let profile: cloak_core::PearlConnectionProfile = parse_params(params.get("profile").cloned().unwrap_or(params))?;
+            if profile.residency == cloak_core::PearlResidency::EnterpriseCustom {
+                let _ = profile.resolved_base_url().map_err(pearl_err)?;
+            }
+            let mut st = cloak_core::load_pearl_state(&dir);
+            let residency_changed = st.profile.residency != profile.residency || st.profile.custom_base_url != profile.custom_base_url;
+            st.profile = profile;
+            if residency_changed {
+                st.cached_catalog = None;
+            }
+            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            val(st)
+        }
+        "pearl.parse_models" => {
+            let p = ffi_params!(params; body_base64: String, residency: cloak_core::PearlResidency, endpoint_origin: String, #[serde(default)] key_fingerprint: String);
+            let raw = b64_decode(&p.body_base64)?;
+            let snap = cloak_core::parse_models_response(&raw, p.residency, p.endpoint_origin, p.key_fingerprint, Utc::now()).map_err(pearl_err)?;
+            let mut st = cloak_core::load_pearl_state(&dir);
+            st.cached_catalog = Some(snap.clone());
+            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            val(snap)
+        }
+        "pearl.validate_json" => {
+            let schema = params.get("schema").ok_or_else(|| FfiError::invalid("missing schema"))?;
+            let cand = match params.get("candidate").ok_or_else(|| FfiError::invalid("missing candidate"))? {
+                Value::String(s) => serde_json::from_str::<Value>(s).map_err(|e| FfiError::new("pearl_schema_invalid", e.to_string()))?,
+                other => other.clone(),
+            };
+            val(cloak_core::validate_json_against_schema(&cand, schema))
+        }
+        "pearl.gate_tool_call" => {
+            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| FfiError::invalid("missing name"))?;
+            let args = params.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            val(cloak_core::canonicalize_and_gate_tool_call(name, args, params.get("schema")))
+        }
+        "pearl.record_receipt" => {
+            let mut receipt: cloak_core::PearlUsageReceipt = parse_params(params.get("receipt").cloned().unwrap_or(params))?;
+            receipt.redacted_summary = cloak_core::redact_diagnostic_text(&receipt.redacted_summary);
+            receipt.upstream_request_id = receipt.upstream_request_id.map(|s| cloak_core::redact_diagnostic_text(&s));
+            let mut st = cloak_core::load_pearl_state(&dir);
+            st.recent_receipts.insert(0, receipt);
+            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            Ok(json!({ "recorded": true, "count": st.recent_receipts.len() }))
+        }
+        "pearl.mcp_tools" => Ok(json!({ "tools": cloak_core::pearl_mcp_tool_definitions() })),
+        "pearl.mcp_dispatch" => {
+            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| FfiError::invalid("missing name"))?;
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let profile: SecurityProfile = params.get("profile").cloned().map(parse_params).transpose()?.unwrap_or(SecurityProfile::LocalOnly);
+            let has_api_key = params.get("hasApiKey").and_then(Value::as_bool).unwrap_or(false);
+            let is_remote = params.get("isRemoteLease").and_then(Value::as_bool).unwrap_or(false);
+            let ctx = cloak_core::PearlMcpDispatchContext { data_dir: &dir, security_profile: profile, has_api_key, is_remote_lease: is_remote };
+            cloak_core::dispatch_pearl_mcp_tool(&ctx, name, &args).map_err(pearl_err)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported pearl op: {op}"))),
     }
 }

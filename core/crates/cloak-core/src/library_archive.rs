@@ -127,6 +127,7 @@ fn map_route_to_mac(route: ProjectRoutePreference) -> &'static str {
         ProjectRoutePreference::Chutes => "chutes",
         ProjectRoutePreference::OpenGradientPrivate => "openGradientPrivate",
         ProjectRoutePreference::OpenGradientVerified => "openGradientVerified", ProjectRoutePreference::Phala => "phala",
+        ProjectRoutePreference::Pearl => "pearl",
     }
 }
 
@@ -142,6 +143,7 @@ fn parse_route_flexible(raw: Option<&str>) -> ProjectRoutePreference {
         "openGradientPrivate" | "opengradient_private" | "opengradient" => ProjectRoutePreference::OpenGradientPrivate,
         "openGradientVerified" | "opengradient_verified" => ProjectRoutePreference::OpenGradientVerified,
         "phala" => ProjectRoutePreference::Phala,
+        "pearl" => ProjectRoutePreference::Pearl,
         _ => ProjectRoutePreference::KeepCurrent,
     }
 }

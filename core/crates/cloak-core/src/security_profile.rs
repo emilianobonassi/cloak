@@ -41,6 +41,7 @@ pub enum DoorRoute {
     OpenGradientPrivate,
     OpenGradientVerified,
     Phala,
+    Pearl,
 }
 
 type RouteMeta = (
@@ -62,11 +63,11 @@ const LOCAL_PROVIDER: (&str, &str) = match PlatformKind::current() {
 };
 
 impl DoorRoute {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Local, Self::Near, Self::Venice, Self::Tempo, Self::Surplus, Self::Zkapi,
         Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Chutes,
         Self::OrbioIncognito, Self::OrbioGateway,
-        Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala,
+        Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
     ];
 
     const fn meta(self) -> RouteMeta {
@@ -142,6 +143,10 @@ impl DoorRoute {
             Self::Phala => (
                 "phala", "Phala", "Phala", "Phala · Hardware TEE", "Phala", "inference.phala.com", true,
                 "Phala key", "Billed to your Phala account balance.",
+            ),
+            Self::Pearl => (
+                "pearl", "Pearl", "Pearl", "Pearl Inference Platform · Prepaid USD Key", "Pearl Inference", "inference.pearlresearch.ai", true,
+                "Pearl prepaid USD key", "Billed to your Pearl prepaid USD credit balance (hard 402 when exhausted; Cloak local spend cap).",
             ),
         }
     }
@@ -235,7 +240,7 @@ impl SecurityProfile {
             | DoorRoute::PrimeInference | DoorRoute::OpenRouter
             | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes
             | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
-            | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala => {
+            | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala | DoorRoute::Pearl => {
                 self.allows_token_inference()
             }
         }

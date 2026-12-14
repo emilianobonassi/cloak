@@ -35,7 +35,7 @@ impl Pricing {
             .and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok()));
         let sources = [entry.get("pricing"), entry.get("model_spec").and_then(|s| s.get("pricing"))];
         let rate = |key: &str| {
-            sources.into_iter().flatten().find_map(|p| parse_rate_val(p.get(key)?)).filter(|v| *v >= 0.0)
+            sources.into_iter().flatten().find_map(|p| parse_rate_val(p.get(key)?)).filter(|v| v.is_finite() && *v >= 0.0)
         };
         let input = rate("input").or_else(|| rate("prompt").map(|p| p * 1_000_000.0));
         let output = rate("output").or_else(|| rate("completion").map(|c| c * 1_000_000.0));
@@ -68,7 +68,7 @@ pub(crate) fn plan(body: Vec<u8>, pricing: Option<Pricing>, cap: Option<u64>) ->
         return (body, floor.max(input_cost.saturating_add(safe_micro_usd(max_out as u64, output_rate))));
     }
     let Some(cap) = cap else {
-        return (body, floor.max(input_cost.saturating_add((DEFAULT_UNBOUNDED_OUTPUT_TOKENS as f64 * output_rate).ceil() as u64)));
+        return (body, floor.max(input_cost.saturating_add(safe_micro_usd(DEFAULT_UNBOUNDED_OUTPUT_TOKENS, output_rate))));
     };
     if input_cost < cap {
         let affordable = ((cap - input_cost) as f64 / output_rate.max(0.01)).floor();
@@ -79,7 +79,7 @@ pub(crate) fn plan(body: Vec<u8>, pricing: Option<Pricing>, cap: Option<u64>) ->
             return (capped, floor.max(input_cost.saturating_add(safe_micro_usd(tokens, output_rate))));
         }
     }
-    let needed = input_cost.saturating_add((MIN_ALLOWED_OUTPUT_TOKENS as f64 * output_rate).ceil() as u64);
+    let needed = input_cost.saturating_add(safe_micro_usd(MIN_ALLOWED_OUTPUT_TOKENS, output_rate));
     (body, floor.max(needed).max(cap.saturating_add(1)))
 }
 
@@ -135,7 +135,11 @@ pub(crate) fn nothing_charged(failure: &DoorFailure) -> bool {
             | "orbio_gateway_unavailable" | "orbio_profile_blocked" | "orbio_scope_required" | "orbio_not_connected"
             | "opengradient_not_configured" | "opengradient_tor_not_qualified" | "opengradient_profile_blocked"
             | "opengradient_wallet_missing" | "opengradient_payment_pending" | "opengradient_budget_rejected"
-            | "opengradient_disallowed_url" | "opengradient_unsupported")
+            | "opengradient_disallowed_url" | "opengradient_unsupported"
+            | "pearl_not_configured" | "pearl_residency_mismatch" | "pearl_profile_blocked"
+            | "pearl_redirect_refused" | "pearl_unauthorized" | "pearl_credit_exhausted"
+            | "pearl_model_not_found" | "pearl_bad_request" | "pearl_rate_limited"
+            | "pearl_spend_cap_exceeded" | "pearl_tor_required" | "pearl_schema_invalid")
 }
 
 pub(crate) fn is_uncharged_stream_error_code(code: &str) -> bool {
@@ -143,7 +147,11 @@ pub(crate) fn is_uncharged_stream_error_code(code: &str) -> bool {
         "provider_unauthorized" | "insufficient_funds" | "model_not_found" | "rate_limited"
         | "provider_unavailable" | "provider_unreachable" | "disallowed_provider_origin"
         | "redirect_refused" | "chutes_attestation_failed" | "chutes_e2ee_not_configured"
-        | "invalid_identity" | "tor_not_running" | "sender_sidecar_unavailable" | "sender_unreachable")
+        | "invalid_identity" | "tor_not_running" | "sender_sidecar_unavailable" | "sender_unreachable"
+        | "pearl_not_configured" | "pearl_residency_mismatch" | "pearl_profile_blocked"
+        | "pearl_redirect_refused" | "pearl_unauthorized" | "pearl_credit_exhausted"
+        | "pearl_model_not_found" | "pearl_bad_request" | "pearl_rate_limited"
+        | "pearl_spend_cap_exceeded" | "pearl_tor_required" | "pearl_schema_invalid")
 }
 
 #[cfg(test)]

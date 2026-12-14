@@ -33,7 +33,7 @@ pub use providers::{
     ChutesAttestedE2eeSession, ChutesE2eeError, ChutesStandardHttpsHooks, DEEPINFRA_API_BASE,
     DeepInfraHooks, ENGY_API_BASE, EncryptedE2eeChunk, EncryptedE2eeRequest, EngyHooks,
     OPENROUTER_API_BASE, OPENROUTER_AUTH_URL, OpenRouterHooks, OpenRouterPkceSession,
-    OpenRouterZdrStatus, PreparedCompatRequest, PrimeHooks, TOPLOC_UNVERIFIED_NOTE,
+    OpenRouterZdrStatus, PearlHooks, PreparedCompatRequest, PrimeHooks, TOPLOC_UNVERIFIED_NOTE,
     compat_complete, compat_list_models, compat_postprocess, compat_postprocess_with_evidence,
     compat_prepare_request,
     compat_stream, ensure_prompt_cache_prefix_stable, exchange_and_inspect_pkce_key,

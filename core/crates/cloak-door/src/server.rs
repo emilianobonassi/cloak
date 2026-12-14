@@ -429,8 +429,23 @@ impl DoorState {
                 Err(Ok(e)) => { first_failure.get_or_insert(e); continue; }
                 Err(Err(r)) => { first_refusal.get_or_insert(r); continue; }
             };
-            let model = match effective_model(route, &ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
-                Ok(m) => m,
+            let (list, model) = match effective_model(route, &ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
+                Ok(m) => (list, m),
+                Err(e) if route == DoorRoute::Pearl && e.status == StatusCode::NOT_FOUND => {
+                    // Watchdog Caveat #1 & SM-04: refresh Pearl GET /models once on miss, never fall back to ordered.first().
+                    self.invalidate_models_cache(Some(DoorRoute::Pearl));
+                    match self.load_candidate_models(app, route, idx + 1 < app.candidates.len()).await {
+                        Ok(Some((fresh_list, fresh_ordered))) => {
+                            match effective_model(route, &fresh_ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
+                                Ok(m) => (fresh_list, m),
+                                Err(e2) => { first_failure.get_or_insert(e2); continue; }
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(Ok(e2)) => { first_failure.get_or_insert(e2); continue; }
+                        Err(Err(r2)) => { first_refusal.get_or_insert(r2); continue; }
+                    }
+                }
                 Err(e) => { first_failure.get_or_insert(e); continue; }
             };
             if req.has_strict_feature_requirements() && let Ok(root) = serde_json::from_slice::<Value>(&list) {
@@ -507,6 +522,7 @@ fn unavailable_code(route: DoorRoute) -> &'static str {
         DoorRoute::OrbioIncognito => "orbio_incognito_unavailable", DoorRoute::OrbioGateway => "orbio_gateway_unavailable",
         DoorRoute::OpenGradientPrivate => "opengradient_private_unavailable",
         DoorRoute::OpenGradientVerified => "opengradient_verified_unavailable", DoorRoute::Phala => "phala_unavailable",
+        DoorRoute::Pearl => "pearl_unavailable",
     }
 }
 
@@ -531,7 +547,25 @@ fn preferred_model(cfg: &CloakConfig, route: DoorRoute) -> Option<&str> {
 
 fn effective_model(route: DoorRoute, ordered: &[String], forced: Option<&str>, asked: &str, preferred: Option<&str>, anthropic: bool) -> Result<String, DoorFailure> {
     let listed = |m: &&str| ordered.iter().any(|id| id == m);
-    if let Some(m) = forced.filter(listed).or(Some(asked).filter(listed)) { return Ok(m.into()); }
+    // SM-03 & Watchdog Caveat #1: Never silently substitute a missing pinned/asked model on Pearl.
+    if route == DoorRoute::Pearl {
+        if let Some(f) = forced {
+            return if listed(&f) {
+                Ok(f.into())
+            } else {
+                Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pinned Pearl model '{f}' is not in the live catalog. Refresh models and reselect explicitly.")))
+            };
+        }
+        if listed(&asked) { return Ok(asked.into()); }
+        return Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pearl does not list model '{asked}'. Refresh GET /models and select an available model explicitly.")));
+    }
+    if let Some(f) = forced {
+        if listed(&f) { return Ok(f.into()); }
+        if matches!(route, DoorRoute::Tempo | DoorRoute::Zkapi) {
+            return Err(DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", format!("Pinned model '{f}' is not offered by {}.", route.provider_name())));
+        }
+    }
+    if listed(&asked) { return Ok(asked.into()); }
     let pick = preferred.filter(listed).or(ordered.first().map(String::as_str)).map(str::to_string);
     let miss = |code, msg: &str| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, code, msg);
     match route {
@@ -547,6 +581,7 @@ fn effective_model(route: DoorRoute, ordered: &[String], forced: Option<&str>, a
         }
         DoorRoute::Tempo | DoorRoute::Zkapi if anthropic => pick.ok_or_else(|| DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", "The provider lists no models right now.")),
         DoorRoute::Tempo | DoorRoute::Zkapi => Err(DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", format!("The provider has no model {asked}."))),
+        DoorRoute::Pearl => Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pearl does not list model '{asked}'."))),
     }
 }
 
@@ -650,13 +685,14 @@ impl Drop for OpenPermissionHold {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireFormat { ChatCompletions, Anthropic, Responses }
+enum WireFormat { ChatCompletions, Completions, Anthropic, Responses }
 
 impl WireFormat {
     fn is_anthropic(self) -> bool { self == Self::Anthropic }
     fn endpoint(self) -> &'static str {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
+            Self::Completions => "/v1/completions",
             Self::Anthropic => "/v1/messages",
             Self::Responses => "/v1/responses",
         }
@@ -720,6 +756,7 @@ fn router(state: DoorState, side: Side) -> Router {
     let routes = Router::new()
         .route("/v1/models", get(move |State(s): State<DoorState>, h: HeaderMap| handle_models(s, h, side)))
         .route("/v1/chat/completions", post(move |State(s): State<DoorState>, h: HeaderMap, b: Body| process_completion_request(s, h, b, WireFormat::ChatCompletions, side)))
+        .route("/v1/completions", post(move |State(s): State<DoorState>, h: HeaderMap, b: Body| process_completion_request(s, h, b, WireFormat::Completions, side)))
         .route("/v1/responses", post(move |State(s): State<DoorState>, h: HeaderMap, b: Body| process_completion_request(s, h, b, WireFormat::Responses, side)))
         .route("/v1/messages", post(move |State(s): State<DoorState>, h: HeaderMap, b: Body| process_completion_request(s, h, b, WireFormat::Anthropic, side)))
         .route("/v1/messages/count_tokens", post(move |State(s): State<DoorState>, h: HeaderMap, b: Body| handle_count_tokens(s, h, b, side)))
@@ -1178,6 +1215,32 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             .and_then(|t| Ok((t.openai_bytes.clone(), t.requested_model, t.streaming, Asked::read(&t.openai_bytes)?))),
         WireFormat::ChatCompletions => Asked::read(&raw_bytes)
             .map(|a| { let (m, s) = (a.model.clone(), a.streaming); (raw_bytes.to_vec(), m, s, a) }),
+        WireFormat::Completions => (|| -> Result<_, DoorFailure> {
+            // Translate OpenAI legacy /v1/completions prompt payload into chat-completions envelope for unified firewall & spend enforcement.
+            let v: Value = serde_json::from_slice(&raw_bytes)
+                .map_err(|_| DoorFailure::invalid("Expected valid JSON body for /v1/completions."))?;
+            let Some(obj) = v.as_object() else {
+                return Err(DoorFailure::invalid("Expected JSON object body for /v1/completions."));
+            };
+            let m = obj.get("model").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let prompt_txt = match obj.get("prompt") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                Some(Value::Array(arr)) if !arr.is_empty() => {
+                    let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).collect();
+                    if parts.len() != arr.len() {
+                        return Err(DoorFailure::invalid("Field 'prompt' array must contain only non-empty strings."));
+                    }
+                    parts.join("\n")
+                }
+                _ => return Err(DoorFailure::invalid("Field 'prompt' is required and must be non-empty for /v1/completions.")),
+            };
+            let s = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let mut chat_obj = json!({"model": m, "messages": [{"role": "user", "content": prompt_txt}], "stream": s});
+            if let Some(mt) = obj.get("max_tokens") { chat_obj["max_tokens"] = mt.clone(); }
+            if let Some(t) = obj.get("temperature") { chat_obj["temperature"] = t.clone(); }
+            let synth = serde_json::to_vec(&chat_obj).map_err(|e| DoorFailure::invalid(e.to_string()))?;
+            Asked::read(&synth).map(|a| { let (mm, ss) = (a.model.clone(), a.streaming); (synth, mm, ss, a) })
+        })(),
     };
     let (openai_bytes, requested_model, streaming, asked) = match read { Ok(r) => r, Err(e) => return e.into_http_response(anthropic) };
     let shield_policy = cfg.privacy_shield_policy_for_project(admitted.project_id);
@@ -1351,6 +1414,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 (DoorRoute::OpenGradientPrivate, _) => (SpendFundingKind::AccountCredit, None, "opengradient_private", "OpenGradient account"),
                 (DoorRoute::OpenGradientVerified, _) => (SpendFundingKind::WalletPayment, Some(PaymentNetworkId::Base), "opengradient_verified", "OPG"),
                 (DoorRoute::Phala, _) => (SpendFundingKind::AccountCredit, None, "phala", "Phala credits"),
+                (DoorRoute::Pearl, _) => (SpendFundingKind::AccountCredit, None, "pearl", "Pearl USD credits"),
                 (DoorRoute::Tempo | DoorRoute::Local, _) => (SpendFundingKind::WalletPayment, Some(PaymentNetworkId::Tempo), "boundless", "USDC.e"),
             };
             let policy = g.config.spend_policy.clone();
@@ -1422,7 +1486,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     if route == DoorRoute::OrbioIncognito && streaming {
         return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
     }
-    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway);
+    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         let mut rx = match state.upstream.complete_stream(route, outbound_bytes, &identity, map).await {
@@ -1434,13 +1498,14 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         tokio::spawn(async move {
             let _hold = open_hold;
             let mut ph = perm_hold;
-            let (mut settled, mut saw_output, mut uncharged_err) = (false, false, false);
-            loop {
-                let ev = tokio::select! {
+            let (mut settled, mut saw_output, mut uncharged_err, mut client_disconnected) = (false, false, false, false);
+            while let Some(ev) = {
+                tokio::select! {
                     biased;
-                    _ = tx.closed(), if route == DoorRoute::Local => break,
-                    event = rx.recv() => match event { Some(event) => event, None => break },
-                };
+                    _ = tx.closed(), if route == DoorRoute::Local => { client_disconnected = true; None }
+                    event = rx.recv() => event,
+                }
+            } {
                 match &ev {
                     // Keep partial arguments internal until the entire batch has finished.
                     StreamEvent::ToolCallDelta { .. } => { saw_output = true; continue; }
@@ -1468,13 +1533,23 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                     settled = true;
                 }
                 if let Some(frame) = crate::provider_stream::encode_gateway_frame(&m_id, &ev)
-                    && tx.send(Ok(bytes::Bytes::from(frame))).await.is_err() { break; }
+                    && tx.send(Ok(bytes::Bytes::from(frame))).await.is_err() { client_disconnected = true; break; }
                 if matches!(ev, StreamEvent::Completed { .. } | StreamEvent::Cancelled { .. } | StreamEvent::Failed { .. }) {
                     break;
                 }
             }
             if !settled {
                 finalize_unsettled_holds(&st, reservation_id, &mut ph, uncharged_err, true, true);
+                // SM-02: Always record an ActivityEntryDto on non-completed streams (client stop / partial stream).
+                let (stage, err_code, summary) = if client_disconnected {
+                    ("cancelled", "client_stream_stopped", format!("Client stream stopped on {} ({}).", route.provider_name(), if uncharged_err { "released" } else { "upstream charge ambiguous" }))
+                } else if saw_output {
+                    ("error", "partial_stream", format!("Partial stream ended early on {} ({}).", route.provider_name(), if uncharged_err { "released" } else { "upstream charge ambiguous" }))
+                } else {
+                    ("error", "stream_failed", format!("Stream failed on {}.", route.provider_name()))
+                };
+                let fail = DoorFailure::new(StatusCode::BAD_GATEWAY, err_code, summary.clone());
+                log_door_failure(&st, &admitted, route, Some(m_lbl), &ep, stage, &fail, masked_count, Vec::new(), summary, started);
             }
         });
         struct RxStream(mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>);
@@ -1519,6 +1594,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         let shaped = match wire {
             WireFormat::Anthropic => AnthropicBridge::translate_response(&final_openai, &requested_model, streaming),
             WireFormat::Responses => ResponsesBridge::translate_response(&final_openai, &requested_model, streaming),
+            WireFormat::Completions => translate_legacy_completions_response(&final_openai, &requested_model, streaming),
             WireFormat::ChatCompletions => asked::answer(final_openai, streaming),
         };
         shaped.map(|(ct, b)| (ct, b, restored))
@@ -1561,6 +1637,31 @@ fn finalize_unsettled_holds(
     }
     if let Some(ph) = perm_hold.as_mut() {
         if release { ph.release(); } else { ph.charge_ambiguous(); }
+    }
+}
+
+fn translate_legacy_completions_response(completion: &[u8], requested_model: &str, streaming: bool) -> Result<(&'static str, Vec<u8>), DoorFailure> {
+    let root: Value = serde_json::from_slice(completion).map_err(|_| DoorFailure::invalid_upstream())?;
+    let first = root.get("choices").and_then(Value::as_array).and_then(|c| c.first());
+    let text = first
+        .and_then(|c| c.pointer("/message/content").or_else(|| c.get("text")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let finish = first.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).unwrap_or("stop");
+    let mut payload = json!({
+        "id": root.get("id").and_then(Value::as_str).unwrap_or("cmpl-cloak"),
+        "object": "text_completion",
+        "created": root.get("created").and_then(Value::as_i64).unwrap_or_else(|| Utc::now().timestamp()),
+        "model": root.get("model").and_then(Value::as_str).unwrap_or(requested_model),
+        "choices": [{"text": text, "index": 0, "finish_reason": finish}]
+    });
+    if let Some(usage) = root.get("usage") { payload["usage"] = usage.clone(); }
+    let encoded = serde_json::to_vec(&payload).map_err(|_| DoorFailure::invalid_upstream())?;
+    if streaming {
+        let line = String::from_utf8(encoded).map_err(|_| DoorFailure::invalid_upstream())?;
+        Ok(("text/event-stream; charset=utf-8", format!("data: {line}\n\ndata: [DONE]\n\n").into_bytes()))
+    } else {
+        Ok(("application/json", encoded))
     }
 }
 

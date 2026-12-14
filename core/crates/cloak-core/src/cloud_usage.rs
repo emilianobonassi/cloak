@@ -32,7 +32,7 @@ fn default_true() -> bool { true }
 impl NormalizedTokenUsage {
     pub fn from_usage_value(u: &Value) -> Option<Self> { let prompt_tokens = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
         let completion_tokens = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
-        let cached_prompt_tokens = u.pointer("/prompt_tokens_details/cached_tokens").or_else(|| u.get("cache_read_input_tokens")).and_then(Value::as_u64);
+        let cached_prompt_tokens = u.pointer("/prompt_tokens_details/cached_tokens").or_else(|| u.get("cache_read_input_tokens")).or_else(|| u.get("input_cache_read")).and_then(Value::as_u64);
         let cache_write_tokens = u.get("cache_creation_input_tokens").or_else(|| u.pointer("/prompt_tokens_details/cache_write_tokens")).and_then(Value::as_u64);
         let reasoning_tokens = u.pointer("/completion_tokens_details/reasoning_tokens").or_else(|| u.get("reasoning_tokens")).and_then(Value::as_u64);
         let total_tokens = u.get("total_tokens").and_then(Value::as_u64).or_else(|| sum_opt_u64(prompt_tokens, completion_tokens));

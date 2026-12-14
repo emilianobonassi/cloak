@@ -7,6 +7,7 @@ pub mod engy;
 pub mod opengradient;
 pub mod openrouter;
 pub mod orbio;
+pub mod pearl;
 pub mod prime;
 
 use cloak_core::{DoorRoute, RedactionMap};
@@ -36,6 +37,7 @@ pub use openrouter::{
     parse_openrouter_key_info,
 };
 pub use orbio::{OrbioGatewayHooks, parse_incognito_door_request, split_incognito_model};
+pub use pearl::PearlHooks;
 pub use prime::PrimeHooks;
 
 enum CompatProviderHooks {
@@ -46,6 +48,7 @@ enum CompatProviderHooks {
     AkashMl(AkashMlHooks),
     Chutes(ChutesStandardHttpsHooks),
     OrbioGateway(OrbioGatewayHooks),
+    Pearl(PearlHooks),
 }
 
 impl CompatProviderHooks {
@@ -67,6 +70,7 @@ impl CompatProviderHooks {
                 Self::Chutes(ChutesStandardHttpsHooks)
             }
             DoorRoute::OrbioGateway => Self::OrbioGateway(OrbioGatewayHooks),
+            DoorRoute::Pearl => Self::Pearl(PearlHooks { residency: s.pearl_residency, custom_base_url: s.pearl_custom_base_url.clone() }),
             _ => return Err(DoorFailure::invalid_upstream()),
         })
     }
@@ -78,7 +82,7 @@ macro_rules! delegate_compat_hooks {
             Self::Prime(h) => h.$method($($arg),*), Self::OpenRouter(h) => h.$method($($arg),*),
             Self::Engy(h) => h.$method($($arg),*), Self::DeepInfra(h) => h.$method($($arg),*),
             Self::AkashMl(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
-            Self::OrbioGateway(h) => h.$method($($arg),*),
+            Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
         }
     };
 }
@@ -86,6 +90,7 @@ macro_rules! delegate_compat_hooks {
 impl OpenAiCompatHooks for CompatProviderHooks {
     fn provider_id(&self) -> &'static str { delegate_compat_hooks!(self, provider_id) }
     fn base_url(&self) -> String { delegate_compat_hooks!(self, base_url) }
+    fn validate_url(&self, url: &str) -> Result<(), DoorFailure> { delegate_compat_hooks!(self, validate_url, url) }
     fn extra_headers(&self) -> std::collections::BTreeMap<String, String> { delegate_compat_hooks!(self, extra_headers) }
     fn prepare_chat_body(&self, body: &mut serde_json::Value) -> Result<(), DoorFailure> { delegate_compat_hooks!(self, prepare_chat_body, body) }
     fn normalize_models(&self, body: Vec<u8>) -> Result<Vec<u8>, DoorFailure> { delegate_compat_hooks!(self, normalize_models, body) }
@@ -108,8 +113,7 @@ pub fn compat_prepare_request(
     let is_inf = method.eq_ignore_ascii_case("POST");
     let hooks = CompatProviderHooks::for_route(route, s, is_inf)?;
     let url = format!("{}{suffix}", hooks.base_url());
-    cloak_core::ProviderRegistry::bundled().validate_url(hooks.provider_id(), &url)
-        .map_err(|e| DoorFailure::new(axum::http::StatusCode::FORBIDDEN, "disallowed_url", e.to_string()))?;
+    hooks.validate_url(&url)?;
     if is_inf && let Some(ref mut v) = body { hooks.prepare_chat_body(v)?; }
     Ok(PreparedCompatRequest { url, headers: hooks.extra_headers(), body })
 }

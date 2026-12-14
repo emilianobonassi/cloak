@@ -62,6 +62,18 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
   - *Ignore by default:* Admin-only org endpoints, marketing copy edits, or dependency-bump PRs with no wire/protocol change.
 - **Boundary:** Distinguish gateway verification from model-execution verification (never label `gateway` or unavailable signatures as `Model TEE signed`). Never downgrade E2EE protocol version on failure. Never mix Incognito (`owned_by != "nearai"`) third-party models into Cloak's TEE catalog. Identify what the account key and operational metadata reveal. Trace sharing stays an explicit user decision; never auto-approve changed measurements.
 
+### Pearl Inference Platform
+- **ID:** `pearl-inference`
+- **Status:** Active (implemented on macOS-first branch `feat/pearl-inference-macos`, unreleased)
+- **User benefit:** Connect prepaid USD Pearl Inference Platform endpoints (`Global` or strict `Enterprise EU` / explicit HTTPS custom enterprise hosts) through Cloak's local Privacy Shield, dynamic `GET /models` catalog, local bounded JSON Schema validation, safe tool-call approval gate, and localhost OpenAI-compatible broker for OpenCode, Aider, Continue, and Cline without ever exposing `sk-prl-infapi-...` credentials to agents.
+- **Cloak baseline & contract:**
+  - **Code:** Shared Rust core `core/crates/cloak-core/src/pearl/{mod.rs, catalog.rs, schema_tools.rs, mcp.rs}`, localhost OpenAI-compat Door adapter `core/crates/cloak-door/src/providers/pearl.rs` + `/v1/completions` & `/v1/chat/completions`, FFI `pearl.*` ops (`core/crates/cloak-ffi/src/dispatch.rs`), CLI `cloak pearl` (`core/crates/cloak-cli/src/main.rs`), macOS SwiftUI + Keychain (`app/Sources/RegentsCloak/Pearl/{PearlModels.swift, PearlStore.swift, PearlWorkspaceView.swift}`, `PrivateCloudPane.swift`, `Door.swift`, `LocalContextAPI.swift`).
+  - **Endpoints & residency:** Global (`https://inference.pearlresearch.ai/v1`), Enterprise EU (`https://inference-eu.pearlresearch.ai/v1`), or explicit HTTPS Enterprise Custom (rejects HTTP, userinfo, private/loopback IPs, and path traversal; zero automatic fallback from EU to Global; HTTP redirects refused fail-closed).
+  - **Dynamic catalog & billing:** Strict dynamic `GET /models` (zero hardcoded model IDs; cache refresh on `404` and fail-closed `404` requiring explicit reselection instead of silent fallback); USD prepaid credit billed by Pearl (`https://platform.pearlresearch.ai` Stripe top-up; hard HTTP `402` stops immediately with zero auto-retry and zero cross-provider failover).
+- **Primary sources:** [Pearl Platform Dashboard](https://platform.pearlresearch.ai), `reference/provider-catalog.v1.json` (`pearl`).
+- **Watch for (decision triggers):** Endpoint URL/residency changes, `GET /models` metadata schema additions (context window, pricing, capabilities), `input_cache_read` usage field changes, or an official API endpoint for inspecting account `Store prompts` posture.
+- **Boundary:** Strictly excludes Pearl Protocol L1 PoUW blockchain, node, `$PRL` wallet, SPV client, mining, and dedicated compute provisioning. Cloak cannot verify account-level `Store prompts` retention via API and always surfaces `Store prompts: Unknown / user declared`.
+
 ### Phala Private AI Gateway
 - **ID:** `phala`
 - **Status:** Active (implemented, unreleased)

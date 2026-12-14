@@ -641,6 +641,7 @@ impl CloakRuntime {
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
             | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::Phala
+            | DoorRoute::Pearl
             | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => !sw.token_tor,
             DoorRoute::Tempo | DoorRoute::Zkapi => false,
         };
@@ -2228,7 +2229,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
             }
         }
-        route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
+        route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -2337,6 +2338,7 @@ fn record_cloud_usage_receipt(rt: &CloakRuntime, turn_id: &str, route: DoorRoute
         DoorRoute::Zkapi => (FK::WalletPayment, CS::Unknown, None, "zkAPI ETH"),
         DoorRoute::Near => (FK::AccountCredit, CS::Unknown, None, "NEAR TEE"),
         DoorRoute::Phala => (FK::AccountCredit, CS::Unknown, nz, "Phala"),
+        DoorRoute::Pearl => (FK::AccountCredit, CS::Unknown, nz, "Pearl Inference"),
         DoorRoute::PrimeInference => (FK::AccountCredit, CS::Unknown, nz, "Prime Inference"),
         DoorRoute::OpenRouter => (FK::AccountCredit, CS::Unknown, nz, "OpenRouter"),
         DoorRoute::Engy => (FK::AccountCredit, CS::Unknown, nz, "Engy (SN53)"),
@@ -2869,7 +2871,7 @@ rt_cmds! { async
                     .map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model", "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), "name": m.name })).collect();
                 Ok(serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap_or_default())
             }
-            route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
+            route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
                 let tr = compat_transport(rt, via_tor, fresh_64_hex_identity()).await?;

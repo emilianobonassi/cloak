@@ -22,6 +22,7 @@ fn patterns() -> &'static DiagnosticPatterns {
             (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "<redacted-jwt>"),
             (r"\bcloak-[0-9a-fA-F]{16,}\b", "<redacted-cloak-pass>"),
             (r"\bVENICE-INFERENCE-KEY-[A-Za-z0-9_-]{8,}\b", "<redacted-key>"),
+            (r"\bsk-prl-infapi-[A-Za-z0-9_-]{8,}\b", "<redacted-pearl-key>"),
             (r"\b(?:sk|vk|nk|ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_-]{8,}\b", "<redacted-key>"),
             (r"\bsk-[A-Za-z0-9_-]{12,}\b", "<redacted-key>"),
         ]

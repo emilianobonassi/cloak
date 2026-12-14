@@ -112,6 +112,20 @@ enum Commands {
     Siwa { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: SiwaAction },
     /// Check a signed record of a Sealed VM job, or show this computer's record key.
     Record { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: RecordAction },
+    /// Inspect Pearl Inference Platform status, cached catalog, local schema validation, and audit receipts.
+    Pearl { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: PearlAction },
+}
+
+#[derive(Debug, Subcommand)]
+enum PearlAction {
+    /// Show Pearl connection posture, residency, Store prompts declaration, and spend caps.
+    Status,
+    /// List cached live Pearl models from GET /models.
+    Models { #[arg(long)] query: Option<String> },
+    /// Locally validate a JSON payload against a JSON Schema file or string.
+    ValidateJson { #[arg(long)] schema: String, #[arg(long)] candidate: String },
+    /// Show recent redacted Pearl usage receipts.
+    Receipts { #[arg(long, default_value_t = 20)] limit: u64 },
 }
 
 #[derive(Debug, Args)]
@@ -452,6 +466,7 @@ fn main() -> ExitCode {
         Commands::Taskmarket { data_dir: d, json: _, action } => run_cli(|| run_taskmarket(d, action)),
         Commands::Siwa { data_dir: d, json, action } => run_cli(|| run_siwa(d, action, json)),
         Commands::Record { json, action } => run_cli(|| run_record(action, json)),
+        Commands::Pearl { data_dir: d, json, action } => run_cli(|| run_pearl(d, json, action)),
     }
 }
 
@@ -1557,7 +1572,7 @@ fn parse_csv_list(values: &[String]) -> Vec<String> {
 fn parse_route(raw: &str) -> Option<DoorRoute> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "local" => Some(DoorRoute::Local), "near" => Some(DoorRoute::Near), "venice" => Some(DoorRoute::Venice),
-        "tempo" | "boundless" => Some(DoorRoute::Tempo), "zkapi" => Some(DoorRoute::Zkapi), "phala" => Some(DoorRoute::Phala), _ => None,
+        "tempo" | "boundless" => Some(DoorRoute::Tempo), "zkapi" => Some(DoorRoute::Zkapi), "phala" => Some(DoorRoute::Phala), "pearl" => Some(DoorRoute::Pearl), _ => None,
     }
 }
 
@@ -1586,6 +1601,37 @@ fn parse_permission_duration(raw: &str) -> Option<PermissionDuration> {
         "until_revoked" | "always" => Some(PermissionDuration::UntilRevoked),
         _ => None,
     }
+}
+
+fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
+    let dir = data_dir(d);
+    let cfg = CloakConfig::load_or_default(&dir.join("config.json"));
+    let ctx = cloak_core::PearlMcpDispatchContext {
+        data_dir: &dir,
+        security_profile: cfg.security_profile(),
+        has_api_key: cloak_core::has_stored_pearl_api_key(&dir),
+        is_remote_lease: false,
+    };
+    let (tool, args) = match action {
+        PearlAction::Status => ("cloak_pearl_status", json!({})),
+        PearlAction::Models { query } => ("cloak_pearl_list_models", json!({ "query": query.unwrap_or_default() })),
+        PearlAction::ValidateJson { schema, candidate } => {
+            let s_val: serde_json::Value = serde_json::from_str(&schema).map_err(|e| format!("Invalid schema JSON: {e}"))?;
+            ("cloak_pearl_validate_json", json!({ "schema": s_val, "candidate": candidate }))
+        }
+        PearlAction::Receipts { limit } => ("cloak_pearl_audit_receipts", json!({ "limit": limit })),
+    };
+    let res = cloak_core::dispatch_pearl_mcp_tool(&ctx, tool, &args).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
+    } else if let Some(notice) = res.get("storePromptsNotice").and_then(serde_json::Value::as_str) {
+        let host = res.get("resolvedBaseUrl").and_then(serde_json::Value::as_str).unwrap_or("unconfigured");
+        let models = res.get("cachedModelCount").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        println!("Pearl Inference Platform ({host}) · {models} cached models · {notice}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_profile(d: Option<PathBuf>, action: ProfileAction, json: bool) -> CliRes {

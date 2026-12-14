@@ -63,6 +63,7 @@ pub mod neural_pii;
 pub mod notebooks;
 pub mod opengradient;
 pub mod orbio;
+pub mod pearl;
 pub mod permissions;
 pub mod prime;
 pub mod privacy_guardrails;
@@ -596,6 +597,20 @@ pub use trust_bundle::{
     formal_verification_catalog, mac_pretty_json, read_capped, regents_account_trust_line,
     sha256_file_hex, sha256_hex, verify_minisign_signature, verify_receipt_bundle_bytes,
     verify_receipt_bundle_file,
+};
+pub use pearl::{
+    PEARL_API_KEY_PREFIX, PEARL_CATALOG_TTL_SECS, PEARL_DASHBOARD_URL, PEARL_EU_BASE_URL,
+    PEARL_GLOBAL_BASE_URL, PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS, PearlCapability,
+    PearlCatalogSnapshot, PearlConnectionProfile, PearlError, PearlMcpDispatchContext,
+    PearlModelRecord, PearlPersistedState, PearlReceiptInput, PearlResidency,
+    PearlSpendCapDecision, PearlUsageReceipt, SchemaValidationError, SchemaValidationResult,
+    StorePromptsPosture, ToolApprovalDecision, ToolCallGateResult, ToolRiskTier,
+    build_cache_stable_chat_request, canonicalize_and_gate_tool_call, check_pearl_spend_cap,
+    dispatch_pearl_mcp_tool, enforce_pearl_profile, has_stored_pearl_api_key,
+    key_fingerprint_prefix, load_pearl_state, map_http_status_error, parse_models_response,
+    pearl_mcp_tool_definitions, pearl_state_path, resolve_model_strict, sanitize_pearl_chat_body,
+    save_pearl_state, validate_custom_base_url, validate_json_against_schema,
+    validate_pearl_endpoint_for_residency, validate_vision_image_data_uri,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,

@@ -74,11 +74,15 @@ const DEFAULT_BUSY_SECS: u64 = 60;
 const OUTAGE_SECS: u64 = 120;
 const NO_FUNDS_SECS: u64 = 300;
 
+fn has_code_token(low: &str, token: &str) -> bool {
+    low.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == token)
+}
+
 /// Classifies a provider error code into a shared normalized routing outcome.
 /// `accepted_paid_work` must be set ONLY when the upstream/settlement layer actually accepted
 /// paid work and its completion became uncertain — never inferred from a pre-accept timeout.
 pub fn classify_routing_outcome(
-    _route: DoorRoute,
+    route: DoorRoute,
     code: &str,
     retry_after_secs: Option<u64>,
     accepted_paid_work: bool,
@@ -96,7 +100,7 @@ pub fn classify_routing_outcome(
     let pre_dispatch_transport = [
         "tor_down", "tor_exit_blocked", "unreachable", "unavailable", "sender_unreachable",
         "sender_sidecar_unavailable", "provider_unreachable", "provider_unavailable",
-        "near_unreachable", "surplus_unreachable", "zkapi_unreachable",
+        "near_unreachable", "surplus_unreachable", "zkapi_unreachable", "pearl_tor_required",
     ].iter().any(|k| low.contains(k));
     if !pre_dispatch_transport
         && (accepted_paid_work
@@ -112,29 +116,34 @@ pub fn classify_routing_outcome(
     if [
         "unauthorized", "invalid_api_key", "forbidden", "permission_denied", "permission_budget_exhausted",
         "security_profile_blocked", "browser_origin_denied", "auth_failed", "private_cloud_off", "app_paused",
-        "connected_apps_paused", "secret_blocked", "401", "403",
-    ].iter().any(|k| low.contains(k)) {
+        "connected_apps_paused", "secret_blocked", "pearl_unauthorized", "pearl_not_configured", "pearl_profile_blocked",
+    ].iter().any(|k| low.contains(k)) || has_code_token(&low, "401") || has_code_token(&low, "403") {
         return mk(RoutingOutcomeKind::AuthOrAuthorizationFailure, 0, false, false, false, false);
     }
     if [
         "insufficient_funds", "funding_required", "no_funds", "no_deposit", "no_wallet",
         "surplus_wallet_required", "surplus_cap_exceeded", "payment_required", "balance_depleted",
-        "credit_exhausted", "402",
-    ].iter().any(|k| low.contains(k)) {
-        return mk(RoutingOutcomeKind::FundingRequired, NO_FUNDS_SECS, false, true, false, false);
+        "credit_exhausted", "pearl_credit_exhausted", "pearl_spend_cap_exceeded",
+    ].iter().any(|k| low.contains(k)) || has_code_token(&low, "402") {
+        // Pearl hard 402 credit exhaustion must NEVER auto-failover to another provider.
+        let allows_fallback = route != DoorRoute::Pearl;
+        return mk(RoutingOutcomeKind::FundingRequired, NO_FUNDS_SECS, false, allows_fallback, false, false);
     }
     if [
         "context_length_exceeded", "context_overflow", "unsupported_capability", "unsupported_operation",
         "unsupported_media_type", "model_not_found", "invalid_request_error", "request_too_large",
-        "vision_unsupported", "tools_unsupported", "structured_output_unsupported", "400", "404", "413", "422",
-    ].iter().any(|k| low.contains(k)) {
+        "vision_unsupported", "tools_unsupported", "structured_output_unsupported", "pearl_model_not_found",
+        "pearl_bad_request", "pearl_residency_mismatch",
+    ].iter().any(|k| low.contains(k))
+        || has_code_token(&low, "400") || has_code_token(&low, "404") || has_code_token(&low, "413") || has_code_token(&low, "422")
+    {
         return mk(RoutingOutcomeKind::UnsupportedCapabilityOrContext, 0, false, false, false, false);
     }
-    if ["429", "rate_limit", "too_many", "temporarily_busy", "capacity_exhausted", "overloaded", "shedding", "529"]
-        .iter().any(|k| low.contains(k))
+    if ["rate_limit", "too_many", "temporarily_busy", "capacity_exhausted", "overloaded", "shedding", "pearl_rate_limited"]
+        .iter().any(|k| low.contains(k)) || has_code_token(&low, "429") || has_code_token(&low, "529")
     {
         let wait = retry_after_secs.map_or(DEFAULT_BUSY_SECS, |s| s.clamp(5, 180));
-        return mk(RoutingOutcomeKind::TemporarilyBusy, wait, true, true, false, false);
+        return mk(RoutingOutcomeKind::TemporarilyBusy, wait, true, route != DoorRoute::Pearl, false, false);
     }
     if [
         "attestation_failed", "phala_receipt_failed", "zdr_unavailable", "privacy_level_unavailable",
@@ -148,12 +157,12 @@ pub fn classify_routing_outcome(
         "unavailable", "timed_out", "timeout", "tor_down", "tor_exit_blocked", "unreachable", "failed",
         "provider_upstream_error", "sender_failed", "deposit_persist_failed", "invalid_upstream_response",
         "model_budget_unavailable", "pay_frame_too_large", "pay_stream_closed", "pay_frame_error",
-        "pay_invalid_held", "pay_invalid_answer", "pay_unknown_frame", "502", "503", "504",
-    ].iter().any(|k| low.contains(k)) {
-        return mk(RoutingOutcomeKind::Unavailable, OUTAGE_SECS, false, true, true, false);
+        "pay_invalid_held", "pay_invalid_answer", "pay_unknown_frame", "pearl_upstream_error", "pearl_tor_required",
+    ].iter().any(|k| low.contains(k)) || has_code_token(&low, "502") || has_code_token(&low, "503") || has_code_token(&low, "504") {
+        return mk(RoutingOutcomeKind::Unavailable, OUTAGE_SECS, false, route != DoorRoute::Pearl, true, false);
     }
-    // Conservative unknown vendor outcome: allow fallback only when caller permits, do not fabricate a 120s outage.
-    mk(RoutingOutcomeKind::Unavailable, 0, false, true, false, false)
+    // Conservative unknown vendor outcome: allow fallback only when caller permits (never Pearl), do not fabricate a 120s outage.
+    mk(RoutingOutcomeKind::Unavailable, 0, false, route != DoorRoute::Pearl, false, false)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -251,8 +260,8 @@ impl ProviderHealth {
     }
 
     pub fn failover(&self, primary: DoorRoute, preset: SmartPrivatePreset, profile: SecurityProfile, now: Instant) -> Vec<DoorRoute> {
-        // OrbioIncognito must fail closed and never silently downgrade to non-attested cloud routes.
-        if !primary.is_cloud() || primary == DoorRoute::OrbioIncognito { return Vec::new(); }
+        // OrbioIncognito and Pearl must fail closed and never silently fall over to another provider.
+        if !primary.is_cloud() || matches!(primary, DoorRoute::OrbioIncognito | DoorRoute::Pearl) { return Vec::new(); }
         let core = core_preset_order(preset);
         let mut routes = self.plan(preset, profile, |r| core.contains(&r), now);
         routes.retain(|&r| r != primary);

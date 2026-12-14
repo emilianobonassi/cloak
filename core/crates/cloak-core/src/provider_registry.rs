@@ -24,6 +24,7 @@ pub const COMPILED_ALLOWED_ORIGINS: &[(&str, &[&str])] = &[
     ("opengradient_private", &["https://chat-api.memchat.io", "https://chat-api.opengradient.ai", "https://ogevmdevnet.opengradient.ai", "https://chat.opengradient.ai", "https://www.dreamfort.ai"]),
     ("opengradient_verified", &["https://ogevmdevnet.opengradient.ai", "https://base-rpc.publicnode.com", "https://llm.opengradient.ai"]),
     ("phala", &["https://inference.phala.com"]),
+    ("pearl", &["https://inference.pearlresearch.ai", "https://inference-eu.pearlresearch.ai"]),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -32,7 +33,7 @@ pub enum ProviderId {
     Local, Near, Venice, Tempo, Surplus, Zkapi,
     PrimeInference, OpenRouter, Engy, DeepInfra, AkashMl, Chutes,
     OrbioIncognito, OrbioGateway,
-    OpenGradientPrivate, OpenGradientVerified, Phala,
+    OpenGradientPrivate, OpenGradientVerified, Phala, Pearl,
     #[serde(untagged)] Custom(String),
 }
 
@@ -45,7 +46,7 @@ impl ProviderId {
             Self::AkashMl => "akashml", Self::Chutes => "chutes",
             Self::OrbioIncognito => "orbio_incognito", Self::OrbioGateway => "orbio_gateway",
             Self::OpenGradientPrivate => "opengradient_private",
-            Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala",
+            Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala", Self::Pearl => "pearl",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -58,7 +59,7 @@ impl ProviderId {
             DoorRoute::AkashMl => Self::AkashMl, DoorRoute::Chutes => Self::Chutes,
             DoorRoute::OrbioIncognito => Self::OrbioIncognito, DoorRoute::OrbioGateway => Self::OrbioGateway,
             DoorRoute::OpenGradientPrivate => Self::OpenGradientPrivate,
-            DoorRoute::OpenGradientVerified => Self::OpenGradientVerified, DoorRoute::Phala => Self::Phala,
+            DoorRoute::OpenGradientVerified => Self::OpenGradientVerified, DoorRoute::Phala => Self::Phala, DoorRoute::Pearl => Self::Pearl,
         }
     }
     pub fn door_route(&self) -> Option<DoorRoute> {
@@ -70,7 +71,7 @@ impl ProviderId {
             Self::AkashMl => DoorRoute::AkashMl, Self::Chutes => DoorRoute::Chutes,
             Self::OrbioIncognito => DoorRoute::OrbioIncognito, Self::OrbioGateway => DoorRoute::OrbioGateway,
             Self::OpenGradientPrivate => DoorRoute::OpenGradientPrivate,
-            Self::OpenGradientVerified => DoorRoute::OpenGradientVerified, Self::Phala => DoorRoute::Phala,
+            Self::OpenGradientVerified => DoorRoute::OpenGradientVerified, Self::Phala => DoorRoute::Phala, Self::Pearl => DoorRoute::Pearl,
             Self::Custom(_) => return None,
         })
     }
@@ -84,6 +85,7 @@ impl ProviderId {
             "orbio_gateway" | "orbiogateway" | "orbio" => Self::OrbioGateway,
             "opengradient" | "opengradient_private" | "opengradientprivate" | "og_ohttp" => Self::OpenGradientPrivate,
             "opengradient_verified" | "opengradientverified" | "og_x402" => Self::OpenGradientVerified, "phala" => Self::Phala,
+            "pearl" | "pearl_inference" => Self::Pearl,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -390,6 +392,7 @@ impl ProviderRegistry {
         items.push(entry("arkhai", IntegrationSphere::Work, "Markets & Bounties", "Arkhai SCM", "Escrowed software and task verification contracts with local review.", Some("https://arkhai.io"), true, false, ALL_PLATFORMS, &["escrow", "contracts", "scm", "arkhai"]));
         items.push(entry("bio_molecule", IntegrationSphere::Work, "Science & Bio", "Bio & Molecule", "Literature-only Bio Protocol, honest non-ZK Molecule Labs data rooms, and local BioEmu2-MLX.", Some("https://bio.xyz"), false, true, MACOS_ONLY, &["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]));
         items.push(entry("yukon", IntegrationSphere::Work, "Markets & Bounties", "Yukon", "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards.", Some("https://www.yukon.org"), true, true, MACOS_ONLY, &["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]));
+        items.push(entry("pearl_workspace", IntegrationSphere::Work, "Earn & Compute", "Pearl", "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals.", Some("https://platform.pearlresearch.ai"), true, true, MACOS_ONLY, &["pearl", "inference", "prepaid", "usd", "eu", "residency", "json schema", "openai"]));
         items.push(entry("imd", IntegrationSphere::Work, "Monitoring & Quotes", "IMD", "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs.", Some("https://explorer.imd.fun"), true, true, MACOS_ONLY, &["imd", "swarm", "workers", "jobs", "goals", "seats", "request"]));
 
         match sphere_filter {

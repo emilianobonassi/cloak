@@ -699,6 +699,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "unicode-segmentation",
+ "url",
  "uuid",
  "windows-sys 0.59.0",
  "zeroize",

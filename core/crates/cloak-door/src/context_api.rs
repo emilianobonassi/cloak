@@ -107,6 +107,7 @@ pub trait ContextBackend: Send + Sync {
     fn offline_session_enforced(&self) -> bool { false }
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
+    fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
 }
 
 pub async fn authorize_scope_grant(
@@ -523,6 +524,30 @@ pub async fn handle_mcp_jsonrpc_scoped(
                             }
                             Err(e) => Err(e),
                         }
+                    }
+                }
+                n if n.starts_with("cloak_pearl_") => {
+                    let is_remote = allowed_tools.is_some();
+                    let required_scope = if n == "cloak_pearl_propose_run" {
+                        ContextPermissionScope::WriteDrafts
+                    } else {
+                        ContextPermissionScope::ReadProjects
+                    };
+                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                        Ok(_) => {
+                            let profile = backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0);
+                            let data_dir = backend.taskmarket_data_dir();
+                            let p_ctx = cloak_core::PearlMcpDispatchContext {
+                                data_dir: &data_dir,
+                                security_profile: profile,
+                                has_api_key: backend.pearl_has_api_key(),
+                                is_remote_lease: is_remote,
+                            };
+                            cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, &args).map_err(|e| {
+                                DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())
+                            })
+                        }
+                        Err(e) => Err(e),
                     }
                 }
                 _ => return (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),

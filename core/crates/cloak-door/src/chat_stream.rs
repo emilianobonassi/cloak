@@ -209,10 +209,14 @@ fn is_inert_post_finish_choice(choice: &Value, prev_finish: &str) -> bool {
         Some(Value::String(r)) => r == prev_finish,
         Some(_) => false,
     };
+    let reasoning_ok = match choice.pointer("/delta/reasoning") {
+        Some(Value::Object(m)) => m.get("text").or_else(|| m.get("content")).and_then(Value::as_str).is_none_or(str::is_empty),
+        other => is_empty_json(other, true, false),
+    };
     finish_ok
         && is_empty_json(choice.pointer("/delta/content"), true, true)
         && is_empty_json(choice.pointer("/delta/reasoning_content"), true, false)
-        && is_empty_json(choice.pointer("/delta/reasoning"), true, false)
+        && reasoning_ok
         && is_empty_json(choice.pointer("/delta/refusal"), true, false)
         && is_empty_json(choice.pointer("/delta/tool_calls"), false, true)
         && choice.pointer("/delta/function_call").is_none_or(Value::is_null)
@@ -390,7 +394,14 @@ impl ChatStream {
                     _ => {}
                 }
             }
-            if let Some(r) = choice.pointer("/delta/reasoning_content").or_else(|| choice.pointer("/delta/reasoning")).and_then(Value::as_str) {
+            let reasoning_piece = choice.pointer("/delta/reasoning_content").and_then(Value::as_str)
+                .or_else(|| match choice.pointer("/delta/reasoning") {
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(Value::Object(m)) => m.get("text").or_else(|| m.get("content")).and_then(Value::as_str),
+                    _ => None,
+                })
+                .or_else(|| choice.pointer("/delta/reasoning_text").and_then(Value::as_str));
+            if let Some(r) = reasoning_piece {
                 self.reasoning_text.push_str(r);
             }
             if let Some(raw) = choice.pointer("/delta/tool_calls").filter(|v| !v.is_null()) {

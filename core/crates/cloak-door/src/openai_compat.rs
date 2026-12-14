@@ -18,6 +18,12 @@ impl From<DispatchOutcome> for DoorFailure { fn from(o: DispatchOutcome) -> Self
 pub trait OpenAiCompatHooks: Send + Sync {
     fn provider_id(&self) -> &'static str;
     fn base_url(&self) -> String;
+    fn validate_url(&self, url: &str) -> Result<(), DoorFailure> {
+        ProviderRegistry::bundled()
+            .validate_url(self.provider_id(), url)
+            .map(|_| ())
+            .map_err(|e| DoorFailure::new(StatusCode::FORBIDDEN, "disallowed_provider_origin", e.to_string()))
+    }
     fn extra_headers(&self) -> BTreeMap<String, String> { BTreeMap::new() }
     fn prepare_chat_body(&self, _body: &mut Value) -> Result<(), DoorFailure> { Ok(()) }
     fn normalize_models(&self, raw: Vec<u8>) -> Result<Vec<u8>, DoorFailure> { Ok(raw) }
@@ -63,8 +69,7 @@ impl<H: OpenAiCompatHooks> OpenAiCompatAdapter<H> {
     fn validate_url(&self, url: &str) -> Result<(), DispatchOutcome> {
         if let CompatTransport::Direct { allow_test_loopback: true, .. } = &self.transport
             && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) { return Ok(()); }
-        ProviderRegistry::bundled().validate_url(self.hooks.provider_id(), url).map(|_| ())
-            .map_err(|e| DispatchOutcome::new(false, DoorFailure::new(StatusCode::FORBIDDEN, "disallowed_provider_origin", e.to_string())))
+        self.hooks.validate_url(url).map_err(|f| DispatchOutcome::new(false, f))
     }
     fn build_headers(&self, api_key: Option<&str>, accept: &str) -> BTreeMap<String, String> {
         let mut h = self.hooks.extra_headers();
