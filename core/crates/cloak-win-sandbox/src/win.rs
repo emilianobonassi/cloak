@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Win32::{
@@ -501,16 +501,21 @@ pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, Sa
     let env_block = build_unicode_env_block(&default_minimal_env(&rw_guard.dirs), &spec.env)?;
     let (exe_w, cwd_w) = (wide_os(exe.as_os_str()), wide_os(cwd.as_os_str()));
 
-    let (parent_in, parent_out, child_handles, h_in, h_out, h_err) = match spec.stdio {
+    let (parent_in, parent_out, parent_err, child_handles, h_in, h_out, h_err) = match spec.stdio {
         StdioPolicy::PipedStdioNullStderr => {
             let ((pi, ci), (po, co), ce) = (create_pipe(true)?, create_pipe(false)?, open_nul(GENERIC_WRITE)?);
             let (hi, ho, he) = (ci.0, co.0, ce.0);
-            (Some(pi), Some(po), vec![ci, co, ce], hi, ho, he)
+            (Some(pi), Some(po), None, vec![ci, co, ce], hi, ho, he)
+        }
+        StdioPolicy::PipedAll => {
+            let ((pi, ci), (po, co), (pe, ce)) = (create_pipe(true)?, create_pipe(false)?, create_pipe(false)?);
+            let (hi, ho, he) = (ci.0, co.0, ce.0);
+            (Some(pi), Some(po), Some(pe), vec![ci, co, ce], hi, ho, he)
         }
         StdioPolicy::AllNull => {
             let (ci, co) = (open_nul(GENERIC_READ)?, open_nul(GENERIC_WRITE)?);
             let (hi, ho) = (ci.0, co.0);
-            (None, None, vec![ci, co], hi, ho, ho)
+            (None, None, None, vec![ci, co], hi, ho, ho)
         }
     };
     let handle_list: Vec<HANDLE> = child_handles.iter().map(|h| h.0).collect();
@@ -574,10 +579,31 @@ pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, Sa
     drop(thread_guard);
     let granted_rw = rw_guard.disarm();
 
+    let stderr_buf = parent_err.map(|h| {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let out = Arc::clone(&buf);
+        let mut file = unsafe { File::from_raw_handle(h.into_raw()) };
+        let _ = std::thread::Builder::new().name("cloak-ac-stderr".into()).spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = io::Read::read(&mut file, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() < 8192 {
+                    let take = (8192 - guard.len()).min(n);
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        });
+        buf
+    });
+
     Ok(ConfinedWinChild {
         pid: pi.dwProcessId,
         stdin: parent_in.map(|h| unsafe { File::from_raw_handle(h.into_raw()) }),
         stdout: parent_out.map(|h| unsafe { File::from_raw_handle(h.into_raw()) }),
+        stderr_buf,
         inner: WinChildInner { process: proc_guard, job: job_guard, profile: spec.profile, ephemeral_rw_dirs: granted_rw, exited: None },
     })
 }

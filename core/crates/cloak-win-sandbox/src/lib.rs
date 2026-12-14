@@ -30,6 +30,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SYSTEM_ROOT_DEFAULTS: [&str; 3] = [r"c:\windows", r"c:\program files", r"c:\program files (x86)"];
@@ -88,6 +89,7 @@ pub enum NetworkCapabilityPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdioPolicy {
     PipedStdioNullStderr,
+    PipedAll,
     AllNull,
 }
 
@@ -140,6 +142,7 @@ pub struct ConfinedWinChild {
     pid: u32,
     stdin: Option<File>,
     stdout: Option<File>,
+    stderr_buf: Option<Arc<Mutex<Vec<u8>>>>,
     inner: win::WinChildInner,
 }
 
@@ -147,6 +150,13 @@ impl ConfinedWinChild {
     pub fn pid(&self) -> u32 { self.pid }
     pub fn take_stdin(&mut self) -> Option<File> { self.stdin.take() }
     pub fn take_stdout(&mut self) -> Option<File> { self.stdout.take() }
+    /// Returns up to 8 KiB of captured stderr when spawned with [`StdioPolicy::PipedAll`].
+    pub fn stderr_tail(&self) -> String {
+        self.stderr_buf
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned())
+            .unwrap_or_default()
+    }
     pub fn try_wait(&mut self) -> Result<Option<u32>, SandboxError> { self.inner.wait_timeout(Duration::ZERO) }
     pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<u32>, SandboxError> { self.inner.wait_timeout(timeout) }
     pub fn wait(&mut self) -> Result<u32, SandboxError> { self.inner.wait_infinite() }
@@ -200,9 +210,15 @@ pub fn spawn_zero_network_node_worker(
     spawn_in_appcontainer(&AppContainerSpawnSpec {
         profile,
         network: NetworkCapabilityPolicy::ZeroNetwork,
-        stdio: StdioPolicy::PipedStdioNullStderr,
+        stdio: StdioPolicy::PipedAll,
         executable: node_bin.to_path_buf(),
-        args: vec![clean_script.into_os_string()],
+        // `worker_script` is already canonicalized and verified non-reparse above; skipping
+        // Node's JS `realpathSync` ancestor walk avoids `EPERM` on restricted drive/parent dirs.
+        args: vec![
+            OsString::from("--preserve-symlinks"),
+            OsString::from("--preserve-symlinks-main"),
+            clean_script.into_os_string(),
+        ],
         working_dir: worker_root.clone(),
         env: vec![(OsString::from("NODE_NO_WARNINGS"), OsString::from("1"))],
         readonly_dirs: vec![worker_root],

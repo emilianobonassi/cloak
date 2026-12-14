@@ -50,6 +50,7 @@ pub struct SandboxedOrbioWorker {
     #[cfg(target_os = "windows")]
     stdout: Option<BufReader<fs::File>>,
     next_cmd_id: u64,
+    #[cfg(not(target_os = "windows"))]
     stderr_log: PathBuf,
 }
 
@@ -74,6 +75,7 @@ impl SandboxedOrbioWorker {
 
         #[cfg(target_os = "windows")]
         {
+            let _ = stderr_log;
             let mut child = cloak_win_sandbox::spawn_zero_network_node_worker(
                 cloak_win_sandbox::AppContainerProfileId::OrbioIncognito,
                 node_bin,
@@ -84,7 +86,7 @@ impl SandboxedOrbioWorker {
             let stdout = child
                 .take_stdout()
                 .ok_or_else(|| OrbioError::WorkerUnavailable("worker stdout unavailable".into()))?;
-            Ok(Self { child, stdin, stdout: Some(BufReader::new(stdout)), next_cmd_id: 1, stderr_log })
+            Ok(Self { child, stdin, stdout: Some(BufReader::new(stdout)), next_cmd_id: 1 })
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -149,7 +151,14 @@ impl SandboxedOrbioWorker {
     }
 
     pub fn stderr_contents(&self) -> String {
-        fs::read_to_string(&self.stderr_log).unwrap_or_default()
+        #[cfg(target_os = "windows")]
+        {
+            self.child.stderr_tail()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::read_to_string(&self.stderr_log).unwrap_or_default()
+        }
     }
 
     fn write_json_line(&mut self, value: &Value) -> Result<(), OrbioError> {
@@ -273,7 +282,6 @@ impl SandboxedOrbioWorker {
             self.stdout = Some(stdout);
 
             if read_res? == 0 {
-                let err_tail = self.stderr_contents();
                 #[cfg(target_os = "windows")]
                 let exit_detail = match self.child.wait_timeout(Duration::from_millis(200)) {
                     Ok(Some(code)) => format!(" (exit 0x{code:08x})"),
@@ -281,6 +289,7 @@ impl SandboxedOrbioWorker {
                 };
                 #[cfg(not(target_os = "windows"))]
                 let exit_detail = "";
+                let err_tail = self.stderr_contents();
                 return Err(OrbioError::WorkerUnavailable(format!(
                     "Orbio Incognito worker exited unexpectedly.{exit_detail} {}",
                     err_tail.trim()
