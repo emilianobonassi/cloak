@@ -294,6 +294,15 @@ impl PhoneCompanionRuntime {
     async fn run_cmd_and_status(self: &Arc<Self>, runtime: &Arc<CloakRuntime>, payload: Value, start_if_unpaired: bool, sync_wallets: bool) -> Result<PhoneCompanionStatusDto, AppError> {
         self.run_cmd(payload).await?; Ok(self.status(runtime, start_if_unpaired, sync_wallets).await)
     }
+    pub async fn revoke_pairing(self: &Arc<Self>, runtime: &Arc<CloakRuntime>) -> Result<PhoneCompanionStatusDto, AppError> {
+        if check_companion_allowed(&runtime.door_state.config()).is_err() {
+            let _ = self.run_if_running(json!({ "command": "revoke" })).await;
+            self.shutdown();
+            for file in [STORE_FILE, TAILSCALE_ORIGIN_FILE] { let _ = fs::remove_file(self.data_dir.join(file)); }
+            return Ok(self.status(runtime, false, false).await);
+        }
+        self.run_cmd_and_status(runtime, json!({ "command": "revoke" }), false, false).await
+    }
     pub async fn status(self: &Arc<Self>, runtime: &Arc<CloakRuntime>, start_if_unpaired: bool, sync_wallets: bool) -> PhoneCompanionStatusDto {
         let (dev, ts, fp) = (device_display_name(), self.saved_tailscale_origin(), self.public_fingerprint());
         let build = |p: GoStatus, available, lan, problem| PhoneCompanionStatusDto {
@@ -705,14 +714,7 @@ tauri_rt_cmd!(pub create_phone_pairing_invite(tailscale_origin: Option<String>) 
     })
 });
 companion_status_cmd!(approve_phone_pairing(request_id: String) => (true, true) json!({ "command": "approve", "id": request_id }));
-tauri_rt_cmd!(pub revoke_phone_pairing() -> PhoneCompanionStatusDto, |rt| {
-    let restricted = check_companion_allowed(&rt.door_state.config()).is_err();
-    if !restricted || rt.phone_companion.is_helper_running() || rt.phone_companion.has_persisted_pairing() {
-        let _ = rt.phone_companion.run_cmd(json!({ "command": "revoke" })).await;
-    }
-    if restricted { rt.phone_companion.shutdown(); }
-    Ok(rt.phone_companion.status(rt, false, false).await)
-});
+tauri_rt_cmd!(pub revoke_phone_pairing() -> PhoneCompanionStatusDto, |rt| rt.phone_companion.revoke_pairing(rt).await);
 companion_status_cmd!(clear_phone_guardian_vault() => (true, false) json!({ "command": "vault-guardian-clear" }));
 companion_status_cmd!(cancel_phone_approval(approval_id: String) => (true, false) json!({ "command": "approval-cancel", "id": approval_id }));
 companion_status_cmd!(ack_phone_transfer(transfer_id: String) => (true, false) json!({ "command": "ack", "id": transfer_id }));
@@ -818,6 +820,30 @@ mod tests {
             assert!(!st.available, "companion must report unavailable for ({profile:?}, offline={offline})");
             assert!(st.detected_lan_origin.is_none(), "must skip LAN UDP probe when restricted");
             assert!(st.problem.is_some(), "must surface actionable policy notice");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_pairing_clears_persisted_state_offline_without_spawning_helper() {
+        for (profile, offline) in [
+            (SecurityProfile::LocalOnly, false),
+            (SecurityProfile::AnonCloud, false),
+            (SecurityProfile::PrivateCloud, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(STORE_FILE), b"sealed-pairing").unwrap();
+            fs::write(dir.path().join(TAILSCALE_ORIGIN_FILE), "https://pc.tail1234.ts.net:8443").unwrap();
+            let rt = Arc::new(CloakRuntime::open_in_dir(dir.path().to_path_buf(), dir.path().to_path_buf()));
+            rt.door_state.update_config(|c| {
+                c.set_security_profile(profile);
+                c.offline_session_enforced = offline;
+            });
+            assert!(rt.phone_companion.has_persisted_pairing());
+            let st = rt.phone_companion.revoke_pairing(&rt).await.unwrap();
+            assert!(!rt.phone_companion.is_helper_running(), "must never spawn cloak-handoff when restricted");
+            assert!(!rt.phone_companion.has_persisted_pairing(), "must remove persisted pairing file offline");
+            assert!(rt.phone_companion.saved_tailscale_origin().is_none(), "must remove persisted tailscale origin offline");
+            assert!(!st.available && st.detected_lan_origin.is_none() && st.saved_tailscale_origin.is_none() && st.problem.is_some());
         }
     }
 }
