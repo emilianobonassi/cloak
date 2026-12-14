@@ -2,6 +2,7 @@ import CloakChat
 import CloakControl
 import CloakDoor
 import CloakFFI
+import CloakSupervisor
 import CryptoKit
 import Foundation
 import Testing
@@ -245,7 +246,8 @@ struct PersonalAgentHomeStage12Tests {
         let rehearseRoot = try #require(try JSONSerialization.jsonObject(with: rehearseRes.data) as? [String: Any])
         let rehearseSC = try #require((rehearseRoot["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
         let propDict = try #require(rehearseSC["proposal"] as? [String: Any])
-        let proposalID = try #require(UUID(uuidString: try #require(propDict["proposalId"] as? String)))
+        let proposalIDStr = try #require(propDict["proposalId"] as? String)
+        let proposalID = try #require(UUID(uuidString: proposalIDStr))
         let proposalHash = try #require(propDict["proposalHash"] as? String)
         #expect(propDict["redactedTermCount"] as? Int == 1)
 

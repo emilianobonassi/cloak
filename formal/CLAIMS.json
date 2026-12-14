@@ -5,8 +5,8 @@
   "checker": "everystate@0.4.4",
   "pinnedBaselineCommit": "f94260c5",
   "suiteSummary": {
-    "tlaModelCount": 44,
-    "tlaConfigCount": 205,
+    "tlaModelCount": 46,
+    "tlaConfigCount": 214,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
     "lean4TheoremCount": 13,
@@ -230,6 +230,34 @@
       ],
       "bounds": "3 security profiles, boolean Tor/paused/wallet/pin states",
       "notClaimed": "Does not prevent host compromise or OS keychain tampering outside Cloak's process boundary"
+    },
+    {
+      "id": "CLOAK-AH-01",
+      "model": "formal/models/AgentHomeAuthority.tla",
+      "layer": "bounded_tla_agent_home_authority",
+      "property": "NoHardBlockedScopeGranted, NoAgentSelfEscalation, ChildGrantNeverWidensParent, NoClearnetUnderLocalOrAnon",
+      "plantedBugConfig": "AgentHomeUnsafeHardBlockGrant.cfg",
+      "codeMapped": [
+        "core/crates/cloak-core/src/agent_home.rs",
+        "core/crates/cloak-core/src/permissions.rs",
+        "app/Sources/CloakDoor/PermissionCenter.swift",
+        "app/Sources/CloakDoor/LocalContextAPI.swift"
+      ],
+      "bounds": "3 security profiles x owner/agent principals x parent/child grant narrowing lattice",
+      "notClaimed": "Does not defend against compromised host OS root/admin malware bypassing Cloak process boundaries"
+    },
+    {
+      "id": "CLOAK-AH-02",
+      "model": "formal/models/AgentHomeProposalAndHandoff.tla",
+      "layer": "bounded_tla_agent_home_handoff",
+      "property": "NoCommitOnStalePolicyEpoch, NoDeliveryOfTamperedHandoff, NoFalseStoppedWithoutConfirm",
+      "plantedBugConfig": "AgentHomeUnsafeEpochDrift.cfg",
+      "codeMapped": [
+        "core/crates/cloak-core/src/agent_home.rs",
+        "app/Sources/CloakControl/PersonalAgentHome.swift"
+      ],
+      "bounds": "Bounded policy epochs, single proposal/handoff digest check, and stop-request confirmation states",
+      "notClaimed": "Does not prove SHA-256 collision resistance or prevent offline filesystem tampering outside Cloak reads"
     },
     {
       "id": "CLOAK-PP-LEAN-01",

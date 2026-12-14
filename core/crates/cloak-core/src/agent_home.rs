@@ -829,7 +829,7 @@ fn evaluate_authority_inner(req: &AuthorityCheckRequest, now: DateTime<Utc>) -> 
     .into_iter()
     .flatten()
     .min();
-    ensure(!effective_cap.is_some_and(|cap| req.estimated_cost_micro_usd > cap), || AgentHomeError::denied("budget_exceeded", "Estimated cost exceeds effective Policy ∩ Project ∩ Grant cap."))?;
+    ensure(effective_cap.is_none_or(|cap| req.estimated_cost_micro_usd <= cap), || AgentHomeError::denied("budget_exceeded", "Estimated cost exceeds effective Policy ∩ Project ∩ Grant cap."))?;
     let requires_human_proposal = req.descriptor.owner_auth_required
         || matches!(req.descriptor.reversibility, ReversibilityClass::Compensatable | ReversibilityClass::Irreversible)
         || req.descriptor.risk_tier >= RiskTier::Tier2ExternalOrSpend;
@@ -1389,10 +1389,10 @@ fn read_file_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AgentHo
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = opts.open(path).map_err(|e| AgentHomeError::integrity("handoff_unreadable_or_symlink", format!("Could not safely open handoff '{}': {e}", path.display())))?;
+    let file = opts.open(path).map_err(|e| AgentHomeError::integrity("handoff_unreadable_or_symlink", format!("Could not safely open handoff '{}': {e}", path.display())))?;
     ensure(file.metadata()?.is_file(), || AgentHomeError::integrity("handoff_not_regular_file", format!("Refused non-regular handoff file '{}'.", path.display())))?;
     let mut buf = Vec::new();
-    file.by_ref().take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
     ensure(buf.len() <= max_bytes, || AgentHomeError::integrity("handoff_too_large", "Handoff artifact exceeds maximum size limit."))?;
     Ok(buf)
 }
