@@ -1,0 +1,203 @@
+import CloakChat
+import CloakControl
+import CloakDoor
+import CloakFFI
+import Foundation
+import Synchronization
+import Testing
+
+@Suite("Pearl Inference Integration, State-Machine Fixes & /break-ui Verification")
+struct PearlBreakUITests {
+    @Test("SM-05: Door.safeMicroUSD saturates safely on Inf, NaN, negative, and huge values without trapping")
+    func doorSafeMicroUSDNoTrap() {
+        #expect(Door.safeMicroUSD(tokens: 4_096, ratePerMillion: .infinity) == 0)
+        #expect(Door.safeMicroUSD(tokens: 4_096, ratePerMillion: .nan) == 0)
+        #expect(Door.safeMicroUSD(tokens: 4_096, ratePerMillion: -10.0) == 0)
+        #expect(Door.safeMicroUSD(tokens: 0, ratePerMillion: 15.0) == 0)
+        #expect(Door.safeMicroUSD(tokens: 4_096, ratePerMillion: 1e308) == UInt64.max)
+        #expect(Door.safeMicroUSD(tokens: 1_000, ratePerMillion: 15.0) == 15_000)
+    }
+
+    @Test("SM-06: All Pearl pre-charge error codes release reservations instead of charging ambiguous")
+    func pearlPreChargeErrorCodes() {
+        let preChargeCodes = [
+            "pearl_profile_blocked", "pearl_not_configured", "pearl_residency_mismatch",
+            "pearl_redirect_refused", "pearl_unauthorized", "pearl_credit_exhausted",
+            "pearl_model_not_found", "pearl_bad_request", "pearl_rate_limited",
+            "pearl_spend_cap_exceeded", "pearl_tor_required", "pearl_schema_invalid",
+        ]
+        for code in preChargeCodes {
+            #expect(Door.isDefinitePreChargeCode(code), "Expected \(code) to be definite pre-charge")
+        }
+        #expect(!Door.isDefinitePreChargeCode("pearl_upstream_error", status: 502))
+        #expect(Door.isDefinitePreChargeCode("unknown_code", status: 402))
+    }
+
+    @Test("SM-06: PermissionCenter coalesces concurrent prompts and charges post-hoc spend on consumed grants")
+    @MainActor
+    func permissionCenterCoalescingAndPostHocSpend() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-pearl-perm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let clock = Mutex(Date(timeIntervalSince1970: 1_760_000_000))
+        let center = PermissionCenter(folder: root, now: { clock.withLock { $0 } })
+        let appID = UUID()
+        var promptCount = 0
+        center.onRequestPermission = { _ in
+            promptCount += 1
+            try? await Task.sleep(for: .milliseconds(30))
+            return .allowForOneHour(categories: Set(AIProfileCategory.allCases), inferenceBudgetMicroUSD: 1_000_000)
+        }
+
+        async let first = center.authorize(appID: appID, appName: "OpenCode", scope: .readProjects, endpoint: "mcp:cloak_pearl_status", purpose: "Check Pearl")
+        async let second = center.authorize(appID: appID, appName: "OpenCode", scope: .readProjects, endpoint: "mcp:cloak_pearl_list_models", purpose: "List models")
+        let (r1, r2) = await (first, second)
+        #expect(promptCount == 1, "Concurrent requests for same (appID, scope) must coalesce into 1 modal prompt")
+        if case .allowed = r1 {} else { Issue.record("Expected first coalesced request to be allowed") }
+        if case .allowed = r2 {} else { Issue.record("Expected second coalesced request to be allowed via newly created 1h grant") }
+
+        // Advance clock 60s past 1h expiry (still within 5-min in-flight settlement grace window) and record spend.
+        clock.withLock { $0 = $0.addingTimeInterval(3_660) }
+        center.recordInferenceSpend(for: appID, microUSD: 250_000)
+        let spent = center.grants.first { $0.appID == appID }?.inferenceSpentMicroUSD ?? 0
+        #expect(spent == 250_000, "In-flight inference spend must be recorded even if grant expired mid-flight")
+    }
+
+    @Test("SM-12 & SM-14: LocalContextSnapshot propagates live SecurityProfile and CloudSpendAnalytics filters Pearl")
+    func contextProfileAndSpendAnalyticsPearl() {
+        let defSnap = LocalContextSnapshot()
+        #expect(defSnap.securityProfile == "localOnly")
+        let liveSnap = LocalContextSnapshot(securityProfile: "privateCloud", pearlHasAPIKey: true, pearlDataDir: "/tmp/cloak")
+        #expect(liveSnap.securityProfile == "privateCloud")
+        #expect(liveSnap.pearlHasAPIKey)
+
+        #expect(CloudSpendAnalytics.ProviderFilter.pearl.matches(providerID: "pearl"))
+        #expect(!CloudSpendAnalytics.ProviderFilter.pearl.matches(providerID: "venice"))
+        #expect(CloudSpendAnalytics.displayName(for: "pearl") == "Pearl")
+    }
+
+    @Test("/break-ui #7: Deterministic formatting, pluralization, pricing unknown, epoch safety, and progress clamping")
+    func pearlFormattingWorstCases() {
+        #expect(PearlFormatting.formatCount(0, singular: "model", plural: "models") == "0 models")
+        #expect(PearlFormatting.formatCount(1, singular: "model", plural: "models") == "1 model")
+        #expect(PearlFormatting.formatCount(1_000, singular: "model", plural: "models") == "1,000 models")
+        #expect(PearlFormatting.formatLatencyMs(0) == "1 ms")
+
+        #expect(PearlFormatting.formatMicroUSD(nil) == "Pricing unknown")
+        #expect(PearlFormatting.formatRatePerMillion(nil) == "Pricing unknown")
+        #expect(PearlFormatting.formatRatePerMillion(.infinity) == "Pricing unknown")
+        #expect(PearlFormatting.formatRatePerMillion(.nan) == "Pricing unknown")
+        #expect(PearlFormatting.formatRatePerMillion(-1.5) == "Pricing unknown")
+        #expect(PearlFormatting.formatPricingPair(input: nil, output: 1.0) == "Pricing unknown")
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        #expect(PearlFormatting.formatRelativeTimestamp(Date(timeIntervalSince1970: 0), now: now) == "Unknown")
+        #expect(PearlFormatting.formatRelativeTimestamp(Date(timeIntervalSince1970: -50), now: now) == "Unknown")
+        #expect(PearlFormatting.formatRelativeTimestamp(now.addingTimeInterval(-12), now: now) == "just now")
+        #expect(PearlFormatting.formatRelativeTimestamp(now.addingTimeInterval(-300), now: now) == "5m ago")
+        #expect(PearlFormatting.formatRelativeTimestamp(now.addingTimeInterval(-7_200), now: now) == "2h ago")
+        #expect(PearlFormatting.formatRelativeTimestamp(now.addingTimeInterval(-172_800), now: now) == "2d ago")
+        #expect(PearlFormatting.formatRelativeTimestamp(now.addingTimeInterval(-14 * 86_400), now: now) != "just now")
+
+        #expect(PearlFormatting.clampedSpendProgress(spentMicroUSD: 500, capMicroUSD: 0) == 0.0)
+        #expect(PearlFormatting.clampedSpendProgress(spentMicroUSD: 2_000, capMicroUSD: 1_000) == 1.0)
+        #expect(PearlFormatting.clampedSpendProgress(spentMicroUSD: 500, capMicroUSD: 1_000) == 0.5)
+    }
+
+    @Test("Custom HTTPS residency SSRF parity, local spend caps, and inline base64-only vision URI validation")
+    func pearlClientValidation() {
+        #expect(PearlFormatting.validateCustomHTTPSURL("https://eu-proxy.pearl.example.com/v1") == nil)
+        #expect(PearlFormatting.validateCustomHTTPSURL("https://[2606:4700::1]/v1") == nil)
+        for badURL in [
+            "http://inference.pearlresearch.ai/v1",
+            "https://localhost:8443/v1",
+            "https://localhost./v1",
+            "https://sub.localhost/v1",
+            "https://127.0.0.1/v1",
+            "https://127.0.0.2/v1",
+            "https://127.1/v1",
+            "https://2130706433/v1",
+            "https://0.0.0.1/v1",
+            "https://169.254.169.254/v1",
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
+            "https://100.127.255.254/v1",
+            "https://[::1]/v1",
+            "https://[::]/v1",
+            "https://[fe80::1]/v1",
+            "https://[fc00::1]/v1",
+            "https://[fd12::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::ffff:100.64.0.1]/v1",
+            "https://user:pass@example.com/v1",
+            "https://example.com/v1/../admin",
+            "https://example.com/v1?x=1",
+        ] {
+            #expect(PearlFormatting.validateCustomHTTPSURL(badURL) != nil, "Expected SSRF rejection for \(badURL)")
+        }
+
+        #expect(PearlFormatting.validateInlineVisionDataURI("") == nil)
+        #expect(PearlFormatting.validateInlineVisionDataURI("data:image/png;base64,iVBORw0KGgo=") == nil)
+        #expect(PearlFormatting.validateInlineVisionDataURI("https://evil.example.com/pic.png") != nil)
+
+        // Watchdog P1 regression: local per-request and daily spend cap enforcement before dispatch.
+        let capped = PearlConnectionProfileDTO(dailySpendCapMicroUsd: 1_000_000, perRequestCapMicroUsd: 250_000)
+        #expect(PearlFormatting.checkLocalSpendCap(profile: capped, spentTodayMicroUSD: 100_000, estimatedTurnMicroUSD: 100_000) == nil)
+        #expect(PearlFormatting.checkLocalSpendCap(profile: capped, spentTodayMicroUSD: 0, estimatedTurnMicroUSD: 300_000) != nil)
+        #expect(PearlFormatting.checkLocalSpendCap(profile: capped, spentTodayMicroUSD: 900_000, estimatedTurnMicroUSD: 200_000) != nil)
+        #expect(PearlFormatting.checkLocalSpendCap(profile: capped, spentTodayMicroUSD: UInt64.max - 10, estimatedTurnMicroUSD: 100) != nil)
+    }
+
+    @Test("/break-ui 5-state dataset (Empty, One, Demo, Worst, 1,000 rows) + FFI contract")
+    func pearlFiveStateBreakUIAndFFI() throws {
+        let worstStrings = [
+            "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen",
+            "نور الهدى عبد الرحمن",
+            "👩🏽‍💻 Priya · <script>alert(1)</script> · [link](https://evil.example)",
+            "https://inference-eu.pearlresearch.ai/v1/unbreakable/segment/without/spaces/2026",
+        ]
+        for modeCount in [0, 1, 3, 12, 1_000] {
+            let models = (0..<modeCount).map { i in
+                PearlModelRecordDTO(
+                    id: modeCount >= 12 ? "pearl-eu/\(worstStrings[i % worstStrings.count])-\(i)" : "pearl/m-\(i)",
+                    contextWindow: modeCount >= 12 ? 1_048_576 : 131_072,
+                    inputUsdPerMtok: i == 0 && modeCount >= 12 ? nil : 0.45,
+                    outputUsdPerMtok: i == 0 && modeCount >= 12 ? nil : 1.35,
+                    capabilities: PearlCapability.allCases
+                )
+            }
+            let snap = PearlCatalogSnapshotDTO(
+                residency: .enterpriseEu,
+                endpointOrigin: "inference-eu.pearlresearch.ai",
+                keyFingerprintPrefix: "deadbeef",
+                fetchedAt: .now,
+                models: models
+            )
+            let encoded = try JSONEncoder().encode(snap)
+            let decoded = try JSONDecoder().decode(PearlCatalogSnapshotDTO.self, from: encoded)
+            #expect(decoded.models.count == modeCount)
+        }
+
+        // Verify live Rust FFI bridge for pearl.mcp_tools, pearl.validate_json, and pearl.gate_tool_call.
+        let toolsData = try CloakFFI.invokeRawJSONData("pearl.mcp_tools")
+        let toolsObj = try JSONSerialization.jsonObject(with: toolsData) as? [String: Any]
+        let toolDefs = (toolsObj?["tools"] as? [[String: Any]]) ?? []
+        #expect(toolDefs.count == 6)
+
+        let valJSON = #"{"candidate":"{\"ok\":true}","schema":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}}"#
+        let valData = try CloakFFI.invokeRawJSONData("pearl.validate_json", rawParamsJSON: valJSON)
+        let valRes = try JSONDecoder().decode(PearlSchemaValidationResultDTO.self, from: valData)
+        #expect(valRes.valid)
+        #expect(valRes.validatedBy == "Cloak")
+
+        let gateJSON = #"{"name":"read_file","arguments":"{\"token\":\"sk-prl-infapi-0123456789abcdef01234567\"}"}"#
+        let gateData = try CloakFFI.invokeRawJSONData("pearl.gate_tool_call", rawParamsJSON: gateJSON)
+        let gateRes = try JSONDecoder().decode(PearlToolCallGateResultDTO.self, from: gateData)
+        #expect(gateRes.riskTier == .secretBearing)
+        #expect(gateRes.decision.decision == "blocked")
+    }
+}
