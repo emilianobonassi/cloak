@@ -1,8 +1,63 @@
 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import CloakChat
 import Foundation
+import SwiftUI
+
+enum BreakUIFixtureMode: String, CaseIterable, Identifiable {
+    case live = "Live", demo = "Demo", worst = "Worst case", empty = "Empty", one = "One", many = "1,000 rows"
+    var id: Self { self }
+}
 
 extension ModelSharingSection {
+    var activeStatus: ModelShareStatusDTO? {
+        breakUIMode == .live ? status : Self.syntheticStatus(mode: breakUIMode)
+    }
+
+    var activeBrowse: OpenFaceBrowseDTO? {
+        breakUIMode == .live ? browseResult : Self.syntheticBrowse(mode: breakUIMode)
+    }
+
+    var activeInspect: LocalTorrentInspectDTO? {
+        breakUIMode == .worst ? Self.syntheticWorstInspect() : inspectResult
+    }
+
+    var activeSnapshotInfo: OpenFaceSnapshotSyncDTO? {
+        breakUIMode == .live ? snapshotInfo : Self.syntheticSnapshotInfo(mode: breakUIMode)
+    }
+
+    var activePirateFaceHome: PirateFaceHomeDTO? {
+        breakUIMode == .live ? pirateFaceHome : Self.syntheticPirateFaceHome(mode: breakUIMode)
+    }
+
+    var activePirateFaceLookup: PirateFaceLookupDTO? {
+        breakUIMode == .live ? pirateFaceState.lookup : Self.syntheticPirateFaceLookup(mode: breakUIMode)
+    }
+
+    var isLiveFixtureMode: Bool {
+        breakUIMode == .live
+    }
+
+    @ViewBuilder
+    var devFixtureBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Text("Dev UI Test:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
+                    Picker("Fixture", selection: $breakUIMode) {
+                        ForEach(BreakUIFixtureMode.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().controlSize(.mini)
+                }
+                HStack(spacing: 6) {
+                    Text("Dev UI Test:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
+                    Picker("Fixture", selection: $breakUIMode) {
+                        ForEach(BreakUIFixtureMode.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.menu).labelsHidden().controlSize(.small)
+                    Spacer(minLength: 0)
+                }
+            }
+        }.padding(6).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     static func syntheticItem(
         repoId: String, rev: String, upstream: String, h1: String, h2: String, health: String,
         torrentUrl: String, license: String? = "Apache-2.0", denial: String? = nil, bytes: UInt64,
@@ -10,13 +65,20 @@ extension ModelSharingSection {
         formats: [String] = ["gguf"], pickles: [String] = [], pythonFiles: [String] = [],
         witnessLabels: [String] = ["openface-witness-1"], seeding: Bool = true,
         mirrorUrl: String = "https://openface.co", includeFileList: Bool = false,
-        isOfficialOrg: Bool? = nil, typosquatOf: String? = nil
+        isOfficialOrg: Bool? = nil, typosquatOf: String? = nil,
+        includeIncompleteSplitShards: Bool = false
     ) -> OpenFaceBrowseDTO.Item {
         let sel = includeFileList ? OpenFaceSelection(id: "sel-\(h1)", mirrorUrl: mirrorUrl, repoType: "model", repoId: repoId, revision: rev, subset: "", partIndex: 0, partTotal: 0, archiveOnly: true, trustPolicyVersion: "openface-witness-v2", infohashV1: h1, infohashV2: h2, manifestSha256: h2, signedPayloadSha256: h2) : nil
         let fileRows: [OpenFaceBrowseDTO.File]? = includeFileList ? (1...files).map { idx in
-            let path: String = if idx == 1 {
+            let path: String = if includeIncompleteSplitShards && idx == 1 {
+                "model-Q4_K_M-00001-of-00003.gguf"
+            } else if includeIncompleteSplitShards && idx == 2 {
+                "model-Q4_K_M-00003-of-00003.gguf"
+            } else if idx == 1 {
                 "model-Q4_K_M.gguf"
             } else if idx == 2 && formats.contains("gguf") {
+                "model-Q8_0.gguf"
+            } else if includeIncompleteSplitShards && idx == 3 && formats.contains("gguf") {
                 "model-Q8_0.gguf"
             } else {
                 "weights/shard-\(String(format: "%04d", idx))-northwind.safetensors"
@@ -45,14 +107,13 @@ extension ModelSharingSection {
             ])
         case .worst:
             return OpenFaceBrowseDTO(mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", note: note, total: 1_000_000, stats: .init(verified_repos: 1_000_000, endangered_count: 12_840, active_swarm_seeders: 999_999), items: [
-                syntheticItem(repoId: "qwen-official/Qwen3.8-235B-A22B-Instruct-Benachrichtigungseinstellungen-GGUF-Q4_K_M-FINAL-revised-v12", rev: r40("a"), upstream: "https://huggingface.co/example", h1: r40("a"), h2: r64("b"), health: "endangered", torrentUrl: "https://example.test/t.torrent", license: "   \t  ", denial: "missing", bytes: 498_474_749_563, seeders: 1_000_000, files: 60, witnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], pythonFiles: ["modeling_custom.py", "configuration_custom.py"], seeding: false, mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", includeFileList: true, isOfficialOrg: false, typosquatOf: "Qwen"),
+                syntheticItem(repoId: "qwen-official/Qwen3.8-235B-A22B-Instruct-Benachrichtigungseinstellungen-GGUF-Q4_K_M-FINAL-revised-v12", rev: r40("a"), upstream: "https://huggingface.co/example", h1: r40("a"), h2: r64("b"), health: "endangered", torrentUrl: "https://example.test/t.torrent", license: "   \t  ", denial: "missing", bytes: 498_474_749_563, seeders: 1_000_000, files: 60, witnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], pythonFiles: ["modeling_custom.py", "configuration_custom.py"], seeding: false, mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", includeFileList: true, isOfficialOrg: false, typosquatOf: "Qwen", includeIncompleteSplitShards: true),
                 syntheticItem(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-model-<script>alert(1)</script>", rev: r40("c"), upstream: "https://huggingface.co/example2", h1: r40("c"), h2: r64("d"), health: "   ", torrentUrl: "https://example.test/t2.torrent", license: nil, bytes: 0, seeders: 0, trackerSeeders: 0, files: 1, witnesses: 2, formats: [], witnessLabels: ["openface-witness-1", "openface-epyc-datasets"], seeding: false, includeFileList: true),
             ])
         case .many, .live:
             let rev40 = r40("f")
             let items = (1...1_000).map { i in
-                let h1 = String(format: "%040x", i)
-                let h2 = String(format: "%064x", i)
+                let h1 = String(format: "%040x", i), h2 = String(format: "%064x", i)
                 return syntheticItem(repoId: "community-archive/open-model-variant-\(String(format: "%04d", i))", rev: rev40, upstream: "https://huggingface.co/example/\(i)", h1: h1, h2: h2, health: i % 3 == 0 ? "endangered" : "vulnerable", torrentUrl: "https://example.test/\(i).torrent", bytes: UInt64(i) * 512_000_000, seeders: UInt64(i), files: 4, witnesses: 2)
             }
             return OpenFaceBrowseDTO(mirrorUrl: "https://openface.co", note: note, total: 1_000, stats: .init(verified_repos: 1_000, endangered_count: 333, active_swarm_seeders: 500_500), items: items)
@@ -98,59 +159,50 @@ extension ModelSharingSection {
         case .empty:
             return nil
         case .one:
-            return .init(fromCache: true, notModified: true, staleFallback: false, sourceUrl: "https://openface.co", viaTor: false, cachePath: "/tmp/catalog-snapshot.jsonl", fetchedAt: "2026-12-13T18:00:00Z", totalEntries: 1, verifiedEntries: 1, rejectedEntries: 0)
+            return .init(notModified: true, staleFallback: false, viaTor: false, verifiedEntries: 1, rejectedEntries: 0)
         case .demo:
-            return .init(fromCache: true, notModified: true, staleFallback: false, sourceUrl: openFaceOnionURL, viaTor: true, cachePath: "/tmp/catalog-snapshot.jsonl", fetchedAt: "2026-12-13T18:00:00Z", totalEntries: 428, verifiedEntries: 428, rejectedEntries: 0)
+            return .init(notModified: true, staleFallback: false, viaTor: true, verifiedEntries: 428, rejectedEntries: 0)
         case .worst:
-            return .init(fromCache: true, notModified: false, staleFallback: true, sourceUrl: openFaceOnionURL, viaTor: true, cachePath: "/tmp/catalog-snapshot.jsonl", fetchedAt: "2026-12-13T18:00:00Z", totalEntries: 1_000_012, verifiedEntries: 1_000_000, rejectedEntries: 12)
+            return .init(notModified: false, staleFallback: true, viaTor: true, verifiedEntries: 1_000_000, rejectedEntries: 12)
         case .many, .live:
-            return .init(fromCache: true, notModified: false, staleFallback: false, sourceUrl: "https://openface.co", viaTor: false, cachePath: "/tmp/catalog-snapshot.jsonl", fetchedAt: "2026-12-13T18:00:00Z", totalEntries: 1_000, verifiedEntries: 1_000, rejectedEntries: 0)
+            return .init(notModified: false, staleFallback: false, viaTor: false, verifiedEntries: 1_000, rejectedEntries: 0)
         }
     }
 
     static func syntheticPirateFaceHome(mode: BreakUIFixtureMode) -> PirateFaceHomeDTO? {
         switch mode {
         case .empty:
-            return .init(apiBase: "https://pirateface.co", viaTor: false, spotlights: [], needsSeeders: [], makers: [], note: "Empty Pirate Face Spotlight fixture.")
+            return .init(spotlights: [], needsSeeders: [], note: "Empty Pirate Face Spotlight fixture.")
         case .one:
             return .init(
-                apiBase: "https://pirateface.co",
-                viaTor: false,
                 spotlights: [
-                    .init(repoId: "j/x", infohash: String(repeating: "1", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "1", count: 40))", license: "MIT", seeders: 1, targetSeeders: 100, progressPct: 1, sizeBytes: 1, seedingEligible: true, openfaceWitnessVerified: true)
+                    .init(repoId: "j/x", infohash: String(repeating: "1", count: 40), license: "MIT", seeders: 1, targetSeeders: 100, progressPct: 1, sizeBytes: 1, seedingEligible: true, openfaceWitnessVerified: true)
                 ],
                 needsSeeders: [.init(repoId: "j/x", requestCount: 1)],
-                makers: [],
                 note: "Single-item Pirate Face Spotlight fixture."
             )
         case .demo:
             return .init(
-                apiBase: "https://pirateface.co",
-                viaTor: true,
                 spotlights: [
-                    .init(repoId: "OBLITERATUS/Inkling-2-Mini-OBLITERATED", infohash: String(repeating: "4", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "4", count: 40))", license: "Apache-2.0", seeders: 121, targetSeeders: 1_000, progressPct: 12, sizeBytes: 6_140_000_000, seedingEligible: true, openfaceWitnessVerified: true),
-                    .init(repoId: "Qwen/Qwen4-35B-A3B", infohash: String(repeating: "5", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "5", count: 40))", license: "Apache-2.0", seeders: 312, targetSeeders: 1_000, progressPct: 31, sizeBytes: 22_400_000_000, seedingEligible: true, openfaceWitnessVerified: false, isOfficialOrg: true),
+                    .init(repoId: "OBLITERATUS/Inkling-2-Mini-OBLITERATED", infohash: String(repeating: "4", count: 40), license: "Apache-2.0", seeders: 121, targetSeeders: 1_000, progressPct: 12, sizeBytes: 6_140_000_000, seedingEligible: true, openfaceWitnessVerified: true),
+                    .init(repoId: "Qwen/Qwen4-35B-A3B", infohash: String(repeating: "5", count: 40), license: "Apache-2.0", seeders: 312, targetSeeders: 1_000, progressPct: 31, sizeBytes: 22_400_000_000, seedingEligible: true, openfaceWitnessVerified: false, isOfficialOrg: true),
                 ],
                 needsSeeders: [
                     .init(repoId: "Qwen/Qwen3.5-4B-MLX-4bit", requestCount: 19),
                     .init(repoId: "thinkingmachines/Inkling-2-Mini", requestCount: 14),
                 ],
-                makers: [],
                 note: "Demo Pirate Face Spotlight & rescue campaign fixture."
             )
         case .worst:
             return .init(
-                apiBase: "https://pirateface.co",
-                viaTor: true,
                 spotlights: [
-                    .init(repoId: "qwen-official/Inkling-2-Mini-Benachrichtigungseinstellungen-<script>alert(1)</script>", infohash: String(repeating: "a", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))", license: "   ", seeders: 999_999, targetSeeders: 1_000_000, progressPct: 99, sizeBytes: 498_474_749_563, seedingEligible: false, openfaceWitnessVerified: false, isOfficialOrg: false, typosquatOf: "Qwen"),
-                    .init(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-OBLITERATED", infohash: String(repeating: "b", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "b", count: 40))", license: "Apache-2.0", seeders: 2, targetSeeders: 100, progressPct: 2, sizeBytes: 0, seedingEligible: true, openfaceWitnessVerified: true),
+                    .init(repoId: "qwen-official/Inkling-2-Mini-Benachrichtigungseinstellungen-<script>alert(1)</script>", infohash: String(repeating: "a", count: 40), license: "   ", seeders: 999_999, targetSeeders: 1_000_000, progressPct: 99, sizeBytes: 498_474_749_563, seedingEligible: false, openfaceWitnessVerified: false, isOfficialOrg: false, typosquatOf: "Qwen"),
+                    .init(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-OBLITERATED", infohash: String(repeating: "b", count: 40), license: "Apache-2.0", seeders: 2, targetSeeders: 100, progressPct: 2, sizeBytes: 0, seedingEligible: true, openfaceWitnessVerified: true),
                 ],
                 needsSeeders: [
                     .init(repoId: "northwind-ai-research-collective/extremely-long-unbreakable-model-name-without-spaces", requestCount: 999_999),
                     .init(repoId: "Đặng-Thị-Ngọc-Hân/نور-الهدى-rescue", requestCount: 42),
                 ],
-                makers: [],
                 note: "Worst-case Pirate Face Spotlight fixture (RTL, XSS literal, extreme counts, missing license)."
             )
         case .many, .live:
@@ -163,17 +215,12 @@ extension ModelSharingSection {
         let rev = String(repeating: "4", count: 40)
         let isWorst = mode == .worst
         return .init(
-            apiBase: "https://pirateface.co",
             repoId: isWorst ? "northwind-ai-research-collective/Inkling-2-Mini-Benachrichtigungseinstellungen-<script>alert(1)</script>" : "OBLITERATUS/Inkling-2-Mini-OBLITERATED",
             revision: rev,
-            source: "pirateface",
-            status: "ready",
             license: isWorst ? nil : "Apache-2.0",
             seeders: isWorst ? 999_999 : 121,
             leechers: isWorst ? 12_345 : 8,
             infohash: rev,
-            magnet: "magnet:?xt=urn:btih:\(rev)",
-            torrentUrl: "https://pirateface.co/api/torrents/\(rev).torrent",
             hfBacked: true,
             activeQuant: "q4_k_m",
             files: [
@@ -182,8 +229,8 @@ extension ModelSharingSection {
                 .init(path: "LICENSE", sha256: String(repeating: "3", count: 64)),
             ],
             quants: [
-                .init(quantId: "q4_k_m", label: "Q4_K_M · Q8_0", revision: rev, fileCount: 3, weightFiles: ["Inkling-2-Mini-Q4_K_M.gguf", "Inkling-2-Mini-Q8_0.gguf"], pickleWarningFiles: [], hasPythonCode: false),
-                .init(quantId: "bf16", label: "safetensors", revision: rev, fileCount: 8, weightFiles: ["model.safetensors"], pickleWarningFiles: isWorst ? ["legacy.pkl"] : [], hasPythonCode: isWorst),
+                .init(quantId: "q4_k_m", label: "Q4_K_M · Q8_0"),
+                .init(quantId: "bf16", label: "safetensors"),
             ],
             pickleWarningFiles: isWorst ? ["legacy_head.pkl", "adapter_v1.bin"] : [],
             hasPythonCode: isWorst,

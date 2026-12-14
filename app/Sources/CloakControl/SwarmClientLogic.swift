@@ -209,6 +209,7 @@ public struct SwarmPirateFaceDownloadPin: Equatable, Sendable {
     public let quant: String?
     public let includePatterns: [String]
     public let licenseHint: String?
+    public let estimatedBytes: UInt64
 
     public init(
         repoId: String,
@@ -217,7 +218,8 @@ public struct SwarmPirateFaceDownloadPin: Equatable, Sendable {
         expectedManifestFingerprint: String?,
         quant: String?,
         includePatterns: [String],
-        licenseHint: String?
+        licenseHint: String?,
+        estimatedBytes: UInt64 = 0
     ) {
         self.repoId = repoId
         self.expectedRevision = expectedRevision
@@ -226,6 +228,7 @@ public struct SwarmPirateFaceDownloadPin: Equatable, Sendable {
         self.quant = quant
         self.includePatterns = includePatterns
         self.licenseHint = licenseHint
+        self.estimatedBytes = estimatedBytes
     }
 }
 
@@ -239,16 +242,20 @@ public struct SwarmPirateFaceLookupState<Lookup: Sendable>: Sendable {
     public var selectedQuantID: String = ""
     public var selectedOptionID: String = ""
     public var licenseHint: String?
+    public var estimatedBytes: UInt64 = 0
     public var pendingP2P: SwarmPirateFaceDownloadPin?
     public private(set) var lastError: String?
 
     public init() {}
 
-    public mutating func beginLookup(licenseHint: String?) -> Int {
+    public mutating func beginLookup(licenseHint: String?, estimatedBytes: UInt64 = 0) -> Int {
         seq += 1
         isLoading = true
         lastError = nil
         self.licenseHint = licenseHint
+        if estimatedBytes > 0 {
+            self.estimatedBytes = estimatedBytes
+        }
         return seq
     }
 
@@ -259,6 +266,7 @@ public struct SwarmPirateFaceLookupState<Lookup: Sendable>: Sendable {
         selectedQuantID = ""
         selectedOptionID = ""
         licenseHint = nil
+        estimatedBytes = 0
         pendingP2P = nil
         lastError = nil
     }
@@ -302,8 +310,229 @@ public enum SwarmSha256BannerState: Equatable, Sendable {
     case pirateFacePolicyDenied(error: String)
 }
 
+/// Canonical security-posture decision for OpenFace / Model Swarm browsing, downloads, and Tor routing.
+/// Uses Cloak's exact profile titles ("Local only", "Anon only", "All modes") and fails closed on unknown inputs.
+public struct SwarmPostureDecision: Equatable, Sendable {
+    public let httpsAllowed: Bool
+    public let p2pModeAllowed: Bool
+    public let p2pAllowed: Bool
+    public let torControlPlaneAllowed: Bool
+    public let effectiveControlPlaneTor: Bool
+    public let canQueryControlPlane: Bool
+    public let canBrowseCatalog: Bool
+    public let needsStartTor: Bool
+    public let canOfferLocalSnapshotSwitch: Bool
+    public let canOfferClearnetOpenFaceSwitch: Bool
+    public let catalogBlockedReason: String?
+    public let spotlightTorBlockedReason: String?
+    public let httpsBlockedReason: String?
+    public let p2pBlockedReason: String?
+}
+
+/// Pre-flight disk-space check matching Rust `coordinator.rs` reservation math
+/// (`payload * (supportsHardLinks ? 1 : 2) + clamp(payload / 10, 1 MiB, 256 MiB)`).
+public enum SwarmDiskCheckResult: Equatable, Sendable {
+    case unknown
+    case sufficient(requiredBytes: UInt64, availableBytes: UInt64)
+    case insufficient(
+        requiredBytes: UInt64,
+        availableBytes: UInt64,
+        shortfallBytes: UInt64,
+        requiresDoubleSpace: Bool
+    )
+}
+
 /// Pure, testable Swarm client helpers shared between `RegentsCloak` UI and `CloakTests`.
 public enum SwarmClientLogic {
+    /// Evaluates the full privacy-mode, Offline Session, Tor, `.onion`, Local Snapshot, and helper matrix.
+    public static func evaluatePosture(
+        profileRaw: String,
+        offlineSessionEnforced: Bool,
+        useTorControlPlane: Bool,
+        mirrorIsOnion: Bool,
+        torSocketAvailable: Bool,
+        offlineSnapshotOnly: Bool,
+        sandboxEnforced: Bool,
+        workerBinaryAvailable: Bool
+    ) -> SwarmPostureDecision {
+        let isLocalOnly = profileRaw == "localOnly"
+        let isAnonOnly = profileRaw == "anonCloud"
+        let isAllModes = profileRaw == "privateCloud"
+        let knownProfile = isLocalOnly || isAnonOnly || isAllModes
+
+        let httpsAllowed = !offlineSessionEnforced && (isLocalOnly || isAllModes)
+        let p2pModeAllowed = !offlineSessionEnforced && isAllModes
+        let p2pAllowed = p2pModeAllowed && sandboxEnforced && workerBinaryAvailable
+        let torControlPlaneAllowed = !offlineSessionEnforced && (isAnonOnly || isAllModes)
+        let effectiveControlPlaneTor = useTorControlPlane || mirrorIsOnion || isAnonOnly
+        let canQueryControlPlane = !offlineSessionEnforced && knownProfile && (
+            effectiveControlPlaneTor ? (torControlPlaneAllowed && torSocketAvailable) : httpsAllowed
+        )
+        let canBrowseCatalog = offlineSnapshotOnly || canQueryControlPlane
+        let needsStartTor = !offlineSessionEnforced && effectiveControlPlaneTor && torControlPlaneAllowed && !torSocketAvailable
+        let torDisabledInLocalOnly = !offlineSessionEnforced && effectiveControlPlaneTor && isLocalOnly
+
+        let torLocalOnlyCopy = "Tor catalog routing is disabled in Local only mode. Switch to Anon only or All modes for Tor, or use openface.co or Local Snapshot."
+        let catalogBlockedReason: String?
+        if canBrowseCatalog {
+            catalogBlockedReason = nil
+        } else if offlineSessionEnforced {
+            catalogBlockedReason = "Offline Session is active. Switch to Local Snapshot to search your cached Ed25519-verified catalog with zero network egress."
+        } else if torDisabledInLocalOnly {
+            catalogBlockedReason = torLocalOnlyCopy
+        } else if needsStartTor {
+            catalogBlockedReason = "Start Tor to query .onion or Tor-routed catalog mirrors, or switch to Local Snapshot."
+        } else {
+            catalogBlockedReason = "Browsing requires Local only or All modes with Offline Session off, or Local Snapshot."
+        }
+
+        let httpsBlockedReason: String?
+        if httpsAllowed {
+            httpsBlockedReason = nil
+        } else if offlineSessionEnforced {
+            httpsBlockedReason = "Downloads are paused while Offline Session is on."
+        } else if isAnonOnly {
+            httpsBlockedReason = "Direct HTTPS downloads are off in Anon only mode. Switch to Local only or All modes to download."
+        } else {
+            httpsBlockedReason = "Direct HTTPS downloads are disabled in the active privacy mode."
+        }
+
+        let p2pBlockedReason: String?
+        if p2pAllowed {
+            p2pBlockedReason = nil
+        } else if offlineSessionEnforced {
+            p2pBlockedReason = "P2P is paused while Offline Session is on."
+        } else if !isAllModes {
+            p2pBlockedReason = "P2P requires All modes."
+        } else {
+            p2pBlockedReason = "P2P requires the confined transfer helper."
+        }
+
+        return SwarmPostureDecision(
+            httpsAllowed: httpsAllowed,
+            p2pModeAllowed: p2pModeAllowed,
+            p2pAllowed: p2pAllowed,
+            torControlPlaneAllowed: torControlPlaneAllowed,
+            effectiveControlPlaneTor: effectiveControlPlaneTor,
+            canQueryControlPlane: canQueryControlPlane,
+            canBrowseCatalog: canBrowseCatalog,
+            needsStartTor: needsStartTor,
+            canOfferLocalSnapshotSwitch: !offlineSnapshotOnly && !canBrowseCatalog,
+            canOfferClearnetOpenFaceSwitch: torDisabledInLocalOnly && !offlineSnapshotOnly,
+            catalogBlockedReason: catalogBlockedReason,
+            spotlightTorBlockedReason: torDisabledInLocalOnly ? torLocalOnlyCopy : nil,
+            httpsBlockedReason: httpsBlockedReason,
+            p2pBlockedReason: p2pBlockedReason
+        )
+    }
+
+    /// Computes required staging + commit disk space matching Rust `coordinator.rs` (`STORE-03`).
+    public static func requiredDownloadBytes(payloadBytes: UInt64, supportsHardLinks: Bool) -> UInt64 {
+        let oneMiB: UInt64 = 1_048_576
+        let maxOverhead: UInt64 = 256 * oneMiB
+        let overhead = min(max(payloadBytes / 10, oneMiB), maxOverhead)
+        let (doubled, doubledOverflow) = payloadBytes.multipliedReportingOverflow(by: 2)
+        let baseSpace = supportsHardLinks ? payloadBytes : (doubledOverflow ? UInt64.max : doubled)
+        let (total, totalOverflow) = baseSpace.addingReportingOverflow(overhead)
+        return totalOverflow ? UInt64.max : total
+    }
+
+    /// Resolves payload bytes for either a selected quantization option or the full listing.
+    public static func selectedDownloadBytes(
+        itemTotalBytes: UInt64,
+        selectedOptionID: String,
+        options: [SwarmQuantOption]
+    ) -> UInt64 {
+        if !selectedOptionID.isEmpty,
+           let opt = options.first(where: { $0.id == selectedOptionID }),
+           opt.totalBytes > 0 {
+            return opt.totalBytes
+        }
+        return itemTotalBytes
+    }
+
+    /// Evaluates whether the destination volume has enough free space before starting a download.
+    public static func checkDownloadDiskSpace(
+        payloadBytes: UInt64,
+        availableBytes: UInt64?,
+        supportsHardLinks: Bool
+    ) -> SwarmDiskCheckResult {
+        guard payloadBytes > 0, let availableBytes else {
+            return .unknown
+        }
+        let required = requiredDownloadBytes(payloadBytes: payloadBytes, supportsHardLinks: supportsHardLinks)
+        if availableBytes >= required {
+            return .sufficient(requiredBytes: required, availableBytes: availableBytes)
+        }
+        return .insufficient(
+            requiredBytes: required,
+            availableBytes: availableBytes,
+            shortfallBytes: required - availableBytes,
+            requiresDoubleSpace: !supportsHardLinks
+        )
+    }
+
+    /// Formats an actionable disk-space blocker message for insufficient free space.
+    public static func diskSpaceInsufficientMessage(
+        _ check: SwarmDiskCheckResult,
+        formatBytes: (UInt64) -> String
+    ) -> String? {
+        guard case .insufficient(let required, let available, let shortfall, let doubleSpace) = check else {
+            return nil
+        }
+        let note = doubleSpace ? " (2× reserved on volumes without hard links)" : ""
+        return "Not enough disk space: need \(formatBytes(required))\(note), \(formatBytes(available)) free. Free at least \(formatBytes(shortfall)) or pick a smaller quant."
+    }
+
+    /// Translates low-level Rust FFI errors into calm, actionable user copy without hiding failures.
+    public static func friendlyError(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Operation failed. Try again."
+        }
+        let lower = trimmed.lowercased()
+        let rules: [([String], String)] = [
+            (["symlink", "eloop", "clone_nofollow", "non-regular"],
+             "Cloak blocked a symbolic link or non-regular file for safety. Choose a folder with real model files instead of symlinks."),
+            (["ed25519", "witness verification", "invalid attestation", "signature_v2", "infohash_v1", "infohash_v2", "piece_length", "hashmismatch", "size mismatch", "failed verification"],
+             "Verification blocked this model because its Ed25519 signature or SHA-256 manifest did not match. Refresh the catalog or try another mirror."),
+            (["corrupt gzip", "safety cap", "-byte cap", "invalid openface payload"],
+             "The catalog response was malformed or exceeded Cloak's safety limit. Retry or switch to another OpenFace mirror."),
+            (["insufficientspace", "no space left", "enospc"],
+             "Not enough free disk space for this model and its temporary verification headroom. Free space or pick a smaller quant."),
+            (["no cached openface snapshot"],
+             "No local OpenFace snapshot is cached yet. Click Sync Snapshot once while online or over Tor for offline search and cross-seeding."),
+            (["permissive spdx", "rightsdenied"],
+             "Seeding is unavailable because this model's license is missing or outside Cloak's permissive open-weight SPDX allowlist."),
+            (["tor socks", "socks5h", "tor is not running", "tor routing"],
+             "Tor connection failed or is disabled in the current privacy mode. Start Tor in Anon only or All modes, or switch to openface.co or Local Snapshot."),
+            (["sandboxunavailable", "confined transfer helper"],
+             "The confined P2P transfer helper is unavailable. Use verified HTTPS download instead."),
+        ]
+        for (needles, message) in rules where needles.contains(where: lower.contains) {
+            return message
+        }
+        return trimmed
+    }
+
+    /// Provides clear rescue guidance for endangered (<3 seeders) models without auto-enabling seeding.
+    public static func endangeredRescueHint(
+        health: String,
+        seederCount: UInt64,
+        seedingEligible: Bool
+    ) -> String? {
+        let isEndangered = health.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "endangered" || seederCount < 3
+        guard isEndangered else {
+            return nil
+        }
+        guard seedingEligible else {
+            return "Low seeder count (<3), download-only because the license is missing or non-permissive."
+        }
+        if seederCount == 0 {
+            return "Endangered (0 P2P · WebSeed active). Download over HTTPS, then enable Seed (1 MiB/s) in Verified local bundles to preserve this swarm."
+        }
+        return "Endangered (<3 seeders). Download and verify, then enable Seed (1 MiB/s) in Verified local bundles to help keep this swarm alive."
+    }
     /// Offline SHA-256 inspect MUST NEVER trigger a remote Pirate Face POST automatically.
     public static func offlineSha256InspectIncludesPirateFace() -> Bool {
         false
