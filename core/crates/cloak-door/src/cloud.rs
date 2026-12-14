@@ -515,7 +515,7 @@ impl CloudRouteSettings {
             prime_team_id: cfg.prime_team_id.clone(), prime_show_gateway_models: cfg.prime_show_gateway_models, openrouter_require_zdr: cfg.openrouter_require_zdr,
             openrouter_allowed_hosts: cfg.openrouter_allowed_hosts.clone(), openrouter_attribution: cfg.openrouter_attribution, engy_require_zdr: cfg.engy_require_zdr,
             engy_allowed_regions: cfg.engy_allowed_regions.clone(), engy_request_toploc: cfg.engy_request_toploc, chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, orbio_tor: cfg.orbio_tor,
-            pearl_residency: cloak_core::PearlResidency::Global, pearl_custom_base_url: None, pearl_tor: false,
+            pearl_residency: cfg.pearl_residency, pearl_custom_base_url: cfg.pearl_custom_base_url.clone(), pearl_tor: cfg.pearl_tor,
             spend_policy: cfg.spend_policy.clone(), security_profile: cfg.security_profile(), } } }
 enum VenicePayer { Key(String), Wallet { address: String, key: WalletSigningKey } }
 /// The helper for `service` (NEAR or Phala), so a missing helper is named for the service asked.

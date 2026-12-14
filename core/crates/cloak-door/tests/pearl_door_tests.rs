@@ -330,3 +330,61 @@ async fn watchdog_pearl_mcp_enforces_offline_session_fail_closed() {
     assert_eq!(local_body["result"]["structuredContent"]["offlineSessionEnforced"], json!(true));
     assert_eq!(local_body["result"]["structuredContent"]["allowedBySecurityProfile"], json!(false));
 }
+
+#[test]
+fn watchdog_p1_cloud_route_settings_preserves_pearl_residency_custom_url_and_tor() {
+    // 1. Enterprise EU + Tor MUST NOT silently downgrade to Global clearnet via CloudRouteSettings::from_config.
+    let mut eu_cfg = CloakConfig::default();
+    eu_cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    eu_cfg.firewall_snapshot.token_tor = false;
+    eu_cfg.pearl_residency = PearlResidency::EnterpriseEu;
+    eu_cfg.pearl_tor = true;
+
+    let eu_settings = CloudRouteSettings::from_config(&eu_cfg);
+    assert_eq!(eu_settings.pearl_residency, PearlResidency::EnterpriseEu);
+    assert!(eu_settings.pearl_tor, "pearl_tor must stay true even when token_tor is false");
+    assert_eq!(eu_settings.pearl_custom_base_url, None);
+
+    let prepared_eu = compat_prepare_request(
+        DoorRoute::Pearl,
+        &eu_settings,
+        "/chat/completions",
+        "POST",
+        Some(json!({"model": "pearl/eu-1", "messages": [{"role": "user", "content": "hi"}]})),
+    ).unwrap();
+    assert_eq!(prepared_eu.url, format!("{PEARL_EU_BASE_URL}/chat/completions"));
+    assert!(!prepared_eu.url.starts_with(PEARL_GLOBAL_BASE_URL));
+
+    // 2. Enterprise Custom HTTPS + Tor preserves custom base URL and Tor flag.
+    let mut custom_cfg = CloakConfig::default();
+    custom_cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    custom_cfg.pearl_residency = PearlResidency::EnterpriseCustom;
+    custom_cfg.pearl_custom_base_url = Some("https://eu-proxy.pearl.example.com/v1".into());
+    custom_cfg.pearl_tor = true;
+
+    let custom_settings = CloudRouteSettings::from_config(&custom_cfg);
+    assert_eq!(custom_settings.pearl_residency, PearlResidency::EnterpriseCustom);
+    assert_eq!(custom_settings.pearl_custom_base_url.as_deref(), Some("https://eu-proxy.pearl.example.com/v1"));
+    assert!(custom_settings.pearl_tor);
+
+    let prepared_custom = compat_prepare_request(
+        DoorRoute::Pearl,
+        &custom_settings,
+        "/models",
+        "GET",
+        None,
+    ).unwrap();
+    assert_eq!(prepared_custom.url, "https://eu-proxy.pearl.example.com/v1/models");
+
+    // 3. Persistence round-trip + backwards-compatible serde defaults for legacy config.json files.
+    let saved = serde_json::to_vec(&custom_cfg).unwrap();
+    let reloaded: CloakConfig = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(reloaded.pearl_residency, PearlResidency::EnterpriseCustom);
+    assert_eq!(reloaded.pearl_custom_base_url.as_deref(), Some("https://eu-proxy.pearl.example.com/v1"));
+    assert!(reloaded.pearl_tor);
+
+    let legacy: CloakConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.pearl_residency, PearlResidency::Global);
+    assert_eq!(legacy.pearl_custom_base_url, None);
+    assert!(!legacy.pearl_tor);
+}

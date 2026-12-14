@@ -639,9 +639,9 @@ impl CloakRuntime {
         let ok = |r: DoorRoute| profile.allows_route(r) && match r {
             DoorRoute::Local => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
+            DoorRoute::Pearl => !cfg.pearl_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
             | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::Phala
-            | DoorRoute::Pearl
             | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => !sw.token_tor,
             DoorRoute::Tempo | DoorRoute::Zkapi => false,
         };
@@ -1915,7 +1915,7 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
     let sent = SentRequestDto {
         turn_id: request.turn_id.to_string(), sent_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         route: request.route, model: request.model.clone(), destination: request.route.destination_host().into(),
-        via_tor: match request.route { DoorRoute::Near => fw.near_tor, DoorRoute::Zkapi => true, DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor, _ => fw.token_tor },
+        via_tor: match request.route { DoorRoute::Near => fw.near_tor, DoorRoute::Zkapi => true, DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor, DoorRoute::Pearl => cfg.pearl_tor, _ => fw.token_tor },
         message: protected_prompt(&protected.data).ok_or_else(unreadable_message)?,
         rewritten_locally: matches!(request.wording, TurnWording::Reworded { .. }),
         masked_count: protected.masked_count as u32, masked_kinds: masked_kinds(&redaction_map),
@@ -1996,6 +1996,7 @@ async fn resolve_compat_route_auth(
     let via_tor = match route {
         DoorRoute::PrimeInference => cfg.prime_tor,
         DoorRoute::OrbioGateway => cfg.orbio_tor,
+        DoorRoute::Pearl => cfg.pearl_tor,
         _ => cfg.firewall_snapshot.token_tor,
     };
     let key = if route == DoorRoute::OrbioGateway {

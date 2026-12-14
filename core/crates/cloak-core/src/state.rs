@@ -413,6 +413,12 @@ pub struct CloakConfig {
     #[serde(default)]
     pub orbio_tor: bool,
     #[serde(default)]
+    pub pearl_residency: crate::pearl::PearlResidency,
+    #[serde(default)]
+    pub pearl_custom_base_url: Option<String>,
+    #[serde(default)]
+    pub pearl_tor: bool,
+    #[serde(default)]
     pub offline_session_enforced: bool,
     #[serde(skip)]
     pub config_load_error: Option<String>,
@@ -557,6 +563,9 @@ impl Default for CloakConfig {
             engy_request_toploc: false,
             chutes_e2ee_enabled: false,
             orbio_tor: false,
+            pearl_residency: crate::pearl::PearlResidency::Global,
+            pearl_custom_base_url: None,
+            pearl_tor: false,
             offline_session_enforced: false,
             config_load_error: None,
             quarantined_config_path: None,
