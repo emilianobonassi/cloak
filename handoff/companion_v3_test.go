@@ -56,9 +56,9 @@ func TestApprovalBindingV3MatchesSharedJcsVectors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("keygen: %v", err)
 		}
-		pubStr := "ed25519:" + base64.StdEncoding.EncodeToString(pub)
+		pubStr := "ed25519-base64:" + base64.StdEncoding.EncodeToString(pub)
 		msg := append([]byte("v3|approved|"), canon...)
-		sig := "ed25519:" + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
+		sig := "ed25519-base64:" + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
 		if !verifyApprovalBindingV3Signature(pubStr, sig, b, "approved") {
 			t.Fatal("expected valid ApprovalBindingV3 signature to verify")
 		}
@@ -66,7 +66,7 @@ func TestApprovalBindingV3MatchesSharedJcsVectors(t *testing.T) {
 		if verifyApprovalBindingV3Signature(pubStr, sig, b, "rejected") {
 			t.Fatal("expected decision-flip replay to fail closed")
 		}
-		bareSig := "ed25519:" + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, canon))
+		bareSig := "ed25519-base64:" + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, canon))
 		if verifyApprovalBindingV3Signature(pubStr, bareSig, b, "approved") {
 			t.Fatal("expected bare canon signature without decision prefix to fail closed")
 		}
