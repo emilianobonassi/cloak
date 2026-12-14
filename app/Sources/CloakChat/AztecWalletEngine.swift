@@ -369,212 +369,33 @@ public struct AztecTransport: Sendable {
         let env = ["HOME": dirs.data.path, "TMPDIR": dirs.tmp.path, "CLOAK_AZTEC_DATA_DIR": dirs.data.path]
         let spawned: SandboxedWalletProcess.Spawned
         do { spawned = try SandboxedWalletProcess.spawn(binaryPath: binaryURL.path, policy: policy, env: env) } catch { throw .stopped }
-        let pipe = try PipeActor(spawned: spawned)
-        return Self(sendRequest: { try await pipe.exchange($0, opId: $1, broker: $2) }, stop: { await pipe.stop() }, isRunning: { await pipe.running })
-    }
-    private struct OwnedReaderHandles: @unchecked Sendable {
-        let stdout: FileHandle
-        let wakeRead: FileHandle
-    }
-    private struct UncheckedProcessBox: @unchecked Sendable {
-        let process: Process
-    }
-    private final class PipeResources: @unchecked Sendable {
-        let process: Process
-        let stdin: FileHandle
-        let wakeWrite: FileHandle
-        private struct QueueState {
-            var closed = false
-            var buffered: [Data] = []
-            var readers: [CheckedContinuation<Data?, Never>] = []
-        }
-        private let state = OSAllocatedUnfairLock(initialState: QueueState())
-        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle) {
-            self.process = process
-            self.stdin = stdin
-            self.wakeWrite = wakeWrite
-        }
-        var isRunning: Bool { !state.withLock { $0.closed } && process.isRunning }
-        func yieldLine(_ line: Data) {
-            let reader: CheckedContinuation<Data?, Never>? = state.withLock { s in
-                guard !s.closed else { return nil }
-                if !s.readers.isEmpty { return s.readers.removeFirst() }
-                s.buffered.append(line)
-                return nil
-            }
-            if let reader {
-                reader.resume(returning: line)
-            } else if !isRunning {
-                var copy = line
-                Places.zeroize(&copy)
-            }
-        }
-        func finishLines() {
-            let readers: [CheckedContinuation<Data?, Never>] = state.withLock { s in
-                s.closed = true
-                for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
-                s.buffered.removeAll()
-                let pending = s.readers
-                s.readers.removeAll()
-                return pending
-            }
-            readers.forEach { $0.resume(returning: nil) }
-        }
-        func nextLine() async -> Data? {
-            await withCheckedContinuation { cont in
-                let immediate: (ready: Bool, value: Data?) = state.withLock { s in
-                    if !s.buffered.isEmpty { return (true, s.buffered.removeFirst()) }
-                    if s.closed { return (true, nil) }
-                    s.readers.append(cont)
-                    return (false, nil)
-                }
-                if immediate.ready { cont.resume(returning: immediate.value) }
-            }
-        }
-        func terminate() {
-            let (first, readers): (Bool, [CheckedContinuation<Data?, Never>]) = state.withLock { s in
-                if s.closed { return (false, []) }
-                s.closed = true
-                for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
-                s.buffered.removeAll()
-                let pending = s.readers
-                s.readers.removeAll()
-                return (true, pending)
-            }
-            readers.forEach { $0.resume(returning: nil) }
-            guard first else { return }
-            var byte: UInt8 = 1
-            _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
-            try? wakeWrite.close()
-            try? stdin.close()
-            if process.isRunning {
-                process.terminate()
-                let box = UncheckedProcessBox(process: process)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) {
-                    let pid = box.process.processIdentifier
-                    if box.process.isRunning && pid > 0 {
-                        _ = Darwin.kill(pid, SIGKILL)
-                    }
-                }
-            }
-        }
-        deinit { terminate() }
-    }
-    private actor PipeActor {
-        private let resources: PipeResources
-        private var busy = false
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-        init(spawned: SandboxedWalletProcess.Spawned) throws(AztecWalletError) {
-            let wake = Pipe()
-            guard fcntl(wake.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
-                try? spawned.stdin.close()
-                try? spawned.stdout.close()
-                if spawned.process.isRunning { spawned.process.terminate() }
-                throw .stopped
-            }
-            let res = PipeResources(process: spawned.process, stdin: spawned.stdin, wakeWrite: wake.fileHandleForWriting)
-            self.resources = res
-            let handles = OwnedReaderHandles(stdout: spawned.stdout, wakeRead: wake.fileHandleForReading)
-            DispatchQueue(label: "sh.regents.cloak.aztec.transport.io").async {
-                var readBuf = [UInt8](repeating: 0, count: 65_536)
-                var lineBuf = Data()
-                defer {
-                    Places.zeroize(&lineBuf)
-                    Places.zeroize(&readBuf)
-                    try? handles.stdout.close()
-                    try? handles.wakeRead.close()
-                    res.finishLines()
-                }
-                let outFD = handles.stdout.fileDescriptor
-                let wakeFD = handles.wakeRead.fileDescriptor
-                while true {
-                    var pfds = [
-                        pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
-                        pollfd(fd: wakeFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
-                    ]
-                    let pr = Darwin.poll(&pfds, 2, -1)
-                    if pr < 0 {
-                        if errno == EINTR { continue }
-                        break
-                    }
-                    if pfds[1].revents != 0 { break }
-                    if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                        let n = Darwin.read(outFD, &readBuf, readBuf.count)
-                        if n > 0 {
-                            lineBuf.append(contentsOf: readBuf[0..<n])
-                            readBuf.withUnsafeMutableBytes { raw in
-                                if let base = raw.baseAddress { _ = Darwin.memset_s(base, raw.count, 0, n) }
+        let pipe: SandboxedLinePipe
+        do { pipe = try SandboxedLinePipe(spawned: spawned, queueLabel: "sh.regents.cloak.aztec.transport.io") } catch { throw .stopped }
+        return Self(
+            sendRequest: { line, opId, broker in
+                do {
+                    return try await pipe.exchange(line) { buf in
+                        if let req = try? JSONDecoder().decode(AztecBrokerRequest.self, from: buf),
+                           req.type == "broker_http" {
+                            let reply: AztecBrokerReply
+                            if let rejected = AztecBrokerPolicy.rejectDisallowedRequest(req, activeOpId: opId) {
+                                reply = rejected
+                            } else {
+                                reply = await broker(req)
                             }
-                            if lineBuf.count > 16 << 20 { break }
-                            while let nl = lineBuf.firstIndex(of: 0x0A) {
-                                let count = lineBuf.distance(from: lineBuf.startIndex, to: nl)
-                                let line = Data(lineBuf[lineBuf.startIndex..<nl])
-                                lineBuf.withUnsafeMutableBytes { raw in
-                                    if let base = raw.baseAddress { _ = Darwin.memset_s(base, raw.count, 0, count + 1) }
-                                }
-                                lineBuf.removeFirst(count + 1)
-                                if lineBuf.isEmpty { lineBuf = Data() }
-                                res.yieldLine(line)
-                            }
-                        } else if n == 0 || errno != EINTR {
-                            break
+                            return .reply(try JSONEncoder().encode(reply))
                         }
+                        return .finished(buf)
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw AztecWalletError.stopped
                 }
-            }
-        }
-        deinit { resources.terminate() }
-        var running: Bool { resources.isRunning }
-        func stop() {
-            resources.terminate()
-            waiters.forEach { $0.resume() }
-            waiters.removeAll()
-        }
-        private func writeLine(_ data: Data) throws {
-            var payload = data
-            payload.append(0x0A)
-            defer { Places.zeroize(&payload) }
-            guard running else { throw AztecWalletError.stopped }
-            do { try resources.stdin.write(contentsOf: payload) } catch {
-                stop()
-                throw AztecWalletError.stopped
-            }
-        }
-        func exchange(_ line: Data, opId: String, broker: @escaping BrokerHandler) async throws -> Data {
-            if busy { await withCheckedContinuation { waiters.append($0) } }
-            busy = true
-            defer {
-                if !waiters.isEmpty { waiters.removeFirst().resume() } else { busy = false }
-            }
-            try Task.checkCancellation()
-            try writeLine(line)
-            let res = resources
-            while true {
-                let nextLine = await withTaskCancellationHandler {
-                    await res.nextLine()
-                } onCancel: {
-                    res.terminate()
-                }
-                guard var buf = nextLine else {
-                    stop()
-                    throw Task.isCancelled ? CancellationError() : AztecWalletError.stopped
-                }
-                if let req = try? JSONDecoder().decode(AztecBrokerRequest.self, from: buf), req.type == "broker_http" {
-                    Places.zeroize(&buf)
-                    let reply: AztecBrokerReply
-                    if let rejected = AztecBrokerPolicy.rejectDisallowedRequest(req, activeOpId: opId) {
-                        reply = rejected
-                    } else {
-                        reply = await broker(req)
-                    }
-                    var enc = try JSONEncoder().encode(reply)
-                    defer { Places.zeroize(&enc) }
-                    try writeLine(enc)
-                    continue
-                }
-                return buf
-            }
-        }
+            },
+            stop: { await pipe.stop() },
+            isRunning: { await pipe.running }
+        )
     }
 }
 

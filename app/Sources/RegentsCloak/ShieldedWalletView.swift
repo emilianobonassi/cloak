@@ -123,6 +123,8 @@ struct ShieldedWalletView: View {
             TacitWorkspaceView()
         case .seal:
             SealWorkspaceView()
+        case .zama:
+            ZamaWorkspaceView()
         #endif
         }
     }
@@ -244,8 +246,15 @@ private struct PrivateRailIcon: View {
         #if CLOAK_DEV_PRIVATE_FUNDS
         case .tacit: .tacit
         case .seal: .seal
+        case .zama: nil
         #endif
         }
+    }
+    private var fallbackSymbol: String {
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        if rail == .zama { return "lock.doc" }
+        #endif
+        return "square.grid.2x2"
     }
     var body: some View {
         if rail == .evm && paired {
@@ -253,7 +262,7 @@ private struct PrivateRailIcon: View {
         } else if let asset {
             BrandLogoView(asset: asset, size: size)
         } else {
-            Image(systemName: "square.grid.2x2").font(.system(size: size * 0.85, weight: .semibold)).frame(width: size, height: size)
+            Image(systemName: fallbackSymbol).font(.system(size: size * 0.85, weight: .semibold)).frame(width: size, height: size)
         }
     }
 }
@@ -279,6 +288,7 @@ private struct PrivateFundsSidebar: View {
                 #endif
                 sidebarButton(.tacit)
                 sidebarButton(.seal)
+                sidebarButton(.zama)
             }
             .padding(10)
         }
@@ -368,6 +378,13 @@ private struct PrivateFundsOverviewView: View {
                 badgeColor: .indigo,
                 subtitle: "Post-quantum hash-based SNARK pool (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes.",
                 websiteURL: URL(string: "https://sealpool.app")
+            ),
+            PrivateRailCatalogItem(
+                rail: .zama,
+                badge: "Sepolia Preview · All modes",
+                badgeColor: .teal,
+                subtitle: "Confidential tokens — encrypted amounts with Cloak review, Access view, and agent proposals (addresses stay public).",
+                websiteURL: URL(string: "https://docs.zama.org")
             ),
         ]
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV

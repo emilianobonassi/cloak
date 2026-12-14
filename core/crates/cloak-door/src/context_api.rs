@@ -529,6 +529,8 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => Some(ContextPermissionScope::ReadLibraryFiles),
                         "cloak_yukon_inspect_checkout" => Some(ContextPermissionScope::ReadLibraryFiles),
                         "cloak_yukon_ledger" if action != Some("list") => Some(ContextPermissionScope::WriteDrafts),
+                        #[cfg(feature = "dev-private-funds")]
+                        "cloak_zama_propose_payment" => Some(ContextPermissionScope::WriteDrafts),
                         _ => Some(ContextPermissionScope::ReadProjects),
                     };
                     let auth_res = match required_scope {

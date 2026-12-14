@@ -1,0 +1,17 @@
+{
+  "name": "cloak-zama-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dev-only sandboxed Zama Confidential Tokens worker (zero direct network, telemetry off, memory-only decryption cache, GenericSigner over Cloak stdio IPC).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/worker.test.mjs"
+  },
+  "optionalDependencies": {
+    "@zama-fhe/sdk": "0.1.0"
+  }
+}

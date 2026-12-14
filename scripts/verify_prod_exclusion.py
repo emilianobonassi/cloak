@@ -58,6 +58,10 @@ FORBIDDEN_PATH_SUBSTRINGS = (
     "seal-cli",
     "seal-mono-repo",
     "sealpool.app",
+    "anon_funds_zama",
+    "zama-worker",
+    "@zama-fhe",
+    "tfhe_bg",
 )
 
 FORBIDDEN_EXTENSIONS = {
@@ -74,7 +78,7 @@ FORBIDDEN_DYLIB_RE = re.compile(
 )
 
 FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
-    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited|cloak_seal_helper|seal-cli-wallet|sealpool\.app|cloak_seal_mainnet_audited)",
+    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited|cloak_seal_helper|seal-cli-wallet|sealpool\.app|cloak_seal_mainnet_audited|cloak_zama_|dispatch_zama|zama_chain_rpc|zama_fhe_rpc|zama_relayer|ZamaWalletEngine|anon_funds_zama|cloak_zama_mainnet_audited)",
     re.IGNORECASE,
 )
 DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}
