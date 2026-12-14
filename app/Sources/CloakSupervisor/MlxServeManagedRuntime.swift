@@ -4,6 +4,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import os
+import Synchronization
 
 public enum ManagedMlxEnginePreference: String, CaseIterable, Identifiable, Codable, Sendable {
     case vmlxWorker = "vmlx_worker"
@@ -94,10 +95,27 @@ public actor MlxServeManagedRuntime {
     }
 
     public struct RunningTarget: Equatable, Sendable {
+        internal let runID: UUID
         public let baseURL: URL
         public let servedModelID: String
         public let pid: Int32
         public let wasWarm: Bool
+
+        public init(baseURL: URL, servedModelID: String, pid: Int32, wasWarm: Bool) {
+            self.runID = UUID()
+            self.baseURL = baseURL
+            self.servedModelID = servedModelID
+            self.pid = pid
+            self.wasWarm = wasWarm
+        }
+
+        internal init(runID: UUID, baseURL: URL, servedModelID: String, pid: Int32, wasWarm: Bool) {
+            self.runID = runID
+            self.baseURL = baseURL
+            self.servedModelID = servedModelID
+            self.pid = pid
+            self.wasWarm = wasWarm
+        }
     }
 
     public struct LaunchSpec: Equatable, Sendable {
@@ -161,21 +179,31 @@ public actor MlxServeManagedRuntime {
     private var pendingStart: PendingStart?
     private let governor: CloakFFIHandle?
     private let restAfter: @Sendable () -> Duration?
-    private var onStateChanged: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)?
+    private let stateClock = Mutex<UInt64>(0)
+    private var onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?
     private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "mlx-serve-managed")
 
     public init(
         memoryGovernor: CloakFFIHandle? = nil,
         restAfter: @escaping @Sendable () -> Duration? = { nil },
-        onStateChanged: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)? = nil
+        onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)? = nil
     ) {
         self.governor = memoryGovernor
         self.restAfter = restAfter
         self.onStateChanged = onStateChanged
     }
 
-    public func setStateObserver(_ observer: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)?) {
+    public func setStateObserver(_ observer: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?) {
         self.onStateChanged = observer
+    }
+
+    /// Advances the shared monotonic state generation so synchronous `@MainActor` clears
+    /// (such as `unloadLocalModels()` / `shutDown()`) reject earlier out-of-order callbacks.
+    public nonisolated func bumpStateGeneration() -> UInt64 {
+        stateClock.withLock {
+            $0 &+= 1
+            return $0
+        }
     }
 
     public var isActiveOrStarting: Bool {
@@ -200,7 +228,8 @@ public actor MlxServeManagedRuntime {
 
     private func notifyState(_ snapshot: RuntimeSnapshot?) {
         guard let observer = onStateChanged else { return }
-        Task { @MainActor in observer(snapshot) }
+        let generation = bumpStateGeneration()
+        Task { @MainActor in observer(generation, snapshot) }
     }
 
     /// Reserves an ephemeral TCP port bound strictly to `127.0.0.1`.
@@ -557,6 +586,7 @@ public actor MlxServeManagedRuntime {
 
     /// Reuses an already-warm resident Seatbelt `mlx-serve` process for `(modelID, modelPath)` or
     /// serializes a verified cold launch under `MemoryGovernor` mutual exclusion.
+    /// Re-validates actor state in a loop after every suspension point to prevent re-entrancy races.
     public func ensureRunning(
         manifest: Manifest,
         layout: Layout,
@@ -566,65 +596,94 @@ public actor MlxServeManagedRuntime {
         onHealthProgress: (@Sendable (MlxServeHealthProbe) -> Void)? = nil
     ) async throws -> RunningTarget {
         let canonicalModel = try Self.canonicalSafePath(modelPath)
-        if var pending = pendingStart {
-            if pending.modelID == modelID && pending.modelPath == canonicalModel {
-                pending.waiters += 1
-                pendingStart = pending
-                let pendingID = pending.id
-                let pendingTask = pending.task
-                let target = try await withTaskCancellationHandler {
-                    try await pendingTask.value
-                } onCancel: {
-                    Task { await self.cancelPendingWaiter(id: pendingID) }
-                }
-                return RunningTarget(baseURL: target.baseURL, servedModelID: target.servedModelID, pid: target.pid, wasWarm: false)
-            }
-            pendingStart = nil
-            pending.task.cancel()
-            _ = try? await pending.task.value
-            try Task.checkCancellation()
-        }
+        var unhealthyRunIDs: Set<UUID> = []
 
-        if let current = active, current.process.isRunning,
-           current.modelID == modelID, current.modelPath == canonicalModel {
-            current.idleRestTask?.cancel()
-            active?.idleRestTask = nil
-            if await Self.probeHealth(baseURL: current.baseURL) == .ready {
+        while true {
+            try Task.checkCancellation()
+
+            if var pending = pendingStart {
+                if pending.modelID == modelID && pending.modelPath == canonicalModel {
+                    pending.waiters += 1
+                    pendingStart = pending
+                    let pendingID = pending.id
+                    let pendingTask = pending.task
+                    let target = try await withTaskCancellationHandler {
+                        try await pendingTask.value
+                    } onCancel: {
+                        Task { await self.cancelPendingWaiter(id: pendingID) }
+                    }
+                    guard active?.id == target.runID, active?.process.isRunning == true else {
+                        continue
+                    }
+                    return RunningTarget(
+                        runID: target.runID,
+                        baseURL: target.baseURL,
+                        servedModelID: target.servedModelID,
+                        pid: target.pid,
+                        wasWarm: false
+                    )
+                }
+                pendingStart = nil
+                pending.task.cancel()
+                _ = try? await pending.task.value
+                continue
+            }
+
+            if let current = active, current.process.isRunning,
+               current.modelID == modelID, current.modelPath == canonicalModel,
+               !unhealthyRunIDs.contains(current.id) {
+                let probedID = current.id
+                let probedURL = current.baseURL
+                let probe = await Self.probeHealth(baseURL: probedURL)
+                if probe == .ready,
+                   let live = active,
+                   live.id == probedID,
+                   live.process.isRunning,
+                   pendingStart == nil {
+                    return RunningTarget(
+                        runID: live.id,
+                        baseURL: live.baseURL,
+                        servedModelID: live.servedModelID,
+                        pid: live.process.processIdentifier,
+                        wasWarm: true
+                    )
+                }
+                if probe != .ready {
+                    unhealthyRunIDs.insert(probedID)
+                }
+                continue
+            }
+
+            // No suspension point between the checks above and assigning `pendingStart`, so
+            // Swift actor isolation prevents overwriting another caller's concurrent launch.
+            let pendingID = UUID()
+            let task = Task<RunningTarget, any Error> {
+                let url = try await self.start(
+                    manifest: manifest,
+                    layout: layout,
+                    modelPath: modelPath,
+                    modelID: modelID,
+                    estimatedBytes: estimatedBytes,
+                    onHealthProgress: onHealthProgress
+                )
+                guard let cur = self.active, cur.baseURL == url, cur.process.isRunning else {
+                    throw MlxServeManagedError.spawnFailed("managed mlx-serve stopped before accepting requests.")
+                }
                 return RunningTarget(
-                    baseURL: current.baseURL,
-                    servedModelID: current.servedModelID,
-                    pid: current.process.processIdentifier,
-                    wasWarm: true
+                    runID: cur.id,
+                    baseURL: url,
+                    servedModelID: cur.servedModelID,
+                    pid: cur.process.processIdentifier,
+                    wasWarm: false
                 )
             }
-        }
-
-        let pendingID = UUID()
-        let task = Task<RunningTarget, any Error> {
-            let url = try await self.start(
-                manifest: manifest,
-                layout: layout,
-                modelPath: modelPath,
-                modelID: modelID,
-                estimatedBytes: estimatedBytes,
-                onHealthProgress: onHealthProgress
-            )
-            guard let cur = self.active, cur.baseURL == url else {
-                throw MlxServeManagedError.spawnFailed("managed mlx-serve stopped before accepting requests.")
+            pendingStart = PendingStart(id: pendingID, modelID: modelID, modelPath: canonicalModel, task: task, waiters: 1)
+            defer { if pendingStart?.id == pendingID { pendingStart = nil } }
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                Task { await self.cancelPendingWaiter(id: pendingID) }
             }
-            return RunningTarget(
-                baseURL: url,
-                servedModelID: cur.servedModelID,
-                pid: cur.process.processIdentifier,
-                wasWarm: false
-            )
-        }
-        pendingStart = PendingStart(id: pendingID, modelID: modelID, modelPath: canonicalModel, task: task, waiters: 1)
-        defer { if pendingStart?.id == pendingID { pendingStart = nil } }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            Task { await self.cancelPendingWaiter(id: pendingID) }
         }
     }
 
@@ -652,7 +711,6 @@ public actor MlxServeManagedRuntime {
             }
         )
         try Task.checkCancellation()
-        onStage?(.answering)
 
         let hasTools: Bool = {
             guard let toolsJSON, !toolsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -671,18 +729,29 @@ public actor MlxServeManagedRuntime {
             throw MlxServeManagedError.requestTooLong
         }
 
-        let runID = active?.id
+        let runID = target.runID
+        guard active?.id == runID, active?.process.isRunning == true else {
+            throw MlxServeManagedError.spawnFailed("managed mlx-serve stopped before dispatching request.")
+        }
+
+        // Cancel idleRestTask atomically with acquiring the in-flight slot so early cancellation
+        // or requestTooLong validation above can never leak an unarmed idleRestTask.
         active?.idleRestTask?.cancel()
         active?.idleRestTask = nil
         active?.inFlightRequests += 1
-        defer {
-            if let runID, active?.id == runID {
-                active?.inFlightRequests = max(0, (active?.inFlightRequests ?? 1) - 1)
-                if active?.inFlightRequests == 0 {
-                    scheduleIdleRest(for: runID)
-                }
+        var releasedInFlight = false
+        func releaseInFlight(rearmIdleRest: Bool) {
+            guard !releasedInFlight else { return }
+            releasedInFlight = true
+            guard active?.id == runID else { return }
+            active?.inFlightRequests = max(0, (active?.inFlightRequests ?? 1) - 1)
+            if rearmIdleRest, active?.inFlightRequests == 0 {
+                scheduleIdleRest(for: runID)
             }
         }
+        defer { releaseInFlight(rearmIdleRest: true) }
+
+        onStage?(.answering)
 
         do {
             return try await Self.completeLoopback(
@@ -693,8 +762,9 @@ public actor MlxServeManagedRuntime {
                 onPartial: onPartial
             )
         } catch is CancellationError {
-            // Run post-cancel GPU quiescence probe in a fresh non-cancelled task so the caller's
-            // cancellation state does not abort the /health probe and spuriously kill a warm server.
+            // Decrement in-flight BEFORE post-cancel quiescence verification so concurrent active
+            // requests are never torn down out from under another caller.
+            releaseInFlight(rearmIdleRest: false)
             await Task { await self.confirmQuiescentAfterCancel(runID: runID, baseURL: target.baseURL) }.value
             throw CancellationError()
         }
@@ -873,6 +943,35 @@ public actor MlxServeManagedRuntime {
         await stopActiveProcess()
     }
 
+    /// Waits up to `timeout` for `exitTask` inside non-cancelled unstructured tasks so caller
+    /// cancellation never turns graceful `SIGTERM` teardown into a 100%-CPU busy-spin and a hung
+    /// process never blocks `SIGKILL` escalation.
+    public static func waitForExitOrTimeout(
+        exitTask: Task<Int32, Never>,
+        timeout: Duration = .seconds(2)
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let box = Mutex<CheckedContinuation<Bool, Never>?>(continuation)
+            let finish: @Sendable (Bool) -> Void = { exited in
+                let cont = box.withLock { c -> CheckedContinuation<Bool, Never>? in
+                    let current = c
+                    c = nil
+                    return current
+                }
+                cont?.resume(returning: exited)
+            }
+            let timer = Task {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                finish(false)
+            }
+            Task {
+                _ = await exitTask.value
+                timer.cancel()
+                finish(true)
+            }
+        }
+    }
+
     private func stopActiveProcess() async {
         guard let current = active else {
             notifyState(nil)
@@ -886,11 +985,8 @@ public actor MlxServeManagedRuntime {
         if current.process.isRunning {
             current.process.terminate()
             advanceGovernorCancel(modelID: current.modelID, phase: "engineAcknowledged", begin: false)
-            let killDeadline = ContinuousClock.now + .seconds(2)
-            while current.process.isRunning && ContinuousClock.now < killDeadline {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            if current.process.isRunning {
+            let exitedGracefully = await Self.waitForExitOrTimeout(exitTask: current.exitTask, timeout: .seconds(2))
+            if !exitedGracefully && current.process.isRunning {
                 kill(current.process.processIdentifier, SIGKILL)
             }
             _ = await current.exitTask.value
@@ -911,13 +1007,19 @@ public actor MlxServeManagedRuntime {
         logger.warning("managed Seatbelt mlx-serve exited unexpectedly (model=\(current.modelID, privacy: .public))")
     }
 
-    private func confirmQuiescentAfterCancel(runID: UUID?, baseURL: URL) async {
-        guard let runID, active?.id == runID else { return }
+    private func confirmQuiescentAfterCancel(runID: UUID, baseURL: URL) async {
+        guard active?.id == runID, (active?.inFlightRequests ?? 0) == 0 else { return }
         for _ in 0..<3 {
-            if await Self.probeHealth(baseURL: baseURL) == .ready { return }
+            if await Self.probeHealth(baseURL: baseURL) == .ready {
+                if active?.id == runID, (active?.inFlightRequests ?? 0) == 0 {
+                    scheduleIdleRest(for: runID)
+                }
+                return
+            }
+            guard active?.id == runID, (active?.inFlightRequests ?? 0) == 0 else { return }
             try? await Task.sleep(for: .milliseconds(200))
         }
-        if active?.id == runID {
+        if active?.id == runID, (active?.inFlightRequests ?? 0) == 0 {
             logger.warning("managed mlx-serve remained unresponsive after cancellation; recycling process to enforce GPU quiescence")
             await stopActiveProcess()
         }

@@ -342,4 +342,93 @@ struct LocalInferenceStage1BTests {
         let afterQuiescent: AcquireRes = try gov.call("acquire_heavy", params: AcquireReq(kind: "localChat", modelId: "qwen4-vmlx", estimatedBytes: 14 << 30))
         #expect(afterQuiescent.blockedByInFlight == nil)
     }
+
+    @Test("waitForExitOrTimeout sleeps without busy-spinning and does not hang on SIGKILL escalation when outer task is cancelled")
+    func waitForExitOrTimeoutDoesNotBusySpinOrHangUnderCancelledTask() async {
+        // Case 1: Hung process under an already-cancelled caller task sleeps for timeout and returns false promptly.
+        let (hungStream, hungCont) = AsyncStream.makeStream(of: Int32.self)
+        let hungExit = Task<Int32, Never> {
+            var code: Int32 = -1
+            for await c in hungStream { code = c }
+            return code
+        }
+        defer {
+            hungCont.yield(-9)
+            hungCont.finish()
+        }
+
+        let cancelledTimeoutTask = Task< (Bool, Duration), Never > {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let start = ContinuousClock.now
+            let exited = await MlxServeManagedRuntime.waitForExitOrTimeout(exitTask: hungExit, timeout: .milliseconds(80))
+            return (exited, start.duration(to: .now))
+        }
+        let (hungExited, hungElapsed) = await cancelledTimeoutTask.value
+        #expect(!hungExited)
+        #expect(hungElapsed >= .milliseconds(50))
+        #expect(hungElapsed < .seconds(2))
+
+        // Case 2: Prompt graceful exit under a cancelled caller task returns true without waiting for timeout.
+        let (fastStream, fastCont) = AsyncStream.makeStream(of: Int32.self)
+        let fastExit = Task<Int32, Never> {
+            var code: Int32 = -1
+            for await c in fastStream { code = c }
+            return code
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(20))
+            fastCont.yield(0)
+            fastCont.finish()
+        }
+        let cancelledFastTask = Task< (Bool, Duration), Never > {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let start = ContinuousClock.now
+            let exited = await MlxServeManagedRuntime.waitForExitOrTimeout(exitTask: fastExit, timeout: .seconds(5))
+            return (exited, start.duration(to: .now))
+        }
+        let (fastExited, fastElapsed) = await cancelledFastTask.value
+        #expect(fastExited)
+        #expect(fastElapsed < .seconds(2))
+    }
+
+    @Test("Supervisor monotonic snapshot generation rejects stale out-of-order callbacks after unloadLocalModels")
+    @MainActor func supervisorMonotonicSnapshotGenerationRejectsStaleCallbacksAfterUnload() throws {
+        let root = try makeCloakTestTempDir("cloak-stage1b-snapshot-gen")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let layout = Layout(bundle: root.appending(path: "bundle"), support: root.appending(path: "support"))
+        let vmlxModel = Manifest.Model(name: "qwen4-35b-a3b-vmlx", label: "Qwen4 35B MLX", engine: .vmlx, memory: 20 << 30, files: [])
+        let llamaModel = Manifest.Model(name: "qwen-rewriter", label: "Qwen Rewriter", engine: .llama, memory: 4 << 30, files: [])
+        let manifest = Manifest(
+            release: "0.11.0", build: "test", cloakMemory: 12 << 30,
+            model: llamaModel.name, answerModels: [llamaModel, vmlxModel], pins: []
+        )
+        let supervisor = try Supervisor(manifest: manifest, layout: layout, cover: { false }, restAfter: { nil })
+
+        let staleGen = supervisor.managedMlxServe.bumpStateGeneration()
+        let loadingSnap = MlxServeManagedRuntime.RuntimeSnapshot(
+            modelID: vmlxModel.name, pid: 4242, estimatedBytes: vmlxModel.memory, isLoading: true, baseURL: nil
+        )
+        supervisor.applyManagedMlxState(generation: staleGen, snapshot: loadingSnap)
+        #expect(supervisor.loadingLocalModel == "Qwen4 35B MLX · mlx-serve")
+
+        // Synchronous unload clears snapshot and bumps generation clock past staleGen.
+        supervisor.unloadLocalModels()
+        #expect(supervisor.loadingLocalModel == nil)
+        #expect(supervisor.loadedLocalModel == nil)
+
+        // Late out-of-order MainActor delivery carrying staleGen must be ignored.
+        supervisor.applyManagedMlxState(generation: staleGen, snapshot: loadingSnap)
+        #expect(supervisor.loadingLocalModel == nil)
+        #expect(supervisor.loadedLocalModel == nil)
+
+        // Newer generation after unload is accepted cleanly.
+        let freshGen = supervisor.managedMlxServe.bumpStateGeneration()
+        let readySnap = MlxServeManagedRuntime.RuntimeSnapshot(
+            modelID: vmlxModel.name, pid: 4243, estimatedBytes: vmlxModel.memory, isLoading: false,
+            baseURL: URL(string: "http://127.0.0.1:41234")
+        )
+        supervisor.applyManagedMlxState(generation: freshGen, snapshot: readySnap)
+        #expect(supervisor.loadedLocalModel?.label == "Qwen4 35B MLX · mlx-serve")
+        #expect(supervisor.loadedLocalModel?.pid == 4243)
+    }
 }

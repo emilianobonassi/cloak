@@ -67,6 +67,7 @@ public final class Supervisor {
 
     private var localWorker = LocalWorker.none
     private var managedMlxSnapshot: MlxServeManagedRuntime.RuntimeSnapshot?
+    @ObservationIgnored private var managedMlxStateGeneration: UInt64 = 0
     @ObservationIgnored private let layout: Layout; @ObservationIgnored private let hardware: Checks.Hardware
     @ObservationIgnored private let wantsCover: @MainActor () -> Bool; @ObservationIgnored private let restAfter: @Sendable () -> Duration?
     @ObservationIgnored private var stack = Stack(); @ObservationIgnored private var preparation: Task<Void, Never>?
@@ -134,10 +135,21 @@ public final class Supervisor {
         installMemoryPressureMonitor()
         let mlx = self.managedMlxServe
         Task { [weak self] in
-            await mlx.setStateObserver { [weak self] snap in
-                self?.managedMlxSnapshot = snap
+            await mlx.setStateObserver { [weak self] generation, snap in
+                self?.applyManagedMlxState(generation: generation, snapshot: snap)
             }
         }
+    }
+
+    internal func applyManagedMlxState(generation: UInt64, snapshot: MlxServeManagedRuntime.RuntimeSnapshot?) {
+        guard generation > managedMlxStateGeneration else { return }
+        managedMlxStateGeneration = generation
+        managedMlxSnapshot = snapshot
+    }
+
+    private func clearManagedMlxSnapshotLocally() {
+        managedMlxStateGeneration = managedMlxServe.bumpStateGeneration()
+        managedMlxSnapshot = nil
     }
 
     /// Returns a binding refusal message when the user explicitly chose Managed `mlx-serve`
@@ -169,7 +181,7 @@ public final class Supervisor {
 
     public func unloadLocalModels() {
         endLocal(.interrupted)
-        managedMlxSnapshot = nil
+        clearManagedMlxSnapshotLocally()
         let mlx = managedMlxServe
         Task { await mlx.stop() }
         if let relay = stack.relay { Task { await relay.restNow() } }
@@ -310,7 +322,7 @@ public final class Supervisor {
         _ = await settled(); guard !Task.isCancelled else { throw .stopped }
         if managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting) {
             await managedMlxServe.stop()
-            managedMlxSnapshot = nil
+            clearManagedMlxSnapshotLocally()
             guard !Task.isCancelled else { throw .stopped }
         }
         let (relay, ending): (Relay, Ending?) = (phase == .running && model.name == manifest.model && lora == nil)
@@ -375,9 +387,6 @@ public final class Supervisor {
         guard !Task.isCancelled else { throw .stopped }
 
         let started = ContinuousClock.now
-        await managedMlxServe.setStateObserver { [weak self] snap in
-            self?.managedMlxSnapshot = snap
-        }
         if managedMlxSnapshot?.modelID != model.name || managedMlxSnapshot?.isLoading != false {
             onStage?(.startingModel)
         }
@@ -712,11 +721,11 @@ public final class Supervisor {
         coverTraffic.stop()
         if runtimePacks.state(for: .linuxVM).isBusy { runtimePacks.cancel(.linuxVM) }
         let prep = preparation; prep?.cancel(); for w in stack.watches { w.cancel() }; stack.tasks.stop(); endLocal(.interrupted)
-        managedMlxSnapshot = nil
+        clearManagedMlxSnapshotLocally()
         Task {
             await prep?.value; await localEnding?.value
             await managedMlxServe.stop()
-            managedMlxSnapshot = nil
+            clearManagedMlxSnapshotLocally()
             let s = self.stack; self.stack = Stack(); resting = false; cover = nil; for w in s.watches { w.cancel() }
             try? await s.guest?.stop(); s.verification?.close(); await s.relay?.finish(); await s.tor?.stop()
             if case .stopping(.quit) = phase {
