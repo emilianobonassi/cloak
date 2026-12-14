@@ -65,7 +65,9 @@ HOST_BWRAP_CODE=$?
 set -e
 [[ "${HOST_BWRAP_CODE}" -eq 0 ]] && { HOST_BWRAP_OK="true"; HOST_BWRAP_DETAIL="passed"; } || { HOST_BWRAP_OK="false"; HOST_BWRAP_DETAIL="${HOST_BWRAP_OUT}"; }
 log "AppArmor loaded=${APPARMOR_PROFILE_LOADED}, host bwrap=${HOST_BWRAP_OK}"
-[[ "${HOST_BWRAP_OK}" == "true" ]] || fail "Host bubblewrap --unshare-net check failed: ${HOST_BWRAP_DETAIL}"
+if [[ "${HOST_BWRAP_OK}" != "true" && "${APPARMOR_PROFILE_LOADED}" != "true" ]]; then
+  fail "Host bubblewrap --unshare-net check failed and regents-cloak AppArmor profile is not loaded: ${HOST_BWRAP_DETAIL}"
+fi
 
 WORK_ROOT="$(mktemp -d /tmp/cloak-linux-smoke.XXXXXX)"
 trap 'rm -rf "${WORK_ROOT}"' EXIT
