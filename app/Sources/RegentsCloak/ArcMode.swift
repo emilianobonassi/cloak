@@ -157,9 +157,11 @@ final class ArcMode: EVMWalletMode {
         if let authReason {
             do { try await OwnerAuth.authenticateForSigning(reason: authReason) }
             catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return nil }
-            guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil),
-                  (!requireCleanJournal || journalCorruption == nil),
-                  (networks.isEmpty || checkSpendNetworks(networks)) else { return nil }
+            guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
+            if requireCleanJournal, journalCorruption != nil {
+                stop = RemoteStop(code: .failed, detail: "Arc bridge journal is quarantined. Reset the corrupt journal before starting a new bridge."); return nil
+            }
+            guard networks.isEmpty || checkSpendNetworks(networks) else { return nil }
         }
         stop = nil; if clearNotice { lastNotice = nil }; activeAction = kind; defer { activeAction = nil }
         do { return try await work() }

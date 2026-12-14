@@ -239,26 +239,26 @@ impl Session {
             Op::AllowanceRevokeBroadcast | Op::Eip1559SignAndBroadcast => {
                 let is_revoke = matches!(op, Op::AllowanceRevokeBroadcast);
                 parse_do!(wallet crate::clear_sign::Eip1559SignAndBroadcastRequest, |w, r| {
-                    let signer = w.keys.public.as_ref();
-                    let resp = if is_revoke {
-                        crate::clear_sign::broadcast_allowance_revoke(w.network.chain_id(), &w.rpc, signer, &r).await?
-                    } else {
-                        crate::clear_sign::sign_and_broadcast_eip1559(w.network.chain_id(), &w.rpc, signer, &r).await?
+                    let prefix = if is_revoke { "revoke" } else { "eip1559" };
+                    let kind = if is_revoke { "allowance_revoke" } else { "clear_signed_tx" };
+                    let binding_key = w.reserve_clear_sign_binding("eip1559", &r.binding)?;
+                    let res = {
+                        let signer = w.keys.public.as_ref();
+                        if is_revoke {
+                            crate::clear_sign::broadcast_allowance_revoke(w.network.chain_id(), &w.rpc, signer, &r).await
+                        } else {
+                            crate::clear_sign::sign_and_broadcast_eip1559(w.network.chain_id(), &w.rpc, signer, &r).await
+                        }
                     };
-                    if resp.status == "confirmed" {
-                        w.push_activity(
-                            if is_revoke { "revoke" } else { "eip1559" },
-                            if is_revoke { "allowance_revoke" } else { "clear_signed_tx" },
-                            r.binding.human_intent.asset_symbol.clone(),
-                            r.binding.human_intent.amount_decimal.clone(),
-                            r.binding.human_intent.max_network_fee_wei.clone(),
-                            unix_now() as i64,
-                            resp.tx_hash.clone(),
-                            resp.action_summary.clone(),
-                            BroadcastMode::SelfEoa,
-                        );
-                        let _ = w.persist_metadata_if_saved();
-                    }
+                    let resp = w.record_clear_sign_outcome(
+                        &binding_key,
+                        prefix,
+                        kind,
+                        &r.binding,
+                        r.binding.human_intent.max_network_fee_wei.clone(),
+                        res,
+                        |resp| (resp.status.clone(), resp.tx_hash.clone(), resp.action_summary.clone()),
+                    )?;
                     Ok(Reply::Eip1559Broadcast(resp))
                 })
             }
@@ -273,21 +273,17 @@ impl Session {
             }),
             Op::SafeTxExecute => parse_do!(wallet crate::safe_vault::SafeTxExecuteRequest, |w, r| {
                 let signer = w.sender()?;
-                let resp = crate::safe_vault::execute_safe_tx(w.network.chain_id(), &w.rpc, &signer, &r).await?;
-                if resp.status == "confirmed" {
-                    w.push_activity(
-                        "safe",
-                        "safe_exec",
-                        r.binding.human_intent.asset_symbol.clone(),
-                        r.binding.human_intent.amount_decimal.clone(),
-                        "0".to_owned(),
-                        unix_now() as i64,
-                        resp.tx_hash.clone(),
-                        resp.action_summary.clone(),
-                        BroadcastMode::SelfEoa,
-                    );
-                    let _ = w.persist_metadata_if_saved();
-                }
+                let binding_key = w.reserve_clear_sign_binding("safe", &r.binding)?;
+                let res = crate::safe_vault::execute_safe_tx(w.network.chain_id(), &w.rpc, &signer, &r).await;
+                let resp = w.record_clear_sign_outcome(
+                    &binding_key,
+                    "safe",
+                    "safe_exec",
+                    &r.binding,
+                    "0".to_owned(),
+                    res,
+                    |resp| (resp.status.clone(), resp.tx_hash.clone(), resp.action_summary.clone()),
+                )?;
                 Ok(Reply::SafeTxExecute(resp))
             }),
             Op::HardwareSignTx => parse_do!(hardware::HardwareSignTxRequest, |r| {
@@ -1458,6 +1454,107 @@ impl Wallet {
         Ok(())
     }
 
+    fn reserve_clear_sign_binding(
+        &mut self,
+        scope: &str,
+        binding: &crate::clear_sign::ClearSignReviewBinding,
+    ) -> Result<String, Failure> {
+        let key = crate::clear_sign::clear_sign_consumption_key(
+            scope,
+            self.network.chain_id(),
+            binding,
+        );
+        Failure::reject_if(
+            self.meta
+                .consumed_quote_hashes
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&key)),
+            "This reviewed transaction was already submitted. Sync and check Activity before preparing a new transaction.",
+            "clear_sign binding_replay",
+        )?;
+        self.meta.consumed_quote_hashes.push(key.clone());
+        self.persist_metadata_if_saved()?;
+        Ok(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_clear_sign_outcome<T>(
+        &mut self,
+        binding_key: &str,
+        prefix: &str,
+        kind: &str,
+        binding: &crate::clear_sign::ClearSignReviewBinding,
+        fee_wei: String,
+        result: Result<T, Failure>,
+        extract: impl FnOnce(&T) -> (String, String, String),
+    ) -> Result<T, Failure> {
+        match result {
+            Ok(resp) => {
+                let (status, tx_hash, summary) = extract(&resp);
+                let act_status = match status.as_str() {
+                    "confirmed" => "confirmed",
+                    "reverted" => "failed",
+                    _ => "pending",
+                };
+                self.push_activity_with_status(
+                    prefix,
+                    kind,
+                    binding.human_intent.asset_symbol.clone(),
+                    binding.human_intent.amount_decimal.clone(),
+                    fee_wei,
+                    unix_now() as i64,
+                    tx_hash,
+                    summary,
+                    BroadcastMode::SelfEoa,
+                    act_status,
+                );
+                let _ = self.persist_metadata_if_saved();
+                Ok(resp)
+            }
+            Err(err) => {
+                let broadcast_ambiguous = matches!(err.code, Code::Network)
+                    && matches!(
+                        err.place,
+                        "clear_sign broadcast_outcome_unknown" | "eth_sendRawTransaction"
+                    );
+                if broadcast_ambiguous {
+                    let tx_hash = err
+                        .message
+                        .split("tx ")
+                        .nth(1)
+                        .and_then(|s| {
+                            s.split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X').next()
+                        })
+                        .filter(|s| s.len() == 66 && s.starts_with("0x"))
+                        .unwrap_or("")
+                        .to_owned();
+                    self.push_activity_with_status(
+                        prefix,
+                        kind,
+                        binding.human_intent.asset_symbol.clone(),
+                        binding.human_intent.amount_decimal.clone(),
+                        fee_wei,
+                        unix_now() as i64,
+                        tx_hash,
+                        format!(
+                            "{} (outcome unknown — check on-chain before retrying)",
+                            binding.human_intent.action_summary
+                        ),
+                        BroadcastMode::SelfEoa,
+                        "pending",
+                    );
+                    let _ = self.persist_metadata_if_saved();
+                } else {
+                    self.meta
+                        .consumed_quote_hashes
+                        .retain(|k| !k.eq_ignore_ascii_case(binding_key));
+                    let _ = self.persist_metadata_if_saved();
+                }
+                Err(err)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_activity(
         &mut self,
@@ -1471,6 +1568,34 @@ impl Wallet {
         counterparty_label: String,
         broadcast_mode: BroadcastMode,
     ) {
+        self.push_activity_with_status(
+            prefix,
+            kind,
+            token_symbol,
+            amount_decimal,
+            fee_decimal,
+            timestamp_unix,
+            tx_hash,
+            counterparty_label,
+            broadcast_mode,
+            "confirmed",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_activity_with_status(
+        &mut self,
+        prefix: &str,
+        kind: &str,
+        token_symbol: String,
+        amount_decimal: String,
+        fee_decimal: String,
+        timestamp_unix: i64,
+        tx_hash: String,
+        counterparty_label: String,
+        broadcast_mode: BroadcastMode,
+        status: &str,
+    ) {
         let idx = self.meta.activity_history.len();
         self.meta.activity_history.push(ActivityEntry {
             id: format!("{prefix}-{timestamp_unix}-{idx}"),
@@ -1478,7 +1603,7 @@ impl Wallet {
             token_symbol,
             amount_decimal,
             fee_decimal,
-            status: "confirmed".to_owned(),
+            status: status.to_owned(),
             timestamp_unix,
             tx_hash,
             counterparty_label,

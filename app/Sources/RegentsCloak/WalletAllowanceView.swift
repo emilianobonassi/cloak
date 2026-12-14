@@ -174,6 +174,15 @@ struct WalletAllowanceView: View {
                 .fixedSize()
         }
         .textSelection(.enabled)
+        .onChange(of: wallet.network) { _, _ in
+            allowances = []
+            scannedOnce = false
+            safeState = nil
+            defiState = nil
+            reviewItem = nil
+            outcome = nil
+            errorMessage = nil
+        }
         .onChange(of: defiKind) { _, next in
             defiState = nil
             switch next {

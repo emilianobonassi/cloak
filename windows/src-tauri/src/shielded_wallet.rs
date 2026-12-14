@@ -83,6 +83,9 @@ pub enum WalletNetworkPolicy { Offline, TorSocks5(SocketAddr), DirectDegraded }
 impl WalletNetworkPolicy {
     pub fn transport_mode(self) -> TransportModeDto { match self { Self::Offline => TransportModeDto::Offline, Self::TorSocks5(_) => TransportModeDto::Tor, Self::DirectDegraded => TransportModeDto::DirectDegraded } }
 }
+pub(crate) fn effective_wallet_profile(cfg: &cloak_core::CloakConfig) -> CoreSecurityProfile {
+    if cfg.offline_session_enforced { CoreSecurityProfile::LocalOnly } else { cfg.security_profile() }
+}
 pub fn resolve_network_policy(profile: CoreSecurityProfile, token_tor: bool, tor_socks: Option<SocketAddr>) -> Result<WalletNetworkPolicy, AppError> {
     match profile {
         CoreSecurityProfile::LocalOnly => Ok(WalletNetworkPolicy::Offline),
@@ -758,7 +761,7 @@ impl ShieldedWalletManager {
     fn sidecar_probe(&self) -> (bool, bool, Option<String>) { match Self::probe_sidecar() { (p, Ok(_)) => (p, true, None), (p, Err(m)) => (p, false, Some(m)) } }
     fn compute_transport_status(&self, rt: &CloakRuntime) -> (TransportModeDto, Option<SocketAddr>) {
         let (cfg, tor) = (rt.door_state.config(), rt.tor_manager.socks_addr());
-        match resolve_network_policy(cfg.security_profile(), cfg.firewall_snapshot.token_tor, tor) { Ok(p) => (p.transport_mode(), tor), Err(_) => (TransportModeDto::TorRequiredUnavailable, None) }
+        match resolve_network_policy(effective_wallet_profile(&cfg), cfg.firewall_snapshot.token_tor, tor) { Ok(p) => (p.transport_mode(), tor), Err(_) => (TransportModeDto::TorRequiredUnavailable, None) }
     }
     pub fn is_tor_active(&self, runtime: &CloakRuntime) -> bool {
         self.session.try_lock().map(|g| g.is_some()).unwrap_or_else(|_| self.active_child_pid.load(Ordering::Relaxed) != 0) && self.compute_transport_status(runtime).0 == TransportModeDto::Tor
@@ -795,7 +798,7 @@ impl ShieldedWalletManager {
         let cfg = rt.door_state.config();
         let (tunnel, test_port, mode) = match config {
             None => (None, None, TransportModeDto::Offline),
-            Some(nc) => match resolve_network_policy(cfg.security_profile(), cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr())? {
+            Some(nc) => match resolve_network_policy(effective_wallet_profile(&cfg), cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr())? {
                 WalletNetworkPolicy::Offline if require_online => return Err(AppError::SecurityProfileBlocked("Choose zkAPI only (with Tor) or Cloud allowed in Settings to sync. Saved results stay available offline.".into())),
                 WalletNetworkPolicy::Offline => (None, None, TransportModeDto::Offline),
                 WalletNetworkPolicy::TorSocks5(addr) => (Some(ShieldedWalletTunnel::start(nc.allowed_hosts.clone(), TunnelUpstream::TorSocks5(addr)).await?), nc.test_chain_port, TransportModeDto::Tor),
@@ -883,10 +886,20 @@ impl ShieldedWalletManager {
         if let Err(e) = self.ensure_open_session(rt, false).await { return Ok(ShieldedEngineClient::unavailable_obj(&e.to_string(), fallback)); }
         match self.with_live_session(label, f).await { Ok(v) => Ok(v), Err(AppError::Runtime(m)) if m == "Wallet session is not open." => Ok(ShieldedEngineClient::unavailable_obj(&m, fallback)), Err(e) => Err(e) }
     }
-    async fn require_owner_stable(&self, app: &AppHandle, prompt: &str, cancel: &str, changed_msg: &str) -> Result<(), AppError> {
-        let (pre_gen, pre_net) = (self.session_generation(), self.current_network());
+    async fn require_owner_stable(&self, rt: &CloakRuntime, app: &AppHandle, prompt: &str, cancel: &str, changed_msg: &str, require_terms: bool) -> Result<(), AppError> {
+        let pre_cfg = rt.door_state.config();
+        let (pre_gen, pre_net, pre_profile, pre_tor) = (self.session_generation(), self.current_network(), effective_wallet_profile(&pre_cfg), pre_cfg.firewall_snapshot.token_tor);
         crate::funds::require_owner(app, prompt, cancel).await?;
-        if self.session_generation() != pre_gen || self.current_network() != pre_net { return Err(AppError::InvalidInput(changed_msg.into())); }
+        let post_cfg = rt.door_state.config();
+        if require_terms && !post_cfg.anon_funds_terms_accepted() {
+            return Err(AppError::SecurityProfileBlocked("Review and sign Cloak Private Funds Beta Terms locally first.".into()));
+        }
+        if self.lock_reason().is_some() {
+            return Err(AppError::InvalidInput("Private Funds locked during verification. Unlock and review again.".into()));
+        }
+        if self.session_generation() != pre_gen || self.current_network() != pre_net || effective_wallet_profile(&post_cfg) != pre_profile || post_cfg.firewall_snapshot.token_tor != pre_tor {
+            return Err(AppError::InvalidInput(changed_msg.into()));
+        }
         Ok(())
     }
     async fn run_offline_engine<T: Send + 'static>(&self, rt: &CloakRuntime, label: &str, f: impl FnOnce(&mut ShieldedEngineClient) -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
@@ -966,7 +979,7 @@ fn unavail_phase3(reason: impl Into<String>) -> Value { json!({ "status": Phase2
 async fn handle_phase3_quote(w: &ShieldedWalletManager, rt: &CloakRuntime, is_ai: bool, p: Value) -> Result<Value, AppError> {
     if let Some(err) = w.phase3_ledger.corruption_error() { return Err(AppError::Storage(err)); }
     let (cfg, now) = (rt.door_state.config(), chrono::Utc::now().timestamp());
-    let (profile, tor) = (cfg.security_profile(), cfg.firewall_snapshot.token_tor);
+    let (profile, tor) = (effective_wallet_profile(&cfg), cfg.firewall_snapshot.token_tor);
     if !is_ai {
         let req: PrivateSwapQuoteRequestDto = parse_payload(Some(p))?;
         if !profile.allows_any_cloud() { return Err(AppError::SecurityProfileBlocked("Private swaps are blocked under 'Local PC only'. Switch Allowed connections in General.".into())); }
@@ -996,12 +1009,12 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
         else { ("Confirm it's you to execute this verified Private Swap.", "Owner verification was canceled, so the Private Swap was not executed.", "Private swap execute") };
     let (qid_in, hash_in, eph_in) = if is_ai { let r: PrivateAiFundExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, Some(r.fresh_ephemeral_address)) }
         else { let r: PrivateSwapExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, None) };
-    w.require_owner_stable(app, prompt, cancel, "Network or wallet session changed during verification. Request a fresh quote.").await?;
+    w.require_owner_stable(rt, app, prompt, cancel, "Network, security posture, or wallet session changed during verification. Request a fresh quote.", true).await?;
     ensure_railgun_execution_allowed(w.current_network())?;
     w.ensure_open_session(rt, true).await?;
     let (pub_addr, tor_active) = { let g = w.session.lock().await; (g.as_ref().and_then(|l| l.opened.public_address.clone()), g.as_ref().is_some_and(|l| l.transport_mode == TransportModeDto::Tor)) };
     let (cfg, now) = (rt.door_state.config(), chrono::Utc::now().timestamp());
-    let (profile, tor) = (cfg.security_profile(), cfg.firewall_snapshot.token_tor);
+    let (profile, tor) = (effective_wallet_profile(&cfg), cfg.firewall_snapshot.token_tor);
     let active_net = w.current_network();
     let (quote_id, hash, ephemeral, ops, err, unavail, body): (_, _, _, &'static [&'static str], &'static str, &'static str, Value) = match (is_ai, w.phase3_ledger.take_pending(&qid_in)) {
         (false, Some(PendingPhase3Quote::Swap(creq, cq))) => {
@@ -1072,6 +1085,9 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                 "open" => w.ensure_open_session(rt, false).await?,
                 "unlock" => {
                     require_owner(&app, "Confirm it's you to unlock Cloak Private Funds.", "Unlock was canceled.").await?;
+                    if !rt.door_state.config().anon_funds_terms_accepted() {
+                        return Err(AppError::SecurityProfileBlocked("Review and sign Cloak Private Funds Beta Terms locally first.".into()));
+                    }
                     w.clear_lock();
                     w.ensure_open_session(rt, false).await?;
                 }
@@ -1093,10 +1109,12 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             let quote_id = p.get("quoteId").and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput("Missing quoteId.".into()))?.to_string();
             ensure_railgun_execution_allowed(w.current_network())?;
             w.require_owner_stable(
+                rt,
                 &app,
                 "Confirm it's you to sign and broadcast this Cloak Private Funds transaction.",
                 "Owner verification was canceled, so the transaction was not sent.",
-                "Network or wallet session changed during verification. Review the quote again.",
+                "Network, security posture, or wallet session changed during verification. Request a fresh quote.",
+                true,
             )
             .await?;
             ensure_railgun_execution_allowed(w.current_network())?;
@@ -1110,7 +1128,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             }).await
         }
         "revealPhrase" => {
-            require_owner(&app, "Confirm it's you to show your Cloak Private Funds recovery phrase.", "Owner verification was canceled, so the recovery phrase stays hidden.").await?;
+            w.require_owner_stable(rt, &app, "Confirm it's you to show your Cloak Private Funds recovery phrase.", "Owner verification was canceled, so the recovery phrase stays hidden.", "Security posture or wallet session changed during verification. Try again.", false).await?;
             let mgr = Arc::clone(&wallet);
             let secret = run_blocking("Vault read", move || mgr.vault.read_secret()).await?.map_err(vault_err)?
                 .ok_or_else(|| AppError::InvalidInput("No wallet is saved on this device.".into()))?;
@@ -1120,7 +1138,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             }
         }
         "exportViewingKey" => {
-            require_owner(&app, "Confirm it's you to export your Cloak Private Funds read-only viewing key.", "Owner verification was canceled, so the viewing key stays hidden.").await?;
+            w.require_owner_stable(rt, &app, "Confirm it's you to export your Cloak Private Funds read-only viewing key.", "Owner verification was canceled, so the viewing key stays hidden.", "Security posture or wallet session changed during verification. Try again.", true).await?;
             let vk = w.run_live_op(rt, "Export viewing key", false, |l| l.client.export_viewing_key()).await?;
             Ok(json!({ "viewingKey": &*vk }))
         }
@@ -1200,7 +1218,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "sweepEphemeral" => {
             let req: SweepEphemeralRequestDto = parse_payload(Some(p))?;
-            w.require_owner_stable(&app, "Confirm it's you to sweep ephemeral funds back to your shielded 0zk address.", "Owner verification was canceled, so the ephemeral sweep was not sent.", "Network or wallet session changed during verification. Review the ephemeral vault again.").await?;
+            w.require_owner_stable(rt, &app, "Confirm it's you to sweep ephemeral funds back to your shielded 0zk address.", "Owner verification was canceled, so the ephemeral sweep was not sent.", "Network, security posture, or wallet session changed during verification. Review the ephemeral vault again.", true).await?;
             let (own_0zk, res_opt) = w.run_live_op(rt, "Sweep ephemeral", true, move |l| {
                 let own_0zk = l.opened.private_address.clone();
                 if let Some(ref dest) = req.destination_private_address { validate_sweep_destination_is_0zk(dest, &own_0zk).map_err(hw_err)?; }
@@ -1212,7 +1230,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "prewarmArtifacts" | "privacyPoolsPrewarm" | "privacyPoolsSync" | "privacyPoolsPrepare" | "privacyPoolsExecute" | "privacyPoolsReconcile" | "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan" | "resolveEns" => {
             if op == "privacyPoolsExecute" {
-                w.require_owner_stable(&app, "Confirm it's you to authorize this Privacy Pools v2 operation.", "Owner verification was canceled, so the Privacy Pools operation was not executed.", "Network or wallet session changed during verification. Prepare the Privacy Pools operation again.").await?;
+                w.require_owner_stable(rt, &app, "Confirm it's you to authorize this Privacy Pools v2 operation.", "Owner verification was canceled, so the Privacy Pools operation was not executed.", "Network, security posture, or wallet session changed during verification. Prepare the Privacy Pools operation again.", true).await?;
             }
             let (engine_op, with_prog, params) = match op.as_str() {
                 "prewarmArtifacts" => ("prewarm", true, json!({})),
@@ -1235,14 +1253,16 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             let is_broadcast = matches!(op.as_str(), "allowanceRevokeBroadcast" | "eip1559SignAndBroadcast" | "safeTxExecute");
             if is_broadcast {
                 w.require_owner_stable(
+                    rt,
                     &app,
                     "Confirm it's you to sign and broadcast this clear-signed transaction.",
                     "Owner verification was canceled, so nothing was broadcast.",
-                    "Network or wallet session changed during verification. Review the transaction again.",
+                    "Network, security posture, or wallet session changed during verification. Review the transaction again.",
+                    true,
                 ).await?;
             }
             let cfg = rt.door_state.config();
-            let effective_profile = if cfg.offline_session_enforced { CoreSecurityProfile::LocalOnly } else { cfg.security_profile() };
+            let effective_profile = effective_wallet_profile(&cfg);
             let (body, wants_live) = prepare_signer_op_params(op.as_str(), p, effective_profile, cfg.anon_funds_terms_accepted())?;
             let op_name = op.clone();
             if wants_live {
@@ -1336,6 +1356,14 @@ mod tests {
             build_sidecar_proxy_env(None, None, 53_000, false),
             "127.0.0.1:8545,localhost:8545,127.0.0.1:52000,localhost:52000",
         );
+        for profile in [CoreSecurityProfile::PrivateCloud, CoreSecurityProfile::AnonCloud, CoreSecurityProfile::LocalOnly] {
+            let mut cfg = cloak_core::CloakConfig::default();
+            cfg.set_security_profile(profile);
+            cfg.offline_session_enforced = false;
+            assert_eq!(effective_wallet_profile(&cfg), profile);
+            cfg.offline_session_enforced = true;
+            assert_eq!(effective_wallet_profile(&cfg), CoreSecurityProfile::LocalOnly);
+        }
         assert!(has(&online, "HTTPS_PROXY", "http://127.0.0.1:41000") && has(&online, "CLOAK_WALLET_TOR_ACTIVE", "1") && !online.iter().any(|(k, _)| *k == "ALL_PROXY") && has(&online, "CLOAK_WALLET_ARTIFACT_PORT", "52000") && has(&online, "CLOAK_WALLET_NO_PROXY", np) && has(&online, "NO_PROXY", np));
         assert!(has(&direct, "CLOAK_WALLET_TOR_ACTIVE", "0"));
         assert!(has(&offline, "HTTPS_PROXY", "http://127.0.0.1:9") && has(&offline, "HTTP_PROXY", "http://127.0.0.1:9") && has(&offline, "CLOAK_WALLET_TOR_ACTIVE", "0") && !offline.iter().any(|(k, _)| *k == "ALL_PROXY"));

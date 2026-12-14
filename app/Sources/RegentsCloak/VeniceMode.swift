@@ -310,11 +310,22 @@ final class VeniceMode: EVMWalletMode {
         }
         do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…).") }
         catch { if error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }; return }
-        guard running, !topUpUncertain else { return }
+        guard running, !topUpUncertain, settings.walletTermsAccepted, presence.address == address else { return }
+        let postPolicy = AppSettings.spendPolicy(in: .standard)
+        if postPolicy.enabled && !postPolicy.allowedNetworks.contains(.base) {
+            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."); return
+        }
+        if postPolicy.enabled && !postPolicy.allowedRecipients.isEmpty
+            && !postPolicy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(liveTerms.payTo) == .orderedSame })
+        {
+            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Venice recipient \(liveTerms.payTo) is not in Allowed recipients."); return
+        }
+        let liveWalletSigner = signer(address)
+        let liveVenice = Venice(auth: .wallet(liveWalletSigner), transport: transport(walletIdentity))
         let submittedAt = Date.now; var signed = false
         let topUpGuard = VeniceTopUpGuard(address: address, amount: amount, beforeUsdc: beforeUsdc, beforeCredit: beforeCredit, submittedAt: submittedAt, timeoutSeconds: liveTerms.timeout)
         do throws(VeniceStop) {
-            let result = try await venice.topUp(amount, on: liveTerms, by: walletSigner) { [weak self] in
+            let result = try await liveVenice.topUp(amount, on: liveTerms, by: liveWalletSigner) { [weak self] in
                 await MainActor.run { signed = true; self?.setUncertainTopUp(topUpGuard) }
             }
             added = result; setUncertainTopUp(nil)

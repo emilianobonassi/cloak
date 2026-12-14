@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Copy, RefreshCw, ShieldCheck, Vault } from "lucide-react";
 import { SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, SectionCard, SubtlePanel } from "./primitives";
@@ -149,6 +149,15 @@ export function WalletSignerToolsPanel({
   const [defiAction, setDefiAction] = useState("lido_stake");
   const [form, setForm] = useState<DefiForm>(INITIAL_DEFI_FORM);
   const [defiState, setDefiState] = useState<DefiReadStateResponseDto | null>(null);
+
+  useEffect(() => {
+    setAllowances([]);
+    setScanned(false);
+    setSafeState(null);
+    setDefiState(null);
+    setReview(null);
+    setOutcome(null);
+  }, [activeChainId, publicAddress]);
 
   const canRunTor = onlineAllowed && (activeChainId === 31337 || transportMode === "tor");
   const safeAddr = safeAddress.trim();

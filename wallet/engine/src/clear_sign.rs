@@ -1878,6 +1878,17 @@ pub async fn build_allowance_revoke(
     Ok(AllowanceRevokeBuildResponse { tx, preview })
 }
 
+pub fn clear_sign_consumption_key(
+    scope: &str,
+    chain_id: u64,
+    binding: &ClearSignReviewBinding,
+) -> String {
+    format!(
+        "{scope}:{chain_id}:{}",
+        binding.local_clear_signing_digest_hex.to_ascii_lowercase()
+    )
+}
+
 pub async fn sign_and_broadcast_eip1559(
     chain_id: u64,
     rpc: &QuorumRpc,
@@ -1943,7 +1954,9 @@ pub async fn sign_and_broadcast_eip1559(
                 .map_err(|_| Failure::internal("clear_sign eoa_sign"))?;
             (sig, signer.address(), "eoa")
         };
-    let raw = TxEnvelope::Eip1559(built.into_signed(sig)).encoded_2718();
+    let signed = built.into_signed(sig);
+    let expected_tx_hash = *signed.hash();
+    let raw = TxEnvelope::Eip1559(signed).encoded_2718();
     let pending = rpc
         .primary()
         .send_raw_transaction(&raw)
@@ -1953,7 +1966,13 @@ pub async fn sign_and_broadcast_eip1559(
                 format!("The network refused the transaction: {}", resp.message),
                 "clear_sign eth_sendRawTransaction",
             ),
-            _ => Failure::network("clear_sign eth_sendRawTransaction"),
+            _ => Failure::new(
+                Code::Network,
+                format!(
+                    "Broadcast outcome is unknown (tx {expected_tx_hash:#x}). Sync and check Activity before retrying so you do not submit twice."
+                ),
+                "clear_sign broadcast_outcome_unknown",
+            ),
         })?;
     let tx_hash = *pending.tx_hash();
     let status = confirm_dual_receipt_status(rpc, secondary_rpc.as_deref(), tx_hash).await;

@@ -96,6 +96,8 @@ final class SurplusMode: EVMWalletMode {
         let authReason = capMicroUSD == 0 ? "Authenticate to revoke Surplus Base USDC Permit2 allowance." : "Authenticate to approve a \(UnifiedBalanceSummary.formatUSD(capMicroUSD)) Base USDC Permit2 cap for Surplus."
         do throws(OwnerAuth.Failure) { try await OwnerAuth.authenticateForSigning(reason: authReason) }
         catch { if error != .cancelled { permit2Stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
+        guard running, !approvingPermit2, !paymentUncertain, settings.walletTermsAccepted, presence.address != nil else { return }
+        if isBaseNetworkBlocked { permit2Stop = RemoteStop(code: .walletRefused, detail: Self.baseBlockedMessage); return }
         approvingPermit2 = true; permit2Stop = nil; permit2ApprovalTx = nil; defer { approvingPermit2 = false }
         do throws(RemoteStop) {
             let r = try await Remote.surplusPermit2Approve(amount: Amount(units: capMicroUSD), key: { try SurplusWalletKeychain.key() }, exchange: exchange)

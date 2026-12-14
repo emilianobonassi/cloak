@@ -10,8 +10,9 @@ use cloak_wallet::{
     chains,
     clear_sign::{
         AllowanceRevokeBuildRequest, ClearSignPreviewRequest, ClearSignReviewBinding,
-        IClearSignAbi, RiskSeverity, UnsignedEip1559Tx, build_allowance_revoke, decode_calldata,
-        decode_revert_reason, enforce_rpc_privacy_gate, preview_clear_sign_offline,
+        IClearSignAbi, RiskSeverity, UnsignedEip1559Tx, build_allowance_revoke,
+        clear_sign_consumption_key, decode_calldata, decode_revert_reason,
+        enforce_rpc_privacy_gate, preview_clear_sign_offline,
     },
     hardware::{
         HARDWARE_TX_SIGNING_DISCLOSURE, HardwareSignTxRequest, LEDGER_CLA_ETH,
@@ -1920,4 +1921,36 @@ async fn watchdog_phase2_p1_and_p2_regressions() {
         },
     ]);
     assert!(clean_reset.allowed_within_daily_cap && !clean_reset.requires_owner_quorum);
+}
+
+#[test]
+fn clear_sign_consumption_key_canonicalizes_case_scope_and_chain_id() {
+    let usdc = chains::BASE_USDC;
+    let spender = chains::COW_VAULT_RELAYER;
+    let revoke = Erc20::approveCall {
+        spender,
+        value: U256::ZERO,
+    }
+    .abi_encode();
+    let tx = sample_tx(8_453, usdc, U256::ZERO, revoke);
+    let preview = preview_clear_sign_offline(&ClearSignPreviewRequest {
+        tx,
+        simulate: false,
+        owner_balance_raw: None,
+        security_profile: None,
+    })
+    .unwrap();
+    let mut upper = preview.binding.clone();
+    upper.local_clear_signing_digest_hex = upper.local_clear_signing_digest_hex.to_uppercase();
+    let k1 = clear_sign_consumption_key("eip1559", 8_453, &preview.binding);
+    let k2 = clear_sign_consumption_key("eip1559", 8_453, &upper);
+    assert_eq!(k1, k2);
+    assert_ne!(
+        k1,
+        clear_sign_consumption_key("eip1559", 1, &preview.binding)
+    );
+    assert_ne!(
+        k1,
+        clear_sign_consumption_key("safe", 8_453, &preview.binding)
+    );
 }

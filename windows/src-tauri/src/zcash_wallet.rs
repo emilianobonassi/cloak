@@ -334,7 +334,8 @@ impl ZcashWalletManager {
         match verify_zcash_sidecar_pin(&p, expected_zcash_pin().as_deref()) { Ok(_) => (true, true, None), Err(e) => (true, false, Some(e.to_string())) }
     }
     fn transport_mode(&self, rt: &CloakRuntime) -> TransportModeDto {
-        resolve_zcash_network_policy(rt.door_state.config().security_profile(), self.allow_direct_without_tor(), rt.tor_manager.socks_addr()).map_or(TransportModeDto::TorRequiredUnavailable, WalletNetworkPolicy::transport_mode)
+        let cfg = rt.door_state.config();
+        resolve_zcash_network_policy(crate::shielded_wallet::effective_wallet_profile(&cfg), self.allow_direct_without_tor(), rt.tor_manager.socks_addr()).map_or(TransportModeDto::TorRequiredUnavailable, WalletNetworkPolicy::transport_mode)
     }
     fn require_online_mode(&self, rt: &CloakRuntime) -> Result<TransportModeDto, AppError> {
         match self.transport_mode(rt) {
@@ -435,7 +436,7 @@ impl ZcashWalletManager {
         let _ = verify_zcash_sidecar_pin(&bin, expected_zcash_pin().as_deref())?;
         let net_dir = ZcashWalletVault::new(&self.data_dir, net).prepare_dir().map_err(zcash_vault_err)?; let ep = self.active_endpoint(net);
         let (tunnel, mode) = if !online { (None, TransportModeDto::Offline) } else {
-            match resolve_zcash_network_policy(rt.door_state.config().security_profile(), self.allow_direct_without_tor(), rt.tor_manager.socks_addr())? {
+            match resolve_zcash_network_policy(crate::shielded_wallet::effective_wallet_profile(&rt.door_state.config()), self.allow_direct_without_tor(), rt.tor_manager.socks_addr())? {
                 WalletNetworkPolicy::Offline => return Err(AppError::SecurityProfileBlocked("Local only blocks Zcash network access. Saved balances remain readable offline.".into())),
                 WalletNetworkPolicy::TorSocks5(addr) => (Some(ShieldedWalletTunnel::start_endpoints(HashSet::from([ep]), TunnelUpstream::TorSocks5(addr)).await?), TransportModeDto::Tor),
                 WalletNetworkPolicy::DirectDegraded => (Some(ShieldedWalletTunnel::start_endpoints(HashSet::from([ep]), TunnelUpstream::Direct).await?), TransportModeDto::DirectDegraded),
@@ -688,6 +689,16 @@ mod tests {
         *mgr.session.lock().await = Some(LiveZcashSession { client: mock, network: ZcashNetwork::Testnet, transport_mode: TransportModeDto::Tor, opened: json!({}), balances: None, sync_state: None, receive_address: None, history: Vec::new(), pending_txids: Vec::new(), route_epoch: "e1".into() });
         let after = mgr.status(&rt).await.unwrap();
         assert_eq!((after.is_open, after.state.as_str()), (false, "locked"));
+        // Strict Offline Session must also force Zcash Offline and lock active sessions even under PrivateCloud.
+        rt.door_state.update_config(|c| {
+            c.set_security_profile(cloak_core::SecurityProfile::PrivateCloud);
+            c.offline_session_enforced = true;
+        });
+        assert!(matches!(mgr.require_online_mode(&rt), Err(AppError::SecurityProfileBlocked(_))));
+        let mock2 = ZcashEngineClient::new(Box::new(MockZcashTransport { handler: Box::new(|_| json!({})) }), ZcashNetwork::Testnet, "w", 2);
+        *mgr.session.lock().await = Some(LiveZcashSession { client: mock2, network: ZcashNetwork::Testnet, transport_mode: TransportModeDto::Tor, opened: json!({}), balances: None, sync_state: None, receive_address: None, history: Vec::new(), pending_txids: Vec::new(), route_epoch: "e2".into() });
+        let after_offline = mgr.status(&rt).await.unwrap();
+        assert_eq!((after_offline.is_open, after_offline.state.as_str(), after_offline.transport_mode), (false, "locked", TransportModeDto::Offline));
     }
     #[tokio::test]
     async fn zcash_validation_preserves_opened_ua_and_surfaces_network_disagreement() {
