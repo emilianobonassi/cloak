@@ -114,21 +114,115 @@ public struct PearlModelRecordDTO: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let ownedBy: String?
     public let contextWindow: UInt64?
+    public let maxOutputTokens: UInt64?
+    public let quantization: String?
     public let inputUsdPerMtok: Double?
     public let outputUsdPerMtok: Double?
     public let capabilities: [PearlCapability]
+    public let supportedParameters: [String]
+
+    public var supportsVision: Bool { capabilities.contains(.vision) }
+    public var supportsReasoning: Bool {
+        capabilities.contains(.reasoning)
+            || supportedParameters.contains("reasoning")
+            || supportedParameters.contains("reasoning_effort")
+    }
+    public var supportsTopK: Bool { supportedParameters.contains("top_k") }
+    public var supportsMinP: Bool { supportedParameters.contains("min_p") }
+
+    enum CodingKeys: String, CodingKey {
+        case id, ownedBy, contextWindow, maxOutputTokens, quantization
+        case inputUsdPerMtok, outputUsdPerMtok, capabilities, supportedParameters
+    }
 
     public init(
         id: String, ownedBy: String? = nil, contextWindow: UInt64? = nil,
+        maxOutputTokens: UInt64? = nil, quantization: String? = nil,
         inputUsdPerMtok: Double? = nil, outputUsdPerMtok: Double? = nil,
-        capabilities: [PearlCapability] = [.chat]
+        capabilities: [PearlCapability] = [.chat], supportedParameters: [String] = []
     ) {
         self.id = id
         self.ownedBy = ownedBy
         self.contextWindow = contextWindow
+        self.maxOutputTokens = maxOutputTokens
+        self.quantization = quantization
         self.inputUsdPerMtok = inputUsdPerMtok
         self.outputUsdPerMtok = outputUsdPerMtok
         self.capabilities = capabilities
+        self.supportedParameters = supportedParameters
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        ownedBy = try c.decodeIfPresent(String.self, forKey: .ownedBy)
+        contextWindow = try c.decodeIfPresent(UInt64.self, forKey: .contextWindow)
+        maxOutputTokens = try c.decodeIfPresent(UInt64.self, forKey: .maxOutputTokens)
+        quantization = try c.decodeIfPresent(String.self, forKey: .quantization)
+        inputUsdPerMtok = try c.decodeIfPresent(Double.self, forKey: .inputUsdPerMtok)
+        outputUsdPerMtok = try c.decodeIfPresent(Double.self, forKey: .outputUsdPerMtok)
+        capabilities = try c.decodeIfPresent([PearlCapability].self, forKey: .capabilities) ?? [.chat]
+        supportedParameters = try c.decodeIfPresent([String].self, forKey: .supportedParameters) ?? []
+    }
+}
+
+public enum PearlOutputMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case text, jsonObject, validatedJson
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .text: "Text"
+        case .jsonObject: "JSON"
+        case .validatedJson: "Validated JSON (Cloak)"
+        }
+    }
+
+    public var sendsJSONResponseFormat: Bool { self != .text }
+}
+
+public enum PearlReasoningEffort: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case defaultEffort, low, medium, high
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .defaultEffort: "Default"
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        }
+    }
+
+    public var apiValue: String? {
+        switch self {
+        case .defaultEffort: nil
+        case .low: "low"
+        case .medium: "medium"
+        case .high: "high"
+        }
+    }
+}
+
+public struct PearlSamplingControls: Equatable, Sendable {
+    public var topK: Int?
+    public var minP: Double?
+    public var reasoningEffort: PearlReasoningEffort
+
+    public init(topK: Int? = nil, minP: Double? = nil, reasoningEffort: PearlReasoningEffort = .defaultEffort) {
+        self.topK = topK
+        self.minP = minP
+        self.reasoningEffort = reasoningEffort
+    }
+
+    public var isDefault: Bool { topK == nil && minP == nil && reasoningEffort == .defaultEffort }
+
+    public func extraRequestParameters() -> [String: Any] {
+        var out: [String: Any] = [:]
+        if let topK, topK > 0 { out["top_k"] = topK }
+        if let minP, minP.isFinite, minP >= 0, minP <= 1 { out["min_p"] = minP }
+        if let effort = reasoningEffort.apiValue { out["reasoning"] = ["effort": effort] }
+        return out
     }
 }
 
@@ -383,6 +477,58 @@ public enum PearlFormatting {
         return "\(tokens.formatted(.number)) ctx"
     }
 
+    public static func formatMaxOutputTokens(_ tokens: UInt64?) -> String? {
+        guard let tokens, tokens > 0 else { return nil }
+        if tokens >= 1_000_000 { return String(format: "%.1fM out", Double(tokens) / 1_000_000.0) }
+        if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K out" }
+        return "\(tokens.formatted(.number)) out"
+    }
+
+    public static func validateRequestCapabilities(
+        model: PearlModelRecordDTO,
+        hasVisionImage: Bool,
+        controls: PearlSamplingControls
+    ) -> String? {
+        if hasVisionImage && !model.supportsVision {
+            return "Model '\(model.id)' does not advertise vision support in Pearl's live GET /models catalog."
+        }
+        if controls.topK != nil && !model.supportsTopK {
+            return "Model '\(model.id)' does not advertise 'top_k' support in Pearl's live GET /models catalog."
+        }
+        if controls.minP != nil && !model.supportsMinP {
+            return "Model '\(model.id)' does not advertise 'min_p' support in Pearl's live GET /models catalog."
+        }
+        if controls.reasoningEffort != .defaultEffort && !model.supportsReasoning {
+            return "Model '\(model.id)' does not advertise 'reasoning' effort support in Pearl's live GET /models catalog."
+        }
+        return nil
+    }
+
+    /// Extracts raw JSON payload from model output, stripping optional markdown ```json ... ``` fences.
+    public static func extractJSONCandidate(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```") else { return trimmed }
+        var lines = trimmed.components(separatedBy: .newlines)
+        if !lines.isEmpty { lines.removeFirst() }
+        if let last = lines.last, last.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func parseUSDToMicroUSD(_ raw: String) -> UInt64? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "$", with: "")
+        guard !cleaned.isEmpty, let value = Double(cleaned), value.isFinite, value >= 0 else { return nil }
+        let micro = (value * 1_000_000.0).rounded()
+        guard micro.isFinite, micro <= Double(UInt64.max / 2) else { return nil }
+        return UInt64(micro)
+    }
+
+    public static func formatMicroUSDPlain(_ microUSD: UInt64) -> String {
+        let usd = Double(microUSD) / 1_000_000.0
+        return String(format: "%.2f", usd)
+    }
+
     public static func clampedSpendProgress(spentMicroUSD: UInt64, capMicroUSD: UInt64) -> Double {
         guard capMicroUSD > 0 else { return 0 }
         let ratio = Double(spentMicroUSD) / Double(capMicroUSD)
@@ -499,6 +645,159 @@ public enum PearlFormatting {
             }
         }
         return nil
+    }
+}
+
+public enum PearlRetryPolicy: Sendable {
+    public static func parseRetryAfterSeconds(_ headerValue: String?) -> Int? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let secs = Int(raw), secs >= 0 { return secs }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = df.date(from: raw) {
+            return max(1, Int(ceil(date.timeIntervalSinceNow)))
+        }
+        return nil
+    }
+
+    /// Bounded pre-stream retry policy mirroring Rust `PearlError::retry_delay_ms`.
+    /// Never retries after the first emitted token, never retries 400/401/402/403/404/422/3xx, max 2 retries.
+    public static func retryDelayMs(
+        status: Int,
+        code: String,
+        retryAfterSecs: Int?,
+        attempt: Int,
+        emittedAnyToken: Bool
+    ) -> UInt64? {
+        guard !emittedAnyToken, attempt >= 0, attempt < 2 else { return nil }
+        if code == "pearl_tor_required" || code == "pearl_redirect_refused" { return nil }
+        if status == 429 || code == "pearl_rate_limited" {
+            let secs = min(30, max(1, retryAfterSecs ?? (attempt == 0 ? 1 : 3)))
+            return UInt64(secs) * 1_000
+        }
+        if (500...599).contains(status) {
+            return attempt == 0 ? 400 : 1_200
+        }
+        if code == "pearl_network_error" {
+            return attempt == 0 ? 350 : 1_000
+        }
+        return nil
+    }
+}
+
+/// Incremental UTF-8/line-safe OpenAI/Pearl SSE parser preserving reasoning deltas, cached tokens, and clean vs partial EOF.
+public struct PearlSSEParser: Sendable {
+    public enum Event: Equatable, Sendable {
+        case delta(content: String, reasoning: String, requestID: String?)
+        case usage(promptTokens: Int?, completionTokens: Int?, cachedTokens: Int?, reasoningTokens: Int?, requestID: String?)
+        case done(finishReason: String?)
+        case upstreamError(message: String)
+    }
+
+    private var byteBuffer = Data()
+    public private(set) var sawDone = false
+    public private(set) var sawFinishReason = false
+    public private(set) var lastFinishReason: String?
+    public private(set) var lastRequestID: String?
+
+    public init() {}
+
+    public var completedCleanly: Bool { sawDone || sawFinishReason }
+
+    public mutating func push(_ chunk: Data) -> [Event] {
+        guard !chunk.isEmpty else { return [] }
+        byteBuffer.append(chunk)
+        var events: [Event] = []
+        while let nl = byteBuffer.firstIndex(of: 0x0A) {
+            let lineData = byteBuffer[..<nl]
+            byteBuffer.removeSubrange(...nl)
+            if let line = String(data: lineData, encoding: .utf8) {
+                events.append(contentsOf: pushLine(line))
+            }
+        }
+        return events
+    }
+
+    public mutating func finish() -> [Event] {
+        guard !byteBuffer.isEmpty else { return [] }
+        let tail = byteBuffer
+        byteBuffer.removeAll(keepingCapacity: false)
+        guard let line = String(data: tail, encoding: .utf8) else { return [] }
+        return pushLine(line)
+    }
+
+    public mutating func pushLine(_ rawLine: String) -> [Event] {
+        let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+        guard !line.isEmpty, !line.hasPrefix(":") else { return [] }
+        let payload: String
+        if line.hasPrefix("data:") {
+            payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("{") {
+            payload = line
+        } else {
+            return []
+        }
+        if payload.isEmpty { return [] }
+        if payload == "[DONE]" {
+            sawDone = true
+            return [.done(finishReason: lastFinishReason)]
+        }
+        guard let data = payload.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        if let errObj = root["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String) ?? "Pearl stream error."
+            return [.upstreamError(message: msg)]
+        }
+        var out: [Event] = []
+        if let id = root["id"] as? String, !id.isEmpty { lastRequestID = id }
+        if let choices = root["choices"] as? [[String: Any]], let first = choices.first {
+            let container = (first["delta"] as? [String: Any]) ?? (first["message"] as? [String: Any])
+            let content = Self.extractText(container?["content"])
+            let reasoning = Self.extractReasoning(from: container)
+            if !content.isEmpty || !reasoning.isEmpty {
+                out.append(.delta(content: content, reasoning: reasoning, requestID: lastRequestID))
+            }
+            if let reason = first["finish_reason"] as? String, !reason.isEmpty {
+                sawFinishReason = true
+                lastFinishReason = reason
+            }
+        }
+        if let u = root["usage"] as? [String: Any] {
+            let pt = (u["prompt_tokens"] as? NSNumber)?.intValue
+            let ct = (u["completion_tokens"] as? NSNumber)?.intValue
+            let cached = ((u["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?.intValue
+                ?? (u["cache_read_input_tokens"] as? NSNumber)?.intValue
+                ?? (u["input_cache_read"] as? NSNumber)?.intValue
+            let reasonTok = ((u["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"] as? NSNumber)?.intValue
+            if pt != nil || ct != nil || cached != nil || reasonTok != nil {
+                out.append(.usage(promptTokens: pt, completionTokens: ct, cachedTokens: cached, reasoningTokens: reasonTok, requestID: lastRequestID))
+            }
+        }
+        return out
+    }
+
+    private static func extractText(_ value: Any?) -> String {
+        if let s = value as? String { return s }
+        if let parts = value as? [[String: Any]] {
+            return parts.compactMap { $0["text"] as? String }.joined()
+        }
+        return ""
+    }
+
+    private static func extractReasoning(from container: [String: Any]?) -> String {
+        guard let c = container else { return "" }
+        if let s = c["reasoning"] as? String, !s.isEmpty { return s }
+        if let s = c["reasoning_content"] as? String, !s.isEmpty { return s }
+        if let s = c["reasoning_text"] as? String, !s.isEmpty { return s }
+        if let obj = c["reasoning"] as? [String: Any] {
+            if let s = obj["text"] as? String, !s.isEmpty { return s }
+            if let s = obj["content"] as? String, !s.isEmpty { return s }
+        }
+        return ""
     }
 }
 

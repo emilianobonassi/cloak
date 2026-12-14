@@ -6,7 +6,9 @@ import CloakFFI
 import CloakSupervisor
 import CryptoKit
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class PearlStore {
@@ -33,7 +35,19 @@ final class PearlStore {
     var capabilityFilter: PearlCapability?
     var promptDraft = ""
     var systemPromptDraft = ""
+    var outputMode: PearlOutputMode = .text
+    var autoRepairValidatedJSON = true
+    var samplingControls = PearlSamplingControls()
+    var topKDraft = ""
+    var minPDraft = ""
     var visionDataURIDraft = ""
+    var visionAttachmentName: String?
+    var visionDimensions: String?
+    var visionByteCount: Int?
+    var visionPreviewImage: NSImage?
+    var dailyCapDraft = "25.00"
+    var perReqCapDraft = "2.00"
+    var repairNotice: String?
     var jsonCandidateDraft = #"{"summary": "Ready", "confidence": 0.92}"#
     var jsonSchemaDraft = #"{"type":"object","required":["summary","confidence"],"properties":{"summary":{"type":"string","minLength":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"additionalProperties":false}"#
     var toolNameDraft = "write_file"
@@ -48,9 +62,14 @@ final class PearlStore {
     @ObservationIgnored private var catalogGen: UInt64 = 0
     @ObservationIgnored private var sendGen: UInt64 = 0
     @ObservationIgnored private var activeSendTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTaskIDs: Set<UInt64> = []
 
     private var dataDir: String { Launch.layout.support.path }
     var effectiveModels: [PearlModelRecordDTO] { catalogState.snapshot?.models ?? [] }
+    var selectedModelRecord: PearlModelRecordDTO? {
+        guard let mid = profile.selectedModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !mid.isEmpty else { return nil }
+        return effectiveModels.first { $0.id == mid }
+    }
 
     var spentTodayMicroUSD: UInt64 {
         let today = Calendar.current.startOfDay(for: .now)
@@ -70,6 +89,7 @@ final class PearlStore {
                 params: CloakFFIDataDirParams(dataDir: dataDir)
             )
             profile = state.profile
+            syncCapDraftsFromProfile()
             receipts = state.recentReceipts
             quarantinedNotice = state.quarantinedCorruptPath.map {
                 "Previous Pearl state file was corrupt and quarantined to \($0)."
@@ -155,6 +175,7 @@ final class PearlStore {
                 params: Params(dataDir: dataDir, profile: profile)
             )
             profile = updated.profile
+            syncCapDraftsFromProfile()
             if updated.cachedCatalog == nil { catalogState = .idle }
             syncSettingsFromProfile(settings)
             AppDelegate.current?.door.invalidateModelsCache(route: .pearl)
@@ -168,7 +189,139 @@ final class PearlStore {
     func selectModel(_ modelID: String, settings: AppSettings) async {
         profile.selectedModelId = modelID
         settings.setCompatModel(modelID, for: .pearl)
+        if let rec = effectiveModels.first(where: { $0.id == modelID }) {
+            if !rec.supportsTopK { topKDraft = ""; samplingControls.topK = nil }
+            if !rec.supportsMinP { minPDraft = ""; samplingControls.minP = nil }
+            if !rec.supportsReasoning { samplingControls.reasoningEffort = .defaultEffort }
+        }
         await saveProfile(settings: settings)
+    }
+
+    func saveSpendAndConcurrencyPolicy(settings: AppSettings) async {
+        errorNotice = nil
+        guard let daily = PearlFormatting.parseUSDToMicroUSD(dailyCapDraft) else {
+            errorNotice = "Daily spend cap must be a valid non-negative USD amount (use 0 to disable)."
+            return
+        }
+        guard let perReq = PearlFormatting.parseUSDToMicroUSD(perReqCapDraft) else {
+            errorNotice = "Per-request spend cap must be a valid non-negative USD amount (use 0 to disable)."
+            return
+        }
+        profile.dailySpendCapMicroUsd = daily
+        profile.perRequestCapMicroUsd = perReq
+        profile.maxConcurrency = min(16, max(1, profile.maxConcurrency))
+        await saveProfile(settings: settings)
+    }
+
+    func clearReceipts() async {
+        errorNotice = nil
+        statusNotice = nil
+        struct Out: Decodable, Sendable { let cleared: Bool; let removedCount: Int }
+        do {
+            let res: Out = try await CloakFFI.invokeDetached("pearl.clear_receipts", params: CloakFFIDataDirParams(dataDir: dataDir))
+            receipts = []
+            statusNotice = "Cleared \(PearlFormatting.formatCount(res.removedCount, singular: "receipt", plural: "receipts"))."
+        } catch {
+            errorNotice = error.localizedDescription
+        }
+    }
+
+    func exportReceiptsJSON() {
+        errorNotice = nil
+        statusNotice = nil
+        let panel = NSSavePanel()
+        panel.title = "Export Redacted Pearl Audit Receipts"
+        panel.nameFieldStringValue = "cloak-pearl-receipts.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            let data = try enc.encode(receipts)
+            try data.write(to: url, options: .atomic)
+            statusNotice = "Exported \(PearlFormatting.formatCount(receipts.count, singular: "redacted receipt", plural: "redacted receipts")) to \(url.lastPathComponent)."
+        } catch {
+            errorNotice = "Could not export receipts: \(error.localizedDescription)"
+        }
+    }
+
+    func pickVisionImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Attach Image for Pearl Vision"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif, .heic, .tiff]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        attachVisionImage(from: url)
+    }
+
+    func pasteVisionImage() {
+        errorNotice = nil
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first(where: { LocalAttachment.imageExtensions.contains($0.pathExtension.lowercased()) }) {
+            attachVisionImage(from: first)
+            return
+        }
+        if let img = NSImage(pasteboard: pb) {
+            attachVisionImage(nsImage: img, name: "Clipboard image")
+            return
+        }
+        errorNotice = "Clipboard does not contain an image."
+    }
+
+    func attachVisionImage(from url: URL) {
+        errorNotice = nil
+        statusNotice = nil
+        let name = url.lastPathComponent
+        Task {
+            let encoded: (dataURI: String, dims: String, bytes: Int, preview: Data)? = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                      let out = LocalAttachment.encodeImageForVision(cg) else { return nil }
+                let uri = "data:\(out.mimeType);base64,\(out.data.base64EncodedString())"
+                return (uri, "\(cg.width)×\(cg.height)", out.data.count, out.data)
+            }.value
+            guard let encoded else {
+                self.errorNotice = "Could not encode '\(name)' within Pearl's 1.5 MiB inline vision limit."
+                return
+            }
+            self.visionDataURIDraft = encoded.dataURI
+            self.visionAttachmentName = name
+            self.visionDimensions = encoded.dims
+            self.visionByteCount = encoded.bytes
+            self.visionPreviewImage = NSImage(data: encoded.preview)
+            self.statusNotice = "Attached \(name) (\(encoded.dims), inline base64)."
+        }
+    }
+
+    func attachVisionImage(nsImage: NSImage, name: String) {
+        errorNotice = nil
+        statusNotice = nil
+        var rect = CGRect(origin: .zero, size: nsImage.size)
+        guard let cg = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let out = LocalAttachment.encodeImageForVision(cg) else {
+            errorNotice = "Could not encode pasted image within Pearl's 1.5 MiB inline vision limit."
+            return
+        }
+        visionDataURIDraft = "data:\(out.mimeType);base64,\(out.data.base64EncodedString())"
+        visionAttachmentName = name
+        visionDimensions = "\(cg.width)×\(cg.height)"
+        visionByteCount = out.data.count
+        visionPreviewImage = NSImage(data: out.data)
+        statusNotice = "Attached \(name) (\(cg.width)×\(cg.height), inline base64)."
+    }
+
+    func clearVisionAttachment() {
+        visionDataURIDraft = ""
+        visionAttachmentName = nil
+        visionDimensions = nil
+        visionByteCount = nil
+        visionPreviewImage = nil
     }
 
     func testConnectionAndRefreshCatalog(settings: AppSettings) async {
@@ -234,6 +387,7 @@ final class PearlStore {
 
     func sendPrompt(settings: AppSettings) async {
         errorNotice = nil
+        repairNotice = nil
         let prompt = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         guard !settings.offlineSessionEnforced else {
@@ -248,8 +402,7 @@ final class PearlStore {
             streamState = .failed(code: "pearl_not_configured", message: "Save a Pearl API key first.", preCharge: true)
             return
         }
-        guard let modelID = profile.selectedModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !modelID.isEmpty, effectiveModels.contains(where: { $0.id == modelID }) else {
+        guard let modelRecord = selectedModelRecord else {
             streamState = .failed(
                 code: "pearl_model_not_found",
                 message: "Select an available model from Pearl's live GET /models catalog before sending (zero fallback).",
@@ -257,20 +410,64 @@ final class PearlStore {
             )
             return
         }
-        if let visionErr = PearlFormatting.validateInlineVisionDataURI(visionDataURIDraft) {
+        let modelID = modelRecord.id
+        let maxConc = Int(max(1, min(16, profile.maxConcurrency)))
+        if activeSendTask == nil && activeTaskIDs.count >= maxConc {
+            streamState = .failed(
+                code: "pearl_concurrency_limit",
+                message: "Pearl max concurrency limit (\(maxConc)) reached. Wait for in-flight requests to finish or raise concurrency.",
+                preCharge: true
+            )
+            return
+        }
+        let trimmedVision = visionDataURIDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let visionErr = PearlFormatting.validateInlineVisionDataURI(trimmedVision) {
             streamState = .failed(code: "pearl_bad_request", message: visionErr, preCharge: true)
             return
         }
+        guard let controls = parseSamplingControlsOrFail() else { return }
+        if let capErr = PearlFormatting.validateRequestCapabilities(
+            model: modelRecord,
+            hasVisionImage: !trimmedVision.isEmpty,
+            controls: controls
+        ) {
+            streamState = .failed(code: "pearl_unsupported_control", message: capErr, preCharge: true)
+            return
+        }
+        let activeOutputMode = outputMode
+        let schemaSnapshot = jsonSchemaDraft
+        if activeOutputMode == .validatedJson {
+            guard Self.parseSchemaObject(schemaSnapshot) != nil else {
+                streamState = .failed(
+                    code: "pearl_schema_invalid",
+                    message: "JSON Schema must be a valid JSON object before sending in Validated JSON (Cloak) mode.",
+                    preCharge: true
+                )
+                return
+            }
+        }
+        let extraParams = Self.buildExtraParams(controls: controls, outputMode: activeOutputMode)
         let sys = systemPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSys: String = if activeOutputMode == .validatedJson {
+            let schemaInstruction = "Respond ONLY with a single valid JSON object matching this schema:\n\(schemaSnapshot)"
+            sys.isEmpty ? schemaInstruction : "\(sys)\n\n\(schemaInstruction)"
+        } else if activeOutputMode == .jsonObject {
+            let jsonInstruction = "Respond ONLY with a single valid JSON object."
+            sys.isEmpty ? jsonInstruction : "\(sys)\n\n\(jsonInstruction)"
+        } else {
+            sys
+        }
         let privacyPolicy = settings.doorPrivacyPolicy
         let neuralDetector: NeuralSpanDetector? = privacyPolicy.neuralPII ? NeuralPIIManager.shared.detector : nil
         let protected: (data: Data, map: RedactionMap, maskedCount: Int)
         do {
             protected = try PrivacyShield.protectChatMessages(
                 modelID: modelID,
-                systemPrompt: sys,
+                systemPrompt: effectiveSys,
                 userPrompt: prompt,
-                visionDataURI: visionDataURIDraft,
+                visionDataURI: trimmedVision.isEmpty ? nil : trimmedVision,
+                stream: true,
+                extraParams: extraParams,
                 policy: privacyPolicy,
                 neuralDetector: neuralDetector
             )
@@ -278,7 +475,7 @@ final class PearlStore {
             streamState = .failed(code: error.code, message: error.message, preCharge: true)
             return
         }
-        let estPromptTokens = max(1, (prompt.utf8.count + sys.utf8.count + 3) / 4)
+        let estPromptTokens = max(1, (prompt.utf8.count + effectiveSys.utf8.count + 3) / 4)
         let estTurnMicroUSD = estimateMicroUSD(modelID: modelID, prompt: estPromptTokens, completion: 1_024) ?? 50_000
         if let capErr = PearlFormatting.checkLocalSpendCap(
             profile: profile,
@@ -290,50 +487,315 @@ final class PearlStore {
         }
 
         activeSendTask?.cancel()
+        activeTaskIDs.remove(sendGen)
         sendGen &+= 1
         let myGen = sendGen
         streamState = .preparing
+        lastValidation = nil
 
+        let turnCtx = SendTurnContext(
+            modelID: modelID, residency: profile.residency,
+            host: URL(string: profile.resolvedEndpointDisplay)?.host() ?? profile.resolvedEndpointDisplay,
+            posture: profile.storePrompts, effectiveSys: effectiveSys, userPrompt: prompt,
+            schemaText: schemaSnapshot, controls: controls, outputMode: activeOutputMode,
+            privacyPolicy: privacyPolicy, neuralDetector: neuralDetector,
+            autoRepair: autoRepairValidatedJSON, gen: myGen
+        )
         let reqData = protected.data
         let redactionMap = protected.map
 
-        let residency = profile.residency
-        let host = URL(string: profile.resolvedEndpointDisplay)?.host() ?? profile.resolvedEndpointDisplay
-        let posture = profile.storePrompts
         activeSendTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let resData = try await AppDelegate.compatDoorHTTP(route: .pearl, suffix: "/chat/completions", method: "POST", body: reqData)
-                guard !Task.isCancelled, self.sendGen == myGen else {
-                    self.streamState = .clientStopped(content: "", reasoning: "")
-                    return
+            self.activeTaskIDs.insert(myGen)
+            defer {
+                self.activeTaskIDs.remove(myGen)
+                if self.sendGen == myGen { self.activeSendTask = nil }
+            }
+
+            let firstOutcome = await self.runStreamingTurn(reqData: reqData, redactionMap: redactionMap, gen: myGen)
+            guard self.sendGen == myGen else { return }
+            switch firstOutcome {
+            case .completed(let r):
+                await self.recordTurnReceipt(r, ctx: turnCtx, status: "completed", summary: "Completed via Pearl \(turnCtx.residency.shortBadge) (\(turnCtx.outputMode.title))")
+                if turnCtx.outputMode == .validatedJson {
+                    let candidate = PearlFormatting.extractJSONCandidate(from: r.content)
+                    self.jsonCandidateDraft = candidate
+                    let validation = await self.runLocalSchemaValidation(candidate: candidate, schemaJSON: turnCtx.schemaText)
+                    guard self.sendGen == myGen else { return }
+                    self.lastValidation = validation
+                    if !validation.valid && turnCtx.autoRepair,
+                       await self.attemptBoundedJSONRepair(ctx: turnCtx, priorOutput: r.content, errors: validation.errors) {
+                        return
+                    }
                 }
-                let restoredData = redactionMap.isEmpty ? resData : PrivacyShield.restoreCompletionJSON(resData, map: redactionMap).data
-                let p = Self.parsePearlCompletion(restoredData)
-                self.streamState = .completed(content: p.content, reasoning: p.reasoning, promptTokens: p.promptTokens, completionTokens: p.completionTokens, cachedTokens: p.cachedTokens)
-                await self.recordReceipt(PearlUsageReceiptDTO(
-                    residency: residency, endpointHost: host, modelId: modelID, upstreamRequestId: p.requestID,
-                    promptTokens: p.promptTokens.map { UInt64(max(0, $0)) },
-                    completionTokens: p.completionTokens.map { UInt64(max(0, $0)) },
-                    cachedPromptTokens: p.cachedTokens.map { UInt64(max(0, $0)) },
-                    reasoningTokens: p.reasoningTokens.map { UInt64(max(0, $0)) },
-                    estimatedMicroUsd: self.estimateMicroUSD(modelID: modelID, prompt: p.promptTokens, completion: p.completionTokens),
-                    status: "completed", storePromptsPosture: posture,
-                    redactedSummary: "Completed via Pearl \(residency.shortBadge)"
-                ))
-            } catch is CancellationError {
-                guard self.sendGen == myGen else { return }
-                self.streamState = .clientStopped(content: "", reasoning: "")
-            } catch let f as CloakDoor.Failure {
-                guard self.sendGen == myGen else { return }
-                self.streamState = .failed(code: f.code, message: f.message, preCharge: Door.isDefinitePreChargeCode(f.code, status: f.status))
-                if f.status == 402 { self.connectionState = .creditExhausted(f.message) }
-                else if f.status == 401 { self.connectionState = .authFailed(f.message) }
-            } catch {
-                guard self.sendGen == myGen else { return }
-                self.streamState = .failed(code: "pearl_network_error", message: error.localizedDescription, preCharge: false)
+                self.streamState = .completed(content: r.content, reasoning: r.reasoning, promptTokens: r.promptTokens, completionTokens: r.completionTokens, cachedTokens: r.cachedTokens)
+            case .partial(let r, let reason):
+                self.streamState = .partialStream(content: r.content, reasoning: r.reasoning, reason: reason)
+                await self.recordTurnReceipt(r, ctx: turnCtx, status: "partial_stream", partial: true, summary: "Partial stream via Pearl \(turnCtx.residency.shortBadge): \(reason)")
+            case .stopped(let r):
+                self.streamState = .clientStopped(content: r.content, reasoning: r.reasoning)
+                if !r.content.isEmpty || !r.reasoning.isEmpty {
+                    await self.recordTurnReceipt(r, ctx: turnCtx, status: "client_stopped", stopped: true, summary: "Client stream stopped via Pearl \(turnCtx.residency.shortBadge)")
+                }
+            case .failed(let code, let status, let message, let preCharge):
+                self.streamState = .failed(code: code, message: message, preCharge: preCharge)
+                if status == 402 { self.connectionState = .creditExhausted(message) }
+                else if status == 401 { self.connectionState = .authFailed(message) }
+                else if status == 403 && (code == "pearl_residency_mismatch" || code == "pearl_redirect_refused") {
+                    self.connectionState = .residencyBlocked(message)
+                }
             }
         }
+    }
+
+    private struct SendTurnContext: Sendable {
+        let modelID: String
+        let residency: PearlResidency
+        let host: String
+        let posture: PearlStorePromptsPosture
+        let effectiveSys: String
+        let userPrompt: String
+        let schemaText: String
+        let controls: PearlSamplingControls
+        let outputMode: PearlOutputMode
+        let privacyPolicy: PrivacyShieldPolicy
+        let neuralDetector: NeuralSpanDetector?
+        let autoRepair: Bool
+        let gen: UInt64
+    }
+
+    private struct StreamTurnResult: Sendable {
+        let content, reasoning: String
+        let requestID: String?
+        let promptTokens, completionTokens, cachedTokens, reasoningTokens: Int?
+    }
+
+    private enum StreamTurnOutcome: Sendable {
+        case completed(StreamTurnResult)
+        case partial(StreamTurnResult, reason: String)
+        case stopped(StreamTurnResult)
+        case failed(code: String, status: Int, message: String, preCharge: Bool)
+    }
+
+    @MainActor
+    private final class StreamAccumulator {
+        var parser = PearlSSEParser()
+        var contentUnscrubber, reasoningUnscrubber: StreamingUnscrubber
+        var content = "", reasoning = ""
+        var emittedAnyToken = false
+        var requestID: String?
+        var promptTokens, completionTokens, cachedTokens, reasoningTokens: Int?
+        var streamErrorMessage: String?
+
+        init(redactionMap: RedactionMap) {
+            self.contentUnscrubber = StreamingUnscrubber(map: redactionMap)
+            self.reasoningUnscrubber = StreamingUnscrubber(map: redactionMap)
+        }
+
+        func consume(line: String, store: PearlStore, gen: UInt64) {
+            guard store.sendGen == gen else { return }
+            for ev in parser.pushLine(line) {
+                switch ev {
+                case .delta(let dc, let dr, let rid):
+                    if let rid { requestID = rid }
+                    if !dc.isEmpty || !dr.isEmpty { emittedAnyToken = true }
+                    content += contentUnscrubber.push(dc)
+                    reasoning += reasoningUnscrubber.push(dr)
+                    store.streamState = .streaming(content: content, reasoning: reasoning, emittedTokens: emittedAnyToken)
+                case .usage(let pt, let ct, let cached, let rtok, let rid):
+                    if let rid { requestID = rid }
+                    if let pt { promptTokens = pt }; if let ct { completionTokens = ct }
+                    if let cached { cachedTokens = cached }; if let rtok { reasoningTokens = rtok }
+                case .done: break
+                case .upstreamError(let msg): streamErrorMessage = msg
+                }
+            }
+        }
+
+        func flushAndSnapshot() -> StreamTurnResult {
+            content += contentUnscrubber.finish(); reasoning += reasoningUnscrubber.finish()
+            return StreamTurnResult(content: content, reasoning: reasoning, requestID: requestID, promptTokens: promptTokens, completionTokens: completionTokens, cachedTokens: cachedTokens, reasoningTokens: reasoningTokens)
+        }
+    }
+
+    private func runStreamingTurn(reqData: Data, redactionMap: RedactionMap, gen: UInt64) async -> StreamTurnOutcome {
+        for attempt in 0...2 {
+            if Task.isCancelled || sendGen != gen {
+                return .stopped(StreamTurnResult(content: "", reasoning: "", requestID: nil, promptTokens: nil, completionTokens: nil, cachedTokens: nil, reasoningTokens: nil))
+            }
+            let acc = StreamAccumulator(redactionMap: redactionMap)
+            do {
+                try await AppDelegate.compatDoorStream(route: .pearl, suffix: "/chat/completions", body: reqData) { @MainActor line in
+                    acc.consume(line: line, store: self, gen: gen)
+                }
+                let snap = acc.flushAndSnapshot()
+                if Task.isCancelled || sendGen != gen { return .stopped(snap) }
+                if let errMsg = acc.streamErrorMessage {
+                    return acc.emittedAnyToken ? .partial(snap, reason: errMsg) : .failed(code: "pearl_upstream_error", status: 502, message: errMsg, preCharge: false)
+                }
+                if acc.parser.completedCleanly { return .completed(snap) }
+                if acc.emittedAnyToken {
+                    return .partial(snap, reason: "Stream ended unexpectedly before [DONE] (partial output preserved; not replayed).")
+                }
+                if let delayMs = PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_network_error", retryAfterSecs: nil, attempt: attempt, emittedAnyToken: false) {
+                    try await Task.sleep(for: .milliseconds(delayMs)); continue
+                }
+                return .failed(code: "pearl_network_error", status: 503, message: "Pearl closed the stream before emitting any tokens.", preCharge: false)
+            } catch is CancellationError {
+                return .stopped(acc.flushAndSnapshot())
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                return .stopped(acc.flushAndSnapshot())
+            } catch let sf as CompatStreamFailure {
+                let snap = acc.flushAndSnapshot()
+                if acc.emittedAnyToken { return .partial(snap, reason: sf.failure.message) }
+                if let delayMs = PearlRetryPolicy.retryDelayMs(status: sf.failure.status, code: sf.failure.code, retryAfterSecs: sf.retryAfterSecs, attempt: attempt, emittedAnyToken: false) {
+                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap) }
+                }
+                return .failed(code: sf.failure.code, status: sf.failure.status, message: sf.failure.message, preCharge: Door.isDefinitePreChargeCode(sf.failure.code, status: sf.failure.status))
+            } catch {
+                let snap = acc.flushAndSnapshot()
+                if acc.emittedAnyToken { return .partial(snap, reason: error.localizedDescription) }
+                if let delayMs = PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_network_error", retryAfterSecs: nil, attempt: attempt, emittedAnyToken: false) {
+                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap) }
+                }
+                return .failed(code: "pearl_network_error", status: 503, message: error.localizedDescription, preCharge: false)
+            }
+        }
+        return .failed(code: "pearl_network_error", status: 503, message: "Pearl request failed after bounded retries.", preCharge: false)
+    }
+
+    private func recordTurnReceipt(
+        _ r: StreamTurnResult, ctx: SendTurnContext, status: String,
+        partial: Bool = false, stopped: Bool = false, summary: String
+    ) async {
+        await recordReceipt(PearlUsageReceiptDTO(
+            residency: ctx.residency, endpointHost: ctx.host, modelId: ctx.modelID, upstreamRequestId: r.requestID,
+            promptTokens: r.promptTokens.map { UInt64(max(0, $0)) },
+            completionTokens: r.completionTokens.map { UInt64(max(0, $0)) },
+            cachedPromptTokens: r.cachedTokens.map { UInt64(max(0, $0)) },
+            reasoningTokens: r.reasoningTokens.map { UInt64(max(0, $0)) },
+            estimatedMicroUsd: estimateMicroUSD(modelID: ctx.modelID, prompt: r.promptTokens, completion: r.completionTokens),
+            status: status, partialStream: partial, clientStopped: stopped,
+            storePromptsPosture: ctx.posture, redactedSummary: summary
+        ))
+    }
+
+    private func attemptBoundedJSONRepair(ctx: SendTurnContext, priorOutput: String, errors: [PearlSchemaValidationErrorDTO]) async -> Bool {
+        let estRepairTokens = max(1, (priorOutput.utf8.count + ctx.schemaText.utf8.count + 200) / 4)
+        let estRepairMicroUSD = estimateMicroUSD(modelID: ctx.modelID, prompt: estRepairTokens, completion: 1_024) ?? 50_000
+        if let capErr = PearlFormatting.checkLocalSpendCap(profile: profile, spentTodayMicroUSD: spentTodayMicroUSD, estimatedTurnMicroUSD: estRepairMicroUSD) {
+            repairNotice = "Auto-repair skipped (spend cap): \(capErr)"
+            return false
+        }
+        let errSummary = errors.prefix(6).map { "\($0.path): \($0.message)" }.joined(separator: "; ")
+        let repairMessages: [[String: Any]] = [
+            ["role": "assistant", "content": priorOutput],
+            ["role": "user", "content": "Your previous JSON failed local JSON Schema validation: \(errSummary). Return ONLY a valid JSON object matching the schema."],
+        ]
+        let protectedRepair: (data: Data, map: RedactionMap, maskedCount: Int)
+        do {
+            protectedRepair = try PrivacyShield.protectChatMessages(
+                modelID: ctx.modelID, systemPrompt: ctx.effectiveSys, userPrompt: ctx.userPrompt,
+                stream: true, extraMessages: repairMessages,
+                extraParams: Self.buildExtraParams(controls: ctx.controls, outputMode: ctx.outputMode),
+                policy: ctx.privacyPolicy, neuralDetector: ctx.neuralDetector
+            )
+        } catch {
+            repairNotice = "Auto-repair blocked by Privacy Shield: \(error.message)"
+            return false
+        }
+        repairNotice = "Schema mismatch detected — running 1 bounded repair turn…"
+        let repairOutcome = await runStreamingTurn(reqData: protectedRepair.data, redactionMap: protectedRepair.map, gen: ctx.gen)
+        guard sendGen == ctx.gen else { return true }
+        switch repairOutcome {
+        case .completed(let r):
+            let cand = PearlFormatting.extractJSONCandidate(from: r.content)
+            jsonCandidateDraft = cand
+            let reval = await runLocalSchemaValidation(candidate: cand, schemaJSON: ctx.schemaText)
+            lastValidation = reval
+            repairNotice = reval.valid
+                ? "Validated by Cloak · 1-step repair succeeded."
+                : "Validated by Cloak · still invalid after 1 bounded repair turn."
+            streamState = .completed(content: r.content, reasoning: r.reasoning, promptTokens: r.promptTokens, completionTokens: r.completionTokens, cachedTokens: r.cachedTokens)
+            await recordTurnReceipt(r, ctx: ctx, status: "completed", summary: "1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
+            return true
+        case .partial(let r, let reason):
+            streamState = .partialStream(content: r.content, reasoning: r.reasoning, reason: "Repair turn partial stream: \(reason)")
+            repairNotice = "1-step repair ended as partial stream (not replayed)."
+            await recordTurnReceipt(r, ctx: ctx, status: "partial_stream", partial: true, summary: "Partial 1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
+            return true
+        case .stopped(let r):
+            streamState = .clientStopped(content: r.content, reasoning: r.reasoning)
+            repairNotice = "1-step repair cancelled by user."
+            if !r.content.isEmpty || !r.reasoning.isEmpty {
+                await recordTurnReceipt(r, ctx: ctx, status: "client_stopped", stopped: true, summary: "Stopped 1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
+            }
+            return true
+        case .failed(_, _, let msg, _):
+            repairNotice = "1-step repair failed: \(msg)"
+            return false
+        }
+    }
+
+    private static func buildExtraParams(controls: PearlSamplingControls, outputMode: PearlOutputMode) -> [String: Any] {
+        var extraParams = controls.extraRequestParameters()
+        if outputMode.sendsJSONResponseFormat {
+            extraParams["response_format"] = ["type": "json_object"]
+        }
+        return extraParams
+    }
+
+    private static func parseSchemaObject(_ raw: String) -> Any? {
+        guard let schemaData = raw.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: schemaData),
+              (parsed is [String: Any] || parsed is Bool) else { return nil }
+        return parsed
+    }
+
+    private func parseSamplingControlsOrFail() -> PearlSamplingControls? {
+        var controls = samplingControls
+        let tk = topKDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tk.isEmpty {
+            controls.topK = nil
+        } else if let val = Int(tk), val >= 1, val <= 10_000 {
+            controls.topK = val
+        } else {
+            streamState = .failed(code: "pearl_bad_request", message: "top_k must be an integer between 1 and 10,000.", preCharge: true)
+            return nil
+        }
+        let mp = minPDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mp.isEmpty {
+            controls.minP = nil
+        } else if let val = Double(mp), val.isFinite, val >= 0.0, val <= 1.0 {
+            controls.minP = val
+        } else {
+            streamState = .failed(code: "pearl_bad_request", message: "min_p must be a number between 0.0 and 1.0.", preCharge: true)
+            return nil
+        }
+        samplingControls = controls
+        return controls
+    }
+
+    private func runLocalSchemaValidation(candidate: String, schemaJSON: String) async -> PearlSchemaValidationResultDTO {
+        guard let schemaObj = Self.parseSchemaObject(schemaJSON) else {
+            return PearlSchemaValidationResultDTO(
+                valid: false,
+                errors: [PearlSchemaValidationErrorDTO(path: "$", message: "Schema must be valid JSON.")]
+            )
+        }
+        do {
+            return try await invokeRawFFI("pearl.validate_json", payload: ["candidate": candidate, "schema": schemaObj])
+        } catch {
+            return PearlSchemaValidationResultDTO(
+                valid: false,
+                errors: [PearlSchemaValidationErrorDTO(path: "$", message: error.localizedDescription)]
+            )
+        }
+    }
+
+    private func syncCapDraftsFromProfile() {
+        dailyCapDraft = PearlFormatting.formatMicroUSDPlain(profile.dailySpendCapMicroUsd)
+        perReqCapDraft = PearlFormatting.formatMicroUSDPlain(profile.perRequestCapMicroUsd)
     }
 
     func stopActiveRequest() {
@@ -356,22 +818,7 @@ final class PearlStore {
 
     func validateLocalJSON() async {
         errorNotice = nil
-        guard let schemaData = jsonSchemaDraft.data(using: .utf8),
-              let schemaObj = try? JSONSerialization.jsonObject(with: schemaData) else {
-            lastValidation = PearlSchemaValidationResultDTO(
-                valid: false,
-                errors: [PearlSchemaValidationErrorDTO(path: "$", message: "Schema must be valid JSON.")]
-            )
-            return
-        }
-        do {
-            lastValidation = try await invokeRawFFI("pearl.validate_json", payload: ["candidate": jsonCandidateDraft, "schema": schemaObj])
-        } catch {
-            lastValidation = PearlSchemaValidationResultDTO(
-                valid: false,
-                errors: [PearlSchemaValidationErrorDTO(path: "$", message: error.localizedDescription)]
-            )
-        }
+        lastValidation = await runLocalSchemaValidation(candidate: jsonCandidateDraft, schemaJSON: jsonSchemaDraft)
     }
 
     func evaluateToolCall() async {
@@ -503,22 +950,5 @@ final class PearlStore {
         default: connectionState = .networkError(message)
         }
         catalogState = catalogState.snapshot.map { .stale($0, reason: message) } ?? .failed(message)
-    }
-
-    private static func parsePearlCompletion(_ data: Data) -> (content: String, reasoning: String, requestID: String?, promptTokens: Int?, completionTokens: Int?, cachedTokens: Int?, reasoningTokens: Int?) {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ("", "", nil, nil, nil, nil, nil)
-        }
-        let msg = ((root["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any]
-        let content = (msg?["content"] as? String) ?? ""
-        let reasoning = (msg?["reasoning"] as? String)
-            ?? (msg?["reasoning_content"] as? String)
-            ?? (msg?["reasoning_text"] as? String)
-            ?? ((msg?["reasoning"] as? [String: Any]).flatMap { ($0["text"] as? String) ?? ($0["content"] as? String) })
-            ?? ""
-        let u = root["usage"] as? [String: Any]
-        let cached = ((u?["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int) ?? (u?["input_cache_read"] as? Int)
-        let reasonTok = (u?["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"] as? Int
-        return (content, reasoning, root["id"] as? String, u?["prompt_tokens"] as? Int, u?["completion_tokens"] as? Int, cached, reasonTok)
     }
 }

@@ -275,6 +275,9 @@ public enum PrivacyShield {
         systemPrompt: String,
         userPrompt: String,
         visionDataURI: String? = nil,
+        stream: Bool = false,
+        extraMessages: [[String: Any]] = [],
+        extraParams: [String: Any] = [:],
         policy: PrivacyShieldPolicy,
         neuralDetector: NeuralSpanDetector? = nil
     ) throws(Failure) -> (data: Data, map: RedactionMap, maskedCount: Int) {
@@ -287,7 +290,18 @@ public enum PrivacyShield {
         } else {
             messages.append(["role": "user", "content": prompt])
         }
-        guard let rawData = try? JSONSerialization.data(withJSONObject: ["model": modelID, "messages": messages, "stream": false]) else {
+        messages.append(contentsOf: extraMessages)
+        var payload: [String: Any] = [:]
+        for (k, v) in extraParams where k != "model" && k != "messages" && k != "stream" {
+            payload[k] = v
+        }
+        payload["model"] = modelID
+        payload["messages"] = messages
+        payload["stream"] = stream
+        if stream {
+            payload["stream_options"] = ["include_usage": true]
+        }
+        guard let rawData = try? JSONSerialization.data(withJSONObject: payload) else {
             throw Failure(400, "invalid_request", "Could not encode outbound chat request.")
         }
         var strictPolicy = policy

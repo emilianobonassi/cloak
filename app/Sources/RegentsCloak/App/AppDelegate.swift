@@ -799,6 +799,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 throw Self.mapOpenGradientFFIError(ffiErr)
             }
         }
+        let prepared = try await Self.prepareCompatURLRequest(
+            route: route,
+            suffix: suffix,
+            method: method,
+            body: body,
+            accept: "application/json",
+            securityProfileRaw: pre.profile
+        )
+        defer { if prepared.ownsSession { prepared.session.finishTasksAndInvalidate() } }
+        let (data, resp) = try await prepared.session.data(for: prepared.request)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
+        if route == .pearl && (300...399).contains(code) {
+            throw CloakDoor.Failure(502, "pearl_redirect_refused", "Pearl returned an HTTP \(code) redirect, which Cloak refuses fail-closed.")
+        }
+        let respHeaders = ((resp as? HTTPURLResponse)?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { acc, kv in
+            acc[String(describing: kv.key).lowercased()] = String(describing: kv.value)
+        }
+        return try await Self.postprocessCompatResponse(
+            prepared: prepared,
+            status: code,
+            isModels: suffix == "/models",
+            data: data,
+            headers: respHeaders
+        )
+    }
+
+    /// Streams an OpenAI-compatible SSE response over the exact same SecurityProfile, Offline Session,
+    /// Residency allowlist, Tor fail-closed proxy, Keychain auth, and no-redirect enforcement as `compatDoorHTTP`.
+    nonisolated static func compatDoorStream(
+        route: Door.MacRoute,
+        suffix: String,
+        body: Data,
+        onLine: @Sendable (String) async -> Void
+    ) async throws {
+        let pre = await MainActor.run {
+            let s = AppSettings.standard
+            return (profile: s.securityProfile, offline: s.offlineSessionEnforced)
+        }
+        guard !pre.offline else {
+            throw CompatStreamFailure(failure: CloakDoor.Failure(403, "offline_session_enforced", "Cloud routes are disabled while Offline Session is enabled."), retryAfterSecs: nil)
+        }
+        guard pre.profile == .privateCloud else {
+            throw CompatStreamFailure(failure: CloakDoor.Failure(403, "security_profile_blocked", pre.profile.refusalMessage(for: route.providerName)), retryAfterSecs: nil)
+        }
+        let prepared: PreparedCompatURLRequest
+        do {
+            prepared = try await Self.prepareCompatURLRequest(
+                route: route,
+                suffix: suffix,
+                method: "POST",
+                body: body,
+                accept: "text/event-stream",
+                securityProfileRaw: pre.profile.rawValue
+            )
+        } catch let f as CloakDoor.Failure {
+            throw CompatStreamFailure(failure: f, retryAfterSecs: nil)
+        }
+        defer { if prepared.ownsSession { prepared.session.invalidateAndCancel() } }
+        let (bytes, resp) = try await prepared.session.bytes(for: prepared.request)
+        let httpResp = resp as? HTTPURLResponse
+        let code = httpResp?.statusCode ?? 502
+        if route == .pearl && (300...399).contains(code) {
+            throw CompatStreamFailure(
+                failure: CloakDoor.Failure(502, "pearl_redirect_refused", "Pearl returned an HTTP \(code) redirect, which Cloak refuses fail-closed."),
+                retryAfterSecs: nil
+            )
+        }
+        let respHeaders = (httpResp?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { acc, kv in
+            acc[String(describing: kv.key).lowercased()] = String(describing: kv.value)
+        }
+        if !(200...299).contains(code) {
+            var errBytes = Data()
+            errBytes.reserveCapacity(1024)
+            for try await b in bytes {
+                errBytes.append(b)
+                if errBytes.count >= 65_536 { break }
+            }
+            let retryAfter = PearlRetryPolicy.parseRetryAfterSeconds(respHeaders["retry-after"])
+            do {
+                _ = try await Self.postprocessCompatResponse(
+                    prepared: prepared,
+                    status: code,
+                    isModels: false,
+                    data: errBytes,
+                    headers: respHeaders
+                )
+                throw CompatStreamFailure(failure: CloakDoor.Failure(code, "pearl_upstream_error", "HTTP \(code)"), retryAfterSecs: retryAfter)
+            } catch let f as CloakDoor.Failure {
+                throw CompatStreamFailure(failure: f, retryAfterSecs: retryAfter)
+            }
+        }
+        if respHeaders["content-type"]?.lowercased().contains("application/json") == true {
+            var jsonBytes = Data()
+            for try await b in bytes {
+                try Task.checkCancellation()
+                jsonBytes.append(b)
+                if jsonBytes.count >= 4 * 1024 * 1024 { break }
+            }
+            if !jsonBytes.isEmpty {
+                await onLine(String(decoding: jsonBytes, as: UTF8.self))
+            }
+            return
+        }
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            await onLine(line)
+        }
+    }
+
+    private nonisolated static func prepareCompatURLRequest(
+        route: Door.MacRoute,
+        suffix: String,
+        method: String,
+        body: Data?,
+        accept: String,
+        securityProfileRaw: String
+    ) async throws -> PreparedCompatURLRequest {
         let spec: (doorRoute: String, kc: ProviderKeychain)? = switch route {
         case .pearl: ("pearl", .pearl)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
@@ -865,12 +982,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             session = Self.directCompatSession
         }
-        defer { if useTor { session.finishTasksAndInvalidate() } }
         var prepParams = cfg
         prepParams["route"] = spec.doorRoute
         prepParams["suffix"] = suffix
         prepParams["method"] = method
-        prepParams["securityProfile"] = pre.profile
+        prepParams["securityProfile"] = securityProfileRaw
         if let body, let parsed = try? JSONSerialization.jsonObject(with: body) { prepParams["body"] = parsed }
         let prepJSON = String(decoding: try JSONSerialization.data(withJSONObject: prepParams), as: UTF8.self)
         let prepRes: [String: Any]
@@ -879,10 +995,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try CloakFFI.invokeRawJSONData("providers.compat_prepare_request", rawParamsJSON: prepJSON)
             }.value
             guard let obj = try JSONSerialization.jsonObject(with: out) as? [String: Any] else {
+                if useTor { session.invalidateAndCancel() }
                 throw CloakDoor.Failure(502, "invalid_prepared_request", "Invalid prepared compat request.")
             }
             prepRes = obj
         } catch let err as CloakFFIError {
+            if useTor { session.invalidateAndCancel() }
             let status: Int = switch err.code {
             case "chutes_e2ee_not_configured": 501
             case "disallowed_url", "pearl_residency_mismatch", "pearl_profile_blocked": 403
@@ -891,10 +1009,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CloakDoor.Failure(status, err.code, err.message)
         }
         guard let urlStr = prepRes["url"] as? String, let url = URL(string: urlStr) else {
+            if useTor { session.invalidateAndCancel() }
             throw CloakDoor.Failure(403, route == .pearl ? "pearl_residency_mismatch" : "disallowed_url", "Origin not in compiled allowlist.")
         }
         let preparedBody: Data? = (prepRes["body"].flatMap { $0 is NSNull ? nil : try? JSONSerialization.data(withJSONObject: $0) }) ?? body
-        var req = URLRequest(url: url); req.httpMethod = method; req.httpBody = preparedBody; req.setValue("application/json", forHTTPHeaderField: "Accept")
+        var req = URLRequest(url: url); req.httpMethod = method; req.httpBody = preparedBody; req.setValue(accept, forHTTPHeaderField: "Accept")
         if preparedBody != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
         let requiresKey = (method == "POST") || (route == .pearl)
@@ -903,31 +1022,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !key.isEmpty {
                 req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             } else if requiresKey {
+                if useTor { session.invalidateAndCancel() }
                 throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
             }
         } catch let err as Keychain.Failure {
             if err.status == errSecItemNotFound {
                 if requiresKey {
+                    if useTor { session.invalidateAndCancel() }
                     throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
                 }
             } else {
+                if useTor { session.invalidateAndCancel() }
                 throw CloakDoor.Failure(401, "keychain_error", "Could not read \(route.providerName) API key from macOS Keychain (\(err.description)).")
             }
         }
-        let (data, resp) = try await session.data(for: req); let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
-        if route == .pearl && (300...399).contains(code) {
-            throw CloakDoor.Failure(502, "pearl_redirect_refused", "Pearl returned an HTTP \(code) redirect, which Cloak refuses fail-closed.")
-        }
-        let respHeaders = ((resp as? HTTPURLResponse)?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { acc, kv in
-            acc[String(describing: kv.key).lowercased()] = String(describing: kv.value)
-        }
-        var postParams = cfg
-        postParams["route"] = spec.doorRoute
-        postParams["status"] = code
-        postParams["isModels"] = (suffix == "/models")
+        return PreparedCompatURLRequest(
+            session: session,
+            ownsSession: useTor,
+            request: req,
+            doorRoute: spec.doorRoute,
+            cfg: cfg,
+            securityProfileRaw: securityProfileRaw
+        )
+    }
+
+    private nonisolated static func postprocessCompatResponse(
+        prepared: PreparedCompatURLRequest,
+        status: Int,
+        isModels: Bool,
+        data: Data,
+        headers: [String: String]
+    ) async throws -> Data {
+        var postParams = prepared.cfg
+        postParams["route"] = prepared.doorRoute
+        postParams["status"] = status
+        postParams["isModels"] = isModels
         postParams["bodyBase64"] = data.base64EncodedString()
-        postParams["headers"] = respHeaders
-        postParams["securityProfile"] = pre.profile
+        postParams["headers"] = headers
+        postParams["securityProfile"] = prepared.securityProfileRaw
         let postJSON = String(decoding: try JSONSerialization.data(withJSONObject: postParams), as: UTF8.self)
         do {
             struct PostRes: Decodable, Sendable { let bodyBase64: String }
@@ -936,7 +1068,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }.value
             return Data(base64Encoded: try JSONDecoder().decode(PostRes.self, from: out).bodyBase64) ?? data
         } catch let err as CloakFFIError {
-            throw CloakDoor.Failure(code, err.code, err.message)
+            throw CloakDoor.Failure(status, err.code, err.message)
         }
     }
 
@@ -947,4 +1079,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.httpShouldSetCookies = false
         return URLSession(configuration: config, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
     }()
+}
+
+struct CompatStreamFailure: Error, Sendable {
+    let failure: CloakDoor.Failure
+    let retryAfterSecs: Int?
+}
+
+fileprivate struct PreparedCompatURLRequest: @unchecked Sendable {
+    let session: URLSession
+    let ownsSession: Bool
+    let request: URLRequest
+    let doorRoute: String
+    let cfg: [String: Any]
+    let securityProfileRaw: String
 }

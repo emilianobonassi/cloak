@@ -343,7 +343,7 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         return buildImageAttachment(cgImage: cg, name: name, body: s.text.isEmpty ? "" : "Image: \(name) (\(cg.width)×\(cg.height))\nExtracted content (\(method)):\n\(s.text)", tableCount: s.tableCount)
     }
 
-    static func encodeImageForVision(_ cgImage: CGImage) -> (data: Data, mimeType: String)? {
+    public static func encodeImageForVision(_ cgImage: CGImage) -> (data: Data, mimeType: String)? {
         let w = cgImage.width, h = cgImage.height; guard w > 0, h > 0 else { return nil }
         let longest = max(w, h); var target = cgImage
         if longest > maxVisionImageEdge {
