@@ -1,3 +1,4 @@
+import CloakChat
 import CloakSupervisor
 import SwiftUI
 
@@ -140,6 +141,7 @@ struct DownloadSourceLink: View {
 struct DownloadSection: View {
     let download: ModelDownload
     @State private var confirmingCancel = false
+    @State private var showModeBar = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -170,14 +172,32 @@ struct DownloadSection: View {
             if let note = Self.note(download) {
                 Label(note, systemImage: "exclamationmark.circle.fill").symbolRenderingMode(.multicolor).foregroundStyle(.secondary)
             }
+            if showModeBar && !download.isUnderWay {
+                InlineDownloadModeBar(
+                    settings: AppSettings.standard,
+                    targetLabel: download.model.label,
+                    onContinue: {
+                        showModeBar = false
+                        download.start()
+                    },
+                    onDismiss: { showModeBar = false }
+                )
+            }
             HStack(spacing: 8) {
                 if !download.isUnderWay, let block = download.blocked { Text(Self.text(block)).foregroundStyle(.secondary) }
                 Spacer(minLength: 0)
                 if download.isUnderWay || download.hasPartials { Button("Cancel") { confirmingCancel = true } }
                 if download.isUnderWay { Button("Pause") { download.pause() } }
                 else {
-                    Button(download.done > 0 ? "Continue" : "Download") { download.start() }
-                        .buttonStyle(.cloakProminent).disabled(download.blocked != nil)
+                    Button(download.done > 0 ? "Continue" : "Download") {
+                        if AppSettings.standard.effectiveSecurityProfile.allowsDirectModelDownloads {
+                            showModeBar = false
+                            download.start()
+                        } else {
+                            showModeBar = true
+                        }
+                    }
+                    .buttonStyle(.cloakProminent).disabled(download.blocked != nil)
                 }
             }
         }

@@ -362,7 +362,7 @@ async fn p2_2_hf_client_refuses_non_https_redirect() {
         let _ = axum::serve(listener, app).await;
     });
     let cfg = HfInspectConfig {
-        security_profile: SecurityProfile::LocalOnly,
+        security_profile: SecurityProfile::PrivateCloud,
         offline_session_enforced: false,
         base_url: base,
         ..Default::default()

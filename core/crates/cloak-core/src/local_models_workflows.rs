@@ -547,7 +547,7 @@ mod tests { use super::*; use crate::local_models_studio::{HfInspectConfig, insp
             .route("/api/models", get(|uri: Uri| async move { let q = uri.query().unwrap_or(""); assert!(q.contains("filter=mlx"));
                 axum::Json(serde_json::json!([{ "id": "mlx-community/Qwen3-8B-4bit", "author": "mlx-community", "downloads": 9000, "likes": 200, "gated": false, "tags": ["mlx"] }]))
             })); let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }); let cfg = HfInspectConfig { base_url: base, is_apple_silicon: true, ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }); let cfg = HfInspectConfig { security_profile: SecurityProfile::PrivateCloud, base_url: base, is_apple_silicon: true, ..Default::default() };
         let insp = inspect_hf_mlx_repo("mlx-community/Qwen3-8B-4bit", &cfg).await.unwrap(); assert_eq!(insp.commit_sha, "mlx9988776655");
         assert_eq!(insp.compatibility, crate::local_models_studio::CompatibilityVerdict::Supported); assert_eq!(insp.download_specs.len(), 3);
         let srch = search_hf_mlx_repos("qwen3", 5, &cfg).await.unwrap(); assert_eq!(srch.hits[0].repo_id, "mlx-community/Qwen3-8B-4bit"); }

@@ -41,6 +41,8 @@ struct ModelRow: View {
     var isNew = false
     var chatRequirement: String? = nil
     var onOpenChat: (() -> Void)? = nil
+    var onStartDownload: (() -> Void)? = nil
+    var onStartRepair: (() -> Void)? = nil
     let choose: () -> Void
     @State private var removing = false
     @State private var cancelling = false
@@ -99,7 +101,7 @@ struct ModelRow: View {
                     if checkingFiles {
                         Button("Cancel") { checkingFiles = false }.fixedSize()
                     } else if needsRepair {
-                        Button("Repair") { download.repair() }.fixedSize().disabled(download.blocked != nil)
+                        Button("Repair") { (onStartRepair ?? { download.repair() })() }.fixedSize().disabled(download.blocked != nil)
                     } else if let onOpenChat, selectable, download.fits {
                         if download.verification != .verified {
                             Button(checkError == nil ? "Verify" : "Retry") { checkingFiles = true }.fixedSize()
@@ -114,7 +116,7 @@ struct ModelRow: View {
                     if download.isUnderWay {
                         Button("Pause") { download.pause() }.fixedSize()
                     } else {
-                        Button(download.resumeTitle) { download.start() }.fixedSize().disabled(download.blocked != nil)
+                        Button(download.resumeTitle) { (onStartDownload ?? { download.start() })() }.fixedSize().disabled(download.blocked != nil)
                     }
                     if download.isReplacing || download.isUnderWay || download.hasPartials || download.state == .stopped(.paused) {
                         Button("Cancel") { cancelling = true }.fixedSize()

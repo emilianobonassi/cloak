@@ -297,7 +297,8 @@ mod tests {
             assert_eq!(evaluate_policy_verdict(p, ts, tb, db, s).0, exp);
         }
         assert_eq!((bytes_to_bps(5_000, Duration::from_secs(5)), bytes_to_bps(1_024, Duration::from_secs(1)), bytes_to_bps(500, Duration::from_millis(500))), (1_000, 1_024, 500));
-        assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::LocalOnly, "off", 0, 4096, &dir[..], true, false, false, false).0, "authorizedProvisioning");
+        assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::LocalOnly, "off", 0, 4096, &dir[..], true, false, false, false).0, "localOnlyLeak");
+        assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::PrivateCloud, "off", 0, 4096, &dir[..], true, false, false, false).0, "authorizedProvisioning");
         assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::LocalOnly, "off", 0, 128, &dir[..], true, false, false, true).0, "offlineSessionLeak");
         assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::PrivateCloud, "off", 0, 512, &dir[..], false, true, false, false).0, "authorizedP2pTransfer");
         assert_eq!(evaluate_policy_verdict_with_context(SecurityProfile::PrivateCloud, "off", 0, 512, &dir[..], false, false, true, false).0, "authorizedModelSharing");

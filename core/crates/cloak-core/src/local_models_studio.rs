@@ -1449,12 +1449,15 @@ mod tests { use super::*; use axum::{Router, http::{HeaderMap, StatusCode, Uri},
                 axum::Json(serde_json::json!({ "choices": [{ "message": { "content": reply } }], "usage": { "completion_tokens": 4 } })) }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }); let base = format!("http://{addr}");
-        // Offline session blocks HF inspect and search cleanly
+        // Offline session and LocalOnly both block HF inspect and search fail-closed
         let offline_cfg = HfInspectConfig { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: true, base_url: base.clone(), ..Default::default() };
         assert!(matches!(inspect_hf_gguf_repo("org/demo-gguf", None, &offline_cfg).await, Err(StudioError::PolicyBlocked(_))));
         assert!(matches!(search_hf_gguf_repos("qwen", 5, &offline_cfg).await, Err(StudioError::PolicyBlocked(_))));
-        // LocalOnly online explicit provisioning succeeds with immutable commit SHA + bounded multi-range inspection
-        let online_cfg = HfInspectConfig { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: false, base_url: base.clone(), ..Default::default() };
+        let local_only_cfg = HfInspectConfig { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: false, base_url: base.clone(), ..Default::default() };
+        assert!(matches!(inspect_hf_gguf_repo("org/demo-gguf", None, &local_only_cfg).await, Err(StudioError::PolicyBlocked(_))));
+        assert!(matches!(search_hf_gguf_repos("qwen", 5, &local_only_cfg).await, Err(StudioError::PolicyBlocked(_))));
+        // PrivateCloud (All modes) online explicit provisioning succeeds with immutable commit SHA + bounded multi-range inspection
+        let online_cfg = HfInspectConfig { security_profile: SecurityProfile::PrivateCloud, offline_session_enforced: false, base_url: base.clone(), ..Default::default() };
         let insp = inspect_hf_gguf_repo("org/demo-gguf", None, &online_cfg).await.unwrap(); assert_eq!(insp.commit_sha, "abc123def4567890");
         assert_eq!(insp.compatibility, CompatibilityVerdict::Supported); assert!(insp.inspect_stats.unwrap().requests_used >= 2);
         assert_eq!(insp.candidates[0].download_specs[0].source_revision, "abc123def4567890"); let hits = search_hf_gguf_repos("qwen", 5, &online_cfg).await.unwrap();

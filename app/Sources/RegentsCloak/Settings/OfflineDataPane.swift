@@ -29,6 +29,7 @@ struct OfflineDataPane: View {
 private struct OfflineDatasetSection: View {
     let dataset: OfflineDataset; @Bindable var settings: AppSettings; @Bindable var manager: OfflineDataManager
     @State private var confirmingRemove = false
+    @State private var showModeBar = false
 
     private var selected: Int { manager.selectedLevel[dataset.id] ?? dataset.minLevel }
     private var downloaded: Int { manager.downloadedLevel[dataset.id] ?? 0 }
@@ -83,11 +84,29 @@ private struct OfflineDatasetSection: View {
                     }
                 }
                 if let error = manager.errors[dataset.id] { Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
+                if showModeBar && active == nil {
+                    InlineDownloadModeBar(
+                        settings: settings,
+                        targetLabel: dataset.name,
+                        onContinue: {
+                            showModeBar = false
+                            manager.download(dataset, upTo: selected)
+                        },
+                        onDismiss: { showModeBar = false }
+                    )
+                }
                 HStack(spacing: 8) {
                     if active != nil { Button("Cancel") { manager.cancel(dataset.id) }.controlSize(.small) }
                     else if missingCount > 0 {
                         let sizeText = OfflineDataset.formatBytes(missingBytes)
-                        Button { manager.download(dataset, upTo: selected) } label: { Label(downloaded > 0 ? "Download More (+\(sizeText))" : "Download (\(sizeText))", systemImage: "arrow.down.circle.fill") }
+                        Button {
+                            if settings.effectiveSecurityProfile.allowsDirectModelDownloads {
+                                showModeBar = false
+                                manager.download(dataset, upTo: selected)
+                            } else {
+                                showModeBar = true
+                            }
+                        } label: { Label(downloaded > 0 ? "Download More (+\(sizeText))" : "Download (\(sizeText))", systemImage: "arrow.down.circle.fill") }
                             .buttonStyle(.cloakProminent).controlSize(.small)
                     } else if downloaded > 0 {
                         StatusPill(dataset.hasScaleSlider && selected < downloaded ? "Included" : "Downloaded", .ready)

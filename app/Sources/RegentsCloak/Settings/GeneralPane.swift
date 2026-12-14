@@ -9,6 +9,7 @@ struct GeneralPane: View {
     let prompt: QuickPrompt; let supervisor: Supervisor; let download: ModelDownload; let updates: Updates; let openFirewall: () -> Void
     @State private var login = LoginItem.stage
     @State private var trackedPackUpdateIDs: Set<Manifest.RuntimePackID> = []
+    @State private var blockedVoiceDownload: (() -> Void)?
 
     private static func phaseTone(_ state: CloakControl.State) -> Tone {
         switch state { case .running: .ready; case .preparing, .stopping: .working; case .ready, .paused: .off; case .needsAttention: .blocked }
@@ -103,10 +104,42 @@ struct GeneralPane: View {
             Section("Voice") {
                 Row("Read aloud", note: "Reads new answers aloud on this Mac. Dictation and read-aloud work offline.") { Switch("Read aloud", isOn: $settings.localVoiceAutoSpeak) }
                 if let download = LocalVoice.modelDownload {
+                    if let resumeVoice = blockedVoiceDownload, !download.isUnderWay {
+                        InlineDownloadModeBar(
+                            settings: settings,
+                            targetLabel: download.model.label,
+                            onContinue: {
+                                blockedVoiceDownload = nil
+                                resumeVoice()
+                            },
+                            onDismiss: { blockedVoiceDownload = nil }
+                        )
+                    }
                     Row(download.model.label, note: "Download this English voice from Hugging Face, then choose to use it for English replies offline.") {
-                        if download.state == .installed { HStack { Switch("Use downloaded voice", isOn: $settings.localUseDownloadedVoice); Button("Download Again") { download.repair() }.controlSize(.small) } }
+                        if download.state == .installed {
+                            HStack {
+                                Switch("Use downloaded voice", isOn: $settings.localUseDownloadedVoice)
+                                Button("Download Again") {
+                                    if settings.effectiveSecurityProfile.allowsDirectModelDownloads {
+                                        blockedVoiceDownload = nil
+                                        download.repair()
+                                    } else {
+                                        blockedVoiceDownload = { download.repair() }
+                                    }
+                                }.controlSize(.small)
+                            }
+                        }
                         else if download.isUnderWay { Button("Pause") { download.pause() }.controlSize(.small) }
-                        else { Button("\(download.hasPartials ? "Continue Download" : "Download") (\(DownloadSection.text(download.total)))") { download.start() }.controlSize(.small).disabled(download.blocked != nil) }
+                        else {
+                            Button("\(download.hasPartials ? "Continue Download" : "Download") (\(DownloadSection.text(download.total)))") {
+                                if settings.effectiveSecurityProfile.allowsDirectModelDownloads {
+                                    blockedVoiceDownload = nil
+                                    download.start()
+                                } else {
+                                    blockedVoiceDownload = { download.start() }
+                                }
+                            }.controlSize(.small).disabled(download.blocked != nil)
+                        }
                     }
                     if download.isUnderWay { ProgressView(value: Double(download.done), total: Double(max(download.total, 1))) { Text(DownloadSection.status(download.state)) }.font(.caption) }
                     else if download.state != .installed, let note = download.blocked.map(DownloadSection.text) ?? DownloadSection.note(download) { Text(note).font(.caption).foregroundStyle(.secondary) }

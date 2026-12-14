@@ -33,7 +33,7 @@ public enum SecurityProfile: String, CaseIterable, Identifiable, Codable, Sendab
         case .localOnly: [
             "Chat on this Mac, with built-in models or your own local servers",
             "Connected Apps answered on this Mac, free, with the Firewall",
-            "Local Access, Projects, voice, and model or offline data downloads you start",
+            "Local Access, Projects, voice, and importing local model files already on this Mac",
         ]
         case .anonCloud: [
             "Everything in Local only",
@@ -51,9 +51,9 @@ public enum SecurityProfile: String, CaseIterable, Identifiable, Codable, Sendab
     public var blockedItems: [String] {
         switch self {
         case .localOnly: [
+            "All external network connections — including Hugging Face model downloads, runtime packs, and offline data downloads",
             "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, Malibu, Chutes, and Anon Inference requests",
-            "Cloud wallet balance reads and cloud billing for Connected Apps",
-            "App name headers, serving while idle, and cloud integrations",
+            "Cloud wallet balance reads, cloud billing, serving while idle, and cloud integrations",
         ]
         case .anonCloud: [
             "NEAR, Venice, Boundless, Prime Inference, OpenRouter, Engy, DeepInfra, AkashML, Malibu, and Chutes (account- or wallet-linked)",
@@ -75,11 +75,56 @@ public enum SecurityProfile: String, CaseIterable, Identifiable, Codable, Sendab
     public var enforcesPromptRewriting: Bool { self == .anonCloud }
     public var allowsCloudIntegrations: Bool { self == .privateCloud }
     public var allowsBoundlessAttribution: Bool { self == .privateCloud }
+    public var allowsDirectModelDownloads: Bool { self == .privateCloud }
 
     public func refusalMessage(for feature: String) -> String {
         let lower = feature.lowercased()
         let req: SecurityProfile = (lower.contains("zkapi") || lower.contains("anon inference") || lower == "anon") ? .anonCloud : .privateCloud
         return "\(feature) is off under \(title). Choose \(req.title) in Settings → General → Connections."
+    }
+}
+
+public enum DownloadModeBlockReason: Equatable, Sendable {
+    case offlineSession
+    case localOnly
+    case anonOnly
+
+    public static func evaluate(
+        profile: SecurityProfile,
+        offlineSessionEnforced: Bool
+    ) -> Self? {
+        if offlineSessionEnforced { return .offlineSession }
+        switch profile {
+        case .privateCloud: return nil
+        case .localOnly: return .localOnly
+        case .anonCloud: return .anonOnly
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .offlineSession: "Strict Offline Session is on"
+        case .localOnly: "Local only blocks all external downloads"
+        case .anonOnly: "Anon only pauses direct Hugging Face downloads"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .offlineSession:
+            "Turn off Strict Offline Session and use All modes to download models from Hugging Face."
+        case .localOnly:
+            "Local only enforces zero external network access. Switch to All modes to download models from Hugging Face, or import a local file instead."
+        case .anonOnly:
+            "Hugging Face downloads use direct HTTPS and cannot run in Tor-only Anon only mode. Switch to All modes to download, or import a local file instead."
+        }
+    }
+
+    public var primaryActionTitle: String {
+        switch self {
+        case .offlineSession: "Go Online & Download"
+        case .localOnly, .anonOnly: "Switch to All modes & Download"
+        }
     }
 }
 
