@@ -5,8 +5,8 @@
   "checker": "everystate@0.4.4",
   "pinnedBaselineCommit": "f94260c5",
   "suiteSummary": {
-    "tlaModelCount": 47,
-    "tlaConfigCount": 219,
+    "tlaModelCount": 48,
+    "tlaConfigCount": 223,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
     "lean4TheoremCount": 13,

@@ -1,15 +1,24 @@
 use axum::{Router, http::{HeaderMap, StatusCode}, routing::get};
 use cloak_core::{
     DomainMcpCallContext, SecurityProfile, all_domain_mcp_tool_definitions,
-    dispatch_domain_mcp_tool_sync, domain_mcp_registry,
+    collect_pending_proposals, dispatch_domain_mcp_tool_sync, domain_mcp_registry,
     yukon::{
-        LABINIUS_ARM_ID, LABINIUS_X86_ID, PREFLIGHT_MAX_BYTES, YukonCheckoutInspectRequest,
-        YukonPreflightFile, YukonPreflightRequest, YukonReceipt, YukonReply, YukonRequest,
+        LABINIUS_ARM_ID, LABINIUS_X86_ID, PREFLIGHT_MAX_BYTES, YukonCheckoutEntry,
+        YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonPreflightFile,
+        YukonPreflightFinding, YukonPreflightRequest, YukonReceipt, YukonReply, YukonRequest,
         cancel_request, decode_catalog_bytes, decode_history_bytes, inspect_checkout,
         parse_retry_after_seconds, preflight_scan, rank_leaderboard, run_with_base,
         valid_external_url,
     },
+    yukon_ops::{
+        YukonOpPhase, YukonProposeSubmissionInput, YukonStageCandidateInput,
+        approve_proposal, begin_single_dispatch, parse_yukon_cli_version,
+        parse_yukon_dry_run_manifest, parse_yukon_submit_receipt_id, parse_yukon_trace_policy,
+        policy_snapshot_from_posture, propose_submission, reconcile_submission,
+        record_dispatch_outcome, resolve_needs_attention, stage_candidate, withdraw_proposal,
+    },
 };
+use chrono::{Duration, Utc};
 use serde_json::json;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -463,6 +472,8 @@ fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_ro
         "cloak_yukon_preflight_scan",
         "cloak_yukon_inspect_checkout",
         "cloak_yukon_ledger",
+        "cloak_yukon_stage_candidate",
+        "cloak_yukon_propose_submission",
     ] {
         assert!(defs.iter().any(|d| d["name"] == tool), "missing MCP tool {tool}");
     }
@@ -606,6 +617,43 @@ fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_ro
     .unwrap();
     assert_eq!(ok["manifestVerified"], false);
     assert_eq!(ok["files"][0]["id"], "Sources/kernel.swift");
+
+    // Agent can stage + propose via MCP (confined to workspace, zero publish power), surfacing in Personal Agent Home Proposals.
+    let staged = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_stage_candidate",
+        &json!({
+            "rootDir": workspace,
+            "trackId": LABINIUS_ARM_ID,
+            "trackName": "Holindauer/labinius-fast/arm",
+            "editablePaths": ["Sources"]
+        }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(staged["phase"], "staged");
+    assert_eq!(staged["canPublishDirectly"], false);
+    let op_id = staged["opId"].as_str().unwrap().to_owned();
+
+    let proposed = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_propose_submission",
+        &json!({
+            "opId": op_id,
+            "model": "claude-sonnet-4",
+            "harness": "claude",
+            "publicNote": "Vectorized inner loop with zero heap allocations"
+        }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(proposed["phase"], "pendingOwnerApproval");
+    assert_eq!(proposed["canPublishDirectly"], false);
+
+    let inbox = collect_pending_proposals(&data, SecurityProfile::PrivateCloud, false, 1);
+    assert!(inbox.items.iter().any(|item| item.domain_id == "yukon" && item.id == op_id));
 }
 
 #[test]
@@ -635,4 +683,204 @@ fn catalog_formats_upload_limit_bytes_with_singular_and_thousands_grouping() {
         "expected comma-grouped byte limit, got: {:?}",
         big.rule_lines
     );
+}
+
+#[test]
+fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let track_id = Uuid::parse_str(LABINIUS_ARM_ID).unwrap();
+    let file_entry = YukonCheckoutEntry {
+        id: "solution-arm/lib.rs".into(),
+        digest: "a".repeat(64),
+        bytes: 512,
+        binary: false,
+        executable: Some(false),
+    };
+    let clean_inspection = YukonCheckoutInspectReply {
+        inspected_at: "2026-12-14T12:00:00Z".into(),
+        scope_label: "solution-arm".into(),
+        manifest_sha256: None,
+        manifest_verified: false,
+        total_bytes: 512,
+        files: vec![file_entry.clone()],
+        preflight_findings: vec![],
+    };
+
+    // 1. Secret findings and byte-budget overflow MUST fail closed at staging.
+    let mut leaky = clean_inspection.clone();
+    leaky.preflight_findings.push(YukonPreflightFinding {
+        path: "solution-arm/lib.rs".into(),
+        line: 4,
+        kind: "github_token".into(),
+    });
+    let secret_err = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: Some("labinius.fast · ARM".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: Some("deadbeef".into()),
+            max_submission_bytes: Some(1024),
+            inspection: leaky,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(secret_err.code(), "secret_detected");
+
+    let oversized_err = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: None,
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(100),
+            inspection: clean_inspection.clone(),
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(oversized_err.code(), "yukon_oversized");
+
+    // 2. Clean stage -> propose (rejecting Unknown model) -> approve (rejecting LocalOnly).
+    let staged = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: Some("labinius.fast · ARM".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: Some("rev-abc123".into()),
+            max_submission_bytes: Some(4096),
+            inspection: clean_inspection,
+        },
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    assert_eq!(staged.phase, YukonOpPhase::Staged);
+    assert!(staged.candidate_sha256.starts_with("sha256:"));
+
+    let bad_model = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: staged.op_id,
+            model: "Unknown".into(),
+            harness: "claude".into(),
+            public_note: "test".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(bad_model.code(), "invalid_params");
+
+    let proposed = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: staged.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Reduced cache misses in hot loop".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    assert_eq!(proposed.phase, YukonOpPhase::PendingOwnerApproval);
+    assert_ne!(proposed.candidate_sha256, staged.candidate_sha256);
+
+    let now = Utc::now();
+    let local_policy = policy_snapshot_from_posture(SecurityProfile::LocalOnly, false, 1, now).unwrap();
+    let blocked_approve = approve_proposal(data, proposed.op_id, &local_policy, Uuid::new_v4(), "mac-1", 300, now).unwrap_err();
+    assert_eq!(blocked_approve.code(), "yukon_policy_blocked");
+
+    let cloud_policy = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 1, now).unwrap();
+    let approved = approve_proposal(data, proposed.op_id, &cloud_policy, Uuid::new_v4(), "mac-1", 300, now).unwrap();
+    assert_eq!(approved.phase, YukonOpPhase::Approved);
+    assert!(!approved.native_cli_submit_enabled);
+    assert!(approved.approval_digest.as_deref().unwrap().starts_with("sha256:"));
+
+    // 3. Dispatch gates: trace-on, tampered digest, epoch drift, and expired TTL ALL fail closed.
+    let trace_on = parse_yukon_trace_policy("yukon 0.4.2", r#"{"traceCapture": true}"#).unwrap();
+    assert!(!trace_on.verified_off);
+    let trace_off = parse_yukon_trace_policy("yukon 0.4.2", r#"{"traceCapture": false, "telemetry": false}"#).unwrap();
+    assert!(trace_off.verified_off);
+
+    assert_eq!(
+        begin_single_dispatch(data, approved.op_id, &cloud_policy, &approved.candidate_sha256, Some(&trace_on), now).unwrap_err().code(),
+        "yukon_trace_unverified"
+    );
+    let tampered_hash = format!("sha256:{}", "b".repeat(64));
+    assert_eq!(
+        begin_single_dispatch(data, approved.op_id, &cloud_policy, &tampered_hash, Some(&trace_off), now).unwrap_err().code(),
+        "artifact_digest_mismatch"
+    );
+    let drifted_policy = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 2, now).unwrap();
+    assert_eq!(
+        begin_single_dispatch(data, approved.op_id, &drifted_policy, &approved.candidate_sha256, Some(&trace_off), now).unwrap_err().code(),
+        "policy_epoch_drift"
+    );
+    let expired_now = now + Duration::seconds(400);
+    assert_eq!(
+        begin_single_dispatch(data, approved.op_id, &cloud_policy, &approved.candidate_sha256, Some(&trace_off), expired_now).unwrap_err().code(),
+        "approval_expired"
+    );
+
+    // 4. Valid single dispatch succeeds ONCE; duplicate dispatch and post-dispatch withdraw BOTH fail closed.
+    let dispatched = begin_single_dispatch(data, approved.op_id, &cloud_policy, &approved.candidate_sha256, Some(&trace_off), now).unwrap();
+    assert_eq!(dispatched.phase, YukonOpPhase::Dispatched);
+    assert_eq!(dispatched.dispatch_count, 1);
+
+    assert_eq!(
+        begin_single_dispatch(data, approved.op_id, &cloud_policy, &approved.candidate_sha256, Some(&trace_off), now).unwrap_err().code(),
+        "yukon_duplicate_dispatch"
+    );
+    assert_eq!(withdraw_proposal(data, approved.op_id).unwrap_err().code(), "yukon_already_dispatched");
+
+    // 5. Ambiguous crash -> CheckingSubmission -> NeedsAttention -> Manual link -> Scored rejection preserves official score!
+    let checking = record_dispatch_outcome(data, approved.op_id, None, Some("Network timeout after send".into())).unwrap();
+    assert_eq!(checking.phase, YukonOpPhase::CheckingSubmission);
+    assert_eq!(checking.dispatch_count, 1);
+
+    let needs_attn = reconcile_submission(data, approved.op_id, &[], None).unwrap();
+    assert_eq!(needs_attn.phase, YukonOpPhase::NeedsAttention);
+
+    let remote_id = Uuid::new_v4();
+    let linked = resolve_needs_attention(data, approved.op_id, Some(remote_id), "Confirmed receipt ID on Yukon").unwrap();
+    assert_eq!(linked.phase, YukonOpPhase::CheckingSubmission);
+
+    let scored_rejection = YukonReceipt {
+        id: remote_id,
+        benchmark_id: track_id,
+        status: Some("rejected".into()),
+        decision: "Rejected".into(),
+        score: Some("243.15".into()),
+        rejection_reason: Some("Slower than current frontier".into()),
+        ..YukonReceipt::default()
+    };
+    let reconciled = reconcile_submission(data, approved.op_id, &[scored_rejection], None).unwrap();
+    assert_eq!(reconciled.phase, YukonOpPhase::Rejected);
+    assert_eq!(reconciled.official_score.as_deref(), Some("243.15"));
+
+    // 6. Change 0 sanitized CLI contract parsers verify version, dry-run archive equivalence, and receipt UUID.
+    assert_eq!(parse_yukon_cli_version("yukon v0.4.2\n").unwrap(), "0.4.2");
+    assert!(parse_yukon_trace_policy("yukon 0.4.2", "{}").is_err());
+    let dry_ok = format!(r#"{{"files":[{{"path":"solution-arm/lib.rs","sha256":"{}"}}]}}"#, "a".repeat(64));
+    assert!(parse_yukon_dry_run_manifest(&dry_ok, &[file_entry.clone()]).is_ok());
+    let dry_bad = format!(r#"{{"files":[{{"path":"solution-arm/lib.rs","sha256":"{}"}}]}}"#, "f".repeat(64));
+    assert_eq!(parse_yukon_dry_run_manifest(&dry_bad, &[file_entry]).unwrap_err().code(), "yukon_dry_run_mismatch");
+    assert_eq!(parse_yukon_submit_receipt_id(&format!(r#"{{"submissionId":"{remote_id}"}}"#)).unwrap(), remote_id);
 }

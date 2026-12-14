@@ -324,6 +324,11 @@ struct YukonView: View {
                     } else {
                         YukonLine(text: "Historical inventory only. Review unavailable for this catalog entry.")
                     }
+                    if (current.preflightFindings ?? []).isEmpty {
+                        Button("Freeze candidate for review") {
+                            Task { @MainActor in _ = await store.stageCandidate(current, for: track) }
+                        }.disabled(store.isBusy || store.pickingFolder)
+                    }
                 }
             }
             YukonExperimentLedgerSection(
@@ -352,6 +357,12 @@ struct YukonView: View {
         selection
         if let track = store.cache.selected {
             let state = store.trackState
+            YukonProposalsSection(
+                store: store,
+                track: track,
+                defaultHarness: settings.yukonRunnerConfig.agentCLI,
+                observedModel: observedAttribution.models.first
+            ).task(id: track.id) { await store.refreshOps(for: track.id) }
             if let pinned = state.savedReceipt {
                 let saved = pinned.receipt
                 Section("Saved receipt") {

@@ -401,6 +401,63 @@ struct YukonReceiptProvenanceView: View {
     }
 }
 
+/// Frozen candidates, agent-proposed submissions, local `ApprovalBindingV3` review, and reconciliation.
+struct YukonProposalsSection: View {
+    let store: YukonStore
+    let track: YukonTrack
+    let defaultHarness: String
+    let observedModel: String?
+    @State private var modelDraft = ""
+    @State private var harnessDraft = ""
+    @State private var noteDraft = ""
+
+    var body: some View {
+        let ops = store.stagedOps.filter { $0.trackId == track.id && $0.phase != "withdrawn" }
+        if !ops.isEmpty {
+            Section("Staged candidates & frozen review") {
+                ForEach(ops.prefix(10)) { op in
+                    VStack(alignment: .leading, spacing: 6) {
+                        AdaptiveSplitRow(spacing: 6) {
+                            Text(verbatim: "\(op.scopeLabel) · \(op.files.count.formatted()) files · \(ByteCountFormatter.string(fromByteCount: Int64(op.totalBytes), countStyle: .file))")
+                                .font(.subheadline.weight(.semibold))
+                        } trailing: {
+                            StatusPill(op.phaseLabel, op.phase == "approved" || op.phase == "promoted" ? .ok : op.phase == "needsAttention" ? .attention : .off)
+                        }
+                        Text(verbatim: "Digest · \(op.candidateSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        if let m = op.model, let h = op.harness {
+                            Text(verbatim: "Attribution · \(m) via \(h) · Proposed by \(op.proposedBy)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let note = op.statusNote { Text(verbatim: note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                        if op.phase == "staged" {
+                            TextField("Model (explicit, never guessed)", text: clamped($modelDraft, 128)).textFieldStyle(.roundedBorder).font(.caption)
+                            TextField("Harness", text: clamped($harnessDraft, 128)).textFieldStyle(.roundedBorder).font(.caption)
+                            TextField("Public note (Privacy Shield checked)", text: clamped($noteDraft, 600)).textFieldStyle(.roundedBorder).font(.caption)
+                            TMFlowLayout(spacing: 8) {
+                                Button("Prepare for review") {
+                                    let m = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (observedModel ?? "") : modelDraft
+                                    let h = harnessDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHarness : harnessDraft
+                                    Task { @MainActor in _ = await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: noteDraft) }
+                                }.controlSize(.small)
+                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                            }
+                        } else if op.phase == "pendingOwnerApproval" {
+                            TMFlowLayout(spacing: 8) {
+                                Button("Approve frozen plan") { Task { @MainActor in _ = await store.approveSubmission(opId: op.opId) } }.controlSize(.small)
+                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                            }
+                        } else if op.phase == "approved" {
+                            if let d = op.approvalDigest { Text(verbatim: "ApprovalBindingV3 · \(d)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                            Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                        } else if ["dispatched", "checkingSubmission", "needsAttention"].contains(op.phase) {
+                            Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small)
+                        }
+                    }.padding(.vertical, 3)
+                }
+            }
+        }
+    }
+}
+
 private func clamped(_ b: Binding<String>, _ max: Int) -> Binding<String> { Binding(get: { b.wrappedValue }, set: { b.wrappedValue = String($0.prefix(max)) }) }
 private func yukonKV(_ label: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 2) {

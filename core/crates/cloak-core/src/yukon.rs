@@ -946,7 +946,11 @@ pub const YUKON_MCP_READ_TOOLS: &[&str] = &[
     "cloak_yukon_preflight_scan",
     "cloak_yukon_inspect_checkout",
 ];
-pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &["cloak_yukon_ledger"];
+pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &[
+    "cloak_yukon_ledger",
+    "cloak_yukon_stage_candidate",
+    "cloak_yukon_propose_submission",
+];
 
 pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
     use crate::app_platform::mcp_tool_def as td;
@@ -971,15 +975,30 @@ pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
             "status": { "type": "string", "enum": ["planned", "running", "deadEnd", "win", "promoted"] },
             "notes": { "type": "string" }
         }), &["action"], true),
+        td("cloak_yukon_stage_candidate", "Freeze a verified, secret-free local checkout inside a user workspace as a staged Yukon candidate (SHA-256 JCS digest; never executes code or publishes).", json!({
+            "rootDir": { "type": "string" },
+            "trackId": { "type": "string" }, "trackName": { "type": "string" }, "trackTitle": { "type": "string" },
+            "evaluationId": { "type": "string" }, "closesAt": { "type": "string" }, "baseRev": { "type": "string" },
+            "maxSubmissionBytes": { "type": "integer", "minimum": 1 },
+            "arm": { "type": "boolean" },
+            "editablePaths": { "type": "array", "items": { "type": "string" } }
+        }), &["rootDir", "trackId", "trackName"], true),
+        td("cloak_yukon_propose_submission", "Attach explicit model/harness attribution and a Privacy Shield-checked public note to a staged Yukon candidate for explicit human review (never approves or submits).", json!({
+            "opId": { "type": "string" }, "model": { "type": "string" }, "harness": { "type": "string" },
+            "publicNote": { "type": "string" },
+            "reusedSubmissionIds": { "type": "array", "items": { "type": "string" } },
+            "coauthors": { "type": "array", "items": { "type": "string" } },
+            "disclosures": { "type": "array", "items": { "type": "string" } }
+        }), &["opId", "model", "harness"], true),
     ]
 }
 
-fn guard_ledger_text(raw: &str, max_chars: usize) -> Result<String, (u16, &'static str, String)> {
+fn guard_ledger_text(raw: &str, max_chars: usize, private_corpus: &[(String, String)]) -> Result<String, (u16, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
+    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &[], private_corpus);
     if !verdict.allowed {
         return Err((
             400,
@@ -1095,6 +1114,64 @@ pub fn dispatch_yukon_mcp_tool(
             let reply = inspect_checkout(req).map_err(|e| (400, e.code(), e.to_string()))?;
             serde_json::to_value(reply).map_err(|e| (500, "serialize_error", e.to_string()))
         }
+        "cloak_yukon_stage_candidate" => {
+            let root_str = args.get("rootDir").and_then(Value::as_str).unwrap_or("");
+            let track_id = args.get("trackId").and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| (400, "invalid_params", "Valid trackId UUID is required.".into()))?;
+            let track_name = args.get("trackName").and_then(Value::as_str).unwrap_or("").to_owned();
+            let editable_paths: Vec<String> = args.get("editablePaths").and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                .unwrap_or_default();
+            let confined = confine_mcp_checkout_root(Path::new(root_str), &editable_paths, data_dir, home_dir)?;
+            let inspection = inspect_checkout(YukonCheckoutInspectRequest {
+                root_dir: confined,
+                arm: args.get("arm").and_then(Value::as_bool),
+                editable_paths,
+            })
+            .map_err(|e| (400, e.code(), e.to_string()))?;
+            let op = crate::yukon_ops::stage_candidate(
+                data_dir,
+                crate::yukon_ops::YukonStageCandidateInput {
+                    track_id,
+                    track_name,
+                    track_title: args.get("trackTitle").and_then(Value::as_str).map(ToOwned::to_owned),
+                    evaluation_id: args.get("evaluationId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()),
+                    closes_at: args.get("closesAt").and_then(Value::as_str).map(ToOwned::to_owned),
+                    base_rev: args.get("baseRev").and_then(Value::as_str).map(ToOwned::to_owned),
+                    max_submission_bytes: args.get("maxSubmissionBytes").and_then(Value::as_u64).map(|n| n as usize),
+                    inspection,
+                },
+                ctx.caller_label.clone(),
+            )
+            .map_err(|e| (if e.code() == "secret_detected" { 403 } else { 400 }, e.code(), e.to_string()))?;
+            Ok(json!({
+                "opId": op.op_id,
+                "phase": op.phase,
+                "candidateSha256": op.candidate_sha256,
+                "scopeLabel": op.scope_label,
+                "fileCount": op.files.len(),
+                "totalBytes": op.total_bytes,
+                "manifestVerified": op.manifest_verified,
+                "reviewRequired": true,
+                "canPublishDirectly": false
+            }))
+        }
+        "cloak_yukon_propose_submission" => {
+            let input: crate::yukon_ops::YukonProposeSubmissionInput = serde_json::from_value(args.clone())
+                .map_err(|e| (400, "invalid_params", format!("Invalid proposal parameters: {e}")))?;
+            let op = crate::yukon_ops::propose_submission(data_dir, input, &ctx.private_corpus, ctx.caller_label.clone())
+                .map_err(|e| (if e.code() == "disclosure_guard_blocked" { 403 } else { 400 }, e.code(), e.to_string()))?;
+            Ok(json!({
+                "opId": op.op_id,
+                "phase": op.phase,
+                "candidateSha256": op.candidate_sha256,
+                "model": op.model,
+                "harness": op.harness,
+                "reviewRequired": true,
+                "canPublishDirectly": false
+            }))
+        }
         "cloak_yukon_ledger" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let journal = OwnerOnlyJournal::<YukonMcpLedger>::new(data_dir.join("yukon").join("ledger.json"));
@@ -1117,8 +1194,8 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "count": items.len(), "entries": items }))
                 }
                 "add_hypothesis" => {
-                    let track_id = guard_ledger_text(args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128)?;
-                    let hypothesis = guard_ledger_text(args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240)?;
+                    let track_id = guard_ledger_text(args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_corpus)?;
+                    let hypothesis = guard_ledger_text(args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_corpus)?;
                     if track_id.is_empty() || hypothesis.is_empty() {
                         return Err((400, "invalid_params", "trackId and hypothesis are required.".into()));
                     }
@@ -1126,8 +1203,8 @@ pub fn dispatch_yukon_mcp_tool(
                         l @ ("profiler" | "transfer" | "systems" | "contrarian") => l.to_owned(),
                         _ => return Err((400, "invalid_params", "Unsupported lens.".into())),
                     };
-                    let target_file = guard_ledger_text(args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160)?;
-                    let notes = guard_ledger_text(args.get("notes").and_then(Value::as_str).unwrap_or(""), 600)?;
+                    let target_file = guard_ledger_text(args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_corpus)?;
+                    let notes = guard_ledger_text(args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_corpus)?;
                     let baseline_ms = args.get("baselineMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
                     let entry = YukonLedgerEntry {
                         id: Uuid::new_v4(), track_id,
@@ -1170,7 +1247,7 @@ pub fn dispatch_yukon_mcp_tool(
                         _ => return Err((400, "invalid_params", "Valid status is required.".into())),
                     };
                     let notes = match args.get("notes").and_then(Value::as_str) {
-                        Some(raw) => Some(guard_ledger_text(raw, 600)?),
+                        Some(raw) => Some(guard_ledger_text(raw, 600, &ctx.private_corpus)?),
                         None => None,
                     };
                     let updated = journal.mutate(|ledger| {

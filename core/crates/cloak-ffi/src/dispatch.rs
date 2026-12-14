@@ -239,6 +239,13 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let req: cloak_core::yukon::YukonCheckoutInspectRequest = serde_json::from_value(params).map_err(|e| FfiError::invalid(e.to_string()))?;
             val(cloak_core::yukon::inspect_checkout(req).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
+        "yukon" if op == "yukon.ops" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, action: String, #[serde(default)] payload: Value, #[serde(default)] security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, #[serde(default)] policy_epoch: u64);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let (profile, offline) = effective_regents_policy(p.security_profile.unwrap_or(SecurityProfile::LocalOnly), p.offline_session_enforced);
+            cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &p.action, p.payload, profile, offline, p.policy_epoch)
+                .map_err(|e| FfiError::new(e.code(), e.to_string()))
+        }
         "yukon" if op == "yukon.cancel" => {
             let p = ffi_params!(params; request_id: String);
             cloak_core::yukon::cancel_request(&p.request_id);

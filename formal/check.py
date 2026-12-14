@@ -282,6 +282,10 @@ MODEL_CHECKS = [
     ("PoidhReadAndIsolation", "PoidhUnsafeStaleRead", 12, "invariant", "NoStaleReadOverwrite"),
     ("PoidhReadAndIsolation", "PoidhUnsafeDraftResurrect", 12, "invariant", "NoUnavailableDetailDraftingResurrection"),
     ("PoidhReadAndIsolation", "PoidhUnsafeDirectLink", 12, "invariant", "NoClearnetOpenWithoutConfirm"),
+    ("YukonPublishFSM", "YukonPublishFSM", 0, "ok", None),
+    ("YukonPublishFSM", "YukonPublishUnsafeDoubleDispatch", 12, "invariant", "AtMostOnceDispatch"),
+    ("YukonPublishFSM", "YukonPublishUnsafeTamperedArtifact", 12, "invariant", "NoDispatchWithTamperedCandidate"),
+    ("YukonPublishFSM", "YukonPublishUnsafeTraceOrEpochDrift", 12, "invariant", "NoDispatchWithoutVerifiedTraceAndPosture"),
 ]
 
 CONFORM_CHECKS = [

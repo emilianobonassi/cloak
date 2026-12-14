@@ -6,12 +6,12 @@ import { useCopyText } from "../lib/hooks";
 import {
   YUKON_CACHE_KEY, YUKON_LENSES, YUKON_STATUSES, buildDraftText, buildGuardedAgentCommand,
   diffInspections, emptyCache, emptyTrackState, medianMs, readYukonCache, receiptMatches,
-  trackMatches, trackStateLabel, validTrials, writeYukonCache,
+  summarizeDoorAttribution, trackMatches, trackStateLabel, validTrials, writeYukonCache,
   type YukonCache, type YukonCheckoutInspectReply, type YukonExperiment, type YukonExperimentStatus, type YukonFrontierPoint,
   type YukonLens, type YukonParetoPoint, type YukonPreflightReply, type YukonReceipt,
-  type YukonReply, type YukonTrack, type YukonTrackState,
+  type YukonReply, type YukonSubmissionOp, type YukonTrack, type YukonTrackState,
 } from "../lib/yukon";
-import type { AppStateSnapshot, Phase3RuntimeStatusDto } from "../types/cloak";
+import type { ActivityEntryDto, AppStateSnapshot, Phase3RuntimeStatusDto } from "../types/cloak";
 import { ChoicePills, Disclosure, ExternalBrowserConfirmModal, StatusPill } from "../components/Controls";
 import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, CopyButton, InlineConfirmButton, ProgressBar, RefreshButton, SectionCard, SubtlePanel } from "../components/primitives";
@@ -102,6 +102,8 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const [lens, setLens] = useState<YukonLens>("profiler"), [agentCli, setAgentCli] = useState("claude");
   const [draft, setDraft] = useState({ hyp: "", target: "", base: "" }), [trialDrafts, setTrialDrafts] = useState<Record<string, string>>({});
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({});
+  const [activity, setActivity] = useState<ActivityEntryDto[]>([]), [stagedOps, setStagedOps] = useState<YukonSubmissionOp[]>([]);
+  const [opModel, setOpModel] = useState(""), [opHarness, setOpHarness] = useState(""), [opNote, setOpNote] = useState("");
   const activeReqId = useRef<string | null>(null), opToken = useRef(0);
   const { copy } = useCopyText(onAnnounce);
 
@@ -139,6 +141,35 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const selectedTrack = cache.tracks.find((t) => t.id === cache.selectedId) ?? null;
   const trackState: YukonTrackState = selectedTrack ? (cache.byTrack[selectedTrack.id] ?? emptyTrackState()) : emptyTrackState();
   const unitSuffix = selectedTrack && (selectedTrack.pilot === "arm" || selectedTrack.pilot === "x86") ? " ms" : "";
+  const observedAttribution = useMemo(() => summarizeDoorAttribution(activity, agentCli), [activity, agentCli]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void cloakIpc.listRecentActivity().then((rows) => { if (!cancelled && Array.isArray(rows)) setActivity(rows); }, () => {});
+    return () => { cancelled = true; };
+  }, [agentCli, subTab]);
+
+  const refreshOps = async (trackId?: string) => {
+    try {
+      const res = await cloakIpc.yukonOps<{ ops: YukonSubmissionOp[] }>("list", trackId ? { trackId } : {});
+      if (Array.isArray(res?.ops)) setStagedOps(res.ops);
+    } catch { /* desktop-only */ }
+  };
+
+  useEffect(() => {
+    if (selectedTrack) void refreshOps(selectedTrack.id);
+    else setStagedOps([]);
+  }, [selectedTrack?.id, subTab]);
+
+  const runOpsAction = async (action: string, payload: Record<string, unknown>, okMsg: string) => {
+    try {
+      await cloakIpc.yukonOps<{ op: YukonSubmissionOp }>(action, payload);
+      if (selectedTrack) await refreshOps(selectedTrack.id);
+      setNotice(okMsg);
+    } catch (e) {
+      setNotice(errText(e));
+    }
+  };
 
   const bestLocalMedian = useMemo(() => {
     const meds = trackState.experiments.map((e) => medianMs(e.trialsMs)).filter((v): v is number => v !== null);
@@ -197,7 +228,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
 
   const copyScrubbedDraft = async (kind: "Submission note" | "GitHub Discussion draft" | "Track research brief", track: YukonTrack, exp?: YukonExperiment, receipt?: YukonReceipt, toChat = false) => {
     const deadEnds = (cache.byTrack[track.id]?.experiments ?? []).filter((e) => e.status === "Dead end");
-    const raw = buildDraftText({ kind, track, experiment: exp, receipt, deadEnds });
+    const raw = buildDraftText({ kind, track, experiment: exp, receipt, deadEnds, attribution: observedAttribution });
     try {
       const reply = await cloakIpc.yukonPreflightScan<YukonPreflightReply>({ notes: raw, privateTerms });
       if (!reply.scrubbedNotes) { setNotice("Privacy Shield couldn't scrub this draft. Retry before copying."); return; }
@@ -310,7 +341,10 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       )}
                       {diff && <p className="text-[11.5px] text-sec tabular-nums">Delta vs prior · +{diff.added} added · ~{diff.changed} changed · -{diff.removed} removed · {diff.byteDelta >= 0 ? "+" : ""}{diff.byteDelta.toLocaleString()} bytes</p>}
                       {curr.preflightFindings.length === 0 ? (
-                        <p className="inline-flex items-center gap-1.5 text-[12px] text-ok"><ShieldCheck size={14} />Privacy Shield pre-flight: 0 secrets detected in editable text files.</p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="inline-flex items-center gap-1.5 text-[12px] text-ok"><ShieldCheck size={14} />Privacy Shield pre-flight: 0 secrets detected in editable text files.</p>
+                          <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void runOpsAction("stage", { trackId: selectedTrack.id, trackName: selectedTrack.name, trackTitle: selectedTrack.title, closesAt: selectedTrack.closesAt ?? undefined, maxSubmissionBytes: selectedTrack.maxSubmissionBytes ?? undefined, inspection: curr }, "Candidate frozen. Review and approve in Submissions.")}>Freeze candidate for review</button>
+                        </div>
                       ) : (
                         <Disclosure title={`Privacy Shield flagged ${plural(curr.preflightFindings.length, "potential secret", "potential secrets")}`} open={Boolean(openMap.findings)} onToggle={() => toggleOpen("findings")} badge={<span className="text-[11.5px] font-medium text-warn">Review</span>}>
                           {curr.preflightFindings.slice(0, 25).map((f, i) => <p key={i} className="font-mono-cloak text-[11.5px] text-warn">{f.path}:{f.line} · {f.kind}</p>)}
@@ -379,7 +413,11 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                   </select>
                   <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]" onClick={() => { void copy(buildGuardedAgentCommand({ track: selectedTrack, agent: agentCli, lens, doorPort: state.doorPort, platform: state.platform }), "Guarded command"); setNotice("Copied guarded Cloak Incognito command. Review before running; Cloak never invokes the Yukon CLI."); }}><Copy size={12} />Copy guarded agent command</button>
                   <CopyButton value={`http://127.0.0.1:${state.doorPort}`} label={`127.0.0.1:${state.doorPort}`} onAnnounce={onAnnounce} announceMsg="Copied local gateway address" className="cloak-btn-secondary font-mono-cloak text-[11.5px]" />
-                  <span className="text-[11.5px] text-sec">Solver model: Unknown</span>
+                  <span className="text-[11.5px] text-sec tabular-nums">
+                    {observedAttribution.requestCount > 0
+                      ? `Observed (${observedAttribution.requestCount} req): ${observedAttribution.models.join(", ") || "Unknown"} · ${observedAttribution.routes.join(", ") || "Incognito"} · $${(observedAttribution.costMicroUsd / 1_000_000).toFixed(4)}`
+                      : "Actual solver model: Unknown (no Cloak Incognito traffic observed)"}
+                  </span>
                 </div>
               </SectionCard>
             </>
@@ -392,6 +430,50 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
           actions={selectedTrack && <RefreshButton className="cloak-btn-primary text-[12px]" label="Refresh results" disabled={!online || Boolean(busyLabel) || rateLimited} onClick={() => void runRead("history")} />}>
           {!selectedTrack ? chooseTrackBtn : (
             <div className="space-y-3">
+              {stagedOps.filter((o) => o.phase !== "withdrawn").length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-[12.5px] font-semibold">Staged candidates & frozen review</h3>
+                  {stagedOps.filter((o) => o.phase !== "withdrawn").slice(0, 10).map((op) => (
+                    <SubtlePanel key={op.opId} className="space-y-2 text-[12px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold">{op.scopeLabel} · {op.files.length} files · {formatBytes(op.totalBytes)}</span>
+                        <StatusPill tone={op.phase === "approved" || op.phase === "promoted" ? "green" : op.phase === "needsAttention" ? "amber" : "neutral"}>{op.phase}</StatusPill>
+                      </div>
+                      <p className="font-mono-cloak text-[11px] text-sec break-all select-all">Digest · {op.candidateSha256}</p>
+                      {op.model && op.harness && <p className="text-[11.5px] text-sec">Attribution · {op.model} via {op.harness} · Proposed by {op.proposedBy}</p>}
+                      {op.statusNote && <p className="text-[11.5px] text-sec">{op.statusNote}</p>}
+                      {op.phase === "staged" && (
+                        <div className="space-y-1.5">
+                          <div className="grid gap-1.5 sm:grid-cols-2">
+                            <input value={opModel} onChange={(e) => setOpModel(e.target.value)} placeholder={observedAttribution.models[0] || "Explicit model ID"} aria-label="Submission model" className="cloak-input text-[11.5px]" />
+                            <input value={opHarness} onChange={(e) => setOpHarness(e.target.value)} placeholder={agentCli} aria-label="Submission harness" className="cloak-input text-[11.5px]" />
+                          </div>
+                          <input value={opNote} onChange={(e) => setOpNote(e.target.value)} placeholder="Public note (Privacy Shield checked)" aria-label="Public submission note" className="cloak-input w-full text-[11.5px]" />
+                          <div className="flex flex-wrap gap-1.5">
+                            <button type="button" className="cloak-btn-primary text-[11.5px]" onClick={() => void runOpsAction("propose", { opId: op.opId, model: opModel.trim() || observedAttribution.models[0] || "", harness: opHarness.trim() || agentCli, publicNote: opNote }, "Proposal ready for owner review.")}>Prepare for review</button>
+                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
+                          </div>
+                        </div>
+                      )}
+                      {op.phase === "pendingOwnerApproval" && (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button type="button" className="cloak-btn-primary text-[11.5px]" onClick={() => void runOpsAction("approve", { opId: op.opId, approvingDeviceId: `cloak-${state.platform}-owner`, ttlSecs: 300 }, "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit disabled until verified.")}>Approve frozen plan</button>
+                          <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
+                        </div>
+                      )}
+                      {op.phase === "approved" && (
+                        <div className="space-y-1">
+                          {op.approvalDigest && <p className="font-mono-cloak text-[11px] text-sec break-all select-all">ApprovalBindingV3 · {op.approvalDigest}</p>}
+                          <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
+                        </div>
+                      )}
+                      {(op.phase === "dispatched" || op.phase === "checkingSubmission" || op.phase === "needsAttention") && (
+                        <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void runOpsAction("reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
+                      )}
+                    </SubtlePanel>
+                  ))}
+                </div>
+              )}
               {trackState.savedReceipt && (
                 <SubtlePanel className="space-y-1">
                   <div className="flex items-center justify-between"><span className="text-[12px] font-semibold">Saved receipt</span><span className="text-[11px] text-sec tabular-nums">Last seen · {formatDateTime(trackState.savedReceipt.lastSeenAt)}</span></div>
@@ -438,7 +520,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
           <div className="space-y-3 text-[12.5px]">
             <p className="text-sec">Cloak never runs the <code className="font-mono-cloak">yukon</code> CLI automatically, because even status checks can upload transcripts. Trace capture, CLI telemetry, and the actual solver model remain <strong>Unknown</strong>.</p>
             <Disclosure title="Agent tools (MCP)" subtitle="Available to connected coding agents under your Permission Center grants" open={Boolean(openMap.mcp)} onToggle={() => toggleOpen("mcp")}>
-              <p className="text-[12px] text-sec">Connected coding agents can call <code className="font-mono-cloak">cloak_yukon_describe</code>, <code className="font-mono-cloak">cloak_yukon_preflight_scan</code>, <code className="font-mono-cloak">cloak_yukon_inspect_checkout</code>, and <code className="font-mono-cloak">cloak_yukon_ledger</code>.</p>
+              <p className="text-[12px] text-sec">Connected coding agents can call <code className="font-mono-cloak">cloak_yukon_describe</code>, <code className="font-mono-cloak">cloak_yukon_preflight_scan</code>, <code className="font-mono-cloak">cloak_yukon_inspect_checkout</code>, <code className="font-mono-cloak">cloak_yukon_ledger</code>, <code className="font-mono-cloak">cloak_yukon_stage_candidate</code>, and <code className="font-mono-cloak">cloak_yukon_propose_submission</code> (never direct publish).</p>
             </Disclosure>
             <div className="flex flex-wrap gap-2 pt-1">{extBtn("Yukon website", "https://www.yukon.org/")}{extBtn("Regents Yukon guide", "https://regents.sh/keyfleet/skills/yukon/SKILL.md")}</div>
             <div className="pt-2 border-t border-hairline flex flex-wrap items-center gap-2">

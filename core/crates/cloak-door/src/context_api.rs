@@ -527,7 +527,8 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         "cloak_lora_plan_or_propose" if action == Some("propose") => Some(ContextPermissionScope::WriteDrafts),
                         "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => Some(ContextPermissionScope::WriteDrafts),
                         "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => Some(ContextPermissionScope::ReadLibraryFiles),
-                        "cloak_yukon_inspect_checkout" => Some(ContextPermissionScope::ReadLibraryFiles),
+                        "cloak_yukon_inspect_checkout" | "cloak_yukon_stage_candidate" => Some(ContextPermissionScope::ReadLibraryFiles),
+                        "cloak_yukon_propose_submission" => Some(ContextPermissionScope::WriteDrafts),
                         "cloak_yukon_ledger" if action != Some("list") => Some(ContextPermissionScope::WriteDrafts),
                         _ => Some(ContextPermissionScope::ReadProjects),
                     };

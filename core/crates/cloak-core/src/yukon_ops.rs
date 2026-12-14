@@ -1,0 +1,894 @@
+//! Durable Yukon candidate freeze, exact-effect `ApprovalBindingV3`, at-most-once
+//! single-dispatch lock, ambiguous-outcome reconciliation, and pure sanitized CLI
+//! contract parsers (`Cloak-Yukon-Implementation-Plan` §5–§6).
+//!
+//! # Trust Boundaries
+//! 1. **Zero live CLI execution:** This module never spawns `yukon` or any external binary.
+//! 2. **Agents stage/propose only:** Agents can stage checkouts and propose scrubbed drafts,
+//!    never approve or dispatch submissions.
+//! 3. **Exact-effect approval (`ApprovalBindingV3`):** Changing a single byte of any outgoing
+//!    file or note, letting TTL expire, or drifting `policy_epoch` / `posture_hash` invalidates
+//!    approval fail-closed.
+//! 4. **At-most-once dispatch:** `dispatch_count <= 1` persisted atomically before any external
+//!    send; timeout/crash enters `CheckingSubmission` -> `NeedsAttention` and never auto-retries.
+
+use crate::{
+    SecurityProfile,
+    agent_home::{PolicyDimensions, PolicySnapshot},
+    app_platform::{
+        DEFAULT_GUARD_MAX_BYTES, OwnerOnlyJournal, guard_untrusted_text,
+    },
+    approval_contract::{
+        APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalStage,
+        ExecutionRevalidationInput, verify_approval_binding_for_execution,
+    },
+    jcs::sha256_prefixed_jcs,
+    yukon::{YukonCheckoutEntry, YukonCheckoutInspectReply, YukonError, YukonReceipt},
+};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use uuid::Uuid;
+
+pub const YUKON_OPS_SCHEMA_VERSION: u32 = 1;
+const MAX_YUKON_OPS: usize = 200;
+const MIN_APPROVAL_TTL_SECS: i64 = 60;
+const MAX_APPROVAL_TTL_SECS: i64 = 900;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum YukonOpPhase {
+    Staged,
+    PendingOwnerApproval,
+    Approved,
+    Dispatched,
+    CheckingSubmission,
+    NeedsAttention,
+    Accepted,
+    Rejected,
+    Promoted,
+    Cancelled,
+    Withdrawn,
+}
+
+impl YukonOpPhase {
+    pub const fn is_pending_review(self) -> bool {
+        matches!(self, Self::Staged | Self::PendingOwnerApproval | Self::NeedsAttention)
+    }
+
+    pub const fn is_dispatched_or_later(self) -> bool {
+        matches!(
+            self,
+            Self::Dispatched
+                | Self::CheckingSubmission
+                | Self::NeedsAttention
+                | Self::Accepted
+                | Self::Rejected
+                | Self::Promoted
+                | Self::Cancelled
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonTracePolicyVerdict {
+    pub cli_version: String,
+    pub trace_capture_disabled: bool,
+    pub cli_telemetry_disabled: Option<bool>,
+    pub verified_off: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct YukonFrozenPayload<'a> {
+    track_id: Uuid,
+    track_name: &'a str,
+    evaluation_id: Option<Uuid>,
+    base_rev: Option<&'a str>,
+    scope_label: &'a str,
+    manifest_sha256: Option<&'a str>,
+    manifest_verified: bool,
+    model: Option<&'a str>,
+    harness: Option<&'a str>,
+    public_note: &'a str,
+    reused_submission_ids: &'a [Uuid],
+    coauthors: &'a [String],
+    disclosures: &'a [String],
+    files: &'a [YukonCheckoutEntry],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonSubmissionOp {
+    pub op_id: Uuid,
+    pub created_at: String,
+    pub updated_at: String,
+    pub phase: YukonOpPhase,
+    pub proposed_by: String,
+    pub track_id: Uuid,
+    pub track_name: String,
+    pub track_title: String,
+    #[serde(default)]
+    pub evaluation_id: Option<Uuid>,
+    #[serde(default)]
+    pub closes_at: Option<String>,
+    #[serde(default)]
+    pub base_rev: Option<String>,
+    pub scope_label: String,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    pub manifest_verified: bool,
+    pub total_bytes: usize,
+    #[serde(default)]
+    pub max_submission_bytes: Option<usize>,
+    pub files: Vec<YukonCheckoutEntry>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub public_note: String,
+    #[serde(default)]
+    pub reused_submission_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub coauthors: Vec<String>,
+    #[serde(default)]
+    pub disclosures: Vec<String>,
+    pub candidate_sha256: String,
+    #[serde(default)]
+    pub approval: Option<ApprovalBindingV3>,
+    #[serde(default)]
+    pub approval_digest: Option<String>,
+    #[serde(default)]
+    pub dispatch_count: u32,
+    #[serde(default)]
+    pub remote_submission_id: Option<Uuid>,
+    #[serde(default)]
+    pub official_score: Option<String>,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub promotion_status: Option<String>,
+    #[serde(default)]
+    pub status_note: Option<String>,
+    #[serde(default)]
+    pub native_cli_submit_enabled: bool,
+}
+
+impl YukonSubmissionOp {
+    pub fn compute_candidate_sha256(&self) -> Result<String, YukonError> {
+        let payload = YukonFrozenPayload {
+            track_id: self.track_id,
+            track_name: &self.track_name,
+            evaluation_id: self.evaluation_id,
+            base_rev: self.base_rev.as_deref(),
+            scope_label: &self.scope_label,
+            manifest_sha256: self.manifest_sha256.as_deref(),
+            manifest_verified: self.manifest_verified,
+            model: self.model.as_deref(),
+            harness: self.harness.as_deref(),
+            public_note: &self.public_note,
+            reused_submission_ids: &self.reused_submission_ids,
+            coauthors: &self.coauthors,
+            disclosures: &self.disclosures,
+            files: &self.files,
+        };
+        sha256_prefixed_jcs(&payload)
+            .map_err(|e| YukonError::new("yukon_hash_failed", format!("Could not hash frozen candidate: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonOpsJournal {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub ops: Vec<YukonSubmissionOp>,
+}
+
+fn default_schema_version() -> u32 {
+    YUKON_OPS_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonStageCandidateInput {
+    pub track_id: Uuid,
+    pub track_name: String,
+    #[serde(default)]
+    pub track_title: Option<String>,
+    #[serde(default)]
+    pub evaluation_id: Option<Uuid>,
+    #[serde(default)]
+    pub closes_at: Option<String>,
+    #[serde(default)]
+    pub base_rev: Option<String>,
+    #[serde(default)]
+    pub max_submission_bytes: Option<usize>,
+    pub inspection: YukonCheckoutInspectReply,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonProposeSubmissionInput {
+    pub op_id: Uuid,
+    pub model: String,
+    pub harness: String,
+    #[serde(default)]
+    pub public_note: String,
+    #[serde(default)]
+    pub reused_submission_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub coauthors: Vec<String>,
+    #[serde(default)]
+    pub disclosures: Vec<String>,
+}
+
+pub fn ops_journal(data_dir: &Path) -> OwnerOnlyJournal<YukonOpsJournal> {
+    OwnerOnlyJournal::new(data_dir.join("yukon").join("ops.json"))
+}
+
+pub fn yukon_submit_destination(track_id: Uuid) -> String {
+    format!("https://api.yukon.org/api/benchmarks/{}/submissions", track_id.hyphenated())
+}
+
+pub fn policy_snapshot_from_posture(
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    policy_epoch: u64,
+    now: DateTime<Utc>,
+) -> Result<PolicySnapshot, YukonError> {
+    let dims = PolicyDimensions {
+        security_profile: profile,
+        offline_session_enforced,
+        ..PolicyDimensions::default()
+    };
+    PolicySnapshot::build(policy_epoch, dims, now)
+        .map_err(|e| YukonError::new("yukon_policy_error", e.to_string()))
+}
+
+fn clean_short(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn check_deadline_open(closes_at: Option<&str>, now: DateTime<Utc>) -> Result<(), YukonError> {
+    if let Some(raw) = closes_at.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(dt) = DateTime::parse_from_rfc3339(raw)
+        && dt.with_timezone(&Utc) <= now
+    {
+        return Err(YukonError::new("yukon_track_closed", "Selected Yukon track deadline has passed."));
+    }
+    Ok(())
+}
+
+pub fn list_ops(data_dir: &Path, track_id: Option<Uuid>) -> Result<Vec<YukonSubmissionOp>, YukonError> {
+    let journal = ops_journal(data_dir)
+        .load_read_only()
+        .map_err(|e| YukonError::new("yukon_ops_storage", e.to_string()))?;
+    Ok(journal
+        .ops
+        .into_iter()
+        .filter(|o| track_id.is_none_or(|t| o.track_id == t))
+        .collect())
+}
+
+pub fn stage_candidate(
+    data_dir: &Path,
+    req: YukonStageCandidateInput,
+    proposed_by: Option<String>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let track_name = clean_short(&req.track_name, 160);
+    if track_name.is_empty() {
+        return Err(YukonError::new("invalid_params", "trackName is required."));
+    }
+    if !req.inspection.preflight_findings.is_empty() {
+        return Err(YukonError::new(
+            "secret_detected",
+            format!(
+                "Privacy Shield flagged {} secret(s) in the checkout. Remove secrets before staging.",
+                req.inspection.preflight_findings.len()
+            ),
+        ));
+    }
+    if req.inspection.files.is_empty() {
+        return Err(YukonError::new("yukon_inspect_failed", "Cannot stage an empty file inventory."));
+    }
+    if let Some(limit) = req.max_submission_bytes
+        && req.inspection.total_bytes > limit
+    {
+        return Err(YukonError::new(
+            "yukon_oversized",
+            format!("Candidate ({} bytes) exceeds track upload budget ({limit} bytes).", req.inspection.total_bytes),
+        ));
+    }
+    let mut files = req.inspection.files;
+    files.sort_by(|a, b| a.id.cmp(&b.id));
+    let total_bytes: usize = files.iter().map(|f| f.bytes).sum();
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut op = YukonSubmissionOp {
+        op_id: Uuid::new_v4(),
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+        phase: YukonOpPhase::Staged,
+        proposed_by: proposed_by.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Owner".into()),
+        track_id: req.track_id,
+        track_title: req.track_title.as_deref().map(|s| clean_short(s, 160)).filter(|s| !s.is_empty()).unwrap_or_else(|| track_name.clone()),
+        track_name,
+        evaluation_id: req.evaluation_id,
+        closes_at: req.closes_at.map(|s| clean_short(&s, 64)).filter(|s| !s.is_empty()),
+        base_rev: req.base_rev.map(|s| clean_short(&s, 80)).filter(|s| !s.is_empty()),
+        scope_label: clean_short(&req.inspection.scope_label, 160),
+        manifest_sha256: req.inspection.manifest_sha256,
+        manifest_verified: req.inspection.manifest_verified,
+        total_bytes,
+        max_submission_bytes: req.max_submission_bytes,
+        files,
+        model: None,
+        harness: None,
+        public_note: String::new(),
+        reused_submission_ids: Vec::new(),
+        coauthors: Vec::new(),
+        disclosures: Vec::new(),
+        candidate_sha256: String::new(),
+        approval: None,
+        approval_digest: None,
+        dispatch_count: 0,
+        remote_submission_id: None,
+        official_score: None,
+        rejection_reason: None,
+        promotion_status: None,
+        status_note: Some("Frozen locally. Add explicit model/harness and owner review before approval.".into()),
+        native_cli_submit_enabled: false,
+    };
+    op.candidate_sha256 = op.compute_candidate_sha256()?;
+    ops_journal(data_dir)
+        .mutate(|j| {
+            j.version = YUKON_OPS_SCHEMA_VERSION;
+            j.ops.insert(0, op.clone());
+            if j.ops.len() > MAX_YUKON_OPS {
+                j.ops.truncate(MAX_YUKON_OPS);
+            }
+            Ok(op)
+        })
+        .map_err(|e| YukonError::new("yukon_ops_storage", e.to_string()))
+}
+
+pub fn propose_submission(
+    data_dir: &Path,
+    req: YukonProposeSubmissionInput,
+    private_corpus: &[(String, String)],
+    proposed_by: Option<String>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let model = clean_short(&req.model, 128);
+    let harness = clean_short(&req.harness, 128);
+    if model.is_empty() || harness.is_empty() || model.eq_ignore_ascii_case("unknown") || harness.eq_ignore_ascii_case("unknown") {
+        return Err(YukonError::new("invalid_params", "Explicit model and harness attribution are required (cannot be empty or Unknown)."));
+    }
+    let note_raw = req.public_note.trim();
+    let clean_note = if note_raw.is_empty() {
+        String::new()
+    } else {
+        let verdict = guard_untrusted_text(note_raw, DEFAULT_GUARD_MAX_BYTES, &[], private_corpus);
+        if !verdict.allowed {
+            return Err(YukonError::new(
+                "disclosure_guard_blocked",
+                verdict.findings.first().cloned().unwrap_or_else(|| "Public note blocked by Cloak Privacy Shield.".into()),
+            ));
+        }
+        verdict.scrubbed_text.chars().take(4_000).collect()
+    };
+    let coauthors: Vec<String> = req.coauthors.iter().map(|c| clean_short(c, 80)).filter(|s| !s.is_empty()).take(16).collect();
+    let disclosures: Vec<String> = req.disclosures.iter().map(|d| clean_short(d, 200)).filter(|s| !s.is_empty()).take(16).collect();
+    let reused: Vec<Uuid> = req.reused_submission_ids.into_iter().take(16).collect();
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == req.op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Staged candidate not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if !matches!(op.phase, YukonOpPhase::Staged | YukonOpPhase::PendingOwnerApproval) {
+            out_err = Some(YukonError::new("yukon_invalid_phase", "Only staged or pending proposals can be edited."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+        }
+        op.model = Some(model);
+        op.harness = Some(harness);
+        op.public_note = clean_note;
+        op.reused_submission_ids = reused;
+        op.coauthors = coauthors;
+        op.disclosures = disclosures;
+        if let Some(caller) = proposed_by.filter(|s| !s.trim().is_empty()) {
+            op.proposed_by = caller;
+        }
+        op.approval = None;
+        op.approval_digest = None;
+        op.phase = YukonOpPhase::PendingOwnerApproval;
+        op.updated_at = now_iso;
+        op.status_note = Some("Awaiting explicit owner review and Touch ID / local approval.".into());
+        match op.compute_candidate_sha256() {
+            Ok(hash) => op.candidate_sha256 = hash,
+            Err(e) => {
+                out_err = Some(e);
+                return Err(std::io::Error::other("hash failed"));
+            }
+        }
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+pub fn approve_proposal(
+    data_dir: &Path,
+    op_id: Uuid,
+    policy: &PolicySnapshot,
+    approving_principal_id: Uuid,
+    approving_device_id: &str,
+    ttl_secs: i64,
+    now: DateTime<Utc>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    if policy.dimensions.offline_session_enforced || policy.dimensions.security_profile != SecurityProfile::PrivateCloud {
+        return Err(YukonError::new("yukon_policy_blocked", "Approving a Yukon submission requires All modes (PrivateCloud) with Offline Session off."));
+    }
+    if !policy.verify_hash() {
+        return Err(YukonError::new("posture_hash_drift", "Live policy snapshot failed integrity verification."));
+    }
+    let device = clean_short(approving_device_id, 96);
+    if device.is_empty() {
+        return Err(YukonError::new("approval_invalid_field", "Approving device ID is required."));
+    }
+    let clamped_ttl = ttl_secs.clamp(MIN_APPROVAL_TTL_SECS, MAX_APPROVAL_TTL_SECS);
+    let expires_at = (now + Duration::seconds(clamped_ttl)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if op.phase != YukonOpPhase::PendingOwnerApproval {
+            out_err = Some(YukonError::new("yukon_invalid_phase", "Proposal must be in PendingOwnerApproval before approving."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+        }
+        if let Err(e) = check_deadline_open(op.closes_at.as_deref(), now) {
+            out_err = Some(e);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "closed"));
+        }
+        if op.model.as_deref().unwrap_or("").is_empty() || op.harness.as_deref().unwrap_or("").is_empty() {
+            out_err = Some(YukonError::new("invalid_params", "Model and harness attribution are required before approval."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing attribution"));
+        }
+        let recomputed = match op.compute_candidate_sha256() {
+            Ok(h) => h,
+            Err(e) => { out_err = Some(e); return Err(std::io::Error::other("hash failed")); }
+        };
+        if recomputed != op.candidate_sha256 {
+            out_err = Some(YukonError::new("artifact_digest_mismatch", "Frozen candidate digest drifted; re-stage before approving."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "digest drift"));
+        }
+        let binding = ApprovalBindingV3 {
+            schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
+            approval_id: Uuid::new_v4(),
+            operation_kind: "yukon.submit".into(),
+            stage: ApprovalStage::FinalPublish,
+            destination: yukon_submit_destination(op.track_id),
+            artifact_or_args_sha256: op.candidate_sha256.clone(),
+            max_cost_micro_usd: 0,
+            currency: "USD".into(),
+            expires_at_rfc3339: expires_at.clone(),
+            policy_epoch: policy.policy_epoch,
+            posture_hash: policy.posture_hash.clone(),
+            challenge_nonce: Uuid::new_v4().to_string(),
+            approving_principal_id,
+            approving_device_id: device.clone(),
+        };
+        let digest = match binding.canonical_sha256() {
+            Ok(d) => d,
+            Err(e) => { out_err = Some(YukonError::new("yukon_hash_failed", e.to_string())); return Err(std::io::Error::other("jcs")); }
+        };
+        op.approval = Some(binding);
+        op.approval_digest = Some(digest);
+        op.phase = YukonOpPhase::Approved;
+        op.updated_at = now_iso.clone();
+        op.native_cli_submit_enabled = false;
+        op.status_note = Some("Frozen review approved locally (ApprovalBindingV3 minted). Native CLI submit stays disabled until trace-off CLI contract is verified.".into());
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+/// Persists the at-most-once `Dispatched` lock BEFORE any external submission send.
+/// Revalidates `ApprovalBindingV3`, live posture, deadline, frozen SHA-256, and verified trace-off state.
+pub fn begin_single_dispatch(
+    data_dir: &Path,
+    op_id: Uuid,
+    live_policy: &PolicySnapshot,
+    live_candidate_sha256: &str,
+    trace_policy: Option<&YukonTracePolicyVerdict>,
+    now: DateTime<Utc>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    if live_policy.dimensions.offline_session_enforced || live_policy.dimensions.security_profile != SecurityProfile::PrivateCloud {
+        return Err(YukonError::new("yukon_policy_blocked", "Dispatch blocked: All modes (PrivateCloud) with Offline Session off is required."));
+    }
+    if !trace_policy.is_some_and(|t| t.verified_off) {
+        return Err(YukonError::new("yukon_trace_unverified", "Dispatch blocked: Yukon CLI trace-capture must be verified off."));
+    }
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if op.dispatch_count > 0 || op.phase.is_dispatched_or_later() {
+            out_err = Some(YukonError::new("yukon_duplicate_dispatch", "Submission already dispatched. Never auto-retry; reconcile the existing attempt."));
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "already dispatched"));
+        }
+        if op.phase != YukonOpPhase::Approved {
+            out_err = Some(YukonError::new("approval_required", "Explicit owner approval is required before dispatch."));
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not approved"));
+        }
+        if let Err(e) = check_deadline_open(op.closes_at.as_deref(), now) {
+            out_err = Some(e);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "closed"));
+        }
+        let Some(binding) = op.approval.as_ref() else {
+            out_err = Some(YukonError::new("approval_required", "Missing ApprovalBindingV3."));
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing approval"));
+        };
+        let dest = yukon_submit_destination(op.track_id);
+        let input = ExecutionRevalidationInput {
+            live_policy,
+            expected_operation_kind: "yukon.submit",
+            expected_stage: ApprovalStage::FinalPublish,
+            expected_destination: &dest,
+            live_artifact_or_args_sha256: live_candidate_sha256,
+            actual_cost_micro_usd: 0,
+            expected_currency: "USD",
+            now,
+        };
+        if let Err(e) = verify_approval_binding_for_execution(binding, &input) {
+            out_err = Some(YukonError::new(e.code(), e.to_string()));
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revalidation failed"));
+        }
+        op.dispatch_count = 1;
+        op.phase = YukonOpPhase::Dispatched;
+        op.updated_at = now_iso.clone();
+        op.status_note = Some("Single-dispatch lock persisted. Never auto-retrying.".into());
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+pub fn record_dispatch_outcome(
+    data_dir: &Path,
+    op_id: Uuid,
+    remote_submission_id: Option<Uuid>,
+    ambiguous_reason: Option<String>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if op.phase != YukonOpPhase::Dispatched {
+            out_err = Some(YukonError::new("yukon_invalid_phase", "Outcome can only be recorded for a Dispatched attempt."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+        }
+        if let Some(rid) = remote_submission_id {
+            op.remote_submission_id = Some(rid);
+            op.status_note = Some("Remote submission ID recorded. Checking official verdict.".into());
+        } else {
+            op.status_note = Some(
+                ambiguous_reason
+                    .map(|s| clean_short(&s, 240))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Dispatch response interrupted. Checking public history without retrying.".into()),
+            );
+        }
+        op.phase = YukonOpPhase::CheckingSubmission;
+        op.updated_at = now_iso.clone();
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+pub fn reconcile_submission(
+    data_dir: &Path,
+    op_id: Uuid,
+    receipts: &[YukonReceipt],
+    solver_account_id: Option<Uuid>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if !matches!(
+            op.phase,
+            YukonOpPhase::Dispatched | YukonOpPhase::CheckingSubmission | YukonOpPhase::NeedsAttention | YukonOpPhase::Accepted | YukonOpPhase::Rejected
+        ) {
+            out_err = Some(YukonError::new("yukon_invalid_phase", "Only dispatched or pending-reconciliation attempts can be reconciled."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+        }
+        let matches: Vec<&YukonReceipt> = if let Some(rid) = op.remote_submission_id {
+            receipts.iter().filter(|r| r.benchmark_id == op.track_id && r.id == rid).collect()
+        } else if let (Some(sid), Some(rev)) = (solver_account_id, op.base_rev.as_deref()) {
+            receipts
+                .iter()
+                .filter(|r| {
+                    r.benchmark_id == op.track_id
+                        && r.solver_account_id == Some(sid)
+                        && (r.evaluated_rev.as_deref() == Some(rev) || r.submitted_rev.as_deref() == Some(rev))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if matches.len() == 1 {
+            let row = matches[0];
+            op.remote_submission_id = Some(row.id);
+            op.official_score = row.score.clone();
+            op.promotion_status = row.promotion_status.clone();
+            op.rejection_reason = row.rejection_reason.clone();
+            let promo = row.promotion_status.as_deref().unwrap_or("");
+            let status = row.status.as_deref().unwrap_or(row.decision.as_str());
+            op.phase = if promo.eq_ignore_ascii_case("promoted") {
+                YukonOpPhase::Promoted
+            } else if status.eq_ignore_ascii_case("accepted") {
+                YukonOpPhase::Accepted
+            } else if status.eq_ignore_ascii_case("rejected") || status.eq_ignore_ascii_case("failed") {
+                YukonOpPhase::Rejected
+            } else if status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled") {
+                YukonOpPhase::Cancelled
+            } else {
+                YukonOpPhase::CheckingSubmission
+            };
+            op.status_note = Some(format!("Reconciled against Yukon receipt {}.", row.id));
+        } else {
+            op.phase = YukonOpPhase::NeedsAttention;
+            op.status_note = Some(if matches.is_empty() {
+                "No conclusive receipt found in public history. Verify on Yukon and resolve manually without re-sending.".into()
+            } else {
+                format!("Matched {} ambiguous receipts. Resolve manually using the exact remote submission ID.", matches.len())
+            });
+        }
+        op.updated_at = now_iso.clone();
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+pub fn resolve_needs_attention(
+    data_dir: &Path,
+    op_id: Uuid,
+    remote_submission_id: Option<Uuid>,
+    resolution_note: &str,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let note = clean_short(resolution_note, 240);
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if op.phase != YukonOpPhase::NeedsAttention {
+            out_err = Some(YukonError::new("yukon_invalid_phase", "Only NeedsAttention attempts can be resolved manually."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+        }
+        if let Some(rid) = remote_submission_id {
+            op.remote_submission_id = Some(rid);
+            op.phase = YukonOpPhase::CheckingSubmission;
+            op.status_note = Some(if note.is_empty() { format!("Linked remote ID {rid}; refresh history to reconcile.") } else { note.clone() });
+        } else {
+            op.phase = YukonOpPhase::Cancelled;
+            op.status_note = Some(if note.is_empty() { "Resolved manually by owner as not submitted.".into() } else { note.clone() });
+        }
+        op.updated_at = now_iso.clone();
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+pub fn withdraw_proposal(data_dir: &Path, op_id: Uuid) -> Result<YukonSubmissionOp, YukonError> {
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if op.dispatch_count > 0 || op.phase.is_dispatched_or_later() {
+            out_err = Some(YukonError::new("yukon_already_dispatched", "A local withdraw cannot cancel an already-dispatched submission."));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "already dispatched"));
+        }
+        op.phase = YukonOpPhase::Withdrawn;
+        op.approval = None;
+        op.approval_digest = None;
+        op.updated_at = now_iso.clone();
+        op.status_note = Some("Withdrawn locally before dispatch.".into());
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Change 0: Pure sanitized CLI contract parsers (zero subprocess invocation)
+// ---------------------------------------------------------------------------
+
+pub fn parse_yukon_cli_version(stdout: &str) -> Result<String, YukonError> {
+    let first = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let token = first.split_whitespace().last().unwrap_or("").trim_start_matches('v');
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        Ok(token.to_owned())
+    } else {
+        Err(YukonError::new("yukon_cli_unsupported", "Unsupported or unreadable Yukon CLI version output."))
+    }
+}
+
+pub fn parse_yukon_trace_policy(cli_version: &str, json_str: &str) -> Result<YukonTracePolicyVerdict, YukonError> {
+    let ver = parse_yukon_cli_version(cli_version)?;
+    let v: Value = serde_json::from_str(json_str)
+        .map_err(|_| YukonError::new("yukon_trace_unverified", "Trace policy output must be structured JSON."))?;
+    let trace_enabled = v.get("traceCapture").or_else(|| v.get("trace_capture")).and_then(Value::as_bool);
+    let Some(enabled) = trace_enabled else {
+        return Err(YukonError::new("yukon_trace_unverified", "Trace capture status is missing; failing closed."));
+    };
+    let tel_disabled = v.get("telemetry").and_then(Value::as_bool).map(|b| !b)
+        .or_else(|| v.get("telemetryDisabled").and_then(Value::as_bool));
+    Ok(YukonTracePolicyVerdict {
+        cli_version: ver,
+        trace_capture_disabled: !enabled,
+        cli_telemetry_disabled: tel_disabled,
+        verified_off: !enabled,
+    })
+}
+
+pub fn parse_yukon_dry_run_manifest(json_str: &str, expected_files: &[YukonCheckoutEntry]) -> Result<(), YukonError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DryRunFile { path: String, sha256: String }
+    #[derive(Deserialize)]
+    struct DryRunWire { files: Vec<DryRunFile> }
+    let wire: DryRunWire = serde_json::from_str(json_str)
+        .map_err(|_| YukonError::new("yukon_dry_run_mismatch", "Unparseable Yukon dry-run manifest."))?;
+    let mut actual: Vec<(String, String)> = wire.files.into_iter().map(|f| (f.path, f.sha256.to_ascii_lowercase())).collect();
+    actual.sort();
+    let mut expected: Vec<(String, String)> = expected_files.iter().map(|f| (f.id.clone(), f.digest.to_ascii_lowercase())).collect();
+    expected.sort();
+    if actual != expected {
+        return Err(YukonError::new("yukon_dry_run_mismatch", "Dry-run archive file set does not match the frozen candidate."));
+    }
+    Ok(())
+}
+
+pub fn parse_yukon_submit_receipt_id(json_str: &str) -> Result<Uuid, YukonError> {
+    let v: Value = serde_json::from_str(json_str)
+        .map_err(|_| YukonError::new("yukon_submit_parse", "Submit response was not valid JSON."))?;
+    v.get("submissionId")
+        .or_else(|| v.get("submission_id"))
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| YukonError::new("yukon_submit_parse", "Submit response did not contain a valid submission UUID."))
+}
+
+/// Unified typed dispatcher shared by `cloak-ffi` (`"yukon.ops"`) and Tauri (`yukon_ops`).
+/// Intentionally exposes review/staging/local-approval/reconciliation only (never auto-dispatches CLI).
+pub fn dispatch_yukon_ops_action(
+    data_dir: &Path,
+    action: &str,
+    params: Value,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    policy_epoch: u64,
+) -> Result<Value, YukonError> {
+    let parse_uuid = |key: &str| -> Result<Uuid, YukonError> {
+        params.get(key).and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| YukonError::new("invalid_params", format!("Valid UUID '{key}' is required.")))
+    };
+    let to_val = |v: &impl Serialize| {
+        serde_json::to_value(v).map_err(|e| YukonError::new("serialize_error", e.to_string()))
+    };
+    match action {
+        "list" => {
+            let track_id = params.get("trackId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            let ops = list_ops(data_dir, track_id)?;
+            to_val(&serde_json::json!({ "ops": ops }))
+        }
+        "stage" => {
+            let input: YukonStageCandidateInput = serde_json::from_value(params.clone())
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid stage payload: {e}")))?;
+            let by = params.get("proposedBy").and_then(Value::as_str).map(ToOwned::to_owned);
+            let op = stage_candidate(data_dir, input, by)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        "propose" => {
+            let input: YukonProposeSubmissionInput = serde_json::from_value(params.clone())
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid propose payload: {e}")))?;
+            let by = params.get("proposedBy").and_then(Value::as_str).map(ToOwned::to_owned);
+            let op = propose_submission(data_dir, input, &[], by)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        "approve" => {
+            let op_id = parse_uuid("opId")?;
+            let principal = params.get("approvingPrincipalId").and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_else(Uuid::new_v4);
+            let device = params.get("approvingDeviceId").and_then(Value::as_str).unwrap_or("cloak-local-owner");
+            let ttl = params.get("ttlSecs").and_then(Value::as_i64).unwrap_or(300);
+            let now = Utc::now();
+            let policy = policy_snapshot_from_posture(profile, offline_session_enforced, policy_epoch, now)?;
+            let op = approve_proposal(data_dir, op_id, &policy, principal, device, ttl, now)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        "reconcile" => {
+            let op_id = parse_uuid("opId")?;
+            let receipts: Vec<YukonReceipt> = params.get("receipts").cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid receipts array: {e}")))?
+                .unwrap_or_default();
+            let solver_id = params.get("solverAccountId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            let op = reconcile_submission(data_dir, op_id, &receipts, solver_id)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        "resolve" => {
+            let op_id = parse_uuid("opId")?;
+            let remote_id = params.get("remoteSubmissionId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            let note = params.get("resolutionNote").and_then(Value::as_str).unwrap_or("");
+            let op = resolve_needs_attention(data_dir, op_id, remote_id, note)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        "withdraw" => {
+            let op_id = parse_uuid("opId")?;
+            let op = withdraw_proposal(data_dir, op_id)?;
+            to_val(&serde_json::json!({ "op": op }))
+        }
+        _ => Err(YukonError::new("invalid_params", format!("Unsupported yukon.ops action '{action}'."))),
+    }
+}

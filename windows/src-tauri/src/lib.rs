@@ -3306,6 +3306,20 @@ async fn yukon_inspect_checkout(request: cloak_core::yukon::YukonCheckoutInspect
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+async fn yukon_ops(action: String, payload: Value, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, String> {
+    if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
+    let dir = runtime.data_dir.clone();
+    let (profile, offline, _, _) = regents_ctx(&runtime);
+    let epoch = cloak_core::agent_home::PolicyEpochStore::open(&dir)
+        .current(Utc::now()).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
+    tokio::task::spawn_blocking(move || {
+        cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &action, payload, profile, offline, epoch)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn open_yukon_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
     let cfg = runtime.door_state.config();
     if window.label() != "main" || cfg.security_profile() != SecurityProfile::PrivateCloud || cfg.offline_session_enforced || !cloak_core::yukon::valid_external_url(&url) {
@@ -4972,7 +4986,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });
