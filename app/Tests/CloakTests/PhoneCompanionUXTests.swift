@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import CryptoKit
 import Foundation
 import Testing
