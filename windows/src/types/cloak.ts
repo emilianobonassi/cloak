@@ -254,7 +254,41 @@ export interface HardwareTrust { allowsNear: boolean; offlineSessionEnforced?: b
 export interface ReleaseTrust { version: string; binarySha256: string | null; signature: { status: SignatureStatus; detail: string; signer: string | null; thumbprint: string | null }; updateKeyId: string | null; commands: Array<{ label: string; command: string }>; }
 export type ExpiryTrust = { state: "off" } | { state: "notRunning" } | { state: "noDeposit" } | { state: "deposit"; expiresAt: string } | { state: "unreadable"; reason: string };
 export interface ExpiryCareDto { status: ExpiryScheduleStatus; detail: string; autoWithdrawBeforeExpiry: boolean; reminders: ExpiryReminder[]; veniceKeyExpiry?: { expiresAt: string; status: ExpiryScheduleStatus; detail: string; reminders: ExpiryReminder[] }; }
-export interface TrustProofsSnapshotDto { profile: SecurityProfile; hardware: HardwareTrust; release: ReleaseTrust; expiry: ExpiryTrust; expiryCare: ExpiryCareDto; receipts: CloudReceipt[]; }
+export interface FormalSpecItem {
+  id: string;
+  title?: string;
+  name: string;
+  engine: string;
+  scope: string;
+  platforms?: string[];
+  configCount?: number;
+  evidenceStatus?: string;
+  traceConformanceChecked?: boolean;
+  devOnly?: boolean;
+  mappedCode: string;
+  summary?: string;
+  invariants: string[];
+}
+export interface FormalStatusLegend { modeled: string; checked: string; implemented: string; }
+export interface FormalVerificationCatalog {
+  schemaVersion?: number;
+  sourceManifest?: string;
+  checker?: string;
+  tlaModelCount: number;
+  tlaConfigCount: number;
+  z3EvaluatedCount: number;
+  z3UnsupportedCount: number;
+  lean4TheoremCount?: number;
+  lean4Toolchain?: string;
+  traceConformanceCheckCount?: number;
+  z3SummaryNote: string;
+  scopeDisclaimer: string;
+  statusLegend?: FormalStatusLegend;
+  stateMachines: FormalSpecItem[];
+  containmentPolicies: FormalSpecItem[];
+  lean4Models?: FormalSpecItem[];
+}
+export interface TrustProofsSnapshotDto { profile: SecurityProfile; hardware: HardwareTrust; release: ReleaseTrust; expiry: ExpiryTrust; expiryCare: ExpiryCareDto; receipts: CloudReceipt[]; formalCatalog?: FormalVerificationCatalog; }
 export type VerifyReceiptBundleResultDto = { fileName: string; usageSummary?: string; isCryptographicallySigned?: boolean; honestySummary?: string | null } & ({ outcome: "intact"; entryCount: number; release: string; bundleSha256: string } | { outcome: "altered" } | { outcome: "unsupported" } | { outcome: "unreadable" } | { outcome: "tooLarge" });
 
 // Parity DTOs (Surplus, Cost Estimates, Inbox, AI Profile, Permissions, Account, Companion, Telemetry, Taskmarket)

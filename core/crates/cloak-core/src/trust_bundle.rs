@@ -518,25 +518,67 @@ pub fn verify_receipt_bundle_file(path: &Path) -> ReceiptBundleCheck {
 #[serde(rename_all = "camelCase")]
 pub struct FormalSpecItem {
     pub id: String,
+    #[serde(default)]
+    pub title: String,
     pub name: String,
     pub engine: String,
     pub scope: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub config_count: usize,
+    #[serde(default)]
+    pub evidence_status: String,
+    #[serde(default)]
+    pub trace_conformance_checked: bool,
+    #[serde(default)]
+    pub dev_only: bool,
     pub mapped_code: String,
+    #[serde(default)]
+    pub summary: String,
     pub invariants: Vec<String>,
 }
 
-/// Reviewed summary of Cloak's design-time Everystate TLA+ and OpenShell Z3 specs.
+/// Explicit honesty legend separating modeled, checked, and implemented claims.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormalStatusLegend {
+    #[serde(default)]
+    pub modeled: String,
+    #[serde(default)]
+    pub checked: String,
+    #[serde(default)]
+    pub implemented: String,
+}
+
+/// Reviewed summary of Cloak's design-time Everystate TLA+, OpenShell Z3, and Lean 4 specs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormalVerificationCatalog {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub source_manifest: String,
+    #[serde(default)]
+    pub checker: String,
     pub tla_model_count: usize,
     pub tla_config_count: usize,
     pub z3_evaluated_count: usize,
     pub z3_unsupported_count: usize,
+    #[serde(default)]
+    pub lean4_theorem_count: usize,
+    #[serde(default)]
+    pub lean4_toolchain: String,
+    #[serde(default)]
+    pub trace_conformance_check_count: usize,
     pub z3_summary_note: String,
     pub scope_disclaimer: String,
+    #[serde(default)]
+    pub status_legend: FormalStatusLegend,
     pub state_machines: Vec<FormalSpecItem>,
     pub containment_policies: Vec<FormalSpecItem>,
+    #[serde(default)]
+    pub lean4_models: Vec<FormalSpecItem>,
 }
 
 const FORMAL_CATALOG_JSON: &str = include_str!("../../../../reference/formal-catalog.json");
@@ -652,8 +694,25 @@ mod tests {
         let deep = "[".repeat(10_000) + &"]".repeat(10_000);
         assert_eq!(verify_receipt_bundle_bytes(text.replace("\"usage\" : {", &format!("\"usage\" : {deep}, \"x\" : {{")).as_bytes()), ReceiptBundleCheck::Unreadable);
         let c = formal_verification_catalog();
-        assert_eq!((c.tla_model_count, c.state_machines.len(), c.tla_config_count, c.z3_evaluated_count, c.z3_unsupported_count, c.containment_policies.len()), (19, 19, 89, 6, 0, 2));
-        for expected in ["GuestFilesystemIsolation", "ShieldedWalletHardwareCustody", "PrivacyPoolsV2Lifecycle", "RegentsAccountLink", "PqFramesAccountLifecycle", "ShieldedWalletLeanPcs"] {
+        assert_eq!(
+            (
+                c.tla_model_count,
+                c.state_machines.len(),
+                c.tla_config_count,
+                c.z3_evaluated_count,
+                c.z3_unsupported_count,
+                c.containment_policies.len(),
+                c.lean4_theorem_count,
+                c.lean4_models.len(),
+            ),
+            (47, 47, 219, 6, 0, 2, 13, 2)
+        );
+        assert_eq!(
+            c.state_machines.iter().map(|s| s.config_count).sum::<usize>(),
+            c.tla_config_count
+        );
+        assert!(!c.status_legend.modeled.is_empty() && !c.status_legend.checked.is_empty() && !c.status_legend.implemented.is_empty());
+        for expected in ["GuestFilesystemIsolation", "ShieldedWalletHardwareCustody", "PrivacyPoolsV2Lifecycle", "RegentsAccountLink", "PqFramesAccountLifecycle", "ShieldedWalletLeanPcs", "AgentHomeAuthority", "PoidhReadAndIsolation"] {
             assert!(c.state_machines.iter().any(|i| i.id == expected));
         }
         let dto = |connected, suspended, allowed, notice: Option<&str>| crate::RegentsAccountStatusDto { connected, suspended_by_profile: suspended, allowed_in_current_profile: allowed, profile_notice: notice.map(str::to_string), device_id: connected.then(|| "dev_1".into()), account: None, session_expires_at_unix: connected.then_some(1_800_000_000) };

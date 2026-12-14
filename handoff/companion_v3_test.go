@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,101 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAllSharedJcsVectorsMatchGoJcsImplementation(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "reference", "fixtures", "jcs-policy-vectors.v1.json"))
+	if err != nil {
+		t.Fatalf("read shared jcs vectors: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			Name                    string          `json:"name"`
+			Payload                 json.RawMessage `json:"payload"`
+			CanonicalJSON           string          `json:"canonicalJson"`
+			SHA256                  string          `json:"sha256"`
+			DecisionSigningPayloads map[string]struct {
+				Payload string `json:"payload"`
+				SHA256  string `json:"sha256"`
+			} `json:"decisionSigningPayloads"`
+		} `json:"vectors"`
+		InvalidPayloads []struct {
+			Name          string `json:"name"`
+			RawJSON       string `json:"rawJson"`
+			ExpectedError string `json:"expectedError"`
+		} `json:"invalidPayloads"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal vectors: %v", err)
+	}
+	if len(doc.Vectors) < 9 {
+		t.Fatalf("expected >= 9 shared JCS vectors, got %d", len(doc.Vectors))
+	}
+	hashes := make(map[string]string, len(doc.Vectors))
+	for _, v := range doc.Vectors {
+		canon, err := canonicalJCSBytes(v.Payload)
+		if err != nil {
+			t.Fatalf("canonicalJCSBytes(%s): %v", v.Name, err)
+		}
+		if string(canon) != v.CanonicalJSON {
+			t.Fatalf("canonical mismatch on %s:\ngot:  %s\nwant: %s", v.Name, string(canon), v.CanonicalJSON)
+		}
+		sum := sha256.Sum256(canon)
+		gotHash := "sha256:" + hex.EncodeToString(sum[:])
+		if gotHash != v.SHA256 {
+			t.Fatalf("sha256 mismatch on %s: got %s want %s", v.Name, gotHash, v.SHA256)
+		}
+		hashes[v.Name] = gotHash
+
+		if len(v.DecisionSigningPayloads) > 0 {
+			var b approvalBindingV3
+			if err := json.Unmarshal(v.Payload, &b); err != nil {
+				t.Fatalf("unmarshal approvalBindingV3(%s): %v", v.Name, err)
+			}
+			bCanon, err := canonicalApprovalBindingV3Bytes(b)
+			if err != nil {
+				t.Fatalf("canonicalApprovalBindingV3Bytes(%s): %v", v.Name, err)
+			}
+			if string(bCanon) != v.CanonicalJSON {
+				t.Fatalf("struct canonical mismatch on %s:\ngot:  %s\nwant: %s", v.Name, string(bCanon), v.CanonicalJSON)
+			}
+			for decision, want := range v.DecisionSigningPayloads {
+				gotPayload := "v3|" + decision + "|" + string(bCanon)
+				if gotPayload != want.Payload {
+					t.Fatalf("signing payload mismatch on %s/%s", v.Name, decision)
+				}
+				pSum := sha256.Sum256([]byte(gotPayload))
+				gotPHash := "sha256:" + hex.EncodeToString(pSum[:])
+				if gotPHash != want.SHA256 {
+					t.Fatalf("signing sha256 mismatch on %s/%s: got %s want %s", v.Name, decision, gotPHash, want.SHA256)
+				}
+			}
+		}
+	}
+	if hashes["absent_vs_null_absent"] == hashes["absent_vs_null_explicit_null"] {
+		t.Fatal("absent and explicit null vectors must produce distinct digests")
+	}
+	if len(doc.InvalidPayloads) < 4 {
+		t.Fatalf("expected >= 4 invalidPayloads, got %d", len(doc.InvalidPayloads))
+	}
+	for _, bad := range doc.InvalidPayloads {
+		_, err := canonicalJCSBytes([]byte(bad.RawJSON))
+		if err == nil {
+			t.Fatalf("expected error %s on invalid payload %s, got nil", bad.ExpectedError, bad.Name)
+		}
+		switch bad.ExpectedError {
+		case "duplicateKey":
+			if !errors.Is(err, errJcsDuplicateKey) {
+				t.Fatalf("invalid payload %s: expected errJcsDuplicateKey, got %v", bad.Name, err)
+			}
+		case "unsupportedNumber":
+			if !errors.Is(err, errJcsUnsupportedNumber) {
+				t.Fatalf("invalid payload %s: expected errJcsUnsupportedNumber, got %v", bad.Name, err)
+			}
+		default:
+			t.Fatalf("unexpected expectedError %q on %s", bad.ExpectedError, bad.Name)
+		}
+	}
+}
 
 func TestApprovalBindingV3MatchesSharedJcsVectors(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "reference", "fixtures", "jcs-policy-vectors.v1.json"))

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Bell, CheckCircle2, Cpu, FileCheck2, FileDown, FileSearch, FunctionSquare, LoaderCircle, ShieldCheck, Signature } from "lucide-react";
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatDateTime, shortMiddle } from "../lib/format";
+import { allFormalSpecs, evidenceStatusLabel, formatFormalCatalogHeadline } from "../lib/formalCatalog";
 import { useGuardedAsync, useKeyedAsync, useTauriEvent } from "../lib/hooks";
 import { SECURITY_PROFILE_META, formatRelativeTime, phalaReceiptBadge, type CloudReceipt, type ExpiryCareDto, type ExpiryScheduleStatus, type ExpiryTrust, type ProofFreshness, type RegentsAccountStatusDto, type SignatureStatus, type TrustProofsSnapshotDto, type VerifyReceiptBundleResultDto } from "../types/cloak";
 import { Modal, StatusPill } from "./Controls";
@@ -17,29 +18,6 @@ const EXP_PILL: Record<ExpiryScheduleStatus, [string, Tone]> = { scheduled: ["Al
 const REMINDER_LABEL: Record<ExpiryCareDto["reminders"][number]["tag"], string> = { "10d": "10 days before", "7d": "7 days before", "5d": "5 days before", "2d": "2 days before", "1d": "24 hours before" };
 const RECEIPT_SIG: Record<string, [string, Tone]> = { provider_tee: ["Model signed", "green"], gateway: ["Gateway signed", "green"], unverified: ["Unsigned", "amber"] };
 const VERIFY_FALLBACK: Record<string, [Tone, string]> = { altered: ["red", "changed after it was saved."], unsupported: ["amber", "comes from a newer version of Cloak."], tooLarge: ["red", "is too large to be a Cloak receipt."] };
-
-const FORMAL_CHECKS: Array<[string, string, "Mac app" | "Both apps" | "Shared core" | "Shared engine", string]> = [
-  ["Chat mode", "ModeIsolation.tla", "Mac app", "A chat keeps the mode it started in, and files shared with a local chat never go to the cloud."],
-  ["Masking & Incognito", "CloakDoorFailClosed.tla", "Both apps", "Secrets are never sent or paid for, a failed rewrite never sends the original, a failed PII check stops the message, and masked names never go back into tool requests."],
-  ["Expiry guard", "ZkApiExpiryGuard.tla", "Both apps", "Cloak never starts an automatic withdrawal during a reply or without enough gas to finish it, and nothing stays held once it is withdrawn."],
-  ["Boundless channel", "TempoChannel.tla", "Both apps", "Boundless payments stay within the deposit, settle once, wait out the 15-minute grace period, and stop when the channel closes."],
-  ["Session history", "SessionHistoryIsolation.tla", "Both apps", "Raw secrets never reach the Sealed VM's saved chat history, its tools can't read that history, and alternate encodings don't slip past masking."],
-  ["Guest filesystem", "GuestFilesystemIsolation.tla", "Both apps", "Writable /workspace and /tmp stay isolated from read-only /opt/cloak/wrapper and /var/lib/cloak-pay, including canonicalized symlink escape attempts."],
-  ["Spend ledger", "SpendLedger.tla", "Both apps", "Daily caps are never exceeded, corrupt ledgers block spend fail-closed, idempotency replays never double-charge, and every reservation terminates."],
-  ["Arc bridge journal", "ArcBridgeJournal.tla", "Both apps", "Pending CCTP burns are never double-claimed or dropped on corrupt or full journals, mints wait for a ready attestation, and persisted burns eventually settle."],
-  ["Security profile gate", "SecurityProfileGate.tla", "Both apps", "Local-only never starts cloud services, non-Private Cloud profiles stop direct senders, and switching to local-only shuts cloud paths down."],
-  ["Shielded wallet", "ShieldedWallet.tla", "Shared engine", "No double-broadcast per quote, no broadcast after fee drift or without full simulation, and view-only, offline, or damaged states stay blocked."],
-  ["Keychain safety", "KeychainKeySafety.tla", "Mac app", "Existing keys are never overwritten, new keys are never minted over sealed data, and isolated dev builds never touch legacy Keychain items."],
-  ["Shielded broadcast", "ShieldedWalletBroadcast.tla", "Shared engine", "Broadcaster retries never double-pay, fee caps hold, Tor policy blocks clearnet leaks, and unverified prover artifacts are rejected."],
-  ["Shielded swaps & AI fund", "ShieldedWalletPhase3SwapAndAIFund.tla", "Shared engine", "No replay or tampered quote execution, no ephemeral address reuse or EOA linkage, stale oracle or excess slippage blocks, and no clearnet leak under Anon policy."],
-  ["Surplus payments", "SurplusPaymentAndPrivacy.tla", "Shared core", "Surplus stays inside Private Cloud, never silently downgrades ZDR, never double-signs while uncertain, caps per-turn spend, and enforces Permit2 allowances."],
-  ["Hardware custody", "ShieldedWalletHardwareCustody.tla", "Shared engine", "USB HID only (blocks Bluetooth/wireless), enforces safe Ledger/Trezor firmware and app versions, requires verified EIP-191 ecrecover signatures, and requires custody disclosure plus OS key wrapping."],
-  ["Privacy Pools v2", "PrivacyPoolsV2Lifecycle.tla", "Shared engine", "Refuses mismatched verifiers, blocks spending ASP-pending notes, blocks expired quotes or stale ASP roots, forbids silent self-relay or ragequit fallback, and prevents double-spends after timeouts or crashes."],
-  ["Regents account link", "RegentsAccountLink.tla", "Shared core", "Zero Regents/Privy network calls outside All modes, single-use expiring QR/PKCE challenges, immediate offline local token wipe on disconnect, and strict custody isolation from Cloak Private Funds, zkAPI, and Library keys."],
-  ["PQ account signing (experimental)", "PqFramesAccountLifecycle.tla", "Shared engine", "Dev-only experimental post-quantum account signing (software LeanSPHINCS keys on Daisugi profile only; does not claim PQ pool privacy or hardware PQ signing): blocks unactivated chains/versions, requires full multi-frame intent approval, reconciles partial frame reverts honestly, prevents duplicate nonce submits, and enforces Tor-only broker RPC."],
-  ["LeanPCS & WHIR prototype (experimental)", "ShieldedWalletLeanPcs.tla", "Shared engine", "Dev-only experimental leanPCS PR #15 / WHIR & Daisugi devnet-0 prototype (synthetic non-ZK witnesses only; never consumes real wallet notes or claims PQ pool privacy): binds clear-signed review to tx hash, requires local verification of returned aggregates, enforces SpecFingerprint and non-ZK witness guards, fails closed across all 11 Tor request classes, and blocks stateful key reuse or spends during incomplete recovery."],
-  ["VM boundary (Z3)", "cloak-guest-boundary.yaml · cloak-guest-readonly-boundary.yaml", "Both apps", "All 6 OpenShell Z3 SMT checks pass with 0 undecided: 4 network/L4/root boundary checks plus 2 read-only filesystem write-denial checks (/opt/cloak/wrapper and /var/lib/cloak-pay)."],
-];
 
 const fmtAt = (iso: string) => formatDateTime(iso, { dateStyle: "medium", timeStyle: "short" });
 const ToneBadge = ({ tone, label, pillGreen = false, icon, title }: { tone: Tone; label: string; pillGreen?: boolean; icon?: ReactNode; title?: string }) =>
@@ -115,18 +93,43 @@ export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { p
         {rel.commands.length > 0 && <TechDetailsDisclosure title={`Commands (${plural(rel.commands.length, "check", "checks")})`}><p className="text-[12px] text-sec">An app can&apos;t vouch for itself. Run these in {isLinux ? "your terminal" : "PowerShell"} and compare the results with the release page.</p><div className="space-y-2">{rel.commands.map((cmd) => <TitledCodeBlock key={cmd.label} title={cmd.label} code={cmd.command} onAnnounce={onAnnounce} />)}</div></TechDetailsDisclosure>}
       </ProofSection>
       <ProofSection title="Safety Checks" Icon={FunctionSquare}>
-        <p className="text-[12px] text-sec">44 safety models (205 configurations) · 6 VM boundary checks passed</p>
+        <p className="text-[12px] text-sec">
+          {snapshot.formalCatalog ? formatFormalCatalogHeadline(snapshot.formalCatalog) : "Formal specification catalog unavailable in this snapshot."}
+        </p>
         <KvList rows={[{
           label: "Account",
           value: account?.connected ? (account.suspendedByProfile ? "Linked (paused outside Cloud allowed)" : "Linked (Cloud allowed only)") : "Not linked · Cloak needs no Regents account.",
           badge: account?.connected ? <ToneBadge tone={account.suspendedByProfile ? "amber" : "green"} label={account.suspendedByProfile ? "Paused" : "Linked"} /> : undefined,
           actions: account?.connected && <ActionBtn busy={act.isBusy("disconnect")} label="Disconnect" busyLabel="Disconnecting…" onClick={() => runSlot("disconnect", null, async () => { try { setAccount(await cloakIpc.disconnectRegentsAccount()); onAnnounce?.("Disconnected Regents account"); } catch { await loader.run(); } })} />,
         }]} />
-        <p className="text-[12px] leading-relaxed text-sec">Core safety rules are checked automatically before each release. Bounded checks verify stated privacy and spending boundaries within each model&apos;s limits; they do not prove compiled code bug-free or replace a security audit.</p>
-        <TechDetailsDisclosure>
-          <p className="text-[11.5px] leading-relaxed text-sec">Everystate TLA+ and OpenShell Z3 checks run in the repository&apos;s formal/ suite at build and review time, not inside this app at runtime.</p>
-          <ul className="space-y-2">{FORMAL_CHECKS.map(([t, spec, scope, covers]) => <li key={t} className="space-y-1 rounded-[7px] bg-subtle border border-hairline p-2.5"><div className="flex flex-wrap items-center gap-2 text-[12px]"><span className="font-semibold">{t}</span><span className="font-mono text-[10.5px] text-muted">{spec}</span><span className="text-[11px] text-muted">{scope}</span></div><p className="text-[11.5px] leading-relaxed text-sec">{covers}</p></li>)}</ul>
-        </TechDetailsDisclosure>
+        <p className="text-[12px] leading-relaxed text-sec">
+          {snapshot.formalCatalog?.scopeDisclaimer ?? "Core safety models are checked in the repository formal/ suite at build/review time, not inside this app at runtime. Modeled != checked != implemented; bounded checks do not prove shipped binaries bug-free or replace an independent audit."}
+        </p>
+        {snapshot.formalCatalog && (
+          <TechDetailsDisclosure title={`Formal specs (${allFormalSpecs(snapshot.formalCatalog).length} repo-checked entries)`}>
+            <p className="text-[11.5px] leading-relaxed text-sec">{snapshot.formalCatalog.z3SummaryNote}</p>
+            {snapshot.formalCatalog.statusLegend && (
+              <div className="space-y-1 rounded-[7px] bg-subtle border border-hairline p-2.5 text-[11px] leading-relaxed text-sec">
+                <p><span className="font-semibold text-primary">Modeled:</span> {snapshot.formalCatalog.statusLegend.modeled}</p>
+                <p><span className="font-semibold text-primary">Checked:</span> {snapshot.formalCatalog.statusLegend.checked}</p>
+                <p><span className="font-semibold text-primary">Implemented:</span> {snapshot.formalCatalog.statusLegend.implemented}</p>
+              </div>
+            )}
+            <ul className="space-y-2">
+              {allFormalSpecs(snapshot.formalCatalog).map((spec) => (
+                <li key={spec.id} className="space-y-1 rounded-[7px] bg-subtle border border-hairline p-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <span className="font-semibold">{spec.title || spec.id}</span>
+                    <span className="font-mono text-[10.5px] text-muted">{spec.name}</span>
+                    <span className="text-[11px] text-muted">{spec.scope}{spec.configCount ? ` · ${spec.configCount} checks` : ""}</span>
+                  </div>
+                  <p className="text-[11px] text-muted">{evidenceStatusLabel(spec)} · Mapped code: <span className="font-mono">{spec.mappedCode}</span></p>
+                  <p className="text-[11.5px] leading-relaxed text-sec">{spec.summary || spec.invariants.join(" · ")}</p>
+                </li>
+              ))}
+            </ul>
+          </TechDetailsDisclosure>
+        )}
       </ProofSection>
       <ProofSection title="Expiry" Icon={Bell} actions={<ActionBtn busy={act.isBusy("expiry")} label="Test Alert" busyLabel="Testing…" onClick={() => runSlot("expiry", "exp", async () => { const res = await cloakIpc.sendExpiryTestAlert(); setNotes((p) => ({ ...p, exp: { tone: res.ok ? "green" : "amber", text: res.message } })); if (res.ok) await loader.run(); })} />}>
         <div className="flex flex-wrap items-center gap-2"><ToneBadge tone={expTone} label={expPill} /><span className="min-w-0 text-[12px] text-sec [overflow-wrap:anywhere]">{expText}</span></div>

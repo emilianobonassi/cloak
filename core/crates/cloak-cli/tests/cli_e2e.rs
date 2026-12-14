@@ -130,7 +130,24 @@ fn binary_trust_status_and_verify_mac_0613_receipt_bundle_end_to_end() {
     assert_eq!((st["executableSha256"].as_str().unwrap().len(), &st["regentsAccountConnected"]), (64, &serde_json::json!(false)));
     assert!(st["regentsAccountSummary"].as_str().unwrap().contains("needs no Regents account"));
     let fv = &st["formalVerification"];
-    assert_eq!((&fv["tlaModelCount"], &fv["tlaConfigCount"], &fv["z3EvaluatedCount"], &fv["z3UnsupportedCount"]), (&serde_json::json!(19), &serde_json::json!(89), &serde_json::json!(6), &serde_json::json!(0)));
+    let expected_catalog = cloak_core::formal_verification_catalog();
+    assert_eq!(
+        (
+            &fv["tlaModelCount"],
+            &fv["tlaConfigCount"],
+            &fv["z3EvaluatedCount"],
+            &fv["z3UnsupportedCount"],
+            &fv["lean4TheoremCount"],
+        ),
+        (
+            &serde_json::json!(expected_catalog.tla_model_count),
+            &serde_json::json!(expected_catalog.tla_config_count),
+            &serde_json::json!(expected_catalog.z3_evaluated_count),
+            &serde_json::json!(expected_catalog.z3_unsupported_count),
+            &serde_json::json!(expected_catalog.lean4_theorem_count),
+        )
+    );
+    assert_eq!((expected_catalog.tla_model_count, expected_catalog.tla_config_count, expected_catalog.z3_evaluated_count, expected_catalog.lean4_theorem_count), (47, 219, 6, 13));
 
     let entry = cloak_core::TrustReceiptEntry {
         degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),

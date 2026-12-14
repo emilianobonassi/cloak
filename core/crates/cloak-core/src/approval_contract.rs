@@ -248,9 +248,11 @@ mod tests {
 
     #[test]
     fn shared_cross_language_jcs_vectors_match_rust_jcs_exactly() {
+        use sha2::{Digest, Sha256};
+
         let doc: Value = serde_json::from_str(SHARED_JCS_VECTORS).expect("valid vectors json");
         let vectors = doc["vectors"].as_array().expect("vectors array");
-        assert!(vectors.len() >= 6);
+        assert!(vectors.len() >= 9, "expected >= 9 cross-language JCS vectors");
         for v in vectors {
             let name = v["name"].as_str().unwrap();
             let expected_canon = v["canonicalJson"].as_str().unwrap();
@@ -259,6 +261,19 @@ mod tests {
             let actual_hash = sha256_prefixed_jcs(&v["payload"]).unwrap();
             assert_eq!(actual_canon, expected_canon, "canonical mismatch on {name}");
             assert_eq!(actual_hash, expected_hash, "sha256 mismatch on {name}");
+            if let Some(signing_map) = v.get("decisionSigningPayloads").and_then(Value::as_object) {
+                let binding: ApprovalBindingV3 =
+                    serde_json::from_value(v["payload"].clone()).unwrap();
+                let binding_canon = String::from_utf8(binding.canonical_jcs_bytes().unwrap()).unwrap();
+                assert_eq!(binding_canon, expected_canon, "ApprovalBindingV3 canonical mismatch on {name}");
+                assert_eq!(binding.canonical_sha256().unwrap(), expected_hash);
+                for (decision, expected_sig) in signing_map {
+                    let payload = format!("v3|{decision}|{binding_canon}");
+                    assert_eq!(payload, expected_sig["payload"].as_str().unwrap(), "signing payload mismatch on {name}/{decision}");
+                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(payload.as_bytes())));
+                    assert_eq!(digest, expected_sig["sha256"].as_str().unwrap(), "signing sha256 mismatch on {name}/{decision}");
+                }
+            }
         }
         // Verify default PolicyDimensions matches the vector directly.
         let default_vec = vectors
@@ -269,17 +284,23 @@ mod tests {
             PolicyDimensions::default().canonical_hash().unwrap(),
             default_vec["sha256"].as_str().unwrap()
         );
-        // Verify ApprovalBindingV3 struct round-trip matches the shared vector directly.
-        let binding_vec = vectors
-            .iter()
-            .find(|v| v["name"].as_str() == Some("approval_binding_v3_claim_and_fund"))
-            .unwrap();
-        let binding: ApprovalBindingV3 =
-            serde_json::from_value(binding_vec["payload"].clone()).unwrap();
-        assert_eq!(
-            binding.canonical_sha256().unwrap(),
-            binding_vec["sha256"].as_str().unwrap()
-        );
+        // Verify Unicode UTF-16BE key-ordering vector is present.
+        assert!(vectors.iter().any(|v| v["name"].as_str() == Some("unicode_utf16be_key_ordering")));
+        // Verify all negative invalidPayloads fail closed in Rust strict parser + JCS serializer.
+        let invalids = doc["invalidPayloads"].as_array().expect("invalidPayloads array");
+        assert!(invalids.len() >= 4);
+        for bad in invalids {
+            let name = bad["name"].as_str().unwrap();
+            let raw = bad["rawJson"].as_str().unwrap().as_bytes();
+            let expected_err = bad["expectedError"].as_str().unwrap();
+            let res = crate::jcs::parse_strict_json_no_dups(raw)
+                .and_then(|val| crate::jcs::canonical_jcs_bytes(&val));
+            match expected_err {
+                "duplicateKey" => assert!(matches!(res, Err(crate::jcs::JcsError::DuplicateKey(_))), "expected DuplicateKey on {name}"),
+                "unsupportedNumber" => assert!(matches!(res, Err(crate::jcs::JcsError::UnsupportedNumber)), "expected UnsupportedNumber on {name}"),
+                other => panic!("unexpected expectedError {other} on {name}"),
+            }
+        }
     }
 
     #[test]

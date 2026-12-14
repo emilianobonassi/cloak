@@ -265,33 +265,52 @@ struct TrustProofsSheet: View {
     // MARK: - 3. Formal Proofs & Live Safeguards
 
     private var formalSection: some View {
-        let modelCount = FormalVerificationCatalog.stateMachines.count
+        let modelCount = FormalVerificationCatalog.tlaModelCount
         let tlaChecks = FormalVerificationCatalog.tlaConfigCount
         let z3Checks = FormalVerificationCatalog.z3EvaluatedCount
         let z3Unsupported = FormalVerificationCatalog.z3UnsupportedCount
-        let specs = FormalVerificationCatalog.stateMachines + FormalVerificationCatalog.containmentPolicies
+        let leanTheorems = FormalVerificationCatalog.lean4TheoremCount
+        let specs = FormalVerificationCatalog.stateMachines + FormalVerificationCatalog.containmentPolicies + FormalVerificationCatalog.lean4Models
+        let headline: String = if !FormalVerificationCatalog.isAvailable {
+            "Formal specification catalog unavailable in this build."
+        } else {
+            "\(modelCount.formatted()) TLA+ \(modelCount == 1 ? "model" : "models") (\(tlaChecks.formatted()) \(tlaChecks == 1 ? "check" : "checks")) · \(z3Checks.formatted()) Z3 \(z3Checks == 1 ? "check" : "checks")"
+                + (z3Unsupported == 0 ? "" : " · \(z3Unsupported.formatted()) unsupported")
+                + (leanTheorems > 0 ? " · \(leanTheorems.formatted()) Lean 4 \(leanTheorems == 1 ? "theorem" : "theorems")" : "")
+        }
         return Section {
             HStack(alignment: .top, spacing: 8) {
-                Text("\(modelCount.formatted()) TLA+ \(modelCount == 1 ? "model" : "models") (\(tlaChecks.formatted()) \(tlaChecks == 1 ? "check" : "checks")) · \(z3Checks.formatted()) Z3 \(z3Checks == 1 ? "check" : "checks")"
-                     + (z3Unsupported == 0 ? "" : " · \(z3Unsupported.formatted()) fs unsupported"))
+                Text(headline)
                     .font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 InfoButton("Formal Proofs", note: "\(FormalVerificationCatalog.z3SummaryNote) \(FormalVerificationCatalog.scopeDisclaimer)")
             }
-            Text("Design specs checked in formal/ before release, not run inside this app at runtime. They do not replace an independent audit.")
+            Text(FormalVerificationCatalog.scopeDisclaimer)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             KeyValueRow("Active Safeguards", value: "\(settings.firewallLevel.title) firewall · Private Data Mask \(settings.doorBlockSecrets || settings.doorMaskEntities ? "on" : "off") · Smart Masking \(settings.doorNeuralPII ? "on" : "off")", labelWidth: 112)
             KeyValueRow("Regents Account", value: regentsAccountTrustValue, labelWidth: 112)
             if let guestCheck = supervisor.status.check {
                 KeyValueRow("Linux VM Check", value: "\(guestCheck.passed ? "Verified" : "Failed") · \(guestCheck.at.formatted(.relative(presentation: .named)))", labelWidth: 112)
             }
-            DisclosureGroup("Spec Details (Repo-Checked)", isExpanded: $showFormalSpecs) {
+            DisclosureGroup("Spec Details (\(specs.count.formatted()) Repo-Checked)", isExpanded: $showFormalSpecs) {
                 if specs.isEmpty {
                     Text("No formal specifications available in this build.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
+                    if let legend = FormalVerificationCatalog.statusLegend {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Modeled: \(legend.modeled)").font(.caption2).foregroundStyle(.secondary)
+                            Text("Checked: \(legend.checked)").font(.caption2).foregroundStyle(.secondary)
+                            Text("Implemented: \(legend.implemented)").font(.caption2).foregroundStyle(.secondary)
+                        }.padding(.vertical, 2)
+                    }
                     ForEach(specs) { spec in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(spec.name) · \(spec.engine)").font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                            let scopeText = spec.scope.map { " · \($0)" } ?? ""
+                            let cfgText = spec.configCount.map { " · \($0) checks" } ?? ""
+                            Text("\(spec.name) · \(spec.engine)\(scopeText)\(cfgText)").font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                             Text(spec.mappedCode).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if let summary = spec.summary, !summary.isEmpty {
+                                Text(summary).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                             Text(spec.invariants.joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(Color.accentColor).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
                     }

@@ -1406,10 +1406,10 @@ fn run_trust_status(config: Option<PathBuf>, json: bool) -> ExitCode {
         "regentsAccountSummary": acct_summary, "formalVerification": catalog,
     });
     emit_json_or(json, &doc, |_| {
-        println!("Cloak CLI:      {}\nPlatform:       {platform:?}\nExecutable:     {}\nBinary SHA-256: {}\nProfile:        {}\nFirewall:       {firewall}\nWorker Sandbox: {sandbox}\nAccount:        {acct_summary}\nTor:            {}\nFormal Proofs:  {} TLA+ models ({} configs) · {} OpenShell Z3 checks ({} unsupported)\nScope Note:     {}",
+        println!("Cloak CLI:      {}\nPlatform:       {platform:?}\nExecutable:     {}\nBinary SHA-256: {}\nProfile:        {}\nFirewall:       {firewall}\nWorker Sandbox: {sandbox}\nAccount:        {acct_summary}\nTor:            {}\nFormal Proofs:  {} TLA+ models ({} configs) · {} OpenShell Z3 checks ({} unsupported) · {} Lean 4 theorems\nScope Note:     {}",
             env!("CARGO_PKG_VERSION"), exe_path.as_deref().unwrap_or("unknown"), exe_sha.as_deref().unwrap_or("unavailable"),
             profile.title(), if tor_found { "binary installed (not running)" } else { "not installed" },
-            catalog.tla_model_count, catalog.tla_config_count, catalog.z3_evaluated_count, catalog.z3_unsupported_count, catalog.scope_disclaimer);
+            catalog.tla_model_count, catalog.tla_config_count, catalog.z3_evaluated_count, catalog.z3_unsupported_count, catalog.lean4_theorem_count, catalog.scope_disclaimer);
     })
 }
 
