@@ -196,7 +196,7 @@ run_layer_app() {
   bin_dir="$(CLOAK_FFI_PROFILE=release swift build --package-path "$ROOT/app" -c release --show-bin-path)"
   run_step "app" "package-isolated-dev-app" package_isolated_dev_app "$bin_dir" "$app_bundle" || return
   run_step "app" "isolated-ipc-and-zero-keychain" verify_isolated_live_ipc "$app_bundle" || true
-  if [[ -f "$ROOT/app/Sources/RegentsCloak/PerfBench.swift" ]]; then run_step "app" "isolated-ui-action-matrix" verify_isolated_ui_perfbench "$app_bundle" || true
+  if [[ -f "$ROOT/app/Sources/RegentsCloak/Dev/PerfBench.swift" || -f "$ROOT/app/Sources/RegentsCloak/PerfBench.swift" ]]; then run_step "app" "isolated-ui-action-matrix" verify_isolated_ui_perfbench "$app_bundle" || true
   else record_step "app" "isolated-ui-action-matrix" "SKIP" 0 "PerfBench.swift not present on this branch"; fi
 }
 

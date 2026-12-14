@@ -8,7 +8,7 @@
     "node": ">=22.15.0"
   },
   "scripts": {
-    "test": "node --test test/worker.test.mjs"
+    "test": "node --test tests/worker.test.mjs"
   },
   "dependencies": {
     "@orbiodotso/incognito": "0.1.0-alpha.9"

@@ -32,7 +32,7 @@ Every command below uses an independent subshell so commands can be run in any o
 ./formal/check.sh --require-prover --require-lean
 
 # 3. Verify SDK-generated 1x2 native ETH reference fixtures deterministically
-(cd wallet/privacy-pools-worker && node --test test/transact_protocol.test.mjs)
+(cd wallet/privacy-pools-worker && node --test tests/transact_protocol.test.mjs)
 node scripts/generate_ppv2_compat_vectors.mjs --verify
 
 # 4. Run lean-interop orthogonal evidence tests, Rust-to-worker vector checks, and local-emulator recovery test
