@@ -185,8 +185,12 @@ func writeJcsNumber(buf *bytes.Buffer, num json.Number) error {
 		buf.WriteByte('0')
 		return nil
 	}
-	if math.Trunc(f) == f && (f > float64(maxJcsSafeInteger) || f < float64(-maxJcsSafeInteger)) {
-		return fmt.Errorf("%w: %s", errJcsUnsupportedNumber, s)
+	if math.Trunc(f) == f {
+		if f > float64(maxJcsSafeInteger) || f < float64(-maxJcsSafeInteger) {
+			return fmt.Errorf("%w: %s", errJcsUnsupportedNumber, s)
+		}
+		buf.WriteString(strconv.FormatInt(int64(f), 10))
+		return nil
 	}
 	buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
 	return nil
