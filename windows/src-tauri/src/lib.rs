@@ -63,7 +63,7 @@ macro_rules! rt_cmds {
 mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
-mod offline_data; mod orbio; mod parity_070; mod phone_companion; mod pins; mod platform_io;
+mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
@@ -714,6 +714,11 @@ impl CloakRuntime {
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
             chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
+            pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cfg.pearl_store_prompts {
+                cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
+                cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
+                cloak_core::StorePromptsPosture::DeclaredOn => "declaredOn".into(),
+            }, pearl_tor: cfg.pearl_tor,
             config_load_error: cfg.config_load_error,
             quarantined_config_path: cfg.quarantined_config_path.map(|p| p.to_string_lossy().into_owned()),
             secret_backing: self.credentials.lock().ok().map(|g| g.secret_backing_status().into()),
@@ -1578,7 +1583,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             surplus_require_zdr, surplus_trusted_only, surplus_route_objective, surplus_min_discount_pct,
             surplus_max_turn_micro_usd, surplus_prefer_permit2_upto, prime_tor, prime_show_gateway_models,
             openrouter_require_zdr, openrouter_allowed_hosts, openrouter_attribution,
-            engy_require_zdr, engy_allowed_regions, engy_request_toploc, chutes_e2ee_enabled, offline_session_enforced, orbio_tor
+            engy_require_zdr, engy_allowed_regions, engy_request_toploc, chutes_e2ee_enabled, offline_session_enforced, orbio_tor, pearl_tor
         );
         if let Some(m) = patch.door_model { cfg.door_model = m.trim().into(); }
         if let Some(at) = now_terms { cfg.wallet_terms_version = cloak_core::CURRENT_WALLET_TERMS_VERSION; cfg.wallet_terms_accepted_at = Some(at); }
@@ -4587,7 +4592,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

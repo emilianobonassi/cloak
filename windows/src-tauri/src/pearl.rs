@@ -1,0 +1,334 @@
+//! Tauri v2 IPC bridge for Pearl Inference Platform (`Work → Pearl` & `Cloud → Pearl`)
+//! on Windows and Linux. Delegates all policy, residency SSRF, catalog, schema, tool-gate,
+//! spend-cap, and redacted-receipt logic to `cloak_core::pearl` and `cloak_door`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
+use cloak_core::{
+    AgentAutoWirer, DoorRoute, PEARL_DASHBOARD_URL, PearlConnectionProfile, PearlResidency,
+    PearlUsageReceipt, canonicalize_and_gate_tool_call, enforce_pearl_profile,
+    key_fingerprint_prefix, load_pearl_state, parse_models_response, save_pearl_state,
+    validate_custom_base_url, validate_json_against_schema,
+};
+use cloak_door::CloudRouteSettings;
+use serde_json::{Value, json};
+use tauri::{AppHandle, State};
+
+use crate::{AppError, CloakRuntime, lock_state};
+
+const PEARL_CODING_AGENTS: &[(&str, &str)] = &[
+    ("opencode", "OpenCode"),
+    ("aider", "Aider"),
+    ("continue", "Continue"),
+    ("cline", "Cline"),
+];
+
+fn wired_pearl_agents(rt: &CloakRuntime) -> Vec<String> {
+    let base = format!("http://127.0.0.1:{}", rt.door_port());
+    let openai = format!("{base}/v1");
+    PEARL_CODING_AGENTS
+        .iter()
+        .filter(|(id, _)| AgentAutoWirer::is_wired(id, &base, &openai, &rt.home_dir))
+        .map(|(id, _)| (*id).to_string())
+        .collect()
+}
+
+fn https_host_of(raw: &str) -> String {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority
+        .split(':')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn spent_today_micro_usd(receipts: &[PearlUsageReceipt]) -> u64 {
+    let today = Utc::now().date_naive();
+    receipts
+        .iter()
+        .filter(|r| r.timestamp.date_naive() == today)
+        .filter_map(|r| r.estimated_micro_usd)
+        .fold(0u64, u64::saturating_add)
+}
+
+fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
+    let cfg = rt.door_state.config();
+    let state = load_pearl_state(&rt.data_dir);
+    let has_api_key = lock_state(&rt.credentials)?
+        .provider_api_key("pearl")
+        .is_some();
+    let allowed =
+        !cfg.offline_session_enforced && enforce_pearl_profile(cfg.security_profile()).is_ok();
+    let tor_running = rt.tor_manager.socks_addr().is_some();
+    let spent_today = spent_today_micro_usd(&state.recent_receipts);
+    Ok(json!({
+        "state": state,
+        "hasApiKey": has_api_key,
+        "allowedBySecurityProfile": allowed,
+        "securityProfile": cfg.security_profile().as_str(),
+        "offlineSessionEnforced": cfg.offline_session_enforced,
+        "torRunning": tor_running,
+        "doorAddress": format!("http://127.0.0.1:{}/v1", rt.door_port()),
+        "dashboardUrl": PEARL_DASHBOARD_URL,
+        "spentTodayMicroUsd": spent_today,
+        "wiredAgents": wired_pearl_agents(rt),
+    }))
+}
+
+#[tauri::command]
+pub async fn pearl_action(
+    action: String,
+    params: Option<Value>,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    let rt = Arc::clone(&runtime);
+    let p = params.unwrap_or_else(|| json!({}));
+    match action.as_str() {
+        "load_state" => pearl_snapshot_json(&rt),
+        "save_profile" => {
+            let mut profile: PearlConnectionProfile =
+                serde_json::from_value(p.get("profile").cloned().unwrap_or_else(|| json!({})))
+                    .map_err(|e| AppError::InvalidInput(format!("Invalid Pearl profile: {e}")))?;
+            if profile.residency == PearlResidency::EnterpriseCustom {
+                let raw = profile.custom_base_url.as_deref().unwrap_or("");
+                let normalized = validate_custom_base_url(raw)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                profile.custom_base_url = Some(normalized);
+            }
+            profile.max_concurrency = profile.effective_concurrency();
+            let mut state = load_pearl_state(&rt.data_dir);
+            if state.profile.residency != profile.residency
+                || state.profile.custom_base_url != profile.custom_base_url
+            {
+                state.cached_catalog = None;
+            }
+            state.profile = profile.clone();
+            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
+
+            let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
+                cfg.pearl_residency = profile.residency;
+                cfg.pearl_custom_base_url = profile.custom_base_url.clone();
+                cfg.pearl_store_prompts = profile.store_prompts;
+                cfg.pearl_tor = profile.via_tor;
+                if let Some(ref mid) = profile.selected_model_id
+                    && !mid.trim().is_empty()
+                {
+                    cfg.chat_models
+                        .insert(DoorRoute::Pearl, mid.trim().to_string());
+                }
+            })?;
+            rt.door_state
+                .invalidate_models_cache(Some(DoorRoute::Pearl));
+            pearl_snapshot_json(&rt)
+        }
+        "refresh_models" => {
+            let cfg = rt.door_state.config();
+            if cfg.offline_session_enforced {
+                return Err(AppError::SecurityProfileBlocked(
+                    "Strict Offline Session is active — Pearl cloud requests are paused.".into(),
+                ));
+            }
+            enforce_pearl_profile(cfg.security_profile())
+                .map_err(|e| AppError::SecurityProfileBlocked(e.to_string()))?;
+            let mut state = load_pearl_state(&rt.data_dir);
+            let resolved_url = state
+                .profile
+                .resolved_base_url()
+                .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            let api_key = lock_state(&rt.credentials)?
+                .provider_api_key("pearl")
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AppError::InvalidInput("Save a Pearl API key before refreshing models.".into())
+                })?;
+            let via_tor = crate::platform_io::resolve_via_tor(
+                state.profile.via_tor || cfg.pearl_tor,
+                &p,
+                "Pearl Tor routing is enabled; refusing to downgrade to Direct HTTPS.",
+            )?;
+            if via_tor && rt.tor_manager.socks_addr().is_none() {
+                return Err(AppError::Runtime(
+                    "Pearl is configured to route through Tor, and Tor is stopped. Start Tor or turn off Tor routing.".into(),
+                ));
+            }
+            let started = Instant::now();
+            let tr =
+                crate::compat_transport(&rt, via_tor, cloak_door::fresh_64_hex_identity()).await?;
+            let mut route_settings = CloudRouteSettings::from_config(&cfg);
+            route_settings.pearl_residency = state.profile.residency;
+            route_settings.pearl_custom_base_url = state.profile.custom_base_url.clone();
+            route_settings.pearl_tor = via_tor;
+            let raw = cloak_door::compat_list_models(
+                DoorRoute::Pearl,
+                &route_settings,
+                Some(&api_key),
+                tr,
+            )
+            .await
+            .map_err(|e| AppError::Runtime(e.message))?;
+            let origin = https_host_of(&resolved_url);
+            let snap = parse_models_response(
+                &raw,
+                state.profile.residency,
+                origin,
+                key_fingerprint_prefix(&api_key),
+                Utc::now(),
+            )
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
+            let latency_ms = started.elapsed().as_millis().max(1) as u64;
+            state.cached_catalog = Some(snap);
+            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
+            let mut out = pearl_snapshot_json(&rt)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("latencyMs".into(), json!(latency_ms));
+            }
+            Ok(out)
+        }
+        "validate_json" => {
+            let schema = p
+                .get("schema")
+                .ok_or_else(|| AppError::InvalidInput("Schema JSON object is required.".into()))?;
+            let candidate = match p.get("candidate") {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|e| {
+                    AppError::InvalidInput(format!("Candidate is not valid JSON: {e}"))
+                })?,
+                Some(v) => v.clone(),
+                None => return Err(AppError::InvalidInput("Candidate JSON is required.".into())),
+            };
+            let res = validate_json_against_schema(&candidate, schema);
+            serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+        }
+        "gate_tool_call" => {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = p.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            let gate = canonicalize_and_gate_tool_call(name, args, p.get("schema"));
+            serde_json::to_value(gate).map_err(|e| AppError::Runtime(e.to_string()))
+        }
+        "approve_tool_call" => {
+            let tool_name = p
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::InvalidInput("Missing toolName.".into()))?;
+            let risk_label = p
+                .get("riskLabel")
+                .and_then(Value::as_str)
+                .unwrap_or("mutating");
+            let prompt = format!("Approve Pearl tool call '{tool_name}' ({risk_label})");
+            match crate::funds::confirm_owner_for(&app, &prompt).await {
+                Ok(true) => Ok(json!({ "approved": true })),
+                Ok(false) => Err(AppError::Vault(
+                    "Owner authentication was cancelled — tool call was not approved.".into(),
+                )),
+                Err(err) => Err(err),
+            }
+        }
+        "clear_receipts" => {
+            let mut state = load_pearl_state(&rt.data_dir);
+            let removed = state.recent_receipts.len();
+            state.recent_receipts.clear();
+            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
+            let mut out = pearl_snapshot_json(&rt)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("removedCount".into(), json!(removed));
+            }
+            Ok(out)
+        }
+        "wire_agent" => {
+            let tool_id = p
+                .get("toolId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::InvalidInput("Missing toolId.".into()))?
+                .to_string();
+            if !PEARL_CODING_AGENTS.iter().any(|(id, _)| *id == tool_id) {
+                return Err(AppError::InvalidInput(format!(
+                    "Unsupported Pearl coding agent '{tool_id}'."
+                )));
+            }
+            let r = Arc::clone(&rt);
+            let tid = tool_id.clone();
+            let outcome =
+                tokio::task::spawn_blocking(move || r.wire_coding_tool_internal(&tid)).await??;
+            if let Some(app_id) = rt
+                .tool_app_links
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tool_id).copied())
+            {
+                let _ = rt.update_app_policy(app_id, |pol| {
+                    pol.route = Some(DoorRoute::Pearl);
+                    pol.local_only = false;
+                });
+            }
+            let mut out = pearl_snapshot_json(&rt)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "wireOutcome".into(),
+                    serde_json::to_value(outcome).unwrap_or(Value::Null),
+                );
+            }
+            Ok(out)
+        }
+        "unwire_agent" => {
+            let tool_id = p
+                .get("toolId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::InvalidInput("Missing toolId.".into()))?
+                .to_string();
+            if !PEARL_CODING_AGENTS.iter().any(|(id, _)| *id == tool_id) {
+                return Err(AppError::InvalidInput(format!(
+                    "Unsupported Pearl coding agent '{tool_id}'."
+                )));
+            }
+            let r = Arc::clone(&rt);
+            let _ = tokio::task::spawn_blocking(move || r.unwire_coding_tool_internal(&tool_id))
+                .await??;
+            pearl_snapshot_json(&rt)
+        }
+        other => Err(AppError::InvalidInput(format!(
+            "Unknown Pearl action '{other}'."
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloak_core::{PearlPersistedState, SecurityProfile};
+
+    #[test]
+    fn pearl_snapshot_reports_honest_posture_and_validates_custom_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = CloakRuntime::open_in_dir(dir.path().join("data"), dir.path().join("home"));
+        let snap = pearl_snapshot_json(&rt).unwrap();
+        assert_eq!(snap["hasApiKey"], false);
+        assert_eq!(snap["dashboardUrl"], PEARL_DASHBOARD_URL);
+        assert_eq!(snap["state"]["profile"]["residency"], "global");
+        assert!(validate_custom_base_url("http://127.0.0.1:8080/v1").is_err());
+        assert!(validate_custom_base_url("https://eu-proxy.pearl.example.com/v1").is_ok());
+
+        let mut st = PearlPersistedState::default();
+        st.profile.residency = PearlResidency::EnterpriseEu;
+        save_pearl_state(&rt.data_dir, &st).unwrap();
+        let snap2 = pearl_snapshot_json(&rt).unwrap();
+        assert_eq!(snap2["state"]["profile"]["residency"], "enterpriseEu");
+        assert!(enforce_pearl_profile(SecurityProfile::LocalOnly).is_err());
+        assert_eq!(
+            https_host_of("https://inference-eu.pearlresearch.ai:8443/v1"),
+            "inference-eu.pearlresearch.ai"
+        );
+        assert!(matches!(
+            crate::platform_io::resolve_via_tor(true, &json!({ "viaTor": false }), "refused"),
+            Err(AppError::SecurityProfileBlocked(_))
+        ));
+    }
+}

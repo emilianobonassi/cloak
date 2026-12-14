@@ -104,6 +104,7 @@ pub_dtos! {
         openrouter_require_zdr: bool, openrouter_allowed_hosts: Vec<String>, openrouter_attribution: bool,
         engy_require_zdr: bool, engy_allowed_regions: Vec<String>, engy_request_toploc: bool,
         chutes_e2ee_enabled: bool, offline_session_enforced: bool, orbio_tor: bool,
+        pearl_residency: String, pearl_store_prompts: String, pearl_tor: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] config_load_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] quarantined_config_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] secret_backing: Option<SecretBackingDto>,
@@ -205,6 +206,7 @@ pub_dtos!(@plain
         openrouter_attribution: Option<bool>, engy_require_zdr: Option<bool>,
         engy_allowed_regions: Option<Vec<String>>, engy_request_toploc: Option<bool>,
         chutes_e2ee_enabled: Option<bool>, offline_session_enforced: Option<bool>, orbio_tor: Option<bool>,
+        pearl_tor: Option<bool>,
     }
 );
 

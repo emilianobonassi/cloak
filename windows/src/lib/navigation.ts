@@ -3,10 +3,10 @@ import type { SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
-export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon";
+export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl";
 export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
-export type CloudProviderTab = "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes" | "orbio" | "opengradient" | "zkapi";
+export type CloudProviderTab = "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "pearl" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
 export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; label: string; }
 export interface SphereMeta { id: CloakSphere; railLabel: string; fullTitle: string; shortcutHint: string; }
@@ -49,7 +49,7 @@ export const pillarForLocalPage = (page: LocalPage): LocalPillar => LOCAL_PILLAR
 
 export const CLOUD_PROVIDER_TABS: ReadonlyArray<{ id: CloudProviderTab; label: string }> = [
   { id: "wallets", label: "Overview" }, { id: "near", label: "NEAR AI" }, { id: "phala", label: "Phala" }, { id: "boundless", label: "Boundless" },
-  { id: "venice", label: "Venice" }, { id: "surplus", label: "Surplus" },
+  { id: "venice", label: "Venice" }, { id: "surplus", label: "Surplus" }, { id: "pearl", label: "Pearl" },
   { id: "prime_inference", label: "Prime" }, { id: "openrouter", label: "OpenRouter" }, { id: "engy", label: "Engy" },
   { id: "deepinfra", label: "DeepInfra" }, { id: "akashml", label: "AkashML" }, { id: "chutes", label: "Chutes" },
   { id: "orbio", label: "Orbio" }, { id: "opengradient", label: "OpenGradient" }, { id: "zkapi", label: "Anon Inference" },
@@ -58,11 +58,11 @@ export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; p
   { id: "anonymous", label: "Anonymous & Unlinkable", providers: ["zkapi"] },
   { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "orbio"] },
   { id: "zdr", label: "Zero-Retention & Oblivious", providers: ["opengradient", "venice", "surplus"] },
-  { id: "direct", label: "Direct & Gateway", providers: ["boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml"] },
+  { id: "direct", label: "Direct & Gateway", providers: ["pearl", "boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml"] },
 ];
 export const CLOUD_PROVIDER_URLS: Record<Exclude<CloudProviderTab, "wallets">, string> = {
   zkapi: "https://zkapi.openanonymity.ai", near: "https://cloud.near.ai", phala: "https://phala.com", boundless: "https://boundless.network",
-  venice: "https://venice.ai", surplus: "https://surplusintelligence.ai", chutes: "https://chutes.ai", orbio: "https://www.orbio.so", opengradient: "https://opengradient.ai",
+  venice: "https://venice.ai", surplus: "https://surplusintelligence.ai", pearl: "https://platform.pearlresearch.ai", chutes: "https://chutes.ai", orbio: "https://www.orbio.so", opengradient: "https://opengradient.ai",
   prime_inference: "https://www.primeintellect.ai", openrouter: "https://openrouter.ai",
   engy: "https://engy.ai", deepinfra: "https://deepinfra.com", akashml: "https://akashml.com",
 };
@@ -94,7 +94,7 @@ const SCREEN_ROUTES: Record<string, ScreenDestination> = {
   apps: { sphere: "apps", appsTab: "apps" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" }, antseed: { sphere: "localWork", localWorkTab: "antseed" },
-  "local-work": { sphere: "localWork" }, darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" }, taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" }, regents: { sphere: "regents" },
+  "local-work": { sphere: "localWork" }, darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" }, taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" }, pearl: { sphere: "localWork", localWorkTab: "pearl" }, regents: { sphere: "regents" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },
   advanced: { sphere: "settings", settingsTab: "advanced" }, feedback: { sphere: "settings", settingsTab: "feedback" },

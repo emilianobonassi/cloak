@@ -79,6 +79,11 @@ const logos: Record<Provider, (props: SVGProps<SVGSVGElement>) => ReactElement> 
     <circle cx="12" cy="12" r="9.2" stroke="currentColor" strokeWidth="2.1" />
     <path d="M12 6.6L16.7 12L12 17.4L7.3 12L12 6.6Z" fill="currentColor" fillOpacity="0.85" />
   </svg>,
+  pearl: (props) => <svg viewBox="0 0 24 24" {...props} fill="none">
+    <circle cx="12" cy="12" r="8.8" stroke="currentColor" strokeWidth="1.9" />
+    <circle cx="12" cy="12" r="4.1" fill="currentColor" fillOpacity="0.9" />
+    <circle cx="9.8" cy="9.8" r="1.2" fill="var(--bg-card, #ffffff)" />
+  </svg>,
 };
 
 export function CloudProviderLogo({ id, className = "h-[18px] w-[18px]" }: { id: Provider; className?: string }) {
