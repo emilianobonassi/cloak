@@ -137,7 +137,7 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 - **ID** `imd`
 - **Status** Active in the unreleased Mac source. Offline responses exercised browsing, failed refreshes and retries. Public read access gives no authority over a worker or job.
 - **Workflow** In Work, inspect a worker, job or goal. Refresh to compare its status with the previous snapshot. A failed refresh leaves the last result and timestamp visible. Snapshots at least a minute old show Last known. After rate limiting, wait until the time shown before retrying.
-- **Data** The [IMD client](app/Sources/RegentsCloak/LocalWork/IMDClient.swift) reads `api.imd.fun` in All modes with Strict Offline Session off. It uses direct HTTPS or waits for Tor when required. The service receives the identifiers you look up, including a public wallet address if entered. [Draft in Chat](app/Sources/RegentsCloak/LocalWork/IMDStore.swift) prepares an unsent local summary using status, counts and time. It omits remote text and identifiers. There is no device pairing, account link, job execution or payment.
+- **Data** The [IMD client](core/crates/cloak-core/src/imd/client.rs) reads `api.imd.fun` in All modes with Strict Offline Session off. It uses direct HTTPS or waits for Tor when required. The service receives the identifiers you look up, including a public wallet address if entered. [Draft in Chat](app/Sources/RegentsCloak/LocalWork/IMDStore.swift) prepares an unsent local summary using status, counts and time. It omits remote text and identifiers. There is no device pairing, account link, job execution or payment.
 
 ### Arkhai SCM
 

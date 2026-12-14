@@ -1,21 +1,53 @@
+import AppKit
+import CloakSupervisor
 import SwiftUI
 
 struct IMDWorkspaceView: View {
-    let store: IMDStore
+    @Bindable var store: IMDStore
+    let settings: AppSettings
+    let supervisor: Supervisor
     let connection: IMDConnection
     let chatAvailable: Bool
+    let onExternalURL: (URL) -> Void
     let openDraft: (String) -> Void
+
     @State private var input = ""
-    @State private var limit = 25
+    @State private var watchInput = ""
+    @State private var requestKind = "report"
+    @State private var requestBrief = ""
+    @State private var requestSourceURL = ""
+
+    private var policyContext: IMDStore.PolicyContext {
+        IMDStore.PolicyContext(
+            dataDir: Launch.layout.support.path,
+            securityProfile: settings.effectiveSecurityProfile.rawValue,
+            offline: settings.offlineSessionEnforced,
+            viaTor: settings.tokenTor,
+            torProxy: supervisor.torSocket
+        )
+    }
 
     var body: some View {
-        // Only the age label and IMD's Retry-After expiry need a clock. No background fetch.
-        let dates = [Date.now, store.snapshot?.asOf.addingTimeInterval(60), store.retryAfter].compactMap { $0 }.sorted()
+        // +0.25s epsilon prevents TimelineView vsync from freezing stale/cooldown UI (SM-3).
+        let dates = [
+            Date.now,
+            activeSnapshot?.asOf.addingTimeInterval(60.25),
+            store.retryAfter?.addingTimeInterval(0.25),
+        ].compactMap { $0 }.sorted()
         TimelineView(.explicit(dates)) { context in
             screen(at: context.date)
         }
-        .onChange(of: connection, initial: true) { _, new in store.connect(new) }
-        .onDisappear { store.connect(.hidden) }
+        .onChange(of: connection, initial: true) { _, new in store.connect(new, policy: policyContext) }
+        .onChange(of: policyContext) { _, next in store.connect(connection, policy: next) }
+        .onChange(of: store.route) { _, _ in input = "" }
+        .onDisappear { store.connect(.hidden, policy: policyContext) }
+    }
+
+    private var activeSnapshot: IMDSnapshot? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let fixture = BreakUIStore.shared.imdSnapshot { return fixture }
+        #endif
+        return store.snapshot
     }
 
     private func screen(at now: Date) -> some View {
@@ -23,54 +55,75 @@ struct IMDWorkspaceView: View {
             header(at: now)
             Divider()
             Form {
-                if case .blocked(let offline, let disallowed, _) = connection, let reason = connection.blockMessage {
-                    Section {
-                        WorkBlockedBanner(offline: offline, disallowed: disallowed, message: reason)
-                    }
-                } else if connection == .needsTor {
-                    Section { InlineStartTorBanner(message: "Start Tor to read public IMD data.") }
-                }
-                if let date = store.retryAfter, date > now {
-                    Section { Label("IMD paused reads until \(date.formatted(date: .omitted, time: .standard)).", systemImage: "clock") }
-                } else if let failure = store.failure, !store.loading {
-                    Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary) }
-                }
-                if store.path.count == 1 { lookup.disabled(!store.canInspect(at: now)) }
-                if let snapshot = store.snapshot {
-                    if store.path.count > 1 { review(snapshot) }
-                    content(snapshot.page)
-                } else if store.loading {
-                    Section { Text("Reading \(store.route.title) from IMD…").foregroundStyle(.secondary) }
-                } else if store.failure == nil {
-                    Section { Text("No snapshot yet.").foregroundStyle(.secondary) }
-                }
-                Section {
-                    DisclosureGroup("Public access") {
-                        LabeledContent("API", value: "api.imd.fun")
-                        if let version = store.version {
-                            LabeledContent("Protocol", value: "\(version.protocolVersion) · \(version.commit?.prefix(12) ?? "Build unknown")")
-                            LabeledContent("Advertised actions", value: store.capabilities?.summary ?? "Unavailable")
-                        }
-                        Text("Read only. Cloak hasn’t linked an owner or payer, paired a device or checked a local runtime.")
-                            .foregroundStyle(.secondary)
-                    }
+                banners(at: now)
+                switch store.section {
+                case .workers: workersTab(at: now)
+                case .request: requestTab
+                case .activity: activityTab(at: now)
+                case .settings: settingsTab
                 }
             }
-            .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
-            .id(store.route)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.top, 8, for: .scrollContent)
+            .id("\(store.section.rawValue):\(String(describing: store.route))")
+        }
+    }
+
+    @ViewBuilder
+    private func banners(at now: Date) -> some View {
+        if case .blocked(let offline, let disallowed, _) = connection,
+           let reason = connection.blockMessage {
+            Section {
+                WorkBlockedBanner(offline: offline, disallowed: disallowed, message: reason)
+            }
+        } else if connection == .needsTor {
+            Section {
+                InlineStartTorBanner(
+                    message: "Start Tor to read public IMD data.",
+                    supervisor: supervisor,
+                    settings: settings
+                )
+            }
+        }
+        if let date = store.retryAfter, date > now {
+            Section {
+                let time = date.formatted(date: .omitted, time: .standard)
+                Label {
+                    Text(verbatim: "IMD paused reads until \(time).")
+                } icon: { Image(systemName: "clock") }
+                .monospacedDigit()
+            }
+        } else if let failure = store.failure, !store.loading {
+            Section {
+                Label {
+                    Text(verbatim: failure)
+                } icon: { Image(systemName: "exclamationmark.triangle") }
+                .foregroundStyle(.secondary)
+            }
         }
     }
 
     private func header(at now: Date) -> some View {
-        let policy = HStack {
-            Text("IMD").font(.headline)
-            StatusPill("Public · Read only", .off, symbol: "globe")
-            connection.statusPill
-        }.fixedSize()
-        let refresh = HStack {
-            if let snapshot = store.snapshot {
-                if isStale(snapshot, at: now) { StatusPill("Last known", .attention).fixedSize() }
-                Text(snapshot.asOf, format: .dateTime.year().month().day().hour().minute().second())
+        let stalePill: StatusPill? = activeSnapshot.flatMap { snap in
+            isStale(snap, at: now)
+                ? StatusPill(snap.fromCache ? "Cached" : "Last known", .attention)
+                : nil
+        }
+        let pills = AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
+            HStack(spacing: 6) {
+                Text("IMD").font(.headline)
+                StatusPill("Public", .off, symbol: "globe")
+            }
+        } trailing: {
+            HStack(spacing: 6) {
+                connection.statusPill
+                if let stalePill { stalePill }
+            }
+        }
+        let controls = HStack(spacing: 8) {
+            if let snap = activeSnapshot {
+                Text(snap.asOf, format: .dateTime.year().month().day().hour().minute().second())
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
             if store.loading {
@@ -78,253 +131,483 @@ struct IMDWorkspaceView: View {
                 Button("Cancel", action: store.cancel).buttonStyle(.cloakPush).fixedSize()
             } else {
                 Button(store.failure == nil ? "Refresh" : "Retry", action: store.refresh)
-                    .buttonStyle(.cloakPush).fixedSize().disabled(!store.canRead(at: now))
+                    .buttonStyle(.cloakPush).fixedSize()
+                    .disabled(!store.canRead(at: now))
                     .accessibilityIdentifier("cloak.imd.refresh")
             }
         }
-        let sections = Picker("IMD section", selection: Binding(get: { store.path.first ?? .workers }, set: {
-            input = ""; limit = 25; store.show($0)
-        })) {
-            ForEach([IMDRoute.workers, .activity], id: \.self) { Text($0.title) }
-        }.pickerStyle(.segmented).labelsHidden().fixedSize().accessibilityIdentifier("cloak.imd.section")
+        let sections = ViewThatFits(in: .horizontal) {
+            Picker("IMD section", selection: $store.section) {
+                ForEach(IMDSection.allCases) { Text($0.title).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            Picker("IMD section", selection: $store.section) {
+                ForEach(IMDSection.allCases) { Text($0.shortTitle).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+        }.accessibilityIdentifier("cloak.imd.section")
+
         return VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack { policy; Spacer(); refresh }
-                VStack(alignment: .leading) { policy; refresh }
+            AdaptiveSplitRow { pills } trailing: { controls }
+            if (store.section == .workers || store.section == .activity),
+               let parent = store.path.dropLast().last {
+                AdaptiveSplitRow { sections } trailing: {
+                    HStack(spacing: 6) {
+                        Button(action: store.back) {
+                            Label {
+                                Text(verbatim: parent.title)
+                            } icon: { Image(systemName: "chevron.backward") }
+                        }
+                        .buttonStyle(.cloakPush).fixedSize()
+                        .keyboardShortcut("[", modifiers: .command)
+                        .accessibilityLabel(Text(verbatim: "Back to \(parent.title)"))
+                        Text(verbatim: store.route.title)
+                            .font(.headline).lineLimit(1).truncationMode(.middle)
+                            .help(Text(verbatim: store.route.title))
+                    }
+                }
+            } else {
+                sections
             }
-            if let parent = store.path.dropLast().last {
-                let trail = HStack {
-                    Button(action: store.back) { Label(parent.title, systemImage: "chevron.backward") }
-                        .buttonStyle(.cloakPush).keyboardShortcut("[", modifiers: .command)
-                        .accessibilityLabel("Back to \(parent.title)")
-                    Text(store.route.title).font(.headline)
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack { sections; trail }
-                    VStack(alignment: .leading) { sections; trail }
-                }
-            } else { sections }
         }
-        .frame(maxWidth: 748, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 10)
+        .frame(maxWidth: 748, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func isStale(_ snapshot: IMDSnapshot, at date: Date) -> Bool {
         !store.available || store.failure != nil || snapshot.stale(at: date)
     }
 
-    private var lookup: some View {
-        let workers = store.route == .workers
-        let next = IMDRoute.lookup(input, workers: workers)
-        let hint = workers ? "Seat # or 0x address" : "Job ID or Explorer link"
-        return Section {
-            HStack {
-                TextField(hint, text: $input, prompt: Text(hint)).labelsHidden().textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("cloak.imd.lookup")
-                    .onSubmit { if store.canInspect(at: .now), let next { input = ""; store.show(next) } }
-                Button(workers ? "Inspect" : "View") {
-                    if let next { input = ""; store.show(next) }
-                }.buttonStyle(.cloakProminent).fixedSize().disabled(next == nil)
-            }
-            Text(!input.isEmpty && next == nil ? (workers ? "Enter a seat number or a 42-character address starting with 0x." : "Use a job ID or an explorer.imd.fun job or goal link without extra parameters.") :
-                (workers ? "IMD receives the seat number or public address. No wallet connection." : "Use a job ID or a public job or goal link. IMD receives only the ID. Private orders aren’t available."))
+    @ViewBuilder
+    private func watchedListRows(at now: Date, limit: Int, subtitleSuffix: String) -> some View {
+        ForEach(store.watchlist.prefix(limit)) { item in
+            let title = item.label ?? (item.kind == "seat" ? "Seat #\(item.value)" : item.value)
+            let kindLabel = item.kind == "wallet" ? "Watched wallet" : "Watched seat"
+            row(
+                title, "\(kindLabel) · \(subtitleSuffix)", "Watching", .off, item.route,
+                at: now, middleTruncateTitle: item.kind == "wallet"
+            )
+        }
+        showMoreButton(shown: min(limit, store.watchlist.count), total: store.watchlist.count)
+    }
+
+    @ViewBuilder
+    private func workersTab(at now: Date) -> some View {
+        if store.path.count == 1 {
+            Section {
+                AdaptiveSplitRow(minSpacer: nil) {
+                    Button("Watch a wallet or seat") { store.section = .settings }
+                        .buttonStyle(.cloakPush).fixedSize()
+                } trailing: {
+                    Button("Hire the swarm") { store.section = .request }
+                        .buttonStyle(.cloakProminent).fixedSize()
+                }
+                Text(
+                    "No wallet key needed to watch and no worker NFT needed to hire. " +
+                    "Remote workers reserve 0 local RAM."
+                )
                 .font(.caption).foregroundStyle(.secondary)
+            }
+            if !store.watchlist.isEmpty {
+                Section {
+                    watchedListRows(at: now, limit: store.limit(for: .workers), subtitleSuffix: "0 local RAM")
+                } header: {
+                    Text(verbatim: "Watched (\(store.watchlist.count.formatted()))").monospacedDigit()
+                }
+            }
+            lookup(at: now).disabled(!store.canInspect(at: now))
+        }
+        snapshotBody(at: now)
+    }
+
+    @ViewBuilder
+    private func activityTab(at now: Date) -> some View {
+        if store.path.count == 1 {
+            Section {
+                Picker("Activity filter", selection: $store.activityFilter) {
+                    ForEach(IMDActivityFilter.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+            lookup(at: now).disabled(!store.canInspect(at: now))
+        }
+        snapshotBody(at: now)
+    }
+
+    @ViewBuilder
+    private var requestTab: some View {
+        let handoffURL = store.draftCheck.flatMap {
+            $0.disclosureScan.passed ? URL(string: $0.browserHandoffUrl) : nil
+        }
+        Section("Prepare an IMD request") {
+            Picker("Output type", selection: $requestKind) {
+                Text("Sourced report").tag("report")
+                Text("Website").tag("website")
+                Text("Bounded research goal (research-only)").tag("research_goal")
+            }
+            TextField("Public source URL (optional https://)", text: $requestSourceURL)
+                .textFieldStyle(.roundedBorder)
+            TextEditor(text: $requestBrief)
+                .font(.body).frame(minHeight: 110)
+                .cloakTextWell(cornerRadius: 6)
+                .accessibilityLabel("Request brief")
+            AdaptiveSplitRow(minSpacer: nil) {
+                Button("Run Disclosure Check") {
+                    store.runDraftDisclosureCheck(
+                        outputKind: requestKind,
+                        brief: requestBrief,
+                        publicSourceURL: requestSourceURL,
+                        settings: settings
+                    )
+                }
+                .buttonStyle(.cloakProminent).fixedSize()
+                .disabled(requestBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } trailing: {
+                if let handoffURL {
+                    Button("Open on explorer.imd.fun…") { onExternalURL(handoffURL) }
+                        .buttonStyle(.cloakPush).fixedSize()
+                }
+            }
+            if let err = store.draftError {
+                Label { Text(verbatim: err) } icon: { Image(systemName: "exclamationmark.triangle") }
+                    .foregroundStyle(.red)
+            }
+            if let check = store.draftCheck {
+                let count = check.disclosureScan.findings.count.formatted()
+                StatusPill(
+                    check.disclosureScan.passed ? "Disclosure check passed" : "Disclosure findings (\(count))",
+                    check.disclosureScan.passed ? .ready : .blocked
+                )
+                Text(verbatim: check.boundaryNotice).font(.caption).foregroundStyle(.secondary)
+                ForEach(Array(check.disclosureScan.findings.enumerated()), id: \.offset) { _, finding in
+                    Text(verbatim: "• \(finding)")
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text(
+                "Phase 1–2 runs Cloak's local Two-Way Disclosure Firewall and hands off to explorer.imd.fun. " +
+                "Native paid HTTP checkout (eip155:1 IMD Permit2 + QuoteApproval) arrives in PR 4–5."
+            )
+            .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    private func review(_ snapshot: IMDSnapshot) -> some View {
-        Section {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(snapshot.page.summary).font(.callout.weight(.medium)).monospacedDigit()
-                    if let previous = snapshot.previous { Text("Previously · \(previous)").font(.caption).foregroundStyle(.secondary) }
+    @ViewBuilder
+    private var settingsTab: some View {
+        Section("Watched wallets & seats (no key required)") {
+            AdaptiveSplitRow(minSpacer: nil) {
+                TextField("0x address or #seat", text: $watchInput).textFieldStyle(.roundedBorder)
+            } trailing: {
+                Button("Watch") {
+                    let trimmed = watchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    watchInput = ""
+                    store.addWatchTarget(trimmed)
                 }
-                Spacer()
-                Button("Draft in Chat") { openDraft(snapshot.draft(stale: isStale(snapshot, at: .now))) }
-                    .buttonStyle(.cloakPush).fixedSize()
-                    .help("Opens an isolated unsent status review in local Chat without public text or identifiers.")
-                    .accessibilityIdentifier("cloak.imd.draft")
+                .buttonStyle(.cloakProminent).fixedSize()
+                .disabled(IMDRoute.lookup(watchInput) == nil)
+            }
+            if store.watchlist.isEmpty {
+                Text("No saved wallets or seats yet.").foregroundStyle(.secondary)
+            } else {
+                ForEach(store.watchlist) { entry in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: entry.kind == "seat" ? "Seat #\(entry.value)" : entry.value)
+                                .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                .textSelection(.enabled)
+                            Text("Public watch · 0 keys · 0 local RAM")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Remove") { store.removeWatchTarget(entry) }
+                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                    }
+                }
+            }
+        }
+        Section("Four IMD identities") {
+            kvRow("1. Watched targets", "\(store.watchlist.count.formatted()) saved · public only")
+            kvRow("2. Owner-control app (P-256)", "Gated until upstream IMD confirms third-party app-links")
+            kvRow(
+                "3. Paid requester (eip155:1 IMD)",
+                "Planned in PR 4–5 (dedicated recoverable WalletKind::Imd + U256 atomic caps)"
+            )
+            kvRow(
+                "4. Local worker runtime (Ed25519)",
+                "Blocked until written license clears IMD UNLICENSED package"
+            )
+        }
+        Section("Protocol & capability diagnostics") {
+            kvRow("API host", "api.imd.fun (fixed, redirects disabled)")
+            if let proto = store.versionProtocol {
+                let commit = store.versionCommit.map { String($0.prefix(12)) } ?? "Build unknown"
+                kvRow("Protocol", "\(proto) · \(commit)")
+            }
+            kvRow("Advertised actions", store.capabilities?.summary ?? "Unavailable")
+            if let unknown = store.capabilities?.unknownServerActions, !unknown.isEmpty {
+                kvRow("Ignored unknown actions", unknown.joined(separator: ", "))
+            }
+            Text(
+                "IMD reports public activity. Cloak does not verify ownership, " +
+                "admission, runtime access, payment or transaction finality."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func snapshotBody(at now: Date) -> some View {
+        if let snapshot = activeSnapshot {
+            if store.path.count > 1 { review(snapshot, at: now) }
+            renderPage(snapshot.page, at: now)
+        } else if store.loading {
+            Section {
+                Text(verbatim: "Reading \(store.route.title) from IMD…").foregroundStyle(.secondary)
+            }
+        } else if store.failure == nil {
+            Section { Text("No snapshot yet.").foregroundStyle(.secondary) }
+        }
+    }
+
+    private func lookup(at now: Date) -> some View {
+        let workers = store.section == .workers
+        let next = IMDRoute.lookup(input)
+        let hint = workers ? "Seat #, 0x address, or job/goal link" : "Job ID, Explorer link, or #seat"
+        let clamped = Binding(get: { input }, set: { input = String($0.prefix(256)) })
+        return Section {
+            AdaptiveSplitRow(minSpacer: nil) {
+                TextField(hint, text: clamped, prompt: Text(hint))
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("cloak.imd.lookup")
+                    .onSubmit {
+                        if store.canInspect(at: now), let next {
+                            input = ""
+                            store.show(next)
+                        }
+                    }
+            } trailing: {
+                HStack(spacing: 8) {
+                    if !input.isEmpty {
+                        Button("Clear") { input = "" }.controlSize(.small).fixedSize()
+                    }
+                    Button(workers ? "Inspect" : "View") {
+                        if let next {
+                            input = ""
+                            store.show(next)
+                        }
+                    }
+                    .buttonStyle(.cloakProminent).fixedSize().disabled(next == nil)
+                }
+            }
+            Text(
+                (!input.isEmpty && next == nil)
+                    ? "Enter a seat #, 42-char 0x address, job UUID, or canonical explorer.imd.fun link."
+                    : "Public lookups go to api.imd.fun and auto-route without a wallet connection."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func review(_ snapshot: IMDSnapshot, at now: Date) -> some View {
+        Section {
+            AdaptiveSplitRow(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: snapshot.summary)
+                        .font(.callout.weight(.medium)).monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let previous = snapshot.previous {
+                        Text(verbatim: "Previously · \(previous)")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } trailing: {
+                Button("Draft in Chat") {
+                    openDraft(snapshot.draft(stale: isStale(snapshot, at: now)))
+                }
+                .buttonStyle(.cloakPush).fixedSize()
+                .help("Opens an isolated unsent status review in local Chat without public text or identifiers.")
+                .accessibilityIdentifier("cloak.imd.draft")
             }
             if !chatAvailable {
                 HStack(spacing: 6) {
-                    Text("Chat will open automatically when drafting.").font(.caption).foregroundStyle(.secondary)
-                    Button("Open Chat") { AppDelegate.current?.showChat() }.buttonStyle(.link).font(.caption)
+                    Text("Chat will open automatically when drafting.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Open Chat") { AppDelegate.current?.showChat() }
+                        .buttonStyle(.link).font(.caption)
                 }
             }
         }
     }
 
-    @ViewBuilder private func content(_ page: IMDPage) -> some View {
-        switch page {
-        case .workers(let health, let seats, _):
-            Section("Swarm · \(health.agentsOnline) online · \(health.workingNow) working") {
-                if seats.isEmpty { Text("IMD listed no seats.") }
-                ForEach(seats.prefix(limit)) { seat in
-                    row("Seat #\(seat.id)", "\(seat.accepted.formatted()) accepted · \(seat.pending.formatted()) pending",
-                        seat.working ? "Working" : "No active job", .worker(seat.id))
-                }
-                if seats.count > limit { Button("Show more") { limit += 25 } }
+    @ViewBuilder
+    private func renderPage(_ page: IMDPageView, at now: Date) -> some View {
+        let curLimit = store.limit(for: store.route)
+        if store.route == .activity && store.activityFilter == .mine {
+            Section("My paid orders") {
+                Text("No linked paid orders yet (native paid checkout arrives in PR 4–5).")
+                    .foregroundStyle(.secondary)
             }
-        case .wallet(let seats):
-            if case .wallet(let address) = store.route {
-                Section {
-                    Text(address).font(.callout.monospaced()).textSelection(.enabled)
-                    if seats.isEmpty { Text("IMD lists no seats for this address.") }
-                    ForEach(seats.prefix(limit), id: \.tokenId) { seat in
-                        if let id = UInt64(seat.tokenId) {
-                            row("Seat #\(id)", "Public record", seat.device.map { $0.online ? "Online" : "Offline" } ?? "No device", .worker(id))
-                        }
-                    }
-                    if seats.count > limit { Button("Show more") { limit += 25 } }
+        } else if store.route == .activity && store.activityFilter == .watching {
+            if store.watchlist.isEmpty {
+                Section("Watched activity") {
+                    Text("Add a watched wallet or seat in Wallet & Settings to inspect watched targets.")
+                        .foregroundStyle(.secondary)
+                    Button("Open Wallet & Settings") { store.section = .settings }
+                        .buttonStyle(.cloakPush).fixedSize()
                 }
-            }
-        case .worker(let seat, let standing): worker(seat, standing)
-        case .activity(let jobs):
-            Section("Recent jobs") {
-                if jobs.isEmpty { Text("IMD listed no recent jobs.") }
-                ForEach(jobs) { job in
-                    row(title(job.objective, fallback: "Untitled job"), "\(job.template ?? "Job") · \(timestamp(job.updatedAt))", imdStatus(job.state), .job(job.id))
-                }
-            }
-        case .job(let job, let result, let records): activity(job, result, records)
-        case .goal(let goal):
-            Section("Goal") {
-                Text(verbatim: title(goal.objective, fallback: "Untitled goal")).textSelection(.enabled)
-                progress(goal.items.accepted, of: goal.items.total, unit: "items")
-                row("Job and results", goal.jobId.uuidString.lowercased(), imdStatus(goal.state), .job(goal.jobId))
-            }
-        }
-    }
-
-    @ViewBuilder private func worker(_ seat: IMDSeat, _ status: IMDStanding?) -> some View {
-        if let status, !status.standing.running.isEmpty {
-            Section("Assignments") {
-                ForEach(Array(status.standing.running.enumerated()), id: \.offset) { _, assignment in
-                    row(title(assignment.objective, fallback: "Assignment"), "View job", "Running", .job(assignment.jobId))
-                }
-            }
-        }
-        Section("Worker") {
-            if let status {
-                LabeledContent("Presence") {
-                    pill(status.presence.map { $0.stale ? "Stale heartbeat" : ($0.connected ? "Online" : "Offline") } ?? "Unknown")
-                }
-                LabeledContent("Intake", value: status.intake ?? "Unknown")
-                if let presence = status.presence {
-                    if let heartbeat = presence.lastHeartbeatAt { LabeledContent("Last heartbeat", value: timestamp(heartbeat)) }
-                    LabeledContent("Worker version", value: presence.daemonVersion ?? "Unknown")
-                    let runtimes = presence.runtimes?.map { runtime in
-                        runtime.id + (runtime.premiumModel.map { " · \($0.model)" } ?? "")
-                    } ?? []
-                    LabeledContent("Reported runtimes", value: runtimes.isEmpty ? "None reported" : runtimes.joined(separator: ", "))
-                }
-                LabeledContent("Enrollment", value: status.enrollment?.status ?? "Unknown")
-                LabeledContent("Contract work", value: status.contract.map { $0.qualifies ? "Qualifies" : "Doesn’t qualify" } ?? "Unknown")
-                Text("IMD reports these details. Cloak hasn’t checked runtime sign-in or local access.")
-                    .font(.caption).foregroundStyle(.secondary)
             } else {
-                Label("Status unavailable. Refresh to check this worker’s presence and assignments.", systemImage: "questionmark.circle")
+                Section {
+                    watchedListRows(at: now, limit: curLimit, subtitleSuffix: "inspect recent work")
+                    Text(
+                        "Public IMD /jobs rows do not list seat or wallet IDs. " +
+                        "Inspect a watched target above to review its recent work."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text(verbatim: "Watched targets (\(store.watchlist.count.formatted()))").monospacedDigit()
+                }
             }
-            LabeledContent("Agent ID", value: seat.agentId ?? "Unknown")
-            LabeledContent("Outcomes", value: "\(seat.accepted.formatted()) accepted · \(seat.rejected.formatted()) rejected · \(seat.failed.formatted()) failed · \(seat.pending.formatted()) pending")
-        }
-        Section("Recent work") {
-            if seat.work.isEmpty { Text("No submissions listed.") }
-            ForEach(Array(seat.work.enumerated()), id: \.offset) { _, work in
-                row(title(work.objective, fallback: "Submission"), work.submittedAt.map(timestamp) ?? "Time unknown",
-                    imdStatus(work.status ?? ""), work.jobId.map(IMDRoute.job))
+        } else {
+            ForEach(Array(page.sections.enumerated()), id: \.offset) { _, sec in
+                if sec.collapsible {
+                    Section {
+                        DisclosureGroup {
+                            sectionBody(sec, at: now, limit: curLimit)
+                        } label: { Text(verbatim: sec.title).monospacedDigit() }
+                    }
+                } else {
+                    Section {
+                        sectionBody(sec, at: now, limit: curLimit)
+                    } header: { Text(verbatim: sec.title).monospacedDigit() }
+                }
             }
         }
     }
 
-    @ViewBuilder private func activity(_ job: IMDJob, _ result: IMDResult?, _ records: IMDRecords?) -> some View {
-        let steps = job.nodes ?? []
-        Section("Execution") {
-            Text(verbatim: title(job.objective, fallback: "Untitled job")).textSelection(.enabled)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(job.id.uuidString.lowercased()).monospaced().textSelection(.enabled)
-                Text("Updated \(timestamp(job.updatedAt))")
-            }.font(.caption).foregroundStyle(.secondary)
-            if let reason = job.blockedReason { LabeledContent("Blocked", value: reason) }
-            progress(steps.filter { $0.state == "accepted" }.count, of: steps.count, unit: "steps")
-            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                let check = step.verdict.map { "\(imdStatus($0.status)) · \($0.evaluation ?? "Scope unknown")" } ?? "No verdict"
-                let seat = step.seat.flatMap { UInt64($0.tokenId) }
-                row(title(step.key, fallback: "Unnamed step"), check, imdStatus(step.state), seat.map(IMDRoute.worker), fullTitle: true)
+    @ViewBuilder
+    private func sectionBody(_ sec: IMDPageSection, at now: Date, limit: Int) -> some View {
+        if let headline = sec.headline {
+            Text(verbatim: headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        if let progress = sec.progress {
+            progressBar(progress)
+        }
+        ForEach(Array(sec.facts.enumerated()), id: \.offset) { _, fact in
+            if let tone = fact.tone {
+                LabeledContent { StatusPill(fact.value, tone.tone) } label: { Text(verbatim: fact.label) }
+            } else if fact.copyable {
+                copyableRow(fact.label, fact.value, copyable: true)
+            } else {
+                kvRow(fact.label, fact.value, monospacedDigits: true)
             }
         }
-        Section("Results") {
-            if let result {
-                LabeledContent("Result", value: result.complete ? "Complete" : "Incomplete")
-                if let delivery = result.delivery {
-                    LabeledContent("Delivery", value: delivery.failure ?? delivery.deliveredAt.map(timestamp) ?? delivery.status)
-                } else { LabeledContent("Delivery", value: "Unknown") }
-                if result.files.isEmpty {
-                    LabeledContent("Files", value: "None listed")
-                } else {
-                    DisclosureGroup("Files (\(result.files.count))") {
-                        ForEach(Array(result.files.enumerated()), id: \.offset) { _, file in
-                            VStack(alignment: .leading) {
-                                Text("\(file.name) · \(file.bytes) \(file.bytes == 1 ? "byte" : "bytes")")
-                                Text(verbatim: file.hash).font(.caption.monospaced()).textSelection(.enabled)
-                            }
-                        }
+        if sec.rows.isEmpty, let empty = sec.emptyText {
+            Text(verbatim: empty).foregroundStyle(.secondary)
+        } else {
+            ForEach(Array(sec.rows.prefix(limit).enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 3) {
+                    row(
+                        item.title, item.detail, item.status, item.tone.tone, item.target,
+                        at: now, fullTitle: item.fullTitle, middleTruncateTitle: item.middleTruncate
+                    )
+                    if let label = item.copyLabel {
+                        copyableRow(label, item.copyValue ?? "Unavailable", copyable: item.copyValue != nil)
                     }
                 }
-            } else { Text("Result and delivery unavailable.") }
-            if let records {
-                if records.records.isEmpty { Text("No individual chain records listed.") }
-                ForEach(Array(records.records.enumerated()), id: \.offset) { _, record in
-                    LabeledContent("Chain \(String(record.chainId))") { pill(imdStatus(record.status)) }
-                    if let hash = record.txHash { Text(verbatim: hash).font(.caption.monospaced()).textSelection(.enabled) }
-                }
-            } else { Text("Chain records unavailable.") }
-            Text("IMD reports these checks and records. Payment, admission and finality aren’t verified here.")
-                .font(.caption).foregroundStyle(.secondary)
+            }
+            showMoreButton(shown: min(limit, sec.rows.count), total: sec.rows.count)
+        }
+        if let footer = sec.footer {
+            Text(verbatim: footer).font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    @ViewBuilder private func progress(_ count: Int, of total: Int, unit: String) -> some View {
-        if total > 0 {
-            ProgressView(value: Double(count), total: Double(total)) { Text("\(unit.capitalized) accepted") } currentValueLabel: { Text("\(count) of \(total)") }
-        }
-    }
-
-    private func title(_ text: String?, fallback: String) -> String {
-        let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? fallback : value
-    }
-
-    private func timestamp(_ text: String) -> String {
-        imdDate(text)?.formatted(date: .abbreviated, time: .standard) ?? "Time unknown"
-    }
-
-    private func pill(_ text: String) -> some View {
-        let tone: Tone = switch text {
-        case "Completed", "Accepted", "Accepting work", "Confirmed": .ready
-        case "Running", "Working", "Executing", "Online": .working
-        case "Blocked", "Failed", "Rejected": .blocked
-        case "Offline", "Unknown", "Stale heartbeat", "Network paused", "Owner paused", "Declining work", "Finishing work": .attention
-        default: .off
-        }
-        return StatusPill(text, tone)
-    }
-
-    private func row(_ title: String, _ detail: String, _ status: String, _ target: IMDRoute?, fullTitle: Bool = false) -> some View {
-        let text = VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: title).lineLimit(fullTitle ? nil : 2).help(Text(verbatim: title))
-            Text(verbatim: detail).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-        }
-        let actions = HStack {
-            pill(status).fixedSize()
-            if let target {
-                Button(title == target.title ? "Inspect" : target.title) { store.show(target) }
-                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!store.canInspect(at: .now))
-                    .accessibilityLabel("Inspect \(target.title) · \(title)")
+    @ViewBuilder
+    private func progressBar(_ p: IMDProgress) -> some View {
+        if p.total > 0 {
+            let clamped = min(p.accepted, p.total)
+            ProgressView(value: Double(clamped), total: Double(p.total)) {
+                Text(verbatim: "\(p.unit.capitalized) accepted")
+            } currentValueLabel: {
+                Text(verbatim: "\(p.accepted.formatted()) of \(p.total.formatted())").monospacedDigit()
             }
         }
-        return ViewThatFits(in: .horizontal) {
-            HStack { text; Spacer(); actions }
-            VStack(alignment: .leading, spacing: 6) { text; actions }
-        }.padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func showMoreButton(shown: Int, total: Int) -> some View {
+        if total > shown {
+            let nextBatch = min(25, total - shown)
+            Button {
+                store.showMore(for: store.route)
+            } label: {
+                let text = "Show \(nextBatch.formatted()) more (\(shown.formatted()) of \(total.formatted()) shown)"
+                Text(verbatim: text).monospacedDigit()
+            }
+        }
+    }
+
+    private func kvRow(_ label: String, _ value: String, monospacedDigits: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
+            Group {
+                if monospacedDigits { Text(verbatim: value).monospacedDigit() }
+                else { Text(verbatim: value) }
+            }
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 1)
+    }
+
+    private func copyableRow(_ label: String, _ value: String, copyable: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if copyable {
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value, forType: .string)
+                    }
+                    .buttonStyle(.link).font(.caption).fixedSize()
+                }
+            }
+            Text(verbatim: value)
+                .font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 1)
+    }
+
+    private func row(
+        _ title: String, _ detail: String, _ status: String, _ tone: Tone, _ target: IMDRoute?,
+        at now: Date, fullTitle: Bool = false, middleTruncateTitle: Bool = false
+    ) -> some View {
+        AdaptiveSplitRow(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: title)
+                    .lineLimit(fullTitle ? nil : (middleTruncateTitle ? 1 : 2))
+                    .truncationMode(middleTruncateTitle ? .middle : .tail)
+                    .help(Text(verbatim: title))
+                Text(verbatim: detail).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+        } trailing: {
+            AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
+                StatusPill(status, tone).fixedSize()
+            } trailing: {
+                if let target {
+                    let label = title == target.title ? "Inspect" : target.title
+                    Button { store.show(target) } label: {
+                        Text(verbatim: label).lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.cloakPush).controlSize(.small)
+                    .frame(maxWidth: 160).fixedSize(horizontal: false, vertical: true)
+                    .disabled(!store.canInspect(at: now))
+                    .help(Text(verbatim: "Inspect \(target.title)"))
+                    .accessibilityLabel(Text(verbatim: "Inspect \(target.title) · \(title)"))
+                }
+            }
+        }
+        .padding(.vertical, 2)
     }
 }

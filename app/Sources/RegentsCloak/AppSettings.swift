@@ -52,6 +52,7 @@ final class AppSettings {
         case remoteHosts, remoteSSHAgent
         case primeTor, primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
+        case lastIMDSection
     }
     nonisolated static let currentWalletTermsVersion = 1
     nonisolated static let currentAnonFundsTermsVersion = 1
@@ -225,6 +226,7 @@ final class AppSettings {
     }
     var answerModel: String? { get { optString(\.answerModel, .answerModel) } set { write(\.answerModel, .answerModel, newValue) } }
     var lastChatMode: String? { get { optString(\.lastChatMode, .lastChatMode) } set { write(\.lastChatMode, .lastChatMode, newValue) } }
+    var lastIMDSection: String? { get { optString(\.lastIMDSection, .lastIMDSection) } set { write(\.lastIMDSection, .lastIMDSection, newValue) } }
     var releaseNotesSeen: String? { get { optString(\.releaseNotesSeen, .releaseNotesSeen) } set { write(\.releaseNotesSeen, .releaseNotesSeen, newValue) } }
     var betterModelOfferClosed: Bool { get { bool(\.betterModelOfferClosed, .betterModelOfferClosed) } set { write(\.betterModelOfferClosed, .betterModelOfferClosed, newValue) } }
     var trioOnboardingClosed: Bool { get { bool(\.trioOnboardingClosed, .trioOnboardingClosed) } set { write(\.trioOnboardingClosed, .trioOnboardingClosed, newValue) } }
@@ -676,7 +678,7 @@ final class AppSettings {
             case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
             case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
-            case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
+            case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .lastIMDSection, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
             }
         }
     }

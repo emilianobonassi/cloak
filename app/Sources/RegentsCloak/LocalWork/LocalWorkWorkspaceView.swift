@@ -184,8 +184,15 @@ struct LocalWorkWorkspaceView: View {
         case .imd:
             let route = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                 allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
-            IMDWorkspaceView(store: imd, connection: route, chatAvailable: chatAvailable) { draft in
-                openDraft(draft, from: LocalWorkTab.imd.rawValue)
+            IMDWorkspaceView(
+                store: imd,
+                settings: settings,
+                supervisor: supervisor,
+                connection: route,
+                chatAvailable: chatAvailable,
+                onExternalURL: { confirmExternalURL = $0 }
+            ) { draft in
+                openDraft(draft, from: LocalWorkTab.imd.rawValue, tab: .imd)
             }
         case .arkhai:
             ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in

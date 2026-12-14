@@ -44,6 +44,7 @@ pub mod hermes;
 pub mod hyperv_guest;
 #[cfg(windows)]
 mod hyperv_boot_files;
+pub mod imd;
 pub mod jcs;
 pub mod job_record;
 pub mod knowledge_history;

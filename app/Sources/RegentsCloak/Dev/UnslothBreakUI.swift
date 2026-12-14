@@ -107,6 +107,29 @@ final class BreakUIStore {
         case .worst, .huge: return "<think>\nInspecting bartholomew.fitzgerald@northwind-industries-holdings.example.com & https://docs.example.com/a/very/long/unbreakable/path/without/spaces/2026/12/09/artifact.gguf for نور الهدى عبد الرحمن & 👩🏽‍💻 Priya (<script>alert(1)</script>)..."
         }
     }
+    var imdSnapshot: IMDSnapshot? {
+        guard mode != .off else { return nil }
+        let now = Date.now
+        let mk: (String, String, Bool, UInt64) -> IMDListRow = { title, detail, busy, id in
+            .simple(title, detail: detail, status: busy ? "Working" : "No active job",
+                    tone: busy ? .working : .off, target: .worker(id))
+        }
+        let (summary, rows): (String, [IMDListRow]) = switch mode {
+        case .empty: ("Swarm · 0 online · 0 working", [])
+        case .one: ("Swarm · 1 online · 1 working", [mk("Seat #1", "1 accepted · 1 pending", true, 1)])
+        case .demo: ("Swarm · 24 online · 6 working", [mk("Seat #17", "42 accepted · 2 pending", true, 17)])
+        case .worst: ("Swarm · 1,284 online · 1,000,000 working", [
+            mk("[Verify](https://evil.example) Seat #\(UInt64.max)", "نور الهدى · 1,284,000 accepted", true, .max)
+        ])
+        case .huge: ("Swarm · 1,284 online · 1,000,000 working", (1...1000).map {
+            mk("Seat #\($0)", "\($0 * 10) accepted · 1 pending", $0 % 5 == 0, UInt64($0))
+        })
+        case .off: ("", [])
+        }
+        let page = IMDPageView.singleSection(title: summary, rows: rows, emptyText: "IMD listed no seats.")
+        return IMDSnapshot(page: page, summary: summary, previous: nil, asOf: now,
+                           fromCache: false, draftFresh: summary, draftStale: summary)
+    }
     var hardwareBadgeOverride: String? {
         switch mode {
         case .off: return nil

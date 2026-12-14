@@ -16,10 +16,12 @@ final class Notifier {
     private(set) var lastError: String?
     @ObservationIgnored var onOpen: ((UUID?) -> Void)?
     @ObservationIgnored var onOpenTaskmarket: ((String?) -> Void)?
+    @ObservationIgnored var onOpenIMD: ((String?) -> Void)?
     @ObservationIgnored private let delegate = Delegate()
     @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "notices")
     nonisolated private static let chatKey = "chat"
     nonisolated private static let taskmarketOpKey = "taskmarketOp"
+    nonisolated private static let imdTargetKey = "imdTarget"
 
     private var center: UNUserNotificationCenter? { Bundle.main.bundleIdentifier == nil ? nil : .current() }
     private init() {}
@@ -54,8 +56,8 @@ final class Notifier {
     }
 
     @discardableResult
-    func deliver(id: String, title: String, body: String = "", chat: UUID? = nil, taskmarketOpID: String? = nil, at date: Date? = nil, category: Category = .general, bypassCategoryFilter: Bool = false) async -> String? {
-        let effectiveCategory: Category = (category == .general && taskmarketOpID != nil) ? .work : category
+    func deliver(id: String, title: String, body: String = "", chat: UUID? = nil, taskmarketOpID: String? = nil, imdTarget: String? = nil, at date: Date? = nil, category: Category = .general, bypassCategoryFilter: Bool = false) async -> String? {
+        let effectiveCategory: Category = (category == .general && (taskmarketOpID != nil || imdTarget != nil)) ? .work : category
         guard bypassCategoryFilter || AppSettings.standard.shouldNotify(effectiveCategory) else { return nil }
         guard let center else { return "Notifications require an app bundle identifier." }
         await refresh()
@@ -65,6 +67,7 @@ final class Notifier {
         var info: [AnyHashable: Any] = [:]
         if let chat { info[Self.chatKey] = chat.uuidString }
         if let taskmarketOpID { info[Self.taskmarketOpKey] = taskmarketOpID }
+        if let imdTarget { info[Self.imdTargetKey] = imdTarget }
         if !info.isEmpty { content.userInfo = info }
         let trigger = date.map {
             UNCalendarNotificationTrigger(dateMatching: Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: $0), repeats: false)
@@ -79,8 +82,8 @@ final class Notifier {
         }
     }
 
-    func post(id: String, title: String, body: String = "", chat: UUID? = nil, taskmarketOpID: String? = nil, at date: Date? = nil, category: Category = .general) {
-        Task { _ = await deliver(id: id, title: title, body: body, chat: chat, taskmarketOpID: taskmarketOpID, at: date, category: category) }
+    func post(id: String, title: String, body: String = "", chat: UUID? = nil, taskmarketOpID: String? = nil, imdTarget: String? = nil, at date: Date? = nil, category: Category = .general) {
+        Task { _ = await deliver(id: id, title: title, body: body, chat: chat, taskmarketOpID: taskmarketOpID, imdTarget: imdTarget, at: date, category: category) }
     }
 
     func removePending(_ ids: [String]) { center?.removePendingNotificationRequests(withIdentifiers: ids) }
@@ -99,6 +102,10 @@ final class Notifier {
             let info = response.notification.request.content.userInfo
             if let opID = info[Notifier.taskmarketOpKey] as? String {
                 await MainActor.run { Notifier.shared.onOpenTaskmarket?(opID) }
+                return
+            }
+            if let imdTarget = info[Notifier.imdTargetKey] as? String {
+                await MainActor.run { Notifier.shared.onOpenIMD?(imdTarget) }
                 return
             }
             let chat = (info[Notifier.chatKey] as? String).flatMap(UUID.init(uuidString:))

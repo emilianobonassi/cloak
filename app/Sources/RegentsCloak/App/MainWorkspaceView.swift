@@ -54,7 +54,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
-        case .imd: "Live decentralized inference market quotes, routing, and latency monitor."
+        case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
         case .arkhai: "Escrowed software and task verification contracts with local review."
         case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
@@ -62,7 +62,8 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     }
     var websiteURL: URL? {
         switch self {
-        case .overview, .imd: nil
+        case .overview: nil
+        case .imd: URL(string: "https://explorer.imd.fun")
         case .darkbloom: URL(string: "https://darkbloom.ai")
         case .antseed: URL(string: "https://antseed.ai")
         case .taskmarket: URL(string: "https://daydreams.systems")
@@ -79,7 +80,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: ["antseed", "colony", "p2p", "seller", "compute"]
         case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
         case .poidh: ["poidh", "bounty", "bounties", "proof"]
-        case .imd: ["imd", "quotes", "market", "routing", "monitor"]
+        case .imd: ["imd", "swarm", "workers", "jobs", "goals", "seats", "request"]
         case .arkhai: ["arkhai", "scm", "escrow", "contracts"]
         case .bio: ["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]
         case .yukon: ["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]

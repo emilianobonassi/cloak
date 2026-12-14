@@ -87,6 +87,9 @@ extension AppDelegate {
         Notifier.shared.onOpenTaskmarket = { [unowned self] _ in
             self.showLocalWork(tab: .taskmarket)
         }
+        Notifier.shared.onOpenIMD = { [unowned self] _ in
+            self.showLocalWork(tab: .imd)
+        }
         Notifier.shared.start()
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }

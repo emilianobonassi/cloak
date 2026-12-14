@@ -207,6 +207,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
         "agent_home" => dispatch_agent_home(op, params),
+        "imd" => dispatch_imd(op, params),
         "regents_agent" if op == "regents_agent.run" => {
             let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::AgentRequest);
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
@@ -1879,5 +1880,127 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
             "unknown_op",
             format!("unsupported starfish op: {op}"),
         )),
+    }
+}
+
+fn imd_err(e: cloak_core::imd::client::ImdClientError) -> FfiError {
+    match &e {
+        cloak_core::imd::client::ImdClientError::RateLimited { retry_after_rfc3339, .. } => {
+            FfiError::new(format!("imd_rate_limited:{retry_after_rfc3339}"), e.to_string())
+        }
+        cloak_core::imd::client::ImdClientError::UnsupportedProtocol(v) => {
+            FfiError::new(format!("imd_unsupported_protocol:{v}"), e.to_string())
+        }
+        _ => FfiError::new(e.code(), e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImdPolicyParams {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
+    security_profile: Option<SecurityProfile>,
+    #[serde(default)]
+    offline_session_enforced: bool,
+    #[serde(default = "default_true")]
+    via_tor: bool,
+    #[serde(default)]
+    tor_socks_proxy: Option<String>,
+}
+
+impl ImdPolicyParams {
+    fn resolve(&self) -> (PathBuf, cloak_core::imd::ImdPolicyInput) {
+        let (profile, offline) = effective_regents_policy(
+            self.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+            self.offline_session_enforced,
+        );
+        let dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
+        let policy = cloak_core::imd::ImdPolicyInput {
+            security_profile: profile,
+            offline_session_enforced: offline,
+            via_tor: self.via_tor,
+            tor_socks_proxy: self.tor_socks_proxy.clone(),
+        };
+        (dir, policy)
+    }
+}
+
+#[inline(never)]
+fn dispatch_imd(op: &str, params: Value) -> FfiResult {
+    use cloak_core::imd::{
+        ImdController,
+        client::ImdNetworkPolicy,
+        models::{ImdRoute, parse_imd_lookup},
+    };
+    match op {
+        "imd.state" => {
+            let p: ImdPolicyParams = parse_params(params)?;
+            let (dir, policy) = p.resolve();
+            val(ImdController::load_state(&dir, &policy))
+        }
+        "imd.inspect" => {
+            let p = ffi_params!(
+                params;
+                #[serde(flatten)] base: ImdPolicyParams,
+                route: ImdRoute,
+                #[serde(default)] previous_summary: Option<String>,
+                #[serde(default)] request_id: Option<String>,
+            );
+            let (_, policy) = p.base.resolve();
+            let tor_ready = policy.to_network_policy().tor_ready;
+            let req_prof = p.base.security_profile.unwrap_or(SecurityProfile::LocalOnly);
+            let (req_off, via_tor) = (p.base.offline_session_enforced, p.base.via_tor);
+            let live = move || {
+                let (lp, lo) = effective_regents_policy(req_prof, req_off);
+                ImdNetworkPolicy { profile: lp, offline: lo, via_tor, tor_ready }
+            };
+            let reply = ffi_runtime()
+                .block_on(ImdController::inspect_live(
+                    &p.route, &policy, live, p.previous_summary.as_deref(), p.request_id.as_deref(),
+                ))
+                .map_err(imd_err)?;
+            val(reply)
+        }
+        "imd.cancel" => {
+            let p = ffi_params!(params; request_id: String);
+            ImdController::cancel(&p.request_id);
+            Ok(json!({ "cancelled": true }))
+        }
+        "imd.watch_add" => {
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                input: String, #[serde(default)] label: Option<String>,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(ImdController::add_watch_target(&dir, &p.input, p.label.as_deref()).map_err(FfiError::invalid)?)
+        }
+        "imd.watch_remove" => {
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>, kind: String, value: String,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(ImdController::remove_watch_target(&dir, &p.kind, &p.value).map_err(FfiError::invalid)?)
+        }
+        "imd.parse_lookup" => {
+            let p = ffi_params!(params; input: String);
+            Ok(json!({ "route": parse_imd_lookup(&p.input) }))
+        }
+        "imd.check_draft" => {
+            let p = ffi_params!(
+                params; output_kind: String, brief: String,
+                #[serde(default)] public_source_url: Option<String>,
+                #[serde(default)] private_terms: Vec<String>,
+                #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            let res = ImdController::check_draft_disclosure(
+                &p.output_kind, &p.brief, p.public_source_url.as_deref(),
+                &p.private_terms, &p.private_corpus,
+            )
+            .map_err(FfiError::invalid)?;
+            val(res)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported imd op: {op}"))),
     }
 }
