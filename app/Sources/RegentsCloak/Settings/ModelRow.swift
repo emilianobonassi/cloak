@@ -63,12 +63,12 @@ struct ModelRow: View {
                         HStack(alignment: .firstTextBaseline) {
                             Image(systemName: chosen ? "largecircle.fill.circle" : "circle")
                                 .foregroundStyle(chosen ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
-                            Text(label).multilineTextAlignment(.leading)
+                            Text(verbatim: label).multilineTextAlignment(.leading).lineLimit(2).truncationMode(.middle)
                         }.contentShape(.rect)
                     }
                     .buttonStyle(.plain).disabled(!download.fits || needsRepair || checkError != nil)
                     .accessibilityAddTraits(chosen ? .isSelected : [])
-                } else { Text(label) }
+                } else { Text(verbatim: label).lineLimit(2).truncationMode(.middle) }
                 if let record {
                     InfoButton(record.name, note: "\(record.engine) · \(record.license) · rev \(record.revision.prefix(8))\n\n\(record.evidence)")
                 }
@@ -88,40 +88,45 @@ struct ModelRow: View {
                 Text(record.map { "Needs at least \($0.minMacRAMGiB) GB of memory." } ?? "This Mac can’t run the model.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            HStack(spacing: 8) {
+            let statusGroup = HStack(spacing: 8) {
                 StatusPill(status.text, status.tone).fixedSize()
                 if !download.isUnderWay && (download.done == 0 || download.state == .installed) {
-                    Text(DownloadSection.text(download.total)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(DownloadSection.text(download.total)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
-                Spacer(minLength: 0)
+            }
+            let actionButtons = HStack(spacing: 8) {
                 if download.state == .installed {
                     if checkingFiles {
-                        Button("Cancel") { checkingFiles = false }
+                        Button("Cancel") { checkingFiles = false }.fixedSize()
                     } else if needsRepair {
-                        Button("Repair") { download.repair() }.disabled(download.blocked != nil)
+                        Button("Repair") { download.repair() }.fixedSize().disabled(download.blocked != nil)
                     } else if let onOpenChat, selectable, download.fits {
                         if download.verification != .verified {
-                            Button(checkError == nil ? "Verify" : "Retry") { checkingFiles = true }
+                            Button(checkError == nil ? "Verify" : "Retry") { checkingFiles = true }.fixedSize()
                                 .tip("Check every model file against its SHA-256 hash.")
                         }
                         if checkError == nil {
-                            Button("Chat", action: onOpenChat).disabled(chatRequirement != nil)
+                            Button("Chat", action: onOpenChat).fixedSize().disabled(chatRequirement != nil)
                                 .tip(chatRequirement ?? "Select \(label) and open Local Chat.")
                         }
                     }
                 } else {
                     if download.isUnderWay {
-                        Button("Pause") { download.pause() }
+                        Button("Pause") { download.pause() }.fixedSize()
                     } else {
-                        Button(download.resumeTitle) { download.start() }.disabled(download.blocked != nil)
+                        Button(download.resumeTitle) { download.start() }.fixedSize().disabled(download.blocked != nil)
                     }
                     if download.isReplacing || download.isUnderWay || download.hasPartials || download.state == .stopped(.paused) {
-                        Button("Cancel") { cancelling = true }
+                        Button("Cancel") { cancelling = true }.fixedSize()
                     }
                 }
                 if !download.rewords, !download.isReplacing, !download.isUnderWay, !download.hasPartials, download.done > 0, !checkingFiles {
                     SymbolButton("Remove \(label)", symbol: "trash") { removing = true }.overhanging()
                 }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { statusGroup; Spacer(minLength: 4); actionButtons }
+                VStack(alignment: .leading, spacing: 6) { statusGroup; HStack { Spacer(minLength: 0); actionButtons } }
             }.buttonStyle(.cloakPush).controlSize(.small)
             if let updateInfo, download.state == .installed || download.isReplacing {
                 Text("\(updateInfo.summary) This Cloak release uses the version in its catalog.").font(.caption).foregroundStyle(.secondary)
@@ -141,7 +146,10 @@ struct ModelRow: View {
                     }.font(.caption)
                 }
                 if !needsRepair, checkError == nil, let chatRequirement {
-                    Text(chatRequirement).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: chatRequirement).font(.caption).foregroundStyle(.secondary)
+                }
+                if let removalError = download.removalError {
+                    Text(verbatim: removalError).font(.caption).foregroundStyle(.red)
                 }
             } else {
                 if download.isReplacing {
@@ -191,6 +199,7 @@ struct ModelRow: View {
     }
 
     private var problem: String? {
+        if let removalError = download.removalError { return removalError }
         guard !download.isUnderWay, download.fits else { return nil }
         if let block = download.blocked { return DownloadSection.text(block) }
         if download.isReplacing, case .stopped(.mismatch(let file)) = download.state {

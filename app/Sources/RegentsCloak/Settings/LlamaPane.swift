@@ -20,8 +20,10 @@ struct LlamaPane: View {
     var preview: PreviewState? = nil
     var onOpenSwarm: (() -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discovered: [DiscoveredLocalModel] = []
     @State private var scanningServers = false
+    @State private var scanServersTask: Task<Void, Never>?
     @State private var lastScannedAt: Date?
     @State private var showMoreModels = false
     @State private var ggufBadges: [String: [String]] = [:]
@@ -29,6 +31,8 @@ struct LlamaPane: View {
     @State private var updateCheck: Task<Void, Never>?
     @State private var updateCheckState: UpdateCheckState = .idle
     @State private var refreshingList = false
+    @State private var refreshListTask: Task<Void, Never>?
+    @State private var refreshMatrixTask: Task<Void, Never>?
     @State private var listRefreshState: ListRefreshState = .idle
     @State private var newlyAddedModelIDs: [String] = []
     @State private var extraMatrixModels: [EvaluatedMatrixModelDTO] = []
@@ -157,42 +161,53 @@ struct LlamaPane: View {
                 let pinnedAvailable = availableModels.filter { !newSet.contains($0.model.name) && pinnedSet.contains($0.model.name) }
                 let otherAvailable = availableModels.filter { !newSet.contains($0.model.name) && !pinnedSet.contains($0.model.name) }
                 Section {
+                    let rowTransition: AnyTransition = reduceMotion ? .identity : .asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity)
                     ForEach(extraMatrixModels) { entry in
-                        NewMatrixModelRow(entry: entry).transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
+                        NewMatrixModelRow(entry: entry).transition(rowTransition)
                     }
                     ForEach(newlyAddedDownloads, id: \.model.name) { download in
                         modelRow(download, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: pinnedSet.contains(download.model.name), isNew: true)
-                            .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
+                            .transition(rowTransition)
                     }
                     if (!extraMatrixModels.isEmpty || !newlyAddedDownloads.isEmpty) && (!pinnedAvailable.isEmpty || !otherAvailable.isEmpty) { Divider().opacity(0.45) }
                     ForEach(pinnedAvailable, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
                     if !pinnedAvailable.isEmpty && !otherAvailable.isEmpty { Divider().opacity(0.45) }
                     ForEach(otherAvailable, id: \.model.name) { modelRow($0, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
                 } header: {
-                    HStack(spacing: 6) {
-                        Text("Available to Install")
-                        Text("\(availableModels.count + extraMatrixModels.count)").font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule())
-                        Button { refreshAvailableList() } label: {
-                            HStack(spacing: 4) {
-                                if effRefreshingList { ProgressView().controlSize(.mini); Text("Refreshing…") }
-                                else { Image(systemName: "arrow.clockwise").font(.caption2); Text("Refresh List") }
-                            }
+                    let countBadge = Text("\(availableModels.count + extraMatrixModels.count)").font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule()).fixedSize()
+                    let refreshBtn = Button { refreshAvailableList() } label: {
+                        HStack(spacing: 4) {
+                            if effRefreshingList { ProgressView().controlSize(.mini); Text("Refreshing…") }
+                            else { Image(systemName: "arrow.clockwise").font(.caption2); Text("Refresh List") }
                         }
-                        .buttonStyle(.borderless).font(.caption).disabled(effRefreshingList)
-                        .tip("Check for newly approved models compatible with this Mac.")
+                    }
+                    .buttonStyle(.borderless).font(.caption).fixedSize().disabled(effRefreshingList)
+                    .tip("Check for newly approved models compatible with this Mac.")
+                    let statusBadge = Group {
                         if !effRefreshingList {
                             if effListRefreshState == .upToDate {
-                                Label("List unchanged", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+                                Label("List unchanged", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary).fixedSize()
                             } else if case .added(let count) = effListRefreshState {
-                                Text("+\(count) new").font(.caption.weight(.medium)).foregroundStyle(.tint)
+                                Text("+\(count) new").font(.caption.weight(.medium)).foregroundStyle(.tint).fixedSize()
                             }
                         }
-                        Spacer(minLength: 6)
-                        Text("Ranked for \(hardware.summaryBadge)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    let rankedLabel = Text(verbatim: "Ranked for \(hardware.summaryBadge)").font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text("Available to Install").fixedSize()
+                            countBadge; refreshBtn; statusBadge
+                            Spacer(minLength: 6)
+                            rankedLabel
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) { Text("Available to Install").fixedSize(); countBadge; Spacer(minLength: 4); refreshBtn; statusBadge }
+                            rankedLabel
+                        }
                     }
                     if !effRefreshingList, case .notice(let message) = effListRefreshState {
-                        Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 } footer: {
                     HStack(spacing: 4) {
@@ -247,9 +262,17 @@ struct LlamaPane: View {
         }
         .onAppear { refresh(); refreshMatrix(); scanLocalServers(); inspectInstalledGGUFs(); loadUserOverrides(); if settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced { checkModelUpdates(manual: false) } }
         .onReturn { refresh(); refreshMatrix(); scanLocalServers(); inspectInstalledGGUFs(); loadUserOverrides() }
-        .onDisappear { clearPublisherCheck() }
+        .onDisappear {
+            clearPublisherCheck()
+            refreshListTask?.cancel(); refreshListTask = nil; refreshingList = false
+            refreshMatrixTask?.cancel(); refreshMatrixTask = nil
+            scanServersTask?.cancel(); scanServersTask = nil; scanningServers = false
+        }
         .onChange(of: settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced) { _, allowed in
-            if !allowed { clearPublisherCheck() }
+            if !allowed {
+                clearPublisherCheck()
+                refreshListTask?.cancel(); refreshListTask = nil; refreshingList = false
+            }
         }
         .onChange(of: downloads.map(\.state)) { refresh(); inspectInstalledGGUFs() }
         .onChange(of: Launch.supervisor.runtimePacks.state(for: .vmlx).isBusy, initial: true) { _, busy in if busy { trackedVmlxDownload = true } }
@@ -377,8 +400,11 @@ struct LlamaPane: View {
             if let ext = externalSelection, !discovered.contains(where: { $0.baseURL == ext.baseURL && $0.modelID == ext.modelID }) {
                 HStack(spacing: 8) {
                     Image(systemName: "largecircle.fill.circle").foregroundStyle(.tint).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) { Text(ext.displayName).fontWeight(.medium); Text(ext.serverName).font(.caption).foregroundStyle(.secondary) }
-                    Spacer(); StatusPill("Not running", .attention)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: ext.displayName).fontWeight(.medium).lineLimit(2).truncationMode(.middle).tip(ext.modelID)
+                        Text(verbatim: ext.serverName).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(); StatusPill("Not running", .attention).fixedSize()
                 }.tip(ext.baseURL.absoluteString)
             }
             if scanningServers && discovered.isEmpty {
@@ -386,26 +412,48 @@ struct LlamaPane: View {
             } else if discovered.isEmpty {
                 HStack(spacing: 4) {
                     Text("No server apps running on this Mac.").font(.callout).foregroundStyle(.secondary)
-                    InfoButton("Servers Checked", note: "Splash on port 8000, TensorFold on 8080, mlx-serve on 11234, LM Studio on 1234, Ollama on 11434, and Darkbloom Local.")
+                    InfoButton("Servers Checked", note: "Splash on port 8000, TensorFold on 8080, mlx-serve on 11234, LM Studio on 1234, Ollama on 11434, oMLX, mlx-exl3, and Darkbloom Local.")
                 }.frame(minHeight: 26, alignment: .leading)
             } else {
                 ForEach(discovered) { model in
                     let selected = externalSelection?.baseURL == model.baseURL && externalSelection?.modelID == model.modelID
                     let caps = LocalModelCatalog.externalCapabilities(server: model.server, modelID: model.modelID)
+                    let serverTitle = model.serverVersion.map { "\(model.server.rawValue) \($0)" } ?? model.server.rawValue
                     Button { settings.selectExternalLocal(model) } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: selected ? "largecircle.fill.circle" : "circle").foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.displayName).fontWeight(selected ? .semibold : .regular)
-                                HStack(spacing: 5) {
-                                    Text(model.server.rawValue).font(.caption).foregroundStyle(.secondary)
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                .padding(.top, 2).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: model.displayName)
+                                    .fontWeight(selected ? .semibold : .regular)
+                                    .lineLimit(2).truncationMode(.middle).tip(model.modelID)
+                                TMFlowLayout(spacing: 5) {
+                                    Text(verbatim: serverTitle).font(.caption).foregroundStyle(.secondary).fixedSize()
+                                    if let health = model.healthStatus?.lowercased(), health.contains("warm") || health.contains("load") {
+                                        StatusPill(health.contains("load") ? "Loading…" : "Warming…", .attention).fixedSize()
+                                    }
+                                    // Always render security/trust/caveat badges first and never hide behind overflow.
+                                    ForEach(model.caveatBadges, id: \.self) { caveat in
+                                        let isWarning = caveat.localizedCaseInsensitiveContains("upgrade")
+                                            || caveat.localizedCaseInsensitiveContains("unverified")
+                                            || caveat.localizedCaseInsensitiveContains("greedy")
+                                            || caveat.localizedCaseInsensitiveContains("disk")
+                                            || caveat.localizedCaseInsensitiveContains("lossy")
+                                        Text(verbatim: caveat)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(isWarning ? Color.orange : .secondary)
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background((isWarning ? Color.orange : Color.primary).opacity(0.10), in: Capsule())
+                                            .fixedSize()
+                                    }
                                     ForEach(caps.badges, id: \.self) { pill in
-                                        Text(pill).font(.caption2.weight(.medium)).foregroundStyle(pill == "Photos" ? Color.accentColor : .secondary)
-                                            .padding(.horizontal, 5).padding(.vertical, 1).background((pill == "Photos" ? Color.accentColor : Color.primary).opacity(0.08), in: Capsule())
+                                        Text(verbatim: pill).font(.caption2.weight(.medium)).foregroundStyle(pill == "Photos" ? Color.accentColor : .secondary)
+                                            .padding(.horizontal, 5).padding(.vertical, 1).background((pill == "Photos" ? Color.accentColor : Color.primary).opacity(0.08), in: Capsule()).fixedSize()
                                     }
                                 }
                             }
-                            Spacer()
+                            Spacer(minLength: 4)
                             if selected { Image(systemName: "checkmark").font(.callout.weight(.semibold)).foregroundStyle(.tint).accessibilityLabel("Selected") }
                         }.contentShape(.rect)
                     }
@@ -417,7 +465,7 @@ struct LlamaPane: View {
                 Text("Local Servers"); Spacer()
                 if scanningServers { ProgressView().controlSize(.mini) }
                 else if let lastScannedAt { Text("Checked \(lastScannedAt.formatted(date: .omitted, time: .standard))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
-                if externalSelection != nil { Button("Use Built-in") { settings.selectExternalLocal(nil) }.buttonStyle(.borderless).font(.caption) }
+                if externalSelection != nil { Button("Use Built-in") { settings.selectExternalLocal(nil) }.buttonStyle(.borderless).font(.caption).fixedSize() }
                 Button { scanLocalServers() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .buttonStyle(.borderless).accessibilityLabel("Refresh local server models").disabled(scanningServers).tip("Look for server apps running on this Mac.")
             }
@@ -466,8 +514,8 @@ struct LlamaPane: View {
                 }
             }
             if let rep = overridesReport, !rep.overrides.isEmpty {
-                Text("Loaded \(rep.overrides.count) custom override\(rep.overrides.count == 1 ? "" : "s"): \(rep.overrides.map(\.id).joined(separator: ", "))")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: "Loaded \(rep.overrides.count) custom override\(rep.overrides.count == 1 ? "" : "s"): \(rep.overrides.map(\.id).joined(separator: ", "))")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let diags = overridesReport?.diagnostics, !diags.isEmpty {
                 ForEach(Array(diags.prefix(6).enumerated()), id: \.offset) { _, d in
@@ -626,12 +674,19 @@ struct LlamaPane: View {
         let ctx = hardwareMatrixContext(), profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, started = ContinuousClock.now
         let known = Array(baselineMatrixModelIDs.union(downloads.map(\.model.name)).union(extraMatrixModels.map(\.model.id)))
         let builtInNames = Set(downloads.map(\.model.name))
+        let reduce = reduceMotion
         refreshingList = true
-        Task.detached(priority: .utility) {
+        refreshListTask?.cancel()
+        refreshListTask = Task.detached(priority: .utility) {
             let res = try? CloakFFI.refreshModelMatrix(dataDir: ctx.dir, profile: profile, offlineSession: offline, platform: "macos", ramGiB: ctx.ramGiB, backend: "metal", chipTier: ctx.tier, freeDiskGiB: ctx.diskGiB, knownModelIds: known)
             let elapsed = started.duration(to: .now)
             if elapsed < .milliseconds(450) { try? await Task.sleep(for: .milliseconds(450) - elapsed) }
             await MainActor.run {
+                refreshingList = false
+                refreshListTask = nil
+                guard !Task.isCancelled,
+                      settings.securityProfile.rawValue == profile,
+                      settings.offlineSessionEnforced == offline else { return }
                 if let res {
                     matrixResolution = res.resolution
                     baselineMatrixModelIDs.formUnion(res.resolution.allowedModels.map(\.model.id))
@@ -640,7 +695,7 @@ struct LlamaPane: View {
                     let existingExtra = Set(extraMatrixModels.map(\.model.id))
                     let newExtra = res.resolution.allowedModels.filter { addedSet.contains($0.model.id) && !builtInNames.contains($0.model.id) && ($0.model.builtInModelName.map { !builtInNames.contains($0) } ?? true) && !existingExtra.contains($0.model.id) }
                     let totalNew = newBuiltIn.count + newExtra.count
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.84)) {
+                    let apply = {
                         if !newBuiltIn.isEmpty { newlyAddedModelIDs.insert(contentsOf: newBuiltIn, at: 0) }
                         if !newExtra.isEmpty { extraMatrixModels.insert(contentsOf: newExtra, at: 0) }
                         listRefreshState = switch res.status {
@@ -650,8 +705,8 @@ struct LlamaPane: View {
                         default: .notice("Refresh unavailable · Using local list")
                         }
                     }
+                    if reduce { apply() } else { withAnimation(.spring(response: 0.38, dampingFraction: 0.84), apply) }
                 } else { listRefreshState = .notice("Refresh unavailable · Using local list") }
-                refreshingList = false
             }
         }
     }
@@ -669,15 +724,32 @@ struct LlamaPane: View {
     private func refresh() { freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support); downloads.forEach { $0.refreshAsync() }; adapterDownloads.values.forEach { $0.refreshAsync() } }
     private func refreshMatrix() {
         let ctx = hardwareMatrixContext()
-        Task.detached(priority: .utility) { let res = try? CloakFFI.resolveModelMatrix(dataDir: ctx.dir, platform: "macos", ramGiB: ctx.ramGiB, backend: "metal", chipTier: ctx.tier, freeDiskGiB: ctx.diskGiB); await MainActor.run { matrixResolution = res; if let res { baselineMatrixModelIDs.formUnion(res.allowedModels.map(\.model.id)) } } }
+        refreshMatrixTask?.cancel()
+        refreshMatrixTask = Task.detached(priority: .utility) {
+            let res = try? CloakFFI.resolveModelMatrix(dataDir: ctx.dir, platform: "macos", ramGiB: ctx.ramGiB, backend: "metal", chipTier: ctx.tier, freeDiskGiB: ctx.diskGiB)
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                matrixResolution = res
+                if let res { baselineMatrixModelIDs.formUnion(res.allowedModels.map(\.model.id)) }
+            }
+        }
     }
     private static func statusPill(_ status: TestedModelRecord.QualificationStatus) -> StatusPill {
         let tone: Tone = switch status { case .verifiedDefault, .verifiedAlternative: .ready; case .evaluationCandidate: .off; case .experimentalEngine: .attention }
         return StatusPill(status.badge, tone)
     }
     private func scanLocalServers() {
-        guard !scanningServers else { return }; scanningServers = true
-        Task { discovered = await LocalServerDiscovery.discover(); lastScannedAt = .now; scanningServers = false }
+        guard !scanningServers else { return }
+        scanningServers = true
+        scanServersTask?.cancel()
+        scanServersTask = Task {
+            let found = await LocalServerDiscovery.discover()
+            guard !Task.isCancelled else { return }
+            discovered = found
+            lastScannedAt = .now
+            scanningServers = false
+            scanServersTask = nil
+        }
     }
 }
 
@@ -725,12 +797,12 @@ private struct NewMatrixModelRow: View {
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(m.displayName)
+                    Text(verbatim: m.displayName).lineLimit(2).truncationMode(.middle)
                     Text("NEW").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
                         .padding(.horizontal, 5).padding(.vertical, 1.5).background(Color.accentColor, in: Capsule()).fixedSize()
                     InfoButton(m.displayName, note: "\(m.runtime) · \(m.license) · rev \(m.revision.prefix(8))\n\n\(m.summary)")
                 }
-                Text("\(entry.fitNote) · \(m.contextTokens / 1000)K ctx").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text(verbatim: "\(entry.fitNote) · \(m.contextTokens / 1000)K ctx").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)

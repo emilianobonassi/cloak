@@ -13,11 +13,14 @@ struct LocalDataRecipeSheet: View {
     let initialConversations: [Conversation]
     let onClose: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var format: FormatOption = .chatml; @State private var sourceFiles: [URL] = []
     @State private var importedAgentConvs: [RecipeConversationInputDTO] = []; @State private var agentImportBadge: String?
     @State private var includePlaybooks = true; @State private var scrubSecrets = true; @State private var maskPII = true
     @State private var includeThinking = false; @State private var buildingMode: BuildMode?; @State private var importingAgents = false
     @State private var report: DataRecipeBuildReportDTO?; @State private var errorText: String?; @State private var warningsLimit = 4
+    @State private var buildTask: Task<Void, Never>?
+    @State private var importTask: Task<Void, Never>?
 
     private enum BuildMode { case preview, export }
     private var isBusy: Bool { buildingMode != nil || importingAgents }
@@ -90,7 +93,7 @@ struct LocalDataRecipeSheet: View {
                 }
 
                 if let errorText {
-                    Section { Label(errorText, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                    Section { Label { Text(verbatim: errorText) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
                 }
 
                 if let report = effReport {
@@ -113,7 +116,7 @@ struct LocalDataRecipeSheet: View {
                             Text("Tokens: \(report.totalTokens.formatted()) total · p50 \(report.p50Tokens.formatted()) · p95 \(report.p95Tokens.formatted())")
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let path = report.outputPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-                                Text("Saved owner-only dataset (train.jsonl / valid.jsonl): \(path)")
+                                Text(verbatim: "Saved owner-only dataset (train.jsonl / valid.jsonl): \(path)")
                                     .font(.caption2.monospaced()).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
                             }
@@ -123,7 +126,7 @@ struct LocalDataRecipeSheet: View {
                                     Spacer()
                                     CopyButton("Copy Command", side: 20, text: report.mlxLoraCommand)
                                 }
-                                Text(report.mlxLoraCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: report.mlxLoraCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         if !report.warnings.isEmpty {
@@ -132,7 +135,7 @@ struct LocalDataRecipeSheet: View {
                             LazyVStack(alignment: .leading, spacing: 4) {
                                 ForEach(Array(report.warnings.prefix(warningsLimit).enumerated()), id: \.offset) { _, w in
                                     let src = w.source.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    Text(src.isEmpty ? "• \(w.detail)" : "• \(src): \(w.detail)")
+                                    Text(verbatim: src.isEmpty ? "• \(w.detail)" : "• \(src): \(w.detail)")
                                         .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                                 }
                             }
@@ -155,7 +158,11 @@ struct LocalDataRecipeSheet: View {
                     }.id("dataset-report")
                 }
             }.formStyle(.grouped)
-                .onChange(of: report?.datasetSha256) { if report != nil { withAnimation { proxy.scrollTo("dataset-report", anchor: .bottom) } } }
+                .onChange(of: report?.datasetSha256) {
+                    guard report != nil else { return }
+                    if reduceMotion { proxy.scrollTo("dataset-report", anchor: .bottom) }
+                    else { withAnimation { proxy.scrollTo("dataset-report", anchor: .bottom) } }
+                }
             }
         } footer: {
             let closeBtn = Button("Close", role: .cancel) { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
@@ -172,6 +179,10 @@ struct LocalDataRecipeSheet: View {
             }
         }
         .modalEditingGuard(isBusy)
+        .onDisappear {
+            buildTask?.cancel(); buildTask = nil; buildingMode = nil
+            importTask?.cancel(); importTask = nil; importingAgents = false
+        }
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .environment(\.layoutDirection, BreakUIStore.shared.layoutDirection)
         #endif
@@ -199,13 +210,17 @@ struct LocalDataRecipeSheet: View {
         let files = sourceFiles.map(\.path), fmt = format.wireValue, playbooks = includePlaybooks, secrets = scrubSecrets, pii = maskPII, thinking = includeThinking
         let words = PrivacyShieldPolicy.parsePrivateTerms(settings.doorPrivateTerms)
         let ram = UInt64(max(MacHardwareProfile.current.memoryGiB, 8)) * 1_073_741_824, dataDir = Launch.layout.support.path
-        Task { @MainActor in
-            defer { buildingMode = nil }
+        buildTask?.cancel()
+        buildTask = Task { @MainActor in
+            defer { buildingMode = nil; buildTask = nil }
             do {
-                report = try await Task.detached(priority: .userInitiated) {
+                let built = try await Task.detached(priority: .userInitiated) {
                     try CloakFFI.buildLocalDataRecipe(format: fmt, conversations: convs, sourceFiles: files, dataDir: dataDir, includeTaskmarketPlaybooks: playbooks, scrubSecrets: secrets, maskPII: pii, privateWords: words, includeThinking: thinking, hostRamBytes: ram, outputPath: targetPath)
                 }.value
-            } catch { errorText = error.localizedDescription }
+                guard !Task.isCancelled else { return }
+                report = built
+            } catch is CancellationError { return }
+            catch { if !Task.isCancelled { errorText = error.localizedDescription } }
         }
     }
 
@@ -213,15 +228,18 @@ struct LocalDataRecipeSheet: View {
         guard !isBusy else { return }
         importingAgents = true; errorText = nil
         let home = FileManager.default.homeDirectoryForCurrentUser.path, words = PrivacyShieldPolicy.parsePrivateTerms(settings.doorPrivateTerms), sec = scrubSecrets, pii = maskPII
-        Task { @MainActor in
-            defer { importingAgents = false }
+        importTask?.cancel()
+        importTask = Task { @MainActor in
+            defer { importingAgents = false; importTask = nil }
             do {
                 let rep = try await Task.detached(priority: .userInitiated) {
                     try CloakFFI.importExternalAgentSessions(homeDir: home, scrubSecrets: sec, maskPII: pii, privateWords: words)
                 }.value
+                guard !Task.isCancelled else { return }
                 importedAgentConvs = rep.conversations
                 agentImportBadge = Self.formatAgentImportBadge(threads: rep.conversations.count, secrets: rep.secretsRedacted, pii: rep.piiMasked)
-            } catch { errorText = error.localizedDescription }
+            } catch is CancellationError { return }
+            catch { if !Task.isCancelled { errorText = error.localizedDescription } }
         }
     }
 }

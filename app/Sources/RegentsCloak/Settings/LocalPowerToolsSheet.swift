@@ -21,7 +21,19 @@ import SwiftUI
     func stop(_ owner: UUID) {
         if let run, run.owner == owner, !stopping, run.process.isRunning {
             stopping = true
-            run.process.terminate()
+            let proc = run.process
+            proc.terminate()
+            // SM-16: Escalate SIGTERM -> SIGKILL after 5s so a hung trainer never blocks sheet close forever.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+                if let self, self.run?.process === proc, !proc.isRunning {
+                    self.finish(proc)
+                }
+            }
         }
     }
 
@@ -50,7 +62,8 @@ struct LocalPowerToolsSheet: View {
     let onClose: () -> Void
     var initialTab: Tab = .adopt
 
-    @State private var tab: Tab = .adopt; @State private var adoptables: [AdoptableWeightCandidateDTO] = []; @State private var busy = false
+    @State private var tab: Tab = .adopt; @State private var adoptables: [AdoptableWeightCandidateDTO] = []; @State private var activeOps = 0
+    private var busy: Bool { activeOps > 0 }
     @State private var statusText: String?; @State private var errorText: String?; @State private var loraBase = "mlx-community/Qwen3.5-4B-MLX-4bit"
     @State private var loraDataDir = ""; @State private var loraIters = 100; @State private var loraMetrics: [LoraMetricsPointDTO] = []
     @State private var routines: [LocalRoutineSpecDTO] = []
@@ -115,8 +128,8 @@ struct LocalPowerToolsSheet: View {
                     case .draft: draftTab
                     case .routines: routinesTab
                     }
-                    if let errorText { Section { Label(errorText, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) } }
-                    if let statusText { Section { Text(statusText).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
+                    if let errorText { Section { Label { Text(verbatim: errorText) } icon: { Image(systemName: "exclamationmark.triangle.fill") }.font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) } }
+                    if let statusText { Section { Text(verbatim: statusText).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
                 }.formStyle(.grouped)
             }
         } footer: {
@@ -172,8 +185,8 @@ struct LocalPowerToolsSheet: View {
                         Circle().fill(item.fitsRam ? Color.green : Color.orange).frame(width: 7, height: 7)
                             .tip(item.fitsRam ? "Fits this Mac's RAM" : "May exceed comfortable RAM")
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.displayName).font(.callout).lineLimit(1).truncationMode(.middle)
-                            Text(metaParts.joined(separator: " · "))
+                            Text(verbatim: item.displayName).font(.callout).lineLimit(1).truncationMode(.middle)
+                            Text(verbatim: metaParts.joined(separator: " · "))
                                 .font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle)
                         }.tip("\(item.displayName)\n\(item.path)")
                         Spacer(minLength: 6)
@@ -232,7 +245,7 @@ struct LocalPowerToolsSheet: View {
         Section {
             if let target = effDiscovered.first {
                 LabeledContent("Target server") {
-                    Text(target.modelID).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(verbatim: target.modelID).font(.caption.monospaced()).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).help(target.modelID).textSelection(.enabled)
                 }
                 TextField("Draft model ID", text: $draftModelID, prompt: Text("e.g. qwen3-0.6b-draft")).textFieldStyle(.roundedBorder)
@@ -246,7 +259,7 @@ struct LocalPowerToolsSheet: View {
                     let ratioText = r.speedupRatio.isFinite ? " (\(r.speedupRatio.formatted(.number.precision(.fractionLength(2))))x)" : ""
                     HStack(alignment: .top, spacing: 8) {
                         StatusPill(r.keepEnabled ? "Recommended\(ratioText)" : "Not recommended", r.keepEnabled ? .ready : .off).fixedSize()
-                        Text(r.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: r.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else {
@@ -318,11 +331,11 @@ struct LocalPowerToolsSheet: View {
                         let modeStr = r.allowWebResearch ? "Redacted web" : "Offline"
                         HStack(alignment: .top, spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(r.title).font(.callout.weight(.medium)).lineLimit(2).tip("\(r.title)\n\(r.prompt)")
+                                Text(verbatim: r.title).font(.callout.weight(.medium)).lineLimit(2).tip("\(r.title)\n\(r.prompt)")
                                 HStack(spacing: 4) {
-                                    Text(cron.isEmpty ? "No schedule" : cron).monospaced()
+                                    Text(verbatim: cron.isEmpty ? "No schedule" : cron).monospaced()
                                     Text("·")
-                                    Text(modeStr)
+                                    Text(verbatim: modeStr)
                                 }.font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 6)
@@ -340,7 +353,7 @@ struct LocalPowerToolsSheet: View {
                 let countPart = "\(p.redactedEntities.formatted()) \(p.redactedEntities == 1 ? "item" : "items") redacted"
                 let prefix = mode.isEmpty ? countPart : "\(mode) · \(countPart)"
                 let note = p.note.trimmingCharacters(in: .whitespacesAndNewlines)
-                Text(note.isEmpty ? prefix : "\(prefix) — \(note)")
+                Text(verbatim: note.isEmpty ? prefix : "\(prefix) — \(note)")
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -412,35 +425,45 @@ struct LocalPowerToolsSheet: View {
         statusText = "Started MLX LoRA → \(outDir)"
         let total = UInt32(iters)
         Task.detached {
-            var step1Ms: UInt64?
-            do {
-                for try await line in pipe.fileHandleForReading.bytes.lines {
-                    let now = UInt64(Date().timeIntervalSince1970 * 1000)
-                    if let pt = try? CloakFFI.parseLoraMetricLine(line, totalIters: total, step1StartedMs: step1Ms, nowMs: now) {
-                        if pt.iter == 1, step1Ms == nil { step1Ms = now }
-                        await MainActor.run { if trainer.run?.process === p { loraMetrics = [pt] } }
+            // SM-16: Run stdout reader and process-exit waiter concurrently so grandchild FD
+            // inheritance cannot hang `bytes.lines` and wedge `LoraTrainer.shared` forever.
+            let readerTask = Task.detached {
+                var step1Ms: UInt64?
+                do {
+                    for try await line in pipe.fileHandleForReading.bytes.lines {
+                        if Task.isCancelled { break }
+                        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+                        if let pt = try? CloakFFI.parseLoraMetricLine(line, totalIters: total, step1StartedMs: step1Ms, nowMs: now) {
+                            if pt.iter == 1, step1Ms == nil { step1Ms = now }
+                            await MainActor.run { if trainer.run?.process === p { loraMetrics = [pt] } }
+                        }
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        await MainActor.run { if trainer.run?.process === p { errorText = "Couldn’t read all training progress." } }
                     }
                 }
-            } catch {
-                await MainActor.run { if trainer.run?.process === p { errorText = "Couldn’t read all training progress." } }
             }
-            for await status in exits {
-                await MainActor.run {
-                    if trainer.run?.process !== p { return }
-                    if trainer.stopping { statusText = "LoRA stopped." }
-                    else if status == 0 { statusText = "LoRA finished: \(outDir)" }
-                    else { statusText = "LoRA exited (\(status))." }
-                    trainer.finish(p)
-                }
+            var finalStatus: Int32 = -1
+            for await status in exits { finalStatus = status }
+            readerTask.cancel()
+            try? pipe.fileHandleForReading.close()
+            let exitCode = finalStatus
+            await MainActor.run {
+                if trainer.run?.process !== p { return }
+                if trainer.stopping { statusText = "LoRA stopped." }
+                else if exitCode == 0 { statusText = "LoRA finished: \(outDir)" }
+                else { statusText = "LoRA exited (\(exitCode))." }
+                trainer.finish(p)
             }
         }
     }
     private func runBusy(clearStatus: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
-        busy = true
+        activeOps += 1
         errorText = nil
         if clearStatus { statusText = nil }
         Task { @MainActor in
-            defer { busy = false }
+            defer { activeOps = max(0, activeOps - 1) }
             do { try await work() }
             catch { errorText = error.localizedDescription }
         }
