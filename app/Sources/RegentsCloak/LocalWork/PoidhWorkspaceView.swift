@@ -5,6 +5,7 @@ struct PoidhWorkspaceView: View {
     let store: PoidhStore
     let connection: WorkReadConnection
     let chatAvailable: Bool
+    let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
 
     private var networkNotice: String? {
@@ -14,7 +15,14 @@ struct PoidhWorkspaceView: View {
 
     var body: some View {
         let activeRead = connection.canRead ? store.pending : nil
-        PoidhBrowser(store: store, connection: connection, networkNotice: networkNotice, chatAvailable: chatAvailable, openChat: openChat)
+        PoidhBrowser(
+            store: store,
+            connection: connection,
+            networkNotice: networkNotice,
+            chatAvailable: chatAvailable,
+            onExternalURL: onExternalURL,
+            openChat: openChat
+        )
             .onChange(of: connection, initial: true) { _, next in store.connect(next) }
             .task(id: activeRead) {
                 if let activeRead { await store.load(activeRead) }
@@ -28,12 +36,27 @@ struct PoidhBrowser: View {
     let connection: WorkReadConnection
     let networkNotice: String?
     let chatAvailable: Bool
+    let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
     private var busy: Bool { store.request != nil }
 
+    private func scheduleDates(review: [PoidhBounty]) -> [Date] {
+        let now = Date.now
+        guard connection != .hidden else { return [now] }
+        var dates = [now]
+        if let staleAt = store.page?.received.addingTimeInterval(600), staleAt > now {
+            dates.append(staleAt)
+        }
+        let deadlines = (review.isEmpty ? store.results : review)
+            .compactMap { $0.stage == .voting && !$0.detailUnavailable ? $0.voteDeadline : nil }
+            .filter { $0 > now }
+        if let nextDeadline = deadlines.min() { dates.append(nextDeadline) }
+        return dates.sorted()
+    }
+
     var body: some View {
         let review = store.review
-        TimelineView(.periodic(from: .now, by: 60)) { tick in
+        TimelineView(.explicit(scheduleDates(review: review))) { tick in
             GeometryReader { area in
                 let compact = area.size.width < 700
                 VStack(spacing: 0) {
@@ -68,6 +91,7 @@ struct PoidhBrowser: View {
             HStack(spacing: 10) {
                 if count > 0 {
                     Button { store.focus = nil; store.failure = nil } label: { Label("Back", systemImage: "chevron.left") }
+                        .keyboardShortcut(.escape, modifiers: [])
                         .disabled(busy)
                 }
                 Text(count == 2 ? "Compare requirements" : count == 0 ? "Proof bounties" : "Proof requirements")
@@ -321,11 +345,18 @@ struct PoidhBrowser: View {
                     Text(PoidhBounty.mediaNote).font(.callout)
                     Group {
                         if networkNotice == nil {
-                            Link(bounty.id.url.absoluteString, destination: bounty.id.url).buttonStyle(.link)
+                            Button { onExternalURL(bounty.id.url) } label: {
+                                Text(verbatim: bounty.id.url.absoluteString)
+                            }
+                            .buttonStyle(.link)
+                            .help("Opens on poidh.xyz in your default browser after confirmation.")
+                            .accessibilityLabel("Open \(bounty.id.label) on poidh.xyz in browser")
                         } else {
                             Text(verbatim: bounty.id.url.absoluteString)
                         }
-                    }.environment(\.layoutDirection, .leftToRight)
+                    }
+                    .contextMenu { Button("Copy Link") { Clipboard.copy(bounty.id.url.absoluteString) } }
+                    .environment(\.layoutDirection, .leftToRight)
                 }
                 .frame(maxWidth: 760, alignment: .leading)
                 .padding(.bottom, 8)

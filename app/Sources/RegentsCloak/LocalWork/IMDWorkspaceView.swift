@@ -1,4 +1,5 @@
 import AppKit
+import CloakChat
 import CloakSupervisor
 import SwiftUI
 

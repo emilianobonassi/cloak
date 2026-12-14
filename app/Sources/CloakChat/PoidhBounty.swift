@@ -1,26 +1,26 @@
 import Foundation
 
 /// POIDH numbers bounties per network, including the old contracts in its website IDs.
-struct PoidhID: Hashable, Sendable {
-    enum Network: Int, CaseIterable, Identifiable {
+public struct PoidhID: Hashable, Sendable {
+    public enum Network: Int, CaseIterable, Identifiable, Sendable {
         case ethereum = 1, base = 8453, arbitrum = 42161
-        var id: Int { rawValue }
-        var name: String {
+        public var id: Int { rawValue }
+        public var name: String {
             switch self { case .ethereum: "Ethereum"; case .base: "Base"; case .arbitrum: "Arbitrum" }
         }
-        var slug: String { self == .ethereum ? "mainnet" : name.lowercased() }
-        var legacyCount: Int {
+        public var slug: String { self == .ethereum ? "mainnet" : name.lowercased() }
+        public var legacyCount: Int {
             switch self { case .ethereum: 0; case .base: 986; case .arbitrum: 180 }
         }
     }
 
-    let network: Network
-    let number: Int
-    var contractID: Int { number - network.legacyCount }
-    var label: String { "\(network.name) #\(number)" }
-    var url: URL { URL(string: "https://poidh.xyz/\(network.slug)/bounty/\(number)")! }
+    public let network: Network
+    public let number: Int
+    public var contractID: Int { number - network.legacyCount }
+    public var label: String { "\(network.name) #\(number)" }
+    public var url: URL { URL(string: "https://poidh.xyz/\(network.slug)/bounty/\(number)")! }
 
-    init(link: String) throws(PoidhError) {
+    public init(link: String) throws(PoidhError) {
         guard let match = link.wholeMatch(of: /https:\/\/poidh\.xyz\/([a-z]+)\/bounty\/([1-9][0-9]*)\/?/),
               let number = Int(match.2) else { throw PoidhError.link }
         guard match.1 != "degen" else { throw PoidhError.retired }
@@ -31,7 +31,7 @@ struct PoidhID: Hashable, Sendable {
     }
 }
 
-enum PoidhError: String, Error {
+public enum PoidhError: String, Error, Sendable {
     case link = "Use a POIDH bounty link like https://poidh.xyz/base/bounty/1271."
     case retired = "Degen is retired. Choose an Ethereum, Base or Arbitrum bounty."
     case network = "This network is unavailable. Choose Ethereum, Base or Arbitrum."
@@ -43,42 +43,42 @@ enum PoidhError: String, Error {
     case oversized = "The POIDH response exceeded 2 MB. Try another bounty."
 }
 
-struct PoidhBounty: Identifiable, Sendable {
-    enum Stage: String {
+public struct PoidhBounty: Identifiable, Sendable {
+    public enum Stage: String, Sendable {
         case open = "Open", voting = "Unresolved vote", accepted = "Accepted", completed = "Completed", canceled = "Canceled"
     }
 
     // The feed has flags only. The individual record includes the public discussion
     // and resolved voting state. Neither endpoint is a contract read.
-    struct Record: Decodable {
-        struct Extra: Decodable { let bountyId, chainId: Int }
-        struct Comment: Decodable { let authorAddress, body: String }
-        struct Claim: Decodable { let isAccepted: Bool }
-        struct Ban: Decodable {}
+    public struct Record: Decodable, Sendable {
+        public struct Extra: Decodable, Sendable { public let bountyId, chainId: Int }
+        public struct Comment: Decodable, Sendable { public let authorAddress, body: String }
+        public struct Claim: Decodable, Sendable { public let isAccepted: Bool }
+        public struct Ban: Decodable, Sendable {}
 
-        let id, chainId, onChainId: Int
-        let url, title, description, amount, issuer: String
-        let inProgress, isCanceled, isVoting, isMultiplayer, hasClaims, hasParticipants: Bool
-        let deadline: Int?
-        let extra: Extra?
-        let currency, status: String?
-        let votingInProgress, acceptingClaims, voteResolved: Bool?
-        let claims: [Claim]?
-        let comments: [Comment]?
-        let ban: [Ban]?
+        public let id, chainId, onChainId: Int
+        public let url, title, description, amount, issuer: String
+        public let inProgress, isCanceled, isVoting, isMultiplayer, hasClaims, hasParticipants: Bool
+        public let deadline: Int?
+        public let extra: Extra?
+        public let currency, status: String?
+        public let votingInProgress, acceptingClaims, voteResolved: Bool?
+        public let claims: [Claim]?
+        public let comments: [Comment]?
+        public let ban: [Ban]?
     }
 
-    let id: PoidhID
-    let title, requirements, reward: String
-    let stage: Stage
-    let multiplayer, contributors, hasClaims: Bool
-    let claimCount: Int?
-    let voteDeadline: Date?
-    let issuerNotes: [String]
-    let received = Date.now
-    var detailUnavailable = false
+    public let id: PoidhID
+    public let title, requirements, reward: String
+    public let stage: Stage
+    public let multiplayer, contributors, hasClaims: Bool
+    public let claimCount: Int?
+    public let voteDeadline: Date?
+    public let issuerNotes: [String]
+    public let received = Date.now
+    public var detailUnavailable = false
 
-    init(_ row: Record, expected: PoidhID? = nil) throws {
+    public init(_ row: Record, expected: PoidhID? = nil) throws {
         let key = try PoidhID(link: row.url)
         guard row.chainId == key.network.rawValue, row.id == key.number, row.onChainId == key.contractID,
               expected == nil || key == expected else { throw PoidhError.mismatch }
@@ -125,7 +125,7 @@ struct PoidhBounty: Identifiable, Sendable {
         hasClaims = row.hasClaims
     }
 
-    static func groupedETH(_ exact: String) -> String {
+    public static func groupedETH(_ exact: String) -> String {
         let parts = exact.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
         let whole = Array(parts[0])
         guard whole.count > 3 else { return exact }
@@ -138,12 +138,12 @@ struct PoidhBounty: Identifiable, Sendable {
         return parts.count == 2 ? "\(grouped).\(parts[1])" : grouped
     }
 
-    var kind: String { multiplayer ? "Open funding" : "Solo" }
-    var submissions: String {
+    public var kind: String { multiplayer ? "Open funding" : "Solo" }
+    public var submissions: String {
         if let claimCount { return claimCount == 1 ? "1 submission" : "\(claimCount.formatted()) submissions" }
         return hasClaims ? "Submissions listed" : "No submissions listed"
     }
-    var decision: String {
+    public var decision: String {
         switch stage {
         case .canceled: "The index lists this bounty as canceled."
         case .accepted: "A submission was accepted. Withdrawal is a separate step and remains unconfirmed."
@@ -159,14 +159,14 @@ struct PoidhBounty: Identifiable, Sendable {
         }
     }
 
-    func matches(_ text: String) -> Bool {
+    public func matches(_ text: String) -> Bool {
         text.isEmpty || title.localizedCaseInsensitiveContains(text) || requirements.localizedCaseInsensitiveContains(text)
             || id.label.localizedCaseInsensitiveContains(text) || issuerNotes.contains { $0.localizedCaseInsensitiveContains(text) }
     }
 
-    static let mediaNote = "POIDH displays images and video. PDFs and web pages can support a proof but may need a separate image or video."
+    public static let mediaNote = "POIDH displays images and video. PDFs and web pages can support a proof but may need a separate image or video."
 
-    var brief: String? {
+    public var brief: String? {
         guard stage == .open, !detailUnavailable, !requirements.isEmpty else { return nil }
         let source = claimCount == nil ? "Feed only. Issuer updates have not been checked." : "Individual record including any indexed issuer comments."
         struct Evidence: Encodable { let title, requirements: String; let issuerComments: [String] }

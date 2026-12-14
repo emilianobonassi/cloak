@@ -5,8 +5,8 @@
   "checker": "everystate@0.4.4",
   "pinnedBaselineCommit": "f94260c5",
   "suiteSummary": {
-    "tlaModelCount": 46,
-    "tlaConfigCount": 214,
+    "tlaModelCount": 47,
+    "tlaConfigCount": 219,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
     "lean4TheoremCount": 13,
@@ -258,6 +258,19 @@
       ],
       "bounds": "Bounded policy epochs, single proposal/handoff digest check, and stop-request confirmation states",
       "notClaimed": "Does not prove SHA-256 collision resistance or prevent offline filesystem tampering outside Cloak reads"
+    },
+    {
+      "id": "CLOAK-POIDH-01",
+      "model": "formal/models/PoidhReadAndIsolation.tla",
+      "layer": "bounded_tla_state_machine",
+      "property": "NoLocalContextLeakToIsolatedDraft, NoStaleReadOverwrite, NoUnavailableDetailDraftingResurrection, NoClearnetOpenWithoutConfirm",
+      "codeMapped": [
+        "app/Sources/CloakChat/PoidhStore.swift",
+        "app/Sources/CloakChat/Conversation.swift",
+        "app/Sources/RegentsCloak/LocalWork/PoidhWorkspaceView.swift"
+      ],
+      "bounds": "Two concurrent read tokens (A -> Cancel -> A), single detail cache entry with unavailable poisoning, isolated draft send, and explicit external browser confirm sheet",
+      "notClaimed": "Does not prove on-chain POIDH v3 smart contract security or network-layer Tor anonymity outside the confirmed link gate"
     },
     {
       "id": "CLOAK-PP-LEAN-01",
