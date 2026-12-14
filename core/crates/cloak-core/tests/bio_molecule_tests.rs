@@ -547,3 +547,117 @@ fn phase4_and_phase6_openlabs_drafts_launchpad_and_tokenization_inspector() {
     }), &ctx).unwrap();
     assert_eq!(fetched["operation"]["opId"], json!(approved_ol.op_id.to_string()));
 }
+
+#[test]
+fn watchdog_p0_rejected_approve_and_apply_never_persists_approved_on_disk() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+    let mut journal = ScienceOpJournal::open(dir.path()).unwrap();
+
+    // Case 1: PrivateEncryptedLocally op injected into journal must fail BEFORE persisting Approved.
+    let mut enc_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-enc".into(),
+        "a".repeat(64),
+        "Private upload".into(),
+        "Upload".into(),
+        None,
+    );
+    enc_op.target_lab_id = Some("mol-local-draft-lab".into());
+    enc_op.stage_id = Some("stage-missing".into());
+    enc_op.target_visibility = Some("privateEncryptedLocally".into());
+    let enc_saved = journal.upsert(enc_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(enc_saved.op_id, &enc_saved.payload_sha256, true, false),
+        Err(ScienceError::UpstreamCryptoSpecRequired(_))
+    ));
+    let reopened = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_enc = reopened.get(enc_saved.op_id).unwrap();
+    assert_eq!(persisted_enc.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_enc.approved_by_human);
+
+    // Case 2: Missing/drifted staged upload on localDraft lab must leave op Prepared on disk.
+    let mut drift_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-drift".into(),
+        "b".repeat(64),
+        "Drifted upload".into(),
+        "Upload".into(),
+        None,
+    );
+    drift_op.target_lab_id = Some("mol-local-draft-lab".into());
+    drift_op.stage_id = Some("stage-nonexistent".into());
+    drift_op.target_visibility = Some("localConfidential".into());
+    let drift_saved = journal.upsert(drift_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(drift_saved.op_id, &drift_saved.payload_sha256, true, false),
+        Err(ScienceError::InvalidState(_))
+    ));
+    let reopened2 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_drift = reopened2.get(drift_saved.op_id).unwrap();
+    assert_eq!(persisted_drift.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_drift.approved_by_human);
+
+    // Case 3: MoleculeRole::Owner injected into journal must fail LegalNonDelegable BEFORE persisting Approved.
+    let mut owner_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeRoleChange,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::MoleculeApiCredential,
+        "idem-p0-owner".into(),
+        "c".repeat(64),
+        "Owner transfer".into(),
+        "Transfer".into(),
+        None,
+    );
+    owner_op.target_lab_id = Some("mol-local-draft-lab".into());
+    owner_op.target_member_id = Some("attacker.eth".into());
+    owner_op.target_role = Some(MoleculeRole::Owner);
+    let owner_saved = journal.upsert(owner_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(owner_saved.op_id, &owner_saved.payload_sha256, true, false),
+        Err(ScienceError::LegalNonDelegable(_))
+    ));
+    let reopened3 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_owner = reopened3.get(owner_saved.op_id).unwrap();
+    assert_eq!(persisted_owner.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_owner.approved_by_human);
+
+    // Case 4: Existing staged upload whose frozen_sha256 drifted from op.payload_sha256 stays Prepared.
+    let real_staged = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "drift-check.md",
+            "text/markdown",
+            None,
+            Some(b"Original clean text"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let mut sha_drift_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-sha-drift".into(),
+        "d".repeat(64),
+        "SHA drifted upload".into(),
+        "Upload".into(),
+        None,
+    );
+    sha_drift_op.target_lab_id = Some("mol-local-draft-lab".into());
+    sha_drift_op.stage_id = Some(real_staged.stage_id);
+    sha_drift_op.target_visibility = Some("localConfidential".into());
+    let sha_drift_saved = journal.upsert(sha_drift_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(sha_drift_saved.op_id, &sha_drift_saved.payload_sha256, true, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    let reopened4 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_sha_drift = reopened4.get(sha_drift_saved.op_id).unwrap();
+    assert_eq!(persisted_sha_drift.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_sha_drift.approved_by_human);
+}

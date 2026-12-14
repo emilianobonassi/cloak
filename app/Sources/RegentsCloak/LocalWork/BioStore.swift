@@ -456,9 +456,24 @@ final class BioStore {
         }
     }
 
+    private func authenticateOwner(reason: String) async -> Bool {
+        do {
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            return true
+        } catch {
+            if error != .cancelled {
+                errorText = error.localizedDescription
+            }
+            return false
+        }
+    }
+
     func configureIdentity(kind: String, secret: String) async -> Bool {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        guard await authenticateOwner(reason: "Save isolated Bio/Molecule credential (\(kind))") else {
+            return false
+        }
         if let updated: ScienceIdentityStatusDTO = await tracked({
             try await ScienceFFI.call("science.configure_identity", ["dataDir": dataDir, "kind": kind, "secret": trimmed])
         }) {
@@ -470,6 +485,9 @@ final class BioStore {
     }
 
     func clearIdentity(kind: String) async {
+        guard await authenticateOwner(reason: "Clear isolated Bio/Molecule credential (\(kind))") else {
+            return
+        }
         if let updated: ScienceIdentityStatusDTO = await tracked({
             try await ScienceFFI.call("science.clear_identity", ["dataDir": dataDir, "kind": kind])
         }) {
@@ -508,6 +526,9 @@ final class BioStore {
     }
 
     func approveOperation(_ op: ScienceOperationDTO) async {
+        guard await authenticateOwner(reason: "Approve \(op.summary) (sha256:\(op.payloadSha256.prefix(12)))") else {
+            return
+        }
         let args: [String: Any] = [
             "dataDir": dataDir, "opId": op.opId,
             "expectedPayloadSha256": op.payloadSha256, "humanConfirmed": true,

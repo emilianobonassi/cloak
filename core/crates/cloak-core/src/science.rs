@@ -241,12 +241,22 @@ impl ScienceIdentityKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SealedScienceIdentityRecord {
     kind: ScienceIdentityKind,
     secret: String,
     updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for SealedScienceIdentityRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedScienceIdentityRecord")
+            .field("kind", &self.kind)
+            .field("secret", &"[REDACTED]")
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 impl Drop for SealedScienceIdentityRecord {
@@ -2028,6 +2038,8 @@ impl ScienceController {
     }
 
     /// Human-only approval binding exact SHA-256, then applying local-draft data-room or role changes.
+    /// Runs ALL fail-closed pre-checks BEFORE mutating `ops-journal.json` so rejected calls never
+    /// leave forbidden or drifted operations persisted as `Approved`.
     pub fn approve_and_apply_op(
         &self,
         op_id: Uuid,
@@ -2036,10 +2048,38 @@ impl ScienceController {
         via_agent: bool,
     ) -> Result<ScienceOperation, ScienceError> {
         let mut journal = ScienceOpJournal::open(&self.data_dir)?;
-        let mut op = journal.approve_op(op_id, expected_sha, human_ok, via_agent)?;
-        match op.kind {
+        let preview = journal.require_op(op_id)?;
+        if via_agent || !human_ok {
+            return Err(ScienceError::ApprovalRequired(
+                "Human review of exact immutable payload is required.".into(),
+            ));
+        }
+        if preview.privacy_profile == SciencePrivacyProfile::Legal {
+            return Err(ScienceError::LegalNonDelegable(
+                "Legal acts require human browser handoff.".into(),
+            ));
+        }
+        if preview.phase != ScienceOpPhase::Prepared {
+            return Err(ScienceError::InvalidState(format!(
+                "cannot approve op in phase {:?}",
+                preview.phase
+            )));
+        }
+        if !preview
+            .payload_sha256
+            .eq_ignore_ascii_case(expected_sha.trim())
+        {
+            return Err(ScienceError::ApprovalRequired(
+                "Staged payload hash changed; re-review first.".into(),
+            ));
+        }
+
+        // Pre-validate all domain-specific invariants BEFORE persisting `Approved` to disk.
+        let mut verified_local_stage: Option<(String, StagedSciencePayload)> = None;
+        let mut verified_role_apply: Option<(String, String, MoleculeRole, bool)> = None;
+        match preview.kind {
             ScienceOpKind::MoleculeStageUpload => {
-                if op
+                if preview
                     .target_visibility
                     .as_deref()
                     .is_some_and(|v| v.eq_ignore_ascii_case("privateEncryptedLocally"))
@@ -2050,173 +2090,183 @@ impl ScienceController {
                     ));
                 }
                 if let (Some(lab_id), Some(stage_id)) =
-                    (op.target_lab_id.clone(), op.stage_id.clone())
-                    && self.get_lab(&lab_id)?.category == "localDraft"
+                    (preview.target_lab_id.clone(), preview.stage_id.clone())
                 {
-                    let staged = self
-                        .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
-                        .load_read_only()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|s| s.stage_id == stage_id)
-                        .ok_or_else(|| {
-                            ScienceError::InvalidState(format!(
-                                "staged upload '{stage_id}' missing during commit"
-                            ))
-                        })?;
-                    if !staged.frozen_sha256.eq_ignore_ascii_case(&op.payload_sha256) {
-                        return Err(ScienceError::ApprovalRequired(
-                            "Staged payload hash drifted before local commit.".into(),
-                        ));
+                    let lab = self.get_lab(&lab_id)?;
+                    if lab.category == "localDraft" {
+                        let staged = self
+                            .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
+                            .load_read_only()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|s| s.stage_id == stage_id)
+                            .ok_or_else(|| {
+                                ScienceError::InvalidState(format!(
+                                    "staged upload '{stage_id}' missing during commit"
+                                ))
+                            })?;
+                        if !staged
+                            .frozen_sha256
+                            .eq_ignore_ascii_case(&preview.payload_sha256)
+                        {
+                            return Err(ScienceError::ApprovalRequired(
+                                "Staged payload hash drifted before local commit.".into(),
+                            ));
+                        }
+                        verified_local_stage = Some((lab_id, staged));
                     }
-                    let (visibility, enc_label, encrypted_locally) =
-                        FileVisibility::from_remote_metadata(
-                            op.target_visibility.as_deref(),
-                            false,
-                            None,
-                        );
-                    let badge = op
-                        .proposed_by
-                        .as_ref()
-                        .map(|p| format!("Agent Contribution · {p}"));
-                    let author = if op.proposed_by.is_some() {
-                        "Molecule Agent Contributor (Owner-Approved)".to_string()
-                    } else {
-                        "Cloak User (Human Owner)".to_string()
-                    };
-                    let now = Utc::now();
-                    let baseline_ver = baseline_lab_files(&lab_id)
-                        .into_iter()
-                        .find(|b| b.path.eq_ignore_ascii_case(&staged.file_name))
-                        .map(|b| b.version)
-                        .unwrap_or(0);
-                    let committed = self
-                        .journal::<Vec<LabFileEntry>>("lab-files.json")
-                        .mutate(|files| {
-                            if let Some(existing) = files.iter_mut().find(|f| {
-                                f.lab_id == lab_id
-                                    && f.path.eq_ignore_ascii_case(&staged.file_name)
-                            }) {
-                                existing.version = existing.version.saturating_add(1);
-                                existing.size_bytes = staged.size_bytes as u64;
-                                existing.content_sha256 = staged.frozen_sha256.clone();
-                                existing.visibility = visibility;
-                                existing.encrypted_locally = encrypted_locally;
-                                existing.is_zero_knowledge = false;
-                                existing.encryption_label = enc_label.into();
-                                existing.agent_contribution_badge = badge.clone();
-                                Ok(existing.clone())
-                            } else {
-                                let entry = LabFileEntry {
-                                    file_id: format!(
-                                        "file-{}",
-                                        &Uuid::new_v4().simple().to_string()[..12]
-                                    ),
-                                    lab_id: lab_id.clone(),
-                                    path: staged.file_name.clone(),
-                                    version: baseline_ver.saturating_add(1),
-                                    size_bytes: staged.size_bytes as u64,
-                                    content_sha256: staged.frozen_sha256.clone(),
-                                    visibility,
-                                    encrypted_locally,
-                                    is_zero_knowledge: false,
-                                    encryption_label: enc_label.into(),
-                                    agent_contribution_badge: badge.clone(),
-                                };
-                                files.insert(0, entry.clone());
-                                Ok(entry)
-                            }
-                        })
-                        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-                    self.journal::<Vec<LabProvenanceRecord>>("lab-provenance.json")
-                        .mutate(|records| {
-                            let rev = LabFileRevision {
-                                version: committed.version,
-                                content_sha256: committed.content_sha256.clone(),
-                                size_bytes: committed.size_bytes,
-                                author_identity: author.clone(),
-                                agent_contribution_badge: badge.clone(),
-                                service_model_provenance: op.proposed_by.clone(),
-                                recorded_at: now,
-                            };
-                            if let Some(rec) = records
-                                .iter_mut()
-                                .find(|r| r.file_id == committed.file_id)
-                            {
-                                rec.latest_version = committed.version;
-                                rec.author_identity = author.clone();
-                                rec.agent_contribution_badge = badge.clone();
-                                rec.service_model_provenance = op.proposed_by.clone();
-                                rec.revisions.insert(0, rev);
-                            } else {
-                                records.insert(
-                                    0,
-                                    LabProvenanceRecord {
-                                        file_id: committed.file_id.clone(),
-                                        lab_id: lab_id.clone(),
-                                        path: committed.path.clone(),
-                                        latest_version: committed.version,
-                                        author_identity: author,
-                                        agent_contribution_badge: badge,
-                                        service_model_provenance: op.proposed_by.clone(),
-                                        citations: vec![format!(
-                                            "sha256:{}",
-                                            committed.content_sha256
-                                        )],
-                                        revisions: vec![rev],
-                                    },
-                                );
-                            }
-                            Ok(())
-                        })
-                        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-                    op.phase = ScienceOpPhase::Completed;
-                    op.action_outcome = ScienceOutcomeTrack::Confirmed;
-                    op.updated_at = now;
-                    return journal.upsert(op);
                 }
             }
             ScienceOpKind::MoleculeRoleChange => {
                 if let (Some(lab_id), Some(member_id), Some(role)) = (
-                    op.target_lab_id.clone(),
-                    op.target_member_id.clone(),
-                    op.target_role,
+                    preview.target_lab_id.clone(),
+                    preview.target_member_id.clone(),
+                    preview.target_role,
                 ) {
                     if role == MoleculeRole::Owner {
                         return Err(ScienceError::LegalNonDelegable(
                             "Lab ownership transfer is strictly non-delegable.".into(),
                         ));
                     }
-                    let now = Utc::now();
-                    self.journal::<Vec<LabRoleAssignment>>("lab-roles.json")
-                        .mutate(|roles| {
-                            if let Some(slot) = roles.iter_mut().find(|r| {
-                                r.lab_id == lab_id
-                                    && r.member_id.eq_ignore_ascii_case(&member_id)
-                            }) {
-                                slot.role = role;
-                                slot.updated_at = now;
-                            } else {
-                                roles.push(LabRoleAssignment {
-                                    lab_id: lab_id.clone(),
-                                    member_id: member_id.clone(),
-                                    role,
-                                    assigned_by: "Cloak User (Human Owner)".into(),
-                                    updated_at: now,
-                                });
-                            }
-                            Ok(())
-                        })
-                        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-                    if self.get_lab(&lab_id)?.category == "localDraft" {
-                        op.phase = ScienceOpPhase::Completed;
-                        op.action_outcome = ScienceOutcomeTrack::Confirmed;
-                        op.updated_at = now;
-                        return journal.upsert(op);
-                    }
+                    let lab = self.get_lab(&lab_id)?;
+                    verified_role_apply =
+                        Some((lab_id, member_id, role, lab.category == "localDraft"));
                 }
             }
             _ => {}
+        }
+
+        // All fail-closed pre-checks succeeded; now persist human approval and apply local state.
+        let mut op = journal.approve_op(op_id, expected_sha, human_ok, via_agent)?;
+        if let Some((lab_id, staged)) = verified_local_stage {
+            let (visibility, enc_label, encrypted_locally) = FileVisibility::from_remote_metadata(
+                op.target_visibility.as_deref(),
+                false,
+                None,
+            );
+            let badge = op
+                .proposed_by
+                .as_ref()
+                .map(|p| format!("Agent Contribution · {p}"));
+            let author = if op.proposed_by.is_some() {
+                "Molecule Agent Contributor (Owner-Approved)".to_string()
+            } else {
+                "Cloak User (Human Owner)".to_string()
+            };
+            let now = Utc::now();
+            let baseline_ver = baseline_lab_files(&lab_id)
+                .into_iter()
+                .find(|b| b.path.eq_ignore_ascii_case(&staged.file_name))
+                .map(|b| b.version)
+                .unwrap_or(0);
+            let committed = self
+                .journal::<Vec<LabFileEntry>>("lab-files.json")
+                .mutate(|files| {
+                    if let Some(existing) = files.iter_mut().find(|f| {
+                        f.lab_id == lab_id && f.path.eq_ignore_ascii_case(&staged.file_name)
+                    }) {
+                        existing.version = existing.version.saturating_add(1);
+                        existing.size_bytes = staged.size_bytes as u64;
+                        existing.content_sha256 = staged.frozen_sha256.clone();
+                        existing.visibility = visibility;
+                        existing.encrypted_locally = encrypted_locally;
+                        existing.is_zero_knowledge = false;
+                        existing.encryption_label = enc_label.into();
+                        existing.agent_contribution_badge = badge.clone();
+                        Ok(existing.clone())
+                    } else {
+                        let entry = LabFileEntry {
+                            file_id: format!(
+                                "file-{}",
+                                &Uuid::new_v4().simple().to_string()[..12]
+                            ),
+                            lab_id: lab_id.clone(),
+                            path: staged.file_name.clone(),
+                            version: baseline_ver.saturating_add(1),
+                            size_bytes: staged.size_bytes as u64,
+                            content_sha256: staged.frozen_sha256.clone(),
+                            visibility,
+                            encrypted_locally,
+                            is_zero_knowledge: false,
+                            encryption_label: enc_label.into(),
+                            agent_contribution_badge: badge.clone(),
+                        };
+                        files.insert(0, entry.clone());
+                        Ok(entry)
+                    }
+                })
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+            self.journal::<Vec<LabProvenanceRecord>>("lab-provenance.json")
+                .mutate(|records| {
+                    let rev = LabFileRevision {
+                        version: committed.version,
+                        content_sha256: committed.content_sha256.clone(),
+                        size_bytes: committed.size_bytes,
+                        author_identity: author.clone(),
+                        agent_contribution_badge: badge.clone(),
+                        service_model_provenance: op.proposed_by.clone(),
+                        recorded_at: now,
+                    };
+                    if let Some(rec) = records
+                        .iter_mut()
+                        .find(|r| r.file_id == committed.file_id)
+                    {
+                        rec.latest_version = committed.version;
+                        rec.author_identity = author.clone();
+                        rec.agent_contribution_badge = badge.clone();
+                        rec.service_model_provenance = op.proposed_by.clone();
+                        rec.revisions.insert(0, rev);
+                    } else {
+                        records.insert(
+                            0,
+                            LabProvenanceRecord {
+                                file_id: committed.file_id.clone(),
+                                lab_id: lab_id.clone(),
+                                path: committed.path.clone(),
+                                latest_version: committed.version,
+                                author_identity: author,
+                                agent_contribution_badge: badge,
+                                service_model_provenance: op.proposed_by.clone(),
+                                citations: vec![format!("sha256:{}", committed.content_sha256)],
+                                revisions: vec![rev],
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+            op.phase = ScienceOpPhase::Completed;
+            op.action_outcome = ScienceOutcomeTrack::Confirmed;
+            op.updated_at = now;
+            return journal.upsert(op);
+        }
+        if let Some((lab_id, member_id, role, is_local_draft)) = verified_role_apply {
+            let now = Utc::now();
+            self.journal::<Vec<LabRoleAssignment>>("lab-roles.json")
+                .mutate(|roles| {
+                    if let Some(slot) = roles.iter_mut().find(|r| {
+                        r.lab_id == lab_id && r.member_id.eq_ignore_ascii_case(&member_id)
+                    }) {
+                        slot.role = role;
+                        slot.updated_at = now;
+                    } else {
+                        roles.push(LabRoleAssignment {
+                            lab_id: lab_id.clone(),
+                            member_id: member_id.clone(),
+                            role,
+                            assigned_by: "Cloak User (Human Owner)".into(),
+                            updated_at: now,
+                        });
+                    }
+                    Ok(())
+                })
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+            if is_local_draft {
+                op.phase = ScienceOpPhase::Completed;
+                op.action_outcome = ScienceOutcomeTrack::Confirmed;
+                op.updated_at = now;
+                return journal.upsert(op);
+            }
         }
         Ok(op)
     }
