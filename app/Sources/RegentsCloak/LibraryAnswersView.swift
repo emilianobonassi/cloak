@@ -368,6 +368,11 @@ struct WorkspaceModelStatusPill: View {
             case (.installed, nil): StatusPill(download.model.label, .ready, symbol: "cpu")
             case (.downloading, _), (.waitingForNetwork, _), (.retrying, _): StatusPill("Downloading", .working)
             case (_, .mac) where !inlineActions: StatusPill("Too large", .attention)
+            case (_, .engineUnavailable):
+                HStack(spacing: 6) {
+                    StatusPill("Engine needed", .attention)
+                    if inlineActions, let openModels { Button("Models…", action: openModels).controlSize(.small) }
+                }
             default:
                 HStack(spacing: 6) {
                     StatusPill("Model needed", .attention)

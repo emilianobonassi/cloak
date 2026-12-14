@@ -58,7 +58,7 @@ extension Chat {
 
     var neededLocalDownload: ModelDownload? {
         switch llamaBlock {
-        case nil: return nil
+        case nil, .engineUnavailable: return nil
         case .missing(let download): return download
         case .unknown, .mac: return recommendedLocalDownload
         }
@@ -154,8 +154,9 @@ extension Chat {
         switch mode {
         case .llama:
             if let ext = settings.externalLocalSelection { return "\(ext.displayName) · \(ext.serverName)" }
-            guard let label = answerDownload?.model.label else { return "No model" }
-            return activeUnfilteredLora != nil ? "\(label) · Unfiltered" : label
+            guard let model = answerDownload?.model else { return "No model" }
+            if activeUnfilteredLora != nil { return "\(model.label) · Unfiltered" }
+            return supervisor.usesManagedMlxServe(for: model, lora: nil) ? "\(model.label) · mlx-serve" : model.label
         case .near:
             return NearModel.displayName(for: resolvedNearModelID(for: conversation), in: nearMode.models)
         case .token:
@@ -174,7 +175,8 @@ extension Chat {
         case .llama:
             if let ext = settings.externalLocalSelection { return "\(ext.modelID) via \(ext.serverName)" }
             guard let model = answerDownload?.model else { return "No local model selected" }
-            return activeUnfilteredLora != nil ? "\(model.label) (Unfiltered LoRA)" : model.label
+            if activeUnfilteredLora != nil { return "\(model.label) (Unfiltered LoRA)" }
+            return supervisor.usesManagedMlxServe(for: model, lora: nil) ? "\(model.label) (Managed mlx-serve)" : model.label
         case .near:
             return resolvedNearModelID(for: conversation)
         case .token:
@@ -269,7 +271,7 @@ extension Chat {
     }
 
     enum LlamaBlock {
-        case unknown, mac(ModelDownload), missing(ModelDownload)
+        case unknown, mac(ModelDownload), missing(ModelDownload), engineUnavailable(String)
 
         @MainActor var words: String {
             switch self {
@@ -277,6 +279,7 @@ extension Chat {
             case .mac: "This Mac can't run the chosen model."
             case .missing(let download):
                 download.model.memory == 0 ? "Download the Unfiltered adapter to ask." : "Download the model to ask."
+            case .engineUnavailable(let reason): reason
             }
         }
     }
@@ -289,6 +292,9 @@ extension Chat {
         if let adapter = activeUnfilteredLora, let adapterDownload = adapterDownloads[adapter.name],
            adapterDownload.state != .installed {
             return .missing(adapterDownload)
+        }
+        if let reason = supervisor.managedMlxServeBlockReason(for: download.model, lora: activeUnfilteredLora) {
+            return .engineUnavailable(reason)
         }
         return nil
     }

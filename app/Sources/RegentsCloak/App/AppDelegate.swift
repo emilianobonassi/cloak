@@ -305,7 +305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let localComplete: @Sendable (Data) async throws -> Data = { body in
             if let ext = AppSettings.externalLocalSelection(in: .standard) {
-                return try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: body, textOnly: false)
+                let kind = DiscoveredLocalModel.ServerKind(rawValue: ext.serverName)
+                return try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: body, textOnly: false, serverKind: kind)
             }
             let requestedModel = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String
             let chatModels: [Manifest.Model] = manifest.answerModels.filter { $0.name != manifest.model }
