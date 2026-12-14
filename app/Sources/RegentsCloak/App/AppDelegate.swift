@@ -206,7 +206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let madeMalibuStore { return madeMalibuStore }
         let store = MalibuStore(
             acquireWorkLease: { bytes in
-                switch Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes) {
+                // Malibu CLI currently lacks an automated pause/stop command, so declare its lease
+                // non-preemptible: MemoryGovernor enforces single-GPU mutual exclusion & accounts for
+                // its RAM honestly without falsely claiming foreground AI paused the Malibu process.
+                switch Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes, preemptibility: "nonPreemptible") {
                 case .acquired: nil
                 case .denied(let reason): reason
                 }

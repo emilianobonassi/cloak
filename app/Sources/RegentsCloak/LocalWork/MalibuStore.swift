@@ -61,6 +61,7 @@ final class MalibuStore {
     @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) -> String?
     @ObservationIgnored private let releaseWorkLease: @MainActor () -> Void
     private var holdsWorkLease = false
+    private var workLeaseDeniedDuringProbe = false
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     init(breakUIFixture: Bool) {
@@ -107,19 +108,27 @@ final class MalibuStore {
 
     func handleWorkLeasePreempted() {
         holdsWorkLease = false
-        installerMessage = "Paused Malibu background lease to preserve unified memory for foreground local AI."
+        workLeaseDeniedDuringProbe = true
+        installerMessage = "Malibu host cannot be auto-paused by Cloak yet; stop the Malibu host manually to free unified memory for local AI."
     }
 
-    private func syncWorkLease(running: Bool) {
-        if running && !holdsWorkLease {
+    private func syncWorkLease(running: Bool, fromStatusProbe: Bool = false) {
+        if running {
+            guard !holdsWorkLease else { return }
+            if fromStatusProbe && workLeaseDeniedDuringProbe { return }
             if let denial = acquireWorkLease(4 * 1_073_741_824) {
-                installerMessage = denial
+                workLeaseDeniedDuringProbe = true
+                installerMessage = "Malibu host is running outside Cloak's memory budget (\(denial)); stop Malibu manually to free unified memory."
             } else {
                 holdsWorkLease = true
+                workLeaseDeniedDuringProbe = false
             }
-        } else if !running && holdsWorkLease {
-            holdsWorkLease = false
-            releaseWorkLease()
+        } else {
+            workLeaseDeniedDuringProbe = false
+            if holdsWorkLease {
+                holdsWorkLease = false
+                releaseWorkLease()
+            }
         }
     }
 
@@ -310,7 +319,7 @@ final class MalibuStore {
                 || lower.contains("\"status\":\"ready\"")
                 || lower.contains("\"status\": \"ready\"")
             hostDaemonRunning = running
-            syncWorkLease(running: running)
+            syncWorkLease(running: running, fromStatusProbe: true)
         }
     }
 

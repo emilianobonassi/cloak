@@ -1758,7 +1758,9 @@ mod approval_binding_v3_enforcement_tests {
             .unwrap_err();
         assert_eq!(err.code(), "approval_stage_mismatch");
 
-        // Non-authoritative preview posture hash MUST fail closed even if both sides match.
+        // Non-authoritative preview posture hash MUST fail closed at both Proposal::verify_approval
+        // (live_policy.verify_hash -> policy_epoch_drift) and Proposal::verify_approval_binding_v3
+        // (is_valid_sha256_prefixed -> approval_invalid_field).
         let mut preview_policy = policy.clone();
         preview_policy.posture_hash = format!("preview-{}", policy.posture_hash);
         let preview_err = prop
@@ -1769,10 +1771,20 @@ mod approval_binding_v3_enforcement_tests {
         preview_prop.posture_hash = preview_policy.posture_hash.clone();
         preview_prop.approval_binding_v3.as_mut().unwrap().posture_hash =
             preview_policy.posture_hash.clone();
-        let forged_preview_err = preview_prop
+        let forged_verify_err = preview_prop
             .verify_approval(&preview_policy, &pack.pack_sha256, &prop.proposal_hash, &owner, now)
             .unwrap_err();
-        assert_eq!(forged_preview_err.code(), "approval_invalid_field");
+        assert_eq!(forged_verify_err.code(), "policy_epoch_drift");
+        let live_digest = preview_prop
+            .approval_binding_v3
+            .as_ref()
+            .unwrap()
+            .artifact_or_args_sha256
+            .clone();
+        let direct_v3_err = preview_prop
+            .verify_approval_binding_v3(&preview_policy, ApprovalStage::FinalPublish, &live_digest, 0, now)
+            .unwrap_err();
+        assert_eq!(direct_v3_err.code(), "approval_invalid_field");
 
         // Valid owner approval with authoritative policy passes execution-time revalidation.
         let outcome = store
