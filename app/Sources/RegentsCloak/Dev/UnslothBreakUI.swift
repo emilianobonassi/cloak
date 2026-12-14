@@ -782,11 +782,18 @@ final class BreakUIStore {
             "assets": isW ? "912345678901234567" : "50250000",
             "decimals": 6,
         ]]
-        let payments: [[String: Any]] = isW ? [[
-            "direction": "outgoing", "status": "pending",
-            "commitment": "0x" + String(repeating: "ff", count: 32),
-            "position": "USDC:aave", "shares": "999999999", "source": "sent",
-        ]] : []
+        let payments: [[String: Any]] = isW ? [
+            [
+                "direction": "outgoing", "status": "pending",
+                "commitment": "0x" + String(repeating: "ff", count: 32),
+                "position": "USDC:aave", "shares": "999999999", "source": "sent",
+            ],
+            [
+                "direction": "incoming", "status": "claimable",
+                "commitment": "0x" + String(repeating: "aa", count: 32),
+                "position": "DAI:idle", "shares": "12345678901234567890", "source": "received",
+            ],
+        ] : []
         let snapObj: [String: Any] = [
             "block": isW ? "999999999999" : "12315600",
             "blockHash": "0x" + String(repeating: "ab", count: 32),

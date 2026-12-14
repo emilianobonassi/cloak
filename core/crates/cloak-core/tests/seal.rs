@@ -1102,3 +1102,354 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"blockedBroadcast": T
     .expect("Dry-run Deposit must block eth_sendRawTransaction with 403");
     assert_eq!(dry_res.data["blockedBroadcast"], true);
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn execute_confined_account_new_import_backup_import_words_and_unique_send_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = dir.path().join("work");
+    let dummy_key = format!("0x{}", "12".repeat(32));
+    let twenty_four_words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    // Multi-command mock `seal` validating exact argv, 0600 temp files, and JSON envelopes.
+    let mock_script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, stat, sys
+args = sys.argv[1:]
+if "new" in args:
+    out_file = args[args.index("--words-out") + 1]
+    with open(out_file, "w") as f:
+        f.write("{twenty_four_words}\n")
+    os.chmod(out_file, 0o600)
+    print(json.dumps({{"schemaVersion":1,"ok":True,"data":{{"paymentAddress":"{VALID_SEAL_ADDRESS}","wordsFile":out_file}}}}))
+elif "import" in args and "--words" in args:
+    wf = args[args.index("--words-file") + 1]
+    assert (os.stat(wf).st_mode & 0o777) == 0o600
+    assert len(open(wf).read().split()) == 24
+    print(json.dumps({{"schemaVersion":1,"ok":True,"data":{{"block":"12315610","blockHash":"0x11","balances":[{{"position":{{"id":"0x00","token":"0x00","symbol":"ETH","decimals":18,"mode":"idle"}},"shares":"500","assets":"500"}}],"notes":[],"payments":[]}}}}))
+elif "import" in args:
+    inp = args[args.index("import") + 1]
+    doc = json.load(open(inp))
+    assert doc["format"] == "seal-account" and doc["stack"] == "hash-based"
+    print(json.dumps({{"schemaVersion":1,"ok":True,"data":{{"block":"12315611","blockHash":"0x22","balances":[{{"position":{{"id":"0x01","token":"0x94a9","symbol":"USDC","decimals":6,"mode":"aave"}},"shares":"1000000","assets":"1005000"}}],"notes":[],"payments":[],"imported":True}}}}))
+elif "send" in args:
+    out_p = args[args.index("--output") + 1]
+    assert not os.path.exists(out_p), f"payment output collision: {{out_p}}"
+    with open(out_p, "w") as f:
+        json.dump({{"format":"seal-payment"}}, f)
+    print(json.dumps({{"schemaVersion":1,"ok":True,"data":{{"txHash":"0xdeadbeef","file":out_p}}}}))
+elif "rfq" in args and "leg" in args:
+    import urllib.error, urllib.request
+    rpc = args[args.index("--rpc-url") + 1]
+    req = urllib.request.Request(rpc, data=b'{{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}}', headers={{"Content-Type":"application/json"}}, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise SystemExit("RFQ leg must never allow eth_sendRawTransaction")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+    print(json.dumps({{"schemaVersion":1,"ok":True,"data":{{"proved":True}}}}))
+else:
+    raise SystemExit(f"unexpected args: {{args}}")
+"#
+    );
+    let mock_bin = dir.path().join("mock-seal-lifecycle");
+    fs::write(&mock_bin, &mock_script).unwrap();
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let sha = hex::encode(Sha256::digest(mock_script.as_bytes()));
+
+    // 1. AccountNew: extracts 24 words once, strips `wordsFile` from `data`, wipes temp words file
+    let created = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountNew {
+            words_out: String::new(),
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("AccountNew succeeds");
+    assert_eq!(created.recovery_words.as_deref(), Some(twenty_four_words));
+    assert!(created.data.get("wordsFile").is_none());
+    let state_words_leftovers: Vec<_> = fs::read_dir(work.join("state"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("words-"))
+        .collect();
+    assert!(state_words_leftovers.is_empty());
+
+    // 2. AccountImportWords: stages 0600 file, parses balances, wipes ephemeral file
+    let restored = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountImportWords {
+            words_file: String::new(),
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: Some(twenty_four_words.into()),
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("AccountImportWords succeeds");
+    assert_eq!(restored.balances.as_ref().unwrap().idle_balances.len(), 1);
+
+    // 3. AccountImportBackup: rejects corrupt placeholder & symlink BEFORE exec; imports valid AES-256-GCM
+    let bad_backup = dir.path().join("bad-backup.json");
+    fs::write(
+        &bad_backup,
+        r#"{"format":"seal-account","stack":"hash-based","nonce":"fake","ciphertext":"fake"}"#,
+    )
+    .unwrap();
+    let bad_err = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountImportBackup {
+            input_path: bad_backup.to_string_lossy().into_owned(),
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(bad_err.code, "seal_invalid_backup");
+
+    let good_backup = dir.path().join("good-backup.json");
+    fs::write(
+        &good_backup,
+        r#"{"format":"seal-account","stack":"hash-based","nonce":"AQIDBAUGBwgJCgsM","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#,
+    )
+    .unwrap();
+    let sym_backup = dir.path().join("sym-backup.json");
+    symlink(&good_backup, &sym_backup).unwrap();
+    let sym_err = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountImportBackup {
+            input_path: sym_backup.to_string_lossy().into_owned(),
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(sym_err.code, "seal_symlink_rejected");
+
+    let imported = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountImportBackup {
+            input_path: good_backup.to_string_lossy().into_owned(),
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("valid backup import succeeds");
+    assert_eq!(
+        imported.balances.as_ref().unwrap().aave_earn_balances.len(),
+        1
+    );
+
+    // 4. Two sequential PaymentSend calls produce distinct unique payment-<uuid>.json paths
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let sent = execute_confined(SealExecuteRequest {
+            action: SealAction::PaymentSend {
+                position: "eth".into(),
+                shares: "100".into(),
+                recipient_seal: VALID_SEAL_ADDRESS.into(),
+                output_path: String::new(),
+                direct_final: false,
+                execute: true,
+            },
+            binary_path: mock_bin.to_string_lossy().into_owned(),
+            expected_binary_sha256: sha.clone(),
+            work_dir: work.to_string_lossy().into_owned(),
+            security_profile: SecurityProfile::AnonCloud,
+            offline_session_enforced: false,
+            tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+            rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+            signer_key_hex: Some(dummy_key.clone()),
+            recovery_words: None,
+            backup_dest_path: None,
+            touch_id_confirmed: true,
+            host_ram_bytes: Some(16 * (1 << 30)),
+            timeout_secs: Some(15),
+        })
+        .await
+        .expect("PaymentSend succeeds");
+        paths.push(sent.payment_file_path.expect("unique payment path"));
+    }
+    assert_ne!(paths[0], paths[1]);
+
+    // 5. RfqLegPreview { execute: true } proves off-chain and still blocks eth_sendRawTransaction 403
+    let rfq = execute_confined(SealExecuteRequest {
+        action: SealAction::RfqLegPreview {
+            sell_position: "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave".into(),
+            buy_position: "0xFF34B3d4Aee8ddCd6F9AFFFB6Fe49bD371b8a357:aave".into(),
+            shares: "1000".into(),
+            to_precommitment: format!("0x{}", "11".repeat(32)),
+            trade_hash: format!("0x{}", "22".repeat(32)),
+            adapter: SEPOLIA_RFQ_ADAPTER.into(),
+            deadline: 2_000_000_000,
+            execute: true,
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("RFQ leg proving succeeds while blocking broadcast");
+    assert_eq!(rfq.data["proved"], true);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn execute_confined_rpc_bridge_blocks_http_smuggling_and_timeout_wipes_key() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = dir.path().join("work");
+    let dummy_key = format!("0x{}", "34".repeat(32));
+
+    // Mock worker testing HTTP smuggling / protocol attacks against the loopback JSON-RPC bridge.
+    let smuggle_script = r#"#!/usr/bin/env python3
+import json, socket, sys, urllib.parse
+args = sys.argv[1:]
+u = urllib.parse.urlparse(args[args.index("--rpc-url") + 1])
+
+def raw_req(payload: bytes) -> str:
+    with socket.create_connection((u.hostname, u.port), timeout=5) as s:
+        s.sendall(payload)
+        return s.recv(4096).decode("utf-8", "replace")
+
+p = u.path.encode()
+assert raw_req(b"GET " + p + b" HTTP/1.1\r\nHost: localhost\r\n\r\n").startswith("HTTP/1.1 405")
+assert raw_req(b"POST " + p + b" HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").startswith("HTTP/1.1 400")
+assert raw_req(b"POST " + p + b" HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}").startswith("HTTP/1.1 400")
+batch = b'[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}]'
+assert raw_req(b"POST " + p + b" HTTP/1.1\r\nContent-Length: " + str(len(batch)).encode() + b"\r\n\r\n" + batch).startswith("HTTP/1.1 400")
+assert raw_req(b"POST " + p + b" HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n").startswith("HTTP/1.1 413")
+print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"smugglingBlocked": True}}))
+"#;
+    let smuggle_bin = dir.path().join("mock-seal-smuggle");
+    fs::write(&smuggle_bin, smuggle_script).unwrap();
+    fs::set_permissions(&smuggle_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let smuggle_sha = hex::encode(Sha256::digest(smuggle_script.as_bytes()));
+    let smuggle_res = execute_confined(SealExecuteRequest {
+        action: SealAction::Positions,
+        binary_path: smuggle_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: smuggle_sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: None,
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("HTTP smuggling assertions pass");
+    assert_eq!(smuggle_res.data["smugglingBlocked"], true);
+
+    // Timeout kills hanging worker and wipes ephemeral signer key & staged binary
+    let hang_body = b"#!/bin/sh\nsleep 30\n";
+    let hang_bin = dir.path().join("hang-seal");
+    fs::write(&hang_bin, hang_body).unwrap();
+    fs::set_permissions(&hang_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let hang_sha = hex::encode(Sha256::digest(hang_body));
+    let timeout_err = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountExport {
+            output_path: String::new(),
+        },
+        binary_path: hang_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: hang_sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        tor_socks_proxy: None,
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key),
+        recovery_words: None,
+        backup_dest_path: Some(
+            dir.path()
+                .join("timeout-backup.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(5),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(timeout_err.code, "seal_worker_timeout");
+    let leftovers: Vec<String> = fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".cloak-seal-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "timeout leaked ephemeral files: {leftovers:?}"
+    );
+}

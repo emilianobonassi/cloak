@@ -186,9 +186,8 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
             true
         }
         Err(_) => {
-            fs::create_dir_all(&dir).map_err(|e| {
-                SealError::new("seal_unsafe_path", format!("Cannot create work dir: {e}"))
-            })?;
+            fs::create_dir_all(&dir)
+                .map_err(map_err("seal_unsafe_path", "Cannot create work dir"))?;
             false
         }
     };
@@ -196,9 +195,9 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let handle = open_nofollow(&clean, true)?;
-        let md = handle.metadata().map_err(|e| {
-            SealError::new("seal_unsafe_path", format!("Cannot stat work dir: {e}"))
-        })?;
+        let md = handle
+            .metadata()
+            .map_err(map_err("seal_unsafe_path", "Cannot stat work dir"))?;
         ensure(
             md.uid() == unsafe { libc::geteuid() },
             "seal_unsafe_path",
@@ -213,9 +212,7 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
         } else {
             handle
                 .set_permissions(fs::Permissions::from_mode(0o700))
-                .map_err(|e| {
-                    SealError::new("seal_unsafe_path", format!("fchmod 0700 failed: {e}"))
-                })?;
+                .map_err(map_err("seal_unsafe_path", "fchmod 0700 failed"))?;
         }
     }
     Ok(PathBuf::from(canonicalize_seatbelt_path(&clean)?))
@@ -229,7 +226,7 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     let mut f = open_nofollow(&clean, false)?;
     let md = f
         .metadata()
-        .map_err(|e| SealError::new("seal_io_error", format!("Cannot stat file: {e}")))?;
+        .map_err(map_err("seal_io_error", "Cannot stat file"))?;
     ensure(
         md.file_type().is_file(),
         "seal_unsafe_path",
@@ -239,7 +236,7 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     (&mut f)
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| SealError::new("seal_io_error", format!("Read failed: {e}")))?;
+        .map_err(map_err("seal_io_error", "Read failed"))?;
     ensure(
         buf.len() <= max_bytes,
         "seal_output_too_large",
@@ -260,9 +257,9 @@ fn verify_or_stage_binary(
     let clean = validate_safe_path(path, true)?;
     let mut src = open_nofollow(&clean, false)
         .map_err(|e| SealError::new("seal_binary_unreadable", e.message))?;
-    let md = src.metadata().map_err(|e| {
-        SealError::new("seal_binary_unreadable", format!("Cannot stat binary: {e}"))
-    })?;
+    let md = src
+        .metadata()
+        .map_err(map_err("seal_binary_unreadable", "Cannot stat binary"))?;
     ensure(
         md.file_type().is_file(),
         "seal_unsafe_path",
@@ -301,7 +298,7 @@ fn verify_or_stage_binary(
         }
         let f = wopts
             .open(&dest)
-            .map_err(|e| SealError::new("seal_io_error", format!("Cannot stage binary: {e}")))?;
+            .map_err(map_err("seal_io_error", "Cannot stage binary"))?;
         Some((
             f,
             TempFileGuard {
@@ -319,7 +316,7 @@ fn verify_or_stage_binary(
     loop {
         let n = src
             .read(&mut chunk)
-            .map_err(|e| SealError::new("seal_binary_unreadable", format!("Read error: {e}")))?;
+            .map_err(map_err("seal_binary_unreadable", "Read error"))?;
         if n == 0 {
             break;
         }
@@ -332,7 +329,7 @@ fn verify_or_stage_binary(
         hasher.update(&chunk[..n]);
         if let Some((f, _)) = staged.as_mut() {
             f.write_all(&chunk[..n])
-                .map_err(|e| SealError::new("seal_io_error", format!("Stage write failed: {e}")))?;
+                .map_err(map_err("seal_io_error", "Stage write failed"))?;
         }
     }
     ensure(total > 0, "seal_binary_unreadable", "SEAL binary is empty.")?;
@@ -351,10 +348,10 @@ fn verify_or_stage_binary(
         {
             use std::os::unix::fs::PermissionsExt;
             f.set_permissions(fs::Permissions::from_mode(0o500))
-                .map_err(|e| SealError::new("seal_io_error", format!("fchmod 0500 failed: {e}")))?;
+                .map_err(map_err("seal_io_error", "fchmod 0500 failed"))?;
         }
         f.sync_all()
-            .map_err(|e| SealError::new("seal_io_error", format!("Binary sync failed: {e}")))?;
+            .map_err(map_err("seal_io_error", "Binary sync failed"))?;
         drop(f);
         Some(guard)
     } else {

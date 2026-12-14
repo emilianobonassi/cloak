@@ -321,6 +321,36 @@ struct SealPrivateRailTests {
             #expect(err.code == "seal_cli_error")
             #expect(!err.message.contains("SEAL_SENDER_PRIVATE_KEY"))
         }
+
+        // Two-step execute guards reject Deposit/Convert/Withdraw without reviewed minShares/minAssets
+        struct SyncPolicy: Encodable { let securityProfile: String; let offlineSessionEnforced: Bool }
+        try CloakFFI.invokeVoid("models.sync_policy", params: SyncPolicy(securityProfile: "anonCloud", offlineSessionEnforced: false))
+        struct DepositAct: Encodable { let kind = "deposit"; let position = "eth"; let amount_atomic = "1000"; let execute = true }
+        struct PlanParams: Encodable {
+            let action: DepositAct
+            let securityProfile, torSocksProxy, rpcUrl, configPath, dbPath, keyFile, workDir: String
+            let offlineSessionEnforced, touchIdConfirmed: Bool
+        }
+        do {
+            let _: SealCliInvocationDTO = try CloakFFI.invoke(
+                "seal.plan_command",
+                params: PlanParams(
+                    action: DepositAct(),
+                    securityProfile: "anonCloud",
+                    torSocksProxy: "socks5h://127.0.0.1:9050",
+                    rpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
+                    configPath: "/tmp/cfg.json",
+                    dbPath: "/tmp/db.json",
+                    keyFile: "/tmp/k.key",
+                    workDir: "/tmp",
+                    offlineSessionEnforced: false,
+                    touchIdConfirmed: true
+                )
+            )
+            Issue.record("Executing deposit without minShares must fail closed")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "seal_min_required")
+        }
     }
     #endif
 }
