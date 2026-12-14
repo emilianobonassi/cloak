@@ -46,6 +46,9 @@ final class VeniceMode: EVMWalletMode {
     @ObservationIgnored private var balancesGeneration: UInt64 = 0
     @ObservationIgnored private var keyAccountGeneration: UInt64 = 0
     @ObservationIgnored private var keyGeneration: UInt64 = 0
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var breakUIFrozen = false
+    #endif
     private(set) var partial: [UUID: Partial] = [:]
     private(set) var stops: [UUID: VeniceStop] = [:]
     private(set) var retired: Set<UUID> = []
@@ -158,6 +161,9 @@ final class VeniceMode: EVMWalletMode {
     func didFailProvisionWallet(_ error: RemoteStop) { walletStop = error; logger.error("Venice wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)") }
 
     func findKey() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if breakUIFrozen { return }
+        #endif
         keyGeneration &+= 1; let gen = keyGeneration
         do throws(Keychain.Failure) {
             let found = try await ProviderKeychain.venice.has(); guard keyGeneration == gen else { return }
@@ -401,6 +407,7 @@ final class VeniceMode: EVMWalletMode {
     }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     func applyBreakUIFixture(presence: WalletPresence, hasKey: Bool?, keyAccount: VeniceAccount?, keyAccountStop: VeniceStop?, credit: VeniceAccount?, funds: Amount?, onChainHoldings: VeniceOnChainHoldings?) {
+        breakUIFrozen = true; keyGeneration &+= 1; balancesGeneration &+= 1; keyAccountGeneration &+= 1
         self.presence = presence; self.hasKey = hasKey; self.keyAccount = keyAccount; self.keyAccountStop = keyAccountStop
         self.credit = credit; self.funds = funds; self.onChainHoldings = onChainHoldings
     }

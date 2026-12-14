@@ -17,7 +17,7 @@ struct DarkbloomMonitorSection: View {
                     if snapshot.state == "running" {
                         if mode.setup.job?.mode == .onlyMe { StatusPill("Healthy", .ready) }
                         else if routableCount > 0 {
-                            HStack(spacing: 6) { StatusPill("Live", .ready); Text("\(routableCount) \(routableCount == 1 ? "model" : "models")").foregroundStyle(.secondary) }
+                            HStack(spacing: 6) { StatusPill("Live", .ready).fixedSize(); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
                         } else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention) }
                         else if let status = snapshot.providerStatus { StatusPill(status.capitalized, .attention) }
                         else { StatusPill("Joining", .working) }
@@ -43,7 +43,7 @@ struct DarkbloomMonitorSection: View {
                 if let tps = live?.resolvedTPS { LabeledContent("Throughput") { Text("\(tps, format: .number.precision(.fractionLength(1))) tokens/s").monospacedDigit() } }
                 if let served = live?.resolvedRequests ?? snapshot.activity?.resolvedRequests {
                     LabeledContent("Requests") {
-                        if let active = live?.resolvedActive, active > 0 { Text("\(served.formatted()) (\(active) active)").monospacedDigit() }
+                        if let active = live?.resolvedActive, active > 0 { Text("\(served.formatted()) (\(active.formatted()) active)").monospacedDigit() }
                         else { Text(served.formatted()).monospacedDigit().foregroundStyle(.secondary) }
                     }
                 }
@@ -55,7 +55,7 @@ struct DarkbloomMonitorSection: View {
                 }
                 if let uptime = live?.uptimeSeconds {
                     LabeledContent("Uptime") { Text(Duration.seconds(uptime).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated))).monospacedDigit().foregroundStyle(.secondary) }
-                } else if let startedAt = snapshot.activity?.startedAt, startedAt > 0, snapshot.state == "running" {
+                } else if let startedAt = snapshot.activity?.startedAt, startedAt >= CloakDateFormat.minValidUnix, snapshot.state == "running" {
                     LabeledContent("Uptime") { Text(timerInterval: Date(timeIntervalSince1970: startedAt)...Date.distantFuture, countsDown: false).monospacedDigit().foregroundStyle(.secondary) }
                 } else if let since = mode.connectedSince {
                     LabeledContent("Connected") { Text(timerInterval: since...Date.distantFuture, countsDown: false).monospacedDigit().foregroundStyle(.secondary) }

@@ -255,7 +255,8 @@ final class BreakUIStore {
     @ObservationIgnored private var cloudCacheKey: BreakUIDatasetMode?
     @ObservationIgnored private var cachedOrbio: OrbioMode?; @ObservationIgnored private var cachedOG: OpenGradientMode?
     @ObservationIgnored private var cachedSurplus: SurplusMode?; @ObservationIgnored private var cachedVenice: VeniceMode?; @ObservationIgnored private var cachedArc: ArcMode?; @ObservationIgnored private var cachedZcash: ZcashWallet?; @ObservationIgnored private var cachedAntseed: AntseedMode?
-    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil; cachedAntseed = nil } }
+    @ObservationIgnored private var cachedBoundless: Wallet?; @ObservationIgnored private var cachedPayer: Payer?; @ObservationIgnored private var cachedNear: NearMode?; @ObservationIgnored private var cachedPhala: PhalaMode?; @ObservationIgnored private var cachedSecretsBroker: SecretsBrokerService?
+    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil; cachedAntseed = nil; cachedBoundless = nil; cachedPayer = nil; cachedNear = nil; cachedPhala = nil; cachedSecretsBroker = nil } }
 
     fileprivate static func decodeZ<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T { try! JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict)) }
 
@@ -371,7 +372,7 @@ final class BreakUIStore {
             case .zkapi: return (longRail, "1,234.5678 ETH · deposit needed", nil)
             case .surplus: return (longRail, "API key · $12,345,678.90", nil)
             case .orbio: return (longRail, "$12,345,678.90 Orbio", nil)
-            case .boundless: return (longRail, "12,345,678.90 USDC.e active", nil)
+            case .boundless: return (longRail, "$12,345,678.90 active", nil)
             case .openGradient: return (longRail, nil, ("Paused by Profile", .blocked))
             default: return (longRail, nil, ("Reconnect Needed", .attention))
             }
@@ -399,7 +400,8 @@ final class BreakUIStore {
         if let c = cachedOrbio { return c }
         let m = OrbioMode(), isW = mode == .worst || mode == .huge, n = mode == .huge ? 1000 : (mode == .one ? 1 : (mode == .empty ? 0 : (isW ? 25 : 3)))
         let scopes = mode == .empty ? [] : (mode == .one ? ["incognito"] : (isW ? ["incognito", "gateway:openai", "gateway:anthropic", "tools", "social", "infra", "billing:read", "enclave:attestation:verify", "organization:benachrichtigungseinstellungen:admin", "audit:export:v2", "mcp:hosted:execute", "webhooks:manage"] : ["incognito", "gateway", "tools"]))
-        let receipts = (0..<n).map { i in let r = cloudOrbioReceipt; return OrbioVerificationReceiptDTO(operationId: "op-\(i)", receiptId: r.receiptId, servingProvider: r.servingProvider, model: "\(r.model)-\(i)", protocolName: r.protocolName, outcome: r.outcome, scope: r.scope, attestationChecks: r.attestationChecks, receiptChecks: r.receiptChecks, promptTokens: r.promptTokens, completionTokens: r.completionTokens, costStatus: r.costStatus, chargeNotice: r.chargeNotice, recordedAt: r.recordedAt) }
+        let baseReceipt = cloudOrbioReceipt
+        let receipts = (0..<n).map { i in OrbioVerificationReceiptDTO(operationId: "op-\(i)", receiptId: baseReceipt.receiptId, servingProvider: baseReceipt.servingProvider, model: "\(baseReceipt.model)-\(i)", protocolName: baseReceipt.protocolName, outcome: baseReceipt.outcome, scope: baseReceipt.scope, attestationChecks: baseReceipt.attestationChecks, receiptChecks: baseReceipt.receiptChecks, promptTokens: baseReceipt.promptTokens, completionTokens: baseReceipt.completionTokens, costStatus: baseReceipt.costStatus, chargeNotice: baseReceipt.chargeNotice, recordedAt: baseReceipt.recordedAt) }
         m.status = OrbioSuiteStatusDTO(
             connection: OrbioConnectionStatusDTO(state: mode == .empty ? "disconnected" : (isW ? "connected" : "connected"), allowedInCurrentProfile: true, profileNotice: nil, clientId: "orbio_app_5lT7ZcfV-CrUUIpb8hw2-w", grantedScopes: scopes, expiresAtUnix: 1_900_000_000, keyInfo: mode == .empty ? nil : OrbioAccountKeyInfoDTO(balanceUsd: mode == .one ? 1.0 : (isW ? 12_345_678.90 : 42.50), usageUsd: isW ? 987_654.32 : 1.25, limitUsd: 20_000_000, appFeeBps: isW ? 250 : 50, label: "Cloak", scopes: scopes, checkedAt: "2026-12-10T20:15:00Z"), uncertainReason: isW ? "Previous rotating refresh token timed out over Tor for bartholomew.fitzgerald@northwind-industries-holdings.example.com." : nil),
             incognitoWorkerReady: mode != .empty, incognitoWorkerDetail: "sandbox-exec", torQualified: true, recentReceipts: receipts, unresolvedOperations: isW ? 12 : 0
@@ -468,6 +470,308 @@ final class BreakUIStore {
         let gws = isW ? (0..<3).map { i in ArcBridgeJournal.GatewayTransferRecord(transferId: "gw_transfer_019b8c7d6e5f4a3b2c1d0e9f_\(i)", recipient: addr, amountMicroUnits: 500_000_000_000, status: "pending_attestation") } : []
         m.applyBreakUIFixture(presence: mode == .empty ? .absent : .held(address: addr), status: st, queuedCCTPBurns: burns, recentGatewayTransfers: gws, lastNotice: isW ? "Circle IRIS v2 attestation ready for 4 burns — select a Base ETH gas wallet." : nil, stop: isW ? RemoteStop(code: .torDown, detail: "Arc Mainnet RPC timed out over Tor circuit #12.") : nil)
         cachedArc = m; return m
+    }
+
+    func cloudBoundlessWallet(supervisor: Supervisor, settings: AppSettings) -> Wallet? {
+        syncCloudCache(); guard mode != .off else { return nil }
+        if let c = cachedBoundless { return c }
+        let w = Wallet(supervisor: supervisor, settings: settings, folder: Launch.layout.support.appending(path: "breakui-boundless"))
+        let isW = mode == .worst || mode == .huge
+        let addr = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 3)))
+        let models: [[String: Any]] = (0..<n).map { i in
+            let id = i == 0 && isW ? "bartholomew-fitzgerald/DeepSeek-V4.1-Benachrichtigungseinstellungen-v12-\(i)" : "deepseek/deepseek-v4-flash-\(i)"
+            return ["id": id, "pricing": ["input": isW ? 12.5 : 0.14, "output": isW ? 45.0 : 0.28]]
+        }
+        var lookDict: [String: Any] = [
+            "balance": isW ? "12345678901234" : (mode == .one ? "1000000" : "25000000"),
+            "least": "1000000", "setup": true, "models": models, "providerUnreachable": isW,
+        ]
+        if mode != .empty {
+            lookDict["deposit"] = [
+                "deposit": isW ? "12345678900000" : (mode == .one ? "1000000" : "10000000"),
+                "spent": isW ? "9876543210000" : (mode == .one ? "1" : "1250000"),
+                "gone": false,
+            ]
+        }
+        if isW {
+            lookDict["accountConfig"] = [
+                "commitment": "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+                "rootKeyRetired": true, "version": 42, "threshold": 2,
+                "owners": [
+                    ["owner": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", "weight": 1],
+                    ["owner": "0xECdF4f05384056507485C90aeAb0a83268760D6E", "weight": 2],
+                ],
+            ]
+        }
+        let look: Look? = mode == .empty ? nil : Self.decodeZ(Look.self, lookDict)
+        let stop: RemoteStop? = isW ? RemoteStop(code: .torExitBlocked, detail: "Cloudflare challenged Tor exit 185.220.101.42 for bartholomew.fitzgerald@northwind-industries-holdings.example.com (<script>alert(1)</script>).") : nil
+        w.applyBreakUIFixture(
+            presence: mode == .empty ? .absent : .held(address: addr),
+            look: look,
+            checkedAt: isW ? Date(timeIntervalSince1970: 0) : .now.addingTimeInterval(-90),
+            stop: stop,
+            readStop: isW ? stop : nil
+        )
+        cachedBoundless = w; return w
+    }
+
+    func cloudZkAPIPayer(queue: PayQueue) -> Payer? {
+        syncCloudCache(); guard mode != .off else { return nil }
+        if let c = cachedPayer { return c }
+        let p = Payer(queue: queue, running: { true }, expiry: nil, keep: { _ in }, chosen: { nil })
+        let isW = mode == .worst || mode == .huge
+        let addr = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 16 : 4)))
+        let expiryTs = UInt64(Date().addingTimeInterval(isW ? 3600 * 36 : 86400 * 24).timeIntervalSince1970)
+        let models: [PayModel] = (0..<n).compactMap { i in
+            let id = i == 0 && isW ? "anthropic/claude-opus-5.5-benachrichtigungseinstellungen-v12-\(i)" : "anthropic/claude-sonnet-5.5-\(i)"
+            return Payer.decodePayFixture(PayModel.self, ["id": id, "oa_request_limit_micro_usd": isW ? 999_999_990_000 : 250_000])
+        }
+        var prices: [String: PayPrice] = [:]
+        for m in models {
+            if let pr = Payer.decodePayFixture(PayPrice.self, ["id": m.id, "prompt": isW ? "0.000015" : "0.000003", "completion": isW ? "0.000075" : "0.000015"]) {
+                prices[m.id] = pr
+            }
+        }
+        let funding = Payer.decodePayFixture(FundingStatus.self, [
+            "address": addr, "chain_id": 1,
+            "eth_balance": mode == .empty ? "0" : (isW ? "1234567890000000000000" : "25000000000000000"),
+            "phase": mode == .empty ? "waiting_funds" : "active",
+            "deposit_stage": isW ? "reverted" : "active",
+        ])
+        let withdrawal = Payer.decodePayFixture(WithdrawalStatus.self, [
+            "eth_balance": mode == .empty ? "0" : (isW ? "1234567890000000000000" : "25000000000000000"),
+            "private_balance": mode == .empty ? 0 : (isW ? 1_234_567_890_000 : 25_000_000),
+            "phase": isW ? "reverted" : "idle",
+        ])
+        let ret = Payer.decodePayFixture(ReturnStatus.self, ["eth_balance": mode == .empty ? "0" : "10000000000000000", "phase": "idle"])
+        let view = Payer.decodePayFixture(DepositView.self, [
+            "wallet": ["has_note": mode != .empty, "pending_request": false, "note": mode == .empty ? NSNull() : ["note_id": 7, "expiry_ts": expiryTs]],
+            "chain": ["block": 21_480_999, "time": UInt64(Date().timeIntervalSince1970), "paused": false, "balance_wei": isW ? "1234567890000000000000" : "25000000000000000"],
+        ])
+        let stop = isW ? PayStop(.providerFailed, "Tor exit 185.220.101.42 reset connection to https://zkapi.openanonymity.ai/v1/complete (<script>alert(1)</script>).") : nil
+        p.applyBreakUIFixture(
+            state: mode == .empty ? .none : .ready,
+            funding: funding, withdrawal: withdrawal, returning: ret, view: view,
+            models: models.isEmpty ? nil : models, prices: prices.isEmpty ? nil : prices,
+            readStop: stop, stop: stop.map { .quote($0) }, stopTarget: isW ? .deposit : nil,
+            savedExpiry: mode == .empty ? nil : Date(timeIntervalSince1970: TimeInterval(expiryTs)),
+            checkedAt: isW ? Date(timeIntervalSince1970: 0) : .now.addingTimeInterval(-60)
+        )
+        cachedPayer = p; return p
+    }
+
+    func cloudNearMode(near: Near, supervisor: Supervisor, settings: AppSettings) -> NearMode? {
+        syncCloudCache(); guard mode != .off else { return nil }
+        if let c = cachedNear { return c }
+        let m = NearMode(near: near, supervisor: supervisor, settings: settings)
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 4)))
+        let models: [NearModel] = (0..<n).map { i in
+            let id = i == 0 ? settings.nearModel : "near-ai/model-\(i)"
+            let name = i == 0 && isW ? "Qwen 3.8 27B · Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen [TEE]" : "NEAR Model #\(i + 1)"
+            return NearModel(id: id, name: name, contextLength: isW ? 2_097_152 : 262_144, inputPricePerMillion: isW ? 12.5 : 0.08, outputPricePerMillion: isW ? 45.0 : 0.50, supportsImages: true, supportsTools: true, supportsReasoning: true, isRedTeam: i % 5 == 4)
+        }
+        let proof = mode == .empty ? nil : NearProof(passedAt: isW ? Date(timeIntervalSince1970: 0) : .now, modelServers: isW ? 1284 : 4, gpus: isW ? 10_272 : 32, tlsProtocol: "TLSv1.3", tlsCipherSuite: "TLS_AES_256_GCM_SHA384", tlsKeyExchange: "X25519MLKEM768")
+        m.applyBreakUIFixture(
+            hasKey: mode != .empty,
+            keyVerification: mode == .empty ? .unchecked : (isW ? .rejected : .verified),
+            models: models.isEmpty ? NearModel.defaultCatalog : models,
+            modelsError: isW ? "Could not fetch https://cloud-api.near.ai/v1/models over Tor exit 185.220.101.42 — Benachrichtigungseinstellungen (<script>alert(1)</script>)." : nil,
+            proof: proof,
+            checkStop: isW ? NearStop(kind: .refused, code: 403, sent: false, text: "Attestation quote expired on eu-central-benachrichtigungseinstellungen.") : nil
+        )
+        cachedNear = m; return m
+    }
+
+    func cloudPhalaMode(near: Near, supervisor: Supervisor, settings: AppSettings) -> PhalaMode? {
+        syncCloudCache(); guard mode != .off else { return nil }
+        if let c = cachedPhala { return c }
+        let m = PhalaMode(near: near, supervisor: supervisor, settings: settings)
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 4)))
+        let models: [PhalaModel] = (0..<n).map { i in
+            let id = i == 0 ? m.selectedModelID : "phala/model-\(i)"
+            let name = i == 0 && isW ? "Qwen 3.8 27B · نور الهدى عبد الرحمن · Benachrichtigungseinstellungen" : "Phala Model #\(i + 1)"
+            return PhalaModel(id: id, name: name, contextLength: 262_144, inputPerMillion: 0.25, outputPerMillion: 0.75)
+        }
+        let proof: PhalaProof? = mode == .empty ? nil : Self.decodeZ(PhalaProof.self, [
+            "passedAt": Date().timeIntervalSinceReferenceDate,
+            "keysetDigest": "sha256:9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+            "notAfter": Date().addingTimeInterval(3600).timeIntervalSinceReferenceDate,
+            "tlsKeySha256": "9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+            "appId": "phala-gateway-benachrichtigungseinstellungen-v2",
+            "composeSha256": "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef",
+            "repoUrl": "https://github.com/Phala-Network/dstack",
+            "repoCommit": "9f8e7d6c5b4a3210deadbeef",
+            "tlsProtocol": "TLSv1.3", "tlsCipherSuite": "TLS_AES_256_GCM_SHA384", "tlsKeyExchange": "X25519MLKEM768",
+        ])
+        m.applyBreakUIFixture(
+            hasKey: mode != .empty, models: models,
+            modelsError: isW ? "Could not reach Phala gateway over Tor exit 185.220.101.42 for bartholomew.fitzgerald@northwind-industries-holdings.example.com." : nil,
+            proof: proof,
+            checkStop: isW ? NearStop(kind: .pin, code: nil, sent: false, text: "Phala gateway TLS pin mismatch (<script>alert(1)</script>).") : nil
+        )
+        cachedPhala = m; return m
+    }
+
+    var cloudSecretsBroker: SecretsBrokerService? {
+        syncCloudCache(); guard mode != .off else { return nil }
+        if let c = cachedSecretsBroker { return c }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 3)))
+        var policy = SecretsBrokerPolicy.failClosedDefault
+        policy.hostLabel = isW ? "devbox-benachrichtigungseinstellungen-eu-01" : "devbox"
+        policy.allowedVaults = mode == .empty ? [] : (mode == .one ? ["Agents"] : (isW ? [
+            "Agents", "Benachrichtigungseinstellungen-Production-Secrets-Vault",
+            "Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya", "نور الهدى عبد الرحمن", "<script>alert(1)</script>",
+            "Vault-6", "Vault-7", "Vault-8",
+        ] : ["Agents", "Cloud-Dev"]))
+        policy.sshKeys = mode == .empty ? [] : (mode == .one ? ["devbox-ssh"] : (isW ? (0..<min(n, 24)).map {
+            $0 == 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com-ed25519-prod-signing-key" : "agent-ssh-key-benachrichtigungseinstellungen-\($0)"
+        } : ["devbox-ssh", "git-signing-key"]))
+        if let firstKey = policy.sshKeys.first { policy.keySettings[firstKey] = .init(cacheSeconds: 900, gitSigningOnly: true) }
+        policy.error = isW ? "policy.json line 14: unknown key `allow_all_untrusted_hosts` (<script>alert(1)</script>) — failing closed." : nil
+        let hosts: [SecretsBrokerKnownHost] = (0..<min(n, 40)).map { i in
+            Self.decodeZ(SecretsBrokerKnownHost.self, [
+                "alias": i == 0 && isW ? "gpu-cluster-benachrichtigungseinstellungen-eu-central-01.northwind-industries.example.com" : "devbox-\(i)",
+                "allNames": ["devbox-\(i)"],
+                "keyType": "ssh-ed25519",
+                "fingerprint": "SHA256:9f8e7d6c5b4a3210deadbeefcafebabe0123456789ab\(i)",
+                "rawLine": "devbox-\(i) ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI",
+            ])
+        }
+        let approvals: [SecretsBrokerApprovalSnapshot] = (0..<min(n, 16)).map { i in
+            Self.decodeZ(SecretsBrokerApprovalSnapshot.self, [
+                "id": "appr-\(i)-0xdeadbeef",
+                "hosts": isW ? ["gpu-cluster-benachrichtigungseinstellungen-eu-01.northwind.example.com", "staging-02.example.com", "prod-03.example.com"] : ["devbox"],
+                "keys": isW ? ["bartholomew.fitzgerald@northwind-industries-holdings.example.com-ed25519", "git-signing-key"] : ["devbox-ssh"],
+                "why": isW ? "Deploy Q3 Board Deck — FINAL v12 for نور الهدى عبد الرحمن · 👩🏽‍💻 Priya (<script>alert(1)</script>)" : "Git push to origin/main",
+                "secondsLeft": isW ? 7_140 : 840,
+            ])
+        }
+        let audit: [SecretsBrokerAuditEntry] = (0..<n).map { i in
+            Self.decodeZ(SecretsBrokerAuditEntry.self, [
+                "id": "aud-\(i)",
+                "ts": i == 0 && isW ? "1970-01-01T00:00:00Z" : "2026-12-14T09:30:00Z",
+                "kind": i % 2 == 0 ? "secret.read" : "ssh.sign",
+                "decision": i % 3 == 0 ? "blocked_policy_denied" : (i % 3 == 1 ? "approved" : "denied_timeout"),
+                "host": isW ? "gpu-cluster-benachrichtigungseinstellungen-eu-central-01.northwind.example.com" : "devbox",
+                "summary": isW ? "op://Benachrichtigungseinstellungen/northwind-prod-api-token-0xdeadbeefcafebabe/credential (<script>alert(1)</script>) #\(i)" : "op://Agents/github/token #\(i)",
+            ])
+        }
+        let s = SecretsBrokerService.breakUIInstance(
+            isRunning: mode != .empty, policy: policy, knownHosts: hosts, activeApprovals: approvals, recentAudit: audit,
+            opCLIPath: mode == .empty ? nil : "/opt/homebrew/bin/op", onePasswordAgentAvailable: mode != .empty, localCLIInstalled: mode != .empty,
+            remoteHost: isW ? "bartholomew@gpu-cluster-benachrichtigungseinstellungen-eu-central-01.northwind.example.com" : (mode == .empty ? "" : "devbox"),
+            tunnelState: isW ? .retrying(host: "gpu-cluster-benachrichtigungseinstellungen.northwind.example.com", detail: "Connection reset by peer (exit 255) — retrying in 12s") : (mode == .empty ? .stopped : .running(host: "devbox", id: "tun-1")),
+            statusMessage: isW ? "Installed op-remote & git-ssh-sign to /Users/bartholomew.fitzgerald/.local/bin on gpu-cluster-benachrichtigungseinstellungen." : nil,
+            errorMessage: isW ? "SSH host key verification failed for gpu-cluster-benachrichtigungseinstellungen.northwind.example.com:9022 (<script>alert(1)</script>)." : nil
+        )
+        cachedSecretsBroker = s; return s
+    }
+
+    var cloudBridgeOverlay: (records: [CrossRailBridgeJournal.Record], error: String?, notice: String?)? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 8 : 2)))
+        let addr = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+        let recs: [CrossRailBridgeJournal.Record] = (0..<n).map { i in
+            CrossRailBridgeJournal.Record(
+                requestId: "rel_\(i)_0xdeadbeefcafebabe",
+                origin: i % 2 == 0 ? .arcUSDC : .baseUSDC,
+                destination: i % 2 == 0 ? .tempoUSDCe : .ethereumETH,
+                recipient: addr,
+                amountInDisplay: isW ? "12,345,678.901234 USDC" : "10.00 USDC",
+                amountOutDisplay: isW ? "12,345,600.123456 USDC.e" : "9.98 USDC.e",
+                feeUSD: isW ? "$78.777778" : "$0.02",
+                status: i == 0 && isW ? "submitted_unconfirmed" : (i == 1 && isW ? "awaiting_eth_confirm" : (i % 4 == 3 ? "failed" : "success")),
+                createdAt: i == 0 && isW ? Date(timeIntervalSince1970: 0) : Date().addingTimeInterval(Double(-i * 3600))
+            )
+        }
+        return (
+            records: recs,
+            error: isW ? "Relay quote expired over Tor exit 185.220.101.42 for bartholomew.fitzgerald@northwind-industries-holdings.example.com (<script>alert(1)</script>)." : nil,
+            notice: isW ? "Transfer rel_0 submitted — awaiting confirmation on Ethereum Mainnet & Tempo USDC.e." : nil
+        )
+    }
+
+    func cloudInspectorFixtures() -> (PreparedCloudRequest, SentCloudReceipt) {
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 2)))
+        let convID = UUID(), turnID = UUID()
+        let repls = (0..<n).map { i in
+            CloudRequestReplacement(
+                alias: "[PERSON_\(i + 1)]",
+                original: isW ? "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى (<script>alert(1)</script>) #\(i)" : "Jane Doe #\(i + 1)",
+                kind: "PERSON"
+            )
+        }
+        let wire: [CloudWireMessage] = (0..<max(1, n)).map { i in
+            CloudWireMessage(
+                index: i,
+                role: i % 2 == 0 ? "user" : "assistant",
+                content: isW ? "Review https://api.northwind-industries-holdings.example.com/v2/contracts/q3-board-deck-FINAL-revised-v12?owner=[PERSON_1] — **bold** [click](https://evil.test) <script>alert(1)</script> 👩🏽‍💻 Priya #\(i)." : "Draft message #\(i)."
+            )
+        }
+        let ctx = CloudIncludedContext(
+            priorTurnCount: max(0, wire.count - 1),
+            projectName: isW ? "Q3 Board Deck — FINAL (revised) v12 [approved by legal] · Benachrichtigungseinstellungen" : "Cloak Docs",
+            privateTermsCount: isW ? 1_284 : 3
+        )
+        let est = CloudCostEstimate(
+            estimatedInputTokens: isW ? 128_400 : 120,
+            inputPerMillionUSD: isW ? Decimal(15) : Decimal(3),
+            outputPerMillionUSD: isW ? Decimal(75) : Decimal(15),
+            estimatedInputMicroUSD: isW ? 1_926_000 : 360,
+            estimatedReplyLowMicroUSD: isW ? 20_000_000 : 4_000,
+            estimatedReplyHighMicroUSD: isW ? 95_000_000 : 15_000,
+            protocolMaxHoldMicroUSD: isW ? 125_000_000 : 50_000,
+            fundingKind: .walletPayment,
+            availableCapacityNote: isW ? "$0.12 USDC remaining on Base wallet — below $95.00 upper estimate for Benachrichtigungseinstellungen." : "$25.00 USDC available",
+            isCapacityWarning: isW
+        )
+        let prepared = PreparedCloudRequest(
+            conversationID: convID, turnID: turnID,
+            providerName: isW ? "Surplus · Benachrichtigungseinstellungen" : "Venice",
+            modelName: isW ? "anthropic/claude-opus-4-6-benachrichtigungseinstellungen-2026-12-09" : "claude-sonnet-4-5",
+            destination: isW ? "Surplus · anthropic/claude-opus-4-6-benachrichtigungseinstellungen-2026-12-09" : "Venice · claude-sonnet-4-5",
+            transport: isW ? "Tor (SOCKS5h isolated circuit #42)" : "Direct HTTPS",
+            outgoingText: wire.last?.content ?? "",
+            wireMessages: wire, replacements: repls, replacementCount: repls.count, includedContext: ctx,
+            spending: CloudSpendingSummary(method: isW ? "Base USDC x402 · Permit2" : "Venice DIEM Credits", detail: isW ? "Max hold $125.00 USDC via Permit2 on Base Mainnet; actual charge reconciled post-response." : "Billed to Venice account."),
+            costEstimate: est, rewrittenLocally: !isW, restoresInReply: true,
+            degradedNotice: isW ? "Prompt rewriting is skipped; local PII masking replaced 1,284 terms but cannot guarantee zero identifying context." : nil
+        )
+        let usage = CloudUsageReceipt(
+            fundingKind: .walletPayment, costSource: .reported, status: .settled,
+            computeValueMicroUSD: isW ? 123_456_780_000 : 12_500,
+            diemCreditsMicroUSD: isW ? 99_999_990_000 : nil,
+            usdCreditsMicroUSD: isW ? 12_345_670_000 : nil,
+            ethSpentGwei: isW ? 1_234_567_890 : nil,
+            railLabel: "Base USDC x402", note: "Settled",
+            promptTokens: isW ? 128_400 : 420, completionTokens: isW ? 32_768 : 180,
+            cachedInputTokens: isW ? 96_000 : 200, cacheWriteTokens: isW ? 12_000 : 0
+        )
+        let sr = SurplusTurnReceipt(
+            requestID: "req_019b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f",
+            servedBy: isW ? "northwind-seller-eu-benachrichtigungseinstellungen" : "seller-1",
+            providerFamily: "Anthropic-ZDR", privacyLevel: "zero_retention",
+            attempts: isW ? 12 : 1, routingDecisionMs: isW ? 12_840 : 42,
+            buyerCostMicro: isW ? 123_456_780_000 : 12_500, listCostMicro: isW ? 200_000_000_000 : 18_000,
+            adaptedParams: nil, paymentTxHash: "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+            modelRequested: prepared.modelName
+        )
+        let sig = NearResponseSignature(
+            status: .verified, kind: .providerTee,
+            chatId: "chatcmpl_9f8e7d6c5b4a3210deadbeefcafebabe", signingAlgo: "ed25519",
+            signingAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            requestHash: "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+            responseHash: "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        )
+        let sent = SentCloudReceipt(from: prepared, sentAt: isW ? Date(timeIntervalSince1970: 0) : .now, restoredPlaceholderCount: repls.count, nearSignature: sig, usage: usage, surplusReceipt: sr)
+        return (prepared, sent)
     }
 
     private struct AntseedFixture: Decodable, Sendable {
@@ -870,6 +1174,7 @@ enum BreakUISnapshotRunner {
         let out = URL(filePath: outDir); try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let s = BreakUIStore.shared, pm = s.mode, pd = s.direction; defer { s.mode = pm; s.direction = pd }
         if CommandLine.arguments.contains("--only-zcash") { runZcashBreakUISnapshots(out: out, store: s); return }
+        if CommandLine.arguments.contains("--only-cloud") { runCloudBreakUISnapshots(out: out, app: app, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-model-share") { runModelShareBreakUISnapshots(out: out, set: AppSettings.standard); return }
         if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-arkhai") { runArkhaiBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
@@ -1129,25 +1434,49 @@ enum BreakUISnapshotRunner {
             set.venicePays = .wallet; snap("15_cloud_venice_wallet_worst_680", out, w: 680, h: 980, mkV()); snap("15_cloud_venice_wallet_worst_360", out, w: 360, h: 980, mkV())
         }
         let mkPriv = { (p: SettingsView.CloudProviderTab) in PrivateCloudPane(selectedProvider: .constant(p), settings: set, wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, payer: chat.payer, nearMode: chat.nearMode, supervisor: Launch.supervisor, download: app.download, showFunds: {}, showGeneral: {}, showStatus: {}).formStyle(.grouped) }
-        snap("15_cloud_compat_chutes_worst_360", out, w: 360, h: 720, mkPriv(.chutes)); snap("15_cloud_compat_chutes_worst_xxl_560", out, w: 560, h: 860, ts: .accessibility3, mkPriv(.chutes)); snap("15_cloud_compat_engy_560", out, w: 560, h: 820, mkPriv(.engy)); snap("15_cloud_compat_openrouter_560", out, w: 560, h: 820, mkPriv(.openRouter)); snap("15_cloud_near_worst_360", out, w: 360, h: 820, mkPriv(.near))
+        snap("15_cloud_compat_chutes_worst_360", out, w: 360, h: 720, mkPriv(.chutes)); snap("15_cloud_compat_chutes_worst_xxl_560", out, w: 560, h: 860, ts: .accessibility3, mkPriv(.chutes)); snap("15_cloud_compat_engy_560", out, w: 560, h: 820, mkPriv(.engy)); snap("15_cloud_compat_openrouter_560", out, w: 560, h: 820, mkPriv(.openRouter))
+        snap("15_cloud_compat_prime_360", out, w: 360, h: 860, mkPriv(.primeInference)); snap("15_cloud_compat_pearl_360", out, w: 360, h: 860, mkPriv(.pearl)); snap("15_cloud_compat_pearl_680", out, w: 680, h: 860, mkPriv(.pearl))
+        snap("15_cloud_near_worst_360", out, w: 360, h: 920, mkPriv(.near)); snap("15_cloud_near_worst_680", out, w: 680, h: 920, mkPriv(.near))
+        snap("15_cloud_phala_worst_360", out, w: 360, h: 920, mkPriv(.phala)); snap("15_cloud_phala_worst_680", out, w: 680, h: 920, mkPriv(.phala))
+        snap("15_cloud_boundless_worst_360", out, w: 360, h: 1080, mkPriv(.boundless)); snap("15_cloud_boundless_worst_680", out, w: 680, h: 1080, mkPriv(.boundless)); snap("15_cloud_boundless_worst_xxl_680", out, w: 680, h: 1180, ts: .accessibility3, mkPriv(.boundless))
+        snap("15_cloud_zkapi_worst_360", out, w: 360, h: 1180, mkPriv(.zkapi)); snap("15_cloud_zkapi_worst_680", out, w: 680, h: 1180, mkPriv(.zkapi)); snap("15_cloud_zkapi_worst_xxl_680", out, w: 680, h: 1240, ts: .accessibility3, mkPriv(.zkapi))
+        if let sb = s.cloudSecretsBroker {
+            let mkSB = { SecretsBrokerPane(settings: set, service: sb).formStyle(.grouped) }
+            snap("15_cloud_secrets_worst_680", out, w: 680, h: 1480, mkSB()); snap("15_cloud_secrets_worst_360", out, w: 360, h: 1580, mkSB()); snap("15_cloud_secrets_worst_xxl_680", out, w: 680, h: 1620, ts: .accessibility3, mkSB()); snap("15_cloud_secrets_worst_rtl_680", out, w: 680, h: 1480, dir: .rightToLeft, mkSB())
+        }
+        let mkFunds = { (t: WalletView.FundsTab) in WalletView(wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode, payer: chat.payer, settings: set, nearMode: chat.nearMode, download: app.download, kind: .llama, tokens: Tokens(input: 128_400, output: 32_768), conversations: [], spendReceipts: [], initialTab: t, showDetails: {}, showNearSettings: {}) }
+        snap("15_cloud_funds_overview_worst_680", out, w: 680, h: 760, mkFunds(.overview)); snap("15_cloud_funds_overview_worst_360", out, w: 360, h: 760, mkFunds(.overview)); snap("15_cloud_funds_near_worst_360", out, w: 360, h: 680, mkFunds(.near))
+        snap("15_cloud_onramp_worst_480", out, w: 480, h: 520, CardOnRampSheet(target: .ethereumETH(address: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"), onRefresh: {}))
+        snap("15_cloud_onramp_worst_320", out, w: 320, h: 560, CardOnRampSheet(target: .ethereumETH(address: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"), onRefresh: {}))
+        let (prepW, sentW) = s.cloudInspectorFixtures()
+        snap("15_cloud_review_worst_560", out, w: 560, h: 860, CloudRequestReviewSheet(prepared: prepW, staleNotice: "Draft changed after masking for Benachrichtigungseinstellungen.", requiresLocalRewrite: true, onRefresh: {}, onSend: {}, onCancel: {}))
+        snap("15_cloud_review_worst_320", out, w: 320, h: 860, CloudRequestReviewSheet(prepared: prepW, staleNotice: "Draft changed after masking.", requiresLocalRewrite: true, onRefresh: {}, onSend: {}, onCancel: {}))
+        snap("15_cloud_receipt_worst_560", out, w: 560, h: 960, SentCloudReceiptSheet(receipt: sentW, onClose: {}))
+        snap("15_cloud_receipt_worst_320", out, w: 320, h: 960, SentCloudReceiptSheet(receipt: sentW, onClose: {}))
+        snap("15_cloud_overview_worst_light_960", out, w: 960, h: 1120, scheme: .light, mkOv(.venice))
         if let arc = s.cloudArcMode(supervisor: Launch.supervisor, settings: set) {
             let mkA = { Form { ArcFundsSections(arc: arc, veniceAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", settings: set) }.formStyle(.grouped) }
             snap("15_cloud_arc_worst_680", out, w: 680, h: 1120, mkA()); snap("15_cloud_arc_worst_360", out, w: 360, h: 1120, mkA())
-            let br = CrossRailBridgeSheet(supervisor: Launch.supervisor, settings: set, wallet: chat.wallet, veniceMode: chat.veniceMode, arcMode: arc, payer: chat.payer, openZkAPITab: nil, onClose: {})
-            snap("15_cloud_bridge_worst_620", out, w: 620, h: 640, br); snap("15_cloud_bridge_worst_xxl_620", out, w: 620, h: 640, ts: .accessibility3, br)
-            let rec = WalletRecoverySheet(wallet: chat.wallet, veniceMode: s.cloudVeniceMode(supervisor: Launch.supervisor, settings: set) ?? chat.veniceMode, surplusMode: s.cloudSurplusMode(supervisor: Launch.supervisor, settings: set), arcMode: arc)
-            snap("15_cloud_recovery_worst_580", out, w: 580, h: 520, rec); snap("15_cloud_recovery_worst_xxl_580", out, w: 580, h: 520, ts: .accessibility3, rec)
+            let br = CrossRailBridgeSheet(supervisor: Launch.supervisor, settings: set, wallet: s.cloudBoundlessWallet(supervisor: Launch.supervisor, settings: set) ?? chat.wallet, veniceMode: s.cloudVeniceMode(supervisor: Launch.supervisor, settings: set) ?? chat.veniceMode, arcMode: arc, payer: s.cloudZkAPIPayer(queue: chat.payer.queue) ?? chat.payer, openZkAPITab: nil, onClose: {})
+            snap("15_cloud_bridge_worst_620", out, w: 620, h: 740, br); snap("15_cloud_bridge_worst_360", out, w: 360, h: 740, br); snap("15_cloud_bridge_worst_xxl_620", out, w: 620, h: 740, ts: .accessibility3, br)
+            let rec = WalletRecoverySheet(wallet: s.cloudBoundlessWallet(supervisor: Launch.supervisor, settings: set) ?? chat.wallet, veniceMode: s.cloudVeniceMode(supervisor: Launch.supervisor, settings: set) ?? chat.veniceMode, surplusMode: s.cloudSurplusMode(supervisor: Launch.supervisor, settings: set), arcMode: arc)
+            snap("15_cloud_recovery_worst_580", out, w: 580, h: 520, rec); snap("15_cloud_recovery_worst_320", out, w: 320, h: 560, rec); snap("15_cloud_recovery_worst_xxl_580", out, w: 580, h: 520, ts: .accessibility3, rec)
         }
         let mkAct = { Form { CloudActivityView(conversations: [], initialSpendReceipts: [], loadAllSpendReceipts: nil) }.formStyle(.grouped) }
-        snap("15_cloud_activity_worst_680", out, w: 680, h: 980, mkAct()); snap("15_cloud_activity_worst_360", out, w: 360, h: 980, mkAct()); snap("15_cloud_activity_worst_xxl_680", out, w: 680, h: 1080, ts: .accessibility3, mkAct())
+        snap("15_cloud_activity_worst_680", out, w: 680, h: 980, mkAct()); snap("15_cloud_activity_worst_360", out, w: 360, h: 980, mkAct()); snap("15_cloud_activity_worst_xxl_680", out, w: 680, h: 1080, ts: .accessibility3, mkAct()); snap("15_cloud_activity_worst_light_680", out, w: 680, h: 980, scheme: .light, mkAct())
         s.mode = .empty; snap("15_cloud_overview_empty_960", out, w: 960, h: 860, mkOv(nil)); snap("15_cloud_activity_empty_680", out, w: 680, h: 520, mkAct())
+        if let sbE = s.cloudSecretsBroker { snap("15_cloud_secrets_empty_680", out, w: 680, h: 920, SecretsBrokerPane(settings: set, service: sbE).formStyle(.grouped)) }
         s.mode = .one; snap("15_cloud_overview_one_960", out, w: 960, h: 960, mkOv(.venice)); snap("15_cloud_activity_one_680", out, w: 680, h: 640, mkAct())
         s.mode = .demo; snap("15_cloud_overview_demo_960", out, w: 960, h: 960, mkOv(.venice))
         s.mode = .huge
-        let tO = Date(); if let orbH = s.cloudOrbioMode { snap("15_cloud_orbio_gw_1000_680", out, w: 680, h: 920, Form { OrbioPane(orbio: orbH, settings: set, supervisor: Launch.supervisor, previewSection: .gateway) }.formStyle(.grouped)) }; let dtO = Int(Date().timeIntervalSince(tO) * 1000)
+        let tOA = Date(); let orbH = s.cloudOrbioMode; let dtOA = Int(Date().timeIntervalSince(tOA) * 1000)
+        let tO = Date(); if let orbH { snap("15_cloud_orbio_gw_1000_680", out, w: 680, h: 920, Form { OrbioPane(orbio: orbH, settings: set, supervisor: Launch.supervisor, previewSection: .gateway) }.formStyle(.grouped)) }; let dtO = Int(Date().timeIntervalSince(tO) * 1000)
         let tG = Date(); if let ogH = s.cloudOpenGradientMode { snap("15_cloud_og_tees_1000_680", out, w: 680, h: 920, Form { OpenGradientPane(og: ogH, settings: set, previewTab: 2) }.formStyle(.grouped)) }; let dtG = Int(Date().timeIntervalSince(tG) * 1000)
         let tA = Date(); snap("15_cloud_activity_1000_680", out, w: 680, h: 920, mkAct()); let dtA = Int(Date().timeIntervalSince(tA) * 1000)
-        try? "orbio_1000_ms=\(dtO)\nog_1000_ms=\(dtG)\nactivity_1000_ms=\(dtA)\n".write(to: out.appending(path: "cloud_timings.txt"), atomically: true, encoding: .utf8)
+        let tS = Date(); if let sbH = s.cloudSecretsBroker { snap("15_cloud_secrets_1000_680", out, w: 680, h: 1120, SecretsBrokerPane(settings: set, service: sbH).formStyle(.grouped)) }; let dtS = Int(Date().timeIntervalSince(tS) * 1000)
+        let tZ = Date(); snap("15_cloud_zkapi_1000_680", out, w: 680, h: 1120, mkPriv(.zkapi)); let dtZ = Int(Date().timeIntervalSince(tZ) * 1000)
+        let tB = Date(); snap("15_cloud_boundless_1000_680", out, w: 680, h: 1120, mkPriv(.boundless)); let dtB = Int(Date().timeIntervalSince(tB) * 1000)
+        try? "orbio_alloc_ms=\(dtOA)\norbio_1000_ms=\(dtO)\nog_1000_ms=\(dtG)\nactivity_1000_ms=\(dtA)\nsecrets_1000_ms=\(dtS)\nzkapi_1000_ms=\(dtZ)\nboundless_1000_ms=\(dtB)\n".write(to: out.appending(path: "cloud_timings.txt"), atomically: true, encoding: .utf8)
     }
 }
 #endif

@@ -307,26 +307,25 @@ private struct LocalWorkSidebar: View {
                         sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab), pinnedSection: true)
                     }
                 }
-                DisclosureGroup(isExpanded: $showAllApps) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(LocalWorkCategory.allCases) { category in
-                            let group = LocalWorkTab.integrations.filter { $0.category == category }
-                            if !group.isEmpty {
-                                Text(category.rawValue)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.leading, 10)
-                                    .padding(.top, 8)
-                                ForEach(group) { tab in
-                                    sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab))
+                VStack(alignment: .leading, spacing: 3) {
+                    DisclosureHeader("All Work (\(LocalWorkTab.integrations.count.formatted()))", isExpanded: $showAllApps, secondaryTitle: true)
+                    if showAllApps {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(LocalWorkCategory.allCases) { category in
+                                let group = LocalWorkTab.integrations.filter { $0.category == category }
+                                if !group.isEmpty {
+                                    Text(category.rawValue)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.tertiary)
+                                        .padding(.leading, 10)
+                                        .padding(.top, 8)
+                                    ForEach(group) { tab in
+                                        sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab))
+                                    }
                                 }
                             }
                         }
                     }
-                } label: {
-                    Text("All Work (\(LocalWorkTab.integrations.count))")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.top, 10)
                 .padding(.horizontal, 4)
@@ -419,10 +418,13 @@ private struct LocalWorkHeaderBar: View {
                     Text(selection.rawValue)
                         .font(.headline)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
                 } else {
                     Text("Work Overview")
                         .font(.headline)
                         .lineLimit(1)
+                        .layoutPriority(1)
                 }
                 Spacer(minLength: 8)
                 TMFlowLayout(spacing: 8) {
@@ -435,7 +437,7 @@ private struct LocalWorkHeaderBar: View {
                             .controlSize(.small).fixedSize().tip("Stop Colony and seller sharing started by Cloak.")
                     }
                     RegentsAgentsButton(); NetworkTrafficSigil()
-                }.layoutPriority(1)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -538,7 +540,9 @@ private struct WorkCatalogGalleryView: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 52)
             .frame(maxWidth: 960, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
@@ -557,68 +561,88 @@ private struct WorkIntegrationCard: View {
     @State private var isHovered = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: tab.button.symbol)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isLive ? Color.green : Color.accentColor)
-                    .frame(width: 30, height: 30)
-                    .background((isLive ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: tab.rawValue).font(.headline).lineLimit(1)
-                    Text(verbatim: tab.category.rawValue).font(.caption2).foregroundStyle(.secondary)
+        let utilityReserve: CGFloat = tab.websiteURL != nil ? 54 : 28
+        ZStack(alignment: .topTrailing) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: tab.button.symbol)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(isLive ? Color.green : Color.accentColor)
+                            .frame(width: 30, height: 30)
+                            .background((isLive ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: tab.rawValue).font(.headline).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
+                            Text(verbatim: tab.category.rawValue).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if pendingCount > 0 {
+                            StatusPill("\(pendingCount.formatted()) pending", .attention).fixedSize()
+                        } else if isLive {
+                            StatusPill("Running", .ready).fixedSize()
+                        } else if let postureBadge {
+                            StatusPill(postureBadge.title, postureBadge.tone).fixedSize()
+                        }
+                        Color.clear.frame(width: utilityReserve, height: 22)
+                    }
+                    Text(verbatim: tab.subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 42, alignment: .topLeading)
+                        .help(tab.subtitle)
+                    HStack(spacing: 6) {
+                        if tab.mcpToolCount > 0 {
+                            StatusPill("\(tab.mcpToolCount.formatted()) MCP", .off, symbol: "cpu").fixedSize()
+                        }
+                        Spacer()
+                        HStack(spacing: 3) {
+                            Text("Open").font(.caption.weight(.medium))
+                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(isHovered ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.primary.opacity(isHovered ? 0.08 : 0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
                 }
-                Spacer(minLength: 4)
-                if pendingCount > 0 {
-                    StatusPill("\(pendingCount) pending", .attention)
-                } else if isLive {
-                    StatusPill("Running", .ready)
-                } else if let postureBadge {
-                    StatusPill(postureBadge.title, postureBadge.tone)
-                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(isHovered ? 0.065 : 0.035))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .textSelection(.disabled)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("cloak.localWork.card.\(tab.id)")
+
+            HStack(spacing: 4) {
                 PinToggleButton(pinned: isPinned, title: tab.rawValue, action: onTogglePin)
                 if let url = tab.websiteURL {
                     Button { onExternalURL(url) } label: {
                         Image(systemName: "arrow.up.right")
+                            .flipsForRightToLeftLayoutDirection(true)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .padding(5)
+                            .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
                     .help("Open \(url.host ?? url.absoluteString) in your default browser")
                     .accessibilityLabel("Open \(tab.rawValue) website")
                 }
             }
-            Text(verbatim: tab.subtitle)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 6) {
-                if tab.mcpToolCount > 0 {
-                    StatusPill("\(tab.mcpToolCount) MCP", .off, symbol: "cpu")
-                }
-                Spacer()
-                Button("Open", action: onOpen)
-                    .buttonStyle(.cloakPush)
-                    .controlSize(.small)
-                    .opacity(isHovered ? 1 : 0.82)
-            }
+            .padding(.top, 16)
+            .padding(.trailing, 14)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(isHovered ? 0.065 : 0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture(perform: onOpen)
         .onHover { isHovered = $0 }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("cloak.localWork.card.\(tab.id)")
+        .onDisappear { isHovered = false }
     }
 }
 // MARK: - Native Taskmarket Workspace (4 Task-Oriented Sub-Tabs + Readiness Strip)

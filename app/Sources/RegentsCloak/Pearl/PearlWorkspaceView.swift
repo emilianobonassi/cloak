@@ -114,7 +114,7 @@ struct PearlWorkspaceView: View {
         }
         let actions = HStack(spacing: 8) {
             Button { pendingExternalURL = PearlConstants.dashboardURL } label: {
-                Label("Top Up Credits", systemImage: "arrow.up.right.square")
+                Label { Text("Top Up Credits") } icon: { Image(systemName: "arrow.up.right.square").flipsForRightToLeftLayoutDirection(true) }
             }
             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
             .accessibilityIdentifier("cloak.pearl.topUpButton")
@@ -166,7 +166,7 @@ struct PearlWorkspaceView: View {
                 }
             } else {
                 let field = SecureField("Paste sk-prl-infapi-… key", text: $store.keyDraft, prompt: Text("sk-prl-infapi-…"))
-                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
                     .onSubmit { Task { await store.saveAPIKey(settings: settings) } }.disabled(store.savingKey)
                 let saveBtn = Button("Save Key") { Task { await store.saveAPIKey(settings: settings) } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
@@ -194,7 +194,7 @@ struct PearlWorkspaceView: View {
                 LabeledContent("Enterprise HTTPS Base URL") {
                     HStack(spacing: 6) {
                         TextField("", text: Binding(get: { store.profile.customBaseUrl ?? "" }, set: { store.profile.customBaseUrl = $0 }), prompt: Text("https://inference.example.com/v1"))
-                            .labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 180, maxWidth: 280)
+                            .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(minWidth: 180, maxWidth: 280)
                         Button("Apply") { Task { await store.saveProfile(settings: settings) } }.controlSize(.small).fixedSize()
                     }
                 }
@@ -222,7 +222,7 @@ struct PearlWorkspaceView: View {
         let visible = Array(matched.prefix(modelDisplayLimit))
         Section {
             let searchField = TextField("Search live models", text: $store.searchQuery, prompt: Text("Filter dynamic /models catalog…"))
-                .labelsHidden().textFieldStyle(.roundedBorder)
+                .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
             let countLabel = Text(verbatim: "Showing \(visible.count.formatted()) of \(PearlFormatting.formatCount(matched.count, singular: "model", plural: "models"))")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
             ViewThatFits(in: .horizontal) {
@@ -487,7 +487,7 @@ struct PearlWorkspaceView: View {
                 HStack(spacing: 6) {
                     Text("top_k").font(.caption.monospaced()).foregroundStyle(.secondary)
                     TextField("auto", text: $store.topKDraft)
-                        .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
+                        .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
                         .accessibilityLabel("Top K sampling parameter")
                 }
             }
@@ -495,7 +495,7 @@ struct PearlWorkspaceView: View {
                 HStack(spacing: 6) {
                     Text("min_p").font(.caption.monospaced()).foregroundStyle(.secondary)
                     TextField("auto", text: $store.minPDraft)
-                        .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
+                        .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
                         .accessibilityLabel("Min P sampling parameter")
                 }
             }
@@ -527,10 +527,11 @@ struct PearlWorkspaceView: View {
                 if let note { Text(verbatim: note).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
             }
             if !reasoning.isEmpty {
-                DisclosureGroup("Reasoning trace (excluded from multi-turn history)", isExpanded: $showReasoning) {
+                DisclosureHeader("Reasoning trace (excluded from multi-turn history)", isExpanded: $showReasoning, secondaryTitle: true)
+                if showReasoning {
                     Text(verbatim: reasoning).font(.caption.monospaced()).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
-                }.font(.caption)
+                }
             }
             if !content.isEmpty { Text(verbatim: content).font(.callout).fixedSize(horizontal: false, vertical: true) }
         }
@@ -538,36 +539,36 @@ struct PearlWorkspaceView: View {
 
     @ViewBuilder private var toolApprovalQueueSection: some View {
         Section("Safe Tool-Call Gate & Approval Queue") {
-            HStack(spacing: 8) {
-                TextField("Tool name", text: $store.toolNameDraft).textFieldStyle(.roundedBorder).frame(maxWidth: 180)
-                TextField("JSON arguments", text: $store.toolArgsDraft).textFieldStyle(.roundedBorder).font(.caption.monospaced())
-                Button("Check Gate") { Task { await store.evaluateToolCall() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+            let nameField = TextField("Tool name", text: $store.toolNameDraft, prompt: Text("Tool name")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+            let argsField = TextField("JSON arguments", text: $store.toolArgsDraft, prompt: Text("JSON arguments")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).font(.caption.monospaced())
+            let checkBtn = Button("Check Gate") { Task { await store.evaluateToolCall() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { nameField.frame(minWidth: 110, maxWidth: 180); argsField.frame(minWidth: 140); checkBtn }
+                VStack(alignment: .leading, spacing: 6) { HStack(spacing: 8) { nameField; checkBtn }; argsField }
             }
             if activeApprovals.isEmpty {
                 Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked fail-closed.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(activeApprovals.prefix(20)) { item in
-                        cardBox {
-                            HStack(spacing: 6) {
-                                Text(verbatim: item.toolName).font(.callout.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                                StatusPill(item.riskTier.label, item.riskTier == .readOnly ? .ready : .attention)
-                                Spacer(minLength: 4)
-                                approvalStatusPill(item.status)
-                            }
-                            Text(verbatim: item.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            ScrollView(.vertical) {
-                                Text(verbatim: item.canonicalArgsJSON).font(.caption2.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(maxHeight: 96).padding(6)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                            if item.status == .pendingApproval {
-                                HStack(spacing: 8) {
-                                    Button("Approve (Touch ID)") { Task { await store.approveToolCall(item.id) } }
-                                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                                    Button("Deny", role: .destructive) { store.denyToolCall(item.id) }.controlSize(.small).fixedSize()
-                                }
+                ForEach(activeApprovals.prefix(20)) { item in
+                    cardBox {
+                        HStack(spacing: 6) {
+                            Text(verbatim: item.toolName).font(.callout.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                            StatusPill(item.riskTier.label, item.riskTier == .readOnly ? .ready : .attention).fixedSize()
+                            Spacer(minLength: 4)
+                            approvalStatusPill(item.status).fixedSize()
+                        }
+                        Text(verbatim: item.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        ScrollView(.vertical) {
+                            Text(verbatim: item.canonicalArgsJSON).font(.caption2.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 96).padding(6)
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        if item.status == .pendingApproval {
+                            HStack(spacing: 8) {
+                                Button("Approve (Touch ID)") { Task { await store.approveToolCall(item.id) } }
+                                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                                Button("Deny", role: .destructive) { store.denyToolCall(item.id) }.controlSize(.small).fixedSize()
                             }
                         }
                     }
@@ -701,14 +702,14 @@ struct PearlWorkspaceView: View {
             HStack(spacing: 4) {
                 Text("Daily Cap ($)").font(.caption).foregroundStyle(.secondary)
                 TextField("25.00", text: $store.dailyCapDraft)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 72)
+                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 72)
                     .accessibilityLabel("Daily spend cap in USD")
                     .accessibilityIdentifier("cloak.pearl.dailyCapField")
             }
             HStack(spacing: 4) {
                 Text("Per-Req ($)").font(.caption).foregroundStyle(.secondary)
                 TextField("2.00", text: $store.perReqCapDraft)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
+                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).controlSize(.small).font(.caption.monospacedDigit()).frame(width: 68)
                     .accessibilityLabel("Per-request spend cap in USD")
                     .accessibilityIdentifier("cloak.pearl.perReqCapField")
             }

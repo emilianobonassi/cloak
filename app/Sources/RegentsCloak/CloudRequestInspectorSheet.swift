@@ -124,7 +124,7 @@ struct SentCloudReceiptSheet: View {
                     InspectorCard("Destination", symbol: "network") {
                         KeyValueRow("Route", value: receipt.destination, labelWidth: 86)
                         KeyValueRow("Transport", value: receipt.transport, labelWidth: 86)
-                        KeyValueRow("Sent", value: receipt.sentAt.formatted(date: .abbreviated, time: .shortened), labelWidth: 86)
+                        KeyValueRow("Sent", value: CloakDateFormat.timestamp(receipt.sentAt), labelWidth: 86)
                         KeyValueRow("Rewriting", value: receipt.rewrittenLocally ? "Rewritten locally before send" : "Original wording", labelWidth: 86)
                         if receipt.restoredPlaceholderCount > 0 {
                             KeyValueRow("Reply handling", value: "\(receipt.restoredPlaceholderCount.formatted()) \(receipt.restoredPlaceholderCount == 1 ? "name" : "names") restored on this Mac", labelWidth: 86).monospacedDigit()
@@ -135,7 +135,10 @@ struct SentCloudReceiptSheet: View {
                         InspectorCard("Surplus Route & Integrity", symbol: "chart.line.downtrend.xyaxis") {
                             if let family = sr.providerFamily { KeyValueRow("Provider family", value: family, labelWidth: 86) }
                             if let servedBy = sr.servedBy { KeyValueRow("Served by", value: servedBy, labelWidth: 86) }
-                            if let level = sr.privacyLevel { KeyValueRow("Privacy level", value: level, labelWidth: 86) }
+                            if let level = sr.privacyLevel {
+                                let label = SurplusPrivacyLevel(rawValue: level)?.shortName ?? level.replacingOccurrences(of: "_", with: " ").capitalized
+                                KeyValueRow("Privacy level", value: label, labelWidth: 86)
+                            }
                             if let buyer = sr.buyerCostMicro {
                                 let suffix = sr.listCostMicro.map { " vs \(Money.dollars(microUSD: $0)) list\(sr.savingsPercent.map { " (-\($0)%)" } ?? "")" } ?? ""
                                 KeyValueRow("Cost", value: "\(Money.dollars(microUSD: buyer))\(suffix)", labelWidth: 86).monospacedDigit()
@@ -158,14 +161,14 @@ struct SentCloudReceiptSheet: View {
                     if let phala = receipt.phala {
                         InspectorCard("Hardware", symbol: "memorychip") {
                             StatusPill("Verified", .ready).fixedSize()
-                            KeyValueRow("Checked", value: phala.proof.passedAt.formatted(date: .abbreviated, time: .shortened), labelWidth: 86)
+                            KeyValueRow("Checked", value: CloakDateFormat.timestamp(phala.proof.passedAt), labelWidth: 86)
                             KeyValueRow("Code", value: phala.proof.commit, monospaced: true, labelWidth: 86)
                             KeyValueRow("Fingerprint", value: phala.proof.tlsKeyPrint, monospaced: true, labelWidth: 86)
                             Text("Phala's hardware check proves the gateway and its public code, not the model.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         InspectorCard("Receipt", symbol: "checkmark.seal") {
                             CopyableAddressRow("ID", value: phala.receipt.id, labelWidth: 86)
-                            KeyValueRow("Served", value: phala.receipt.servedAt.formatted(date: .abbreviated, time: .shortened), labelWidth: 86)
+                            KeyValueRow("Served", value: CloakDateFormat.timestamp(phala.receipt.servedAt), labelWidth: 86)
                             ForEach(phala.receipt.upstream, id: \.sessionId) { KeyValueRow("Host", value: "\($0.host) · \($0.teeSource)", labelWidth: 86) }
                         }
                     }

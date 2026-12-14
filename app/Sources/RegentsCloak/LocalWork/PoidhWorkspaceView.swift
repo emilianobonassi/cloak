@@ -432,7 +432,7 @@ struct PoidhBrowser: View {
                 }
             }
         }
-        .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 52).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -448,7 +448,7 @@ struct PoidhBrowser: View {
             if let stage = v.onChainStage, let eth = v.onChainAmountEth {
                 Text(verbatim: "On-chain: \(stage) · \(eth)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
-            ForEach(v.mismatches, id: \.self) { msg in
+            ForEach(Array(v.mismatches.enumerated()), id: \.offset) { _, msg in
                 Text(verbatim: msg).font(.caption).foregroundStyle(.red)
             }
         }
@@ -458,7 +458,7 @@ struct PoidhBrowser: View {
         DisclosureGroup("Check withdrawable ETH (v3 pull-payment)") {
             VStack(alignment: .leading, spacing: 8) {
                 rowLayout(compact) {
-                    TextField("0x EVM address", text: $withdrawalAddress).textFieldStyle(.roundedBorder)
+                    TextField("0x EVM address", text: $withdrawalAddress).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
                     Picker("Chain", selection: $withdrawalNetwork) {
                         ForEach(PoidhID.Network.allCases) { net in Text(net.name).tag(net) }
                     }.labelsHidden().fixedSize()
@@ -497,7 +497,7 @@ struct PoidhBrowser: View {
             if let exported = report.exportedPath {
                 Text(verbatim: "Saved scrubbed copy: \(exported)").font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(report.blockers, id: \.self) { blocker in
+            ForEach(Array(report.blockers.enumerated()), id: \.offset) { _, blocker in
                 Text(verbatim: blocker).font(.caption).foregroundStyle(.red)
             }
         }

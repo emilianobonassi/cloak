@@ -101,7 +101,7 @@ struct TrustProofsSheet: View {
                     if let proof = near.proof {
                         VStack(alignment: .leading, spacing: 3) {
                             StatusPill("Verified", .ready).fixedSize()
-                            Text("\(near.selectedModel.name) · \(proof.modelServers.formatted()) server\(proof.modelServers == 1 ? "" : "s"), \(proof.gpus.formatted()) GPU\(proof.gpus == 1 ? "" : "s") · checked \(proof.passedAt.formatted(.relative(presentation: .named)))")
+                            Text(verbatim: "\(near.selectedModel.name) · \(proof.modelServers.formatted()) server\(proof.modelServers == 1 ? "" : "s"), \(proof.gpus.formatted()) GPU\(proof.gpus == 1 ? "" : "s") · checked \(CloakDateFormat.relative(proof.passedAt))")
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     } else if near.checking != nil { StatusPill("Checking", .working).fixedSize() }
@@ -137,7 +137,7 @@ struct TrustProofsSheet: View {
                     HStack(spacing: 8) { statusBlock.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); actionBlock }
                     VStack(alignment: .leading, spacing: 8) { statusBlock; HStack { Spacer(minLength: 0); actionBlock } }
                 }
-                if let stop = near.checkStop { Text(stop.text).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                if let stop = near.checkStop { Text(verbatim: stop.text).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 if let latest = near.cryptoSessions.first {
                     LabeledContent("Connection") {
                         HStack(spacing: 4) {
@@ -210,30 +210,32 @@ struct TrustProofsSheet: View {
 
                 LabeledContent("Compare") {
                     TMFlowLayout(spacing: 8) {
-                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
-                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label { Text("GitHub Releases") } icon: { Image(systemName: "arrow.up.right.square").flipsForRightToLeftLayoutDirection(true) } }.controlSize(.small).fixedSize()
+                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label { Text("Website") } icon: { Image(systemName: "arrow.up.right.square").flipsForRightToLeftLayoutDirection(true) } }.controlSize(.small).fixedSize()
                     }
                 }
 
                 if !bundledPinFindings.isEmpty {
-                    DisclosureGroup("Bundled Hashes", isExpanded: $showBundledPins) {
+                    DisclosureHeader("Bundled Hashes", isExpanded: $showBundledPins, secondaryTitle: true)
+                    if showBundledPins {
                         ForEach(bundledPinFindings, id: \.name) { finding in
                             let isOnDemand = finding.passed && !finding.detail.contains("matches its pin")
                             HStack(spacing: 6) {
                                 Image(systemName: !finding.passed ? "xmark.octagon.fill" : (isOnDemand ? "circle.dashed" : "checkmark.circle.fill"))
                                     .foregroundStyle(!finding.passed ? Color.red : (isOnDemand ? Color.secondary : Color.green)).accessibilityHidden(true)
-                                Text(finding.name).font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: true, vertical: false)
-                                Text(finding.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(finding.detail)
+                                Text(verbatim: finding.name).font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: true, vertical: false)
+                                Text(verbatim: finding.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(finding.detail)
                             }
                         }
-                    }.font(.caption.weight(.medium))
+                    }
                 }
 
-                DisclosureGroup("Terminal Commands", isExpanded: $showVerifyCommands) {
+                DisclosureHeader("Terminal Commands", isExpanded: $showVerifyCommands, secondaryTitle: true)
+                if showVerifyCommands {
                     ForEach(v.verificationCommands, id: \.label) { item in
                         CopyableAddressRow(item.label, value: item.command, copyTitle: "Copy command")
                     }
-                }.font(.caption.weight(.medium))
+                }
             } else {
                 Text("Checking this app…").font(.caption).foregroundStyle(.secondary)
             }
@@ -275,21 +277,22 @@ struct TrustProofsSheet: View {
             KeyValueRow("Active Safeguards", value: "\(settings.firewallLevel.title) firewall · Private Data Mask \(settings.doorBlockSecrets || settings.doorMaskEntities ? "on" : "off") · Smart Masking \(settings.doorNeuralPII ? "on" : "off")", labelWidth: 112)
             KeyValueRow("Regents Account", value: regentsAccountTrustValue, labelWidth: 112)
             if let guestCheck = supervisor.status.check {
-                KeyValueRow("Linux VM Check", value: "\(guestCheck.passed ? "Verified" : "Failed") · \(guestCheck.at.formatted(.relative(presentation: .named)))", labelWidth: 112)
+                KeyValueRow("Linux VM Check", value: "\(guestCheck.passed ? "Verified" : "Failed") · \(CloakDateFormat.relative(guestCheck.at))", labelWidth: 112)
             }
-            DisclosureGroup("Spec Details (Repo-Checked)", isExpanded: $showFormalSpecs) {
+            DisclosureHeader("Spec Details (Repo-Checked)", isExpanded: $showFormalSpecs, secondaryTitle: true)
+            if showFormalSpecs {
                 if specs.isEmpty {
                     Text("No formal specifications available in this build.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     ForEach(specs) { spec in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(spec.name) · \(spec.engine)").font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                            Text(spec.mappedCode).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Text(spec.invariants.joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(Color.accentColor).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: "\(spec.name) · \(spec.engine)").font(.caption.monospaced().weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: spec.mappedCode).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: spec.invariants.joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(Color.accentColor).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
                     }
                 }
-            }.font(.caption.weight(.medium))
+            }
         } header: { Text("Formal Proofs") }
     }
 

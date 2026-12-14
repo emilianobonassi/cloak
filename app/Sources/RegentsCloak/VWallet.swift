@@ -180,10 +180,10 @@ private struct Held: View {
             if let checkedAt = payer.checkedAt {
                 LabeledContent("Verified") { Text(VeniceAccountCreditSection.freshnessText(checkedAt: checkedAt, now: ctx.date)).font(.caption).foregroundStyle(.secondary) }
             }
-            if let expiry = payer.expiry {
+            if let expiry = payer.expiry, CloakDateFormat.isPlausible(expiry) {
                 LabeledContent {
                     HStack(spacing: 6) {
-                        Text(expiry.formatted(date: .abbreviated, time: .shortened))
+                        Text(CloakDateFormat.timestamp(expiry))
                         if let cd = payer.expiryCountdownText(now: ctx.date) { Text("(\(cd))").font(.caption).foregroundStyle(band == .due ? .red : (band == .near ? .orange : .secondary)).monospacedDigit() }
                     }
                 } label: {
@@ -203,11 +203,11 @@ private struct Held: View {
                     }
                 }
                 if notifPermission == .denied || notifPermission == .unavailable {
-                    Label("macOS notifications are off — Cloak can’t deliver expiry reminders unless you allow notifications in System Settings or keep Auto-withdraw enabled.", systemImage: "bell.slash.fill").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    Label("macOS notifications are off — Cloak can’t deliver expiry reminders unless you allow notifications in System Settings or keep Auto-withdraw enabled.", systemImage: "bell.slash.fill").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Toggle("Auto-withdraw 3 days before expiry", isOn: $settings.autoWithdrawBeforeExpiry).tip("Automatically withdraws unspent ETH back to your wallet 3 days before expiry while Cloak is open and running.")
-                if band == .near { Label("Expires \(expiry.formatted(.dateTime.day().month())). Withdraw before then.", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-                else if band == .due { Label("Expired. Withdraw now.", systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+                if band == .near { Label("Expires \(expiry.formatted(.dateTime.day().month())). Withdraw before then.", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading) }
+                else if band == .due { Label("Expired. Withdraw now.", systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading) }
             }
             Text("Turns spend from this deposit automatically using fresh one-time keys. To add more ETH, withdraw first and make a new deposit.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             WithdrawRow(payer: payer, prominent: band == .near || band == .due, confirmBeforeQuote: true)
@@ -233,7 +233,7 @@ private struct WithdrawRow: View {
             let rawBtn = Button(previewing ? "Estimating…" : quoting ? "Quoting…" : "Withdraw") {
                 Task { if confirmBeforeQuote { await payer.previewWithdrawal() } else { await payer.quoteWithdrawal() } }
             }.fixedSize().tip("Checks live Ethereum gas fees before starting a withdrawal.").disabled(payer.withdrawBlock != nil || payer.activity != nil)
-            let withdrawBtn = Group { if prominent { rawBtn.buttonStyle(.cloakProminent) } else { rawBtn } }
+            let withdrawBtn = Group { if prominent && payer.withdrawBlock == nil { rawBtn.buttonStyle(.cloakProminent) } else { rawBtn } }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { statusPart; Spacer(minLength: 8); withdrawBtn }
                 VStack(alignment: .leading, spacing: 8) { statusPart; HStack { Spacer(minLength: 0); withdrawBtn } }
@@ -467,12 +467,13 @@ private struct ModelSection: View {
     private func modelOption(_ item: PayModel, prices: [String: PayPrice]) -> some View {
         let hold = Money.dollars(microUSD: item.cap)
         let a11y = prices[item.id]?.perMillion.map { "\(item.id), \(Money.price($0.input)) in, \(Money.price($0.output)) out, \(hold) temporary hold" } ?? "\(item.id), \(hold) temporary hold"
-        return Text(modelLabel(item, prices: prices)).accessibilityLabel(a11y).tag(item.id)
+        return Text(verbatim: modelLabel(item, prices: prices)).accessibilityLabel(a11y).tag(item.id)
     }
     private func modelLabel(_ item: PayModel, prices: [String: PayPrice]) -> String {
         let hold = Money.dollars(microUSD: item.cap)
-        if let p = prices[item.id]?.perMillion { return "\(item.id): \(Money.price(p.input)) | \(Money.price(p.output)) · \(hold) hold" }
-        return "\(item.id) · \(hold) hold"
+        let shortID = item.id.count > 32 ? "\(item.id.prefix(16))…\(item.id.suffix(12))" : item.id
+        if let p = prices[item.id]?.perMillion { return "\(shortID) · \(Money.price(p.input))/\(Money.price(p.output)) · \(hold) hold" }
+        return "\(shortID) · \(hold) hold"
     }
     private func depositTierTable(selectedCap: UInt64?) -> some View {
         VStack(alignment: .leading, spacing: 6) {

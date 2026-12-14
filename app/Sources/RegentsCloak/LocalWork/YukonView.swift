@@ -172,7 +172,7 @@ struct YukonView: View {
     @ViewBuilder private func challenges(at now: Date) -> some View {
         Section {
             TextField("Find a track", text: $store.query, prompt: Text("Name, ID or Yukon challenge link"))
-                .textFieldStyle(.roundedBorder).accessibilityIdentifier("cloak.yukon.search")
+                .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).accessibilityIdentifier("cloak.yukon.search")
             TMFlowLayout(spacing: 12) {
                 Toggle("Cryptography", isOn: $store.crypto)
                 Picker("Status", selection: $store.status) {
@@ -396,7 +396,7 @@ struct YukonView: View {
                     }
                 }
                 Section("Public submissions") {
-                    TextField("Solver or receipt ID", text: $store.resultQuery).textFieldStyle(.roundedBorder)
+                    TextField("Solver or receipt ID", text: $store.resultQuery).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
                     let q = store.resultQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                     let rows = history.submissions.filter { $0.matches(q) }
                     if rows.isEmpty { YukonLine(text: q.isEmpty ? "No public submissions returned." : "No match. Clear the search to see all results.") }
@@ -478,7 +478,7 @@ struct YukonView: View {
             }
         }
         Section("Saved preferences") {
-            TextField("Benchmark", text: $settings.yukonRunnerConfig.benchmark)
+            TextField("Benchmark", text: $settings.yukonRunnerConfig.benchmark).multilineTextAlignment(.leading)
             Picker("Agent", selection: $settings.yukonRunnerConfig.agentCLI) { ForEach(YukonRunnerConfig.supportedAgents, id: \.self) { Text($0) } }
             Picker("MLX research lens", selection: $settings.yukonRunnerConfig.lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
             Toggle("Pause on battery or Low Power Mode", isOn: $settings.yukonRunnerConfig.pauseOnBattery)
@@ -489,7 +489,7 @@ struct YukonView: View {
                 Stepper("End hour · \(settings.yukonRunnerConfig.windowEndHour)", value: $settings.yukonRunnerConfig.windowEndHour, in: 0...23)
                 YukonLine(text: "Local time, 24-hour clock. Matching hours allow the full day.", secondary: true)
             }
-            TextField("Optional Keyfleet ID", text: $settings.yukonRunnerConfig.fleetID)
+            TextField("Optional Keyfleet ID", text: $settings.yukonRunnerConfig.fleetID).multilineTextAlignment(.leading)
             if online { externalLink("Personal fleets", url: URL(string: "https://regents.sh/keyfleet/personal")!) }
             YukonLine(text: "Scheduling, fleet sharing and publication are unavailable. Saved preferences grant no permission.", secondary: true)
         }
@@ -551,7 +551,7 @@ private struct YukonInventory: View {
 
     var body: some View {
         let binaryCount = current.files.filter(\.binary).count
-        Section("Local inspection · \(current.date.formatted(date: .abbreviated, time: .standard))") {
+        Section("Local inspection · \(CloakDateFormat.timestamp(current.date))") {
             YukonLine(text: "\(current.folder)/ · \(current.files.count.formatted()) \(current.files.count == 1 ? "file" : "files") · \(binaryCount.formatted()) binary", digits: true)
             YukonScopePreflightCard(current: current, previous: previous, maxBytes: maxBytes)
             YukonLine(text: "No local score. The source revision and Yukon upload contents are unverified. This inspection cannot authorize publication.", secondary: true)
@@ -559,7 +559,7 @@ private struct YukonInventory: View {
                 let old = Dictionary(previous.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let diffRows = current.files.filter { old[$0.id] != $0 }.map { ($0.id, "\(old[$0.id] == nil ? "Added" : "Changed") · \($0.id)") }
                     + Set(old.keys).subtracting(current.files.map(\.id)).sorted().map { ("del:\($0)", "Removed · \($0)") }
-                DisclosureGroup("Changes since \(previous.date.formatted(date: .abbreviated, time: .standard))") {
+                DisclosureGroup("Changes since \(CloakDateFormat.timestamp(previous.date))") {
                     if previous.files.first?.executable == nil {
                         YukonLine(text: "Earlier inspections omitted executable flags. Recording them counts as a change.", secondary: true)
                     }
@@ -572,7 +572,7 @@ private struct YukonInventory: View {
             }
             DisclosureGroup("File list and SHA-256") {
                 YukonLine(text: current.isManifestVerified ? "benchmark.json · \(current.manifest)" : "Manifest · Unpinned (local editablePaths pre-flight only)", mono: true)
-                TextField("Filter by path", text: $filter).onChange(of: filter) { _, _ in fileLimit = 50 }
+                TextField("Filter by path", text: $filter).multilineTextAlignment(.leading).onChange(of: filter) { _, _ in fileLimit = 50 }
                 let matches = current.files.filter { filter.isEmpty || $0.id.localizedCaseInsensitiveContains(filter) }
                 if matches.isEmpty { YukonLine(text: "No matching files. Clear the path filter.") }
                 LazyVStack(alignment: .leading, spacing: 10) {

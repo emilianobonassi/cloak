@@ -141,9 +141,9 @@ struct MalibuWorkspaceView: View {
                     Button {
                         onExternalURL(MalibuEndpoints.hostPortalURL)
                     } label: {
-                        Label("malibu.tech/host", systemImage: "arrow.up.right")
+                        Label { Text("malibu.tech/host") } icon: { Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true) }
                     }
-                    .controlSize(.small)
+                    .controlSize(.small).fixedSize()
                 }
             }
         }
@@ -196,7 +196,7 @@ struct MalibuWorkspaceView: View {
                 Label("Live Network Pool (api.malibu.tech)", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
-                if let updated = store.lastUpdated {
+                if let updated = store.lastUpdated, CloakDateFormat.isPlausible(updated) {
                     Text(verbatim: "Updated \(updated.formatted(date: .omitted, time: .shortened))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -213,9 +213,9 @@ struct MalibuWorkspaceView: View {
             if let status = store.status {
                 TMFlowLayout(spacing: 10) {
                     metricChip(title: "Pool", value: status.degraded ? "\(status.status) (degraded)" : status.status)
-                    metricChip(title: "Ready Hosts", value: "\(status.pool.ready)/\(status.pool.totalProviders)")
-                    metricChip(title: "Busy", value: "\(status.pool.busy)")
-                    metricChip(title: "Degraded", value: "\(status.pool.degraded)")
+                    metricChip(title: "Ready Hosts", value: "\(status.pool.ready.formatted())/\(status.pool.totalProviders.formatted())")
+                    metricChip(title: "Busy", value: status.pool.busy.formatted())
+                    metricChip(title: "Degraded", value: status.pool.degraded.formatted())
                 }
 
                 if !status.models.isEmpty {
@@ -261,8 +261,8 @@ struct MalibuWorkspaceView: View {
                     model.available ? .ready : .attention
                 )
             }
-            HStack(spacing: 12) {
-                Text(verbatim: "Hosts: \(model.readyProviderCount)/\(model.providerCount)")
+            TMFlowLayout(spacing: 10) {
+                Text(verbatim: "Hosts: \(model.readyProviderCount.formatted())/\(model.providerCount.formatted())")
                 if let ctx = model.maxContextTokens {
                     Text(verbatim: "Ctx: \(ctx.formatted())")
                 }
@@ -318,9 +318,9 @@ struct MalibuWorkspaceView: View {
                 Text("Provider Invite Key (macOS Keychain Only)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    SecureField("Paste malibu.tech/j#/MAL1-… or MAL1-… key", text: $inviteInput)
-                        .textFieldStyle(.roundedBorder)
+                let inviteField = SecureField("Paste malibu.tech/j#/MAL1-… or MAL1-… key", text: $inviteInput)
+                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+                let inviteButtons = TMFlowLayout(spacing: 6) {
                     Button("Save to Keychain") {
                         let raw = inviteInput
                         inviteInput = ""
@@ -333,7 +333,7 @@ struct MalibuWorkspaceView: View {
                             }
                         }
                     }
-                    .controlSize(.small)
+                    .controlSize(.small).fixedSize()
                     .disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if store.hasInviteKey {
@@ -343,8 +343,13 @@ struct MalibuWorkspaceView: View {
                                 inviteFeedback = "Removed invite key from macOS Keychain."
                             }
                         }
-                        .controlSize(.small)
+                        .controlSize(.small).fixedSize()
                     }
+                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: nil, leadingMinWidth: 160, trailingWrap: .trailing) {
+                    inviteField
+                } trailing: {
+                    inviteButtons
                 }
                 if let inviteFeedback {
                     Text(verbatim: inviteFeedback)

@@ -134,4 +134,11 @@ final class PhalaMode: NearKeyedMode {
         if stop.kind == .status, [401, 403].contains(stop.code) { return why }
         return why + (stop.sent ? " Your message was sent and may have been charged." : " Nothing was sent.")
     }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    func applyBreakUIFixture(hasKey: Bool?, models: [PhalaModel], modelsError: String?, proof: PhalaProof?, checkStop: NearStop?) {
+        keyGeneration &+= 1; checkGeneration += 1
+        self.hasKey = hasKey; self.models = models; self.modelsError = modelsError; self.proof = proof; self.checkStop = checkStop
+    }
+    #endif
 }

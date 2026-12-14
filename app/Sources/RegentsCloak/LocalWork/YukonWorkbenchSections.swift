@@ -308,8 +308,8 @@ struct YukonCrossCloakStackSection: View {
                     isOn: planBinding(\.syncKeyfleet), onOpen: { AppDelegate.current?.showMain(sphere: .regents) }
                 )
             }
-            HStack(spacing: 10) {
-                TextField("Campaign cap (USD)", text: planBinding(\.budgetCapUSD)).textFieldStyle(.roundedBorder).frame(width: 150)
+            TMFlowLayout(spacing: 10) {
+                TextField("Campaign cap (USD)", text: planBinding(\.budgetCapUSD)).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(width: 150)
                 Picker("Funding rail", selection: planBinding(\.fundingRail)) {
                     ForEach(YukonCampaignPlan.FundingRail.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
