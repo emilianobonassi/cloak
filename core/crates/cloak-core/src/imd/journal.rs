@@ -35,6 +35,8 @@ pub enum ImdJournalError {
     DuplicateOperation(String),
     #[error("IMD operation '{0}' not found")]
     OperationNotFound(String),
+    #[error("invalid IMD operation state transition: {0}")]
+    InvalidStateTransition(String),
     #[error("Ethereum Mainnet payment requires explicit mainnet opt-in confirmation")]
     MainnetOptInRequired,
     #[error("chain {0} is not in the IMD payment allowlist")]
@@ -89,6 +91,19 @@ pub enum OrderPaymentTrack {
     Refunded {
         tx_hash: Option<String>,
     },
+}
+
+impl OrderPaymentTrack {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Confirmed { .. } | Self::Refunded { .. })
+    }
+
+    pub const fn reserves_spend_cap(&self) -> bool {
+        matches!(
+            self,
+            Self::Quoted | Self::SignedPending | Self::Uncertain { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +205,25 @@ impl ImdTokenSpendPolicy {
         amount_atomic: &str,
         mainnet_opt_in: bool,
     ) -> Result<String, ImdJournalError> {
+        self.check_spend_with_pending(
+            chain_id,
+            token_address,
+            recipient,
+            amount_atomic,
+            [0u8; 32],
+            mainnet_opt_in,
+        )
+    }
+
+    pub fn check_spend_with_pending(
+        &self,
+        chain_id: u64,
+        token_address: &str,
+        recipient: &str,
+        amount_atomic: &str,
+        pending_in_flight: [u8; 32],
+        mainnet_opt_in: bool,
+    ) -> Result<String, ImdJournalError> {
         if chain_id == IMD_MAINNET_CHAIN_ID && self.mainnet_opt_in_required && !mainnet_opt_in {
             return Err(ImdJournalError::MainnetOptInRequired);
         }
@@ -219,8 +253,12 @@ impl ImdTokenSpendPolicy {
                 cap: rule.per_request_cap_atomic.clone(),
             });
         }
-        let projected = u256_checked_add(parse_u256_be(&rule.cumulative_spent_atomic)?, amt)
-            .ok_or(ImdPaymentError::Uint256Overflow)?;
+        let committed = u256_checked_add(
+            parse_u256_be(&rule.cumulative_spent_atomic)?,
+            pending_in_flight,
+        )
+        .ok_or(ImdPaymentError::Uint256Overflow)?;
+        let projected = u256_checked_add(committed, amt).ok_or(ImdPaymentError::Uint256Overflow)?;
         if projected > parse_u256_be(&rule.cumulative_cap_atomic)? {
             return Err(ImdJournalError::ExceedsCumulativeCap {
                 projected: u256_to_decimal(&projected),
@@ -372,21 +410,17 @@ impl ImdOperationJournal {
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::with_store(data_dir, |store| {
             let mut inner_err = None;
-            let mut updated = None;
-            store.mutate_and_persist("IMD payment journal", |state| {
-                let Some(idx) = state
+            let updated = store.try_mutate_and_persist("IMD payment journal", |state| {
+                let idx = state
                     .entries
                     .iter()
-                    .position(|e| e.operation_id == operation_id)
-                else {
-                    return;
-                };
+                    .position(|e| e.operation_id == operation_id)?;
                 if let Err(err) = f(state, idx) {
                     inner_err = Some(err);
-                    return;
+                    return None;
                 }
                 state.entries[idx].updated_at = Utc::now().to_rfc3339();
-                updated = Some(state.entries[idx].clone());
+                Some(state.entries[idx].clone())
             })?;
             if let Some(err) = inner_err {
                 return Err(err);
@@ -472,11 +506,26 @@ impl ImdOperationJournal {
             {
                 return Err(ImdJournalError::DuplicateOperation(req_key.to_string()));
             }
-            store.data().policy.check_spend(
+            let mut pending = [0u8; 32];
+            for e in &store.data().entries {
+                if !e.spend_accounted
+                    && e.payment_track.reserves_spend_cap()
+                    && e.review.chain_id == norm_review.chain_id
+                    && e.review
+                        .token_address
+                        .eq_ignore_ascii_case(&norm_review.token_address)
+                {
+                    let in_flight = parse_u256_be(&e.review.amount_atomic)?;
+                    pending = u256_checked_add(pending, in_flight)
+                        .ok_or(ImdPaymentError::Uint256Overflow)?;
+                }
+            }
+            store.data().policy.check_spend_with_pending(
                 norm_review.chain_id,
                 &norm_review.token_address,
                 &norm_review.pay_to,
                 &norm_review.amount_atomic,
+                pending,
                 params.mainnet_opt_in,
             )?;
             let now = Utc::now().to_rfc3339();
@@ -512,6 +561,11 @@ impl ImdOperationJournal {
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::mutate_entry(data_dir, operation_id, |state, idx| {
             let e = &mut state.entries[idx];
+            if e.payment_track.is_terminal() {
+                return Err(ImdJournalError::InvalidStateTransition(
+                    "cannot regress terminal Confirmed/Refunded payment to SignedPending".into(),
+                ));
+            }
             if let Some(oid) = order_id.map(str::trim).filter(|s| !s.is_empty()) {
                 e.order_id = Some(oid.to_string());
             }
@@ -528,21 +582,32 @@ impl ImdOperationJournal {
         reason: &str,
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::mutate_entry(data_dir, operation_id, |state, idx| {
-            state.entries[idx].payment_track = OrderPaymentTrack::Uncertain {
+            let e = &mut state.entries[idx];
+            if e.payment_track.is_terminal() {
+                return Err(ImdJournalError::InvalidStateTransition(
+                    "cannot regress terminal Confirmed/Refunded payment to Uncertain".into(),
+                ));
+            }
+            e.payment_track = OrderPaymentTrack::Uncertain {
                 reason: reason.into(),
             };
             Ok(())
         })
     }
 
-    /// Reconciles an existing operation from `GET /requests/:id` without double-charging or
-    /// collapsing `RefusedAfterPayment` into a fabricated refund/retry promise.
+    /// Reconciles an existing operation from `GET /requests/:id` without double-charging,
+    /// regressing terminal payments, or collapsing `RefusedAfterPayment` into a fabricated refund.
     pub fn reconcile_order(
         data_dir: &Path,
         operation_id: &str,
         snapshot: ImdReconcileSnapshot,
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::mutate_entry(data_dir, operation_id, |state, idx| {
+            if state.entries[idx].payment_track.is_terminal() {
+                return Err(ImdJournalError::InvalidStateTransition(
+                    "cannot overwrite terminal Confirmed/Refunded payment state".into(),
+                ));
+            }
             let (cid, tok, amt, payer, accounted) = {
                 let e = &state.entries[idx];
                 (
@@ -747,7 +812,9 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || v4.is_loopback()
         || v4.is_link_local()
         || v4.is_unspecified()
+        || v4.is_broadcast()
         || v4.is_multicast()
+        || v4.octets()[0] == 0
         || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40)
 }
 
@@ -791,11 +858,15 @@ pub fn validate_imd_secondary_rpc_url(
         let forbidden = match ip {
             IpAddr::V4(v4) => is_forbidden_v4(v4),
             IpAddr::V6(v6) => {
+                let segs = v6.segments();
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    || segs[..6] == [0; 6]
+                    || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                    || segs[..3] == [0x0064, 0xff9b, 1]
                     || v6.to_ipv4_mapped().is_some_and(is_forbidden_v4)
             }
         };

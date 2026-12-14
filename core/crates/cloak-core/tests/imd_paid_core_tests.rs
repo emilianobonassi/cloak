@@ -444,6 +444,25 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
         Err(ImdJournalError::DuplicateOperation("rk-1".into()))
     );
 
+    // Concurrent/in-flight ops reserve cumulative cap (4 IMD unsettled + 5 IMD > 8 IMD cap!)
+    let review_5_pending = sample_review("5000000000000000000");
+    assert!(matches!(
+        ImdOperationJournal::begin_operation(
+            tmp.path(),
+            &BeginImdOperationParams {
+                operation_id: "op-concurrent-overflow",
+                request_key: "rk-concurrent-overflow",
+                bearer_secret_id: &bearer_id,
+                review: &review_5_pending,
+                policy_version: "1",
+                permit2_nonce: "10031",
+                deadline: 1_800_000_500,
+                mainnet_opt_in: true,
+            },
+        ),
+        Err(ImdJournalError::ExceedsCumulativeCap { .. })
+    ));
+
     // Journal JSON on disk NEVER contains raw bearer token
     let raw_journal =
         std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap();
@@ -481,6 +500,37 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
         refused.admission_track,
         OrderAdmissionTrack::RefusedAfterPayment { .. }
     ));
+    assert!(ImdOperationJournal::ensure_permit2_change_allowed(tmp.path()).is_ok());
+
+    // Terminal Confirmed payment cannot regress to SignedPending/Uncertain/Failed or re-lock Permit2
+    let journal_before_noop =
+        std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap();
+    assert!(matches!(
+        ImdOperationJournal::mark_signed_pending(tmp.path(), "op-1", None, ZERO_HASH),
+        Err(ImdJournalError::InvalidStateTransition(_))
+    ));
+    assert!(matches!(
+        ImdOperationJournal::mark_uncertain(tmp.path(), "op-1", "late timeout"),
+        Err(ImdJournalError::InvalidStateTransition(_))
+    ));
+    assert!(matches!(
+        ImdOperationJournal::reconcile_order(
+            tmp.path(),
+            "op-1",
+            ImdReconcileSnapshot::PaymentFailed {
+                reason: "stale".into()
+            },
+        ),
+        Err(ImdJournalError::InvalidStateTransition(_))
+    ));
+    assert!(matches!(
+        ImdOperationJournal::mark_uncertain(tmp.path(), "op-missing", "nope"),
+        Err(ImdJournalError::OperationNotFound(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap(),
+        journal_before_noop
+    );
     assert!(ImdOperationJournal::ensure_permit2_change_allowed(tmp.path()).is_ok());
 
     // Updating policy caps preserves already-recorded cumulative spend (4 IMD)
@@ -564,7 +614,12 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
     assert!(validate_imd_secondary_rpc_url(1, Some("http://127.0.0.1:8545")).is_err());
     assert!(validate_imd_secondary_rpc_url(1, Some("https://10.0.0.1/rpc")).is_err());
     assert!(validate_imd_secondary_rpc_url(1, Some("https://169.254.169.254/latest")).is_err());
+    assert!(validate_imd_secondary_rpc_url(1, Some("https://255.255.255.255/rpc")).is_err());
+    assert!(validate_imd_secondary_rpc_url(1, Some("https://0.1.2.3/rpc")).is_err());
     assert!(validate_imd_secondary_rpc_url(1, Some("https://[::ffff:127.0.0.1]/rpc")).is_err());
+    assert!(validate_imd_secondary_rpc_url(1, Some("https://[::127.0.0.1]/rpc")).is_err());
+    assert!(validate_imd_secondary_rpc_url(1, Some("https://[64:ff9b::10.0.0.1]/rpc")).is_err());
+    assert!(validate_imd_secondary_rpc_url(1, Some("https://[64:ff9b:1::1]/rpc")).is_err());
     assert!(
         validate_imd_secondary_rpc_url(1, Some("https://user:pass@ethereum-rpc.publicnode.com"))
             .is_err()
