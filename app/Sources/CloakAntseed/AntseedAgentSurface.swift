@@ -27,13 +27,13 @@ public extension PolicySnapshot {
     }
 
     /// Evaluates whether Cloak may perform an Antscan marketplace HTTPS lookup under live `PolicySnapshot`.
-    func evaluateAntseedAntscanAccess() -> Result<AntseedTransportMode, AntseedPostureBlock> {
+    func evaluateAntseedAntscanAccess(requireTorOverride: Bool = false) -> Result<AntseedTransportMode, AntseedPostureBlock> {
         if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
         if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
         guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
             return .failure(.localOnlyProfile)
         }
-        if antseedRequiresTor {
+        if antseedRequiresTor || requireTorOverride {
             return torRunning ? .success(.torSocks5) : .failure(.torRequiredNotRunning)
         }
         return .success(.directPooledHTTPS)
@@ -41,16 +41,17 @@ public extension PolicySnapshot {
 
     /// Evaluates whether external Node.js `@antseed/cli` or `@antseed/provider-colony-pool`
     /// subprocesses may perform P2P or `wss://` traffic. Fails closed under `localOnly`,
-    /// `offlineSessionEnforced`, `anonCloud`, or `requireTorForWork == true` with zero clearnet bypass.
+    /// `offlineSessionEnforced`, `anonCloud`, `requireTorForWork == true`, or `grant.requireTor == true`.
     func evaluateAntseedSubprocessAccess(
-        hasVerifiedTorWrapper: Bool = false
+        hasVerifiedTorWrapper: Bool = false,
+        requireTorOverride: Bool = false
     ) -> Result<AntseedTransportMode, AntseedPostureBlock> {
         if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
         if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
         guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
             return .failure(.localOnlyProfile)
         }
-        if antseedRequiresTor {
+        if antseedRequiresTor || requireTorOverride {
             guard hasVerifiedTorWrapper else { return .failure(.torUnsupportedForExternalAntseedCLI) }
             return torRunning ? .success(.verifiedTorWrappedSubprocess) : .failure(.torRequiredNotRunning)
         }
@@ -354,14 +355,49 @@ public struct AntseedCapabilityProvider: CloakCapabilityProvider {
 
     public init() {}
 
+    /// Live state-snapshot hash bound to `WorkProposal` so Project Context Pack drift invalidates execution.
+    public static func liveStateSnapshotHash(for context: CapabilityContext) -> String {
+        context.projectPack?.packSha256 ?? "antseed-state"
+    }
+
+    /// Deterministic SHA-256 proposal hash binding principal, project, policy epoch/posture, live state, opId, and exact arguments.
+    public static func computeProposalHash(opId: String, argumentsJSON: Data, context: CapabilityContext) -> String {
+        let projectTag = context.projectPack?.projectId.uuidString ?? "none"
+        let stateHash = liveStateSnapshotHash(for: context)
+        let argsDigest = SHA256.hash(data: argumentsJSON).map { String(format: "%02x", $0) }.joined()
+        let canonical = [
+            "v1",
+            context.principal.principalId.uuidString,
+            projectTag,
+            String(context.policy.policyEpoch),
+            context.policy.postureHash,
+            stateHash,
+            opId,
+            argsDigest,
+        ].joined(separator: "\u{1F}")
+        let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "sha256:\(digest)"
+    }
+
+    /// Full lattice authority check mirroring Rust `agent_home::evaluate_authority_inner`.
     private func validateDispatch(opId: String, context: CapabilityContext, now: Date = .now) throws -> OperationDescriptor {
         guard !Self.isForbiddenPostureMutation(opId) else { throw AntseedPostureBlock.postureMutationForbidden }
         guard let desc = Self.staticDescriptors.first(where: { $0.opId == opId }) else {
             throw AntseedFailure("Unknown Antseed operation", detail: opId)
         }
-        if context.principal.kind == .remoteMcpLease && !desc.remoteSafe {
-            throw AntseedFailure("Operation not permitted over Remote MCP", detail: opId)
+        let isLocalTeardown = desc.networkRequirement == .none && opId == "antseed.release_reservation"
+        if context.policy.appsPaused && context.principal.kind != .owner && !isLocalTeardown {
+            throw AntseedFailure("Connected apps are paused by owner", detail: opId)
         }
+        if context.principal.kind == .remoteMcpLease {
+            guard context.policy.allowsRemoteBridge else {
+                throw AntseedFailure("Remote MCP Bridge blocked by current security posture", detail: opId)
+            }
+            guard desc.remoteSafe else {
+                throw AntseedFailure("Operation not permitted over Remote MCP", detail: opId)
+            }
+        }
+        var requireTorOverride = false
         if context.principal.kind != .owner {
             guard let grant = context.grant else {
                 throw AntseedFailure("Explicit AgentGrant required", detail: opId)
@@ -372,35 +408,53 @@ public struct AntseedCapabilityProvider: CloakCapabilityProvider {
             guard grant.revokedAt == nil, grant.expiresAt.map({ now < $0 }) ?? true else {
                 throw AntseedFailure("Grant revoked or expired", detail: opId)
             }
+            guard grant.remainingUses.map({ $0 > 0 }) ?? true else {
+                throw AntseedFailure("Grant remaining uses exhausted", detail: opId)
+            }
+            guard grant.usedSteps < grant.maxSteps else {
+                throw AntseedFailure("Grant step ceiling reached", detail: opId)
+            }
+            guard grant.allowedOperations.isEmpty || grant.allowedOperations.contains(opId) else {
+                throw AntseedFailure("Operation outside grant allowlist", detail: opId)
+            }
+            if let boundProject = grant.projectId {
+                guard context.projectPack?.projectId == boundProject else {
+                    throw AntseedFailure("Grant project mismatch", detail: opId)
+                }
+            }
             let missing = desc.requiredScopes.filter { $0.isHardBlocked || !grant.scopes.contains($0) }
             guard missing.isEmpty else {
                 throw AntseedFailure("Missing required scope", detail: missing.map(\.rawValue).joined(separator: ", "))
             }
+            requireTorOverride = grant.requireTor
         }
         switch desc.networkRequirement {
         case .none, .loopbackOnly:
             break
         case .torRequired:
-            if case .failure(let block) = context.policy.evaluateAntseedAntscanAccess() { throw block }
+            if case .failure(let block) = context.policy.evaluateAntseedAntscanAccess(requireTorOverride: requireTorOverride) {
+                throw block
+            }
         case .externalAllowed:
-            if case .failure(let block) = context.policy.evaluateAntseedSubprocessAccess() { throw block }
+            if case .failure(let block) = context.policy.evaluateAntseedSubprocessAccess(requireTorOverride: requireTorOverride) {
+                throw block
+            }
         }
         return desc
     }
 
     public func rehearse(opId: String, argumentsJSON: Data, context: CapabilityContext) async throws -> WorkProposal {
         let desc = try validateDispatch(opId: opId, context: context)
-        var hashInput = Data("\(context.policy.policyEpoch):\(context.policy.postureHash):\(opId):".utf8)
-        hashInput.append(argumentsJSON)
-        let digest = SHA256.hash(data: hashInput).map { String(format: "%02x", $0) }.joined()
+        let stateHash = Self.liveStateSnapshotHash(for: context)
+        let proposalHash = Self.computeProposalHash(opId: opId, argumentsJSON: argumentsJSON, context: context)
         return WorkProposal(
             principalId: context.principal.principalId,
             projectId: context.projectPack?.projectId,
             opId: opId,
             policyEpoch: context.policy.policyEpoch,
             postureHash: context.policy.postureHash,
-            stateSnapshotHash: context.projectPack?.packSha256 ?? "antseed-state",
-            proposalHash: "sha256:\(digest)",
+            stateSnapshotHash: stateHash,
+            proposalHash: proposalHash,
             plainEnglishSummary: "Rehearsed \(desc.title) (plaintext serving worker; no silent failover).",
             exactEffect: "Execute bounded Antseed operation \(opId) strictly under approved recipient & spend limits.",
             reversibility: desc.reversibility,
@@ -412,15 +466,28 @@ public struct AntseedCapabilityProvider: CloakCapabilityProvider {
 
     public func execute(job: DurableJob, proposal: WorkProposal?, argumentsJSON: Data, context: CapabilityContext) async throws -> CapabilityExecutionResult {
         let desc = try validateDispatch(opId: job.opId, context: context)
+        guard job.principalId == context.principal.principalId else {
+            throw AntseedFailure("Job principal mismatch", detail: job.jobId.uuidString)
+        }
+        if let jobProject = job.projectId {
+            guard jobProject == context.projectPack?.projectId else {
+                throw AntseedFailure("Job project mismatch", detail: job.jobId.uuidString)
+            }
+        }
         if desc.ownerAuthRequired || desc.riskTier >= .tier2ExternalOrSpend {
+            let liveStateHash = Self.liveStateSnapshotHash(for: context)
+            let expectedProposalHash = Self.computeProposalHash(opId: job.opId, argumentsJSON: argumentsJSON, context: context)
             guard let proposal,
                   proposal.opId == job.opId,
+                  proposal.principalId == context.principal.principalId,
+                  proposal.projectId == context.projectPack?.projectId,
                   proposal.status == .approved,
+                  proposal.proposalHash == expectedProposalHash,
                   proposal.isValidForAntseedExecution(
                     currentPosture: context.policy,
-                    currentStateSnapshotHash: proposal.stateSnapshotHash
+                    currentStateSnapshotHash: liveStateHash
                   ) else {
-                throw AntseedFailure("Valid approved WorkProposal required", detail: job.opId)
+                throw AntseedFailure("Valid approved WorkProposal matching exact arguments, principal, project, and live state required", detail: job.opId)
             }
         }
         return CapabilityExecutionResult(job: job, outputJSON: Data("{}".utf8), receipt: nil)

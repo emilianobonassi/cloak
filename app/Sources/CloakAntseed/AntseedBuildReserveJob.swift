@@ -31,6 +31,7 @@ public enum AntseedResumeBlockReason: String, Codable, Equatable, Hashable, Send
     case competingLocalMLXOrTraining = "competing_local_mlx_or_training"
     case servingTargetIntegrityChanged = "serving_target_integrity_changed"
     case servingProcessConflict = "serving_process_conflict"
+    case servingNotOwnedBeforeYield = "serving_not_owned_before_yield"
     case appRestartedRequiresOwnerReview = "app_restarted_requires_owner_review"
     case terminatedByQuit = "terminated_by_quit"
 }
@@ -217,7 +218,10 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         if terminatedByQuit { reasons.append(.terminatedByQuit) }
         if interruptedByRestart { reasons.append(.appRestartedRequiresOwnerReview) }
         if timedOutByTTL || !input.explicitRelease { reasons.append(.reservationTimedOut) }
-        if state == .stopUnconfirmed || !input.servingRoleCurrentlyClear { reasons.append(.servingProcessConflict) }
+        if !snapshot.wasRunningByOwner { reasons.append(.servingNotOwnedBeforeYield) }
+        if state == .drainingStop || state == .stopUnconfirmed || !input.servingRoleCurrentlyClear {
+            reasons.append(.servingProcessConflict)
+        }
         if input.otherActiveReservationsCount > 0 { reasons.append(.competingReservationActive) }
         if ownerCancelledDuringYield || state == .cancelledByOwner { reasons.append(.ownerCancelledDuringYield) }
         if !input.grantStillActive { reasons.append(.grantRevokedOrExpired) }
@@ -425,20 +429,27 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
         }
     }
 
+    @discardableResult
     public mutating func recordItemSuccess(
         itemIndex: Int, reservationID: UUID, recipient: AntseedRecipient,
         outputText: String, actualMicroUSD: UInt64?, feeMicroUSD: UInt64 = 0,
-        costSource: AntseedCostSource, txHash: String? = nil
-    ) {
-        _ = costTracker.settle(
+        costSource: AntseedCostSource, isPrimarySuccess: Bool? = nil, txHash: String? = nil
+    ) -> Result<Void, AntseedCostError> {
+        let inferredPrimary = isPrimarySuccess ?? {
+            guard let attempt = costTracker.attempts.first(where: { $0.id == reservationID }) else { return true }
+            return attempt.attemptIndex == 0 && !attempt.isFailover
+        }()
+        let settleResult = costTracker.settle(
             reservationID: reservationID, actualMicroUSD: actualMicroUSD, feeMicroUSD: feeMicroUSD,
-            costSource: costSource, isPrimarySuccess: true, txHash: txHash
+            costSource: costSource, isPrimarySuccess: inferredPrimary, txHash: txHash
         )
+        guard case .success = settleResult else { return settleResult }
         if let idx = items.firstIndex(where: { $0.index == itemIndex }) {
             items[idx].status = .completed
             items[idx].outputText = outputText
             items[idx].recipientUsed = recipient
         }
+        return .success(())
     }
 
     public mutating func markRecipientExhausted(itemIndex: Int) {
@@ -496,7 +507,11 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     }
 
     public mutating func handleGracefulQuit() {
+        let openIndices = Set(costTracker.attempts.filter { $0.outcome == .reserved }.map(\.itemIndex))
         costTracker.markAllOpenAmbiguous(reason: "Interrupted by Cloak quit; outcome unknown.")
+        for idx in items.indices where openIndices.contains(items[idx].index) && items[idx].status == .pending {
+            items[idx].status = .ambiguous
+        }
         yieldLease?.recordGracefulQuit()
         if state == .running || state == .suspendedOnSleep {
             state = completedItemCount > 0 ? .partialCompleted : .stopped
