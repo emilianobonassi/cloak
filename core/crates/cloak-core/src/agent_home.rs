@@ -732,7 +732,7 @@ impl ExecutionReceiptRecord {
             let verified = receipt.verify();
             entries.push(VerifiedReceiptEntry { receipt, verified });
         }
-        entries.sort_by(|a, b| b.receipt.payload.recorded_at.cmp(&a.receipt.payload.recorded_at));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.receipt.payload.recorded_at));
         entries.truncate(limit.clamp(1, 200));
         Ok(entries)
     }
