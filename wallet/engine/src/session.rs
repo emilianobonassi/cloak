@@ -1473,7 +1473,10 @@ impl Wallet {
             "clear_sign binding_replay",
         )?;
         self.meta.consumed_quote_hashes.push(key.clone());
-        self.persist_metadata_if_saved()?;
+        if let Err(err) = self.persist_metadata_if_saved() {
+            self.meta.consumed_quote_hashes.pop();
+            return Err(err);
+        }
         Ok(key)
     }
 
