@@ -344,21 +344,24 @@ fn verify_process_token(
     }
     let expected_caps = build_capability_sids(expected_net)?;
     let (grp_buf, grp_len) = query_token_buf(token, TokenCapabilities)?;
-    if grp_len < size_of::<TOKEN_GROUPS>() {
+    // When `GroupCount == 0` (`ZeroNetwork`), Windows returns only the `u32` header (4-8 bytes),
+    // smaller than `size_of::<TOKEN_GROUPS>()` because `Groups` is an ANYSIZE_ARRAY[1] FAM.
+    if grp_len < size_of::<u32>() {
         return Err(SandboxError::VerificationFailed("truncated TokenCapabilities buffer".into()));
     }
-    let tg = unsafe { &*grp_buf.as_ptr().cast::<TOKEN_GROUPS>() };
-    let actual_count = tg.GroupCount as usize;
+    let actual_count = unsafe { *grp_buf.as_ptr().cast::<u32>() } as usize;
     if actual_count != expected_caps.count {
         return Err(SandboxError::VerificationFailed(format!("expected {} capabilities, got {actual_count}", expected_caps.count)));
     }
     if actual_count > 0 {
-        let min_bytes = size_of::<TOKEN_GROUPS>()
-            .saturating_add((actual_count - 1).saturating_mul(size_of::<SID_AND_ATTRIBUTES>()));
-        if grp_len < min_bytes {
+        let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        let min_bytes = groups_offset
+            .saturating_add(actual_count.saturating_mul(size_of::<SID_AND_ATTRIBUTES>()));
+        if grp_len < min_bytes || grp_buf.len().saturating_mul(size_of::<usize>()) < min_bytes {
             return Err(SandboxError::VerificationFailed("truncated TokenCapabilities entries".into()));
         }
-        let groups = unsafe { std::slice::from_raw_parts(tg.Groups.as_ptr(), actual_count) };
+        let groups_ptr = unsafe { grp_buf.as_ptr().cast::<u8>().add(groups_offset).cast::<SID_AND_ATTRIBUTES>() };
+        let groups = unsafe { std::slice::from_raw_parts(groups_ptr, actual_count) };
         for i in 0..expected_caps.count {
             let exp_sid: PSID = expected_caps.sids[i].as_ptr().cast_mut().cast();
             if !groups.iter().any(|g| (g.Attributes & (SE_GROUP_ENABLED as u32)) != 0 && unsafe { EqualSid(g.Sid, exp_sid) } != 0) {
