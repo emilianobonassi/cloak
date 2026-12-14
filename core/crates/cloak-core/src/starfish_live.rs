@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tiny_keccak::{Hasher, Keccak};
 
 use crate::regents_work::validate_tor_socks_proxy;
 use crate::security_profile::SecurityProfile;
-use crate::starfish::{has_forbidden_control_or_bidi, STARFISH_MAINNET_LANDER};
+use crate::starfish::{STARFISH_MAINNET_LANDER, has_forbidden_control_or_bidi};
 use crate::taskmarket_tempo::TorSocksResolver;
 use crate::work_http::{self, BoundedReadError, CancelGuard, InFlightRegistry};
 
@@ -74,21 +74,6 @@ const PQ_CHAINS: &[(u64, &str, &[&str])] = &[
             "https://mainnet.optimism.io",
         ],
     ),
-];
-
-const ALLOWED_RPC_HOSTS: &[&str] = &[
-    "ethereum-rpc.publicnode.com",
-    "eth.drpc.org",
-    "ethereum-json-rpc.stakely.io",
-    "base-rpc.publicnode.com",
-    "base.drpc.org",
-    "mainnet.base.org",
-    "arbitrum-one-rpc.publicnode.com",
-    "arbitrum.drpc.org",
-    "arb1.arbitrum.io",
-    "optimism-rpc.publicnode.com",
-    "optimism.drpc.org",
-    "mainnet.optimism.io",
 ];
 
 static IN_FLIGHT: LazyLock<InFlightRegistry> = LazyLock::new(InFlightRegistry::new);
@@ -377,7 +362,12 @@ pub fn validate_rpc_url(url: &str) -> Result<String, StarfishLiveError> {
         ));
     }
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if !ALLOWED_RPC_HOSTS.contains(&host.as_str()) {
+    let allowed = PQ_CHAINS
+        .iter()
+        .flat_map(|(_, _, urls)| *urls)
+        .filter_map(|u| u.strip_prefix("https://").and_then(|s| s.split('/').next()))
+        .any(|h| h == host);
+    if !allowed {
         return Err(StarfishLiveError::new(
             "starfish_invalid_rpc",
             "RPC host is not on Cloak's read-only allowlist.",
@@ -495,35 +485,44 @@ fn format_share_price_and_yield(
 }
 
 pub fn build_starfish_live_batch() -> Value {
-    let blocks = STARFISH_MAINNET_LANDER;
-    let seats = STARFISH_SEATS_V2;
-    let calls: [(&str, String); 22] = [
-        (blocks, encode_call("height()", &[])),
-        (blocks, encode_call("lastLanded()", &[])),
-        (blocks, encode_call("lastTime()", &[])),
-        (blocks, encode_call("queued()", &[])),
-        (blocks, encode_call("queueDone()", &[])),
-        (blocks, encode_call("disabled()", &[])),
-        (blocks, encode_call("dropping()", &[])),
-        (blocks, encode_call("dropAt()", &[])),
-        (blocks, encode_call("successor()", &[])),
-        (blocks, encode_call("frozen()", &[])),
-        (blocks, encode_call("stuck()", &[])),
-        (blocks, encode_call("backlogged()", &[])),
-        (blocks, encode_call("caps()", &[])),
-        (blocks, encode_call("pools(bytes32)", &[word_u64(1)])),
-        (blocks, encode_call("pools(bytes32)", &[word_u64(2)])),
-        (blocks, encode_call("pools(bytes32)", &[word_u64(3)])),
-        (blocks, encode_call("pools(bytes32)", &[word_u64(4)])),
-        (seats, encode_call("epoch()", &[])),
-        (seats, encode_call("seats()", &[])),
-        (seats, encode_call("draw()", &[])),
-        (seats, encode_call("leader()", &[])),
-        (seats, encode_call("houseGoneFrom()", &[])),
+    const BLOCK_SIGS: &[&str] = &[
+        "height()",
+        "lastLanded()",
+        "lastTime()",
+        "queued()",
+        "queueDone()",
+        "disabled()",
+        "dropping()",
+        "dropAt()",
+        "successor()",
+        "frozen()",
+        "stuck()",
+        "backlogged()",
+        "caps()",
     ];
+    const SEAT_SIGS: &[&str] = &[
+        "epoch()",
+        "seats()",
+        "draw()",
+        "leader()",
+        "houseGoneFrom()",
+    ];
+    let calls = BLOCK_SIGS
+        .iter()
+        .map(|s| (STARFISH_MAINNET_LANDER, encode_call(s, &[])))
+        .chain((1..=4).map(|i| {
+            (
+                STARFISH_MAINNET_LANDER,
+                encode_call("pools(bytes32)", &[word_u64(i)]),
+            )
+        }))
+        .chain(
+            SEAT_SIGS
+                .iter()
+                .map(|s| (STARFISH_SEATS_V2, encode_call(s, &[]))),
+        );
     Value::Array(
         calls
-            .into_iter()
             .enumerate()
             .map(|(idx, (to, data))| {
                 json!({
@@ -1016,21 +1015,11 @@ pub fn compute_vanity_address(
 
 pub fn mine_vanity_batch(req: &VanityMineRequest) -> Result<VanityBatchResult, String> {
     let iterations = req.iterations.clamp(1, MAX_VANITY_ITERATIONS);
-    let factory = match req
-        .factory
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => parse_address_strict(raw, false)?,
-        None => parse_address_strict(CREATEX_FACTORY, false)?,
-    };
-    let deployer = match req
-        .deployer
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    fn opt(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+    let factory = parse_address_strict(opt(&req.factory).unwrap_or(CREATEX_FACTORY), false)?;
+    let deployer = match opt(&req.deployer) {
         Some(raw) => Some(parse_address_strict(raw, false)?),
         None => match req.scheme {
             VanityScheme::TacitCreate3 => Some(parse_address_strict(TACIT_SALT_DEPLOYER, false)?),
@@ -1043,15 +1032,9 @@ pub fn mine_vanity_batch(req: &VanityMineRequest) -> Result<VanityBatchResult, S
     let init_code_hash = match req.scheme {
         VanityScheme::TacitCreate3 => None,
         VanityScheme::CreatexCreate2 | VanityScheme::Eip1014Create2 => {
-            let raw = req
-                .init_code_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "Enter a real non-zero 32-byte keccak256(initCode) hash for CREATE2."
-                        .to_string()
-                })?;
+            let raw = opt(&req.init_code_hash).ok_or_else(|| {
+                "Enter a real non-zero 32-byte keccak256(initCode) hash for CREATE2.".to_string()
+            })?;
             Some(parse_bytes32_strict(raw, false)?)
         }
     };

@@ -415,7 +415,6 @@ pub fn hardware_devices(req: &HardwareDevicesRequest) -> HardwareDevicesResponse
             model: String,
             transport: String,
             firmware_version: String,
-            #[serde(default)]
             app_version: Option<String>,
         }
         std::env::var("CLOAK_WALLET_MOCK_HID_DEVICES")
@@ -609,18 +608,21 @@ pub fn ledger_parse_app_config_response(resp: &[u8]) -> Result<SemVer, Failure> 
     Ok(ver)
 }
 
-/// Encodes BIP-32 path `m/44'/60'/0'/0/<account_index>` in Ledger binary format.
-pub fn ledger_encode_eth_bip32_path(account_index: u32) -> Vec<u8> {
-    let comps: [u32; 5] = [
+const fn eth_bip32_components(account_index: u32) -> [u32; 5] {
+    [
         44 | 0x8000_0000,
         60 | 0x8000_0000,
         0x8000_0000,
         0,
         account_index,
-    ];
+    ]
+}
+
+/// Encodes BIP-32 path `m/44'/60'/0'/0/<account_index>` in Ledger binary format.
+pub fn ledger_encode_eth_bip32_path(account_index: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(21);
     out.push(5);
-    for c in comps {
+    for c in eth_bip32_components(account_index) {
         out.extend_from_slice(&c.to_be_bytes());
     }
     out
@@ -745,17 +747,13 @@ pub struct HardwareSignTxRequest {
     pub model: String,
     pub transport: String,
     pub firmware_version: String,
-    #[serde(default)]
     pub app_version: Option<String>,
     #[serde(default)]
     pub account_index: u32,
     pub device_address: String,
     pub binding: crate::clear_sign::ClearSignReviewBinding,
-    #[serde(default)]
     pub tx: Option<crate::clear_sign::UnsignedEip1559Tx>,
-    #[serde(default)]
     pub safe_tx: Option<crate::safe_vault::SafeTxInput>,
-    #[serde(default)]
     pub signature_hex: Option<String>,
 }
 
@@ -857,7 +855,7 @@ fn pb_bytes(out: &mut Vec<u8>, field: u32, b: &[u8]) {
     out.extend_from_slice(b);
 }
 fn pb_eth_path(out: &mut Vec<u8>, idx: u32) {
-    for c in [44 | 0x8000_0000u32, 60 | 0x8000_0000, 0x8000_0000, 0, idx] {
+    for c in eth_bip32_components(idx) {
         pb_u64(out, 1, u64::from(c));
     }
 }
@@ -924,28 +922,10 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
     )?;
     let (signing_kind, signing_hash, packets) = match (&req.tx, &req.safe_tx) {
         (Some(tx), None) => {
-            let expected = crate::clear_sign::preview_clear_sign_offline(
-                &crate::clear_sign::ClearSignPreviewRequest {
-                    tx: tx.clone(),
-                    simulate: false,
-                    owner_balance_raw: None,
-                    security_profile: None,
-                },
-            )?;
-            let h = req.binding.verify_unmutated(tx)?;
-            let (built, _, _) = crate::clear_sign::to_alloy_eip1559(tx)?;
-            let max_fee_wei = alloy::primitives::U256::from(built.gas_limit)
-                .saturating_mul(alloy::primitives::U256::from(built.max_fee_per_gas))
-                .to_string();
-            req.binding.verify_matches_decoded_intent(
-                "cloak-eip1559-erc7730/v1",
-                h,
-                crate::clear_sign::tx_fields_digest(tx)?,
-                &expected.decoded,
-                max_fee_wei,
-                expected.requires_explicit_risk_ack,
+            let (_, _, h, _) = crate::clear_sign::verify_eip1559_review_binding(
+                tx,
+                &req.binding,
                 "Hardware signing review binding does not match decoded transaction intent.",
-                "clear_sign review_intent_mismatch",
             )?;
             let pkts = if vendor == "ledger" {
                 ledger_build_sign_tx_apdus(
@@ -961,22 +941,10 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
             ("eip1559_tx", h, pkts)
         }
         (None, Some(stx)) => {
-            let expected =
-                crate::safe_vault::preview_safe_tx(&crate::safe_vault::SafeTxPreviewRequest {
-                    safe_tx: stx.clone(),
-                    policy: None,
-                    recovery: None,
-                })?;
-            let h = crate::safe_vault::compute_safe_tx_hashes(stx)?;
-            req.binding
-                .verify_digest_unmutated(stx.chain_id, h.safe_tx_hash, h.struct_hash)?;
-            req.binding.verify_matches_decoded_intent(
-                "cloak-safe-v1.4.1/v1",
-                h.safe_tx_hash,
-                h.struct_hash,
-                &expected.decoded,
-                "0".into(),
-                expected.requires_explicit_risk_ack,
+            let (_, h, _) = crate::safe_vault::verify_safe_review_binding(
+                stx,
+                None,
+                &req.binding,
                 "Hardware signing review binding does not match decoded Safe transaction intent.",
                 "clear_sign review_intent_mismatch",
             )?;

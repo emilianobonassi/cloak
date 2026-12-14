@@ -6,13 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     action::hex_address,
-    broadcast,
     chain::{self, Erc20, QuorumRpc},
     clear_sign::{
         ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag, RiskSeverity,
-        decode_calldata, default_true, empty_hex, enforce_broadcast_chain_gate,
-        enforce_rpc_privacy_gate, is_unlimited_approval, parse_hex_bytes, parse_u256_dec, req_addr,
-        validate_secondary_rpc_url, zero_str,
+        confirm_dual_receipt_status, decode_calldata, default_true, empty_hex,
+        enforce_broadcast_chain_gate, enforce_rpc_privacy_gate, is_unlimited_approval,
+        parse_hex_bytes, parse_u256_dec, req_addr, validate_secondary_rpc_url, zero_str,
     },
     hardware,
     protocol::{Code, Failure},
@@ -82,6 +81,11 @@ pub struct SafeTxHashes {
     pub to: Address,
     pub value: U256,
     pub data: Bytes,
+    pub safe_tx_gas: U256,
+    pub base_gas: U256,
+    pub gas_price: U256,
+    pub gas_token: Address,
+    pub refund_receiver: Address,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,9 +189,7 @@ pub struct SafePolicyDecision {
 #[serde(rename_all = "camelCase")]
 pub struct SafeTxPreviewRequest {
     pub safe_tx: SafeTxInput,
-    #[serde(default)]
     pub policy: Option<ZodiacDailyCapPolicy>,
-    #[serde(default)]
     pub recovery: Option<SocialRecoveryConfig>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +209,6 @@ pub struct SafeTxPreviewResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SafeStateRequest {
     pub safe_address: String,
-    #[serde(default)]
     pub security_profile: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,15 +243,12 @@ pub struct SafeTxExecuteRequest {
     pub binding: ClearSignReviewBinding,
     #[serde(default)]
     pub signatures: Vec<SafeSignatureInput>,
-    #[serde(default)]
     pub policy: Option<ZodiacDailyCapPolicy>,
     #[serde(default)]
     pub allow_mainnet: bool,
     #[serde(default)]
     pub risk_acknowledged: bool,
-    #[serde(default)]
     pub security_profile: Option<String>,
-    #[serde(default)]
     pub secondary_rpc_url: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +342,11 @@ pub fn compute_safe_tx_hashes(tx: &SafeTxInput) -> Result<SafeTxHashes, Failure>
         to,
         value,
         data,
+        safe_tx_gas: stx_gas,
+        base_gas,
+        gas_price,
+        gas_token,
+        refund_receiver: refund,
     })
 }
 
@@ -451,18 +454,13 @@ pub fn build_exact_approve_and_deposit_batch(
             "safe batch_unlimited_approval",
         ),
     ])?;
+    let approve_call = |value| MultiSendCall {
+        to: token,
+        value: U256::ZERO,
+        data: Bytes::from(Erc20::approveCall { spender, value }.abi_encode()),
+    };
     let mut calls = vec![
-        MultiSendCall {
-            to: token,
-            value: U256::ZERO,
-            data: Bytes::from(
-                Erc20::approveCall {
-                    spender,
-                    value: exact_amount,
-                }
-                .abi_encode(),
-            ),
-        },
+        approve_call(exact_amount),
         MultiSendCall {
             to: deposit_target,
             value: deposit_value,
@@ -470,17 +468,7 @@ pub fn build_exact_approve_and_deposit_batch(
         },
     ];
     if reset_approval_after {
-        calls.push(MultiSendCall {
-            to: token,
-            value: U256::ZERO,
-            data: Bytes::from(
-                Erc20::approveCall {
-                    spender,
-                    value: U256::ZERO,
-                }
-                .abi_encode(),
-            ),
-        });
+        calls.push(approve_call(U256::ZERO));
     }
     encode_multi_send_call_only(&calls)
 }
@@ -614,6 +602,7 @@ impl SafePolicyGuard {
                 reason: Some(reason),
             })
         };
+        let quorum = |reason: String| deny(false, "owner_quorum_required", reason);
         let ms = is_pinned_multisend(op, h.to, &h.data);
         if op != 0 && ms.is_none() {
             return deny(true, "blocked_delegatecall", "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted.".into());
@@ -634,17 +623,15 @@ impl SafePolicyGuard {
         }
         if decoded.blind_calldata_warning || risks.iter().any(|r| r.severity >= RiskSeverity::High)
         {
-            return deny(
-                false,
-                "owner_quorum_required",
+            return quorum(
                 "High-risk or unverified calldata requires full Safe owner quorum.".into(),
             );
         }
         if policy.allowed_targets.is_empty() {
-            return deny(false, "owner_quorum_required", "Zodiac Roles daily cap requires an explicit target and selector allowlist; full Safe owner quorum required.".into());
+            return quorum("Zodiac Roles daily cap requires an explicit target and selector allowlist; full Safe owner quorum required.".into());
         }
         if ms.is_some() && !h.value.is_zero() {
-            return deny(false, "owner_quorum_required", "Non-zero ETH value on MultiSendCallOnly container requires full Safe owner quorum.".into());
+            return quorum("Non-zero ETH value on MultiSendCallOnly container requires full Safe owner quorum.".into());
         }
         let initial_depth = usize::from(ms.is_some());
         let initial_calls = match ms {
@@ -670,29 +657,21 @@ impl SafePolicyGuard {
             if !policy.allowed_targets.iter().any(|a| {
                 hex_address(&a.target) == Some(c.to) && a.selector_hex.eq_ignore_ascii_case(&sel)
             }) {
-                return deny(
-                    false,
-                    "owner_quorum_required",
-                    format!(
-                        "Target {} selector {sel} is outside the Zodiac Roles daily allowlist.",
-                        c.to.to_checksum(None)
-                    ),
-                );
+                return quorum(format!(
+                    "Target {} selector {sel} is outside the Zodiac Roles daily allowlist.",
+                    c.to.to_checksum(None)
+                ));
             }
             if policy_tok == Address::ZERO {
                 if decode_erc20_spend_action(&c.data).is_some() {
-                    return deny(
-                        false,
-                        "owner_quorum_required",
+                    return quorum(
                         "ERC-20 token spend is outside an ETH-only Zodiac Roles daily cap.".into(),
                     );
                 }
                 direct_transfers = direct_transfers.saturating_add(c.value);
             } else {
                 if !c.value.is_zero() {
-                    return deny(
-                        false,
-                        "owner_quorum_required",
+                    return quorum(
                         "Non-zero native ETH value is outside an ERC-20 Zodiac Roles daily cap."
                             .into(),
                     );
@@ -712,18 +691,14 @@ impl SafePolicyGuard {
                                 .or_insert(delta);
                         }
                         None => {
-                            return deny(
-                                false,
-                                "owner_quorum_required",
+                            return quorum(
                                 "Unaccounted call on policy token requires full Safe owner quorum."
                                     .into(),
                             );
                         }
                     }
                 } else if decode_erc20_spend_action(&c.data).is_some() {
-                    return deny(
-                        false,
-                        "owner_quorum_required",
+                    return quorum(
                         "ERC-20 spend on a different token is outside this Zodiac Roles daily cap."
                             .into(),
                     );
@@ -733,14 +708,10 @@ impl SafePolicyGuard {
                         *rem = rem.saturating_sub(amt);
                     }
                 } else {
-                    return deny(
-                        false,
-                        "owner_quorum_required",
-                        format!(
-                            "Unaccounted contract call to {} ({sel}) requires full Safe owner quorum.",
-                            c.to.to_checksum(None)
-                        ),
-                    );
+                    return quorum(format!(
+                        "Unaccounted contract call to {} ({sel}) requires full Safe owner quorum.",
+                        c.to.to_checksum(None)
+                    ));
                 }
             }
         }
@@ -756,13 +727,9 @@ impl SafePolicyGuard {
             .saturating_add(lingering_allowance);
         let projected = spent_today.checked_add(tx_spend).unwrap_or(U256::MAX);
         if projected > daily_limit {
-            return deny(
-                false,
-                "owner_quorum_required",
-                format!(
-                    "Projected daily spend ({projected}) exceeds Zodiac Roles daily cap ({daily_limit}); full owner / hardware quorum required."
-                ),
-            );
+            return quorum(format!(
+                "Projected daily spend ({projected}) exceeds Zodiac Roles daily cap ({daily_limit}); full owner / hardware quorum required."
+            ));
         }
         Ok(SafePolicyDecision {
             allowed_within_daily_cap: true,
@@ -961,6 +928,33 @@ pub async fn fetch_safe_state(
     })
 }
 
+pub(crate) fn verify_safe_review_binding(
+    safe_tx: &SafeTxInput,
+    policy: Option<&ZodiacDailyCapPolicy>,
+    binding: &ClearSignReviewBinding,
+    mismatch_msg: &'static str,
+    mismatch_place: &'static str,
+) -> Result<(SafeTxPreviewResponse, SafeTxHashes, bool), Failure> {
+    let expected = preview_safe_tx(&SafeTxPreviewRequest {
+        safe_tx: safe_tx.clone(),
+        policy: policy.cloned(),
+        recovery: None,
+    })?;
+    let h = compute_safe_tx_hashes(safe_tx)?;
+    binding.verify_digest_unmutated(safe_tx.chain_id, h.safe_tx_hash, h.struct_hash)?;
+    let effective_risk_ack = binding.verify_matches_decoded_intent(
+        "cloak-safe-v1.4.1/v1",
+        h.safe_tx_hash,
+        h.struct_hash,
+        &expected.decoded,
+        "0".into(),
+        expected.requires_explicit_risk_ack,
+        mismatch_msg,
+        mismatch_place,
+    )?;
+    Ok((expected, h, effective_risk_ack))
+}
+
 pub async fn execute_safe_tx(
     chain_id: u64,
     rpc: &QuorumRpc,
@@ -975,21 +969,10 @@ pub async fn execute_safe_tx(
     let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
     enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
     let secondary_rpc = validate_secondary_rpc_url(chain_id, req.secondary_rpc_url.as_deref())?;
-    let expected = preview_safe_tx(&SafeTxPreviewRequest {
-        safe_tx: req.safe_tx.clone(),
-        policy: req.policy.clone(),
-        recovery: None,
-    })?;
-    let h = compute_safe_tx_hashes(&req.safe_tx)?;
-    req.binding
-        .verify_digest_unmutated(chain_id, h.safe_tx_hash, h.struct_hash)?;
-    let effective_risk_ack = req.binding.verify_matches_decoded_intent(
-        "cloak-safe-v1.4.1/v1",
-        h.safe_tx_hash,
-        h.struct_hash,
-        &expected.decoded,
-        "0".into(),
-        expected.requires_explicit_risk_ack,
+    let (expected, h, effective_risk_ack) = verify_safe_review_binding(
+        &req.safe_tx,
+        req.policy.as_ref(),
+        &req.binding,
         "Safe execution review binding does not match decoded transaction intent.",
         "safe review_intent_mismatch",
     )?;
@@ -1055,21 +1038,11 @@ pub async fn execute_safe_tx(
         value: h.value,
         data: h.data,
         operation: req.safe_tx.operation,
-        safeTxGas: parse_u256_dec(&req.safe_tx.safe_tx_gas, "safe tx_gas")?,
-        baseGas: parse_u256_dec(&req.safe_tx.base_gas, "safe base_gas")?,
-        gasPrice: parse_u256_dec(&req.safe_tx.gas_price, "safe gas_price")?,
-        gasToken: req_addr(
-            &req.safe_tx.gas_token,
-            false,
-            "Invalid gasToken.",
-            "safe gas_token",
-        )?,
-        refundReceiver: req_addr(
-            &req.safe_tx.refund_receiver,
-            false,
-            "Invalid refundReceiver.",
-            "safe refund",
-        )?,
+        safeTxGas: h.safe_tx_gas,
+        baseGas: h.base_gas,
+        gasPrice: h.gas_price,
+        gasToken: h.gas_token,
+        refundReceiver: h.refund_receiver,
         signatures: packed_sigs,
     };
     let encoded = Bytes::from(call.abi_encode());
@@ -1116,14 +1089,9 @@ pub async fn execute_safe_tx(
         .pop()
         .ok_or_else(|| Failure::internal("safe broadcast_empty"))?;
     let tx_hash = *sent.tx_hash();
-    let status = match broadcast::confirm_dual_receipt(rpc, secondary_rpc.as_deref(), tx_hash).await
-    {
-        Ok(_) => "confirmed",
-        Err(f) if matches!(f.code, Code::Reverted) => "reverted",
-        Err(_) => "submitted",
-    };
+    let status = confirm_dual_receipt_status(rpc, secondary_rpc.as_deref(), tx_hash).await;
     Ok(SafeTxExecuteResponse {
-        status: status.to_owned(),
+        status,
         chain_id,
         safe_address: state.safe_address,
         safe_tx_hash_hex: format!("{:#x}", h.safe_tx_hash),

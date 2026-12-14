@@ -9,12 +9,11 @@ use crate::{
     chain::{Erc20, QuorumRpc},
     chains,
     clear_sign::{
-        COMPOSABLE_COW, COW_TWAP_HANDLER, ClearSignPreviewRequest, ClearSignPreviewResponse,
-        DEFAULT_GAS_LIMIT, DEFAULT_MAX_FEE_WEI, DEFAULT_TIP_WEI, ENS_REVERSE_REGISTRAR_MAINNET,
-        ENS_REVERSE_REGISTRAR_SEPOLIA, IClearSignAbi, LIDO_STETH, LIDO_WSTETH, MORPHO_BLUE,
-        ROCKET_DEPOSIT_POOL, ROCKET_RETH, UnsignedEip1559Tx, enforce_rpc_privacy_gate,
-        format_token_units, is_unlimited_approval, parse_u256_dec, populate_live_eip1559_fields,
-        preview_clear_sign_with_rpc, req_addr,
+        COMPOSABLE_COW, COW_TWAP_HANDLER, ClearSignPreviewResponse, DEFAULT_GAS_LIMIT,
+        ENS_REVERSE_REGISTRAR_MAINNET, ENS_REVERSE_REGISTRAR_SEPOLIA, Eip1559BuildOpts,
+        IClearSignAbi, LIDO_STETH, LIDO_WSTETH, MORPHO_BLUE, ROCKET_DEPOSIT_POOL, ROCKET_RETH,
+        UnsignedEip1559Tx, build_and_preview_eip1559, enforce_rpc_privacy_gate, format_token_units,
+        is_unlimited_approval, parse_u256_dec, req_addr,
     },
     protocol::Failure,
     safe_vault::{
@@ -71,17 +70,11 @@ sol! {
 #[serde(rename_all = "camelCase")]
 pub struct DefiReadStateRequest {
     pub module: String,
-    #[serde(default)]
     pub owner: Option<String>,
-    #[serde(default)]
     pub vault_address: Option<String>,
-    #[serde(default)]
     pub morpho_market_id_hex: Option<String>,
-    #[serde(default)]
     pub ens_name: Option<String>,
-    #[serde(default)]
     pub ens_registry_override: Option<String>,
-    #[serde(default)]
     pub security_profile: Option<String>,
 }
 
@@ -119,71 +112,44 @@ pub struct DefiBuildPlanRequest {
     pub module: String,
     pub action: String,
     pub chain_id: u64,
-    #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
     pub receiver: Option<String>,
-    #[serde(default)]
     pub safe_address: Option<String>,
     #[serde(default)]
     pub safe_nonce: u64,
-    #[serde(default)]
     pub safe_policy: Option<ZodiacDailyCapPolicy>,
     #[serde(default)]
     pub reset_approval_after: bool,
     // Morpho fields
-    #[serde(default)]
     pub vault_address: Option<String>,
-    #[serde(default)]
     pub asset_token: Option<String>,
-    #[serde(default)]
     pub amount_raw: Option<String>,
-    #[serde(default)]
     pub market: Option<MorphoMarketInput>,
     // CoW standing order fields
-    #[serde(default)]
     pub sell_token: Option<String>,
-    #[serde(default)]
     pub buy_token: Option<String>,
-    #[serde(default)]
     pub part_sell_amount_raw: Option<String>,
-    #[serde(default)]
     pub min_part_limit_raw: Option<String>,
-    #[serde(default)]
     pub start_time_unix: Option<u64>,
-    #[serde(default)]
     pub num_parts: Option<u64>,
-    #[serde(default)]
     pub frequency_seconds: Option<u64>,
-    #[serde(default)]
     pub span_seconds: Option<u64>,
-    #[serde(default)]
     pub order_hash_hex: Option<String>,
     // ENS fields
-    #[serde(default)]
     pub ens_name: Option<String>,
-    #[serde(default)]
     pub ens_resolver: Option<String>,
-    #[serde(default)]
     pub ens_target_address: Option<String>,
-    #[serde(default)]
     pub ens_text_key: Option<String>,
-    #[serde(default)]
     pub ens_text_value: Option<String>,
     // Optional EIP-1559 overrides & simulation
-    #[serde(default)]
     pub nonce: Option<u64>,
-    #[serde(default)]
     pub gas_limit: Option<u64>,
-    #[serde(default)]
     pub max_fee_per_gas_wei: Option<String>,
-    #[serde(default)]
     pub max_priority_fee_per_gas_wei: Option<String>,
     #[serde(default)]
     pub simulate: bool,
     #[serde(default)]
     pub populate_live_params: bool,
-    #[serde(default)]
     pub security_profile: Option<String>,
 }
 
@@ -212,6 +178,24 @@ fn field(label: &str, value: impl Into<String>) -> DefiStateField {
         label: label.to_owned(),
         value: value.into(),
     }
+}
+
+fn req_opt_addr(
+    raw: Option<&str>,
+    msg: &'static str,
+    place: &'static str,
+) -> Result<Address, Failure> {
+    req_addr(raw.unwrap_or(""), true, msg, place)
+}
+
+fn parse_opt_addr(
+    raw: Option<&str>,
+    msg: &'static str,
+    place: &'static str,
+) -> Result<Option<Address>, Failure> {
+    raw.filter(|s| !s.trim().is_empty())
+        .map(|s| req_addr(s, true, msg, place))
+        .transpose()
 }
 
 fn parse_b256(raw: &str, place: &'static str) -> Result<B256, Failure> {
@@ -294,11 +278,7 @@ pub async fn read_defi_state(
     req: &DefiReadStateRequest,
 ) -> Result<DefiReadStateResponse, Failure> {
     let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
-    let owner = req
-        .owner
-        .as_deref()
-        .map(|s| req_addr(s, true, "Invalid owner address.", "defi owner"))
-        .transpose()?
+    let owner = parse_opt_addr(req.owner.as_deref(), "Invalid owner address.", "defi owner")?
         .or(default_owner)
         .ok_or_else(|| Failure::invalid_request("Owner address is required.", "defi owner"))?;
     let at = BlockId::latest();
@@ -363,32 +343,20 @@ pub async fn read_defi_state(
                 format!("{} ETH", format_token_units(eth_bal, 18)),
             ));
             if chain_id == 1 {
-                if let Ok(st) = rpc
-                    .read_required(LIDO_STETH, Erc20::balanceOfCall { owner }, at)
-                    .await
-                {
-                    fields.push(field(
-                        "Lido stETH",
-                        format!("{} stETH", format_token_units(st, 18)),
-                    ));
-                }
-                if let Ok(wst) = rpc
-                    .read_required(LIDO_WSTETH, Erc20::balanceOfCall { owner }, at)
-                    .await
-                {
-                    fields.push(field(
-                        "Lido wstETH",
-                        format!("{} wstETH", format_token_units(wst, 18)),
-                    ));
-                }
-                if let Ok(reth) = rpc
-                    .read_required(ROCKET_RETH, Erc20::balanceOfCall { owner }, at)
-                    .await
-                {
-                    fields.push(field(
-                        "Rocket Pool rETH",
-                        format!("{} rETH", format_token_units(reth, 18)),
-                    ));
+                for (label, token, sym) in [
+                    ("Lido stETH", LIDO_STETH, "stETH"),
+                    ("Lido wstETH", LIDO_WSTETH, "wstETH"),
+                    ("Rocket Pool rETH", ROCKET_RETH, "rETH"),
+                ] {
+                    if let Ok(bal) = rpc
+                        .read_required(token, Erc20::balanceOfCall { owner }, at)
+                        .await
+                    {
+                        fields.push(field(
+                            label,
+                            format!("{} {sym}", format_token_units(bal, 18)),
+                        ));
+                    }
                 }
                 if let Ok(rate) = rpc
                     .read_required(
@@ -421,20 +389,22 @@ pub async fn read_defi_state(
             )
         }
         "cow_orders" => {
-            fields.push(field("ComposableCoW", COMPOSABLE_COW.to_checksum(None)));
-            fields.push(field("TWAP Handler", COW_TWAP_HANDLER.to_checksum(None)));
-            fields.push(field(
-                "CoW VaultRelayer",
-                chains::COW_VAULT_RELAYER.to_checksum(None),
-            ));
+            fields.extend([
+                field("ComposableCoW", COMPOSABLE_COW.to_checksum(None)),
+                field("TWAP Handler", COW_TWAP_HANDLER.to_checksum(None)),
+                field(
+                    "CoW VaultRelayer",
+                    chains::COW_VAULT_RELAYER.to_checksum(None),
+                ),
+            ]);
             "CoW standing order contracts verified".to_owned()
         }
         "ens" => {
-            let reg_override = req
-                .ens_registry_override
-                .as_deref()
-                .map(|s| req_addr(s, true, "Invalid ENS registry override.", "ens registry"))
-                .transpose()?;
+            let reg_override = parse_opt_addr(
+                req.ens_registry_override.as_deref(),
+                "Invalid ENS registry override.",
+                "ens registry",
+            )?;
             if let Some(name) = req.ens_name.as_deref().filter(|s| !s.trim().is_empty()) {
                 let rec = resolve_ens_over_tor(rpc, name, reg_override).await?;
                 fields.push(field("ENS name", rec.name.clone()));
@@ -481,12 +451,11 @@ pub async fn build_defi_plan(
 ) -> Result<DefiBuildPlanResponse, Failure> {
     let module = req.module.trim().to_ascii_lowercase();
     let action = req.action.trim().to_ascii_lowercase();
-    let safe_addr = req
-        .safe_address
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| req_addr(s, true, "Invalid Safe address.", "defi safe_addr"))
-        .transpose()?;
+    let safe_addr = parse_opt_addr(
+        req.safe_address.as_deref(),
+        "Invalid Safe address.",
+        "defi safe_addr",
+    )?;
     let actor = safe_addr
         .or_else(|| req.from.as_deref().and_then(hex_address))
         .or(default_from)
@@ -496,78 +465,69 @@ pub async fn build_defi_plan(
                 "defi actor",
             )
         })?;
-    let receiver = req
-        .receiver
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| req_addr(s, true, "Invalid receiver address.", "defi receiver"))
-        .transpose()?
-        .unwrap_or(actor);
+    let receiver = parse_opt_addr(
+        req.receiver.as_deref(),
+        "Invalid receiver address.",
+        "defi receiver",
+    )?
+    .unwrap_or(actor);
 
     let mut notes = Vec::new();
     let mut order_hash_hex = None;
     let mut approve_pair: Option<(Address, Address, U256)> = None;
 
     let (target, value_wei, calldata) = match (module.as_str(), action.as_str()) {
-        ("morpho", "earn_deposit") => {
-            let vault = req_addr(
-                req.vault_address.as_deref().unwrap_or(""),
-                true,
+        ("morpho", act @ ("earn_deposit" | "earn_withdraw")) => {
+            let vault = req_opt_addr(
+                req.vault_address.as_deref(),
                 "Valid Morpho vault address required.",
                 "morpho vault",
             )?;
             let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho amount")?;
-            if let Some(tok_raw) = req.asset_token.as_deref().filter(|s| !s.trim().is_empty()) {
-                let tok = req_addr(tok_raw, true, "Invalid Morpho asset token.", "morpho asset")?;
-                approve_pair = Some((tok, vault, amt));
-            }
-            let cd = Bytes::from(
+            let cd = if act == "earn_deposit" {
+                if let Some(tok) = parse_opt_addr(
+                    req.asset_token.as_deref(),
+                    "Invalid Morpho asset token.",
+                    "morpho asset",
+                )? {
+                    approve_pair = Some((tok, vault, amt));
+                }
                 IClearSignAbi::deposit_1Call {
                     assets: amt,
                     receiver,
                 }
-                .abi_encode(),
-            );
-            (vault, U256::ZERO, cd)
-        }
-        ("morpho", "earn_withdraw") => {
-            let vault = req_addr(
-                req.vault_address.as_deref().unwrap_or(""),
-                true,
-                "Valid Morpho vault address required.",
-                "morpho vault",
-            )?;
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho amount")?;
-            let cd = Bytes::from(
+                .abi_encode()
+            } else {
                 IClearSignAbi::withdraw_1Call {
                     assets: amt,
                     receiver,
                     owner: actor,
                 }
-                .abi_encode(),
-            );
-            (vault, U256::ZERO, cd)
+                .abi_encode()
+            };
+            (vault, U256::ZERO, Bytes::from(cd))
         }
-        ("morpho", "blue_supply_collateral") => {
+        (
+            "morpho",
+            act @ ("blue_supply_collateral"
+            | "blue_borrow"
+            | "blue_repay"
+            | "blue_withdraw_collateral"),
+        ) => {
             let market = parse_market(req.market.as_ref())?;
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho collateral")?;
-            approve_pair = Some((market.collateralToken, MORPHO_BLUE, amt));
-            let cd = Bytes::from(
-                IClearSignAbi::supplyCollateralCall {
-                    marketParams: market,
-                    assets: amt,
-                    onBehalf: receiver,
-                    data: Bytes::new(),
+            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho blue_amount")?;
+            let cd = match act {
+                "blue_supply_collateral" => {
+                    approve_pair = Some((market.collateralToken, MORPHO_BLUE, amt));
+                    IClearSignAbi::supplyCollateralCall {
+                        marketParams: market,
+                        assets: amt,
+                        onBehalf: receiver,
+                        data: Bytes::new(),
+                    }
+                    .abi_encode()
                 }
-                .abi_encode(),
-            );
-            (MORPHO_BLUE, U256::ZERO, cd)
-        }
-        ("morpho", "blue_borrow") => {
-            let market = parse_market(req.market.as_ref())?;
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho borrow")?;
-            let cd = Bytes::from(
-                IClearSignAbi::borrowCall {
+                "blue_borrow" => IClearSignAbi::borrowCall {
                     marketParams: market,
                     assets: amt,
                     shares: U256::ZERO,
@@ -575,38 +535,26 @@ pub async fn build_defi_plan(
                     receiver,
                 }
                 .abi_encode(),
-            );
-            (MORPHO_BLUE, U256::ZERO, cd)
-        }
-        ("morpho", "blue_repay") => {
-            let market = parse_market(req.market.as_ref())?;
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho repay")?;
-            approve_pair = Some((market.loanToken, MORPHO_BLUE, amt));
-            let cd = Bytes::from(
-                IClearSignAbi::repayCall {
-                    marketParams: market,
-                    assets: amt,
-                    shares: U256::ZERO,
-                    onBehalf: receiver,
-                    data: Bytes::new(),
+                "blue_repay" => {
+                    approve_pair = Some((market.loanToken, MORPHO_BLUE, amt));
+                    IClearSignAbi::repayCall {
+                        marketParams: market,
+                        assets: amt,
+                        shares: U256::ZERO,
+                        onBehalf: receiver,
+                        data: Bytes::new(),
+                    }
+                    .abi_encode()
                 }
-                .abi_encode(),
-            );
-            (MORPHO_BLUE, U256::ZERO, cd)
-        }
-        ("morpho", "blue_withdraw_collateral") => {
-            let market = parse_market(req.market.as_ref())?;
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "morpho withdraw_collateral")?;
-            let cd = Bytes::from(
-                IClearSignAbi::withdrawCollateralCall {
+                _ => IClearSignAbi::withdrawCollateralCall {
                     marketParams: market,
                     assets: amt,
                     onBehalf: actor,
                     receiver,
                 }
                 .abi_encode(),
-            );
-            (MORPHO_BLUE, U256::ZERO, cd)
+            };
+            (MORPHO_BLUE, U256::ZERO, Bytes::from(cd))
         }
         ("stake_eth", act) => {
             Failure::reject_if(
@@ -614,35 +562,36 @@ pub async fn build_defi_plan(
                 "Lido and Rocket Pool ETH staking is only available on Ethereum Mainnet (Chain 1) or Local Test Chain (31337). Switch networks before staking to avoid burning funds.",
                 "stake unsupported_chain",
             )?;
+            let amt = require_pos_exact(req.amount_raw.as_deref(), "stake amount")?;
             match act {
-                "lido_stake" => {
-                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake lido_amount")?;
-                    let cd = Bytes::from(
+                "lido_stake" => (
+                    LIDO_STETH,
+                    amt,
+                    Bytes::from(
                         IClearSignAbi::submitCall {
                             _referral: Address::ZERO,
                         }
                         .abi_encode(),
-                    );
-                    (LIDO_STETH, amt, cd)
-                }
+                    ),
+                ),
                 "lido_wrap" => {
-                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake wrap_amount")?;
                     approve_pair = Some((LIDO_STETH, LIDO_WSTETH, amt));
-                    let cd =
-                        Bytes::from(IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode());
-                    (LIDO_WSTETH, U256::ZERO, cd)
+                    (
+                        LIDO_WSTETH,
+                        U256::ZERO,
+                        Bytes::from(IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode()),
+                    )
                 }
-                "lido_unwrap" => {
-                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake unwrap_amount")?;
-                    let cd =
-                        Bytes::from(IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode());
-                    (LIDO_WSTETH, U256::ZERO, cd)
-                }
-                "rocketpool_stake" => {
-                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake rp_amount")?;
-                    let cd = Bytes::from(IClearSignAbi::deposit_0Call {}.abi_encode());
-                    (ROCKET_DEPOSIT_POOL, amt, cd)
-                }
+                "lido_unwrap" => (
+                    LIDO_WSTETH,
+                    U256::ZERO,
+                    Bytes::from(IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode()),
+                ),
+                "rocketpool_stake" => (
+                    ROCKET_DEPOSIT_POOL,
+                    amt,
+                    Bytes::from(IClearSignAbi::deposit_0Call {}.abi_encode()),
+                ),
                 _ => {
                     return Err(Failure::invalid_request(
                         "Unsupported DeFi module/action combination.",
@@ -657,15 +606,13 @@ pub async fn build_defi_plan(
                 "CoW standing orders require a Gnosis Safe vault (ERC-1271 smart wallet); plain EOAs cannot be filled by CoW solvers.",
                 "cow safe_required",
             )?;
-            let sell = req_addr(
-                req.sell_token.as_deref().unwrap_or(""),
-                true,
+            let sell = req_opt_addr(
+                req.sell_token.as_deref(),
                 "Valid sellToken required.",
                 "cow sell",
             )?;
-            let buy = req_addr(
-                req.buy_token.as_deref().unwrap_or(""),
-                true,
+            let buy = req_opt_addr(
+                req.buy_token.as_deref(),
                 "Valid buyToken required.",
                 "cow buy",
             )?;
@@ -771,54 +718,41 @@ pub async fn build_defi_plan(
             );
             (registrar, U256::ZERO, cd)
         }
-        ("ens", "set_addr") => {
-            let name = req.ens_name.as_deref().unwrap_or("").trim();
-            let node = validate_resolvable_ens_name(name)?;
-            let resolver = req_addr(
-                req.ens_resolver.as_deref().unwrap_or(""),
-                true,
+        ("ens", act @ ("set_addr" | "set_text")) => {
+            let node = validate_resolvable_ens_name(req.ens_name.as_deref().unwrap_or("").trim())?;
+            let resolver = req_opt_addr(
+                req.ens_resolver.as_deref(),
                 "Valid ENS resolver address required.",
                 "ens resolver",
             )?;
-            let addr = req_addr(
-                req.ens_target_address.as_deref().unwrap_or(""),
-                true,
-                "Valid non-zero target address required.",
-                "ens target",
-            )?;
-            let cd = Bytes::from(IClearSignAbi::setAddrCall { node, a: addr }.abi_encode());
-            (resolver, U256::ZERO, cd)
-        }
-        ("ens", "set_text") => {
-            let name = req.ens_name.as_deref().unwrap_or("").trim();
-            let node = validate_resolvable_ens_name(name)?;
-            let resolver = req_addr(
-                req.ens_resolver.as_deref().unwrap_or(""),
-                true,
-                "Valid ENS resolver address required.",
-                "ens resolver",
-            )?;
-            let key = req.ens_text_key.as_deref().unwrap_or("").trim();
-            let val = req.ens_text_value.as_deref().unwrap_or("").trim();
-            Failure::reject_if(
-                key.is_empty() || key.len() > 64,
-                "ENS text key must be 1..=64 chars.",
-                "ens text_key",
-            )?;
-            Failure::reject_if(
-                val.len() > 512,
-                "ENS text value exceeds 512 chars.",
-                "ens text_val",
-            )?;
-            let cd = Bytes::from(
+            let cd = if act == "set_addr" {
+                let addr = req_opt_addr(
+                    req.ens_target_address.as_deref(),
+                    "Valid non-zero target address required.",
+                    "ens target",
+                )?;
+                IClearSignAbi::setAddrCall { node, a: addr }.abi_encode()
+            } else {
+                let key = req.ens_text_key.as_deref().unwrap_or("").trim();
+                let val = req.ens_text_value.as_deref().unwrap_or("").trim();
+                Failure::reject_if(
+                    key.is_empty() || key.len() > 64,
+                    "ENS text key must be 1..=64 chars.",
+                    "ens text_key",
+                )?;
+                Failure::reject_if(
+                    val.len() > 512,
+                    "ENS text value exceeds 512 chars.",
+                    "ens text_val",
+                )?;
                 IClearSignAbi::setTextCall {
                     node,
                     key: key.to_owned(),
                     value: val.to_owned(),
                 }
-                .abi_encode(),
-            );
-            (resolver, U256::ZERO, cd)
+                .abi_encode()
+            };
+            (resolver, U256::ZERO, Bytes::from(cd))
         }
         _ => {
             return Err(Failure::invalid_request(
@@ -889,45 +823,23 @@ pub async fn build_defi_plan(
             spender.to_checksum(None)
         ));
     }
-    let mut tx = UnsignedEip1559Tx {
-        chain_id: req.chain_id,
-        nonce: req.nonce.unwrap_or(0),
-        max_priority_fee_per_gas_wei: req
-            .max_priority_fee_per_gas_wei
-            .clone()
-            .unwrap_or_else(|| DEFAULT_TIP_WEI.to_owned()),
-        max_fee_per_gas_wei: req
-            .max_fee_per_gas_wei
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MAX_FEE_WEI.to_owned()),
-        gas_limit: req.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT.max(220_000)),
-        to: target.to_checksum(None),
-        value_wei: value_wei.to_string(),
-        data_hex: format!("0x{}", hex::encode(&calldata)),
-        from: req
-            .from
-            .clone()
-            .or_else(|| default_from.map(|a| a.to_checksum(None))),
-        ens_name: req.ens_name.clone(),
-    };
-    if req.simulate || req.populate_live_params {
-        populate_live_eip1559_fields(
-            &mut tx,
-            req.nonce.is_some(),
-            req.gas_limit.is_some(),
-            req.max_fee_per_gas_wei.is_some() && req.max_priority_fee_per_gas_wei.is_some(),
+    let (tx, preview) = build_and_preview_eip1559(
+        Eip1559BuildOpts {
+            chain_id: req.chain_id,
+            to: target,
+            value_wei,
+            calldata: &calldata,
+            default_gas_limit: DEFAULT_GAS_LIMIT.max(220_000),
+            nonce: req.nonce,
+            gas_limit: req.gas_limit,
+            max_fee_per_gas_wei: req.max_fee_per_gas_wei.as_deref(),
+            max_priority_fee_per_gas_wei: req.max_priority_fee_per_gas_wei.as_deref(),
+            from: req.from.as_deref(),
             default_from,
-            rpc,
-            req.security_profile.as_deref(),
-        )
-        .await?;
-    }
-    let preview = preview_clear_sign_with_rpc(
-        &ClearSignPreviewRequest {
-            tx: tx.clone(),
+            ens_name: req.ens_name.clone(),
             simulate: req.simulate,
-            owner_balance_raw: None,
-            security_profile: req.security_profile.clone(),
+            populate_live_params: req.populate_live_params,
+            security_profile: req.security_profile.as_deref(),
         },
         rpc,
     )

@@ -1686,14 +1686,23 @@ async fn watchdog_phase2_p1_and_p2_regressions() {
         validate_secondary_rpc_url(31_337, Some("http://127.0.0.1:8545"))
             .unwrap()
             .as_deref(),
-        Some("http://127.0.0.1:8545")
+        Some("http://127.0.0.1:8545/")
     );
-    assert_eq!(
-        validate_secondary_rpc_url(31_337, Some("http://10.0.0.1:8545"))
-            .unwrap_err()
-            .place,
-        "clear_sign secondary_rpc_ssrf"
-    );
+    for bad_local in [
+        "http://10.0.0.1:8545",
+        "http://127.0.0.1:8545@evil.com",
+        "http://127.0.0.1:8545@evil.com/rpc",
+        "http://user@127.0.0.1:8545",
+        "http://127.0.0.1/rpc",
+    ] {
+        assert_eq!(
+            validate_secondary_rpc_url(31_337, Some(bad_local))
+                .unwrap_err()
+                .place,
+            "clear_sign secondary_rpc_ssrf",
+            "local url={bad_local}"
+        );
+    }
 
     // P1-4a: Cryptographic binding of requires_explicit_risk_ack prevents dropping simulated risk ack
     let tx = sample_tx(31_337, chains::ETHEREUM_USDC, U256::ZERO, vec![]);
