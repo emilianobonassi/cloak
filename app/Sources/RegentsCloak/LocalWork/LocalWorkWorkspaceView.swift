@@ -264,6 +264,7 @@ struct LocalWorkWorkspaceView: View {
                 chatAvailable: chatAvailable,
                 isVisible: isVisible,
                 supervisor: supervisor,
+                door: door,
                 darkbloomRunning: darkbloomRunning,
                 antseedRunning: antseedRunning,
                 onExternalURL: { confirmExternalURL = $0 },

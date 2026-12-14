@@ -949,60 +949,28 @@ pub const YUKON_MCP_READ_TOOLS: &[&str] = &[
 pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &["cloak_yukon_ledger"];
 
 pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
+    use crate::app_platform::mcp_tool_def as td;
     vec![
-        json!({
-            "name": "cloak_yukon_describe",
-            "description": "Describe Cloak Yukon research posture, egress rules, supported checkout inspection modes, and explicit Unknown telemetry disclosures (read-only; never runs the yukon CLI).",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "cloak_yukon_preflight_scan",
-            "description": "Run offline Cloak Privacy Shield secret detection on candidate text files and scrub submission/discussion drafts (zero network, zero raw secrets returned).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "files": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } },
-                    "notes": { "type": "string" },
-                    "privateTerms": { "type": "array", "items": { "type": "string" } }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_yukon_inspect_checkout",
-            "description": "Read-only hardened local checkout inventory (SHA-256, byte budget, offline Privacy Shield leak scan) for pinned labinius.fast or explicit safe editablePaths. Never executes code or returns raw file contents.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "rootDir": { "type": "string" },
-                    "arm": { "type": "boolean" },
-                    "editablePaths": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["rootDir"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_yukon_ledger",
-            "description": "Read or update Cloak's local owner-only Yukon Research Ledger (hypotheses, unverified local 5-trial p50 timings, and falsified dead ends). Secrets and prompt injections are blocked.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "add_hypothesis", "record_trial", "set_status"] },
-                    "trackId": { "type": "string" },
-                    "entryId": { "type": "string" },
-                    "lens": { "type": "string", "enum": ["profiler", "transfer", "systems", "contrarian"] },
-                    "hypothesis": { "type": "string" },
-                    "targetFile": { "type": "string" },
-                    "baselineMs": { "type": "number" },
-                    "trialMs": { "type": "number" },
-                    "status": { "type": "string", "enum": ["planned", "running", "deadEnd", "win", "promoted"] },
-                    "notes": { "type": "string" }
-                },
-                "required": ["action"],
-                "additionalProperties": false
-            }
-        }),
+        td("cloak_yukon_describe", "Describe Cloak Yukon research posture, egress rules, supported checkout inspection modes, and explicit Unknown telemetry disclosures (read-only; never runs the yukon CLI).", json!({}), &[], true),
+        td("cloak_yukon_preflight_scan", "Run offline Cloak Privacy Shield secret detection on candidate text files and scrub submission/discussion drafts (zero network, zero raw secrets returned).", json!({
+            "files": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } },
+            "notes": { "type": "string" },
+            "privateTerms": { "type": "array", "items": { "type": "string" } }
+        }), &[], true),
+        td("cloak_yukon_inspect_checkout", "Read-only hardened local checkout inventory (SHA-256, byte budget, offline Privacy Shield leak scan) for pinned labinius.fast or explicit safe editablePaths. Never executes code or returns raw file contents.", json!({
+            "rootDir": { "type": "string" },
+            "arm": { "type": "boolean" },
+            "editablePaths": { "type": "array", "items": { "type": "string" } }
+        }), &["rootDir"], true),
+        td("cloak_yukon_ledger", "Read or update Cloak's local owner-only Yukon Research Ledger (hypotheses, unverified local 5-trial p50 timings, and falsified dead ends). Secrets and prompt injections are blocked.", json!({
+            "action": { "type": "string", "enum": ["list", "add_hypothesis", "record_trial", "set_status"] },
+            "trackId": { "type": "string" }, "entryId": { "type": "string" },
+            "lens": { "type": "string", "enum": ["profiler", "transfer", "systems", "contrarian"] },
+            "hypothesis": { "type": "string" }, "targetFile": { "type": "string" },
+            "baselineMs": { "type": "number" }, "trialMs": { "type": "number" },
+            "status": { "type": "string", "enum": ["planned", "running", "deadEnd", "win", "promoted"] },
+            "notes": { "type": "string" }
+        }), &["action"], true),
     ]
 }
 

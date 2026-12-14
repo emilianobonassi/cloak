@@ -195,6 +195,37 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         return (Array(repeating: line, count: emitted).joined(separator: "\n"), requested > cap)
     }
 
+    /// Strips control characters, line breaks, and Unicode bidi overrides so untrusted labels stay confined to a single shell comment line.
+    public static func sanitizeShellComment(_ raw: String, maxChars: Int = 96) -> String {
+        var cleaned = String()
+        cleaned.reserveCapacity(min(raw.count, maxChars))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if scalar.properties.generalCategory == .control
+                || v == 0x2028 || v == 0x2029
+                || v == 0x061C || v == 0x200E || v == 0x200F
+                || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v) {
+                cleaned.append(" ")
+            } else {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+        let collapsed = cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return String(collapsed.prefix(max(0, maxChars)))
+    }
+
+    /// Builds a copy-only `nvidia-smi` CSV probe command with sanitized comment metadata (never auto-executed).
+    public static func guardedHardwareProbeCommand(reference: String?, dealId: String) -> String {
+        let cleanId = sanitizeShellComment(dealId, maxChars: 64)
+        let cleanRef = reference.map { sanitizeShellComment($0, maxChars: 96) } ?? ""
+        let parts = [cleanId, cleanRef].filter { !$0.isEmpty }
+        let header = parts.isEmpty
+            ? "# Arkhai SCM hardware probe (copy-only; paste output into Cloak Hardware Truth Verifier)"
+            : "# Arkhai SCM hardware probe · \(parts.joined(separator: " · "))"
+        return "\(header)\nnvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader"
+    }
+
     private static func trim(_ text: String) -> String {
         text.trimmingCharacters(in: trimChars)
     }

@@ -1,5 +1,6 @@
 import CloakChat
 import CloakControl
+import CloakDoor
 import CloakSupervisor
 import SwiftUI
 
@@ -167,6 +168,12 @@ struct ArkhaiAlkahestDealsSection: View {
                         TMFlowLayout(spacing: 8) {
                             Button("Verify Hardware") { Task { await store.verifyHardware(dealId: deal.dealId, rawText: probe.wrappedValue) } }
                                 .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || probe.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Copy nvidia-smi Probe") {
+                                onCopyText(
+                                    ArkhaiDraft.guardedHardwareProbeCommand(reference: deal.reference, dealId: deal.dealId),
+                                    "nvidia-smi probe command copied"
+                                )
+                            }.buttonStyle(.cloakPush).controlSize(.small)
                             Button("Sample Matching Probe") {
                                 let sample = ArkhaiDraft.sampleHardwareProbe(gpu: deal.gpu, count: Int(deal.gpuCount))
                                 probe.wrappedValue = sample.text
@@ -200,6 +207,7 @@ struct ArkhaiAgentsFabricSection: View {
     let onNotice: (String, Tone) -> Void
     let onNavigateSphere: ((CloakSphere) -> Void)?
     let onOpenWorkTab: ((LocalWorkTab) -> Void)?
+    var door: Door? = nil
     @State private var proposalsLimit = 20
     @State private var expandedProposals: Set<String> = []
     @Environment(\.layoutDirection) private var layoutDirection
@@ -238,6 +246,34 @@ struct ArkhaiAgentsFabricSection: View {
                 if let onNavigateSphere {
                     Button("Manage Connected Apps") { onNavigateSphere(.connectedApps) }.buttonStyle(.cloakPush).controlSize(.small)
                 }
+            }
+            if let door {
+                let summary = DoorAttributionSummary.summarize(door.requests)
+                let (tokenSum, tokenOverflow) = summary.totalPromptTokens.addingReportingOverflow(summary.totalCompletionTokens)
+                let totalTokens = tokenOverflow ? Int.max : tokenSum
+                let spendUSD = Double(summary.totalChargedMicroUSD) / 1_000_000.0
+                VStack(alignment: .leading, spacing: 4) {
+                    TMFlowLayout(spacing: 6) {
+                        StatusPill(
+                            summary.requestCount > 0
+                                ? ArkhaiDraft.plural(summary.requestCount, singular: "Incognito request")
+                                : "Incognito · Idle",
+                            summary.requestCount > 0 ? .working : .off,
+                            symbol: "eye.slash"
+                        )
+                        if summary.teeVerifiedCount > 0 {
+                            StatusPill("\(ArkhaiDraft.grouped(summary.teeVerifiedCount)) TEE verified", .ready, symbol: "checkmark.shield")
+                        }
+                        if totalTokens > 0 {
+                            StatusPill("\(ArkhaiDraft.grouped(totalTokens)) tok", .off)
+                        }
+                        if summary.totalChargedMicroUSD > 0 {
+                            StatusPill(String(format: "$%.4f", spendUSD), .off)
+                        }
+                    }
+                    arkhaiVerbatimNote("Live Cloak Incognito session · \(summary.modelSummary)")
+                }
+                .padding(.top, 2)
             }
         }
         Section {

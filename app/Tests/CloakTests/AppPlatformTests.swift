@@ -1,6 +1,7 @@
 @testable import CloakChat
 @testable import CloakControl
 @testable import CloakDoor
+import CloakFFI
 import CoreGraphics
 import Foundation
 import Testing
@@ -183,5 +184,51 @@ struct AppPlatformTests {
         // SM-4: DeadlineSchedule drops Date.distantFuture.
         let sched = DeadlineSchedule.dates(from: [.distantFuture, t0.addingTimeInterval(30)], now: t0)
         #expect(sched == [t0.addingTimeInterval(30)])
+    }
+
+    @Test("DomainCatalogDTO gates remoteProposeSafe accurately and RemoteMCPDomainGrantDTO round-trips")
+    func domainCatalogRemoteProposeGatingAndGrantRoundTrip() throws {
+        let json = """
+        {
+          "domains": [
+            {
+              "domainId": "arkhai",
+              "displayName": "Arkhai SCM",
+              "sphere": "localWork",
+              "tabId": "arkhai",
+              "postureSupport": "torSupported",
+              "toolCount": 5,
+              "readToolCount": 4,
+              "proposeToolCount": 1,
+              "remoteSafe": true,
+              "remoteProposeSafe": true
+            },
+            {
+              "domainId": "pearl",
+              "displayName": "Pearl Inference",
+              "sphere": "localWork",
+              "tabId": "pearl",
+              "postureSupport": "privateCloudOnly",
+              "toolCount": 6,
+              "readToolCount": 5,
+              "proposeToolCount": 1,
+              "remoteSafe": true,
+              "remoteProposeSafe": false
+            }
+          ]
+        }
+        """
+        let catalog = try JSONDecoder().decode(DomainCatalogDTO.self, from: Data(json.utf8))
+        let arkhai = try #require(catalog.domains.first { $0.domainId == "arkhai" })
+        let pearl = try #require(catalog.domains.first { $0.domainId == "pearl" })
+        #expect(arkhai.allowsRemotePropose)
+        #expect(!pearl.allowsRemotePropose)
+
+        let grants = ["arkhai": RemoteMCPDomainGrantDTO(read: true, propose: true)]
+        let roundTrip = try JSONDecoder().decode(
+            [String: RemoteMCPDomainGrantDTO].self,
+            from: try JSONEncoder().encode(grants)
+        )
+        #expect(roundTrip == grants)
     }
 }

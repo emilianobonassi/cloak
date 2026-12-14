@@ -36,9 +36,7 @@ fn map_err(err: ArkhaiError) -> (u16, &'static str, String) {
 
 fn tool_def(name: &str, desc: &str, fields: &[(&str, &str)], required: &[&str]) -> Value {
     let props: Map<String, Value> = fields.iter().map(|(k, t)| ((*k).into(), json!({ "type": t }))).collect();
-    let mut schema = json!({ "type": "object", "properties": props });
-    if !required.is_empty() { schema["required"] = json!(required); }
-    json!({ "name": name, "description": desc, "inputSchema": schema })
+    crate::app_platform::mcp_tool_def(name, desc, Value::Object(props), required, false)
 }
 
 pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {

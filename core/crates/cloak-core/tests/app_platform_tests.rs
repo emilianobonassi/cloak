@@ -500,3 +500,85 @@ fn state_machine_audit_regressions_journal_write_cap_arkhai_proposals_and_scienc
     let arkhai_anon = anon.items.iter().find(|i| i.id == "prop-live").expect("arkhai under AnonCloud");
     assert_eq!(arkhai_anon.status, PendingProposalStatus::Stale);
 }
+
+#[test]
+fn domain_catalog_remote_propose_gate_and_live_agent_home_packs_pickup() {
+    let catalog = cloak_core::domain_catalog_json();
+    let domains = catalog["domains"].as_array().expect("domains array");
+    let arkhai = domains.iter().find(|d| d["domainId"] == "arkhai").expect("arkhai domain");
+    let pearl = domains.iter().find(|d| d["domainId"] == "pearl").expect("pearl domain");
+    assert_eq!(arkhai["remoteSafe"], json!(true));
+    assert_eq!(arkhai["remoteProposeSafe"], json!(true));
+    assert_eq!(pearl["remoteSafe"], json!(true));
+    assert_eq!(pearl["remoteProposeSafe"], json!(false));
+
+    // Live `ProjectContextPackStore::rehearse_handoff` writes `agent-home/packs.json` -> picked up by `collect_pending_proposals`.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let now = chrono::Utc::now();
+    let mut epoch_store = cloak_core::PolicyEpochStore::open(d);
+    let policy_snap = epoch_store.observe(cloak_core::PolicyDimensions::default(), now).unwrap();
+
+    let project_id = uuid::Uuid::new_v4();
+    let pack: cloak_core::ProjectContextPack = serde_json::from_value(json!({
+        "projectId": project_id,
+        "name": "Arkhai Spec Pack",
+        "updatedAt": now.to_rfc3339()
+    }))
+    .unwrap();
+    let mut store = cloak_core::ProjectContextPackStore::open(d).unwrap();
+    store.upsert_pack(pack, now).unwrap();
+
+    let agent = cloak_core::Principal {
+        principal_id: uuid::Uuid::new_v4(),
+        kind: cloak_core::PrincipalKind::LocalApp,
+        label: "Claude Code".into(),
+        parent_principal_id: None,
+        harness_id: Some("claude-code".into()),
+    };
+    let prop = store
+        .rehearse_handoff(&agent, &policy_snap, project_id, "Phase 3A Handoff", "# Clean\nVerified.", now)
+        .unwrap();
+
+    let fresh = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, policy_snap.policy_epoch);
+    let found = fresh.items.iter().find(|i| i.id == prop.proposal_id.to_string()).expect("rehearsed handoff in packs.json");
+    assert_eq!(found.status, PendingProposalStatus::Pending);
+    assert_eq!(found.domain_id, "agent_home");
+
+    // Epoch drift marks the rehearsed handoff Stale fail-closed.
+    let drifted = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, policy_snap.policy_epoch + 1);
+    let stale = drifted.items.iter().find(|i| i.id == prop.proposal_id.to_string()).expect("drifted handoff");
+    assert_eq!(stale.status, PendingProposalStatus::Stale);
+
+    // Duplicate proposal ID in legacy `proposals.json` is deduplicated.
+    fs::write(
+        d.join("agent-home").join("proposals.json"),
+        serde_json::to_vec_pretty(&json!([
+            {
+                "proposalId": prop.proposal_id.to_string(),
+                "domain": "agent_home",
+                "status": "pending",
+                "policyEpoch": policy_snap.policy_epoch,
+                "plainEnglishSummary": "Duplicate entry",
+                "exactEffect": "Should be deduplicated",
+                "principalLabel": "Claude Code"
+            },
+            {
+                "proposalId": "expired-legacy-prop",
+                "domain": "agent_home",
+                "status": "pending",
+                "policyEpoch": policy_snap.policy_epoch,
+                "expiresAt": "2020-01-01T00:00:00Z",
+                "plainEnglishSummary": "Expired proposal",
+                "exactEffect": "Expired",
+                "principalLabel": "Codex"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let dedup = collect_pending_proposals(d, SecurityProfile::LocalOnly, false, policy_snap.policy_epoch);
+    assert_eq!(dedup.items.iter().filter(|i| i.id == prop.proposal_id.to_string()).count(), 1);
+    let expired = dedup.items.iter().find(|i| i.id == "expired-legacy-prop").expect("expired proposal");
+    assert_eq!(expired.status, PendingProposalStatus::Stale);
+}

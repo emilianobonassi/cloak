@@ -141,8 +141,46 @@ extension AgentsView {
                                 Toggle("Context", isOn: $hermesRemoteAllowContext).toggleStyle(.checkbox).font(.caption)
                                 Toggle("Memory", isOn: $hermesRemoteAllowMemory).toggleStyle(.checkbox).font(.caption)
                                 Toggle("Drafts", isOn: $hermesRemoteAllowDrafts).toggleStyle(.checkbox).font(.caption)
-                                Toggle("TM Scout", isOn: $hermesRemoteAllowTaskmarketRead).toggleStyle(.checkbox).font(.caption)
-                                Toggle("TM Propose", isOn: $hermesRemoteAllowTaskmarketPropose).toggleStyle(.checkbox).font(.caption)
+                            }
+                            let remoteDomains = hermesRemoteDomains.filter(\.remoteSafe)
+                            if !remoteDomains.isEmpty {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Domain MCP Grants (Read / Propose only — never autonomous spend)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(remoteDomains) { domain in
+                                        let readBinding = Binding<Bool>(
+                                            get: { hermesRemoteDomainGrants[domain.domainId]?.read ?? false },
+                                            set: { enabled in
+                                                var g = hermesRemoteDomainGrants[domain.domainId] ?? RemoteMCPDomainGrantDTO()
+                                                g.read = enabled
+                                                if !enabled { g.propose = false }
+                                                hermesRemoteDomainGrants[domain.domainId] = g
+                                            }
+                                        )
+                                        let proposeBinding = Binding<Bool>(
+                                            get: { hermesRemoteDomainGrants[domain.domainId]?.propose ?? false },
+                                            set: { enabled in
+                                                var g = hermesRemoteDomainGrants[domain.domainId] ?? RemoteMCPDomainGrantDTO()
+                                                g.propose = enabled
+                                                if enabled { g.read = true }
+                                                hermesRemoteDomainGrants[domain.domainId] = g
+                                            }
+                                        )
+                                        HStack(spacing: 10) {
+                                            Text(verbatim: domain.displayName).font(.caption).frame(width: 112, alignment: .leading)
+                                            if domain.readToolCount > 0 {
+                                                Toggle("Read (\(domain.readToolCount))", isOn: readBinding).toggleStyle(.checkbox).font(.caption)
+                                            }
+                                            if domain.allowsRemotePropose {
+                                                Toggle("Propose (\(domain.proposeToolCount))", isOn: proposeBinding).toggleStyle(.checkbox).font(.caption)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                             }
                             if let created = hermesRemoteLeaseCreated {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -200,15 +238,18 @@ extension AgentsView {
         let openAIBase = door.address, mcpURL = door.contextMCPURL
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
         let dataDir = Launch.layout.support.path
-        let profileRaw = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced
-        let (fetched, remote) = await Task.detached(priority: .utility) {
+        let profileRaw = settings.effectiveSecurityProfile.rawValue
+        let offline = settings.offlineSessionEnforced
+        let (fetched, remote, catalog) = await Task.detached(priority: .utility) {
             (
                 try? CloakFFI.hermesStatus(home: homePath, openAIBaseURL: openAIBase, contextMCPURL: mcpURL),
-                try? CloakFFI.hermesRemoteMCPStatus(dataDir: dataDir, securityProfile: profileRaw, offlineSessionEnforced: offline)
+                try? CloakFFI.hermesRemoteMCPStatus(dataDir: dataDir, securityProfile: profileRaw, offlineSessionEnforced: offline),
+                try? CloakFFI.appPlatformDomainCatalog()
             )
         }.value
         hermesStatus = fetched
         hermesRemoteMCP = remote
+        if let catalog { hermesRemoteDomains = catalog.domains }
         if let fetched {
             if !fetched.profiles.contains(where: { $0.name == hermesSelectedProfile }) {
                 hermesSelectedProfile = fetched.activeProfile
@@ -345,13 +386,14 @@ extension AgentsView {
         let dataDir = Launch.layout.support.path, port = door.port, ttl = hermesRemoteTTLMinutes
         let label = hermesRemoteLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cloud Agent" : hermesRemoteLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let ctx = hermesRemoteAllowContext, mem = hermesRemoteAllowMemory, drafts = hermesRemoteAllowDrafts
-        let tmRead = hermesRemoteAllowTaskmarketRead, tmProp = hermesRemoteAllowTaskmarketPropose
-        let prof = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced
+        let grants = hermesRemoteDomainGrants.filter { $0.value.read || $0.value.propose }
+        let prof = settings.effectiveSecurityProfile.rawValue
+        let offline = settings.offlineSessionEnforced
         Task { @MainActor in
             defer { hermesRemoteBusy = false }
             do {
                 hermesRemoteLeaseCreated = try await Task.detached(priority: .userInitiated) {
-                    try CloakFFI.createRemoteMCPLease(dataDir: dataDir, doorPort: port, label: label, ttlMinutes: ttl, allowContextRead: ctx, allowMemory: mem, allowWriteDraft: drafts, allowTaskmarketRead: tmRead, allowTaskmarketPropose: tmProp, securityProfile: prof, offlineSessionEnforced: offline)
+                    try CloakFFI.createRemoteMCPLease(dataDir: dataDir, doorPort: port, label: label, ttlMinutes: ttl, allowContextRead: ctx, allowMemory: mem, allowWriteDraft: drafts, domainGrants: grants, securityProfile: prof, offlineSessionEnforced: offline)
                 }.value
                 await refreshHermesState()
             } catch { hermesError = error.localizedDescription }

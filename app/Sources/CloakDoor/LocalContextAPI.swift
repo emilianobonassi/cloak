@@ -19,6 +19,7 @@ public struct LocalContextSnapshot: Sendable {
     public let pearlDataDir: String?
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
+    public let onDomainProposal: (@MainActor @Sendable (String) -> Void)?
 
     public init(
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
@@ -30,7 +31,8 @@ public struct LocalContextSnapshot: Sendable {
         offlineSessionEnforced: Bool = false,
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
-        onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil
+        onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
+        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil
     ) {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
@@ -45,7 +47,9 @@ public struct LocalContextSnapshot: Sendable {
             ?? "localOnly"
         self.pearlHasAPIKey = pearlHasAPIKey
         self.pearlDataDir = pearlDataDir
-        self.taskmarketTorSocketProvider = taskmarketTorSocketProvider; self.onTaskmarketProposal = onTaskmarketProposal
+        self.taskmarketTorSocketProvider = taskmarketTorSocketProvider
+        self.onTaskmarketProposal = onTaskmarketProposal
+        self.onDomainProposal = onDomainProposal
     }
 
     public static let empty = LocalContextSnapshot()
@@ -548,7 +552,7 @@ enum LocalContextAPI {
         app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot
     ) async -> Result<[String: Any], APIError> {
         let scope: AgentPermissionScope = (name == "cloak_pearl_propose_run") ? .writeDrafts : .readProjects
-        return await dispatchRawFFITool(
+        let result = await dispatchRawFFITool(
             name: name, encodeErr: "Could not encode Pearl MCP arguments.", defaultPurpose: "Pearl MCP tool \(name)",
             endpoint: endpoint, scope: scope, purpose: purpose, app: app, pc: pc,
             buildPayload: {
@@ -571,6 +575,10 @@ enum LocalContextAPI {
                 }
             }
         )
+        if case .success = result, name == "cloak_pearl_propose_run" {
+            snapshot.onDomainProposal?(name)
+        }
+        return result
     }
 
     private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
@@ -602,7 +610,7 @@ enum LocalContextAPI {
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
-        return await dispatchRawFFITool(
+        let result = await dispatchRawFFITool(
             name: name, encodeErr: "Could not encode MCP arguments for \(name).", defaultPurpose: "Cloak MCP tool \(name)",
             endpoint: endpoint, scope: scope, purpose: purpose, app: app, pc: pc,
             buildPayload: {
@@ -638,6 +646,11 @@ enum LocalContextAPI {
             invoke: { await invokeDetachedRawFFI(op, fallbackCode: "mcp_error", rawParamsJSON: $0) },
             statusForCode: { domainForbiddenCodes.contains($0) ? 403 : 400 }
         )
+        if case .success = result,
+           name.contains("_propose_") || name == "cloak_pack_rehearse_handoff" || name == "cloak_imd_draft_request" {
+            snapshot.onDomainProposal?(name)
+        }
+        return result
     }
 
     private static func allMcpToolDefinitions(includeLocalOnly: Bool = true) -> [[String: Any]] {

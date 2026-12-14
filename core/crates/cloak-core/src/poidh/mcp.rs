@@ -31,52 +31,23 @@ pub struct PoidhMcpContext<'a> {
 }
 
 pub fn poidh_mcp_tool_definitions() -> Vec<Value> {
+    use crate::app_platform::mcp_tool_def as td;
     vec![
-        json!({
-            "name": "cloak_poidh_status",
-            "description": "Return POIDH v3 contract registry (Ethereum, Base, Arbitrum) and live Cloak egress readiness (read-only; no signing or submission).",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "cloak_poidh_verify_bounty",
-            "description": "Verify a canonical POIDH v3 bounty URL (https://poidh.xyz/(mainnet|base|arbitrum)/bounty/<id>) against on-chain v3 contract state via eth_call.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Canonical POIDH v3 bounty URL." },
-                    "expectedIssuer": { "type": "string", "description": "Optional indexed issuer 0x address." },
-                    "expectedAmountWei": { "type": "string", "description": "Optional indexed wei reward string." },
-                    "expectedStage": { "type": "string", "description": "Optional indexed stage (open, voting, accepted, canceled, completed)." }
-                },
-                "required": ["url"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_poidh_pending_withdrawals",
-            "description": "Read pull-payment pendingWithdrawals(address) on a POIDH v3 contract (strictly read-only; never signs or withdraws).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "network": { "type": "string", "enum": ["ethereum", "base", "arbitrum"] },
-                    "address": { "type": "string", "description": "0x EVM address to inspect." }
-                },
-                "required": ["network", "address"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_poidh_preflight_proof",
-            "description": "Run local EXIF/metadata scrubbing and secret/PII disclosure preflight on a local proof file or validate a proof URI (https:// or ipfs://). Never uploads.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "proofUrl": { "type": "string", "description": "Optional proof URI to validate (https:// or ipfs://)." },
-                    "filePath": { "type": "string", "description": "Optional local proof file path (local callers only; blocked remotely)." }
-                },
-                "additionalProperties": false
-            }
-        }),
+        td("cloak_poidh_status", "Return POIDH v3 contract registry (Ethereum, Base, Arbitrum) and live Cloak egress readiness (read-only; no signing or submission).", json!({}), &[], true),
+        td("cloak_poidh_verify_bounty", "Verify a canonical POIDH v3 bounty URL (https://poidh.xyz/(mainnet|base|arbitrum)/bounty/<id>) against on-chain v3 contract state via eth_call.", json!({
+            "url": { "type": "string", "description": "Canonical POIDH v3 bounty URL." },
+            "expectedIssuer": { "type": "string", "description": "Optional indexed issuer 0x address." },
+            "expectedAmountWei": { "type": "string", "description": "Optional indexed wei reward string." },
+            "expectedStage": { "type": "string", "description": "Optional indexed stage (open, voting, accepted, canceled, completed)." }
+        }), &["url"], true),
+        td("cloak_poidh_pending_withdrawals", "Read pull-payment pendingWithdrawals(address) on a POIDH v3 contract (strictly read-only; never signs or withdraws).", json!({
+            "network": { "type": "string", "enum": ["ethereum", "base", "arbitrum"] },
+            "address": { "type": "string", "description": "0x EVM address to inspect." }
+        }), &["network", "address"], true),
+        td("cloak_poidh_preflight_proof", "Run local EXIF/metadata scrubbing and secret/PII disclosure preflight on a local proof file or validate a proof URI (https:// or ipfs://). Never uploads.", json!({
+            "proofUrl": { "type": "string", "description": "Optional proof URI to validate (https:// or ipfs://)." },
+            "filePath": { "type": "string", "description": "Optional local proof file path (local callers only; blocked remotely)." }
+        }), &[], true),
     ]
 }
 
