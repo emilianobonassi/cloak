@@ -82,13 +82,13 @@ fn six_dimension_policy_snapshot_monotonic_epoch_and_integrity() {
 
     // Mutating each of the 6 orthogonal dimensions strictly increments persisted policy_epoch.
     let mut dims = d0;
-    let mutations: Vec<Box<dyn FnOnce(&mut PolicyDimensions)>> = vec![
-        Box::new(|d| d.security_profile = SecurityProfile::AnonCloud),             // D1
-        Box::new(|d| d.offline_session_enforced = true),                            // D2
-        Box::new(|d| d.tor_running = true),                                         // D3
-        Box::new(|d| d.allow_p2p_seeding = true),                                   // D4
-        Box::new(|d| d.serving_enabled = true),                                     // D5
-        Box::new(|d| d.spend_daily_remaining_micro_usd = Some(5_000_000)),          // D6
+    let mutations: [fn(&mut PolicyDimensions); 6] = [
+        |d| d.security_profile = SecurityProfile::AnonCloud,             // D1
+        |d| d.offline_session_enforced = true,                           // D2
+        |d| d.tor_running = true,                                        // D3
+        |d| d.allow_p2p_seeding = true,                                  // D4
+        |d| d.serving_enabled = true,                                    // D5
+        |d| d.spend_daily_remaining_micro_usd = Some(5_000_000),         // D6
     ];
     let mut expected_epoch = 1u64;
     let mut prev_hash = s1.posture_hash.clone();
