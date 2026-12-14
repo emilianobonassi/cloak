@@ -28,8 +28,9 @@ use zeroize::Zeroizing;
 use crate::credentials::keccak256;
 use crate::jcs::canonical_jcs_bytes;
 use crate::poidh::rpc::{
-    ZERO_ADDRESS, decode_hex_result, extract_result_hex, send_rpc_batch, verify_rpc_chain_id,
-    word_to_u64,
+    ZERO_ADDRESS, decode_bool_word, decode_claim_tuple, decode_hex_result,
+    decode_participants_count_abi, decode_voting_tracker, extract_result_hex, send_rpc_batch,
+    verify_rpc_chain_id, word_to_u64,
 };
 use crate::poidh::{
     PoidhCanonicalId, PoidhError, PoidhNetwork, PoidhRpcPolicy, decode_bounty_tuple,
@@ -47,9 +48,11 @@ use crate::vault::{VaultEntry, WalletKind, is_valid_evm_address};
 const POIDH_DIR: &str = "poidh";
 const WALLET_SEAL_FILE: &str = "wallet.seal";
 const OPS_JOURNAL_FILE: &str = "ops.json";
+const DRAFTS_FILE: &str = "drafts.json";
 const WALLET_SEAL_AAD: &[u8] = b"regents-cloak-poidh-wallet-v1";
 const PREPARED_TTL_MINUTES: i64 = 15;
 const MAX_JOURNAL_ENTRIES: usize = 200;
+const MAX_DRAFTS: usize = 50;
 const MAX_CLAIM_NAME_CHARS: usize = 200;
 const MAX_CLAIM_DESC_CHARS: usize = 4_000;
 const MIN_GAS_LIMIT: u64 = 21_000;
@@ -61,6 +64,16 @@ static POIDH_STATE_LOCKS: storage::PathKeyedCache<Mutex<()>> = storage::PathKeye
 pub const SIG_CREATE_CLAIM: &str = "createClaim(uint256,string,string,string)";
 pub const SIG_JOIN_OPEN_BOUNTY: &str = "joinOpenBounty(uint256)";
 pub const SIG_WITHDRAW: &str = "withdraw()";
+pub const SIG_CREATE_SOLO_BOUNTY: &str = "createSoloBounty(string,string)";
+pub const SIG_CREATE_OPEN_BOUNTY: &str = "createOpenBounty(string,string)";
+pub const SIG_WITHDRAW_FROM_OPEN_BOUNTY: &str = "withdrawFromOpenBounty(uint256)";
+pub const SIG_CANCEL_SOLO_BOUNTY: &str = "cancelSoloBounty(uint256)";
+pub const SIG_CANCEL_OPEN_BOUNTY: &str = "cancelOpenBounty(uint256)";
+pub const SIG_CLAIM_REFUND_CANCELLED: &str = "claimRefundFromCancelledOpenBounty(uint256)";
+pub const SIG_ACCEPT_CLAIM: &str = "acceptClaim(uint256,uint256)";
+pub const SIG_SUBMIT_CLAIM_FOR_VOTE: &str = "submitClaimForVote(uint256,uint256)";
+pub const SIG_VOTE_CLAIM: &str = "voteClaim(uint256,bool)";
+pub const SIG_RESOLVE_VOTE: &str = "resolveVote(uint256)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +103,20 @@ pub struct PoidhChainBalance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoidhLocalDraft {
+    pub draft_id: String,
+    pub network: PoidhNetwork,
+    pub is_open: bool,
+    pub name: String,
+    pub description: String,
+    pub amount_wei: String,
+    pub amount_eth: String,
+    pub created_at_utc: String,
+    pub updated_at_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PoidhTxAction {
     CreateClaim {
@@ -108,6 +135,58 @@ pub enum PoidhTxAction {
     },
     Withdraw {
         network: PoidhNetwork,
+    },
+    CreateSoloBounty {
+        network: PoidhNetwork,
+        name: String,
+        description: String,
+        #[serde(rename = "amountWei")]
+        amount_wei: String,
+    },
+    CreateOpenBounty {
+        network: PoidhNetwork,
+        name: String,
+        description: String,
+        #[serde(rename = "amountWei")]
+        amount_wei: String,
+    },
+    WithdrawFromOpenBounty {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+    },
+    CancelSoloBounty {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+    },
+    CancelOpenBounty {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+    },
+    ClaimRefundFromCancelledOpenBounty {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+    },
+    AcceptClaim {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+        #[serde(rename = "claimId")]
+        claim_id: u64,
+    },
+    SubmitClaimForVote {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+        #[serde(rename = "claimId")]
+        claim_id: u64,
+    },
+    VoteClaim {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
+        #[serde(rename = "voteYes")]
+        vote_yes: bool,
+    },
+    ResolveVote {
+        #[serde(rename = "bountyUrl")]
+        bounty_url: String,
     },
 }
 
@@ -218,6 +297,106 @@ fn wallet_seal_path(data_dir: &Path) -> PathBuf {
 
 fn ops_journal_path(data_dir: &Path) -> PathBuf {
     poidh_dir(data_dir).join(OPS_JOURNAL_FILE)
+}
+
+fn drafts_path(data_dir: &Path) -> PathBuf {
+    poidh_dir(data_dir).join(DRAFTS_FILE)
+}
+
+fn load_drafts(data_dir: &Path) -> Result<Vec<PoidhLocalDraft>, PoidhError> {
+    let path = drafts_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read(&path)
+        .map_err(|e| PoidhError::Journal(format!("Could not read POIDH local drafts: {e}")))?;
+    serde_json::from_slice(&raw).map_err(|e| {
+        let q = storage::quarantine_corrupt_file(&path, &raw, "poidh-drafts")
+            .map(|p| format!(" (quarantined to {})", p.display()))
+            .unwrap_or_default();
+        PoidhError::Journal(format!("POIDH drafts corrupted ({e}){q}; failing closed."))
+    })
+}
+
+pub fn list_poidh_drafts(data_dir: &Path) -> Result<Vec<PoidhLocalDraft>, PoidhError> {
+    let mut drafts = with_poidh_lock(data_dir, || load_drafts(data_dir))?;
+    drafts.reverse();
+    Ok(drafts)
+}
+
+/// Saves or updates a private local POIDH bounty draft (`0600` on disk, zero network traffic).
+pub fn save_poidh_draft(
+    data_dir: &Path,
+    draft_id: Option<&str>,
+    network: PoidhNetwork,
+    is_open: bool,
+    name: &str,
+    description: &str,
+    amount_wei: &str,
+) -> Result<PoidhLocalDraft, PoidhError> {
+    let (clean_name, clean_desc) = validate_title_and_desc(name, description, "Bounty")?;
+    let wei = parse_decimal_u128(amount_wei, "Bounty reward")?;
+    if wei == 0 {
+        return Err(PoidhError::TxRejected(
+            "Bounty reward must be positive.".into(),
+        ));
+    }
+    let wei_str = wei.to_string();
+    let now = Utc::now().to_rfc3339();
+    with_poidh_lock(data_dir, || {
+        let mut drafts = load_drafts(data_dir)?;
+        let saved = if let Some(id) = draft_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(existing) = drafts.iter_mut().find(|d| d.draft_id == id)
+        {
+            existing.network = network;
+            existing.is_open = is_open;
+            existing.name = clean_name.to_string();
+            existing.description = clean_desc.to_string();
+            existing.amount_eth = format_wei_exact(&wei_str);
+            existing.amount_wei = wei_str;
+            existing.updated_at_utc = now;
+            existing.clone()
+        } else {
+            let item = PoidhLocalDraft {
+                draft_id: Uuid::new_v4().to_string(),
+                network,
+                is_open,
+                name: clean_name.to_string(),
+                description: clean_desc.to_string(),
+                amount_eth: format_wei_exact(&wei_str),
+                amount_wei: wei_str,
+                created_at_utc: now.clone(),
+                updated_at_utc: now,
+            };
+            drafts.push(item.clone());
+            if drafts.len() > MAX_DRAFTS {
+                drafts = drafts.split_off(drafts.len() - MAX_DRAFTS);
+            }
+            item
+        };
+        let bytes = serde_json::to_vec_pretty(&drafts)
+            .map_err(|e| PoidhError::Journal(format!("Could not serialize POIDH drafts: {e}")))?;
+        write_owner_only_atomically(&drafts_path(data_dir), &bytes)
+            .map_err(|e| PoidhError::Journal(format!("Could not persist POIDH drafts: {e}")))?;
+        Ok(saved)
+    })
+}
+
+pub fn delete_poidh_draft(data_dir: &Path, draft_id: &str) -> Result<bool, PoidhError> {
+    with_poidh_lock(data_dir, || {
+        let mut drafts = load_drafts(data_dir)?;
+        let before = drafts.len();
+        drafts.retain(|d| d.draft_id != draft_id);
+        let removed = drafts.len() != before;
+        if removed {
+            let bytes = serde_json::to_vec_pretty(&drafts).map_err(|e| {
+                PoidhError::Journal(format!("Could not serialize POIDH drafts: {e}"))
+            })?;
+            write_owner_only_atomically(&drafts_path(data_dir), &bytes)
+                .map_err(|e| PoidhError::Journal(format!("Could not persist POIDH drafts: {e}")))?;
+        }
+        Ok(removed)
+    })
 }
 
 fn unseal_wallet_key_hex(data_dir: &Path) -> Result<Option<Zeroizing<String>>, PoidhError> {
@@ -387,6 +566,27 @@ pub fn is_allowed_m3_selector(selector: [u8; 4]) -> bool {
         || selector == function_selector(SIG_WITHDRAW)
 }
 
+pub fn is_allowed_v3_selector(selector: [u8; 4]) -> bool {
+    const ALLOWED_SIGS: &[&str] = &[
+        SIG_CREATE_CLAIM,
+        SIG_JOIN_OPEN_BOUNTY,
+        SIG_WITHDRAW,
+        SIG_CREATE_SOLO_BOUNTY,
+        SIG_CREATE_OPEN_BOUNTY,
+        SIG_WITHDRAW_FROM_OPEN_BOUNTY,
+        SIG_CANCEL_SOLO_BOUNTY,
+        SIG_CANCEL_OPEN_BOUNTY,
+        SIG_CLAIM_REFUND_CANCELLED,
+        SIG_ACCEPT_CLAIM,
+        SIG_SUBMIT_CLAIM_FOR_VOTE,
+        SIG_VOTE_CLAIM,
+        SIG_RESOLVE_VOTE,
+    ];
+    ALLOWED_SIGS
+        .iter()
+        .any(|sig| selector == function_selector(sig))
+}
+
 fn pad_u64_word(v: u64) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[24..32].copy_from_slice(&v.to_be_bytes());
@@ -439,6 +639,50 @@ pub fn encode_withdraw_calldata() -> Vec<u8> {
     function_selector(SIG_WITHDRAW).to_vec()
 }
 
+pub fn encode_create_bounty_calldata(is_open: bool, name: &str, description: &str) -> Vec<u8> {
+    let sig = if is_open {
+        SIG_CREATE_OPEN_BOUNTY
+    } else {
+        SIG_CREATE_SOLO_BOUNTY
+    };
+    let (name_tail, desc_tail) = (
+        encode_abi_string_tail(name),
+        encode_abi_string_tail(description),
+    );
+    let name_off = 2u64 * 32;
+    let desc_off = name_off + name_tail.len() as u64;
+    let mut out = Vec::with_capacity(4 + 64 + name_tail.len() + desc_tail.len());
+    out.extend_from_slice(&function_selector(sig));
+    out.extend_from_slice(&pad_u64_word(name_off));
+    out.extend_from_slice(&pad_u64_word(desc_off));
+    out.extend_from_slice(&name_tail);
+    out.extend_from_slice(&desc_tail);
+    out
+}
+
+pub fn encode_single_uint256_calldata(signature: &str, value: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&function_selector(signature));
+    out.extend_from_slice(&pad_u64_word(value));
+    out
+}
+
+pub fn encode_two_uint256_calldata(signature: &str, a: u64, b: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&function_selector(signature));
+    out.extend_from_slice(&pad_u64_word(a));
+    out.extend_from_slice(&pad_u64_word(b));
+    out
+}
+
+pub fn encode_vote_claim_calldata(bounty_id: u64, vote_yes: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&function_selector(SIG_VOTE_CLAIM));
+    out.extend_from_slice(&pad_u64_word(bounty_id));
+    out.extend_from_slice(&pad_u64_word(u64::from(vote_yes)));
+    out
+}
+
 fn parse_rpc_quantity_u128(raw: &str, label: &str) -> Result<u128, PoidhError> {
     let hex_part = raw
         .trim()
@@ -481,32 +725,6 @@ fn parse_is_eoa_code(raw: &str) -> Result<bool, PoidhError> {
     Ok(stripped.is_empty())
 }
 
-fn decode_participants_count(bytes: &[u8]) -> Result<usize, PoidhError> {
-    if bytes.len() < 64 {
-        return Err(PoidhError::RpcDecode(
-            "getParticipants response truncated.".into(),
-        ));
-    }
-    let offset = usize::try_from(word_to_u64(&bytes[0..32])?)
-        .map_err(|_| PoidhError::RpcDecode("getParticipants offset overflow.".into()))?;
-    let len_end = offset
-        .checked_add(32)
-        .filter(|&e| e <= bytes.len())
-        .ok_or_else(|| PoidhError::RpcDecode("getParticipants offset out of bounds.".into()))?;
-    let count = usize::try_from(word_to_u64(&bytes[offset..len_end])?)
-        .map_err(|_| PoidhError::RpcDecode("getParticipants length overflow.".into()))?;
-    let needed = count
-        .checked_mul(32)
-        .and_then(|n| len_end.checked_add(n))
-        .ok_or_else(|| PoidhError::RpcDecode("getParticipants array overflow.".into()))?;
-    if needed > bytes.len() {
-        return Err(PoidhError::RpcDecode(
-            "getParticipants array truncated.".into(),
-        ));
-    }
-    Ok(count)
-}
-
 fn decode_poidh_revert_message(err_obj: &Value) -> String {
     const KNOWN: &[(&str, &str)] = &[
         (
@@ -514,8 +732,16 @@ fn decode_poidh_revert_message(err_obj: &Value) -> String {
             "The bounty issuer cannot submit a claim on their own bounty.",
         ),
         (
+            "IssuerCannotWithdraw()",
+            "The bounty issuer cannot withdraw from an open bounty directly.",
+        ),
+        (
             "WrongCaller()",
             "This wallet is not permitted to perform this action on this bounty.",
+        ),
+        (
+            "MinimumBountyNotMet()",
+            "Bounty reward is below the contract minimum.",
         ),
         (
             "MinimumContributionNotMet()",
@@ -527,12 +753,38 @@ fn decode_poidh_revert_message(err_obj: &Value) -> String {
         ),
         (
             "NotOpenBounty()",
-            "Only open multiplayer bounties accept additional contributors.",
+            "Only open multiplayer bounties support this action.",
+        ),
+        (
+            "NotSoloBounty()",
+            "Open bounties with external contributors must use contributor voting.",
+        ),
+        (
+            "NotCancelledOpenBounty()",
+            "Refund claims are only available after an open bounty is canceled.",
+        ),
+        (
+            "NotActiveParticipant()",
+            "Your POIDH wallet is not an active contributor on this bounty.",
+        ),
+        (
+            "AlreadyVoted()",
+            "Your POIDH wallet already voted in this round.",
         ),
         (
             "VotingOngoing()",
             "A claim vote is currently in progress on this bounty.",
         ),
+        (
+            "VotingEnded()",
+            "The voting deadline for this round has already passed.",
+        ),
+        (
+            "NoVotingPeriodSet()",
+            "No active vote round exists on this bounty.",
+        ),
+        ("ClaimNotFound()", "Claim ID was not found on this bounty."),
+        ("ClaimAlreadyAccepted()", "This claim was already accepted."),
         (
             "MaxParticipantsReached()",
             "This open bounty has reached its maximum contributor limit.",
@@ -711,6 +963,48 @@ pub async fn query_poidh_wallet_balance(
     })
 }
 
+fn validate_title_and_desc<'a>(
+    name: &'a str,
+    description: &'a str,
+    noun: &str,
+) -> Result<(&'a str, &'a str), PoidhError> {
+    let (clean_name, clean_desc) = (name.trim(), description.trim());
+    if clean_name.is_empty()
+        || clean_name.chars().count() > MAX_CLAIM_NAME_CHARS
+        || clean_name.chars().any(char::is_control)
+    {
+        return Err(PoidhError::TxRejected(format!(
+            "{noun} title must be 1–200 printable characters."
+        )));
+    }
+    if clean_desc.is_empty() || clean_desc.chars().count() > MAX_CLAIM_DESC_CHARS {
+        return Err(PoidhError::TxRejected(format!(
+            "{noun} description must be 1–4,000 characters."
+        )));
+    }
+    Ok((clean_name, clean_desc))
+}
+
+fn ensure_public_text_clean(
+    req: &PoidhPrepareTxRequest<'_>,
+    combined: &str,
+    label: &str,
+) -> Result<(), PoidhError> {
+    let probe: String = combined.chars().take(8_000).collect();
+    let corpus = collect_private_corpus_from_data_dir(req.data_dir, &probe, req.private_corpus);
+    let leak = scan_for_disclosure(combined.as_bytes(), req.private_terms, &corpus);
+    if leak.secret_count > 0
+        || leak.pii_count > 0
+        || !leak.private_term_hits.is_empty()
+        || !leak.corpus_overlap_hits.is_empty()
+    {
+        return Err(PoidhError::Blocked(format!(
+            "{label} matched private terms, PII, or secrets. Remove sensitive text before preparing."
+        )));
+    }
+    Ok(())
+}
+
 fn validate_and_encode_action(
     req: &PoidhPrepareTxRequest<'_>,
 ) -> Result<PreparedAction, PoidhError> {
@@ -722,36 +1016,10 @@ fn validate_and_encode_action(
             proof_url,
         } => {
             let id = PoidhCanonicalId::parse_link(bounty_url)?;
-            let (clean_name, clean_desc) = (name.trim(), description.trim());
-            if clean_name.is_empty()
-                || clean_name.chars().count() > MAX_CLAIM_NAME_CHARS
-                || clean_name.chars().any(char::is_control)
-            {
-                return Err(PoidhError::TxRejected(
-                    "Claim title must be 1–200 printable characters.".into(),
-                ));
-            }
-            if clean_desc.is_empty() || clean_desc.chars().count() > MAX_CLAIM_DESC_CHARS {
-                return Err(PoidhError::TxRejected(
-                    "Claim description must be 1–4,000 characters.".into(),
-                ));
-            }
+            let (clean_name, clean_desc) = validate_title_and_desc(name, description, "Claim")?;
             let url_report = validate_proof_url(proof_url)?;
             let combined = format!("{clean_name}\n{clean_desc}\n{}", url_report.normalized_url);
-            let probe: String = combined.chars().take(8_000).collect();
-            let corpus =
-                collect_private_corpus_from_data_dir(req.data_dir, &probe, req.private_corpus);
-            let leak = scan_for_disclosure(combined.as_bytes(), req.private_terms, &corpus);
-            if leak.secret_count > 0
-                || leak.pii_count > 0
-                || !leak.private_term_hits.is_empty()
-                || !leak.corpus_overlap_hits.is_empty()
-            {
-                return Err(PoidhError::Blocked(
-                    "Claim text or proof link matched private terms, PII, or secrets. Remove sensitive text first."
-                        .into(),
-                ));
-            }
+            ensure_public_text_clean(req, &combined, "Claim text or proof link")?;
             let calldata = encode_create_claim_calldata(
                 id.contract_id,
                 clean_name,
@@ -823,9 +1091,272 @@ fn validate_and_encode_action(
                 "Pulls pending POIDH v3 ETH back to your POIDH Work Wallet.".into(),
             ],
         },
+        PoidhTxAction::CreateSoloBounty {
+            network,
+            name,
+            description,
+            amount_wei,
+        }
+        | PoidhTxAction::CreateOpenBounty {
+            network,
+            name,
+            description,
+            amount_wei,
+        } => {
+            let is_open = matches!(req.action, PoidhTxAction::CreateOpenBounty { .. });
+            let (clean_name, clean_desc) = validate_title_and_desc(name, description, "Bounty")?;
+            let wei = parse_decimal_u128(amount_wei, "Bounty reward")?;
+            if wei == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Bounty reward must be positive.".into(),
+                ));
+            }
+            ensure_public_text_clean(
+                req,
+                &format!("{clean_name}\n{clean_desc}"),
+                "Bounty title or description",
+            )?;
+            PreparedAction {
+                network: *network,
+                canonical_id: None,
+                action_kind: if is_open {
+                    "createOpenBounty"
+                } else {
+                    "createSoloBounty"
+                },
+                action_label: if is_open {
+                    "Create open bounty"
+                } else {
+                    "Create solo bounty"
+                },
+                calldata: encode_create_bounty_calldata(is_open, clean_name, clean_desc),
+                value_wei: wei,
+                summary_lines: vec![
+                    format!(
+                        "Network: {} · {}",
+                        network.display_name(),
+                        if is_open { "Open multiplayer" } else { "Solo" }
+                    ),
+                    format!("Title: {clean_name}"),
+                    format!("Initial reward: {}", format_wei_exact(&wei.to_string())),
+                    "Publishes a public on-chain bounty on POIDH v3 and locks ETH in the contract."
+                        .into(),
+                ],
+            }
+        }
+        PoidhTxAction::WithdrawFromOpenBounty { bounty_url } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "withdrawFromOpenBounty",
+                action_label: "Leave open bounty pool",
+                calldata: encode_single_uint256_calldata(
+                    SIG_WITHDRAW_FROM_OPEN_BOUNTY,
+                    id.contract_id,
+                ),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    "Credits your open-bounty contribution to pendingWithdrawals (call Withdraw next)."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::CancelSoloBounty { bounty_url } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "cancelSoloBounty",
+                action_label: "Cancel solo bounty",
+                calldata: encode_single_uint256_calldata(SIG_CANCEL_SOLO_BOUNTY, id.contract_id),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    "Cancels your solo bounty and credits the refund to pendingWithdrawals.".into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::CancelOpenBounty { bounty_url } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "cancelOpenBounty",
+                action_label: "Cancel open bounty",
+                calldata: encode_single_uint256_calldata(SIG_CANCEL_OPEN_BOUNTY, id.contract_id),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    "Cancels your open bounty; contributors claim refunds separately via pendingWithdrawals."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::ClaimRefundFromCancelledOpenBounty { bounty_url } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "claimRefundFromCancelledOpenBounty",
+                action_label: "Claim canceled pool refund",
+                calldata: encode_single_uint256_calldata(
+                    SIG_CLAIM_REFUND_CANCELLED,
+                    id.contract_id,
+                ),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    "Credits your canceled open-bounty refund to pendingWithdrawals (call Withdraw next)."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::AcceptClaim {
+            bounty_url,
+            claim_id,
+        } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            if *claim_id == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Claim ID must be greater than zero.".into(),
+                ));
+            }
+            PreparedAction {
+                network: id.network,
+                action_kind: "acceptClaim",
+                action_label: "Accept proof claim",
+                calldata: encode_two_uint256_calldata(SIG_ACCEPT_CLAIM, id.contract_id, *claim_id),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{}) · Claim #{}",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id,
+                        claim_id
+                    ),
+                    "Finalizes bounty, credits claimant pendingWithdrawals (2.5% fee), and transfers claim NFT."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::SubmitClaimForVote {
+            bounty_url,
+            claim_id,
+        } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            if *claim_id == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Claim ID must be greater than zero.".into(),
+                ));
+            }
+            PreparedAction {
+                network: id.network,
+                action_kind: "submitClaimForVote",
+                action_label: "Start contributor vote",
+                calldata: encode_two_uint256_calldata(
+                    SIG_SUBMIT_CLAIM_FOR_VOTE,
+                    id.contract_id,
+                    *claim_id,
+                ),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{}) · Claim #{}",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id,
+                        claim_id
+                    ),
+                    "Starts a 48-hour contribution-weighted vote and snapshots contributor weights."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::VoteClaim {
+            bounty_url,
+            vote_yes,
+        } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "voteClaim",
+                action_label: if *vote_yes {
+                    "Vote Yes on claim"
+                } else {
+                    "Vote No on claim"
+                },
+                calldata: encode_vote_claim_calldata(id.contract_id, *vote_yes),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    format!(
+                        "Vote: {}",
+                        if *vote_yes {
+                            "Approve claim (Yes)"
+                        } else {
+                            "Reject claim (No)"
+                        }
+                    ),
+                    "Casts your contribution-weighted vote for the active round on POIDH v3."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
+        PoidhTxAction::ResolveVote { bounty_url } => {
+            let id = PoidhCanonicalId::parse_link(bounty_url)?;
+            PreparedAction {
+                network: id.network,
+                action_kind: "resolveVote",
+                action_label: "Resolve contributor vote",
+                calldata: encode_single_uint256_calldata(SIG_RESOLVE_VOTE, id.contract_id),
+                value_wei: 0,
+                summary_lines: vec![
+                    format!(
+                        "Bounty: {} #{} (v3 #{})",
+                        id.network.display_name(),
+                        id.number,
+                        id.contract_id
+                    ),
+                    "Finalizes the expired vote round on chain (passes if Yes > 50% of cast weight)."
+                        .into(),
+                ],
+                canonical_id: Some(id),
+            }
+        }
     };
     if prepared.calldata.len() < 4
-        || !is_allowed_m3_selector([
+        || !is_allowed_v3_selector([
             prepared.calldata[0],
             prepared.calldata[1],
             prepared.calldata[2],
@@ -843,25 +1374,45 @@ fn verify_live_preconditions(
     action: &PoidhTxAction,
     prepared: &mut PreparedAction,
     payer: &str,
+    block_timestamp: Option<u64>,
     by_id: &HashMap<u64, Value>,
 ) -> Result<(), PoidhError> {
-    if matches!(action, PoidhTxAction::Withdraw { .. }) {
-        let pw_wei = decode_uint256_word(&decode_hex_result(&extract_result_hex(
-            by_id,
-            7,
-            "pendingWithdrawals",
-        )?)?)?;
-        if pw_wei == "0" {
-            return Err(PoidhError::TxRejected(
-                "Nothing to withdraw on this network for your POIDH Work Wallet.".into(),
-            ));
+    match action {
+        PoidhTxAction::Withdraw { .. } => {
+            let pw_wei = decode_uint256_word(&decode_hex_result(&extract_result_hex(
+                by_id,
+                7,
+                "pendingWithdrawals",
+            )?)?)?;
+            if pw_wei == "0" {
+                return Err(PoidhError::TxRejected(
+                    "Nothing to withdraw on this network for your POIDH Work Wallet.".into(),
+                ));
+            }
+            prepared.summary_lines.insert(
+                1,
+                format!("Withdrawable amount: {}", format_wei_exact(&pw_wei)),
+            );
+            return Ok(());
         }
-        prepared.summary_lines.insert(
-            1,
-            format!("Withdrawable amount: {}", format_wei_exact(&pw_wei)),
-        );
-        return Ok(());
+        PoidhTxAction::CreateSoloBounty { .. } | PoidhTxAction::CreateOpenBounty { .. } => {
+            let min_str = decode_uint256_word(&decode_hex_result(&extract_result_hex(
+                by_id,
+                7,
+                "MIN_BOUNTY_AMOUNT",
+            )?)?)?;
+            if prepared.value_wei < parse_decimal_u128(&min_str, "MIN_BOUNTY_AMOUNT")? {
+                return Err(PoidhError::TxRejected(format!(
+                    "Bounty reward {} is below the on-chain minimum {}.",
+                    format_wei_exact(&prepared.value_wei.to_string()),
+                    format_wei_exact(&min_str),
+                )));
+            }
+            return Ok(());
+        }
+        _ => {}
     }
+
     let id = prepared.canonical_id.as_ref().ok_or_else(|| {
         PoidhError::TxRejected("Missing canonical bounty ID for bounty transaction.".into())
     })?;
@@ -877,42 +1428,241 @@ fn verify_live_preconditions(
             "Bounty ID does not exist on v3 contract.".into(),
         ));
     }
+    let voting_bytes =
+        decode_hex_result(&extract_result_hex(by_id, 8, "bountyCurrentVotingClaim")?)?;
+    let voting_claim = if voting_bytes.len() >= 32 {
+        word_to_u64(&voting_bytes[..32])?
+    } else {
+        0
+    };
+    let is_issuer = bounty.issuer.eq_ignore_ascii_case(payer);
+
+    if matches!(
+        action,
+        PoidhTxAction::ClaimRefundFromCancelledOpenBounty { .. }
+    ) {
+        if !bounty.claimer.eq_ignore_ascii_case(&bounty.issuer) {
+            return Err(PoidhError::TxRejected(
+                "This bounty is not canceled; refunds can only be claimed after cancellation."
+                    .into(),
+            ));
+        }
+        if is_issuer {
+            return Err(PoidhError::TxRejected(
+                "Issuer refunds are credited automatically on cancellation; call Withdraw instead."
+                    .into(),
+            ));
+        }
+        let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+        if decode_participants_count_abi(&part_bytes)? == 0 {
+            return Err(PoidhError::TxRejected(
+                "Only open multiplayer bounties have contributor refunds.".into(),
+            ));
+        }
+        return Ok(());
+    }
+
     if bounty.claimer != ZERO_ADDRESS {
         return Err(PoidhError::TxRejected(
             "This bounty is already closed or canceled.".into(),
         ));
     }
-    let voting_bytes =
-        decode_hex_result(&extract_result_hex(by_id, 8, "bountyCurrentVotingClaim")?)?;
-    if voting_bytes.len() >= 32 && word_to_u64(&voting_bytes[..32])? > 0 {
-        return Err(PoidhError::TxRejected(
-            "Voting is currently active on this bounty.".into(),
-        ));
-    }
-    if bounty.issuer.eq_ignore_ascii_case(payer) {
-        return Err(PoidhError::TxRejected(
-            "Your POIDH wallet is the issuer of this bounty and cannot perform this action.".into(),
-        ));
-    }
-    if matches!(action, PoidhTxAction::JoinOpenBounty { .. }) {
-        let min_str = decode_uint256_word(&decode_hex_result(&extract_result_hex(
-            by_id,
-            9,
-            "MIN_CONTRIBUTION",
-        )?)?)?;
-        if prepared.value_wei < parse_decimal_u128(&min_str, "MIN_CONTRIBUTION")? {
-            return Err(PoidhError::TxRejected(format!(
-                "Contribution {} is below the on-chain minimum {}.",
-                format_wei_exact(&prepared.value_wei.to_string()),
-                format_wei_exact(&min_str),
-            )));
+
+    match action {
+        PoidhTxAction::CreateClaim { .. } => {
+            if voting_claim > 0 {
+                return Err(PoidhError::TxRejected(
+                    "Voting is currently active on this bounty.".into(),
+                ));
+            }
+            if is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "Your POIDH wallet is the issuer of this bounty and cannot submit a claim."
+                        .into(),
+                ));
+            }
         }
-        let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
-        if decode_participants_count(&part_bytes)? == 0 {
-            return Err(PoidhError::TxRejected(
-                "Only open multiplayer bounties accept additional contributors.".into(),
-            ));
+        PoidhTxAction::JoinOpenBounty { .. } => {
+            if voting_claim > 0 {
+                return Err(PoidhError::TxRejected(
+                    "Voting is currently active on this bounty.".into(),
+                ));
+            }
+            if is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "Your POIDH wallet is the issuer and cannot join as an external contributor."
+                        .into(),
+                ));
+            }
+            let min_str = decode_uint256_word(&decode_hex_result(&extract_result_hex(
+                by_id,
+                9,
+                "MIN_CONTRIBUTION",
+            )?)?)?;
+            if prepared.value_wei < parse_decimal_u128(&min_str, "MIN_CONTRIBUTION")? {
+                return Err(PoidhError::TxRejected(format!(
+                    "Contribution {} is below the on-chain minimum {}.",
+                    format_wei_exact(&prepared.value_wei.to_string()),
+                    format_wei_exact(&min_str),
+                )));
+            }
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            if decode_participants_count_abi(&part_bytes)? == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Only open multiplayer bounties accept additional contributors.".into(),
+                ));
+            }
         }
+        PoidhTxAction::WithdrawFromOpenBounty { .. } => {
+            if voting_claim > 0 {
+                return Err(PoidhError::TxRejected(
+                    "Cannot withdraw from an open bounty while a vote is active.".into(),
+                ));
+            }
+            if is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "The bounty issuer cannot withdraw directly; cancel the bounty instead.".into(),
+                ));
+            }
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            if decode_participants_count_abi(&part_bytes)? == 0 {
+                return Err(PoidhError::TxRejected(
+                    "This is a solo bounty, not an open pool.".into(),
+                ));
+            }
+        }
+        PoidhTxAction::CancelSoloBounty { .. } => {
+            if !is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "Only the bounty issuer can cancel this bounty.".into(),
+                ));
+            }
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            if decode_participants_count_abi(&part_bytes)? != 0 {
+                return Err(PoidhError::TxRejected(
+                    "This is an open bounty; use Cancel Open Bounty instead.".into(),
+                ));
+            }
+        }
+        PoidhTxAction::CancelOpenBounty { .. } => {
+            if voting_claim > 0 {
+                return Err(PoidhError::TxRejected(
+                    "Cannot cancel while a vote is active.".into(),
+                ));
+            }
+            if !is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "Only the bounty issuer can cancel this bounty.".into(),
+                ));
+            }
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            if decode_participants_count_abi(&part_bytes)? == 0 {
+                return Err(PoidhError::TxRejected(
+                    "This is a solo bounty; use Cancel Solo Bounty instead.".into(),
+                ));
+            }
+        }
+        PoidhTxAction::AcceptClaim { claim_id, .. }
+        | PoidhTxAction::SubmitClaimForVote { claim_id, .. } => {
+            if voting_claim > 0 {
+                return Err(PoidhError::TxRejected(
+                    "Voting is already active on this bounty.".into(),
+                ));
+            }
+            if !is_issuer {
+                return Err(PoidhError::TxRejected(
+                    "Only the bounty issuer can accept claims or start contributor voting.".into(),
+                ));
+            }
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            let participants = decode_participants_count_abi(&part_bytes)?;
+            let claim_bytes = decode_hex_result(&extract_result_hex(by_id, 11, "claims")?)?;
+            let claim = decode_claim_tuple(&claim_bytes)?;
+            if claim.issuer == ZERO_ADDRESS
+                || claim.bounty_id != id.contract_id
+                || claim.id != *claim_id
+            {
+                return Err(PoidhError::TxRejected(
+                    "Claim was not found on this bounty.".into(),
+                ));
+            }
+            if claim.accepted {
+                return Err(PoidhError::TxRejected(
+                    "This claim was already accepted.".into(),
+                ));
+            }
+            if matches!(action, PoidhTxAction::AcceptClaim { .. }) {
+                if participants > 0 {
+                    let ext_bytes = decode_hex_result(&extract_result_hex(
+                        by_id,
+                        12,
+                        "everHadExternalContributor",
+                    )?)?;
+                    if decode_bool_word(&ext_bytes)? {
+                        return Err(PoidhError::TxRejected(
+                            "This open bounty has external contributors; start a contributor vote instead of direct acceptance."
+                                .into(),
+                        ));
+                    }
+                }
+            } else if participants == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Solo bounties do not use voting; accept the claim directly instead.".into(),
+                ));
+            }
+        }
+        PoidhTxAction::VoteClaim { .. } | PoidhTxAction::ResolveVote { .. } => {
+            let part_bytes = decode_hex_result(&extract_result_hex(by_id, 10, "getParticipants")?)?;
+            if decode_participants_count_abi(&part_bytes)? == 0 {
+                return Err(PoidhError::TxRejected(
+                    "Voting only applies to open bounties.".into(),
+                ));
+            }
+            if voting_claim == 0 {
+                return Err(PoidhError::TxRejected(
+                    "No active vote round exists on this bounty.".into(),
+                ));
+            }
+            let tracker = decode_voting_tracker(&decode_hex_result(&extract_result_hex(
+                by_id,
+                11,
+                "bountyVotingTracker",
+            )?)?)?;
+            let now_ts = block_timestamp.ok_or_else(|| {
+                PoidhError::RpcDecode(
+                    "Latest block missing timestamp for vote deadline check.".into(),
+                )
+            })?;
+            if matches!(action, PoidhTxAction::VoteClaim { .. }) {
+                if now_ts >= tracker.deadline_unix {
+                    return Err(PoidhError::TxRejected(
+                        "The voting deadline has passed; resolve the vote instead.".into(),
+                    ));
+                }
+                prepared
+                    .summary_lines
+                    .insert(1, format!("Voting on claim #{voting_claim}"));
+            } else {
+                if now_ts < tracker.deadline_unix {
+                    return Err(PoidhError::TxRejected(
+                        "Voting is still ongoing; wait until the deadline passes before resolving."
+                            .into(),
+                    ));
+                }
+                prepared.summary_lines.insert(
+                    1,
+                    format!(
+                        "Tally for claim #{voting_claim}: Yes {} vs No {}",
+                        format_wei_exact(&tracker.yes_wei),
+                        format_wei_exact(&tracker.no_wei),
+                    ),
+                );
+            }
+        }
+        PoidhTxAction::Withdraw { .. }
+        | PoidhTxAction::CreateSoloBounty { .. }
+        | PoidhTxAction::CreateOpenBounty { .. }
+        | PoidhTxAction::ClaimRefundFromCancelledOpenBounty { .. } => {}
     }
     Ok(())
 }
@@ -936,35 +1686,80 @@ pub async fn prepare_poidh_tx(
         rpc_req(5, "eth_getBlockByNumber", json!(["latest", false])),
         rpc_req(6, "eth_maxPriorityFeePerGas", json!([])),
     ];
-    if let Some(id) = &prep.canonical_id {
-        state_batch.push(eth_call_req(
-            7,
-            contract,
-            encode_uint256_call("bounties(uint256)", id.contract_id),
-        ));
-        state_batch.push(eth_call_req(
-            8,
-            contract,
-            encode_uint256_call("bountyCurrentVotingClaim(uint256)", id.contract_id),
-        ));
-        if matches!(req.action, PoidhTxAction::JoinOpenBounty { .. }) {
+    match &req.action {
+        PoidhTxAction::Withdraw { .. } => {
             state_batch.push(eth_call_req(
-                9,
+                7,
                 contract,
-                encode_empty_call("MIN_CONTRIBUTION()"),
-            ));
-            state_batch.push(eth_call_req(
-                10,
-                contract,
-                encode_uint256_call("getParticipants(uint256)", id.contract_id),
+                encode_address_call("pendingWithdrawals(address)", &payer)?,
             ));
         }
-    } else {
-        state_batch.push(eth_call_req(
-            7,
-            contract,
-            encode_address_call("pendingWithdrawals(address)", &payer)?,
-        ));
+        PoidhTxAction::CreateSoloBounty { .. } | PoidhTxAction::CreateOpenBounty { .. } => {
+            state_batch.push(eth_call_req(
+                7,
+                contract,
+                encode_empty_call("MIN_BOUNTY_AMOUNT()"),
+            ));
+        }
+        _ => {
+            let id = prep
+                .canonical_id
+                .as_ref()
+                .ok_or_else(|| PoidhError::TxRejected("Missing canonical bounty ID.".into()))?;
+            state_batch.push(eth_call_req(
+                7,
+                contract,
+                encode_uint256_call("bounties(uint256)", id.contract_id),
+            ));
+            state_batch.push(eth_call_req(
+                8,
+                contract,
+                encode_uint256_call("bountyCurrentVotingClaim(uint256)", id.contract_id),
+            ));
+            if matches!(req.action, PoidhTxAction::JoinOpenBounty { .. }) {
+                state_batch.push(eth_call_req(
+                    9,
+                    contract,
+                    encode_empty_call("MIN_CONTRIBUTION()"),
+                ));
+            }
+            if !matches!(req.action, PoidhTxAction::CreateClaim { .. }) {
+                state_batch.push(eth_call_req(
+                    10,
+                    contract,
+                    encode_uint256_call("getParticipants(uint256)", id.contract_id),
+                ));
+            }
+            match req.action {
+                PoidhTxAction::AcceptClaim { claim_id, .. } => {
+                    state_batch.push(eth_call_req(
+                        11,
+                        contract,
+                        encode_uint256_call("claims(uint256)", claim_id),
+                    ));
+                    state_batch.push(eth_call_req(
+                        12,
+                        contract,
+                        encode_uint256_call("everHadExternalContributor(uint256)", id.contract_id),
+                    ));
+                }
+                PoidhTxAction::SubmitClaimForVote { claim_id, .. } => {
+                    state_batch.push(eth_call_req(
+                        11,
+                        contract,
+                        encode_uint256_call("claims(uint256)", claim_id),
+                    ));
+                }
+                PoidhTxAction::VoteClaim { .. } | PoidhTxAction::ResolveVote { .. } => {
+                    state_batch.push(eth_call_req(
+                        11,
+                        contract,
+                        encode_uint256_call("bountyVotingTracker(uint256)", id.contract_id),
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
 
     let (rpc_endpoint, verified_via_tor, state_by_id) =
@@ -983,6 +1778,11 @@ pub async fn prepare_poidh_tx(
         &extract_result_hex(&state_by_id, 4, "eth_getTransactionCount")?,
         "eth_getTransactionCount",
     )?;
+    let block_timestamp = state_by_id
+        .get(&5)
+        .and_then(|v| v.pointer("/result/timestamp"))
+        .and_then(Value::as_str)
+        .and_then(|h| parse_rpc_quantity_u64(h, "block.timestamp").ok());
     let base_fee = state_by_id
         .get(&5)
         .and_then(|v| v.pointer("/result/baseFeePerGas"))
@@ -1000,7 +1800,13 @@ pub async fn prepare_poidh_tx(
         .ok_or_else(|| PoidhError::RpcDecode("RPC fee quote overflows u128.".into()))?
         .max(prio_fee);
 
-    verify_live_preconditions(&req.action, &mut prep, &payer, &state_by_id)?;
+    verify_live_preconditions(
+        &req.action,
+        &mut prep,
+        &payer,
+        block_timestamp,
+        &state_by_id,
+    )?;
 
     let calldata_hex = format!("0x{}", hex::encode(&prep.calldata));
     let tx_obj = json!({
@@ -1162,7 +1968,7 @@ pub async fn execute_prepared_poidh_tx(
     }
     let calldata = decode_hex_result(&op.calldata_hex)?;
     if calldata.len() < 4
-        || !is_allowed_m3_selector([calldata[0], calldata[1], calldata[2], calldata[3]])
+        || !is_allowed_v3_selector([calldata[0], calldata[1], calldata[2], calldata[3]])
     {
         return Err(PoidhError::TxRejected(
             "Selector is not on the POIDH v3 allowlist.".into(),

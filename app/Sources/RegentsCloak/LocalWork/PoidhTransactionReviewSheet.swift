@@ -5,12 +5,16 @@ enum PoidhActionSheetMode: Identifiable, Equatable {
     case createClaim(id: PoidhID, title: String)
     case joinOpenBounty(id: PoidhID, title: String, minContributionWei: String?)
     case withdraw(network: PoidhID.Network, amountEth: String)
+    case createBounty(draft: PoidhLocalDraftDTO?)
+    case governanceAction(id: PoidhID, title: String, actionTitle: String, summary: String, action: PoidhTxActionRequest)
 
     var id: String {
         switch self {
         case .createClaim(let bid, _): "claim:\(bid.network.slug):\(bid.number)"
         case .joinOpenBounty(let bid, _, _): "join:\(bid.network.slug):\(bid.number)"
         case .withdraw(let net, _): "withdraw:\(net.slug)"
+        case .createBounty(let draft): "create:\(draft?.draftId ?? "new")"
+        case .governanceAction(let bid, _, let actionTitle, _, _): "gov:\(bid.network.slug):\(bid.number):\(actionTitle)"
         }
     }
 
@@ -19,6 +23,8 @@ enum PoidhActionSheetMode: Identifiable, Equatable {
         case .createClaim: "Submit Proof Claim"
         case .joinOpenBounty: "Add ETH to Open Bounty"
         case .withdraw: "Withdraw Pending ETH"
+        case .createBounty: "Create POIDH Bounty"
+        case .governanceAction(_, _, let actionTitle, _, _): actionTitle
         }
     }
 
@@ -27,6 +33,8 @@ enum PoidhActionSheetMode: Identifiable, Equatable {
         case .createClaim(let bid, let title): "\(bid.label) · \(title)"
         case .joinOpenBounty(let bid, let title, _): "\(bid.label) · \(title)"
         case .withdraw(let net, let amount): "\(net.name) · \(amount) available"
+        case .createBounty(let draft): draft == nil ? "Private local draft or on-chain publish" : "Editing local draft"
+        case .governanceAction(let bid, let title, _, _, _): "\(bid.label) · \(title)"
         }
     }
 }
@@ -42,6 +50,13 @@ struct PoidhTransactionReviewSheet: View {
     @State private var claimDescription = ""
     @State private var proofURL = ""
     @State private var contributionEth = ""
+    @State private var bountyNetwork: PoidhID.Network = .base
+    @State private var isOpenBounty = true
+    @State private var bountyTitle = ""
+    @State private var bountyDescription = ""
+    @State private var bountyRewardEth = ""
+    @State private var editingDraftID: String?
+    @State private var draftSavedMessage: String?
     @State private var submittedOp: PoidhOpRecordDTO?
 
     private var busy: Bool {
@@ -56,6 +71,17 @@ struct PoidhTransactionReviewSheet: View {
         Ether.wei(eth: contributionEth.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private var parsedBountyWei: String? {
+        Ether.wei(eth: bountyRewardEth.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var canSaveDraft: Bool {
+        guard case .createBounty = mode, !busy else { return false }
+        let title = bountyTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = bountyDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !title.isEmpty && !desc.isEmpty && parsedBountyWei != nil
+    }
+
     private var canPrepare: Bool {
         guard hasWallet, connection.canRead, !busy else { return false }
         switch mode {
@@ -66,8 +92,10 @@ struct PoidhTransactionReviewSheet: View {
             return !title.isEmpty && !desc.isEmpty && !url.isEmpty
         case .joinOpenBounty:
             return parsedJoinWei != nil
-        case .withdraw:
+        case .withdraw, .governanceAction:
             return true
+        case .createBounty:
+            return canSaveDraft
         }
     }
 
@@ -109,6 +137,15 @@ struct PoidhTransactionReviewSheet: View {
         .onAppear {
             store.clearPreparedTransaction()
             submittedOp = nil
+            draftSavedMessage = nil
+            if case .createBounty(let draft) = mode, let draft {
+                editingDraftID = draft.draftId
+                bountyNetwork = PoidhID.Network.allCases.first { $0.rpcKey == draft.network.lowercased() } ?? .base
+                isOpenBounty = draft.isOpen
+                bountyTitle = draft.name
+                bountyDescription = draft.description
+                bountyRewardEth = Ether.exact(wei: draft.amountWei) ?? ""
+            }
         }
         .onDisappear {
             store.clearPreparedTransaction()
@@ -196,6 +233,47 @@ struct PoidhTransactionReviewSheet: View {
                 Section {
                     InlineNoticeBanner(
                         "Calls withdraw() on the POIDH v3 contract so your pending ETH returns to your POIDH Work Wallet.",
+                        tone: .working
+                    )
+                }
+            case .createBounty:
+                Section("Bounty Details") {
+                    Picker("Network", selection: $bountyNetwork) {
+                        ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) }
+                    }
+                    Toggle("Open multiplayer funding (uses contributor voting)", isOn: $isOpenBounty)
+                    TextField("Bounty title", text: $bountyTitle, prompt: Text("Clear one-line proof request"))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Requirements", text: $bountyDescription, prompt: Text("Describe exactly what counts as valid proof"), axis: .vertical)
+                        .lineLimit(3...6)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Initial reward in ETH", text: $bountyRewardEth, prompt: Text("e.g. 0.05"))
+                        .textFieldStyle(.roundedBorder)
+                        .environment(\.layoutDirection, .leftToRight)
+                    if !bountyRewardEth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parsedBountyWei == nil {
+                        Text("Enter a positive ETH amount with up to 18 decimal places.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if let draftSavedMessage {
+                    Section { InlineNoticeBanner(draftSavedMessage, tone: .ready) }
+                }
+                Section {
+                    InlineNoticeBanner(
+                        "Save privately on this Mac (0600, zero network traffic) or prepare to simulate and publish on chain after disclosure scanning and Touch ID.",
+                        tone: .working
+                    )
+                }
+            case .governanceAction(_, _, _, let summary, _):
+                Section("Action Overview") {
+                    Text(verbatim: summary)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Section {
+                    InlineNoticeBanner(
+                        "Cloak verifies live on-chain preconditions and simulates this transaction before asking for Touch ID.",
                         tone: .working
                     )
                 }
@@ -309,6 +387,27 @@ struct PoidhTransactionReviewSheet: View {
             .disabled(busy)
             .fixedSize()
         } else {
+            if case .createBounty = mode {
+                Button("Save Private Draft") {
+                    guard let wei = parsedBountyWei else { return }
+                    Task {
+                        if let saved = await store.saveDraft(
+                            draftID: editingDraftID,
+                            network: bountyNetwork,
+                            isOpen: isOpenBounty,
+                            name: bountyTitle,
+                            description: bountyDescription,
+                            amountWei: wei,
+                            policy: policy
+                        ) {
+                            editingDraftID = saved.draftId
+                            draftSavedMessage = "Saved private local draft on this Mac."
+                        }
+                    }
+                }
+                .disabled(!canSaveDraft)
+                .fixedSize()
+            }
             Button("Cancel") { closeSheet() }
                 .keyboardShortcut(.cancelAction)
                 .disabled(busy)
@@ -338,6 +437,13 @@ struct PoidhTransactionReviewSheet: View {
             action = .joinOpenBounty(bountyUrl: id.url.absoluteString, amountWei: wei)
         case .withdraw(let network, _):
             action = .withdraw(network: network)
+        case .createBounty:
+            guard let wei = parsedBountyWei else { return }
+            action = isOpenBounty
+                ? .createOpenBounty(network: bountyNetwork, name: bountyTitle, description: bountyDescription, amountWei: wei)
+                : .createSoloBounty(network: bountyNetwork, name: bountyTitle, description: bountyDescription, amountWei: wei)
+        case .governanceAction(_, _, _, _, let govAction):
+            action = govAction
         }
         Task { _ = await store.prepareTransaction(action, policy: policy) }
     }

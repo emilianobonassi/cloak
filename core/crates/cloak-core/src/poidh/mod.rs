@@ -31,20 +31,27 @@ pub use mcp::{
     poidh_mcp_tool_definitions,
 };
 pub use rpc::{
-    OnChainBounty, OnChainBountyStage, OnChainVoteTracker, PoidhChainVerification,
+    OnChainBounty, OnChainBountyStage, OnChainClaim, OnChainVoteTracker, PoidhChainVerification,
     PoidhExpectedSnapshot, PoidhPendingWithdrawal, PoidhRpcPolicy, PoidhVerificationStatus,
-    decode_bounty_tuple, decode_uint256_word, decode_voting_tracker, encode_address_call,
-    encode_empty_call, encode_uint256_call, evaluate_poidh_egress, format_wei_exact,
-    function_selector, query_pending_withdrawals, verify_bounty_on_chain,
+    decode_bool_word, decode_bounty_tuple, decode_claim_tuple, decode_claims_array,
+    decode_uint256_word, decode_voting_tracker, encode_address_call, encode_empty_call,
+    encode_uint256_call, encode_uint256_uint256_call, evaluate_poidh_egress, format_wei_exact,
+    function_selector, query_bounty_claims_on_chain, query_pending_withdrawals,
+    verify_bounty_on_chain,
 };
 pub use tx::{
-    PoidhChainBalance, PoidhExecuteTxRequest, PoidhOpRecord, PoidhOpStatus,
-    PoidhPrepareTxRequest, PoidhTxAction, PoidhWalletStatus, SIG_CREATE_CLAIM,
-    SIG_JOIN_OPEN_BOUNTY, SIG_WITHDRAW, create_poidh_wallet, encode_create_claim_calldata,
-    encode_join_open_bounty_calldata, encode_withdraw_calldata, execute_prepared_poidh_tx,
-    export_poidh_wallet_entry, import_poidh_wallet, import_poidh_wallet_entry,
-    is_allowed_m3_selector, list_poidh_ops, poidh_wallet_status, prepare_poidh_tx,
-    query_poidh_wallet_balance, reconcile_poidh_op,
+    PoidhChainBalance, PoidhExecuteTxRequest, PoidhLocalDraft, PoidhOpRecord, PoidhOpStatus,
+    PoidhPrepareTxRequest, PoidhTxAction, PoidhWalletStatus, SIG_ACCEPT_CLAIM,
+    SIG_CANCEL_OPEN_BOUNTY, SIG_CANCEL_SOLO_BOUNTY, SIG_CLAIM_REFUND_CANCELLED, SIG_CREATE_CLAIM,
+    SIG_CREATE_OPEN_BOUNTY, SIG_CREATE_SOLO_BOUNTY, SIG_JOIN_OPEN_BOUNTY, SIG_RESOLVE_VOTE,
+    SIG_SUBMIT_CLAIM_FOR_VOTE, SIG_VOTE_CLAIM, SIG_WITHDRAW, SIG_WITHDRAW_FROM_OPEN_BOUNTY,
+    create_poidh_wallet, delete_poidh_draft, encode_create_bounty_calldata,
+    encode_create_claim_calldata, encode_join_open_bounty_calldata, encode_single_uint256_calldata,
+    encode_two_uint256_calldata, encode_vote_claim_calldata, encode_withdraw_calldata,
+    execute_prepared_poidh_tx, export_poidh_wallet_entry, import_poidh_wallet,
+    import_poidh_wallet_entry, is_allowed_m3_selector, is_allowed_v3_selector, list_poidh_drafts,
+    list_poidh_ops, poidh_wallet_status, prepare_poidh_tx, query_poidh_wallet_balance,
+    reconcile_poidh_op, save_poidh_draft,
 };
 
 pub const MAX_PROOF_PREFLIGHT_BYTES: usize = 25 * 1024 * 1024;

@@ -256,7 +256,25 @@ public struct PoidhChainVerificationDTO: Codable, Equatable, Sendable {
     public let onChainClaimId, votingClaimId: UInt64?
     public let voteTracker: PoidhVoteTrackerDTO?
     public let minBountyWei, minContributionWei: String?
+    public let everHadExternalContributor: Bool?
+    public let participantCount: UInt64?
     public let mismatches: [String]
+}
+
+public struct PoidhOnChainClaimDTO: Codable, Equatable, Identifiable, Sendable {
+    public let id: UInt64
+    public let issuer: String
+    public let bountyId: UInt64
+    public let bountyIssuer, name, description: String
+    public let createdAt: UInt64
+    public let accepted: Bool
+}
+
+public struct PoidhLocalDraftDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { draftId }
+    public let draftId, network, name, description, amountWei, amountEth: String
+    public let isOpen: Bool
+    public let createdAtUtc, updatedAtUtc: String
 }
 
 public struct PoidhPendingWithdrawalDTO: Codable, Equatable, Sendable {
@@ -364,9 +382,19 @@ public enum PoidhTxActionRequest: Encodable, Equatable, Sendable {
     case createClaim(bountyUrl: String, name: String, description: String, proofUrl: String)
     case joinOpenBounty(bountyUrl: String, amountWei: String)
     case withdraw(network: PoidhID.Network)
+    case createSoloBounty(network: PoidhID.Network, name: String, description: String, amountWei: String)
+    case createOpenBounty(network: PoidhID.Network, name: String, description: String, amountWei: String)
+    case withdrawFromOpenBounty(bountyUrl: String)
+    case cancelSoloBounty(bountyUrl: String)
+    case cancelOpenBounty(bountyUrl: String)
+    case claimRefundFromCancelledOpenBounty(bountyUrl: String)
+    case acceptClaim(bountyUrl: String, claimId: UInt64)
+    case submitClaimForVote(bountyUrl: String, claimId: UInt64)
+    case voteClaim(bountyUrl: String, voteYes: Bool)
+    case resolveVote(bountyUrl: String)
 
     private enum CodingKeys: String, CodingKey {
-        case kind, bountyUrl, name, description, proofUrl, amountWei, network
+        case kind, bountyUrl, name, description, proofUrl, amountWei, network, claimId, voteYes
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -385,6 +413,45 @@ public enum PoidhTxActionRequest: Encodable, Equatable, Sendable {
         case .withdraw(let network):
             try c.encode("withdraw", forKey: .kind)
             try c.encode(network.rpcKey, forKey: .network)
+        case .createSoloBounty(let network, let name, let description, let amountWei):
+            try c.encode("createSoloBounty", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .createOpenBounty(let network, let name, let description, let amountWei):
+            try c.encode("createOpenBounty", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .withdrawFromOpenBounty(let bountyUrl):
+            try c.encode("withdrawFromOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .cancelSoloBounty(let bountyUrl):
+            try c.encode("cancelSoloBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .cancelOpenBounty(let bountyUrl):
+            try c.encode("cancelOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .claimRefundFromCancelledOpenBounty(let bountyUrl):
+            try c.encode("claimRefundFromCancelledOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .acceptClaim(let bountyUrl, let claimId):
+            try c.encode("acceptClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(claimId, forKey: .claimId)
+        case .submitClaimForVote(let bountyUrl, let claimId):
+            try c.encode("submitClaimForVote", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(claimId, forKey: .claimId)
+        case .voteClaim(let bountyUrl, let voteYes):
+            try c.encode("voteClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(voteYes, forKey: .voteYes)
+        case .resolveVote(let bountyUrl):
+            try c.encode("resolveVote", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
         }
     }
 }

@@ -538,4 +538,65 @@ struct PoidhTests {
         store.connect(.hidden)
         #expect(store.loadingBalanceNetworks.isEmpty)
     }
+
+    @Test("POIDH M4 claim, draft DTOs and issuer/voting action request encoding")
+    func m4DtosAndGovernanceActionEncoding() throws {
+        let claimJSON = #"""
+        {
+          "id": 9,
+          "issuer": "0x2222222222222222222222222222222222222222",
+          "bountyId": 285,
+          "bountyIssuer": "0x1111111111111111111111111111111111111111",
+          "name": "Trailhead Sign",
+          "description": "Clear daylight photo",
+          "createdAt": 1760000500,
+          "accepted": false
+        }
+        """#.data(using: .utf8)!
+        let claim = try JSONDecoder().decode(PoidhOnChainClaimDTO.self, from: claimJSON)
+        #expect(claim.id == 9 && claim.bountyId == 285 && !claim.accepted)
+
+        let draftJSON = #"""
+        {
+          "draftId": "d-1",
+          "network": "base",
+          "isOpen": true,
+          "name": "Local draft",
+          "description": "Private requirements",
+          "amountWei": "50000000000000000",
+          "amountEth": "0.05 ETH",
+          "createdAtUtc": "2026-12-14T19:00:00Z",
+          "updatedAtUtc": "2026-12-14T19:00:00Z"
+        }
+        """#.data(using: .utf8)!
+        let draft = try JSONDecoder().decode(PoidhLocalDraftDTO.self, from: draftJSON)
+        #expect(draft.id == "d-1" && draft.isOpen && draft.amountEth == "0.05 ETH")
+
+        let enc = JSONEncoder()
+        let voteData = try enc.encode(
+            PoidhTxActionRequest.voteClaim(bountyUrl: "https://poidh.xyz/base/bounty/1271", voteYes: true)
+        )
+        let voteObj = try #require(try JSONSerialization.jsonObject(with: voteData) as? [String: Any])
+        #expect(voteObj["kind"] as? String == "voteClaim")
+        #expect(voteObj["voteYes"] as? Bool == true)
+
+        let acceptData = try enc.encode(
+            PoidhTxActionRequest.acceptClaim(bountyUrl: "https://poidh.xyz/base/bounty/1271", claimId: 9)
+        )
+        let acceptObj = try #require(try JSONSerialization.jsonObject(with: acceptData) as? [String: Any])
+        #expect(acceptObj["kind"] as? String == "acceptClaim")
+        #expect(acceptObj["claimId"] as? Int == 9)
+
+        let createData = try enc.encode(
+            PoidhTxActionRequest.createOpenBounty(
+                network: .arbitrum,
+                name: "Mural",
+                description: "Photo",
+                amountWei: "50000000000000000"
+            )
+        )
+        let createObj = try #require(try JSONSerialization.jsonObject(with: createData) as? [String: Any])
+        #expect(createObj["kind"] as? String == "createOpenBounty")
+        #expect(createObj["network"] as? String == "arbitrum")
+    }
 }

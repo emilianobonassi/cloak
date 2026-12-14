@@ -131,6 +131,8 @@ struct PoidhBrowser: View {
                         ProgressView().controlSize(.small)
                         Button("Cancel") { store.cancel() }.fixedSize()
                     } else if count == 0 && networkNotice == nil && !store.isLink {
+                        Button("New Bounty…") { activeActionSheet = .createBounty(draft: nil) }
+                            .fixedSize()
                         Button(store.page == nil ? "Load bounties" : "Refresh list") { store.start(.recent) }
                             .fixedSize().accessibilityIdentifier("cloak.poidh.load")
                     }
@@ -362,6 +364,12 @@ struct PoidhBrowser: View {
                     Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") { Task { await store.verifyOnChain(bounty, policy: policy) } }
                         .controlSize(.small).disabled(busy || store.verifyingIDs.contains(bounty.id)).fixedSize()
                         .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
+                    Button(store.loadingClaimsIDs.contains(bounty.id) ? "Loading claims…" : "On-chain claims") {
+                        Task { await store.loadOnChainClaims(for: bounty.id, policy: policy) }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || store.loadingClaimsIDs.contains(bounty.id))
+                    .fixedSize()
                 }
             }
             Divider()
@@ -391,6 +399,9 @@ struct PoidhBrowser: View {
                         Text("Issuer comments").font(.headline)
                         ForEach(Array(bounty.issuerNotes.prefix(noteLimit).enumerated()), id: \.offset) { i, note in clampedBody(note, key: "note:\(bounty.id.label):\(i)", limit: 1_200) }
                         PagedListFooter(total: bounty.issuerNotes.count, visible: noteLimitBinding, step: 20, noun: "comments")
+                    }
+                    if let claims = store.onChainClaims[bounty.id] {
+                        onChainClaimsSection(bounty, claims: claims)
                     }
                     Divider()
                     Text(PoidhBounty.mediaNote).font(.callout)
@@ -439,8 +450,11 @@ struct PoidhBrowser: View {
             } else {
                 Text(bounty.stage == .open ? "No proof description listed." : "Closed to new submissions.")
                     .foregroundStyle(.secondary)
-                if bounty.stage == .open && networkNotice == nil {
-                    TMFlowLayout(spacing: 8) { openBountyActionButtons(bounty) }
+                if networkNotice == nil {
+                    TMFlowLayout(spacing: 8) {
+                        if bounty.stage == .open { openBountyActionButtons(bounty) }
+                        governanceActionButtons(bounty, now: now)
+                    }
                 }
             }
         }
@@ -450,21 +464,172 @@ struct PoidhBrowser: View {
     @ViewBuilder
     private func openBountyActionButtons(_ bounty: PoidhBounty) -> some View {
         if networkNotice == nil {
-            Button("Submit Proof Claim…") {
-                activeActionSheet = .createClaim(id: bounty.id, title: bounty.displayTitle)
-            }
-            .disabled(busy)
-            .help("Prepare, simulate, and review a POIDH v3 claim transaction before signing with Touch ID.")
-            if bounty.multiplayer {
-                Button("Add ETH to Pool…") {
-                    activeActionSheet = .joinOpenBounty(
+            let isIssuer = isPoidhIssuerWallet(bounty)
+            if !isIssuer {
+                Button("Submit Proof Claim…") {
+                    activeActionSheet = .createClaim(id: bounty.id, title: bounty.displayTitle)
+                }
+                .disabled(busy)
+                .help("Prepare, simulate, and review a POIDH v3 claim transaction before signing with Touch ID.")
+                if bounty.multiplayer {
+                    Button("Add ETH to Pool…") {
+                        activeActionSheet = .joinOpenBounty(
+                            id: bounty.id,
+                            title: bounty.displayTitle,
+                            minContributionWei: store.verifications[bounty.id]?.minContributionWei
+                        )
+                    }
+                    .disabled(busy)
+                    .help("Contribute ETH to this open multiplayer bounty after on-chain simulation and Touch ID.")
+                    Button("Leave Pool…") {
+                        activeActionSheet = .governanceAction(
+                            id: bounty.id,
+                            title: bounty.displayTitle,
+                            actionTitle: "Leave Open Bounty Pool",
+                            summary: "Withdraws your open-bounty contribution into pendingWithdrawals (unavailable while a vote is active).",
+                            action: .withdrawFromOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                        )
+                    }
+                    .disabled(busy)
+                }
+            } else {
+                Button("Cancel Bounty…") {
+                    let act: PoidhTxActionRequest = bounty.multiplayer
+                        ? .cancelOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                        : .cancelSoloBounty(bountyUrl: bounty.id.url.absoluteString)
+                    activeActionSheet = .governanceAction(
                         id: bounty.id,
                         title: bounty.displayTitle,
-                        minContributionWei: store.verifications[bounty.id]?.minContributionWei
+                        actionTitle: bounty.multiplayer ? "Cancel Open Bounty" : "Cancel Solo Bounty",
+                        summary: "Cancels this bounty on POIDH v3 and credits your refund to pendingWithdrawals.",
+                        action: act
                     )
                 }
                 .disabled(busy)
-                .help("Contribute ETH to this open multiplayer bounty after on-chain simulation and Touch ID.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func governanceActionButtons(_ bounty: PoidhBounty, now: Date) -> some View {
+        if bounty.stage == .voting {
+            let deadlinePassed = bounty.voteDeadline.map { now >= $0 } ?? false
+            if !deadlinePassed {
+                Button("Vote Yes…") {
+                    activeActionSheet = .governanceAction(
+                        id: bounty.id,
+                        title: bounty.displayTitle,
+                        actionTitle: "Vote Yes on Claim",
+                        summary: "Casts your contribution-weighted Yes vote in the active POIDH v3 vote round.",
+                        action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: true)
+                    )
+                }
+                .disabled(busy)
+                Button("Vote No…") {
+                    activeActionSheet = .governanceAction(
+                        id: bounty.id,
+                        title: bounty.displayTitle,
+                        actionTitle: "Vote No on Claim",
+                        summary: "Casts your contribution-weighted No vote in the active POIDH v3 vote round.",
+                        action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: false)
+                    )
+                }
+                .disabled(busy)
+            }
+            Button("Resolve Vote…") {
+                activeActionSheet = .governanceAction(
+                    id: bounty.id,
+                    title: bounty.displayTitle,
+                    actionTitle: "Resolve Contributor Vote",
+                    summary: "Resolves this vote round on chain once the on-chain deadline has passed.",
+                    action: .resolveVote(bountyUrl: bounty.id.url.absoluteString)
+                )
+            }
+            .disabled(busy)
+        } else if bounty.stage == .canceled && bounty.multiplayer && !isPoidhIssuerWallet(bounty) {
+            Button("Claim Refund…") {
+                activeActionSheet = .governanceAction(
+                    id: bounty.id,
+                    title: bounty.displayTitle,
+                    actionTitle: "Claim Canceled Pool Refund",
+                    summary: "Credits your contribution from this canceled open bounty to pendingWithdrawals.",
+                    action: .claimRefundFromCancelledOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                )
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func isPoidhIssuerWallet(_ bounty: PoidhBounty) -> Bool {
+        guard let addr = store.walletStatus?.walletAddress else { return false }
+        let issuer = store.verifications[bounty.id]?.onChainIssuer ?? bounty.issuer
+        return addr.lowercased() == issuer.lowercased()
+    }
+
+    @ViewBuilder
+    private func onChainClaimsSection(_ bounty: PoidhBounty, claims: [PoidhOnChainClaimDTO]) -> some View {
+        let isIssuer = isPoidhIssuerWallet(bounty)
+        let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
+        Divider()
+        Text("On-chain claims (\(claims.count.formatted()))").font(.headline)
+        if claims.isEmpty {
+            Text("No claims recorded on the POIDH v3 contract yet.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            ForEach(claims) { claim in
+                AdaptiveSplitRow(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TMFlowLayout(spacing: 6) {
+                            Text(verbatim: "#\(claim.id) · \(claim.name)")
+                                .font(.callout.weight(.medium))
+                            if claim.accepted {
+                                StatusPill("Accepted", .ready).fixedSize()
+                            }
+                        }
+                        if !claim.description.isEmpty {
+                            Text(verbatim: claim.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                        }
+                        Text(verbatim: "Claimant: \(claim.issuer)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                } trailing: {
+                    if isIssuer && bounty.stage == .open && !claim.accepted && networkNotice == nil {
+                        HStack(spacing: 6) {
+                            if !bounty.multiplayer || !hasExternal {
+                                Button("Accept…") {
+                                    activeActionSheet = .governanceAction(
+                                        id: bounty.id,
+                                        title: bounty.displayTitle,
+                                        actionTitle: "Accept Claim #\(claim.id)",
+                                        summary: "Finalizes bounty, credits claimant pendingWithdrawals (minus 2.5% fee), and transfers claim NFT.",
+                                        action: .acceptClaim(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
+                                    )
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                            if bounty.multiplayer {
+                                Button("Start Vote…") {
+                                    activeActionSheet = .governanceAction(
+                                        id: bounty.id,
+                                        title: bounty.displayTitle,
+                                        actionTitle: "Start Vote for Claim #\(claim.id)",
+                                        summary: "Starts a 48-hour contribution-weighted vote on claim #\(claim.id).",
+                                        action: .submitClaimForVote(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
+                                    )
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -506,6 +671,10 @@ struct PoidhBrowser: View {
         return DisclosureGroup(disclosureTitle) {
             VStack(alignment: .leading, spacing: 12) {
                 walletSummarySection
+                if !store.drafts.isEmpty {
+                    Divider()
+                    localDraftsSection
+                }
                 Divider()
                 recentOpsSection
                 Divider()
@@ -635,6 +804,36 @@ struct PoidhBrowser: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localDraftsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Private Local Drafts (\(store.drafts.count.formatted()))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ForEach(store.drafts.prefix(10)) { draft in
+                AdaptiveSplitRow(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(draft.name) · \(draft.amountEth)")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                        Text(verbatim: "\(draft.network.capitalized) · \(draft.isOpen ? "Open funding" : "Solo")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } trailing: {
+                    HStack(spacing: 6) {
+                        Button("Open") { activeActionSheet = .createBounty(draft: draft) }
+                            .controlSize(.mini)
+                            .fixedSize()
+                        Button("Delete") { Task { await store.deleteDraft(draft.draftId, policy: policy) } }
+                            .controlSize(.mini)
+                            .fixedSize()
+                    }
+                }
             }
         }
     }
