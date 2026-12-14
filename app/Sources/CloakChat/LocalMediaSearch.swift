@@ -1,6 +1,7 @@
 import AVFoundation
 import CloakControl
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 
@@ -32,6 +33,9 @@ public struct LocalMediaResults: Sendable {
 
 public final class LocalMediaSearch: @unchecked Sendable {
     private static let indexLimit = 1024
+    private static let maxVisitedEntries = 40_000
+    private static let workerTimeoutSeconds: TimeInterval = 900.0
+    private static let maxWorkerResultBytes = 32 * 1024 * 1024
 
     public final class Index: @unchecked Sendable {
         private let lock = NSLock()
@@ -77,10 +81,21 @@ public final class LocalMediaSearch: @unchecked Sendable {
     private let lock = NSLock()
     private let index: Index
     private var child: Process?
+    private var activeRunID: UUID?
+    private var timedOut = false
     private var cancelled = false
 
     public init(index: Index = Index()) { self.index = index }
     public func cancel() { lock.withLock { cancelled = true; if let child, child.isRunning { child.terminate() } } }
+
+    private func handleWorkerTimeout(runID: UUID) {
+        let target: Process? = lock.withLock {
+            guard activeRunID == runID else { return nil }
+            timedOut = true
+            return child
+        }
+        if let target, target.isRunning { target.terminate() }
+    }
 
     public func run(query: String, folder: URL, pack: URL = LocalMediaSearch.pack) throws -> LocalMediaResults {
         try run(query: query, folder: folder, pack: pack, screenshotFolder: nil)
@@ -108,11 +123,13 @@ public final class LocalMediaSearch: @unchecked Sendable {
         guard let files = fm.enumerator(at: directory.url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in inaccessible += 1; return true })
         else { throw MediaSearchError("Cloak could not open this folder.") }
 
-        var sources: [String: (URL, String)] = [:], cached: [String: [Double]] = [:]
+        var sources: [String: (URL, String)] = [:], cached: [String: [Double]] = [:], visited = 0
         for case let entry as URL in files {
             try checkCancellation(); try directory.check()
+            visited += 1; if visited > Self.maxVisitedEntries { break }
             let url = entry.standardizedFileURL, ext = url.pathExtension.lowercased()
             guard ext == "png" || (screenshotFolder == nil && ext == "wav") else { continue }
+            if sources.count >= Self.indexLimit { skipped += 1; continue }
             do {
                 let data = try Self.readMedia(url, in: directory), digest = Self.hash(data), id = String(sources.count)
                 if cached.count < Self.indexLimit, let vector = previous[ext + digest] {
@@ -151,14 +168,30 @@ public final class LocalMediaSearch: @unchecked Sendable {
         runner.arguments = ["-D", "BARE=" + executable.path, "-D", "PACK=" + pack.path, "-D", "SCRATCH=" + scratch.path,
                             "-p", Self.sandbox, executable.path, pack.appending(path: "search.cjs").path, pack.path, scratch.path]
         runner.standardInput = FileHandle.nullDevice; runner.standardOutput = FileHandle.nullDevice; runner.standardError = FileHandle.nullDevice
-        try lock.withLock { if cancelled { throw CancellationError() }; try runner.run(); child = runner }
+        let runID = UUID()
+        try lock.withLock {
+            if cancelled { throw CancellationError() }
+            timedOut = false
+            activeRunID = runID
+            try runner.run()
+            child = runner
+        }
+        let timeoutWork = DispatchWorkItem { [weak self] in self?.handleWorkerTimeout(runID: runID) }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.workerTimeoutSeconds, execute: timeoutWork)
         runner.waitUntilExit()
-        lock.withLock { child = nil }
+        timeoutWork.cancel()
+        let didTimeOut = lock.withLock { () -> Bool in
+            child = nil
+            activeRunID = nil
+            return timedOut
+        }
         try checkCancellation(); try directory.check()
+        if didTimeOut { throw MediaSearchError("Local media search timed out after 15 minutes.") }
         guard runner.terminationStatus == 0 else { throw MediaSearchError("Local media search stopped. Check the development pack and the selected sources.") }
 
         struct WorkerResult: Decodable { struct Ranking: Decodable { let id: String; let score: Double }; let ranked: [Ranking]; let embedded: [String: [Double]] }
-        let result = try JSONDecoder().decode(WorkerResult.self, from: Data(contentsOf: scratch.appending(path: "result.json")))
+        let resultData = try Self.readBoundedResult(at: scratch.appending(path: "result.json"), maxBytes: Self.maxWorkerResultBytes)
+        let result = try JSONDecoder().decode(WorkerResult.self, from: resultData)
         guard Set(result.ranked.map(\.id)) == Set(sources.keys), result.ranked.count == sources.count else {
             throw MediaSearchError("The worker returned an incomplete ranking.")
         }
@@ -174,6 +207,21 @@ public final class LocalMediaSearch: @unchecked Sendable {
         for id in retain { if let (url, digest) = sources[id] { current[url.pathExtension.lowercased() + digest] = cached[id] ?? result.embedded[id] } }
         try lock.withLock { if cancelled { throw CancellationError() }; index.save(current, revision: revision) }
         return LocalMediaResults(matches: matches, skipped: skipped + inaccessible, reused: cached.count, embedded: sources.count - cached.count)
+    }
+
+    private static func readBoundedResult(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw MediaSearchError("The media worker did not write a readable result.") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw MediaSearchError("The media worker returned a non-regular result file.")
+        }
+        guard st.st_size <= Int64(maxBytes), let data = try handle.read(upToCount: maxBytes + 1), data.count <= maxBytes else {
+            throw MediaSearchError("The media worker result exceeded the 32 MB safety limit.")
+        }
+        return data
     }
 
     private func checkCancellation() throws { if lock.withLock({ cancelled }) { throw CancellationError() } }

@@ -345,23 +345,74 @@ fn simple_line_diff(before: &str, after: &str) -> String { let mut out = Vec::ne
     for line in &old { if !new.contains(line) { out.push(format!("- {line}")); }
         if out.len() >= 20 { break; } } for line in &new { if !old.contains(line) { out.push(format!("+ {line}")); }
         if out.len() >= 40 { break; } } out.join("\n") }
+const MAX_STAGED_FILES: usize = 256;
+const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STAGED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STAGED_DEPTH: usize = 32;
+const MAX_RECIPE_BUNDLE_BYTES: usize = 1 * 1024 * 1024;
+
+fn read_staged_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StudioError> {
+    use std::io::Read as _;
+    let sym = fs::symlink_metadata(path)?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(StudioError::PolicyBlocked(format!("Symlink or non-regular file rejected: {}", path.display())));
+    }
+    if sym.len() > max_bytes {
+        return Err(StudioError::InvalidRef(format!("File exceeds {} MiB staging limit.", max_bytes / (1024 * 1024))));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(StudioError::InvalidRef(format!("File exceeds {} MiB staging limit.", max_bytes / (1024 * 1024))));
+    }
+    Ok(bytes)
+}
+
 /// Creates a private `0700` staging copy of explicitly approved project files, recording
 /// baseline SHA-256 digests so original project files remain untouched until drift-checked apply.
 pub fn create_staged_workspace(project_root: &Path, selected_rel_paths: &[String], staging_root: &Path,) -> Result<StagedWorkspaceSession, StudioError> {
+    if selected_rel_paths.len() > MAX_STAGED_FILES {
+        return Err(StudioError::InvalidRef(format!("Cannot stage more than {MAX_STAGED_FILES} files at once.")));
+    }
     let canonical_root = fs::canonicalize(project_root)?; let session_id = format!("stage-{}", &Uuid::new_v4().to_string()[..12]); let staging_dir = staging_root.join(&session_id);
-    storage::make_owner_only_dir(&staging_dir)?; let mut baseline_hashes = BTreeMap::new(); for raw_rel in selected_rel_paths { let rel = validate_safe_rel_path(raw_rel)?;
-        let src = canonical_root.join(&rel); let canonical_src = fs::canonicalize(&src)?; if !canonical_src.starts_with(&canonical_root) || !canonical_src.is_file() {
-            return Err(StudioError::PolicyBlocked(format!("Symlink or path outside project root rejected: {raw_rel}"))); } let bytes = fs::read(&canonical_src)?;
+    storage::make_owner_only_dir(&staging_dir)?; let mut baseline_hashes = BTreeMap::new(); let mut total_staged: u64 = 0;
+    for raw_rel in selected_rel_paths { let rel = validate_safe_rel_path(raw_rel)?;
+        let src = canonical_root.join(&rel);
+        let sym = fs::symlink_metadata(&src)?;
+        if sym.file_type().is_symlink() || !sym.is_file() {
+            return Err(StudioError::PolicyBlocked(format!("Symlink or path outside project root rejected: {raw_rel}")));
+        }
+        let canonical_src = fs::canonicalize(&src)?; if !canonical_src.starts_with(&canonical_root) || !canonical_src.is_file() {
+            return Err(StudioError::PolicyBlocked(format!("Symlink or path outside project root rejected: {raw_rel}"))); }
+        let bytes = read_staged_file_capped(&canonical_src, MAX_STAGED_FILE_BYTES)?;
+        total_staged = total_staged.saturating_add(bytes.len() as u64);
+        if total_staged > MAX_STAGED_TOTAL_BYTES {
+            return Err(StudioError::InvalidRef("Staged workspace exceeds 64 MiB total byte limit.".into()));
+        }
         let rel_key = rel.to_string_lossy().replace('\\', "/"); baseline_hashes.insert(rel_key, sha256_bytes_hex(&bytes)); let dst = staging_dir.join(&rel);
         if let Some(parent) = dst.parent() { storage::make_owner_only_dir(parent)?; } storage::write_owner_only_atomically(&dst, &bytes)?; } Ok(StagedWorkspaceSession {
         session_id, created_at: Utc::now(), project_root: canonical_root.to_string_lossy().into_owned(), staging_dir: staging_dir.to_string_lossy().into_owned(), baseline_hashes,
         isolation_posture: detect_platform_isolation_posture(), }) }
-fn collect_relative_files(root: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> io::Result<()> { for entry in fs::read_dir(cur)? { let entry = entry?;
-        let p = entry.path(); if p.is_dir() { collect_relative_files(root, &p, out)?; } else if p.is_file() && let Ok(rel) = p.strip_prefix(root) {
-            out.insert(rel.to_string_lossy().replace('\\', "/"), fs::read(&p)?); } } Ok(()) } use std::io;
+fn collect_relative_files(root: &Path, cur: &Path, depth: usize, total_bytes: &mut u64, out: &mut BTreeMap<String, Vec<u8>>) -> io::Result<()> {
+    use std::io::Read as _;
+    if depth > MAX_STAGED_DEPTH { return Err(io::Error::other("staged workspace exceeds maximum directory depth")); }
+    for entry in fs::read_dir(cur)? { let entry = entry?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() { collect_relative_files(root, &p, depth + 1, total_bytes, out)?; }
+        else if meta.is_file() && let Ok(rel) = p.strip_prefix(root) {
+            if out.len() >= MAX_STAGED_FILES { return Err(io::Error::other("staged workspace exceeds file limit")); }
+            if meta.len() > MAX_STAGED_FILE_BYTES { return Err(io::Error::other("staged file exceeds byte limit")); }
+            let mut bytes = Vec::new();
+            fs::File::open(&p)?.take(MAX_STAGED_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_STAGED_FILE_BYTES { return Err(io::Error::other("staged file exceeds byte limit")); }
+            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if *total_bytes > MAX_STAGED_TOTAL_BYTES { return Err(io::Error::other("staged workspace exceeds total byte limit")); }
+            out.insert(rel.to_string_lossy().replace('\\', "/"), bytes); } } Ok(()) } use std::io;
 pub fn build_staged_diff_manifest(session: &StagedWorkspaceSession) -> Result<StagedDiffManifest, StudioError> { let staging_dir = Path::new(&session.staging_dir);
-    let project_root = Path::new(&session.project_root); let mut staged_files = BTreeMap::new();
-    if staging_dir.is_dir() { collect_relative_files(staging_dir, staging_dir, &mut staged_files)?; } let mut all_paths = BTreeSet::new();
+    let project_root = Path::new(&session.project_root); let mut staged_files = BTreeMap::new(); let mut total_bytes = 0u64;
+    if staging_dir.is_dir() { collect_relative_files(staging_dir, staging_dir, 0, &mut total_bytes, &mut staged_files)?; } let mut all_paths = BTreeSet::new();
     for k in session.baseline_hashes.keys() { all_paths.insert(k.clone()); } for k in staged_files.keys() { all_paths.insert(k.clone()); } let mut changes = Vec::new();
     let mut manifest_hasher = Sha256::new(); for rel in all_paths { let _ = validate_safe_rel_path(&rel)?; let base_sha = session.baseline_hashes.get(&rel);
         let staged = staged_files.get(&rel); match (base_sha, staged) { (Some(b), Some(s_bytes)) => { let s_sha = sha256_bytes_hex(s_bytes); if &s_sha != b {
@@ -516,6 +567,9 @@ pub fn export_model_recipe_bundle(store: &PinnedArtifactStore, artifact_id: &str
         notice: "Keep this recipe private. It includes model and device details, one profile and, when available, the latest check result. It contains no model files. Import replaces a matching pin’s details and any matching profile. It clears the pin’s install and verification status.".into(),
     }) }
 pub fn import_model_recipe_bundle(store: &mut PinnedArtifactStore, raw_json: &str,) -> Result<ModelArtifact, StudioError> {
+    if raw_json.len() > MAX_RECIPE_BUNDLE_BYTES {
+        return Err(StudioError::InvalidRef("Model recipe bundle exceeds 1 MiB safety limit.".into()));
+    }
     let bundle: LocalModelRecipeBundle = serde_json::from_str(raw_json)?; if bundle.schema_version != 1 {
         return Err(StudioError::InvalidRef(format!("unsupported recipe schema version {}", bundle.schema_version))); } let mut artifact = bundle.artifact;
     // Imported recipes are not yet verified on this target disk until installed/verified locally.
@@ -618,4 +672,21 @@ mod tests { use super::*; use crate::local_models_studio::{HfInspectConfig, insp
         let ready = check_offline_readiness(&OfflineReadinessInput {
             workflow_name: "Offline Q&A".into(), security_profile: SecurityProfile::LocalOnly, offline_session_enforced: true,
             has_verified_local_model: true, active_model_label: Some("Qwen3".into()), local_engine_available: true,
-            rag_folder_count: 1, requires_rag_folders: true, offline_dataset_count: 0, requires_offline_dataset: false, }); assert!(ready.ready_offline); } }
+            rag_folder_count: 1, requires_rag_folders: true, offline_dataset_count: 0, requires_offline_dataset: false, }); assert!(ready.ready_offline); }
+    #[test]
+    fn rejects_oversized_recipe_bundle_and_symlink_staged_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = PinnedArtifactStore::open(tmp.path());
+        let huge = " ".repeat(MAX_RECIPE_BUNDLE_BYTES + 16);
+        assert!(import_model_recipe_bundle(&mut store, &huge).is_err());
+        #[cfg(unix)]
+        {
+            let proj = tmp.path().join("proj");
+            let stage_root = tmp.path().join("stage");
+            fs::create_dir_all(&proj).unwrap();
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, proj.join("link.txt")).unwrap();
+            assert!(create_staged_workspace(&proj, &["link.txt".into()], &stage_root).is_err());
+        }
+    } }

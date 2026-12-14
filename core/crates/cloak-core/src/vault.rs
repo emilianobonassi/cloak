@@ -29,10 +29,15 @@ impl WalletRecoveryVault {
     pub const MIN_ROUNDS: u32 = 100_000;
     pub const MAX_ROUNDS: u32 = 5_000_000;
     pub const MINIMUM_PASSPHRASE_LENGTH: usize = 12;
+    pub const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
+    pub const MAX_VAULT_ENTRIES: usize = 256;
 
     /// Encrypts `entries` into a versioned `.cloakvault` JSON envelope.
     pub fn seal(entries: &[VaultEntry], passphrase: &str, rounds: u32, exported_at: DateTime<Utc>) -> Result<Vec<u8>, VaultError> {
         if entries.is_empty() { return Err(VaultError::EmptyEntries); }
+        if entries.len() > Self::MAX_VAULT_ENTRIES {
+            return Err(VaultError::InvalidEntry(format!("Too many wallet entries (limit {}).", Self::MAX_VAULT_ENTRIES)));
+        }
         if passphrase.trim().chars().count() < Self::MINIMUM_PASSPHRASE_LENGTH {
             return Err(VaultError::PassphraseTooShort { minimum: Self::MINIMUM_PASSPHRASE_LENGTH });
         }
@@ -77,6 +82,9 @@ impl WalletRecoveryVault {
 
     /// Decrypts and authenticates a `.cloakvault` JSON envelope using `passphrase`.
     pub fn open(data: &[u8], passphrase: &str) -> Result<VaultPayload, VaultError> {
+        if data.len() > Self::MAX_VAULT_BYTES {
+            return Err(VaultError::InvalidEnvelope("Backup file exceeds the 4 MiB safety limit.".into()));
+        }
         let env: VaultEnvelope = serde_json::from_slice(data)
             .map_err(|_| VaultError::InvalidEnvelope("File is not a valid Cloak wallet backup.".into()))?;
         if env.format != Self::FORMAT_NAME {
@@ -234,6 +242,9 @@ pub fn derive_evm_address_from_key(private_key: &[u8; 32]) -> Option<String> {
 }
 
 fn validate_entries(entries: &[VaultEntry]) -> Result<(), VaultError> {
+    if entries.len() > WalletRecoveryVault::MAX_VAULT_ENTRIES {
+        return Err(VaultError::InvalidEntry(format!("Too many wallet entries (limit {}).", WalletRecoveryVault::MAX_VAULT_ENTRIES)));
+    }
     let mut seen = HashSet::new();
     for e in entries {
         let title = e.kind.title();
@@ -345,5 +356,11 @@ mod tests {
         assert_eq!(WalletRecoveryVault::open(&sealed, "long-enough-passphrase").unwrap().entries.len(), 3);
         multi.push(multi[0].clone());
         assert!(matches!(WalletRecoveryVault::seal(&multi, "long-enough-passphrase", 100_000, now), Err(VaultError::InvalidEntry(m)) if m.contains("Duplicate")));
+    }
+
+    #[test]
+    fn rejects_oversized_vault_envelope() {
+        let oversized = vec![b' '; WalletRecoveryVault::MAX_VAULT_BYTES + 1];
+        assert!(matches!(WalletRecoveryVault::open(&oversized, "long-enough-passphrase"), Err(VaultError::InvalidEnvelope(m)) if m.contains("4 MiB")));
     }
 }

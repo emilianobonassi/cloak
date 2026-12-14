@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CloakControl
+import Compression
 import Contacts
 import CoreMedia
 import Darwin
@@ -47,6 +48,7 @@ public struct LocalMemoryStore: Sendable {
 
     private static let hermesBlockStart = "<!-- cloak-memory:start -->"
     private static let hermesBlockEnd = "<!-- cloak-memory:end -->"
+    private static let maxMemoryFileBytes = 64 * 1024
 
     public func save(_ contents: Contents, syncHermes: Bool = false) throws {
         let user = Self.clamped(contents.user, limit: Self.userLimit), memory = Self.clamped(contents.memory, limit: Self.memoryLimit)
@@ -70,7 +72,13 @@ public struct LocalMemoryStore: Sendable {
         if (try? hermesFolder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return }
         if (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return }
         let trimmedNew = text.trimmed
-        let existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let existing: String
+        if FileManager.default.fileExists(atPath: file.path) {
+            guard case .success(let content) = SafeLocalFileReader.readUTF8(url: file, maxBytes: Self.maxMemoryFileBytes) else { return }
+            existing = content
+        } else {
+            existing = ""
+        }
         if trimmedNew.isEmpty {
             // Never wipe an existing Hermes file when Cloak's buffer is empty.
             return
@@ -113,9 +121,9 @@ public struct LocalMemoryStore: Sendable {
     public var hasHermesMemories: Bool { FileManager.default.fileExists(atPath: hermesUserFile.path) || FileManager.default.fileExists(atPath: hermesMemoryFile.path) }
 
     private func readTrimmed(_ url: URL, limit: Int) -> String {
-        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return "" }
         if (try? url.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return "" }
-        return (try? String(contentsOf: url, encoding: .utf8)).map { Self.clamped($0, limit: limit) } ?? ""
+        guard case .success(let raw) = SafeLocalFileReader.readUTF8(url: url, maxBytes: Self.maxMemoryFileBytes) else { return "" }
+        return Self.clamped(raw, limit: limit)
     }
 
     private func preferHermesIfNewer(local: URL, localText: String, hermes: URL, limit: Int) -> String? {
@@ -153,6 +161,198 @@ public enum MacSnapshot {
     }
 }
 
+/// Pre-validates PDF size, nesting depth, object/stream count, chained Flate filters, and bounded
+/// stream decompression before passing untrusted bytes to PDFKit.
+public enum PDFSafetyGuard: Sendable {
+    public enum Rejection: Error, LocalizedError, Equatable, Sendable {
+        case tooLarge
+        case invalidHeader
+        case nestingTooDeep
+        case tooManyObjects
+        case tooManyStreams
+        case chainedFlateDecode
+        case streamDecompressionLimit
+        case malformedStream
+
+        public var errorDescription: String? {
+            switch self {
+            case .tooLarge: "PDF exceeds the 25 MB safety limit."
+            case .invalidHeader: "Unreadable PDF header."
+            case .nestingTooDeep: "PDF nesting depth exceeds safety limit."
+            case .tooManyObjects: "PDF object count exceeds safety limit."
+            case .tooManyStreams: "PDF stream count exceeds safety limit."
+            case .chainedFlateDecode: "PDF contains chained FlateDecode filters."
+            case .streamDecompressionLimit: "PDF compressed stream exceeds decompression safety limit."
+            case .malformedStream: "PDF contains an unterminated stream."
+            }
+        }
+    }
+
+    public static let maxBytes = 25 * 1024 * 1024
+    public static let maxSingleStreamBytes = 8 * 1024 * 1024
+    public static let maxTotalDecompressedBytes = 32 * 1024 * 1024
+    public static let maxNestingDepth = 64
+    public static let maxObjects = 20_000
+    public static let maxStreams = 4_096
+    public static let maxFilterLookback = 4_096
+
+    private static let magicPDF: [UInt8] = Array("%PDF-".utf8)
+    private static let kwStream: [UInt8] = Array("stream".utf8)
+    private static let kwEndstream: [UInt8] = Array("endstream".utf8)
+    private static let kwEndobj: [UInt8] = Array("endobj".utf8)
+    private static let kwObj: [UInt8] = Array(" obj".utf8)
+    private static let kwFlate: [UInt8] = Array("/FlateDecode".utf8)
+
+    public static func validate(data: Data) throws {
+        guard data.count <= maxBytes else { throw Rejection.tooLarge }
+        guard !data.isEmpty else { throw Rejection.invalidHeader }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { throw Rejection.invalidHeader }
+            let n = raw.count
+            guard findFirst(base, n, in: 0..<min(n, 1024), magicPDF) != nil else { throw Rejection.invalidHeader }
+            var i = 0, depth = 0, objects = 0, streams = 0, inStr = 0, totalDecompressed = 0
+            while i < n {
+                let b = base[i]
+                if inStr > 0 {
+                    if b == 0x5C { i = min(i + 2, n) }
+                    else if b == 0x28 {
+                        inStr += 1
+                        if inStr > maxNestingDepth { throw Rejection.nestingTooDeep }
+                        i += 1
+                    } else if b == 0x29 { inStr -= 1; i += 1 }
+                    else { i += 1 }
+                    continue
+                }
+                if b == 0x25 {
+                    while i < n && base[i] != 0x0A && base[i] != 0x0D { i += 1 }
+                    continue
+                }
+                if matches(base, n, at: i, kwStream),
+                   (i == 0 || isAsciiWhitespace(base[i - 1]) || base[i - 1] == 0x3E),
+                   i + 6 < n, (base[i + 6] == 0x0D || base[i + 6] == 0x0A) {
+                    streams += 1
+                    if streams > maxStreams { throw Rejection.tooManyStreams }
+                    let lookStart = max(0, i - maxFilterLookback)
+                    let endStreamPos = findLast(base, n, in: lookStart..<i, kwEndstream).map { $0 + kwEndstream.count }
+                    let endObjPos = findLast(base, n, in: lookStart..<i, kwEndobj).map { $0 + kwEndobj.count }
+                    let headStart = max(lookStart, max(endStreamPos ?? lookStart, endObjPos ?? lookStart))
+                    let flateCount = countOccurrences(base, n, in: headStart..<i, kwFlate)
+                    if flateCount > 1 { throw Rejection.chainedFlateDecode }
+                    var s = i + 6 + (base[i + 6] == 0x0D ? 1 : 0)
+                    if s < n && base[s] == 0x0A { s += 1 }
+                    guard let endPos = findFirst(base, n, in: s..<n, kwEndstream) else { throw Rejection.malformedStream }
+                    let bodyLen = endPos - s
+                    let looksZlib = bodyLen >= 2 && base[s] == 0x78 && (base[s + 1] == 0x01 || base[s + 1] == 0x5E || base[s + 1] == 0x9C || base[s + 1] == 0xDA)
+                    if looksZlib || flateCount > 0 {
+                        try checkBoundedFlate(base.advanced(by: s), count: bodyLen, totalDecompressed: &totalDecompressed)
+                    }
+                    i = endPos + kwEndstream.count
+                    continue
+                }
+                if matches(base, n, at: i, kwObj), i + 4 < n, isAsciiWhitespace(base[i + 4]) {
+                    objects += 1
+                    if objects > maxObjects { throw Rejection.tooManyObjects }
+                }
+                if b == 0x28 { inStr = 1; i += 1 }
+                else if b == 0x5B {
+                    depth += 1; if depth > maxNestingDepth { throw Rejection.nestingTooDeep }; i += 1
+                } else if b == 0x5D { depth = max(0, depth - 1); i += 1 }
+                else if b == 0x3C && i + 1 < n && base[i + 1] == 0x3C {
+                    depth += 1; if depth > maxNestingDepth { throw Rejection.nestingTooDeep }; i += 2
+                } else if b == 0x3E && i + 1 < n && base[i + 1] == 0x3E {
+                    depth = max(0, depth - 1); i += 2
+                } else { i += 1 }
+            }
+        }
+    }
+
+    private static func checkBoundedFlate(_ ptr: UnsafePointer<UInt8>, count: Int, totalDecompressed: inout Int) throws {
+        guard count > 0 else { return }
+        var srcPtr = ptr, srcCount = count
+        if srcCount >= 2 {
+            let cmf = srcPtr[0], flg = srcPtr[1]
+            if (cmf & 0x0F) == 8 && ((UInt16(cmf) << 8) | UInt16(flg)) % 31 == 0 {
+                let headerLen = (flg & 0x20) != 0 ? 6 : 2
+                if srcCount >= headerLen { srcPtr = srcPtr.advanced(by: headerLen); srcCount -= headerLen }
+            }
+        }
+        guard srcCount > 0 else { return }
+        let chunkSize = 8_192
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuf.deallocate() }
+        var stream = compression_stream(dst_ptr: dstBuf, dst_size: chunkSize, src_ptr: srcPtr, src_size: srcCount, state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return }
+        defer { compression_stream_destroy(&stream) }
+        stream.src_ptr = srcPtr
+        stream.src_size = srcCount
+        var streamBytes = 0
+        while true {
+            stream.dst_ptr = dstBuf
+            stream.dst_size = chunkSize
+            let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+            let produced = chunkSize - stream.dst_size
+            if produced > 0 {
+                streamBytes += produced
+                totalDecompressed += produced
+                if streamBytes > maxSingleStreamBytes || totalDecompressed > maxTotalDecompressedBytes {
+                    throw Rejection.streamDecompressionLimit
+                }
+            }
+            if status == COMPRESSION_STATUS_OK {
+                if produced == 0 { return }
+            } else {
+                return
+            }
+        }
+    }
+
+    private static func isAsciiWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C || b == 0x0B
+    }
+
+    private static func matches(_ base: UnsafePointer<UInt8>, _ count: Int, at pos: Int, _ pat: [UInt8]) -> Bool {
+        let len = pat.count
+        guard pos >= 0, pos + len <= count else { return false }
+        for k in 0..<len where base[pos + k] != pat[k] { return false }
+        return true
+    }
+
+    private static func findFirst(_ base: UnsafePointer<UInt8>, _ count: Int, in range: Range<Int>, _ pat: [UInt8]) -> Int? {
+        let len = pat.count
+        guard len > 0, range.upperBound - range.lowerBound >= len else { return nil }
+        let lastStart = range.upperBound - len
+        var pos = range.lowerBound
+        while pos <= lastStart {
+            if base[pos] == pat[0] && matches(base, count, at: pos, pat) { return pos }
+            pos += 1
+        }
+        return nil
+    }
+
+    private static func findLast(_ base: UnsafePointer<UInt8>, _ count: Int, in range: Range<Int>, _ pat: [UInt8]) -> Int? {
+        let len = pat.count
+        guard len > 0, range.upperBound - range.lowerBound >= len else { return nil }
+        var pos = range.upperBound - len
+        while pos >= range.lowerBound {
+            if base[pos] == pat[0] && matches(base, count, at: pos, pat) { return pos }
+            if pos == range.lowerBound { break }
+            pos -= 1
+        }
+        return nil
+    }
+
+    private static func countOccurrences(_ base: UnsafePointer<UInt8>, _ count: Int, in range: Range<Int>, _ pat: [UInt8]) -> Int {
+        let len = pat.count
+        guard len > 0, range.upperBound - range.lowerBound >= len else { return 0 }
+        var hits = 0, pos = range.lowerBound
+        let lastStart = range.upperBound - len
+        while pos <= lastStart {
+            if base[pos] == pat[0] && matches(base, count, at: pos, pat) { hits += 1; pos += len } else { pos += 1 }
+        }
+        return hits
+    }
+}
+
 public struct LocalAttachment: Identifiable, Equatable, Sendable {
     public enum Kind: String, Equatable, Sendable { case file, pdf, document, image, audio, video }
 
@@ -172,6 +372,8 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     public static let maxCharacters = 12_000, maxTranscriptCharacters = 48_000
     public static let maxFileBytes = 25 * 1024 * 1024, maxMediaFileBytes = 500 * 1024 * 1024
     public static let maxMediaDurationSeconds: Double = 4 * 3600, maxVisionImageBytes = 1_500_000, maxVisionImageEdge = 1_600
+    public static let maxPDFPages = 200, maxVisionImagePixels: Int64 = 100_000_000
+    private static let maxRTFDEntries = 2_048
     public static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "tiff", "tif", "bmp", "gif"]
     public static let richDocumentExtensions: Set<String> = ["rtf", "rtfd", "docx", "doc", "odt"]
     public static let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aiff", "aif", "caf", "flac", "aac", "ogg", "opus"]
@@ -234,8 +436,21 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         return (resolved, name, ext)
     }
 
+    private static func readBoundedRegularFile(url: URL, maxBytes: Int, name: String) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw ReadError.unreadable(name) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw ReadError.unreadable(name) }
+        if st.st_size > Int64(maxBytes) { throw ReadError.unreadable("\(name) (exceeds \(max(1, maxBytes / (1024 * 1024))) MB)") }
+        guard let data = try? handle.read(upToCount: maxBytes + 1) else { throw ReadError.unreadable(name) }
+        guard data.count <= maxBytes else { throw ReadError.unreadable("\(name) (exceeds \(max(1, maxBytes / (1024 * 1024))) MB)") }
+        return data
+    }
+
     private static func fromPlainText(url: URL, name: String) throws -> LocalAttachment {
-        guard let data = try? Data(contentsOf: url) else { throw ReadError.unreadable(name) }
+        let data = try readBoundedRegularFile(url: url, maxBytes: maxFileBytes, name: name)
         let isUTF16 = data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))
         if !isUTF16 && data.prefix(4096).contains(0) { throw ReadError.unsupportedBinary(name) }
         guard let raw = isUTF16 ? String(data: data, encoding: .utf16) : (String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)) else {
@@ -251,22 +466,34 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     }
 
     private static func directoryByteSize(at dir: URL, limit: Int) -> Int {
-        guard let en = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsPackageDescendants]) else { return 0 }
-        var total = 0
-        for case let item as URL in en { if let sz = try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize { total += sz; if total >= limit { return total } } }
+        let keys: [URLResourceKey] = [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey]
+        guard let en = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants]) else { return limit }
+        var total = 0, visited = 0
+        for case let item as URL in en {
+            visited += 1
+            if visited > maxRTFDEntries { return limit }
+            guard let vals = try? item.resourceValues(forKeys: Set(keys)), vals.isSymbolicLink != true else { return limit }
+            if vals.isRegularFile == true, let sz = vals.fileSize {
+                total += sz
+                if total >= limit { return total }
+            }
+        }
         return total
     }
 
     private static func openUnlockedPDF(url: URL, name: String) throws -> PDFDocument {
-        guard let doc = PDFDocument(url: url) else { throw ReadError.unreadable(name) }
+        let data = try readBoundedRegularFile(url: url, maxBytes: maxFileBytes, name: name)
+        do { try PDFSafetyGuard.validate(data: data) }
+        catch let err as PDFSafetyGuard.Rejection { throw ReadError.unreadable("\(name) (\(err.localizedDescription))") }
+        guard let doc = PDFDocument(data: data) else { throw ReadError.unreadable(name) }
         if doc.isLocked { throw ReadError.unreadable("\(name) (password-protected PDF)") }
         return doc
     }
 
     private static func fromPDFSync(url: URL, name: String) throws -> LocalAttachment {
-        let doc = try openUnlockedPDF(url: url, name: name), totalPages = doc.pageCount
+        let doc = try openUnlockedPDF(url: url, name: name), totalPages = doc.pageCount, scanPages = min(totalPages, maxPDFPages)
         var pages: [String] = [], totalLen = 0
-        for i in 0..<totalPages {
+        for i in 0..<scanPages {
             if let t = doc.page(at: i)?.string?.trimmed, !t.isEmpty {
                 let block = "--- Page \(i + 1) of \(totalPages) ---\n\(t)"
                 pages.append(block); totalLen += block.count; if totalLen >= maxCharacters + 200 { break }
@@ -274,7 +501,7 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         }
         var raw = pages.joined(separator: "\n\n").trimmed
         if raw.isEmpty {
-            raw = (0..<min(totalPages, 12)).compactMap { i -> String? in
+            raw = (0..<min(scanPages, 12)).compactMap { i -> String? in
                 guard let cg = renderPDFPage(doc, at: i), let t = recognizeText(in: cg).trimmed.nilIfEmpty else { return nil }
                 return "--- Page \(i + 1) of \(totalPages) ---\n\(t)"
             }.joined(separator: "\n\n")
@@ -283,9 +510,9 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     }
 
     private static func fromPDFAsync(url: URL, name: String) async throws -> LocalAttachment {
-        let doc = try openUnlockedPDF(url: url, name: name), totalPages = doc.pageCount
+        let doc = try openUnlockedPDF(url: url, name: name), totalPages = doc.pageCount, scanPages = min(totalPages, maxPDFPages)
         var pages: [String] = [], totalLen = 0, totalTables = 0, ocrPagesUsed = 0
-        for i in 0..<totalPages {
+        for i in 0..<scanPages {
             try Task.checkCancellation()
             let nativeText = doc.page(at: i)?.string?.trimmed ?? ""; var pageBody = nativeText
             if (nativeText.isEmpty || nativeText.count < 80), ocrPagesUsed < 12, let cg = renderPDFPage(doc, at: i) {
@@ -304,14 +531,37 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         return try makeTextAttachment(name: name, kind: .pdf, raw: pages.joined(separator: "\n\n"), pageCount: totalPages, tableCount: totalTables)
     }
 
+    private static func richDocumentType(for url: URL) -> NSAttributedString.DocumentType? {
+        switch url.pathExtension.lowercased() {
+        case "rtf": return .rtf
+        case "rtfd": return .rtfd
+        case "docx": return .officeOpenXML
+        case "doc": return .docFormat
+        case "odt": return .openDocument
+        default: return nil
+        }
+    }
+
     private static func fromRichDocument(url: URL, name: String) throws -> LocalAttachment {
-        let extract: () -> String? = { (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string }
+        guard let docType = richDocumentType(for: url) else { throw ReadError.unsupportedBinary(name) }
+        let extract: () -> String? = {
+            (try? NSAttributedString(url: url, options: [.documentType: docType], documentAttributes: nil))?.string
+        }
         guard let raw = Thread.isMainThread ? extract() : DispatchQueue.main.sync(execute: extract) else { throw ReadError.unreadable(name) }
         return try makeTextAttachment(name: name, kind: .document, raw: raw)
     }
 
     private static func loadCGImage(url: URL, name: String) throws -> CGImage {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw ReadError.unreadable(name) }
+        let data = try readBoundedRegularFile(url: url, maxBytes: maxFileBytes, name: name)
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let wNum = props[kCGImagePropertyPixelWidth] as? NSNumber,
+              let hNum = props[kCGImagePropertyPixelHeight] as? NSNumber else { throw ReadError.unreadable(name) }
+        let w = wNum.int64Value, h = hNum.int64Value
+        guard w > 0, h > 0, w <= maxVisionImagePixels / h else {
+            throw ReadError.unreadable("\(name) (exceeds 100 MP image safety limit)")
+        }
+        guard let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw ReadError.unreadable(name) }
         return img
     }
 
@@ -420,15 +670,21 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         try Task.checkCancellation()
         let analyzer = SpeechAnalyzer(modules: [transcriber]), showHours = (validDuration ?? 0) >= 3600
         let collectTask = Task<[String], Error> {
-            var lines: [String] = []
+            var lines: [String] = [], collectedChars = 0
+            let maxCollected = maxTranscriptCharacters + 2_000
             for try await r in transcriber.results {
-                try Task.checkCancellation(); guard r.isFinal, let seg = String(r.text.characters).trimmed.nilIfEmpty else { continue }
-                lines.append("[\(Self.formatTimestamp(max(0, r.range.start.seconds.isFinite ? r.range.start.seconds : 0), includeHours: showHours))] \(seg)")
+                try Task.checkCancellation()
+                guard collectedChars < maxCollected, r.isFinal, let seg = String(r.text.characters).trimmed.nilIfEmpty else { continue }
+                let line = "[\(Self.formatTimestamp(max(0, r.range.start.seconds.isFinite ? r.range.start.seconds : 0), includeHours: showHours))] \(seg)"
+                lines.append(line)
+                collectedChars += line.count + 1
             }
             return lines
         }
         do {
             if kind == .audio, let audioFile = try? AVAudioFile(forReading: url) {
+                let fileDuration = audioFile.processingFormat.sampleRate > 0 ? Double(audioFile.length) / audioFile.processingFormat.sampleRate : 0
+                if fileDuration > maxMediaDurationSeconds { throw ReadError.unreadable("\(name) (exceeds 4-hour local transcription limit)") }
                 if let last = try await analyzer.analyzeSequence(from: audioFile) { try await analyzer.finalizeAndFinish(through: last) } else { await analyzer.cancelAndFinishNow() }
             } else {
                 guard let track = (try await asset.loadTracks(withMediaType: .audio)).first else { throw ReadError.empty(name) }
@@ -444,11 +700,17 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
                 let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
                 try await analyzer.prepareToAnalyze(in: fmt); try await analyzer.start(inputSequence: stream)
                 let ch = Int(fmt.channelCount), interleaved = fmt.isInterleaved
+                var decodedSeconds = 0.0
                 while reader.status == .reading {
                     if Task.isCancelled { reader.cancelReading(); cont.finish(); throw CancellationError() }
                     guard let sb = output.copyNextSampleBuffer() else { break }
                     if let pcm = Self.pcmBuffer(from: sb, format: fmt, channels: ch, interleaved: interleaved) {
                         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+                        if fmt.sampleRate > 0 { decodedSeconds += Double(pcm.frameLength) / fmt.sampleRate }
+                        if decodedSeconds > maxMediaDurationSeconds || (pts.isValid && pts.seconds.isFinite && pts.seconds > maxMediaDurationSeconds) {
+                            reader.cancelReading(); cont.finish()
+                            throw ReadError.unreadable("\(name) (exceeds 4-hour local transcription limit)")
+                        }
                         cont.yield(AnalyzerInput(buffer: pcm, bufferStartTime: pts.isValid ? pts : nil))
                     }
                 }
@@ -509,9 +771,10 @@ public enum ApprovedFolderSearch {
             if !terms.contains(tok) { terms.append(tok) }; if terms.count >= 12 { break }
         }
         guard !terms.isEmpty else { return [] }
-        let fm = FileManager.default; var candidates: [Match] = [], scanned = 0
-        let maxFiles = 600, maxFileBytes = 512 * 1024, maxDevDocsBytes = 100 * 1024 * 1024
+        let fm = FileManager.default; var candidates: [Match] = [], scanned = 0, visited = 0
+        let maxFiles = 600, maxVisitedEntries = 20_000, maxFileBytes = 512 * 1024, maxDevDocsBytes = 100 * 1024 * 1024
         for folderPath in folders {
+            if scanned >= maxFiles || visited >= maxVisitedEntries { break }
             let rootURL = URL(filePath: folderPath).resolvingSymlinksInPath().standardizedFileURL
             guard fm.fileExists(atPath: rootURL.path),
                   let en = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isHiddenKey], options: [.skipsPackageDescendants])
@@ -519,7 +782,8 @@ public enum ApprovedFolderSearch {
             let isDevDocs = rootURL.lastPathComponent.lowercased() == "devdocs"
             let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/", rootComps = rootURL.pathComponents.count
             for case let fileURL as URL in en {
-                if scanned >= maxFiles { break }
+                visited += 1
+                if scanned >= maxFiles || visited > maxVisitedEntries { break }
                 let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
                 if vals?.isSymbolicLink == true { continue }
                 let rawName = fileURL.lastPathComponent, rawLower = rawName.lowercased()
@@ -537,11 +801,11 @@ public enum ApprovedFolderSearch {
                 let displayPath = "\(rootURL.lastPathComponent)/\(rel)", lowerPath = displayPath.lowercased()
                 if fileSize > maxFileBytes {
                     guard isDevDocs, ext == "json", fileSize <= maxDevDocsBytes else { continue }
-                    scanned += 1; if let m = scanLargeFile(at: resolved, displayPath: displayPath, lowerPath: lowerPath, terms: terms) { candidates.append(m) }
+                    scanned += 1; if let m = scanLargeFile(at: resolved, displayPath: displayPath, lowerPath: lowerPath, terms: terms, maxBytes: maxDevDocsBytes) { candidates.append(m) }
                     continue
                 }
                 scanned += 1
-                guard let content = try? String(contentsOf: resolved, encoding: .utf8), !content.isEmpty else { continue }
+                guard case .success(let content) = SafeLocalFileReader.readUTF8(url: resolved, maxBytes: maxFileBytes), !content.isEmpty else { continue }
                 let lowerContent = content.lowercased(); var score = 0, firstRange: Range<String.Index>?
                 for term in terms {
                     if lowerPath.contains(term) { score += 5 }
@@ -560,11 +824,16 @@ public enum ApprovedFolderSearch {
         return selected
     }
 
-    private static func scanLargeFile(at url: URL, displayPath: String, lowerPath: String, terms: [String]) -> Match? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }; defer { try? handle.close() }
-        var matched: Set<String> = [], bestSnippet: String?, bestCount = 0
+    private static func scanLargeFile(at url: URL, displayPath: String, lowerPath: String, terms: [String], maxBytes: Int = 100 * 1024 * 1024) -> Match? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? handle.close() }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        var matched: Set<String> = [], bestSnippet: String?, bestCount = 0, totalRead = 0
         let pathScore = terms.reduce(0) { $0 + (lowerPath.contains($1) ? 5 : 0) }
-        while let data = try? handle.read(upToCount: 256 * 1024), !data.isEmpty {
+        while totalRead < maxBytes, let data = try? handle.read(upToCount: min(256 * 1024, maxBytes - totalRead)), !data.isEmpty {
+            totalRead += data.count
             let chunk = String(decoding: data, as: UTF8.self), lower = chunk.lowercased(); var count = 0, first: Range<String.Index>?
             for term in terms { if let r = lower.range(of: term) { matched.insert(term); count += 1; if first == nil { first = r } } }
             if count > bestCount, let first { bestCount = count; bestSnippet = makeSnippet(from: chunk, lowerContent: lower, around: first, maxLength: 900) }

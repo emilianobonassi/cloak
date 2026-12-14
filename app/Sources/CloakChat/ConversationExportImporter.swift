@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ImportedConversation: Identifiable, Equatable, Sendable {
@@ -60,6 +61,44 @@ public enum ConversationExportImporter {
     }
 
     public static let maxExportFileBytes = 250 * 1024 * 1024, maxExtractedJSONBytes = 150 * 1024 * 1024
+    public static let maxConversations = 10_000, maxMessagesPerConversation = 5_000, maxUnzipSeconds: TimeInterval = 30.0
+
+    private final class SubprocessWatchdog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var proc: Process?
+        private var timedOutFlag = false
+        init(_ proc: Process) { self.proc = proc }
+        func triggerTimeout() {
+            let target: Process? = lock.withLock {
+                timedOutFlag = true
+                let active = proc
+                proc = nil
+                return active
+            }
+            if let target, target.isRunning { target.terminate() }
+        }
+        func disarm() -> Bool {
+            lock.withLock {
+                proc = nil
+                return timedOutFlag
+            }
+        }
+    }
+
+    private static func readBoundedRegularFile(at url: URL, maxBytes: Int, displayName: String, limitLabel: String) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw ImportError("Could not read \(displayName).") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw ImportError("Choose a ChatGPT or Claude export file (.json or .zip).")
+        }
+        if st.st_size > Int64(maxBytes) { throw ImportError("This JSON export exceeds the \(limitLabel) local import limit.") }
+        guard let data = try handle.read(upToCount: maxBytes + 1) else { throw ImportError("Could not read \(displayName).") }
+        guard data.count <= maxBytes else { throw ImportError("This JSON export exceeds the \(limitLabel) local import limit.") }
+        return data
+    }
 
     public static func load(from url: URL, detectSecrets: (String) -> [String] = { _ in [] }) throws -> ConversationExportLoadResult {
         let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -69,16 +108,14 @@ public enum ConversationExportImporter {
         let jsonData: Data
         if resolved.pathExtension.lowercased() == "zip" || hasZipMagic(at: resolved) { jsonData = try extractConversationsJSONFromZip(at: resolved) }
         else {
-            let h = try FileHandle(forReadingFrom: resolved); defer { try? h.close() }
-            guard let data = try h.read(upToCount: maxExtractedJSONBytes + 1) else { throw ImportError("Could not read \(url.lastPathComponent).") }
-            guard data.count <= maxExtractedJSONBytes else { throw ImportError("This JSON export exceeds the 150 MB local import limit.") }
-            jsonData = data
+            jsonData = try readBoundedRegularFile(at: resolved, maxBytes: maxExtractedJSONBytes, displayName: url.lastPathComponent, limitLabel: "150 MB")
         }
         return try parse(jsonData: jsonData, detectSecrets: detectSecrets)
     }
 
     public static func parse(jsonData: Data, detectSecrets: (String) -> [String] = { _ in [] }) throws -> ConversationExportLoadResult {
         guard !jsonData.isEmpty else { throw ImportError("This export file is empty.") }
+        guard jsonData.count <= maxExtractedJSONBytes else { throw ImportError("This JSON export exceeds the 150 MB local import limit.") }
         let obj: Any
         do { obj = try JSONSerialization.jsonObject(with: jsonData, options: []) }
         catch { throw ImportError("Could not parse JSON in this export. Choose a ChatGPT or Claude conversations.json or export .zip.") }
@@ -86,11 +123,15 @@ public enum ConversationExportImporter {
             throw ImportError("Unsupported export format. Expected a ChatGPT or Claude conversations.json file.")
         }
         guard !rawArray.isEmpty else { throw ImportError("No conversations found in this export.") }
+        guard rawArray.count <= maxConversations else {
+            throw ImportError("This export contains \(rawArray.count) conversations, exceeding the \(maxConversations) conversation local import limit.")
+        }
         let resolvedProvider: ImportedConversation.Provider = rawArray.contains(where: { $0["mapping"] is [String: Any] }) ? .chatGPT
             : (rawArray.contains(where: { $0["chat_messages"] is [[String: Any]] }) ? .claude : { return .privateInbox }())
         guard resolvedProvider != .privateInbox else { throw ImportError("Unrecognized conversation structure. Choose a ChatGPT or Claude export.") }
         var conversations: [ImportedConversation] = [], skippedEmpty = 0, totalSecretWarnings = 0
         for (i, item) in rawArray.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
             let conv = resolvedProvider == .chatGPT ? parseChatGPTConversation(item, fallbackID: "chatgpt-\(i)", detectSecrets: detectSecrets) : parseClaudeConversation(item, fallbackID: "claude-\(i)", detectSecrets: detectSecrets)
             if let conv, conv.userMessageCount > 0 { if conv.hasSecretWarnings { totalSecretWarnings += 1 }; conversations.append(conv) } else { skippedEmpty += 1 }
         }
@@ -102,16 +143,18 @@ public enum ConversationExportImporter {
     private static func parseChatGPTConversation(_ dict: [String: Any], fallbackID: String, detectSecrets: (String) -> [String]) -> ImportedConversation? {
         guard let mapping = dict["mapping"] as? [String: [String: Any]], !mapping.isEmpty else { return nil }
         var ordered: [String] = [], visited = Set<String>()
+        let nodeCap = maxMessagesPerConversation * 2
         if let cur = dict["current_node"] as? String, mapping[cur] != nil {
             var cursor: String? = cur
-            while let id = cursor, visited.insert(id).inserted, let node = mapping[id] { ordered.append(id); cursor = node["parent"] as? String }
+            while let id = cursor, ordered.count < nodeCap, visited.insert(id).inserted, let node = mapping[id] { ordered.append(id); cursor = node["parent"] as? String }
             ordered.reverse()
         } else {
             var cursor = mapping.compactMap { k, n -> String? in (n["parent"] as? String).flatMap { mapping[$0] != nil ? nil : k } ?? k }.sorted().first ?? mapping.keys.sorted().first
-            while let id = cursor, visited.insert(id).inserted, let node = mapping[id] { ordered.append(id); cursor = (node["children"] as? [String])?.last }
+            while let id = cursor, ordered.count < nodeCap, visited.insert(id).inserted, let node = mapping[id] { ordered.append(id); cursor = (node["children"] as? [String])?.last }
         }
         var messages: [ImportedConversation.Message] = [], secrets = Set<String>()
         for nodeID in ordered {
+            if messages.count >= maxMessagesPerConversation { break }
             guard let msg = mapping[nodeID]?["message"] as? [String: Any], let rawRole = (msg["author"] as? [String: Any])?["role"] as? String,
                   (msg["metadata"] as? [String: Any])?["is_visually_hidden_from_conversation"] as? Bool != true, let content = msg["content"] as? [String: Any] else { continue }
             let role: ImportedConversation.Message.Role; switch rawRole.lowercased() { case "user": role = .user; case "assistant": role = .assistant; default: continue }
@@ -129,6 +172,7 @@ public enum ConversationExportImporter {
         guard let rawMessages = dict["chat_messages"] as? [[String: Any]], !rawMessages.isEmpty else { return nil }
         var messages: [ImportedConversation.Message] = [], secrets = Set<String>()
         for raw in rawMessages {
+            if messages.count >= maxMessagesPerConversation { break }
             guard let sender = (raw["sender"] as? String) ?? (raw["role"] as? String) else { continue }
             let role: ImportedConversation.Message.Role; switch sender.lowercased() { case "human", "user": role = .user; case "assistant": role = .assistant; default: continue }
             let blocks = (raw["content"] as? [[String: Any]])?.compactMap { ((($0["type"] as? String)?.lowercased() ?? "text") == "text") ? $0["text"] as? String : nil } ?? []
@@ -142,7 +186,11 @@ public enum ConversationExportImporter {
     }
 
     private static func hasZipMagic(at url: URL) -> Bool {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return false }; defer { try? h.close() }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? h.close() }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
         guard let hdr = try? h.read(upToCount: 4), hdr.count == 4 else { return false }
         return hdr[0] == 0x50 && hdr[1] == 0x4B && (hdr[2] == 0x03 || hdr[2] == 0x05)
     }
@@ -173,10 +221,19 @@ public enum ConversationExportImporter {
     }
 
     private static func runUnzip(arguments: [String], maxBytes: Int) throws -> Data {
+        if Task.isCancelled { throw CancellationError() }
         let proc = Process(); proc.executableURL = URL(filePath: "/usr/bin/unzip"); proc.arguments = arguments
         let stdout = Pipe(); proc.standardInput = FileHandle.nullDevice; proc.standardOutput = stdout; proc.standardError = FileHandle.nullDevice; try proc.run()
+        let watchdog = SubprocessWatchdog(proc)
+        let timer = DispatchWorkItem { watchdog.triggerTimeout() }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + maxUnzipSeconds, execute: timer)
+        defer { timer.cancel(); _ = watchdog.disarm() }
         var data = Data()
         while let chunk = try stdout.fileHandleForReading.read(upToCount: 65_536), !chunk.isEmpty {
+            if Task.isCancelled {
+                try? stdout.fileHandleForReading.close(); proc.terminate(); proc.waitUntilExit()
+                throw CancellationError()
+            }
             if data.count + chunk.count > maxBytes {
                 try? stdout.fileHandleForReading.close(); proc.terminate(); proc.waitUntilExit()
                 throw ImportError("This ZIP entry exceeds the local import size limit.")
@@ -184,6 +241,8 @@ public enum ConversationExportImporter {
             data.append(chunk)
         }
         proc.waitUntilExit()
+        if watchdog.disarm() { throw ImportError("Timed out reading this ZIP archive.") }
+        if Task.isCancelled { throw CancellationError() }
         guard proc.terminationStatus == 0 else { throw ImportError("Could not read this ZIP archive. Ensure it is a valid ChatGPT or Claude export.") }
         return data
     }

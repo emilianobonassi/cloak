@@ -20,6 +20,8 @@ const NOT_YET_READ: &[&str] = &["heic", "heif", "tiff", "tif", "rtfd", "doc", "a
 const OCR_LIMIT: Duration = Duration::from_secs(240);
 const MOST_MEDIA_SECONDS: f64 = 4.0 * 3600.0;
 const MEDIA_OPENING: Duration = Duration::from_secs(120);
+const MAX_HELPER_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_MEDIA_HEADER_LINE_BYTES: usize = 4_096;
 
 #[cfg(windows)] fn powershell_path() -> Option<PathBuf> { platform_io::system_powershell().ok() }
 #[cfg(not(windows))] fn powershell_path() -> Option<PathBuf> { None }
@@ -46,16 +48,29 @@ async fn read_picture_text(powershell: Option<&Path>, file: &[u8], pages: Option
     let mut child = cmd.spawn().map_err(|_| Unread::Failed(START))?;
     #[cfg(windows)] let _job = child.id().and_then(|pid| ProcessJobObject::attach_pid(pid).ok());
     let mut input = child.stdin.take().ok_or(Unread::Failed(STOPPED))?;
+    let stdout = child.stdout.take().ok_or(Unread::Failed(STOPPED))?;
     let run = async {
-        input.write_all(file).await.map_err(|_| Unread::Failed(STOPPED))?;
-        drop(input);
-        let out = child.wait_with_output().await.map_err(|_| Unread::Failed(STOPPED))?;
-        match out.status.code() { Some(0) => {} Some(2) => return Err(Unread::NoReader), _ => return Err(Unread::Failed(STOPPED)) }
-        let texts: Vec<String> = serde_json::from_slice(&out.stdout).map_err(|_| Unread::Failed(STOPPED))?;
+        let write_stdin = async {
+            input.write_all(file).await.map_err(|_| Unread::Failed(STOPPED))?;
+            drop(input);
+            Ok::<(), Unread>(())
+        };
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            stdout.take(MAX_HELPER_STDOUT_BYTES + 1).read_to_end(&mut buf).await.map_err(|_| Unread::Failed(STOPPED))?;
+            if buf.len() as u64 > MAX_HELPER_STDOUT_BYTES { return Err(Unread::Failed(STOPPED)); }
+            Ok::<Vec<u8>, Unread>(buf)
+        };
+        let ((), out_bytes) = tokio::try_join!(write_stdin, read_stdout)?;
+        let status = child.wait().await.map_err(|_| Unread::Failed(STOPPED))?;
+        match status.code() { Some(0) => {} Some(2) => return Err(Unread::NoReader), _ => return Err(Unread::Failed(STOPPED)) }
+        let texts: Vec<String> = serde_json::from_slice(&out_bytes).map_err(|_| Unread::Failed(STOPPED))?;
         if texts.len() != pages.map_or(1, <[usize]>::len) { return Err(Unread::Failed(STOPPED)); }
         Ok(texts.into_iter().map(|t| t.trim().to_string()).collect())
     };
-    tokio::time::timeout(OCR_LIMIT, run).await.map_err(|_| Unread::Failed("Windows' text reader took too long."))?
+    let res = tokio::time::timeout(OCR_LIMIT, run).await.map_err(|_| Unread::Failed("Windows' text reader took too long."));
+    if !matches!(&res, Ok(Ok(_))) { let _ = child.start_kill(); }
+    res?
 }
 
 struct Transcript { seconds: f64, locale: String, phrases: Vec<(f64, String)> }
@@ -81,21 +96,25 @@ async fn read_media_transcript(powershell: Option<&Path>, recording: &Path) -> R
     let _job = child.id().and_then(|pid| ProcessJobObject::attach_pid(pid).ok()).ok_or(Untranscribed::Failed(START))?;
     let mut said = BufReader::new(child.stdout.take().ok_or(Untranscribed::Failed(STOPPED))?);
     let slow = |_| Untranscribed::Failed("Windows Speech took too long.");
-    let mut first = String::new();
+    let mut first_buf = Vec::new();
     tokio::time::timeout(MEDIA_OPENING, async {
-        if said.read_line(&mut first).await.map_err(|_| Untranscribed::Failed(STOPPED))? == 0 {
+        if (&mut said).take(MAX_MEDIA_HEADER_LINE_BYTES as u64 + 1).read_until(b'\n', &mut first_buf).await.map_err(|_| Untranscribed::Failed(STOPPED))? == 0 {
             return Err(Untranscribed::ended(child.wait().await.map_err(|_| Untranscribed::Failed(STOPPED))?.code()));
         }
+        if first_buf.len() > MAX_MEDIA_HEADER_LINE_BYTES { return Err(Untranscribed::Failed(STOPPED)); }
         Ok(())
     }).await.map_err(slow)??;
+    let first = String::from_utf8(first_buf).map_err(|_| Untranscribed::Failed(STOPPED))?;
     let (length, locale) = first.trim_end().split_once(' ').ok_or(Untranscribed::Failed(STOPPED))?;
     let length = ticks(length)?;
     if length > MOST_MEDIA_SECONDS { return Err(Untranscribed::TooLong); }
-    let mut rest = String::new();
+    let mut rest_buf = Vec::new();
     tokio::time::timeout(MEDIA_OPENING + Duration::from_secs_f64(length * 2.0), async {
-        said.read_to_string(&mut rest).await.map_err(|_| Untranscribed::Failed(STOPPED))?;
+        (&mut said).take(MAX_HELPER_STDOUT_BYTES + 1).read_to_end(&mut rest_buf).await.map_err(|_| Untranscribed::Failed(STOPPED))?;
+        if rest_buf.len() as u64 > MAX_HELPER_STDOUT_BYTES { return Err(Untranscribed::Failed(STOPPED)); }
         match child.wait().await.map_err(|_| Untranscribed::Failed(STOPPED))?.code() { Some(0) => Ok(()), c => Err(Untranscribed::ended(c)) }
     }).await.map_err(slow)??;
+    let rest = String::from_utf8(rest_buf).map_err(|_| Untranscribed::Failed(STOPPED))?;
     let mut phrases = Vec::new();
     for line in rest.lines() {
         let (at, words) = line.split_once(' ').ok_or(Untranscribed::Failed(STOPPED))?;

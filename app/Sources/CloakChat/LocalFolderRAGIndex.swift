@@ -61,7 +61,8 @@ public enum LocalLibraryOriginal {
     public static func read(_ hit: LocalFolderRAGHit, folders: [String]?) -> Self? {
         guard let url = hit.sourceURL?.standardizedFileURL, LocalFolderRAGIndex.isAllowedFile(url), let data = sourceBytes(url, folders: folders) else { return nil }
         if let index = hit.pageIndex {
-            guard let pdf = PDFDocument(data: data), let page = pdf.page(at: index), let text = page.string,
+            guard (try? PDFSafetyGuard.validate(data: data)) != nil,
+                  let pdf = PDFDocument(data: data), let page = pdf.page(at: index), let text = page.string,
                   let range = hit.sourceRange(in: text), let selection = page.selection(for: range) else { return nil }
             return .pdf(pdf, selection)
         }
@@ -112,7 +113,7 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
         ".git", ".hg", ".svn", ".obsidian", ".trash", "node_modules", ".build", "build", "DerivedData", "target", "_build", "deps", ".venv", "venv", "__pycache__", ".next", ".nuxt", "dist", "Pods", ".swiftpm", ".cache", ".gradle", "vendor",
     ]
     fileprivate static let maxFileBytes = 2 * 1024 * 1024
-    private static let maxFilesPerFolder = 4_000, maxChunksPerFile = 64, targetChunkChars = 1_100, overlapLines = 3
+    private static let maxFilesPerFolder = 4_000, maxVisitedEntriesPerFolder = 40_000, maxChunksPerFile = 64, maxPDFPages = 200, targetChunkChars = 1_100, overlapLines = 3
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private let databaseURL: URL, lock = NSLock()
@@ -162,9 +163,10 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
                 guard let en = fm.enumerator(at: rootURL, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants],
                                              errorHandler: { url, _ in unreadableFiles.append(url.lastPathComponent); return true })
                 else { unreadableDirs.append(rootPath); continue }
-                var scanned = 0
+                var scanned = 0, visited = 0
                 for case let fileURL as URL in en {
                     try check()
+                    visited += 1; if visited > Self.maxVisitedEntriesPerFolder { break }
                     guard let vals = try? fileURL.resourceValues(forKeys: keys), vals.isSymbolicLink != true else { continue }
                     if vals.isDirectory == true { if Self.excludedDirectories.contains(fileURL.lastPathComponent) { en.skipDescendants() }; continue }
                     guard vals.isRegularFile == true else { continue }
@@ -177,7 +179,7 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
                     seenPaths.insert(fullPath)
                     if let cached = existingMeta[fullPath], abs(cached.mtime - mtime) < 0.001, cached.size == fileSize { continue }
                     let relSuffix = fullPath.hasPrefix(rootPath + "/") ? String(fullPath.dropFirst(rootPath.count + 1)) : fileURL.lastPathComponent
-                    let chunks = Self.extractChunks(from: fileURL, folder: rootPath); try check()
+                    let chunks = try Self.extractChunks(from: fileURL, folder: rootPath, check: check); try check()
                     replaceFileLocked(path: fullPath, rootPath: rootPath, relativePath: "\(rootName)/\(relSuffix)", mtime: mtime, size: fileSize, chunks: chunks)
                 }
             }
@@ -299,23 +301,29 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
 
     private struct Chunk { let citation: String, content: String }
 
-    private static func extractChunks(from url: URL, folder: String) -> [Chunk] {
+    private static func extractChunks(from url: URL, folder: String, check: () throws -> Void) rethrows -> [Chunk] {
         guard let data = LocalLibraryOriginal.sourceBytes(url.standardizedFileURL, folders: [folder]) else { return [] }
-        if url.pathExtension.lowercased() == "pdf" { return extractPDFChunks(from: data) }
+        if url.pathExtension.lowercased() == "pdf" { return try extractPDFChunks(from: data, check: check) }
         guard !data.prefix(4096).contains(0), let text = String(data: data, encoding: .utf8) else { return [] }
         return chunkTextByLines(text)
     }
 
-    private static func extractPDFChunks(from data: Data) -> [Chunk] {
-        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else { return [] }
-        return (0..<doc.pageCount).flatMap { idx -> [Chunk] in
-            guard let raw = doc.page(at: idx)?.string else { return [] }
+    private static func extractPDFChunks(from data: Data, check: () throws -> Void) rethrows -> [Chunk] {
+        guard (try? PDFSafetyGuard.validate(data: data)) != nil, let doc = PDFDocument(data: data), doc.pageCount > 0 else { return [] }
+        var chunks: [Chunk] = []
+        let pageLimit = min(doc.pageCount, maxPDFPages)
+        for idx in 0..<pageLimit {
+            try check()
+            if chunks.count >= maxChunksPerFile { break }
+            guard let raw = doc.page(at: idx)?.string else { continue }
             let passages = pdfPassageRanges(raw)
-            return passages.enumerated().map { part, range in
-                Chunk(citation: passages.count == 1 ? "p.\(idx + 1)" : "p.\(idx + 1) · passage \(part + 1)",
-                      content: raw[range].trimmingCharacters(in: .whitespacesAndNewlines))
+            for (part, range) in passages.enumerated() {
+                if chunks.count >= maxChunksPerFile { break }
+                chunks.append(Chunk(citation: passages.count == 1 ? "p.\(idx + 1)" : "p.\(idx + 1) · passage \(part + 1)",
+                                    content: raw[range].trimmingCharacters(in: .whitespacesAndNewlines)))
             }
         }
+        return chunks
     }
 
     fileprivate static func pdfPassageRanges(_ raw: String) -> [Range<String.Index>] {

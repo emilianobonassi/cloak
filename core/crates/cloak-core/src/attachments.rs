@@ -16,6 +16,13 @@ const MAX_PDF_SINGLE_STREAM_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PDF_NESTING_DEPTH: usize = 64;
 const MAX_PDF_OBJECTS: usize = 20_000;
+const MAX_PDF_STREAMS: usize = 4_096;
+const MAX_PDF_PAGES_SCAN: usize = 200;
+const MAX_PDF_FILTER_LOOKBACK: usize = 4_096;
+const MAX_RTF_BYTES: usize = 25 * 1024 * 1024;
+const MAX_RTF_DEPTH: usize = 256;
+const MAX_EXTRACTED_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_XML_TAG_CHARS: usize = 4_096;
 const MAX_VISION_IMAGE_PIXELS: u64 = 100_000_000;
 const MAX_PDF_PAGES_READ: usize = 12;
 const SPARSE_PAGE_CHARS: usize = 80;
@@ -60,16 +67,41 @@ impl PdfPages {
     }
 }
 
-/// Pre-validates PDF size, nesting depth, object count, chained Flate bombs, and bounded stream
-/// decompression BEFORE invoking `lopdf::Document::load_mem` (CRS-5).
-pub(crate) fn safe_load_pdf(bytes: &[u8]) -> Result<lopdf::Document, String> {
+/// Pre-validates PDF size, nesting depth, object/stream count, chained Flate bombs, and bounded
+/// stream decompression BEFORE invoking `lopdf::Document::load_mem` (CRS-5).
+pub fn validate_pdf_safety(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_PDF_BYTES { return Err("PDF exceeds 25 MiB limit".into()); }
     if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") { return Err("unreadable PDF".into()); }
-    let (mut i, mut depth, mut objects, mut in_str, mut total_decomp) = (0usize, 0usize, 0usize, 0usize, 0u64);
+    let (mut i, mut depth, mut objects, mut streams, mut in_str, mut total_decomp) = (0usize, 0usize, 0usize, 0usize, 0usize, 0u64);
     while i < bytes.len() {
-        if in_str > 0 { match bytes[i] { b'\\' => i += 2, b'(' => { in_str += 1; i += 1; } b')' => { in_str -= 1; i += 1; } _ => i += 1 } continue; }
+        if in_str > 0 {
+            match bytes[i] {
+                b'\\' => i = (i + 2).min(bytes.len()),
+                b'(' => {
+                    in_str += 1;
+                    if in_str > MAX_PDF_NESTING_DEPTH { return Err("PDF nesting too deep".into()); }
+                    i += 1;
+                }
+                b')' => { in_str -= 1; i += 1; }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' { i += 1; }
+            continue;
+        }
         if bytes[i..].starts_with(b"stream") && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'>') && bytes.get(i + 6).is_some_and(|&b| b == b'\r' || b == b'\n') {
-            let head = &bytes[i.saturating_sub(512)..i];
+            streams += 1;
+            if streams > MAX_PDF_STREAMS { return Err("PDF exceeds stream limit".into()); }
+            let raw_head = &bytes[i.saturating_sub(MAX_PDF_FILTER_LOOKBACK)..i];
+            let boundary = raw_head.windows(9).rposition(|w| w == b"endstream")
+                .map(|p| p + 9)
+                .into_iter()
+                .chain(raw_head.windows(6).rposition(|w| w == b"endobj").map(|p| p + 6))
+                .max()
+                .unwrap_or(0);
+            let head = &raw_head[boundary..];
             if head.windows(12).filter(|w| *w == b"/FlateDecode").count() > 1 { return Err("PDF has chained FlateDecode filters".into()); }
             let mut s = i + 6 + usize::from(bytes.get(i + 6) == Some(&b'\r'));
             if bytes.get(s) == Some(&b'\n') { s += 1; }
@@ -95,16 +127,21 @@ pub(crate) fn safe_load_pdf(bytes: &[u8]) -> Result<lopdf::Document, String> {
             _ => i += 1,
         }
     }
+    Ok(())
+}
+
+pub(crate) fn safe_load_pdf(bytes: &[u8]) -> Result<lopdf::Document, String> {
+    validate_pdf_safety(bytes)?;
     lopdf::Document::load_mem(bytes).map_err(|e| { let l = e.to_string().to_ascii_lowercase(); if l.contains("encrypt") || l.contains("password") { "password-protected PDF" } else { "unreadable PDF" }.into() })
 }
 
-/// Extracts each PDF page's own text up to `max_chars + 400`.
+/// Extracts each PDF page's own text up to `max_chars + 400` and at most `MAX_PDF_PAGES_SCAN` pages.
 pub fn read_pdf_pages(bytes: &[u8], max_chars: usize) -> Result<PdfPages, String> {
     let doc = safe_load_pdf(bytes)?;
     if doc.is_encrypted() && doc.encryption_state.is_none() { return Err("password-protected PDF".into()); }
     let (pages, stop_after, mut texts, mut total_chars) = (doc.get_pages(), max_chars.saturating_add(PDF_OVERRUN_CHARS), Vec::new(), 0usize);
     let total = pages.len();
-    for (page_num, _) in pages {
+    for (page_num, _) in pages.into_iter().take(MAX_PDF_PAGES_SCAN) {
         let text = doc.extract_text(&[page_num]).map(|r| r.trim().to_string()).unwrap_or_default();
         if !text.is_empty() { total_chars += format!("--- Page {page_num} of {total} ---\n{text}").chars().count(); }
         texts.push(text);
@@ -115,6 +152,9 @@ pub fn read_pdf_pages(bytes: &[u8], max_chars: usize) -> Result<PdfPages, String
 
 /// Extracts plain text from an RTF document, skipping header/destination groups.
 pub fn extract_rtf_text(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_RTF_BYTES {
+        return Err("RTF exceeds 25 MiB limit".into());
+    }
     let input = String::from_utf8_lossy(bytes);
     if !input.trim_start().starts_with("{\\rtf") {
         return Err("unreadable RTF".into());
@@ -125,15 +165,16 @@ pub fn extract_rtf_text(bytes: &[u8]) -> Result<String, String> {
     let mut out = String::new();
 
     let emit = |out: &mut String, skip_depth: Option<usize>, pending_skip: &mut usize, ch: char| {
-        if skip_depth.is_none() {
+        if skip_depth.is_none() && out.len() < MAX_EXTRACTED_TEXT_BYTES {
             if *pending_skip > 0 { *pending_skip -= 1; } else { out.push(ch); }
         }
     };
 
-    while i < chars.len() {
+    while i < chars.len() && out.len() < MAX_EXTRACTED_TEXT_BYTES {
         match chars[i] {
             '{' => {
                 depth += 1;
+                if depth > MAX_RTF_DEPTH { return Err("RTF nesting too deep".into()); }
                 i += 1;
                 if skip_depth.is_none() && i + 1 < chars.len() && chars[i] == '\\' && chars[i + 1] == '*' {
                     skip_depth = Some(depth);
@@ -331,9 +372,14 @@ fn extract_xml_document_text(xml: &str, para: &[&str], br: &[&str], tab: &[&str]
     let mut out = String::new();
     let mut chars = xml.chars().peekable();
     while let Some(ch) = chars.next() {
+        if out.len() >= MAX_EXTRACTED_TEXT_BYTES { break; }
         match ch {
             '<' => {
-                let tag: String = chars.by_ref().take_while(|&c| c != '>').collect();
+                let mut tag = String::new();
+                for tc in chars.by_ref() {
+                    if tc == '>' { break; }
+                    if tag.len() < MAX_XML_TAG_CHARS { tag.push(tc); }
+                }
                 let trimmed = tag.trim();
                 if trimmed.starts_with(['?', '!']) { continue; }
                 let closing = trimmed.starts_with('/');
@@ -459,5 +505,24 @@ mod tests {
         assert!(inspect_image_attachment("png", &png_header(640, 480)[..20]).is_err());
         assert!(inspect_image_attachment("jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 0x00]).is_err());
         assert!(inspect_image_attachment("png", b"").is_err());
+    }
+
+    #[test]
+    fn pdf_long_dict_chained_flate_stream_cap_and_rtf_limits_hold() {
+        // Chained /FlateDecode hidden behind a >512-byte stream dictionary is caught.
+        let pad = " ".repeat(700);
+        let chained = format!("%PDF-1.7\n1 0 obj << /Filter [/FlateDecode {pad} /FlateDecode] >>\nstream\n\nendstream\nendobj\n");
+        assert!(validate_pdf_safety(chained.as_bytes()).unwrap_err().contains("chained FlateDecode"));
+
+        // Excessive stream count fails before lopdf parses.
+        let mut many_streams = b"%PDF-1.7\n".to_vec();
+        for idx in 0..=MAX_PDF_STREAMS {
+            many_streams.extend_from_slice(format!("{idx} 0 obj <<>>\nstream\nx\nendstream\nendobj\n").as_bytes());
+        }
+        assert!(validate_pdf_safety(&many_streams).unwrap_err().contains("stream limit"));
+
+        // Deeply nested or oversized RTF is rejected cleanly.
+        let deep_rtf = format!("{{\\rtf1{}{}}}", "{".repeat(MAX_RTF_DEPTH + 10), "}".repeat(MAX_RTF_DEPTH + 10));
+        assert!(extract_rtf_text(deep_rtf.as_bytes()).unwrap_err().contains("nesting too deep"));
     }
 }

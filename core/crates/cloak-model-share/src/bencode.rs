@@ -11,6 +11,9 @@ pub const MAX_TORRENT_FILES: usize = 4_096;
 pub const MAX_PATH_COMPONENTS: usize = 32;
 pub const MAX_PATH_UTF8_BYTES: usize = 1_024;
 const MAX_BENCODE_DEPTH: usize = 32;
+const MAX_BENCODE_NODES: usize = 500_000;
+const MAX_ANNOUNCE_URLS: usize = 256;
+const MAX_WEBSEED_URLS: usize = 64;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -158,10 +161,12 @@ enum BVal<'a> {
     Dict(Vec<BDictEntry<'a>>),
 }
 
-struct BDecoder<'a> { raw: &'a [u8], pos: usize }
+struct BDecoder<'a> { raw: &'a [u8], pos: usize, nodes: usize }
 impl<'a> BDecoder<'a> {
     fn parse(&mut self, depth: usize) -> Result<BVal<'a>, BencodeError> {
         if depth > MAX_BENCODE_DEPTH { return Err(BencodeError::Malformed("nesting depth exceeded".into())); }
+        self.nodes += 1;
+        if self.nodes > MAX_BENCODE_NODES { return Err(BencodeError::Malformed("bencode element limit exceeded".into())); }
         let b = *self.raw.get(self.pos).ok_or_else(|| BencodeError::Malformed("unexpected EOF".into()))?;
         match b {
             b'i' => {
@@ -265,17 +270,21 @@ pub fn strip_top_level_nodes_field(raw: &[u8]) -> Result<Vec<u8>, BencodeError> 
 pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeError> {
     if raw.is_empty() { return Err(BencodeError::Malformed("empty metainfo".into())); }
     if raw.len() > MAX_METAINFO_BYTES { return Err(BencodeError::MetainfoTooLarge); }
-    let mut dec = BDecoder { raw, pos: 0 };
+    let mut dec = BDecoder { raw, pos: 0, nodes: 0 };
     let root = dec.parse(0)?;
     if dec.pos != raw.len() { return Err(BencodeError::Malformed("trailing bytes after root dict".into())); }
     let BVal::Dict(root_entries) = root else { return Err(BencodeError::Malformed("root is not a dict".into())); };
 
     let mut announce_urls = Vec::new();
-    if let Some((v, _)) = dict_get(&root_entries, b"announce") && let Ok(u) = as_utf8(v) { announce_urls.push(u); }
+    let mut seen_announce = HashSet::new();
+    if let Some((v, _)) = dict_get(&root_entries, b"announce") && let Ok(u) = as_utf8(v) && seen_announce.insert(u.clone()) { announce_urls.push(u); }
     if let Some((BVal::List(tiers), _)) = dict_get(&root_entries, b"announce-list") {
-        for tier in tiers {
+        'tiers: for tier in tiers {
             if let BVal::List(urls) = tier {
-                for u in urls { if let Ok(s) = as_utf8(u) && !announce_urls.contains(&s) { announce_urls.push(s); } }
+                for u in urls {
+                    if announce_urls.len() >= MAX_ANNOUNCE_URLS { break 'tiers; }
+                    if let Ok(s) = as_utf8(u) && seen_announce.insert(s.clone()) { announce_urls.push(s); }
+                }
             }
         }
     }
@@ -283,7 +292,12 @@ pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeErro
     if let Some((v, _)) = dict_get(&root_entries, b"url-list") {
         match v {
             BVal::Bytes(_) => { if let Ok(s) = as_utf8(v) { webseed_urls.push(s); } }
-            BVal::List(list) => { for item in list { if let Ok(s) = as_utf8(item) { webseed_urls.push(s); } } }
+            BVal::List(list) => {
+                for item in list {
+                    if webseed_urls.len() >= MAX_WEBSEED_URLS { break; }
+                    if let Ok(s) = as_utf8(item) { webseed_urls.push(s); }
+                }
+            }
             _ => {}
         }
     }
@@ -524,5 +538,11 @@ mod tests {
         assert!(validate_safe_relative_path("bad/trailing.").is_err());
         let dup_case = build_v1_torrent_bytes("dup", &[("Model.gguf", b"a"), ("model.gguf", b"b")], 16_384, None).unwrap();
         assert!(matches!(parse_v1_torrent_bytes(&dup_case), Err(BencodeError::PathCollision(_))));
+        // Element-bomb bencode (> MAX_BENCODE_NODES) fails closed instead of amplifying heap.
+        let mut bomb = Vec::with_capacity(MAX_BENCODE_NODES * 3 + 2);
+        bomb.push(b'l');
+        for _ in 0..=MAX_BENCODE_NODES { bomb.extend_from_slice(b"i0e"); }
+        bomb.push(b'e');
+        assert!(matches!(parse_v1_torrent_bytes(&bomb), Err(BencodeError::Malformed(m)) if m.contains("element limit")));
     }
 }

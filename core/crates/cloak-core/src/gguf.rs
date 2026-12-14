@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub(crate) const MAX_KV_COUNT: u64 = 16_384;
+pub(crate) const MAX_ARRAY_ELEMENTS: u64 = 1_048_576;
+pub(crate) const MAX_TOTAL_SKIPPED_ELEMENTS: u64 = 4_194_304;
 
 #[derive(Debug, Error)]
 pub enum GgufError {
@@ -82,11 +84,12 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(mut r: R) -> Result<GgufMetadata
     let (tensor_count, kv_count) = (read_u64(&mut r)?, read_u64(&mut r)?);
     if kv_count > MAX_KV_COUNT { return Err(GgufError::Malformed(format!("excessive kv_count {kv_count}"))); }
     let mut meta = GgufMetadata { version, tensor_count, kv_count, ..Default::default() };
+    let mut skip_budget = MAX_TOTAL_SKIPPED_ELEMENTS;
     for _ in 0..kv_count {
         let key = read_bounded_string(&mut r, 512)?;
         let vtype = read_u32(&mut r)?;
-        if is_interesting_key(&key) { apply_scalar_kv(&mut meta, &key, vtype, &mut r)?; }
-        else { skip_value(&mut r, vtype, 0)?; }
+        if is_interesting_key(&key) { apply_scalar_kv(&mut meta, &key, vtype, &mut r, &mut skip_budget)?; }
+        else { skip_value_budgeted(&mut r, vtype, 0, &mut skip_budget)?; }
     }
     meta.finalize_capabilities();
     Ok(meta)
@@ -102,7 +105,7 @@ fn is_interesting_key(k: &str) -> bool {
         || [".mtp.", "vision.block_count", "audio.block_count"].iter().any(|s| k.contains(s))
 }
 
-fn apply_scalar_kv<R: Read + Seek>(m: &mut GgufMetadata, k: &str, vt: u32, r: &mut R) -> Result<(), GgufError> {
+fn apply_scalar_kv<R: Read + Seek>(m: &mut GgufMetadata, k: &str, vt: u32, r: &mut R, budget: &mut u64) -> Result<(), GgufError> {
     match vt {
         8 => {
             let s = read_bounded_string(r, 4096)?;
@@ -116,7 +119,7 @@ fn apply_scalar_kv<R: Read + Seek>(m: &mut GgufMetadata, k: &str, vt: u32, r: &m
         9 if k == "tokenizer.ggml.tokens" => {
             let (et, count) = (read_u32(r)?, read_u64(r)?);
             m.vocab_size = Some(count.min(u64::from(u32::MAX)) as u32);
-            skip_array_body(r, et, count, 0)?;
+            skip_array_body(r, et, count, 0, budget)?;
         }
         7 => {
             let b = read_u8(r)? != 0;
@@ -138,7 +141,7 @@ fn apply_scalar_kv<R: Read + Seek>(m: &mut GgufMetadata, k: &str, vt: u32, r: &m
             else if k == "pooling_type" || k.ends_with(".pooling_type") { m.pooling_type = Some(n); }
             else if k.ends_with(".nextn_predict_layers") || k.contains(".mtp.") { m.has_mtp_head |= n > 0; }
         }
-        other => skip_value(r, other, 0)?,
+        other => skip_value_budgeted(r, other, 0, budget)?,
     }
     Ok(())
 }
@@ -147,23 +150,35 @@ fn scalar_width(vt: u32) -> Option<u64> {
     match vt { 0 | 1 | 7 => Some(1), 2 | 3 => Some(2), 4..=6 => Some(4), 10..=12 => Some(8), _ => None }
 }
 
-fn skip_array_body<R: Read + Seek>(r: &mut R, et: u32, count: u64, depth: u8) -> Result<(), GgufError> {
+fn skip_array_body<R: Read + Seek>(r: &mut R, et: u32, count: u64, depth: u8, budget: &mut u64) -> Result<(), GgufError> {
     if let Some(w) = scalar_width(et) {
         seek_fwd(r, count.checked_mul(w).ok_or_else(|| GgufError::Malformed("array overflow".into()))?)
     } else {
-        for _ in 0..count { skip_value(r, et, depth + 1)?; }
+        if count > MAX_ARRAY_ELEMENTS {
+            return Err(GgufError::Malformed(format!("excessive non-scalar array count {count}")));
+        }
+        if count > *budget {
+            return Err(GgufError::Malformed("GGUF header skipped element budget exceeded".into()));
+        }
+        *budget -= count;
+        for _ in 0..count { skip_value_budgeted(r, et, depth + 1, budget)?; }
         Ok(())
     }
 }
 
 pub(crate) fn skip_value<R: Read + Seek>(r: &mut R, vt: u32, depth: u8) -> Result<(), GgufError> {
+    let mut budget = MAX_TOTAL_SKIPPED_ELEMENTS;
+    skip_value_budgeted(r, vt, depth, &mut budget)
+}
+
+fn skip_value_budgeted<R: Read + Seek>(r: &mut R, vt: u32, depth: u8, budget: &mut u64) -> Result<(), GgufError> {
     if depth > 4 { return Err(GgufError::Malformed("nested array depth exceeded".into())); }
     if let Some(w) = scalar_width(vt) { return seek_fwd(r, w); }
     match vt {
         8 => { let len = read_u64(r)?; seek_fwd(r, len) }
         9 => {
             let (et, count) = (read_u32(r)?, read_u64(r)?);
-            skip_array_body(r, et, count, depth)
+            skip_array_body(r, et, count, depth, budget)
         }
         other => Err(GgufError::Malformed(format!("unknown GGUF value type {other}"))),
     }
@@ -193,8 +208,12 @@ fn read_int_u32<R: Read>(r: &mut R, vt: u32) -> Result<u32, GgufError> {
 
 pub(crate) fn read_bounded_string<R: Read + Seek>(r: &mut R, max_len: usize) -> Result<String, GgufError> {
     let len = read_u64(r)?;
-    if len as usize > max_len { seek_fwd(r, len)?; return Ok(String::new()); }
-    let mut buf = vec![0u8; len as usize];
+    let Ok(n) = usize::try_from(len) else {
+        seek_fwd(r, len)?;
+        return Ok(String::new());
+    };
+    if n > max_len { seek_fwd(r, len)?; return Ok(String::new()); }
+    let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -245,5 +264,20 @@ mod tests {
         assert_eq!(em.capabilities, vec!["embeddings", "decision"]);
         assert!(matches!(parse_gguf_header_reader(Cursor::new(b"NOPE\x03\0\0\0")), Err(GgufError::InvalidMagic)));
         assert!(matches!(parse_gguf_header_reader(Cursor::new(b"GGUF\x01\0\0\0")), Err(GgufError::UnsupportedVersion(1))));
+    }
+
+    #[test]
+    fn rejects_hostile_non_scalar_array_count_immediately() {
+        let mut huge_str_arr = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &0u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
+        ps(&mut huge_str_arr, "custom.bomb");
+        huge_str_arr.extend_from_slice(&[9u32.to_le_bytes(), 8u32.to_le_bytes()].concat());
+        huge_str_arr.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(parse_gguf_header_reader(Cursor::new(huge_str_arr)), Err(GgufError::Malformed(_))));
+
+        let mut huge_nested = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &0u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
+        ps(&mut huge_nested, "tokenizer.ggml.tokens");
+        huge_nested.extend_from_slice(&[9u32.to_le_bytes(), 8u32.to_le_bytes()].concat());
+        huge_nested.extend_from_slice(&(MAX_ARRAY_ELEMENTS + 1).to_le_bytes());
+        assert!(matches!(parse_gguf_header_reader(Cursor::new(huge_nested)), Err(GgufError::Malformed(_))));
     }
 }

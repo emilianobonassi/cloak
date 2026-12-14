@@ -120,6 +120,20 @@ fn dir_size_capped(dir: &Path, limit: usize, allowed_symlink_root: Option<&Path>
     }
     total
 }
+const MAX_OLLAMA_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_AGENT_SESSION_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let f = fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes { return None; }
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes { return None; }
+    String::from_utf8(buf).ok()
+}
+
 /// Scans Ollama manifests+blobs, LM Studio, Hugging Face cache, and Jan for zero-copy adoptable weights.
 pub fn scan_adoptable_local_weights(home_dir: &Path, data_dir: &Path, host_ram_bytes: u64,) -> Vec<AdoptableWeightCandidate> {
     let canon_or_raw = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -161,7 +175,7 @@ pub fn scan_adoptable_local_weights(home_dir: &Path, data_dir: &Path, host_ram_b
                 if ft.is_symlink() { continue; }
                 let p = e.path();
                 if ft.is_dir() { stack.push(p); continue; }
-                if let Ok(raw) = fs::read_to_string(&p)
+                if let Ok(raw) = read_bounded_utf8(&p, MAX_OLLAMA_MANIFEST_BYTES).ok_or(())
                     && let Ok(v) = serde_json::from_str::<Value>(&raw)
                     && let Some(layers) = v.get("layers").and_then(Value::as_array)
                     && let Some(model_layer) = layers.iter().find(|l| l.get("mediaType").and_then(Value::as_str).is_some_and(|m| m.contains("ollama.image.model")))
@@ -299,8 +313,7 @@ pub fn import_external_agent_sessions(
                 if ft.is_dir() { stack.push(p); continue; }
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
                 if ext != "jsonl" && ext != "json" { continue; }
-                if e.metadata().map(|m| m.len()).unwrap_or(0) > 8 * 1024 * 1024 { continue; }
-                let Ok(raw) = fs::read_to_string(&p) else { continue }; files_scanned += 1; let parsed = parse_agent_jsonl_turns(&raw);
+                let Some(raw) = read_bounded_utf8(&p, MAX_AGENT_SESSION_FILE_BYTES) else { continue }; files_scanned += 1; let parsed = parse_agent_jsonl_turns(&raw);
                 if parsed.is_empty() { continue; }
                 let mut scrubbed_turns = Vec::with_capacity(parsed.len());
                 for t in parsed { let (u, s1, p1) = scrub_imported_text(&t.user, scrub_secrets, mask_pii, private_words);
