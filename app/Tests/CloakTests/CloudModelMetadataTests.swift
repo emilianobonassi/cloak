@@ -256,4 +256,47 @@ struct CloudModelMetadataTests {
         #expect(orOptions[0].action == .keepModel(zdrEnabled: true))
         #expect(orOptions[1].action == .keepModel(zdrEnabled: false))
     }
+
+    @Test func nonStreamingProvidersAndPhalaPlaintextAndSharedTorWarningsAreHonest() {
+        // Non-streaming TEE/attested providers must NEVER claim streaming; Phala must NOT claim GPU-enclave E2EE.
+        for providerID in ["near", "phala", "orbioIncognito"] {
+            let ctx = CloudModelServingPlanner.Context(
+                providerID: providerID,
+                providerTitle: providerID,
+                modelID: "qwen/qwen3.8-27b",
+                modelName: "Qwen 3.8 27B",
+                torEnabled: true
+            )
+            let badge = CloudModelServingPlanner.privacyBadge(for: ctx)!
+            #expect(badge.tooltip.lowercased().contains("non-streaming"))
+            let opts = CloudModelServingPlanner.servingOptions(for: ctx)
+            #expect(opts.count == 2)
+            for opt in opts {
+                #expect(!opt.latencyTooltip.lowercased().contains("responsive streaming"))
+                #expect(opt.latencyTooltip.lowercased().contains("non-streaming"))
+            }
+            if providerID == "phala" {
+                #expect(badge.tooltip.lowercased().contains("plaintext"))
+                #expect(opts.allSatisfy { $0.securityTooltip.lowercased().contains("plaintext") })
+                #expect(opts[1].disablesSharedTor)
+                #expect(opts[1].scopeNote?.lowercased().contains("shared cloud tor") == true)
+            }
+        }
+
+        // Direct options on Venice and OpenGradient Private must explicitly warn that shared cloud Tor is turned off.
+        for providerID in ["venice", "openGradientPrivate"] {
+            let ctx = CloudModelServingPlanner.Context(
+                providerID: providerID,
+                providerTitle: providerID,
+                modelID: "deepseek-v4.1-flash-1214",
+                modelName: "DeepSeek V4.1 Flash 1214",
+                veniceTier: providerID == "venice" ? .private : nil,
+                torEnabled: true
+            )
+            let opts = CloudModelServingPlanner.servingOptions(for: ctx)
+            let directOpt = opts.first { $0.action == .keepModel(torEnabled: false) }
+            #expect(directOpt?.disablesSharedTor == true)
+            #expect(directOpt?.scopeNote?.lowercased().contains("shared cloud tor") == true)
+        }
+    }
 }

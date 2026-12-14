@@ -114,7 +114,7 @@ struct CloudModelServingChooserView: View {
                 .padding(.vertical, 1)
             }
 
-            Text("Saved as your default for this model. Reopen anytime via right-click or the options button.")
+            Text("Dismisses this prompt for this model. Tor and ZDR options apply at the provider or shared cloud-Tor level. Reopen anytime via right-click or the options button.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -147,14 +147,15 @@ private struct ServingOptionCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     if let badge = option.badge {
+                        let isWarning = option.requiresSetup || option.disablesSharedTor
                         Text(badge)
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(option.requiresSetup ? Color.orange : (option.isRecommended ? Color.green : Color.secondary))
+                            .foregroundStyle(isWarning ? Color.orange : (option.isRecommended ? Color.green : Color.secondary))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
-                                (option.requiresSetup ? Color.orange : (option.isRecommended ? Color.green : Color.primary))
-                                    .opacity(option.requiresSetup || option.isRecommended ? 0.14 : 0.07),
+                                (isWarning ? Color.orange : (option.isRecommended ? Color.green : Color.primary))
+                                    .opacity(isWarning || option.isRecommended ? 0.14 : 0.07),
                                 in: Capsule()
                             )
                             .fixedSize()
@@ -182,6 +183,19 @@ private struct ServingOptionCard: View {
                         value: option.securitySummary,
                         tooltip: "Security guarantee: \(option.securityTooltip)"
                     )
+                    if let scopeNote = option.scopeNote, option.disablesSharedTor {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                            Text(scopeNote)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
                 .padding(.leading, 2)
             }

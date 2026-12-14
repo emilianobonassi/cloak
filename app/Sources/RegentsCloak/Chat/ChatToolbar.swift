@@ -117,7 +117,7 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
                     modelID: m.id,
                     modelName: m.name,
                     strength: .verifiedTEE,
-                    guaranteeLabel: "Verified TEE",
+                    guaranteeLabel: "Attested Gateway",
                     priceSummary: price,
                     isConfigured: phalaReady
                 ))
