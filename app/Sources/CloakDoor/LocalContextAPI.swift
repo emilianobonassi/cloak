@@ -594,6 +594,15 @@ enum LocalContextAPI {
         return (try? probed.get().text) ?? ""
     }
 
+    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
+        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let documentId: String }
+        struct ProbeRes: Decodable, Sendable { let text: String }
+        let probed = await taskmarketGate.run {
+            try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId)) as ProbeRes
+        }
+        return (try? probed.get().text) ?? ""
+    }
+
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
         let rag = snapshot.ragIndex, mem = snapshot.memory, proj = snapshot.scopedProject, folders = snapshot.approvedFolders
         return await Task.detached(priority: .utility) {
@@ -631,8 +640,22 @@ enum LocalContextAPI {
                     ).sorted()
                     if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" || name == "cloak_notebook_publish_proposal" {
-                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? (args["remoteProject"] as? String) ?? ""
+                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
+                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                } else if op != "imd.mcp_call", name == "cloak_notebook_publish_proposal" {
+                    let docId = (args["documentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let srcPart = docId.isEmpty ? "" : await probeNotebookSource(dataDir: snapshot.taskmarketDataDir, documentId: docId)
+                    let projPart = (args["remoteProject"] as? String) ?? ""
+                    probe = "\(srcPart)\n\(projPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    var mergedTerms = (args["privateTerms"] as? [String]) ?? []
+                    if let projTerms = snapshot.scopedProject?.parsedPrivateTerms {
+                        for t in projTerms where !mergedTerms.contains(t) { mergedTerms.append(t) }
+                    }
+                    if !mergedTerms.isEmpty {
+                        var updatedArgs = args
+                        updatedArgs["privateTerms"] = mergedTerms
+                        payload["arguments"] = updatedArgs
+                    }
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
                 } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" {

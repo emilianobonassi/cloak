@@ -149,7 +149,28 @@ struct BioMoleculeAndNotebookFFITests {
         ))
         #expect(conflict.state == "conflictDiffRequired")
 
-        // Propose -> Approve publish round-trip under PrivateCloud (and fail closed on wrong SHA).
+        // Safe source probe + privateCorpus overlap blocking on notebooks.hub_preview_publish & approve.
+        struct ProbeReq: Encodable { let dataDir, documentId: String }
+        struct ProbeRes: Decodable { let text: String }
+        let probed: ProbeRes = try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(
+            dataDir: dir.path, documentId: doc.documentId
+        ))
+        #expect(probed.text.contains("x = 42"))
+
+        struct PreviewReq: Encodable {
+            let dataDir, documentId, securityProfile: String
+            let offlineSessionEnforced: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        struct PreviewRes: Decodable { let readyForPublish: Bool }
+        let corpusBlocked: PreviewRes = try CloakFFI.invoke("notebooks.hub_preview_publish", params: PreviewReq(
+            dataDir: dir.path, documentId: doc.documentId, securityProfile: "privateCloud",
+            offlineSessionEnforced: false, privateTerms: [], privateCorpus: [["Project: Private", probed.text]]
+        ))
+        #expect(corpusBlocked.readyForPublish == false)
+
+        // Propose -> Approve publish round-trip under PrivateCloud (and fail closed on wrong SHA or privateCorpus overlap).
         struct ProposeReq: Encodable { let dataDir, documentId, securityProfile: String; let offlineSessionEnforced: Bool }
         struct PropRes: Decodable { let proposalId, payloadSha256, status: String }
         let prop: PropRes = try CloakFFI.invoke("notebooks.hub_propose_publish", params: ProposeReq(
@@ -157,16 +178,30 @@ struct BioMoleculeAndNotebookFFITests {
         ))
         #expect(prop.status == "prepared")
 
-        struct ApproveReq: Encodable { let dataDir, documentId, proposalId, expectedPayloadSha256, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct ApproveReq: Encodable {
+            let dataDir, documentId, proposalId, expectedPayloadSha256, securityProfile: String
+            let offlineSessionEnforced: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
         #expect(throws: CloakFFIError.self) {
             let _: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
                 dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
-                expectedPayloadSha256: "bad_sha", securityProfile: "privateCloud", offlineSessionEnforced: false
+                expectedPayloadSha256: "bad_sha", securityProfile: "privateCloud", offlineSessionEnforced: false,
+                privateTerms: [], privateCorpus: []
+            ))
+        }
+        #expect(throws: CloakFFIError.self) {
+            let _: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
+                dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
+                expectedPayloadSha256: prop.payloadSha256, securityProfile: "privateCloud", offlineSessionEnforced: false,
+                privateTerms: [], privateCorpus: [["Project: Private", probed.text]]
             ))
         }
         let approved: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
             dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
-            expectedPayloadSha256: prop.payloadSha256, securityProfile: "privateCloud", offlineSessionEnforced: false
+            expectedPayloadSha256: prop.payloadSha256, securityProfile: "privateCloud", offlineSessionEnforced: false,
+            privateTerms: [], privateCorpus: []
         ))
         #expect(approved.status == "approved")
     }

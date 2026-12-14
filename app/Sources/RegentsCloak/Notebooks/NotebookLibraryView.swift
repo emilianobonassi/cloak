@@ -586,7 +586,7 @@ struct NotebookLibraryView: View {
                 }
                 .buttonStyle(.cloakProminent).controlSize(.small)
                 .disabled(store.hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
-                if hubCfg?.tokenHint != nil {
+                if store.hubKeychainTokenSaved || hubCfg?.tokenHint != nil {
                     Button("Clear Token") { Task { await store.clearHubToken() } }
                         .buttonStyle(.cloakPush).controlSize(.small)
                         .disabled(store.isBusy)
@@ -595,7 +595,9 @@ struct NotebookLibraryView: View {
                     ScienceUI.externalLinkButton("Open Hub", url: url) { confirmExternalURL = $0 }
                 }
             }
-            if let hint = hubCfg?.tokenHint {
+            if store.hubKeychainTokenSaved {
+                LabeledContent("Credential", value: "Stored in macOS Keychain (TTL ≤ 1 hr)")
+            } else if let hint = hubCfg?.tokenHint {
                 LabeledContent("Credential", value: hint)
             }
             LabeledContent("Hub Refresh Tokens", value: "Never Stored")

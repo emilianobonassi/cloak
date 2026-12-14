@@ -695,6 +695,26 @@ impl NotebookService {
         Ok(doc)
     }
 
+    pub fn read_source_for_probe(
+        &self,
+        doc_id: &str,
+        max_bytes: usize,
+    ) -> Result<String, ScienceError> {
+        let doc = self.get(doc_id)?;
+        reject_any_symlink_in_path(&doc.source_path)?;
+        let raw = fs::read_to_string(&doc.source_path)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        let cap = max_bytes.clamp(256, 65_536);
+        if raw.len() <= cap {
+            return Ok(raw);
+        }
+        let mut end = cap;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(raw[..end].to_string())
+    }
+
     pub fn hub_config(&self) -> MarimoHubConfig {
         load_hub_config(&self.data_dir)
     }
@@ -835,8 +855,9 @@ impl NotebookService {
         Ok(proposal)
     }
 
-    /// Runs ALL fail-closed pre-checks (profile, hash match, live source match, ETag & exclusive-editor conflict)
-    /// BEFORE persisting `Approved` on disk so rejected approvals never partially commit.
+    /// Runs ALL fail-closed pre-checks (profile, hash match, live source match, disclosure with active
+    /// private terms & local corpus, ETag & exclusive-editor conflict) BEFORE persisting `Approved` on disk
+    /// so rejected approvals never partially commit.
     #[allow(clippy::too_many_arguments)]
     pub fn approve_publish_proposal(
         &mut self,
@@ -845,6 +866,8 @@ impl NotebookService {
         expected_sha256: &str,
         live_remote_etag: Option<&str>,
         exclusive_lock: Option<&HubExclusiveEditorLock>,
+        private_terms: &[String],
+        private_corpus: &[(String, String)],
         security_profile: SecurityProfile,
         offline_enforced: bool,
     ) -> Result<NotebookPublishProposal, ScienceError> {
@@ -880,8 +903,8 @@ impl NotebookService {
             doc_id,
             Some(&proposal_snapshot.hub_url),
             Some(&proposal_snapshot.remote_project),
-            &[],
-            &[],
+            private_terms,
+            private_corpus,
             security_profile,
             offline_enforced,
         )?;

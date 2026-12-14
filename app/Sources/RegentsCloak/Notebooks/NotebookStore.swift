@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakDoor
 import CloakFFI
 import Darwin
 import Foundation
@@ -111,6 +112,7 @@ final class NotebookStore {
     var newDependencySpec = ""
     var hubURLDraft = ""
     var hubProjectDraft = ""
+    var hubKeychainTokenSaved = false
     var hubDisclosurePreview: HubDisclosurePreviewDTO?
 
     var activeLaunchSpec: MarimoLaunchSpecDTO?
@@ -196,6 +198,7 @@ final class NotebookStore {
         guard let snap: NotebookLibrarySnapshotDTO = await call("notebooks.snapshot", [:]),
               gen == loadGeneration else { return }
         snapshot = snap
+        hubKeychainTokenSaved = ProviderKeychain.marimoHub.hasSync()
         if let hub = snap.hubConfig, hub.configured {
             if hubURLDraft.isEmpty { hubURLDraft = hub.hubUrl }
             if hubProjectDraft.isEmpty { hubProjectDraft = hub.defaultProject }
@@ -318,16 +321,26 @@ final class NotebookStore {
         guard await authenticateOwner(reason: "Save self-hosted marimoHub connection (\(url))") else {
             return false
         }
-        var args: [String: Any] = [
+        let args: [String: Any] = [
             "hubUrl": url,
             "defaultProject": ScienceUI.nonEmpty(hubProjectDraft, "default"),
             "tokenTtlSecs": 3600,
         ]
-        if let cleanTok, !cleanTok.isEmpty { args["token"] = cleanTok }
         if let cfg: MarimoHubConfigDTO = await call("notebooks.hub_configure", args) {
+            if let cleanTok, !cleanTok.isEmpty {
+                do {
+                    try await ProviderKeychain.marimoHub.store(cleanTok)
+                    hubKeychainTokenSaved = true
+                } catch {
+                    errorText = "Saved Hub URL, but failed to store token in macOS Keychain (\(error))."
+                    return false
+                }
+            }
             hubURLDraft = cfg.hubUrl
             hubProjectDraft = cfg.defaultProject
-            noticeText = "Saved self-hosted marimoHub config for \(cfg.hubUrl)."
+            noticeText = cleanTok?.isEmpty == false
+                ? "Saved self-hosted marimoHub config for \(cfg.hubUrl) (token encrypted in macOS Keychain)."
+                : "Saved self-hosted marimoHub config for \(cfg.hubUrl)."
             await loadSnapshot(selecting: selectedNotebookID)
             return true
         }
@@ -336,17 +349,67 @@ final class NotebookStore {
 
     func clearHubToken() async {
         guard await authenticateOwner(reason: "Clear saved marimoHub credential") else { return }
+        do {
+            try await ProviderKeychain.marimoHub.remove()
+            hubKeychainTokenSaved = false
+        } catch {
+            errorText = "Failed to remove marimoHub token from macOS Keychain (\(error))."
+            return
+        }
         if let _: MarimoHubConfigDTO = await call("notebooks.hub_clear_token", [:]) {
             noticeText = "Cleared saved marimoHub token."
             await loadSnapshot(selecting: selectedNotebookID)
         }
     }
 
+    private func buildHubDisclosureContext(docID: String) async -> (terms: [String], corpus: [[String]]) {
+        let project = settings.activeProjectProfile
+        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
+            active: project, globalTermsRaw: settings.doorPrivateTerms
+        )
+        let privateTerms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
+        let folders = ProjectProfileResolver.effectiveApprovedFolders(
+            active: project, globalFolders: settings.localApprovedFolders
+        )
+        let useMemory = settings.localUseMemory
+        let syncHermes = settings.localSyncHermesMemory
+        let (projectName, projectNotes) = (project?.name, project?.localNotes)
+        let doc = snapshot?.notebooks.first { $0.documentId == docID }
+        let sourcePath = doc?.sourcePath
+        let fallbackProbe = [
+            doc?.title ?? "",
+            hubProjectDraft,
+            (doc?.cells.map(\.code).joined(separator: "\n") ?? ""),
+        ].joined(separator: "\n")
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let diskSource: String = {
+                guard let path = sourcePath, !path.isEmpty,
+                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
+                else { return "" }
+                return text
+            }()
+            let probeText = String((diskSource.isEmpty ? fallbackProbe : diskSource).prefix(8_000))
+            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: probeText,
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: projectName,
+                projectNotes: projectNotes,
+                folders: folders
+            )
+        }.value
+        return (privateTerms, corpus)
+    }
+
     func previewHubPublish(docID: String) async {
+        let ctx = await buildHubDisclosureContext(docID: docID)
         var args: [String: Any] = [
             "documentId": docID,
             "securityProfile": settings.effectiveSecurityProfile.rawValue,
             "offlineSessionEnforced": settings.offlineSessionEnforced,
+            "privateTerms": ctx.terms,
+            "privateCorpus": ctx.corpus,
         ]
         let u = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !u.isEmpty { args["hubUrl"] = u }
@@ -359,10 +422,13 @@ final class NotebookStore {
     }
 
     func proposeHubPublish(docID: String) async {
+        let ctx = await buildHubDisclosureContext(docID: docID)
         var args: [String: Any] = [
             "documentId": docID,
             "securityProfile": settings.effectiveSecurityProfile.rawValue,
             "offlineSessionEnforced": settings.offlineSessionEnforced,
+            "privateTerms": ctx.terms,
+            "privateCorpus": ctx.corpus,
         ]
         let u = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !u.isEmpty { args["hubUrl"] = u }
@@ -379,12 +445,15 @@ final class NotebookStore {
         guard await authenticateOwner(
             reason: "Approve publishing notebook to \(proposal.hubUrl) (sha256:\(proposal.payloadSha256.prefix(12)))"
         ) else { return }
+        let ctx = await buildHubDisclosureContext(docID: docID)
         let args: [String: Any] = [
             "documentId": docID,
             "proposalId": proposal.proposalId,
             "expectedPayloadSha256": proposal.payloadSha256,
             "securityProfile": settings.effectiveSecurityProfile.rawValue,
             "offlineSessionEnforced": settings.offlineSessionEnforced,
+            "privateTerms": ctx.terms,
+            "privateCorpus": ctx.corpus,
         ]
         if let updated: NotebookPublishProposalDTO = await call("notebooks.hub_approve_publish", args) {
             noticeText = updated.transportNote

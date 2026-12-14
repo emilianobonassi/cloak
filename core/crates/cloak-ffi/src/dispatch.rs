@@ -1935,6 +1935,10 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
         }
         "notebooks.import_ipynb" => val(svc()?.import_ipynb(req("title")?, req("ipynbJson")?.as_bytes()).map_err(err)?),
         "notebooks.import_py" => val(svc()?.import_python_script(req("title")?, req("pythonSource")?.as_bytes()).map_err(err)?),
+        "notebooks.safe_source_probe" => {
+            let cap = params.get("maxBytes").and_then(Value::as_u64).unwrap_or(16_384) as usize;
+            Ok(json!({ "text": svc()?.read_source_for_probe(req("documentId")?, cap).map_err(err)? }))
+        }
         "notebooks.hub_configure" => {
             let ttl = params
                 .get("tokenTtlSecs")
@@ -1945,18 +1949,25 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
         }
         "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
         "notebooks.hub_preview_publish" => {
-            let terms = params
+            let terms: Vec<String> = params
                 .get("privateTerms")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
             val(svc()?
                 .preview_hub_publish(
                     req("documentId")?,
                     opt("hubUrl"),
                     opt("remoteProject"),
                     &terms,
-                    &[],
+                    &corpus,
                     profile,
                     offline,
                 )
@@ -1972,11 +1983,18 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
                 .map_err(err)?)
         }
         "notebooks.hub_propose_publish" => {
-            let terms = params
+            let terms: Vec<String> = params
                 .get("privateTerms")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
             val(svc()?
                 .propose_publish(
                     req("documentId")?,
@@ -1984,7 +2002,7 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
                     opt("remoteProject"),
                     opt("proposedBy").unwrap_or("Cloak User"),
                     &terms,
-                    &[],
+                    &corpus,
                     profile,
                     offline,
                     false,
@@ -1995,6 +2013,18 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             let lock: Option<cloak_core::HubExclusiveEditorLock> = params
                 .get("exclusiveLock")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let terms: Vec<String> = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
             val(svc()?
                 .approve_publish_proposal(
                     req("documentId")?,
@@ -2002,6 +2032,8 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
                     req("expectedPayloadSha256")?,
                     opt("liveRemoteEtag"),
                     lock.as_ref(),
+                    &terms,
+                    &corpus,
                     profile,
                     offline,
                 )

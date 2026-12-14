@@ -1,6 +1,8 @@
 //! Self-hosted `marimoHub` connector contract (Notebooks Release Cut 2):
 //! explicit user/org HTTPS URL (never silently redirecting to hosted molab),
-//! owner-only `0600` credential custody (`Zeroize` Drop + redacted `Debug`),
+//! cross-platform owner-only `0600` token fallback (`hub-token.owner-only.json`,
+//! `Zeroize` Drop + redacted `Debug`, explicitly disclosed as non-vault-encrypted;
+//! macOS UI uses `ProviderKeychain.marimoHub` in macOS Keychain instead),
 //! `<= 3600s` external JWT TTL enforcement, explicit disclosure preview excluding
 //! env/secret/cache files, ETag/`If-Match` + exclusive-editor conflict state machine,
 //! and human-approved `NotebookPublishProposal` lifecycle.
@@ -35,6 +37,7 @@ pub const HUB_EXCLUDED_PATTERNS: &[&str] = &[
     "venv/",
     "__pycache__/",
     ".git/",
+    "hub-token.owner-only.json",
     "*.seal",
     "*.cloakvault",
     "*.pem",
@@ -73,16 +76,16 @@ impl Default for MarimoHubConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SealedHubTokenRecord {
+struct OwnerOnlyHubTokenRecord {
     hub_url: String,
     token: String,
     ttl_secs: u32,
     updated_at: DateTime<Utc>,
 }
 
-impl fmt::Debug for SealedHubTokenRecord {
+impl fmt::Debug for OwnerOnlyHubTokenRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealedHubTokenRecord")
+        f.debug_struct("OwnerOnlyHubTokenRecord")
             .field("hub_url", &self.hub_url)
             .field("token", &"[REDACTED]")
             .field("ttl_secs", &self.ttl_secs)
@@ -91,7 +94,7 @@ impl fmt::Debug for SealedHubTokenRecord {
     }
 }
 
-impl Drop for SealedHubTokenRecord {
+impl Drop for OwnerOnlyHubTokenRecord {
     fn drop(&mut self) {
         self.token.zeroize();
     }
@@ -244,8 +247,17 @@ pub fn is_hub_excluded_path(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
     let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     for seg in &segments {
-        if matches!(*seg, ".env" | ".venv" | "venv" | "__pycache__" | ".git" | "id_rsa" | "id_ed25519")
-            || seg.starts_with(".env.")
+        if matches!(
+            *seg,
+            ".env"
+                | ".venv"
+                | "venv"
+                | "__pycache__"
+                | ".git"
+                | "hub-token.owner-only.json"
+                | "id_rsa"
+                | "id_ed25519"
+        ) || seg.starts_with(".env.")
             || seg.ends_with(".seal")
             || seg.ends_with(".cloakvault")
             || seg.ends_with(".pem")
@@ -367,6 +379,10 @@ fn hub_config_path(data_dir: &Path) -> PathBuf {
 }
 
 fn hub_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("notebooks").join("hub-token.owner-only.json")
+}
+
+fn legacy_hub_token_path(data_dir: &Path) -> PathBuf {
     data_dir.join("notebooks").join("hub-token.seal")
 }
 
@@ -376,11 +392,19 @@ pub fn load_hub_config(data_dir: &Path) -> MarimoHubConfig {
         .unwrap_or_default();
     let tok_path = hub_token_path(data_dir);
     if reject_symlink_path(&tok_path).is_ok() && tok_path.is_file() {
-        cfg.token_hint = read_bounded_json::<SealedHubTokenRecord>(&tok_path, 16_384)
+        cfg.token_hint = read_bounded_json::<OwnerOnlyHubTokenRecord>(&tok_path, 16_384)
             .ok()
             .flatten()
-            .map(|r| format!("Token saved {} (TTL ≤ {}s)", r.updated_at.format("%Y-%m-%d"), r.ttl_secs))
-            .or_else(|| Some("Token saved locally".into()));
+            .map(|r| {
+                format!(
+                    "Owner-only 0600 token file saved {} (TTL ≤ {}s · not vault-encrypted)",
+                    r.updated_at.format("%Y-%m-%d"),
+                    r.ttl_secs
+                )
+            })
+            .or_else(|| {
+                Some("Owner-only 0600 token file saved locally (not vault-encrypted)".into())
+            });
     } else {
         cfg.token_hint = None;
     }
@@ -420,7 +444,7 @@ pub fn configure_hub(
         }
         let tok_path = hub_token_path(data_dir);
         reject_symlink_path(&tok_path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
-        let rec = SealedHubTokenRecord {
+        let rec = OwnerOnlyHubTokenRecord {
             hub_url: clean_url.clone(),
             token: secret.as_str().to_string(),
             ttl_secs: token_ttl_secs,
@@ -432,6 +456,10 @@ pub fn configure_hub(
         );
         storage::write_owner_only_atomically(&tok_path, encoded.as_slice())
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        let legacy = legacy_hub_token_path(data_dir);
+        if reject_symlink_path(&legacy).is_ok() && legacy.is_file() {
+            let _ = fs::remove_file(&legacy);
+        }
     }
     let cfg = MarimoHubConfig {
         hub_url: clean_url,
@@ -452,10 +480,12 @@ pub fn configure_hub(
 }
 
 pub fn clear_hub_token(data_dir: &Path) -> Result<MarimoHubConfig, ScienceError> {
-    let tok_path = hub_token_path(data_dir);
-    reject_symlink_path(&tok_path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
-    if tok_path.exists() {
-        fs::remove_file(&tok_path).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+    for tok_path in [hub_token_path(data_dir), legacy_hub_token_path(data_dir)] {
+        reject_symlink_path(&tok_path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
+        if tok_path.exists() {
+            fs::remove_file(&tok_path)
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        }
     }
     Ok(load_hub_config(data_dir))
 }
