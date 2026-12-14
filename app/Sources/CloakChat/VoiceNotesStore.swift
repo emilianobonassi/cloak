@@ -48,7 +48,7 @@ public struct VoiceNote: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var formattedDuration: String {
-        let total = durationSeconds.isFinite ? max(0, Int(durationSeconds.rounded())) : 0
+        let total = (durationSeconds.isFinite && durationSeconds > 0) ? Int(min(durationSeconds, 359_999_999).rounded()) : 0
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }

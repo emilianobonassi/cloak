@@ -101,7 +101,7 @@ struct GeneralPane: View {
                 Row("Save chat history", note: "Off: new chats stay in memory only and disappear when Cloak quits.") { Switch("Save chat history", isOn: $settings.savedChats) }
             }
             Section("Voice") {
-                let voiceOffline = effectiveProfile == .localOnly || settings.offlineSessionEnforced
+                let voiceOffline = effectiveProfile != .privateCloud || settings.offlineSessionEnforced
                 Row("Read aloud", note: "Reads new answers aloud on this Mac. Dictation and read-aloud work offline.") { Switch("Read aloud", isOn: $settings.localVoiceAutoSpeak) }
                 if let download = LocalVoice.modelDownload {
                     Row(download.model.label, note: "Download this English voice from Hugging Face, then choose to use it for English replies offline.") {
@@ -110,7 +110,7 @@ struct GeneralPane: View {
                         else { Button("\(download.hasPartials ? "Continue Download" : "Download") (\(DownloadSection.text(download.total)))") { download.start() }.controlSize(.small).disabled(download.blocked != nil || voiceOffline) }
                     }
                     if download.isUnderWay { ProgressView(value: Double(download.done), total: Double(max(download.total, 1))) { Text(DownloadSection.status(download.state)) }.font(.caption) }
-                    else if download.state != .installed, voiceOffline { Text("Exit Local only or Offline Session to download this voice. Already-downloaded voices work offline.").font(.caption).foregroundStyle(.secondary) }
+                    else if download.state != .installed, voiceOffline { Text("Switch to All modes (and exit Local only, Anon only, or Offline Session) to download this voice. Already-downloaded voices work offline.").font(.caption).foregroundStyle(.secondary) }
                     else if download.state != .installed, let note = download.blocked.map(DownloadSection.text) ?? DownloadSection.note(download) { Text(note).font(.caption).foregroundStyle(.secondary) }
                     if download.state != .installed, let url = download.model.files.first?.url ?? download.model.repositoryURL { DownloadSourceLink(url: url) }
                 }
