@@ -132,10 +132,22 @@ pub enum Op {
     AllowanceScan,
     #[serde(alias = "allowance_revoke_build")]
     AllowanceRevokeBuild,
+    #[serde(alias = "allowance_revoke_broadcast")]
+    AllowanceRevokeBroadcast,
+    #[serde(alias = "eip1559_sign_and_broadcast")]
+    Eip1559SignAndBroadcast,
     #[serde(alias = "safe_tx_preview")]
     SafeTxPreview,
+    #[serde(alias = "safe_state")]
+    SafeState,
+    #[serde(alias = "safe_tx_execute")]
+    SafeTxExecute,
     #[serde(alias = "hardware_sign_tx")]
     HardwareSignTx,
+    #[serde(alias = "defi_read_state")]
+    DefiReadState,
+    #[serde(alias = "defi_build_plan")]
+    DefiBuildPlan,
 }
 
 #[derive(Deserialize)]
@@ -924,8 +936,13 @@ pub enum Reply {
     ClearSignPreview(Box<crate::clear_sign::ClearSignPreviewResponse>),
     AllowanceScan(crate::clear_sign::AllowanceScanResponse),
     AllowanceRevokeBuild(Box<crate::clear_sign::AllowanceRevokeBuildResponse>),
+    Eip1559Broadcast(crate::clear_sign::Eip1559SignAndBroadcastResponse),
     SafeTxPreview(Box<crate::safe_vault::SafeTxPreviewResponse>),
+    SafeState(crate::safe_vault::SafeStateResponse),
+    SafeTxExecute(crate::safe_vault::SafeTxExecuteResponse),
     HardwareSignTx(crate::hardware::HardwareSignTxResponse),
+    DefiReadState(crate::defi_modules::DefiReadStateResponse),
+    DefiBuildPlan(Box<crate::defi_modules::DefiBuildPlanResponse>),
 }
 
 #[derive(Clone, Serialize)]

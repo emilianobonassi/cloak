@@ -6,6 +6,7 @@ pub mod broadcast;
 pub mod chain;
 pub mod chains;
 pub mod clear_sign;
+pub mod defi_modules;
 pub mod frames_account;
 pub mod hardware;
 pub mod http;

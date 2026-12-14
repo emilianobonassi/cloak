@@ -451,7 +451,7 @@ pub fn hardware_devices(req: &HardwareDevicesRequest) -> HardwareDevicesResponse
     }
 }
 
-fn verify_ecdsa_sig_for_hash(
+pub(crate) fn verify_ecdsa_sig_for_hash(
     expected_addr: Address,
     digest: &B256,
     signature_hex: &str,

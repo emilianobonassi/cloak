@@ -1,19 +1,30 @@
 //! Gnosis Safe v1.4.1 (`SafeL2` / `MultiSendCallOnly` / `SafeWebAuthnSigner`),
 //! canonical EIP-712 `safeTxHash`, Zodiac Roles v2 `SafePolicyGuard`, social recovery config,
-//! and atomic exact-amount `approve + deposit` batch builder.
+//! atomic exact-amount `approve + deposit` batch builder, and live `execTransaction` execution.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     action::hex_address,
-    chain::Erc20,
+    broadcast,
+    chain::{self, Erc20, QuorumRpc},
     clear_sign::{
         ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag, RiskSeverity,
-        decode_calldata, default_true, empty_hex, is_unlimited_approval, parse_hex_bytes,
-        parse_u256_dec, req_addr, zero_str,
+        decode_calldata, default_true, empty_hex, enforce_broadcast_chain_gate,
+        enforce_rpc_privacy_gate, is_unlimited_approval, parse_hex_bytes, parse_u256_dec, req_addr,
+        zero_str,
     },
-    protocol::Failure,
+    hardware,
+    protocol::{Code, Failure},
 };
 use alloy::{
+    eips::BlockId,
+    network::TransactionBuilder,
     primitives::{Address, B256, Bytes, U256, address, b256, keccak256},
+    providers::Provider,
+    rpc::types::TransactionRequest,
+    signers::{SignerSync, local::PrivateKeySigner},
+    sol,
     sol_types::SolCall,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +41,28 @@ pub const SAFE_TX_TYPEHASH: B256 =
 pub const MIN_RECOVERY_DELAY_SECS: u64 = 7 * 86_400;
 const MAX_MULTISEND_CALLS: usize = 32;
 const MAX_SUBCALL_DATA_BYTES: usize = 128 * 1024;
+
+sol! {
+    interface ISafeL2 {
+        function nonce() external view returns (uint256);
+        function getThreshold() external view returns (uint256);
+        function getOwners() external view returns (address[] memory);
+        function isOwner(address owner) external view returns (bool);
+        function execTransaction(
+            address to,
+            uint256 value,
+            bytes calldata data,
+            uint8 operation,
+            uint256 safeTxGas,
+            uint256 baseGas,
+            uint256 gasPrice,
+            address gasToken,
+            address payable refundReceiver,
+            bytes memory signatures
+        ) external payable returns (bool success);
+    }
+}
+
 fn zero_addr() -> String {
     Address::ZERO.to_checksum(None)
 }
@@ -122,7 +155,7 @@ impl SocialRecoveryConfig {
             "Invalid social recovery guardian threshold.",
             "safe recovery_threshold",
         )?;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for g in &self.guardians {
             Failure::reject_if(
                 !seen.insert(req_addr(
@@ -170,6 +203,70 @@ pub struct SafeTxPreviewResponse {
     pub policy_decision: Option<SafePolicyDecision>,
     pub requires_explicit_risk_ack: bool,
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeStateRequest {
+    pub safe_address: String,
+    #[serde(default)]
+    pub security_profile: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeStateResponse {
+    pub chain_id: u64,
+    pub safe_address: String,
+    pub nonce: u64,
+    pub threshold: u64,
+    pub owners: Vec<String>,
+    pub routed_via_tor: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SafeSignatureInput {
+    LocalWallet,
+    #[serde(rename_all = "camelCase")]
+    Eoa {
+        signer: String,
+        signature_hex: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ContractEip1271 {
+        signer: String,
+        signature_data_hex: String,
+    },
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeTxExecuteRequest {
+    pub safe_tx: SafeTxInput,
+    pub binding: ClearSignReviewBinding,
+    #[serde(default)]
+    pub signatures: Vec<SafeSignatureInput>,
+    #[serde(default)]
+    pub policy: Option<ZodiacDailyCapPolicy>,
+    #[serde(default)]
+    pub allow_mainnet: bool,
+    #[serde(default)]
+    pub risk_acknowledged: bool,
+    #[serde(default)]
+    pub security_profile: Option<String>,
+    #[serde(default)]
+    pub secondary_rpc_url: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeTxExecuteResponse {
+    pub status: String,
+    pub chain_id: u64,
+    pub safe_address: String,
+    pub safe_tx_hash_hex: String,
+    pub tx_hash: String,
+    pub nonce: u64,
+    pub signers: Vec<String>,
+    pub routed_via_tor: bool,
+    pub action_summary: String,
+}
+
 fn word_addr(a: Address) -> [u8; 32] {
     let mut w = [0u8; 32];
     w[12..32].copy_from_slice(a.as_slice());
@@ -249,6 +346,7 @@ pub fn compute_safe_tx_hashes(tx: &SafeTxInput) -> Result<SafeTxHashes, Failure>
         data,
     })
 }
+
 pub fn encode_multi_send_call_only(calls: &[MultiSendCall]) -> Result<Bytes, Failure> {
     Failure::reject_if(
         calls.is_empty() || calls.len() > MAX_MULTISEND_CALLS,
@@ -280,6 +378,7 @@ pub fn encode_multi_send_call_only(calls: &[MultiSendCall]) -> Result<Bytes, Fai
         .abi_encode(),
     ))
 }
+
 pub fn decode_multi_send_call_only(packed: &[u8]) -> Result<Vec<MultiSendCall>, Failure> {
     Failure::reject_if(
         packed.is_empty(),
@@ -325,6 +424,7 @@ pub fn decode_multi_send_call_only(packed: &[u8]) -> Result<Vec<MultiSendCall>, 
     }
     Ok(calls)
 }
+
 pub fn build_exact_approve_and_deposit_batch(
     token: Address,
     spender: Address,
@@ -384,6 +484,7 @@ pub fn build_exact_approve_and_deposit_batch(
     }
     encode_multi_send_call_only(&calls)
 }
+
 fn is_pinned_multisend(op: u8, to: Address, data: &[u8]) -> Option<Bytes> {
     (op == 1 && to == SAFE_MULTISEND_CALL_ONLY_V141)
         .then(|| {
@@ -393,6 +494,7 @@ fn is_pinned_multisend(op: u8, to: Address, data: &[u8]) -> Option<Bytes> {
         })
         .flatten()
 }
+
 fn flatten_multisend_calls(
     calls: Vec<MultiSendCall>,
     depth: usize,
@@ -420,8 +522,11 @@ fn flatten_multisend_calls(
                         "safe multisend_dec",
                     )
                 })?;
-            let inner = decode_multi_send_call_only(&nested.transactions)?;
-            flatten_multisend_calls(inner, depth + 1, out)?;
+            flatten_multisend_calls(
+                decode_multi_send_call_only(&nested.transactions)?,
+                depth + 1,
+                out,
+            )?;
         } else {
             Failure::reject_if(
                 out.len() >= MAX_MULTISEND_CALLS,
@@ -434,18 +539,30 @@ fn flatten_multisend_calls(
     Ok(())
 }
 
-fn decode_erc20_spend_amount(data: &[u8]) -> Option<U256> {
+enum Erc20SpendAction {
+    DirectTransfer(U256),
+    Approve(Address, U256),
+    IncreaseAllowance(Address, U256),
+}
+
+fn decode_erc20_spend_action(data: &[u8]) -> Option<Erc20SpendAction> {
     if let Ok(a) = Erc20::approveCall::abi_decode_validate(data) {
-        return Some(a.value);
+        return Some(Erc20SpendAction::Approve(a.spender, a.value));
     }
     if let Ok(t) = Erc20::transferCall::abi_decode_validate(data) {
-        return Some(t.value);
+        return Some(Erc20SpendAction::DirectTransfer(t.value));
+    }
+    if let Ok(t) = IClearSignAbi::transferFromCall::abi_decode_validate(data) {
+        return Some(Erc20SpendAction::DirectTransfer(t.value));
     }
     if let Ok(ia) = IClearSignAbi::increaseAllowanceCall::abi_decode_validate(data) {
-        return Some(ia.addedValue);
+        return Some(Erc20SpendAction::IncreaseAllowance(
+            ia.spender,
+            ia.addedValue,
+        ));
     }
     if let Ok(p) = IClearSignAbi::permitCall::abi_decode_validate(data) {
-        return Some(p.value);
+        return Some(Erc20SpendAction::Approve(p.spender, p.value));
     }
     None
 }
@@ -456,6 +573,12 @@ fn decode_vault_deposit_amount(data: &[u8]) -> Option<U256> {
     }
     if let Ok(s) = IClearSignAbi::supply_0Call::abi_decode_validate(data) {
         return Some(s.assets);
+    }
+    if let Ok(s) = IClearSignAbi::supplyCollateralCall::abi_decode_validate(data) {
+        return Some(s.assets);
+    }
+    if let Ok(r) = IClearSignAbi::repayCall::abi_decode_validate(data) {
+        return Some(r.assets);
     }
     if let Ok(s) = IClearSignAbi::supply_1Call::abi_decode_validate(data) {
         return Some(s.amount);
@@ -493,12 +616,7 @@ impl SafePolicyGuard {
         };
         let ms = is_pinned_multisend(op, h.to, &h.data);
         if op != 0 && ms.is_none() {
-            return deny(
-                true,
-                "blocked_delegatecall",
-                "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted."
-                    .into(),
-            );
+            return deny(true, "blocked_delegatecall", "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted.".into());
         }
         if policy.forbid_unlimited_approval && risks.iter().any(|r| r.code == "unlimited_approval")
         {
@@ -512,12 +630,7 @@ impl SafePolicyGuard {
             .iter()
             .any(|r| r.code == "dangerous_admin_or_proxy_call")
         {
-            return deny(
-                true,
-                "blocked_admin_or_proxy_call",
-                "Privileged proxy, ownership, or operator-approval calls are blocked from Touch ID daily-cap execution."
-                    .into(),
-            );
+            return deny(true, "blocked_admin_or_proxy_call", "Privileged proxy, ownership, or operator-approval calls are blocked from Touch ID daily-cap execution.".into());
         }
         if decoded.blind_calldata_warning || risks.iter().any(|r| r.severity >= RiskSeverity::High)
         {
@@ -528,20 +641,10 @@ impl SafePolicyGuard {
             );
         }
         if policy.allowed_targets.is_empty() {
-            return deny(
-                false,
-                "owner_quorum_required",
-                "Zodiac Roles daily cap requires an explicit target and selector allowlist; full Safe owner quorum required."
-                    .into(),
-            );
+            return deny(false, "owner_quorum_required", "Zodiac Roles daily cap requires an explicit target and selector allowlist; full Safe owner quorum required.".into());
         }
         if ms.is_some() && !h.value.is_zero() {
-            return deny(
-                false,
-                "owner_quorum_required",
-                "Non-zero ETH value on MultiSendCallOnly container requires full Safe owner quorum."
-                    .into(),
-            );
+            return deny(false, "owner_quorum_required", "Non-zero ETH value on MultiSendCallOnly container requires full Safe owner quorum.".into());
         }
         let initial_depth = usize::from(ms.is_some());
         let initial_calls = match ms {
@@ -555,8 +658,9 @@ impl SafePolicyGuard {
         let mut flat_calls = Vec::new();
         flatten_multisend_calls(initial_calls, initial_depth, &mut flat_calls)?;
 
-        let mut token_spend = U256::ZERO;
-        let mut vault_spend = U256::ZERO;
+        let mut direct_transfers = U256::ZERO;
+        let mut approvals_by_spender: BTreeMap<Address, U256> = BTreeMap::new();
+        let mut vault_spends_by_target: BTreeMap<Address, U256> = BTreeMap::new();
         for c in &flat_calls {
             let sel = if c.data.len() >= 4 {
                 format!("0x{}", hex::encode(&c.data[..4]))
@@ -576,14 +680,14 @@ impl SafePolicyGuard {
                 );
             }
             if policy_tok == Address::ZERO {
-                if decode_erc20_spend_amount(&c.data).is_some() {
+                if decode_erc20_spend_action(&c.data).is_some() {
                     return deny(
                         false,
                         "owner_quorum_required",
                         "ERC-20 token spend is outside an ETH-only Zodiac Roles daily cap.".into(),
                     );
                 }
-                token_spend = token_spend.saturating_add(c.value);
+                direct_transfers = direct_transfers.saturating_add(c.value);
             } else {
                 if !c.value.is_zero() {
                     return deny(
@@ -594,16 +698,32 @@ impl SafePolicyGuard {
                     );
                 }
                 if c.to == policy_tok {
-                    let Some(amt) = decode_erc20_spend_amount(&c.data) else {
-                        return deny(
-                            false,
-                            "owner_quorum_required",
-                            "Unaccounted call on policy token requires full Safe owner quorum."
-                                .into(),
-                        );
-                    };
-                    token_spend = token_spend.saturating_add(amt);
-                } else if decode_erc20_spend_amount(&c.data).is_some() {
+                    match decode_erc20_spend_action(&c.data) {
+                        Some(Erc20SpendAction::DirectTransfer(amt)) => {
+                            direct_transfers = direct_transfers.saturating_add(amt);
+                        }
+                        Some(Erc20SpendAction::Approve(spender, amt)) => {
+                            approvals_by_spender
+                                .entry(spender)
+                                .and_modify(|prev| *prev = (*prev).max(amt))
+                                .or_insert(amt);
+                        }
+                        Some(Erc20SpendAction::IncreaseAllowance(spender, delta)) => {
+                            approvals_by_spender
+                                .entry(spender)
+                                .and_modify(|prev| *prev = prev.saturating_add(delta))
+                                .or_insert(delta);
+                        }
+                        None => {
+                            return deny(
+                                false,
+                                "owner_quorum_required",
+                                "Unaccounted call on policy token requires full Safe owner quorum."
+                                    .into(),
+                            );
+                        }
+                    }
+                } else if decode_erc20_spend_action(&c.data).is_some() {
                     return deny(
                         false,
                         "owner_quorum_required",
@@ -611,7 +731,10 @@ impl SafePolicyGuard {
                             .into(),
                     );
                 } else if let Some(amt) = decode_vault_deposit_amount(&c.data) {
-                    vault_spend = vault_spend.saturating_add(amt);
+                    vault_spends_by_target
+                        .entry(c.to)
+                        .and_modify(|prev| *prev = prev.saturating_add(amt))
+                        .or_insert(amt);
                 } else {
                     return deny(
                         false,
@@ -624,7 +747,25 @@ impl SafePolicyGuard {
                 }
             }
         }
-        let tx_spend = token_spend.max(vault_spend);
+        // Only deduplicate an ERC-20 approve against a vault deposit targeting the SAME spender/vault address.
+        // Direct transfers and distinct-spender approvals/vault deposits ALWAYS sum so mixed batches cannot bypass daily caps.
+        let mut spenders_and_vaults: BTreeSet<Address> =
+            approvals_by_spender.keys().copied().collect();
+        spenders_and_vaults.extend(vault_spends_by_target.keys().copied());
+        let paired_spend = spenders_and_vaults
+            .into_iter()
+            .fold(U256::ZERO, |acc, addr| {
+                let a = approvals_by_spender
+                    .get(&addr)
+                    .copied()
+                    .unwrap_or(U256::ZERO);
+                let v = vault_spends_by_target
+                    .get(&addr)
+                    .copied()
+                    .unwrap_or(U256::ZERO);
+                acc.saturating_add(a.max(v))
+            });
+        let tx_spend = direct_transfers.saturating_add(paired_spend);
         let projected = spent_today.checked_add(tx_spend).unwrap_or(U256::MAX);
         if projected > daily_limit {
             return deny(
@@ -644,6 +785,7 @@ impl SafePolicyGuard {
         })
     }
 }
+
 pub fn preview_safe_tx(req: &SafeTxPreviewRequest) -> Result<SafeTxPreviewResponse, Failure> {
     if let Some(rec) = &req.recovery {
         rec.validate()?;
@@ -683,5 +825,322 @@ pub fn preview_safe_tx(req: &SafeTxPreviewRequest) -> Result<SafeTxPreviewRespon
         binding,
         policy_decision,
         requires_explicit_risk_ack,
+    })
+}
+
+enum PackedEntry {
+    Eoa([u8; 65]),
+    ContractEip1271(Bytes),
+}
+
+/// Packs Gnosis Safe v1.4.1 signatures sorted strictly ascending by owner address.
+/// Supports local EOA, external EOA/hardware ECDSA (verified via `ecrecover`), and EIP-1271
+/// `SafeWebAuthnSigner` P-256 contract signatures (`v = 0` + dynamic length-prefixed payload).
+pub fn pack_safe_signatures(
+    safe_tx_hash: B256,
+    inputs: &[SafeSignatureInput],
+    local_signer: Option<&PrivateKeySigner>,
+) -> Result<(Bytes, Vec<Address>), Failure> {
+    Failure::reject_if(
+        inputs.is_empty(),
+        "At least one Safe owner signature is required.",
+        "safe no_signatures",
+    )?;
+    let mut entries: BTreeMap<Address, PackedEntry> = BTreeMap::new();
+    for input in inputs {
+        let (addr, entry) = match input {
+            SafeSignatureInput::LocalWallet => {
+                let signer = local_signer.ok_or_else(|| {
+                    Failure::invalid_request(
+                        "Open a full wallet to sign Safe transactions locally.",
+                        "safe readonly",
+                    )
+                })?;
+                let sig = signer
+                    .sign_hash_sync(&safe_tx_hash)
+                    .map_err(|_| Failure::internal("safe eoa_sign"))?;
+                let mut raw = sig.as_bytes();
+                if raw[64] < 27 {
+                    raw[64] = raw[64].saturating_add(27);
+                }
+                (signer.address(), PackedEntry::Eoa(raw))
+            }
+            SafeSignatureInput::Eoa {
+                signer,
+                signature_hex,
+            } => {
+                let addr = req_addr(
+                    signer,
+                    true,
+                    "Invalid Safe EOA signer address.",
+                    "safe signer_addr",
+                )?;
+                let raw = hardware::verify_ecdsa_sig_for_hash(
+                    addr,
+                    &safe_tx_hash,
+                    signature_hex,
+                    "safe sig_mismatch",
+                )?;
+                (addr, PackedEntry::Eoa(raw))
+            }
+            SafeSignatureInput::ContractEip1271 {
+                signer,
+                signature_data_hex,
+            } => {
+                let addr = req_addr(
+                    signer,
+                    true,
+                    "Invalid Safe EIP-1271 contract signer address.",
+                    "safe eip1271_addr",
+                )?;
+                let data = parse_hex_bytes(signature_data_hex)?;
+                Failure::reject_if(
+                    data.is_empty() || data.len() > 4096,
+                    "EIP-1271 contract signature payload must be 1..=4096 bytes.",
+                    "safe eip1271_len",
+                )?;
+                (addr, PackedEntry::ContractEip1271(data))
+            }
+        };
+        Failure::reject_if(
+            entries.insert(addr, entry).is_some(),
+            "Duplicate Safe owner signature detected.",
+            "safe duplicate_signer",
+        )?;
+    }
+    let static_len = entries.len() * 65;
+    let mut head = Vec::with_capacity(static_len);
+    let mut tail = Vec::new();
+    let mut signers = Vec::with_capacity(entries.len());
+    for (addr, entry) in entries {
+        signers.push(addr);
+        match entry {
+            PackedEntry::Eoa(raw) => head.extend_from_slice(&raw),
+            PackedEntry::ContractEip1271(data) => {
+                let offset = static_len + tail.len();
+                head.extend_from_slice(&word_addr(addr));
+                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
+                head.push(0u8); // v == 0 -> EIP-1271 contract signature (SafeWebAuthnSigner P-256)
+                tail.extend_from_slice(&U256::from(data.len()).to_be_bytes::<32>());
+                tail.extend_from_slice(&data);
+            }
+        }
+    }
+    head.extend_from_slice(&tail);
+    Ok((Bytes::from(head), signers))
+}
+
+pub async fn fetch_safe_state(
+    chain_id: u64,
+    rpc: &QuorumRpc,
+    req: &SafeStateRequest,
+) -> Result<SafeStateResponse, Failure> {
+    let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
+    let safe_addr = req_addr(
+        &req.safe_address,
+        true,
+        "Invalid Safe address.",
+        "safe state_addr",
+    )?;
+    let at = BlockId::latest();
+    let nonce_u256 = rpc
+        .read_required(safe_addr, ISafeL2::nonceCall {}, at)
+        .await?;
+    let thresh_u256 = rpc
+        .read_required(safe_addr, ISafeL2::getThresholdCall {}, at)
+        .await?;
+    let owners = rpc
+        .read_required(safe_addr, ISafeL2::getOwnersCall {}, at)
+        .await?;
+    let nonce: u64 = nonce_u256
+        .try_into()
+        .map_err(|_| Failure::new(Code::Network, "Safe nonce overflowed u64.", "safe nonce"))?;
+    let threshold: u64 = thresh_u256.try_into().map_err(|_| {
+        Failure::new(
+            Code::Network,
+            "Safe threshold overflowed u64.",
+            "safe threshold",
+        )
+    })?;
+    Ok(SafeStateResponse {
+        chain_id,
+        safe_address: safe_addr.to_checksum(None),
+        nonce,
+        threshold,
+        owners: owners.into_iter().map(|a| a.to_checksum(None)).collect(),
+        routed_via_tor: via_tor,
+    })
+}
+
+pub async fn execute_safe_tx(
+    chain_id: u64,
+    rpc: &QuorumRpc,
+    executor_signer: &PrivateKeySigner,
+    req: &SafeTxExecuteRequest,
+) -> Result<SafeTxExecuteResponse, Failure> {
+    Failure::reject_if(
+        req.safe_tx.chain_id != chain_id,
+        "Safe transaction chain ID does not match active wallet network.",
+        "safe chain_mismatch",
+    )?;
+    let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
+    enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
+    let expected = preview_safe_tx(&SafeTxPreviewRequest {
+        safe_tx: req.safe_tx.clone(),
+        policy: req.policy.clone(),
+        recovery: None,
+    })?;
+    let h = compute_safe_tx_hashes(&req.safe_tx)?;
+    req.binding
+        .verify_digest_unmutated(chain_id, h.safe_tx_hash, h.struct_hash)?;
+    Failure::reject_if(
+        req.binding.human_intent != expected.binding.human_intent
+            || !req
+                .binding
+                .local_clear_signing_digest_hex
+                .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+        "Safe execution review binding does not match decoded transaction intent.",
+        "safe review_intent_mismatch",
+    )?;
+    if let Some(dec) = &expected.policy_decision {
+        Failure::reject_if(
+            dec.blocked,
+            "Safe transaction is hard-blocked by Zodiac Roles policy.",
+            "safe policy_blocked",
+        )?;
+    }
+    Failure::reject_if(
+        expected.requires_explicit_risk_ack && !req.risk_acknowledged,
+        "Safe transaction requires explicit risk acknowledgment before execution.",
+        "safe risk_ack_required",
+    )?;
+    let state = fetch_safe_state(
+        chain_id,
+        rpc,
+        &SafeStateRequest {
+            safe_address: req.safe_tx.safe_address.clone(),
+            security_profile: req.security_profile.clone(),
+        },
+    )
+    .await?;
+    Failure::reject_if(
+        req.safe_tx.nonce != state.nonce,
+        format!(
+            "Safe nonce mismatch: tx nonce {} != on-chain nonce {}.",
+            req.safe_tx.nonce, state.nonce
+        ),
+        "safe nonce_mismatch",
+    )?;
+    let sig_inputs = if req.signatures.is_empty() {
+        vec![SafeSignatureInput::LocalWallet]
+    } else {
+        req.signatures.clone()
+    };
+    let (packed_sigs, signers) =
+        pack_safe_signatures(h.safe_tx_hash, &sig_inputs, Some(executor_signer))?;
+    let owner_set: BTreeSet<Address> = state.owners.iter().filter_map(|s| hex_address(s)).collect();
+    for s in &signers {
+        Failure::reject_if(
+            !owner_set.contains(s),
+            format!(
+                "Signer {} is not an owner of Safe {}.",
+                s.to_checksum(None),
+                state.safe_address
+            ),
+            "safe non_owner_signer",
+        )?;
+    }
+    Failure::reject_if(
+        (signers.len() as u64) < state.threshold,
+        format!(
+            "Safe threshold requires {} owner signature(s), got {}.",
+            state.threshold,
+            signers.len()
+        ),
+        "safe threshold_not_met",
+    )?;
+    let call = ISafeL2::execTransactionCall {
+        to: h.to,
+        value: h.value,
+        data: h.data,
+        operation: req.safe_tx.operation,
+        safeTxGas: parse_u256_dec(&req.safe_tx.safe_tx_gas, "safe tx_gas")?,
+        baseGas: parse_u256_dec(&req.safe_tx.base_gas, "safe base_gas")?,
+        gasPrice: parse_u256_dec(&req.safe_tx.gas_price, "safe gas_price")?,
+        gasToken: req_addr(
+            &req.safe_tx.gas_token,
+            false,
+            "Invalid gasToken.",
+            "safe gas_token",
+        )?,
+        refundReceiver: req_addr(
+            &req.safe_tx.refund_receiver,
+            false,
+            "Invalid refundReceiver.",
+            "safe refund",
+        )?,
+        signatures: packed_sigs,
+    };
+    let encoded = Bytes::from(call.abi_encode());
+    let sim_req = TransactionRequest::default()
+        .from(executor_signer.address())
+        .to(h.safe_addr)
+        .input(encoded.clone().into());
+    let sim_out = rpc
+        .primary()
+        .call(sim_req.clone())
+        .block(BlockId::latest())
+        .await
+        .map_err(|e| match e {
+            alloy::transports::RpcError::ErrorResp(resp) => {
+                let reason = resp
+                    .as_revert_data()
+                    .map(|b| crate::clear_sign::decode_revert_reason(&b))
+                    .unwrap_or_else(|| resp.message.to_string());
+                Failure::rejected(
+                    format!("Safe execTransaction simulation reverted: {reason}"),
+                    "safe exec_sim_revert",
+                )
+            }
+            _ => Failure::network("safe exec_sim"),
+        })?;
+    let sim_ok = ISafeL2::execTransactionCall::abi_decode_returns(&sim_out).unwrap_or(false);
+    Failure::reject_if(
+        !sim_ok,
+        "Safe execTransaction simulation returned false; aborting broadcast.",
+        "safe exec_sim_false",
+    )?;
+    let gas_est = chain::estimate_gas(rpc.primary(), sim_req).await?;
+    let (max_fee, tip) = chain::fees(rpc.primary()).await?;
+    let tx_req = TransactionRequest::default()
+        .to(h.safe_addr)
+        .input(encoded.into())
+        .with_gas_limit(gas_est.saturating_add(gas_est / 4).max(120_000))
+        .with_max_fee_per_gas(max_fee)
+        .with_max_priority_fee_per_gas(tip);
+    let (_, mut pending) =
+        chain::broadcast_at_nonce(rpc.primary(), executor_signer, chain_id, vec![tx_req], None)
+            .await?;
+    let sent = pending
+        .pop()
+        .ok_or_else(|| Failure::internal("safe broadcast_empty"))?;
+    let tx_hash = *sent.tx_hash();
+    let status =
+        match broadcast::confirm_dual_receipt(rpc, req.secondary_rpc_url.as_deref(), tx_hash).await
+        {
+            Ok(_) => "confirmed",
+            Err(f) if matches!(f.code, Code::Reverted) => "reverted",
+            Err(_) => "submitted",
+        };
+    Ok(SafeTxExecuteResponse {
+        status: status.to_owned(),
+        chain_id,
+        safe_address: state.safe_address,
+        safe_tx_hash_hex: format!("{:#x}", h.safe_tx_hash),
+        tx_hash: format!("{tx_hash:#x}"),
+        nonce: req.safe_tx.nonce,
+        signers: signers.into_iter().map(|a| a.to_checksum(None)).collect(),
+        routed_via_tor: via_tor,
+        action_summary: expected.decoded.summary,
     })
 }

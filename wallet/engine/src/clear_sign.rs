@@ -1,10 +1,13 @@
 //! EF ERC-7730 deterministic Clear-Signing decoder, Ambire post-review mutation guard
-//! (bridging `cloak-lean-interop`), Tor/LocalOnly-gated simulation, and ERC-20 allowance revoker.
+//! (bridging `cloak-lean-interop`), Tor/LocalOnly-gated simulation, ERC-20 allowance revoker,
+//! and unified EIP-1559 live signing & broadcast (local testchain + Sepolia default, explicit
+//! mainnet opt-in).
 
 use crate::{
     action::{digits, hex_address},
-    chain::{Erc20, QuorumRpc},
-    chains, http,
+    broadcast,
+    chain::{self, Erc20, QuorumRpc},
+    chains, hardware, http,
     protocol::{Code, Failure},
     safe_vault::{
         SAFE_L2_V141, SAFE_MULTISEND_CALL_ONLY_V141, SAFE_WEBAUTHN_SIGNER_FACTORY_V021,
@@ -12,11 +15,12 @@ use crate::{
     },
 };
 use alloy::{
-    consensus::{SignableTransaction, TxEip1559},
-    eips::BlockId,
-    primitives::{Address, B256, Bytes, TxKind, U256, address, keccak256},
+    consensus::{SignableTransaction, TxEip1559, TxEnvelope},
+    eips::{BlockId, eip2718::Encodable2718},
+    primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256},
     providers::Provider,
     rpc::types::TransactionRequest,
+    signers::{SignerSync, local::PrivateKeySigner},
     sol,
     sol_types::SolCall,
 };
@@ -28,6 +32,18 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_MULTISEND_DEPTH: usize = 3;
 const UNLIMITED_FLOOR: U256 = U256::from_limbs([0, 0, 0, 1u64 << 63]);
+
+pub const LIDO_STETH: Address = address!("0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
+pub const LIDO_WSTETH: Address = address!("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+pub const ROCKET_DEPOSIT_POOL: Address = address!("0xDD3f50F8A6CafbE9b31a427582963f465E745AF8");
+pub const ROCKET_RETH: Address = address!("0xae78736Cd615f374D3085123A210448E74Fc6393");
+pub const COMPOSABLE_COW: Address = address!("0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74");
+pub const COW_TWAP_HANDLER: Address = address!("0x6cF1e9cA41f7611dEf408122793c358a3d11E5a5");
+pub const MORPHO_BLUE: Address = address!("0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb");
+pub const ENS_REVERSE_REGISTRAR_MAINNET: Address =
+    address!("0xa58E81fe9b61B5c3fE2AFD33CF304c454AbFc7Cb");
+pub const ENS_REVERSE_REGISTRAR_SEPOLIA: Address =
+    address!("0xA0a1AbcDAe1a2a4A2EF8e9113Ff0e02DD81DC0C6");
 
 sol! {
     interface IClearSignAbi {
@@ -62,16 +78,21 @@ sol! {
             address irm;
             uint256 lltv;
         }
+        function transferFrom(address from, address to, uint256 value) external returns (bool);
         function increaseAllowance(address spender, uint256 addedValue) external returns (bool);
         function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external;
         function deposit() external payable;
         function withdraw(uint256 wad) external;
+        function submit(address _referral) external payable returns (uint256);
+        function wrap(uint256 _stETHAmount) external returns (uint256);
+        function unwrap(uint256 _wstETHAmount) external returns (uint256);
         function multiSend(bytes memory transactions) external payable;
         function exactInputSingle(ExactInputSingle02 calldata params) external payable returns (uint256);
         function exactInputSingle(ExactInputSingleV3 calldata params) external payable returns (uint256);
         function execute(bytes calldata commands, bytes[] calldata inputs, uint256 deadline) external payable;
         function setPreSignature(bytes calldata orderUid, bool signed) external;
         function create(ComposableOrder calldata params, bool dispatch) external returns (bytes32);
+        function remove(bytes32 singleOrderHash) external;
         function deposit(uint256 assets, address receiver) external returns (uint256);
         function withdraw(uint256 assets, address receiver, address owner) external returns (uint256);
         function redeem(uint256 shares, address receiver, address owner) external returns (uint256);
@@ -82,10 +103,37 @@ sol! {
             address onBehalf,
             bytes calldata data
         ) external returns (uint256, uint256);
+        function supplyCollateral(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            address onBehalf,
+            bytes calldata data
+        ) external;
+        function borrow(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            address receiver
+        ) external returns (uint256, uint256);
+        function repay(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            uint256 shares,
+            address onBehalf,
+            bytes calldata data
+        ) external returns (uint256, uint256);
+        function withdrawCollateral(
+            MarketParams calldata marketParams,
+            uint256 assets,
+            address onBehalf,
+            address receiver
+        ) external;
         function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode) external;
         function withdraw(address asset, uint256 amount, address to) external returns (uint256);
         function setAddr(bytes32 node, address a) external;
         function setName(string memory name) external returns (bytes32);
+        function setText(bytes32 node, string calldata key, string calldata value) external;
         function setApprovalForAll(address operator, bool approved) external;
         function upgradeTo(address newImplementation) external;
         function upgradeToAndCall(address newImplementation, bytes calldata data) external payable;
@@ -103,15 +151,9 @@ pub(crate) fn empty_hex() -> String {
 pub(crate) fn default_true() -> bool {
     true
 }
-fn default_gas() -> u64 {
-    65_000
-}
-fn default_max_fee() -> String {
-    "2000000000".to_owned()
-}
-fn default_tip() -> String {
-    "100000000".to_owned()
-}
+pub(crate) const DEFAULT_GAS_LIMIT: u64 = 65_000;
+pub(crate) const DEFAULT_MAX_FEE_WEI: &str = "2000000000";
+pub(crate) const DEFAULT_TIP_WEI: &str = "100000000";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,17 +307,19 @@ pub struct AllowanceRevokeBuildRequest {
     pub token: String,
     pub spender: String,
     #[serde(default)]
-    pub nonce: u64,
-    #[serde(default = "default_gas")]
-    pub gas_limit: u64,
-    #[serde(default = "default_max_fee")]
-    pub max_fee_per_gas_wei: String,
-    #[serde(default = "default_tip")]
-    pub max_priority_fee_per_gas_wei: String,
+    pub nonce: Option<u64>,
+    #[serde(default)]
+    pub gas_limit: Option<u64>,
+    #[serde(default)]
+    pub max_fee_per_gas_wei: Option<String>,
+    #[serde(default)]
+    pub max_priority_fee_per_gas_wei: Option<String>,
     #[serde(default)]
     pub from: Option<String>,
     #[serde(default)]
     pub simulate: bool,
+    #[serde(default)]
+    pub populate_live_params: bool,
     #[serde(default)]
     pub security_profile: Option<String>,
 }
@@ -284,6 +328,36 @@ pub struct AllowanceRevokeBuildRequest {
 pub struct AllowanceRevokeBuildResponse {
     pub tx: UnsignedEip1559Tx,
     pub preview: ClearSignPreviewResponse,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eip1559SignAndBroadcastRequest {
+    pub tx: UnsignedEip1559Tx,
+    pub binding: ClearSignReviewBinding,
+    #[serde(default)]
+    pub allow_mainnet: bool,
+    #[serde(default)]
+    pub risk_acknowledged: bool,
+    #[serde(default)]
+    pub hardware_signature_hex: Option<String>,
+    #[serde(default)]
+    pub hardware_signer_address: Option<String>,
+    #[serde(default)]
+    pub security_profile: Option<String>,
+    #[serde(default)]
+    pub secondary_rpc_url: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eip1559SignAndBroadcastResponse {
+    pub status: String,
+    pub chain_id: u64,
+    pub tx_hash: String,
+    pub signer_address: String,
+    pub signer_mode: String,
+    pub routed_via_tor: bool,
+    pub review_binding_digest_hex: String,
+    pub action_summary: String,
 }
 
 pub(crate) fn req_addr(
@@ -319,6 +393,20 @@ pub fn parse_hex_bytes(raw: &str) -> Result<Bytes, Failure> {
 pub fn parse_u256_dec(raw: &str, place: &'static str) -> Result<U256, Failure> {
     digits::<U256>(raw.trim())
         .ok_or_else(|| Failure::invalid_request("Expected base-10 uint256.", place))
+}
+pub fn enforce_broadcast_chain_gate(chain_id: u64, allow_mainnet: bool) -> Result<(), Failure> {
+    match chain_id {
+        31_337 | 11_155_111 => Ok(()),
+        1 | 42_161 | 137 | 8_453 if allow_mainnet => Ok(()),
+        1 | 42_161 | 137 | 8_453 => Err(Failure::rejected(
+            "Mainnet broadcast is disabled by default. Enable mainnet opt-in and confirm Clear-Signing first.",
+            "clear_sign mainnet_opt_in_required",
+        )),
+        _ => Err(Failure::invalid_request(
+            "Unsupported chain ID for EIP-1559 broadcast.",
+            "clear_sign unsupported_chain",
+        )),
+    }
 }
 pub fn to_alloy_eip1559(tx: &UnsignedEip1559Tx) -> Result<(TxEip1559, Address, Bytes), Failure> {
     Failure::reject_if(
@@ -430,6 +518,8 @@ pub fn format_token_units(amount: U256, decimals: u8) -> String {
 }
 const KNOWN_CONTRACTS: &[(Address, &str)] = &[
     (chains::COW_VAULT_RELAYER, "CoW VaultRelayer"),
+    (COMPOSABLE_COW, "ComposableCoW"),
+    (COW_TWAP_HANDLER, "CoW TWAP Handler"),
     (
         SAFE_MULTISEND_CALL_ONLY_V141,
         "Safe MultiSendCallOnly v1.4.1",
@@ -447,19 +537,36 @@ const KNOWN_CONTRACTS: &[(Address, &str)] = &[
         address!("0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD"),
         "Uniswap Universal Router",
     ),
-    (
-        address!("0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
-        "Morpho Blue",
-    ),
+    (MORPHO_BLUE, "Morpho Blue"),
     (
         address!("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"),
         "Aave v3 Pool",
     ),
+    (LIDO_STETH, "Lido stETH"),
+    (LIDO_WSTETH, "Lido wstETH"),
+    (ROCKET_DEPOSIT_POOL, "Rocket Pool Deposit"),
+    (ROCKET_RETH, "Rocket Pool rETH"),
     (crate::stealth::ENS_REGISTRY_ADDRESS, "ENS Registry"),
+    (ENS_REVERSE_REGISTRAR_MAINNET, "ENS Reverse Registrar"),
+    (
+        ENS_REVERSE_REGISTRAR_SEPOLIA,
+        "ENS Reverse Registrar (Sepolia)",
+    ),
     (chains::ARBITRUM_RELAY_ADAPT, "RAILGUN RelayAdapt"),
     (chains::POLYGON_RELAY_ADAPT, "RAILGUN RelayAdapt"),
 ];
 pub fn token_meta(chain_id: u64, addr: Address) -> Option<(&'static str, u8)> {
+    if chain_id == 1 {
+        if addr == LIDO_STETH {
+            return Some(("stETH", 18));
+        }
+        if addr == LIDO_WSTETH {
+            return Some(("wstETH", 18));
+        }
+        if addr == ROCKET_RETH {
+            return Some(("rETH", 18));
+        }
+    }
     ["USDC", "WETH", "WPOL"].into_iter().find_map(|sym| {
         crate::real_rails::canonical_token_address(chain_id, sym)
             .filter(|(a, _)| *a == addr)
@@ -511,6 +618,36 @@ fn check_approval_risks(
         ));
     }
 }
+
+struct DecodedArm {
+    proto: &'static str,
+    act: &'static str,
+    sum: String,
+    who: Option<Address>,
+    tsym: Option<&'static str>,
+    amt: Option<U256>,
+    dec: u8,
+}
+fn arm(
+    proto: &'static str,
+    act: &'static str,
+    sum: String,
+    who: Option<Address>,
+    tsym: Option<&'static str>,
+    amt: Option<U256>,
+    dec: u8,
+) -> DecodedArm {
+    DecodedArm {
+        proto,
+        act,
+        sum,
+        who,
+        tsym,
+        amt,
+        dec,
+    }
+}
+
 pub fn decode_calldata(
     chain_id: u64,
     to: Address,
@@ -545,19 +682,23 @@ fn decode_depth(
     }
     let (sym, dec) = token_meta(chain_id, to).unwrap_or(("ERC-20", 18));
     let cs = |a: Address| a.to_checksum(None);
+    let fmt = |v: U256, d: u8| format_token_units(v, d);
+    let lbl = |a: Address| {
+        known_contract_label(chain_id, a)
+            .map(str::to_owned)
+            .unwrap_or_else(|| cs(a))
+    };
+
     let decoded = if data.is_empty() {
         let native = if chain_id == 137 { "POL" } else { "ETH" };
-        Some((
+        Some(arm(
             "Native",
             "Transfer",
-            format!(
-                "Send {} {native} to {target}",
-                format_token_units(value, 18)
-            ),
+            format!("Send {} {native} to {target}", fmt(value, 18)),
             Some(to),
             Some(native),
             Some(value),
-            18u8,
+            18,
         ))
     } else if data.len() >= 4 {
         match <[u8; 4]>::try_from(&data[..4]).expect("4 bytes") {
@@ -565,12 +706,28 @@ fn decode_depth(
                 Erc20::transferCall::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "ERC-20",
                             "Transfer",
+                            format!("Transfer {} {sym} to {}", fmt(c.value, dec), cs(c.to)),
+                            Some(c.to),
+                            Some(sym),
+                            Some(c.value),
+                            dec,
+                        )
+                    })
+            }
+            Abi::transferFromCall::SELECTOR if data.len() == 100 => {
+                Abi::transferFromCall::abi_decode_validate(data)
+                    .ok()
+                    .map(|c| {
+                        arm(
+                            "ERC-20",
+                            "Transfer from",
                             format!(
-                                "Transfer {} {sym} to {}",
-                                format_token_units(c.value, dec),
+                                "Transfer {} {sym} from {} to {}",
+                                fmt(c.value, dec),
+                                cs(c.from),
                                 cs(c.to)
                             ),
                             Some(c.to),
@@ -585,9 +742,7 @@ fn decode_depth(
                     if !c.value.is_zero() {
                         check_approval_risks(c.value, bal, sym, c.spender, &mut risks);
                     }
-                    let sp = known_contract_label(chain_id, c.spender)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| cs(c.spender));
+                    let sp = lbl(c.spender);
                     let (act, sum) = if c.value.is_zero() {
                         (
                             "Revoke approval",
@@ -596,13 +751,10 @@ fn decode_depth(
                     } else {
                         (
                             "Approve spending",
-                            format!(
-                                "Approve {sp} to spend {} {sym}",
-                                format_token_units(c.value, dec)
-                            ),
+                            format!("Approve {sp} to spend {} {sym}", fmt(c.value, dec)),
                         )
                     };
-                    (
+                    arm(
                         "ERC-20",
                         act,
                         sum,
@@ -618,13 +770,13 @@ fn decode_depth(
                     .ok()
                     .map(|c| {
                         check_approval_risks(c.addedValue, bal, sym, c.spender, &mut risks);
-                        (
+                        arm(
                             "ERC-20",
                             "Increase allowance",
                             format!(
                                 "Increase {sym} allowance for {} by {}",
                                 cs(c.spender),
-                                format_token_units(c.addedValue, dec)
+                                fmt(c.addedValue, dec)
                             ),
                             Some(c.spender),
                             Some(sym),
@@ -636,13 +788,13 @@ fn decode_depth(
             Abi::permitCall::SELECTOR if data.len() == 228 => {
                 Abi::permitCall::abi_decode_validate(data).ok().map(|c| {
                     check_approval_risks(c.value, bal, sym, c.spender, &mut risks);
-                    (
+                    arm(
                         "ERC-20 Permit",
                         "Permit spending",
                         format!(
                             "Permit {} to spend {} {sym} (deadline {})",
                             cs(c.spender),
-                            format_token_units(c.value, dec),
+                            fmt(c.value, dec),
                             c.deadline
                         ),
                         Some(c.spender),
@@ -652,29 +804,77 @@ fn decode_depth(
                     )
                 })
             }
-            Abi::deposit_0Call::SELECTOR if data.len() == 4 => Some((
-                "WETH",
-                "Wrap ETH",
-                format!("Wrap {} ETH into WETH", format_token_units(value, 18)),
-                Some(to),
-                Some("WETH"),
-                Some(value),
-                18,
-            )),
+            Abi::deposit_0Call::SELECTOR if data.len() == 4 => {
+                let (proto, act, sum, ts) = if to == ROCKET_DEPOSIT_POOL {
+                    (
+                        "Rocket Pool",
+                        "Stake ETH",
+                        format!("Stake {} ETH into Rocket Pool rETH", fmt(value, 18)),
+                        "ETH",
+                    )
+                } else {
+                    (
+                        "WETH",
+                        "Wrap ETH",
+                        format!("Wrap {} ETH into WETH", fmt(value, 18)),
+                        "WETH",
+                    )
+                };
+                Some(arm(proto, act, sum, Some(to), Some(ts), Some(value), 18))
+            }
             Abi::withdraw_0Call::SELECTOR if data.len() == 36 => {
                 Abi::withdraw_0Call::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "WETH",
                             "Unwrap WETH",
-                            format!("Unwrap {} WETH to ETH", format_token_units(c.wad, 18)),
+                            format!("Unwrap {} WETH to ETH", fmt(c.wad, 18)),
                             Some(to),
                             Some("WETH"),
                             Some(c.wad),
                             18,
                         )
                     })
+            }
+            Abi::submitCall::SELECTOR if data.len() == 36 => {
+                Abi::submitCall::abi_decode_validate(data).ok().map(|_| {
+                    arm(
+                        "Lido",
+                        "Stake ETH",
+                        format!("Stake {} ETH via Lido for stETH", fmt(value, 18)),
+                        Some(to),
+                        Some("ETH"),
+                        Some(value),
+                        18,
+                    )
+                })
+            }
+            Abi::wrapCall::SELECTOR if data.len() == 36 => {
+                Abi::wrapCall::abi_decode_validate(data).ok().map(|c| {
+                    arm(
+                        "Lido",
+                        "Wrap stETH",
+                        format!("Wrap {} stETH into wstETH", fmt(c._stETHAmount, 18)),
+                        Some(to),
+                        Some("stETH"),
+                        Some(c._stETHAmount),
+                        18,
+                    )
+                })
+            }
+            Abi::unwrapCall::SELECTOR if data.len() == 36 => {
+                Abi::unwrapCall::abi_decode_validate(data).ok().map(|c| {
+                    arm(
+                        "Lido",
+                        "Unwrap wstETH",
+                        format!("Unwrap {} wstETH to stETH", fmt(c._wstETHAmount, 18)),
+                        Some(to),
+                        Some("wstETH"),
+                        Some(c._wstETHAmount),
+                        18,
+                    )
+                })
             }
             Abi::multiSendCall::SELECTOR if to == SAFE_MULTISEND_CALL_ONLY_V141 => {
                 Failure::reject_if(
@@ -691,7 +891,7 @@ fn decode_depth(
                     subcalls.push(sd);
                     risks.append(&mut sr);
                 }
-                Some((
+                Some(arm(
                     "Safe MultiSendCallOnly",
                     "Atomic batch",
                     format!(
@@ -708,7 +908,7 @@ fn decode_depth(
                 Abi::exactInputSingle_0Call::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "Uniswap",
                             "Swap",
                             format!("Swap via Uniswap to {}", cs(c.params.recipient)),
@@ -723,7 +923,7 @@ fn decode_depth(
                 Abi::exactInputSingle_1Call::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "Uniswap v3",
                             "Swap",
                             format!("Swap via Uniswap v3 to {}", cs(c.params.recipient)),
@@ -736,7 +936,7 @@ fn decode_depth(
             }
             Abi::executeCall::SELECTOR => {
                 Abi::executeCall::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "Uniswap Universal Router",
                         "Router execute",
                         format!(
@@ -755,7 +955,7 @@ fn decode_depth(
                 Abi::setPreSignatureCall::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "CoW Protocol",
                             if c.signed {
                                 "Enable CoW order"
@@ -775,12 +975,12 @@ fn decode_depth(
                     })
             }
             Abi::createCall::SELECTOR => Abi::createCall::abi_decode_validate(data).ok().map(|c| {
-                (
+                arm(
                     "ComposableCoW",
                     "Standing order",
                     format!(
                         "Create CoW standing order via handler {}",
-                        cs(c.params.handler)
+                        lbl(c.params.handler)
                     ),
                     Some(c.params.handler),
                     None,
@@ -788,9 +988,25 @@ fn decode_depth(
                     18,
                 )
             }),
+            Abi::removeCall::SELECTOR if data.len() == 36 => {
+                Abi::removeCall::abi_decode_validate(data).ok().map(|c| {
+                    arm(
+                        "ComposableCoW",
+                        "Cancel standing order",
+                        format!(
+                            "Cancel ComposableCoW standing order {:#x}",
+                            c.singleOrderHash
+                        ),
+                        Some(to),
+                        None,
+                        None,
+                        18,
+                    )
+                })
+            }
             Abi::deposit_1Call::SELECTOR if data.len() == 68 => {
                 Abi::deposit_1Call::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "Morpho / ERC-4626",
                         "Vault deposit",
                         format!(
@@ -809,7 +1025,7 @@ fn decode_depth(
                 Abi::withdraw_1Call::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "Morpho / ERC-4626",
                             "Vault withdraw",
                             format!("Withdraw {} units to {}", c.assets, cs(c.receiver)),
@@ -822,7 +1038,7 @@ fn decode_depth(
             }
             Abi::redeemCall::SELECTOR if data.len() == 100 => {
                 Abi::redeemCall::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "Morpho / ERC-4626",
                         "Vault redeem",
                         format!("Redeem {} vault shares to {}", c.shares, cs(c.receiver)),
@@ -835,7 +1051,7 @@ fn decode_depth(
             }
             Abi::supply_0Call::SELECTOR => {
                 Abi::supply_0Call::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "Morpho Blue",
                         "Market supply",
                         format!(
@@ -850,9 +1066,77 @@ fn decode_depth(
                     )
                 })
             }
+            Abi::supplyCollateralCall::SELECTOR => {
+                Abi::supplyCollateralCall::abi_decode_validate(data)
+                    .ok()
+                    .map(|c| {
+                        arm(
+                            "Morpho Blue",
+                            "Supply collateral",
+                            format!(
+                                "Supply {} collateral units to Morpho Blue for {}",
+                                c.assets,
+                                cs(c.onBehalf)
+                            ),
+                            Some(c.onBehalf),
+                            None,
+                            Some(c.assets),
+                            18,
+                        )
+                    })
+            }
+            Abi::borrowCall::SELECTOR => Abi::borrowCall::abi_decode_validate(data).ok().map(|c| {
+                arm(
+                    "Morpho Blue",
+                    "Borrow",
+                    format!(
+                        "Borrow {} loan units from Morpho Blue to {}",
+                        c.assets,
+                        cs(c.receiver)
+                    ),
+                    Some(c.receiver),
+                    None,
+                    Some(c.assets),
+                    18,
+                )
+            }),
+            Abi::repayCall::SELECTOR => Abi::repayCall::abi_decode_validate(data).ok().map(|c| {
+                arm(
+                    "Morpho Blue",
+                    "Repay",
+                    format!(
+                        "Repay {} loan units to Morpho Blue for {}",
+                        c.assets,
+                        cs(c.onBehalf)
+                    ),
+                    Some(c.onBehalf),
+                    None,
+                    Some(c.assets),
+                    18,
+                )
+            }),
+            Abi::withdrawCollateralCall::SELECTOR => {
+                Abi::withdrawCollateralCall::abi_decode_validate(data)
+                    .ok()
+                    .map(|c| {
+                        arm(
+                            "Morpho Blue",
+                            "Withdraw collateral",
+                            format!(
+                                "Withdraw {} collateral units from Morpho Blue to {}",
+                                c.assets,
+                                cs(c.receiver)
+                            ),
+                            Some(c.receiver),
+                            None,
+                            Some(c.assets),
+                            18,
+                        )
+                    })
+            }
             Abi::supply_1Call::SELECTOR if data.len() == 132 => {
                 Abi::supply_1Call::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "Aave v3",
                         "Supply",
                         format!(
@@ -872,7 +1156,7 @@ fn decode_depth(
                 Abi::withdraw_2Call::abi_decode_validate(data)
                     .ok()
                     .map(|c| {
-                        (
+                        arm(
                             "Aave v3",
                             "Withdraw",
                             format!(
@@ -890,7 +1174,7 @@ fn decode_depth(
             }
             Abi::setAddrCall::SELECTOR if data.len() == 68 => {
                 Abi::setAddrCall::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "ENS",
                         "Set address",
                         format!("Point ENS node to {}", cs(c.a)),
@@ -903,10 +1187,23 @@ fn decode_depth(
             }
             Abi::setNameCall::SELECTOR => {
                 Abi::setNameCall::abi_decode_validate(data).ok().map(|c| {
-                    (
+                    arm(
                         "ENS",
                         "Set primary name",
                         format!("Set primary ENS reverse name to {}", c.name),
+                        Some(to),
+                        None,
+                        None,
+                        18,
+                    )
+                })
+            }
+            Abi::setTextCall::SELECTOR => {
+                Abi::setTextCall::abi_decode_validate(data).ok().map(|c| {
+                    arm(
+                        "ENS",
+                        "Set text record",
+                        format!("Set ENS text '{}' = '{}'", c.key, c.value),
                         Some(to),
                         None,
                         None,
@@ -919,11 +1216,9 @@ fn decode_depth(
                     RiskSeverity::Critical,
                     "dangerous_admin_or_proxy_call",
                     "High-risk proxy or ownership call",
-                    format!(
-                        "Selector {selector_hex} grants operator approval, upgrades a proxy, or transfers ownership."
-                    ),
+                    format!("Selector {selector_hex} grants operator approval, upgrades a proxy, or transfers ownership."),
                 ));
-                Some((
+                Some(arm(
                     "Admin / Proxy",
                     "Privileged call",
                     format!("Privileged selector {selector_hex} on {target}"),
@@ -938,8 +1233,9 @@ fn decode_depth(
     } else {
         None
     };
-    let (proto, act, sum, who, tsym, amt, d, verified) = match decoded {
-        Some((p, a, s, w, ts, am, dec)) => (p, a, s, w, ts, am, dec, true),
+
+    let (d, verified) = match decoded {
+        Some(a) => (a, true),
         None => {
             risks.push(risk(
                 RiskSeverity::Critical,
@@ -951,33 +1247,36 @@ fn decode_depth(
                 ),
             ));
             (
-                "Unverified Contract",
-                "Blind calldata",
-                format!(
-                    "Unverified call {selector_hex} ({} bytes) to {target}",
-                    data.len()
+                arm(
+                    "Unverified Contract",
+                    "Blind calldata",
+                    format!(
+                        "Unverified call {selector_hex} ({} bytes) to {target}",
+                        data.len()
+                    ),
+                    Some(to),
+                    None,
+                    (!value.is_zero()).then_some(value),
+                    18,
                 ),
-                Some(to),
-                None,
-                (!value.is_zero()).then_some(value),
-                18,
                 false,
             )
         }
     };
     Ok((
         DecodedCallIntent {
-            protocol: proto.into(),
-            action: act.into(),
-            summary: sum,
+            protocol: d.proto.into(),
+            action: d.act.into(),
+            summary: d.sum,
             selector_hex,
             target,
             target_label,
-            spender_or_recipient: who.map(cs),
-            token_symbol: tsym.map(str::to_owned),
-            amount_raw: amt.map(|v| v.to_string()),
-            amount_formatted: amt
-                .map(|v| format!("{} {}", format_token_units(v, d), tsym.unwrap_or("units"))),
+            spender_or_recipient: d.who.map(cs),
+            token_symbol: d.tsym.map(str::to_owned),
+            amount_raw: d.amt.map(|v| v.to_string()),
+            amount_formatted: d
+                .amt
+                .map(|v| format!("{} {}", fmt(v, d.dec), d.tsym.unwrap_or("units"))),
             verified_descriptor: verified,
             blind_calldata_warning: !verified,
             subcalls,
@@ -985,6 +1284,7 @@ fn decode_depth(
         risks,
     ))
 }
+
 impl ClearSignReviewBinding {
     pub fn bind_digest(
         chain_id: u64,
@@ -1078,6 +1378,7 @@ impl ClearSignReviewBinding {
         Ok(h)
     }
 }
+
 pub fn enforce_rpc_privacy_gate(
     chain_id: u64,
     security_profile: Option<&str>,
@@ -1089,7 +1390,7 @@ pub fn enforce_rpc_privacy_gate(
     {
         Failure::reject_if(
             raw.trim().to_ascii_lowercase().replace(['-', '_'], "") == "localonly",
-            "Local only blocks all RPC simulation and allowance reads.",
+            "Local only blocks all RPC simulation, reads, and broadcast.",
             "clear_sign local_only_blocked",
         )?;
     }
@@ -1104,11 +1405,12 @@ pub fn enforce_rpc_privacy_gate(
     let via_tor = http::has_active_proxy() && tor_env_active;
     Failure::reject_if(
         chain_id != 31_337 && !via_tor,
-        "Live RPC simulation and allowance checks require an active Tor proxy.",
+        "Live RPC simulation, reads, and broadcasts require an active Tor proxy.",
         "clear_sign tor_required",
     )?;
     Ok(via_tor)
 }
+
 pub fn decode_revert_reason(data: &[u8]) -> String {
     if data.len() >= 68 && data[..4] == [0x08, 0xc3, 0x79, 0xa0] {
         let len: usize = U256::from_be_slice(&data[36..68]).try_into().unwrap_or(0);
@@ -1121,6 +1423,48 @@ pub fn decode_revert_reason(data: &[u8]) -> String {
     }
     "Execution reverted without a readable reason.".to_owned()
 }
+
+pub(crate) async fn populate_live_eip1559_fields(
+    tx: &mut UnsignedEip1559Tx,
+    nonce_set: bool,
+    gas_set: bool,
+    fees_set: bool,
+    default_from: Option<Address>,
+    rpc: Option<&QuorumRpc>,
+    security_profile: Option<&str>,
+) -> Result<(), Failure> {
+    let Some(rpc) = rpc else {
+        return Ok(());
+    };
+    if nonce_set && gas_set && fees_set {
+        return Ok(());
+    }
+    enforce_rpc_privacy_gate(tx.chain_id, security_profile)?;
+    let from = tx.from.as_deref().and_then(hex_address).or(default_from);
+    if !nonce_set && let Some(sender) = from {
+        tx.nonce = chain::latest_nonce(rpc.primary(), sender).await?;
+    }
+    if !fees_set {
+        let (max_fee, tip) = chain::fees(rpc.primary()).await?;
+        tx.max_fee_per_gas_wei = max_fee.to_string();
+        tx.max_priority_fee_per_gas_wei = tip.to_string();
+    }
+    if !gas_set {
+        let (built, to, data) = to_alloy_eip1559(tx)?;
+        let mut req = TransactionRequest::default()
+            .to(to)
+            .value(built.value)
+            .input(data.into());
+        if let Some(sender) = from {
+            req = req.from(sender);
+        }
+        if let Ok(est) = chain::estimate_gas(rpc.primary(), req).await {
+            tx.gas_limit = est.saturating_add(est / 5).max(tx.gas_limit);
+        }
+    }
+    Ok(())
+}
+
 fn preview_decoded(
     req: &ClearSignPreviewRequest,
 ) -> Result<(ClearSignPreviewResponse, TxEip1559, Address, Bytes), Failure> {
@@ -1157,6 +1501,7 @@ fn preview_decoded(
         data,
     ))
 }
+
 pub fn preview_clear_sign_offline(
     req: &ClearSignPreviewRequest,
 ) -> Result<ClearSignPreviewResponse, Failure> {
@@ -1165,6 +1510,7 @@ pub fn preview_clear_sign_offline(
     }
     Ok(preview_decoded(req)?.0)
 }
+
 pub async fn preview_clear_sign_with_rpc(
     req: &ClearSignPreviewRequest,
     rpc: Option<&QuorumRpc>,
@@ -1282,6 +1628,7 @@ pub async fn preview_clear_sign_with_rpc(
     });
     Ok(resp)
 }
+
 pub fn default_allowance_targets(chain_id: u64) -> Vec<(Address, Address)> {
     let Some((usdc, _)) = crate::real_rails::canonical_token_address(chain_id, "USDC") else {
         return Vec::new();
@@ -1290,9 +1637,10 @@ pub fn default_allowance_targets(chain_id: u64) -> Vec<(Address, Address)> {
         (usdc, chains::COW_VAULT_RELAYER),
         (usdc, address!("0x000000000022D473030F116dDEE9F6B43aC78BA3")),
         (usdc, address!("0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD")),
-        (usdc, address!("0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb")),
+        (usdc, MORPHO_BLUE),
     ]
 }
+
 pub async fn scan_allowances(
     chain_id: u64,
     default_owner: Option<Address>,
@@ -1376,8 +1724,10 @@ pub async fn scan_allowances(
         allowances,
     })
 }
+
 pub async fn build_allowance_revoke(
     req: &AllowanceRevokeBuildRequest,
+    default_from: Option<Address>,
     rpc: Option<&QuorumRpc>,
 ) -> Result<AllowanceRevokeBuildResponse, Failure> {
     let (token, spender) = (
@@ -1394,12 +1744,18 @@ pub async fn build_allowance_revoke(
             "revoke spender",
         )?,
     );
-    let tx = UnsignedEip1559Tx {
+    let mut tx = UnsignedEip1559Tx {
         chain_id: req.chain_id,
-        nonce: req.nonce,
-        max_priority_fee_per_gas_wei: req.max_priority_fee_per_gas_wei.clone(),
-        max_fee_per_gas_wei: req.max_fee_per_gas_wei.clone(),
-        gas_limit: req.gas_limit,
+        nonce: req.nonce.unwrap_or(0),
+        max_priority_fee_per_gas_wei: req
+            .max_priority_fee_per_gas_wei
+            .clone()
+            .unwrap_or_else(|| DEFAULT_TIP_WEI.to_owned()),
+        max_fee_per_gas_wei: req
+            .max_fee_per_gas_wei
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MAX_FEE_WEI.to_owned()),
+        gas_limit: req.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT),
         to: token.to_checksum(None),
         value_wei: "0".to_owned(),
         data_hex: format!(
@@ -1412,9 +1768,24 @@ pub async fn build_allowance_revoke(
                 .abi_encode()
             )
         ),
-        from: req.from.clone(),
+        from: req
+            .from
+            .clone()
+            .or_else(|| default_from.map(|a| a.to_checksum(None))),
         ens_name: None,
     };
+    if req.simulate || req.populate_live_params {
+        populate_live_eip1559_fields(
+            &mut tx,
+            req.nonce.is_some(),
+            req.gas_limit.is_some(),
+            req.max_fee_per_gas_wei.is_some() && req.max_priority_fee_per_gas_wei.is_some(),
+            default_from,
+            rpc,
+            req.security_profile.as_deref(),
+        )
+        .await?;
+    }
     let preview = preview_clear_sign_with_rpc(
         &ClearSignPreviewRequest {
             tx: tx.clone(),
@@ -1426,4 +1797,130 @@ pub async fn build_allowance_revoke(
     )
     .await?;
     Ok(AllowanceRevokeBuildResponse { tx, preview })
+}
+
+pub async fn sign_and_broadcast_eip1559(
+    chain_id: u64,
+    rpc: &QuorumRpc,
+    local_signer: Option<&PrivateKeySigner>,
+    req: &Eip1559SignAndBroadcastRequest,
+) -> Result<Eip1559SignAndBroadcastResponse, Failure> {
+    Failure::reject_if(
+        req.tx.chain_id != chain_id,
+        "Transaction chain ID does not match the active wallet network.",
+        "clear_sign chain_mismatch",
+    )?;
+    let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
+    enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
+    let expected = preview_clear_sign_offline(&ClearSignPreviewRequest {
+        tx: req.tx.clone(),
+        simulate: false,
+        owner_balance_raw: None,
+        security_profile: None,
+    })?;
+    let signing_hash = req.binding.verify_unmutated(&req.tx)?;
+    Failure::reject_if(
+        req.binding.human_intent != expected.binding.human_intent
+            || !req
+                .binding
+                .local_clear_signing_digest_hex
+                .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+        "Broadcast review binding does not match decoded transaction intent.",
+        "clear_sign review_intent_mismatch",
+    )?;
+    Failure::reject_if(
+        expected.requires_explicit_risk_ack && !req.risk_acknowledged,
+        "High-risk transaction requires explicit risk acknowledgment before broadcast.",
+        "clear_sign risk_ack_required",
+    )?;
+    let (built, _, _) = to_alloy_eip1559(&req.tx)?;
+    let (sig, signer_address, signer_mode) =
+        if let Some(sig_hex) = req.hardware_signature_hex.as_deref() {
+            let hw_addr_raw = req.hardware_signer_address.as_deref().ok_or_else(|| {
+                Failure::invalid_request(
+                    "Hardware signer address is required with hardwareSignatureHex.",
+                    "clear_sign hw_addr",
+                )
+            })?;
+            let hw_addr = req_addr(
+                hw_addr_raw,
+                true,
+                "Invalid hardware signer address.",
+                "clear_sign hw_addr",
+            )?;
+            let raw = hardware::verify_ecdsa_sig_for_hash(
+                hw_addr,
+                &signing_hash,
+                sig_hex,
+                "clear_sign hw_signer_mismatch",
+            )?;
+            let sig = Signature::from_scalars_and_parity(
+                B256::from_slice(&raw[..32]),
+                B256::from_slice(&raw[32..64]),
+                raw[64] == 28,
+            );
+            (sig, hw_addr, "usb_hardware")
+        } else {
+            let signer = local_signer.ok_or_else(|| {
+                Failure::invalid_request(
+                    "This wallet is read-only. Open a full wallet or provide a hardware signature.",
+                    "clear_sign readonly",
+                )
+            })?;
+            let sig = signer
+                .sign_hash_sync(&signing_hash)
+                .map_err(|_| Failure::internal("clear_sign eoa_sign"))?;
+            (sig, signer.address(), "eoa")
+        };
+    let raw = TxEnvelope::Eip1559(built.into_signed(sig)).encoded_2718();
+    let pending = rpc
+        .primary()
+        .send_raw_transaction(&raw)
+        .await
+        .map_err(|e| match e {
+            alloy::transports::RpcError::ErrorResp(resp) => Failure::rejected(
+                format!("The network refused the transaction: {}", resp.message),
+                "clear_sign eth_sendRawTransaction",
+            ),
+            _ => Failure::network("clear_sign eth_sendRawTransaction"),
+        })?;
+    let tx_hash = *pending.tx_hash();
+    let status =
+        match broadcast::confirm_dual_receipt(rpc, req.secondary_rpc_url.as_deref(), tx_hash).await
+        {
+            Ok(_) => "confirmed",
+            Err(f) if matches!(f.code, Code::Reverted) => "reverted",
+            Err(_) => "submitted",
+        };
+    Ok(Eip1559SignAndBroadcastResponse {
+        status: status.to_owned(),
+        chain_id,
+        tx_hash: format!("{tx_hash:#x}"),
+        signer_address: signer_address.to_checksum(None),
+        signer_mode: signer_mode.to_owned(),
+        routed_via_tor: via_tor,
+        review_binding_digest_hex: req.binding.local_clear_signing_digest_hex.clone(),
+        action_summary: expected.decoded.summary,
+    })
+}
+
+pub async fn broadcast_allowance_revoke(
+    chain_id: u64,
+    rpc: &QuorumRpc,
+    local_signer: Option<&PrivateKeySigner>,
+    req: &Eip1559SignAndBroadcastRequest,
+) -> Result<Eip1559SignAndBroadcastResponse, Failure> {
+    let data = parse_hex_bytes(&req.tx.data_hex)?;
+    let call = Erc20::approveCall::abi_decode_validate(&data).map_err(|_| {
+        Failure::rejected(
+            "Allowance revoke broadcast only accepts ERC-20 approve(spender, 0) transactions.",
+            "revoke non_approve_calldata",
+        )
+    })?;
+    Failure::reject_if(
+        !call.value.is_zero(),
+        "Allowance revoke broadcast requires approve value == 0.",
+        "revoke nonzero_amount",
+    )?;
+    sign_and_broadcast_eip1559(chain_id, rpc, local_signer, req).await
 }

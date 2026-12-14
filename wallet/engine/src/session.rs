@@ -229,18 +229,82 @@ impl Session {
             }
             Op::AllowanceRevokeBuild => {
                 parse_do!(crate::clear_sign::AllowanceRevokeBuildRequest, |r| {
+                    let from = self.wallet.as_ref().and_then(|w| w.keys.public.as_ref().map(PrivateKeySigner::address));
                     let rpc = self.wallet.as_ref().map(|w| &w.rpc);
-                    crate::clear_sign::build_allowance_revoke(&r, rpc)
+                    crate::clear_sign::build_allowance_revoke(&r, from, rpc)
                         .await
                         .map(|res| Reply::AllowanceRevokeBuild(Box::new(res)))
+                })
+            }
+            Op::AllowanceRevokeBroadcast | Op::Eip1559SignAndBroadcast => {
+                let is_revoke = matches!(op, Op::AllowanceRevokeBroadcast);
+                parse_do!(wallet crate::clear_sign::Eip1559SignAndBroadcastRequest, |w, r| {
+                    let signer = w.keys.public.as_ref();
+                    let resp = if is_revoke {
+                        crate::clear_sign::broadcast_allowance_revoke(w.network.chain_id(), &w.rpc, signer, &r).await?
+                    } else {
+                        crate::clear_sign::sign_and_broadcast_eip1559(w.network.chain_id(), &w.rpc, signer, &r).await?
+                    };
+                    if resp.status == "confirmed" {
+                        w.push_activity(
+                            if is_revoke { "revoke" } else { "eip1559" },
+                            if is_revoke { "allowance_revoke" } else { "clear_signed_tx" },
+                            r.binding.human_intent.asset_symbol.clone(),
+                            r.binding.human_intent.amount_decimal.clone(),
+                            r.binding.human_intent.max_network_fee_wei.clone(),
+                            unix_now() as i64,
+                            resp.tx_hash.clone(),
+                            resp.action_summary.clone(),
+                            BroadcastMode::SelfEoa,
+                        );
+                        let _ = w.persist_metadata_if_saved();
+                    }
+                    Ok(Reply::Eip1559Broadcast(resp))
                 })
             }
             Op::SafeTxPreview => parse_do!(crate::safe_vault::SafeTxPreviewRequest, |r| {
                 crate::safe_vault::preview_safe_tx(&r)
                     .map(|res| Reply::SafeTxPreview(Box::new(res)))
             }),
+            Op::SafeState => parse_do!(wallet crate::safe_vault::SafeStateRequest, |w, r| {
+                crate::safe_vault::fetch_safe_state(w.network.chain_id(), &w.rpc, &r)
+                    .await
+                    .map(Reply::SafeState)
+            }),
+            Op::SafeTxExecute => parse_do!(wallet crate::safe_vault::SafeTxExecuteRequest, |w, r| {
+                let signer = w.sender()?;
+                let resp = crate::safe_vault::execute_safe_tx(w.network.chain_id(), &w.rpc, &signer, &r).await?;
+                if resp.status == "confirmed" {
+                    w.push_activity(
+                        "safe",
+                        "safe_exec",
+                        r.binding.human_intent.asset_symbol.clone(),
+                        r.binding.human_intent.amount_decimal.clone(),
+                        "0".to_owned(),
+                        unix_now() as i64,
+                        resp.tx_hash.clone(),
+                        resp.action_summary.clone(),
+                        BroadcastMode::SelfEoa,
+                    );
+                    let _ = w.persist_metadata_if_saved();
+                }
+                Ok(Reply::SafeTxExecute(resp))
+            }),
             Op::HardwareSignTx => parse_do!(hardware::HardwareSignTxRequest, |r| {
                 hardware::hardware_sign_tx(&r).map(Reply::HardwareSignTx)
+            }),
+            Op::DefiReadState => parse_do!(wallet crate::defi_modules::DefiReadStateRequest, |w, r| {
+                let owner = w.keys.public.as_ref().map(PrivateKeySigner::address);
+                crate::defi_modules::read_defi_state(w.network.chain_id(), owner, &w.rpc, &r)
+                    .await
+                    .map(Reply::DefiReadState)
+            }),
+            Op::DefiBuildPlan => parse_do!(crate::defi_modules::DefiBuildPlanRequest, |r| {
+                let from = self.wallet.as_ref().and_then(|w| w.keys.public.as_ref().map(PrivateKeySigner::address));
+                let rpc = self.wallet.as_ref().map(|w| &w.rpc);
+                crate::defi_modules::build_defi_plan(&r, from, rpc)
+                    .await
+                    .map(|res| Reply::DefiBuildPlan(Box::new(res)))
             }),
         }
     }

@@ -719,14 +719,16 @@ async fn local_only_and_non_tor_rpc_gates_and_session_json_rpc_ops() {
             chain_id: 1,
             token: chains::ETHEREUM_USDC.to_checksum(None),
             spender: chains::COW_VAULT_RELAYER.to_checksum(None),
-            nonce: 12,
-            gas_limit: 65_000,
-            max_fee_per_gas_wei: "2000000000".into(),
-            max_priority_fee_per_gas_wei: "100000000".into(),
+            nonce: Some(12),
+            gas_limit: Some(65_000),
+            max_fee_per_gas_wei: Some("2000000000".into()),
+            max_priority_fee_per_gas_wei: Some("100000000".into()),
             from: None,
             simulate: false,
+            populate_live_params: false,
             security_profile: Some("privateCloud".into()),
         },
+        None,
         None,
     )
     .await
@@ -1148,4 +1150,428 @@ fn watchdog_p1_regressions_safe_zodiac_multisend_hardware_and_gas_chain_guards()
         .place,
         "clear_sign gas_limit"
     );
+}
+
+#[test]
+fn watchdog_safe_vault_627_mixed_spend_accounting_cannot_bypass_daily_cap() {
+    let usdc = chains::BASE_USDC;
+    let safe_addr = address!("0x3333333333333333333333333333333333333333");
+    let vault_a = address!("0x4444444444444444444444444444444444444444");
+    let vault_b = address!("0x5555555555555555555555555555555555555555");
+    let bob = address!("0x6666666666666666666666666666666666666666");
+    let cap = U256::from(100_000_000u64);
+
+    let policy = ZodiacDailyCapPolicy {
+        token: usdc.to_checksum(None),
+        daily_limit_raw: cap.to_string(),
+        spent_today_raw: "0".into(),
+        allowed_targets: vec![
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(Erc20::transferCall::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(Erc20::approveCall::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: vault_a.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(IClearSignAbi::deposit_1Call::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: vault_b.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(IClearSignAbi::deposit_1Call::SELECTOR)),
+            },
+        ],
+        forbid_delegatecall: true,
+        forbid_unlimited_approval: true,
+    };
+
+    let run = |calls: &[MultiSendCall]| {
+        let batch = encode_multi_send_call_only(calls).unwrap();
+        let stx = SafeTxInput {
+            chain_id: 8_453,
+            safe_address: safe_addr.to_checksum(None),
+            to: SAFE_MULTISEND_CALL_ONLY_V141.to_checksum(None),
+            value_wei: "0".into(),
+            data_hex: format!("0x{}", hex::encode(&batch)),
+            operation: 1,
+            safe_tx_gas: "0".into(),
+            base_gas: "0".into(),
+            gas_price: "0".into(),
+            gas_token: Address::ZERO.to_checksum(None),
+            refund_receiver: Address::ZERO.to_checksum(None),
+            nonce: 0,
+        };
+        preview_safe_tx(&SafeTxPreviewRequest {
+            safe_tx: stx,
+            policy: Some(policy.clone()),
+            recovery: None,
+        })
+        .unwrap()
+        .policy_decision
+        .unwrap()
+    };
+
+    // Attack 1: [transfer(Bob, cap), vaultA.deposit(cap)] drains 2x cap -> MUST escalate!
+    let attack_1 = run(&[
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::transferCall {
+                    to: bob,
+                    value: cap,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: vault_a,
+            value: U256::ZERO,
+            data: Bytes::from(
+                IClearSignAbi::deposit_1Call {
+                    assets: cap,
+                    receiver: safe_addr,
+                }
+                .abi_encode(),
+            ),
+        },
+    ]);
+    assert!(!attack_1.allowed_within_daily_cap && attack_1.requires_owner_quorum);
+    assert_eq!(attack_1.signer_tier, "owner_quorum_required");
+
+    // Attack 2: [approve(vaultA, cap), vaultB.deposit(cap)] approves A AND spends B (2x cap) -> MUST escalate!
+    let attack_2 = run(&[
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: cap,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: vault_b,
+            value: U256::ZERO,
+            data: Bytes::from(
+                IClearSignAbi::deposit_1Call {
+                    assets: cap,
+                    receiver: safe_addr,
+                }
+                .abi_encode(),
+            ),
+        },
+    ]);
+    assert!(!attack_2.allowed_within_daily_cap && attack_2.requires_owner_quorum);
+    assert_eq!(attack_2.signer_tier, "owner_quorum_required");
+
+    // Legitimate paired atomic batch: [approve(vaultA, cap), vaultA.deposit(cap), approve(vaultA, 0)] -> exactly 1x cap -> allowed!
+    let ok = run(&[
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: cap,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: vault_a,
+            value: U256::ZERO,
+            data: Bytes::from(
+                IClearSignAbi::deposit_1Call {
+                    assets: cap,
+                    receiver: safe_addr,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+        },
+    ]);
+    assert!(ok.allowed_within_daily_cap && !ok.requires_owner_quorum);
+    assert_eq!(ok.signer_tier, "touch_id_daily_cap");
+}
+
+#[test]
+fn safe_signature_packing_sorts_ascending_supports_eip1271_and_rejects_dups_and_mismatch() {
+    use cloak_wallet::safe_vault::{SafeSignatureInput, pack_safe_signatures};
+
+    let hash = B256::repeat_byte(0x42);
+    let s1 = PrivateKeySigner::random();
+    let s2 = PrivateKeySigner::random();
+    let sign_hex = |s: &PrivateKeySigner| {
+        let mut raw = s.sign_hash_sync(&hash).unwrap().as_bytes();
+        if raw[64] < 27 {
+            raw[64] += 27;
+        }
+        format!("0x{}", hex::encode(raw))
+    };
+    let webauthn_signer = address!("0x9999999999999999999999999999999999999999");
+    let eip1271_payload = vec![0xab; 64];
+
+    // Intentionally pass out-of-order signers + mixed EOA & EIP-1271 P-256 contract signature
+    let (packed, signers) = pack_safe_signatures(
+        hash,
+        &[
+            SafeSignatureInput::ContractEip1271 {
+                signer: webauthn_signer.to_checksum(None),
+                signature_data_hex: format!("0x{}", hex::encode(&eip1271_payload)),
+            },
+            SafeSignatureInput::Eoa {
+                signer: s2.address().to_checksum(None),
+                signature_hex: sign_hex(&s2),
+            },
+            SafeSignatureInput::LocalWallet,
+        ],
+        Some(&s1),
+    )
+    .unwrap();
+    assert_eq!(signers.len(), 3);
+    assert!(signers[0] < signers[1] && signers[1] < signers[2]);
+    // 3 * 65 static bytes + 32 length word + 64 dynamic bytes = 291 bytes
+    assert_eq!(packed.len(), 3 * 65 + 32 + 64);
+
+    // Duplicate signer rejected
+    assert_eq!(
+        pack_safe_signatures(
+            hash,
+            &[
+                SafeSignatureInput::LocalWallet,
+                SafeSignatureInput::Eoa {
+                    signer: s1.address().to_checksum(None),
+                    signature_hex: sign_hex(&s1),
+                },
+            ],
+            Some(&s1),
+        )
+        .unwrap_err()
+        .place,
+        "safe duplicate_signer"
+    );
+
+    // Wrong signer signature rejected
+    assert_eq!(
+        pack_safe_signatures(
+            hash,
+            &[SafeSignatureInput::Eoa {
+                signer: s1.address().to_checksum(None),
+                signature_hex: sign_hex(&s2),
+            }],
+            None,
+        )
+        .unwrap_err()
+        .place,
+        "safe sig_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn phase2_mainnet_opt_in_gate_and_all_four_native_defi_modules() {
+    use cloak_wallet::{
+        clear_sign::enforce_broadcast_chain_gate,
+        defi_modules::{DefiBuildPlanRequest, MorphoMarketInput, build_defi_plan},
+    };
+
+    // 1. Mainnet broadcast gate: testchain (31337) & Sepolia (11155111) allowed by default; mainnets require opt-in!
+    assert!(enforce_broadcast_chain_gate(31_337, false).is_ok());
+    assert!(enforce_broadcast_chain_gate(11_155_111, false).is_ok());
+    for mainnet in [1u64, 42_161, 137, 8_453] {
+        assert_eq!(
+            enforce_broadcast_chain_gate(mainnet, false)
+                .unwrap_err()
+                .place,
+            "clear_sign mainnet_opt_in_required"
+        );
+        assert!(enforce_broadcast_chain_gate(mainnet, true).is_ok());
+    }
+    assert_eq!(
+        enforce_broadcast_chain_gate(999_999, true)
+            .unwrap_err()
+            .place,
+        "clear_sign unsupported_chain"
+    );
+
+    let owner = address!("0x1111111111111111111111111111111111111111");
+    let safe = address!("0x2222222222222222222222222222222222222222");
+    let vault = address!("0x3333333333333333333333333333333333333333");
+    let base_req = |module: &str, action: &str| DefiBuildPlanRequest {
+        module: module.into(),
+        action: action.into(),
+        chain_id: 1,
+        from: Some(owner.to_checksum(None)),
+        receiver: None,
+        safe_address: None,
+        safe_nonce: 0,
+        safe_policy: None,
+        reset_approval_after: false,
+        vault_address: None,
+        asset_token: None,
+        amount_raw: None,
+        market: None,
+        sell_token: None,
+        buy_token: None,
+        part_sell_amount_raw: None,
+        min_part_limit_raw: None,
+        start_time_unix: None,
+        num_parts: None,
+        frequency_seconds: None,
+        span_seconds: None,
+        order_hash_hex: None,
+        ens_name: None,
+        ens_resolver: None,
+        ens_target_address: None,
+        ens_text_key: None,
+        ens_text_value: None,
+        nonce: Some(1),
+        gas_limit: Some(250_000),
+        max_fee_per_gas_wei: Some("2000000000".into()),
+        max_priority_fee_per_gas_wei: Some("100000000".into()),
+        simulate: false,
+        populate_live_params: false,
+        security_profile: None,
+    };
+
+    // 2. Morpho Earn atomic Safe MultiSendCallOnly [approve(exact), deposit(exact)]
+    let mut morpho_req = base_req("morpho", "earn_deposit");
+    morpho_req.safe_address = Some(safe.to_checksum(None));
+    morpho_req.vault_address = Some(vault.to_checksum(None));
+    morpho_req.asset_token = Some(chains::ETHEREUM_USDC.to_checksum(None));
+    morpho_req.amount_raw = Some("25000000".into());
+    morpho_req.reset_approval_after = true;
+    let morpho_plan = build_defi_plan(&morpho_req, None, None).await.unwrap();
+    assert_eq!(morpho_plan.execution_mode, "safe_vault");
+    assert!(morpho_plan.atomic_batch);
+    let sp = morpho_plan.safe_preview.unwrap();
+    assert_eq!(sp.decoded.protocol, "Safe MultiSendCallOnly");
+    assert_eq!(sp.decoded.subcalls.len(), 3);
+    assert_eq!(sp.decoded.subcalls[1].protocol, "Morpho / ERC-4626");
+
+    // Morpho Blue supplyCollateral + borrow + repay + withdrawCollateral decode cleanly
+    let market = MorphoMarketInput {
+        loan_token: chains::ETHEREUM_USDC.to_checksum(None),
+        collateral_token: chains::ETHEREUM_WETH.to_checksum(None),
+        oracle: address!("0x4444444444444444444444444444444444444444").to_checksum(None),
+        irm: address!("0x5555555555555555555555555555555555555555").to_checksum(None),
+        lltv_raw: "860000000000000000".into(),
+    };
+    for (act, expected_action) in [
+        ("blue_supply_collateral", "Supply collateral"),
+        ("blue_borrow", "Borrow"),
+        ("blue_repay", "Repay"),
+        ("blue_withdraw_collateral", "Withdraw collateral"),
+    ] {
+        let mut r = base_req("morpho", act);
+        r.market = Some(market.clone());
+        r.amount_raw = Some("1000000".into());
+        let p = build_defi_plan(&r, None, None).await.unwrap();
+        let dec = p.clear_sign_preview.unwrap().decoded;
+        assert!(dec.verified_descriptor);
+        assert_eq!(dec.protocol, "Morpho Blue");
+        assert_eq!(dec.action, expected_action);
+    }
+
+    // 3. Stake ETH (Lido stake, Lido wrap Safe atomic, Lido unwrap, Rocket Pool stake)
+    for (act, proto, exp) in [
+        ("lido_stake", "Lido", "Stake ETH"),
+        ("lido_unwrap", "Lido", "Unwrap wstETH"),
+        ("rocketpool_stake", "Rocket Pool", "Stake ETH"),
+    ] {
+        let mut r = base_req("stake_eth", act);
+        r.amount_raw = Some("1000000000000000000".into());
+        let p = build_defi_plan(&r, None, None).await.unwrap();
+        let dec = p.clear_sign_preview.unwrap().decoded;
+        assert!(dec.verified_descriptor);
+        assert_eq!(dec.protocol, proto);
+        assert_eq!(dec.action, exp);
+    }
+    let mut wrap_safe = base_req("stake_eth", "lido_wrap");
+    wrap_safe.safe_address = Some(safe.to_checksum(None));
+    wrap_safe.amount_raw = Some("500000000000000000".into());
+    let wrap_plan = build_defi_plan(&wrap_safe, None, None).await.unwrap();
+    assert!(wrap_plan.atomic_batch);
+    assert_eq!(
+        wrap_plan.safe_preview.unwrap().decoded.subcalls[1].action,
+        "Wrap stETH"
+    );
+
+    // 4. CoW Standing Orders (ComposableCoW TWAP create + Safe atomic + cancel)
+    let mut cow_req = base_req("cow_orders", "create_twap");
+    cow_req.safe_address = Some(safe.to_checksum(None));
+    cow_req.sell_token = Some(chains::ETHEREUM_USDC.to_checksum(None));
+    cow_req.buy_token = Some(chains::ETHEREUM_WETH.to_checksum(None));
+    cow_req.part_sell_amount_raw = Some("10000000".into());
+    cow_req.min_part_limit_raw = Some("1000000000000000".into());
+    cow_req.num_parts = Some(7);
+    cow_req.frequency_seconds = Some(86_400);
+    let cow_plan = build_defi_plan(&cow_req, None, None).await.unwrap();
+    assert!(cow_plan.atomic_batch);
+    assert!(
+        cow_plan
+            .order_hash_hex
+            .as_deref()
+            .is_some_and(|h| h.starts_with("0x"))
+    );
+    let cow_sub = cow_plan.safe_preview.unwrap().decoded.subcalls;
+    assert_eq!(cow_sub[0].action, "Approve spending");
+    assert_eq!(cow_sub[0].amount_raw.as_deref(), Some("70000000")); // exact 7 * 10 USDC!
+    assert_eq!(cow_sub[1].protocol, "ComposableCoW");
+
+    let mut cow_cancel = base_req("cow_orders", "cancel_order");
+    cow_cancel.order_hash_hex = cow_plan.order_hash_hex;
+    let cancel_plan = build_defi_plan(&cow_cancel, None, None).await.unwrap();
+    assert_eq!(
+        cancel_plan.clear_sign_preview.unwrap().decoded.action,
+        "Cancel standing order"
+    );
+
+    // 5. ENS Manager (set_primary_name, set_addr, set_text)
+    let mut ens_name_req = base_req("ens", "set_primary_name");
+    ens_name_req.ens_name = Some("cloak.eth".into());
+    let ens_plan = build_defi_plan(&ens_name_req, None, None).await.unwrap();
+    assert_eq!(
+        ens_plan.clear_sign_preview.unwrap().decoded.action,
+        "Set primary name"
+    );
+
+    let mut ens_text_req = base_req("ens", "set_text");
+    ens_text_req.ens_name = Some("cloak.eth".into());
+    ens_text_req.ens_resolver = Some(vault.to_checksum(None));
+    ens_text_req.ens_text_key = Some("url".into());
+    ens_text_req.ens_text_value = Some("https://regents.sh".into());
+    let text_plan = build_defi_plan(&ens_text_req, None, None).await.unwrap();
+    let dec = text_plan.clear_sign_preview.unwrap().decoded;
+    assert!(dec.verified_descriptor);
+    assert_eq!(dec.action, "Set text record");
+    assert!(dec.summary.contains("https://regents.sh"));
+
+    // 6. Session::handle dispatches defiBuildPlan over JSON-RPC
+    let mut session = Session::default();
+    let report: Report = Arc::new(|_| {});
+    let json_line = format!(
+        r#"{{"op":"defiBuildPlan","module":"stake_eth","action":"lido_stake","chainId":1,"from":"{}","amountRaw":"100000000000000000","nonce":1,"simulate":false}}"#,
+        owner.to_checksum(None)
+    );
+    match session.handle(&json_line, &report).await.unwrap() {
+        Reply::DefiBuildPlan(p) => {
+            assert_eq!(p.clear_sign_preview.unwrap().decoded.protocol, "Lido")
+        }
+        _ => panic!("expected DefiBuildPlan reply"),
+    }
 }
