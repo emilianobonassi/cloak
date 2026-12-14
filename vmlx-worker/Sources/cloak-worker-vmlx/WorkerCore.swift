@@ -124,31 +124,44 @@ final class ConversationFrameHost: @unchecked Sendable {
     }
 
     private func cancel() -> Task<Void, Never>? {
-        activeTask.withLock { task in
+        let task = activeTask.withLock { task in
             task?.cancel()
             return task
         }
+        if task != nil {
+            _ = Frames.cancelStatus(.cancelAck)
+        }
+        return task
     }
 
     private func answer(
         _ frame: Frames.Incoming,
         handler: @escaping @Sendable (Conversation, ModelPin.Answers, ContinuousClock.Instant) async -> FrameReply
     ) async {
+        _ = Frames.phase(.accepted)
         let reply: FrameReply
         if case .conversation = frame.kind,
            let answers = pin.answers,
            let conversation = try? JSONDecoder().decode(Conversation.self, from: frame.payload)
         {
+            _ = Frames.phase(.admitted)
             reply = await handler(conversation, answers, .now)
         } else {
             log.info("rejected invalid conversation frame on \(self.workerLabel, privacy: .public) worker")
             reply = (400, Reply.error("invalid request"))
         }
-        activeTask.withLock { $0 = nil }
-        // Reclaim temporary Metal/MLX activation buffers immediately after every turn.
+        // SM-2: Synchronize GPU, reclaim MLX buffers, emit computeQuiescent, and flush
+        // the answer frame BEFORE resetting `activeTask = nil` so `finish()` cannot race.
+        Stream.gpu.synchronize()
         Memory.clearCache()
+        if Task.isCancelled || reply.status == 499 {
+            _ = Frames.cancelStatus(.computeQuiescent)
+        } else {
+            _ = Frames.phase(.computeQuiescent)
+        }
         if !Frames.answer(status: reply.status, body: reply.body) {
             log.info("supervisor channel closed while writing answer")
         }
+        activeTask.withLock { $0 = nil }
     }
 }

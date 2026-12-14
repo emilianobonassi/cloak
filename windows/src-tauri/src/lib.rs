@@ -5300,6 +5300,8 @@ mod tests {
             artifact_id: "hf-demo-model-1234".into(),
             display_name: "Demo HF GGUF".into(),
             format: cloak_core::ArtifactFormat::Gguf,
+            container_format: Some(cloak_core::ContainerFormat::Gguf),
+            tensor_encoding: Some(cloak_core::TensorEncoding::GgufQuant { quant_label: "Q4_K_M".into() }),
             provenance: cloak_core::ArtifactProvenance::HuggingFace {
                 repo_id: "org/demo".into(),
                 revision: "0123456789abcdef0123456789abcdef01234567".into(),

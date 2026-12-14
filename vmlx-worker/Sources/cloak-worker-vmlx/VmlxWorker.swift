@@ -156,6 +156,7 @@ final class VmlxWorker: @unchecked Sendable {
                 return try await context.processor.prepare(input: userInput)
             }
             let promptCount = lmInput.text.tokens.size
+            _ = Frames.phase(.tokenizeDone, tokenDelta: UInt32(min(promptCount, Int(UInt32.max))))
             let effortThinkingCap: Int = switch reasoningEffort {
             case "none", "minimal", "low": 1_536
             case "medium": 4_096
@@ -179,6 +180,7 @@ final class VmlxWorker: @unchecked Sendable {
                 params.draftStrategy = defaultDraftStrategy
             }
 
+            _ = Frames.phase(.prefillBegin)
             let stream = await batchEngine.generate(input: lmInput, parameters: params)
             var visible = ""
             var reasoning = ""
@@ -186,6 +188,8 @@ final class VmlxWorker: @unchecked Sendable {
             var emitter = PartialFrameEmitter()
             var thinkingChunks = 0
             var answerChunks = 0
+            var sawFirstGen = false
+            var sawFirstVisible = false
             var info: GenerateCompletionInfo?
             var stoppedByBudget = false
             var channelClosed = false
@@ -197,6 +201,15 @@ final class VmlxWorker: @unchecked Sendable {
                 switch item {
                 case .chunk(let text):
                     guard !text.isEmpty else { continue }
+                    if !sawFirstGen {
+                        sawFirstGen = true
+                        _ = Frames.phase(.prefillEnd)
+                        _ = Frames.phase(.firstGenToken)
+                    }
+                    if !sawFirstVisible {
+                        sawFirstVisible = true
+                        _ = Frames.phase(.firstVisibleToken)
+                    }
                     visible += text
                     answerChunks += 1
                     if !emitter.emitIfDue(visible, count: answerChunks) {
@@ -211,6 +224,11 @@ final class VmlxWorker: @unchecked Sendable {
                     }
                 case .reasoning(let text):
                     guard !text.isEmpty else { continue }
+                    if !sawFirstGen {
+                        sawFirstGen = true
+                        _ = Frames.phase(.prefillEnd)
+                        _ = Frames.phase(.firstGenToken)
+                    }
                     reasoning += text
                     thinkingChunks += 1
                     if visible.isEmpty && emittedToolCalls.isEmpty && thinkingChunks >= budget.thinkingTokens {
@@ -219,6 +237,15 @@ final class VmlxWorker: @unchecked Sendable {
                 case .info(let completionInfo):
                     info = completionInfo
                 case .toolCall(let call):
+                    if !sawFirstGen {
+                        sawFirstGen = true
+                        _ = Frames.phase(.prefillEnd)
+                        _ = Frames.phase(.firstGenToken)
+                    }
+                    if !sawFirstVisible {
+                        sawFirstVisible = true
+                        _ = Frames.phase(.firstVisibleToken)
+                    }
                     let callID = "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
                     let argsJSON = Self.encodeToolArguments(call.function.arguments)
                     emittedToolCalls.append(
@@ -248,6 +275,7 @@ final class VmlxWorker: @unchecked Sendable {
             }
             emitter.flush(visible)
             let completionTokens = info?.generationTokenCount ?? (thinkingChunks + answerChunks)
+            _ = Frames.phase(.decodeFinished, tokenDelta: UInt32(min(max(0, completionTokens), Int(UInt32.max))))
             let promptTokens = info?.promptTokenCount ?? promptCount
             let finishReason = !emittedToolCalls.isEmpty ? "tool_calls" : (stoppedByBudget ? "length" : "stop")
             return host.ok(

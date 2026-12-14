@@ -324,6 +324,7 @@ async fn finding_12_tool_call_qualification_validates_boston_schema_arguments() 
             backend: "metal".into(), context_length: 8192, kv_cache_type_k: "q8_0".into(), kv_cache_type_v: "q8_0".into(),
             gpu_offload_layers: Some(-1), parallel_slots: 1, adapter_paths: vec![], speculative_draft_id: None,
             chat_template_hash: None, temperature: Some(0.0), top_p: None, seed: None, fingerprint: String::new(),
+            ..ExecutionProfile::default()
         };
         prof.refresh_fingerprint();
         ExtendedEvalRequest {

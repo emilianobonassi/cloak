@@ -9,8 +9,9 @@
 //!   secret-free portable `LocalModelRecipeBundle` export/import.
 use std::collections::{BTreeMap, BTreeSet}; use std::fs; use std::path::{Component, Path, PathBuf}; use std::time::{Duration, Instant}; use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize}; use sha2::{Digest, Sha256}; use uuid::Uuid; use crate::local_models_studio::{
-    ArtifactFormat, ArtifactProvenance, CheckOutcome, DEFAULT_SMOKE_TIMEOUT_SECS, EvaluationCheckResult, EvaluationRun, ExecutionProfile, ModelArtifact, PinnedArtifactStore,
-    StudioError, build_loopback_http_client, is_strict_loopback_endpoint, }; use crate::privacy_shield::PrivacyShield; use crate::regents_account::{LinkedRegentsDevice, RegentsAccountSummary};
+    ArtifactFormat, ArtifactProvenance, CheckOutcome, DEFAULT_SMOKE_TIMEOUT_SECS, EndpointHealthState, EvaluationCheckResult, EvaluationRun, ExecutionProfile,
+    MeasurementValidity, ModelArtifact, PhaseTimestampSummary, PinnedArtifactStore, StudioError, build_loopback_http_client, execute_streaming_chat_probe,
+    is_strict_loopback_endpoint, probe_loopback_health, }; use crate::privacy_shield::PrivacyShield; use crate::regents_account::{LinkedRegentsDevice, RegentsAccountSummary};
 use crate::scrub_engine::ScrubEngine; use crate::security_profile::{DoorRoute, PlatformKind, SecurityProfile}; use crate::storage;
 // Milestone 2: Extended Benchmarks, Side-by-Side Comparison & Context Inspector
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PersonalPromptCheck { pub id: String, pub title: String,
@@ -49,21 +50,43 @@ pub fn validate_lookup_city_temp_tool_call(response_json: &serde_json::Value) ->
 }
 /// Runs warmup + repeated timed samples + structured JSON, tool-calling, and optional personal
 /// regression checks strictly against a loopback endpoint. Timeouts are always `Inconclusive`.
-pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<ExtendedEvalSummary, StudioError> { if !is_strict_loopback_endpoint(&req.base_url) {
-        return Err(StudioError::NonLoopbackUrl(req.base_url)); } let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 90));
-    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
+pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<ExtendedEvalSummary, StudioError> {
+    if !is_strict_loopback_endpoint(&req.base_url) {
+        return Err(StudioError::NonLoopbackUrl(req.base_url));
+    }
+    req.profile.validate()?;
+    let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 90));
+    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?;
+    let base = req.base_url.trim_end_matches('/');
     let mut checks = Vec::new();
-    // 1. Endpoint availability
-    let t0 = Instant::now(); let ready = client.get(format!("{base}/v1/models")).send().await.is_ok_and(|r| r.status().is_success());
-    let load_elapsed = t0.elapsed().as_millis() as u64; let load_ms = Some(load_elapsed); checks.push(EvaluationCheckResult {
-        id: "endpoint_ready".into(), title: "Local endpoint responds".into(), outcome: if ready { CheckOutcome::Passed } else { CheckOutcome::Failed }, duration_ms: load_elapsed,
-        detail: if ready { "GET /v1/models returned 200.".into() } else { "Loopback /v1/models unavailable.".into() }, capability_tag: None, });
+    // 1. Optional bounded /health warming check + /v1/models readiness (never written into model `load_ms`)
+    let warming_reason = match probe_loopback_health(&client, base).await {
+        EndpointHealthState::Warming(msg) => Some(msg),
+        _ => None,
+    };
+    let t0 = Instant::now();
+    let ready = warming_reason.is_none() && client.get(format!("{base}/v1/models")).send().await.is_ok_and(|r| r.status().is_success());
+    let ready_elapsed = t0.elapsed().as_millis() as u64;
+    let (ready_outcome, ready_detail) = if let Some(msg) = warming_reason {
+        (CheckOutcome::Inconclusive, msg)
+    } else if ready {
+        (CheckOutcome::Passed, format!("GET /v1/models returned 200 in {ready_elapsed} ms."))
+    } else {
+        (CheckOutcome::Failed, "Loopback /v1/models unavailable.".into())
+    };
+    checks.push(EvaluationCheckResult {
+        id: "endpoint_ready".into(),
+        title: "Local endpoint responds".into(),
+        outcome: ready_outcome,
+        duration_ms: ready_elapsed,
+        detail: ready_detail,
+        capability_tag: None,
+    });
     let warmup = req.warmup_runs.min(3);
     let samples = req.sample_runs.clamp(1, 10);
-    let mut sample_latencies = Vec::new();
-    let mut sample_tps = Vec::new();
+    let (mut sample_wall_ms, mut sample_ttft_ms, mut sample_first_gen_ms, mut sample_decode_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut sample_tps, mut last_validity, mut last_usage) = (Vec::new(), None, (None, None, false));
     if ready {
-        let url = format!("{base}/v1/chat/completions");
         let bench_body = serde_json::json!({
             "model": req.model_id,
             "messages": [{"role": "user", "content": "List three prime numbers separated by commas."}],
@@ -71,37 +94,26 @@ pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<Extende
             "temperature": 0.0
         });
         for _ in 0..warmup {
-            let _ = client.post(&url).json(&bench_body).send().await;
+            let _ = execute_streaming_chat_probe(&client, base, bench_body.clone()).await;
         }
         let mut timed_out = false;
         for _ in 0..samples {
-            let started = Instant::now();
-            let reply = match client.post(&url).json(&bench_body).send().await {
-                Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await,
-                Ok(_) => continue,
-                Err(error) => Err(error),
-            };
-            let body = match reply {
-                Ok(body) => body,
-                Err(error) if error.is_timeout() => {
-                    timed_out = true;
-                    break;
+            match execute_streaming_chat_probe(&client, base, bench_body.clone()).await {
+                Ok(probe) => {
+                    last_validity = Some(probe.validity);
+                    if probe.content.trim().is_empty() { continue; }
+                    sample_wall_ms.push(probe.wall_ms);
+                    if let Some(fg) = probe.first_gen_token_ms { sample_first_gen_ms.push(fg); }
+                    if let Some(fv) = probe.first_visible_token_ms.or(probe.first_gen_token_ms) { sample_ttft_ms.push(fv); }
+                    if let Some(dm) = probe.decode_ms_excl_prefill { sample_decode_ms.push(dm); }
+                    if let Some(tps) = probe.decode_tok_per_sec { sample_tps.push(tps); }
+                    last_usage = (probe.prompt_tokens, probe.completion_tokens, probe.usage_estimated_from_chunks);
                 }
-                Err(_) => continue,
-            };
-            let text = body.pointer("/choices/0/message/content").and_then(|s| s.as_str());
-            if text.is_none_or(|s| s.trim().is_empty()) {
-                continue;
-            }
-            let elapsed = started.elapsed().as_millis() as u64;
-            sample_latencies.push(elapsed);
-            if let Some(tokens) = body.pointer("/usage/completion_tokens").and_then(|n| n.as_u64())
-                && elapsed > 0
-            {
-                sample_tps.push(tokens as f64 / (elapsed as f64 / 1000.0));
+                Err((true, _)) => { timed_out = true; break; }
+                Err((false, _)) => continue,
             }
         }
-        let collected = sample_latencies.len() as u32;
+        let collected = sample_wall_ms.len() as u32;
         let (outcome, status) = if collected == samples {
             (CheckOutcome::Passed, "Complete")
         } else if timed_out {
@@ -111,16 +123,19 @@ pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<Extende
         } else {
             (CheckOutcome::Failed, "No usable replies")
         };
-        let median = median_u64(sample_latencies.clone());
+        let median_wall = median_u64(sample_wall_ms.clone());
+        let median_ttft = median_u64(sample_ttft_ms.clone());
         let mut detail = format!("{status} · {collected}/{samples} samples completed · Warm-up attempts {warmup}");
-        if let Some(ms) = median {
-            detail.push_str(&format!(" · Median request time {ms} ms"));
+        if let Some(ms) = median_ttft {
+            detail.push_str(&format!(" · Median TTFT {ms} ms"));
+        } else if let Some(ms) = median_wall {
+            detail.push_str(&format!(" · Median wall time {ms} ms (non-streaming)"));
         }
         checks.push(EvaluationCheckResult {
             id: "sampled_perf".into(),
             title: "Sampled generation".into(),
             outcome,
-            duration_ms: median.unwrap_or(0),
+            duration_ms: median_ttft.or(median_wall).unwrap_or(0),
             detail,
             capability_tag: (outcome == CheckOutcome::Passed).then(|| "text".into()),
         });
@@ -168,12 +183,52 @@ pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<Extende
                     outcome: CheckOutcome::Inconclusive, duration_ms: tp.elapsed().as_millis() as u64, detail: "Timed out (inconclusive).".into(), capability_tag: None, }),
                 _ => checks.push(EvaluationCheckResult { id: format!("personal:{}", p.id), title: p.title.clone(),
                     outcome: CheckOutcome::Failed, duration_ms: tp.elapsed().as_millis() as u64, detail: "Request failed.".into(), capability_tag: None, }), } } }
-    let warm_ttft_median_ms = median_u64(sample_latencies.clone()); let p50_ms = warm_ttft_median_ms; let p95_ms = p95_u64(sample_latencies.clone());
-    let decode_tok_per_sec_median = median_f64(sample_tps); let run = EvaluationRun { run_id: Uuid::new_v4().to_string(), artifact_id: req.artifact_id,
-        profile_id: req.profile.profile_id.clone(), profile_fingerprint: req.profile.compute_fingerprint(), suite_version: "extended-v1".into(),
-        hardware_summary: req.hardware_summary, cold_load: warmup == 0, recorded_at: Utc::now(), load_ms, ttft_ms: warm_ttft_median_ms, tok_per_sec: decode_tok_per_sec_median,
-        checks, }; Ok(ExtendedEvalSummary { run, warmup_runs: warmup, samples_collected: sample_latencies.len() as u32,
-        warm_ttft_median_ms, decode_tok_per_sec_median, p50_ms, p95_ms, }) }
+    let warm_ttft_median_ms = median_u64(sample_ttft_ms.clone());
+    let first_gen_token_ms = median_u64(sample_first_gen_ms);
+    let decode_ms_excl_prefill = median_u64(sample_decode_ms);
+    let p50_ms = median_u64(sample_wall_ms.clone());
+    let p95_ms = p95_u64(sample_wall_ms.clone());
+    let decode_tok_per_sec_median = median_f64(sample_tps);
+    let phase_trace = (warm_ttft_median_ms.is_some() || first_gen_token_ms.is_some() || decode_ms_excl_prefill.is_some()).then_some(PhaseTimestampSummary {
+        first_gen_token_ms,
+        first_visible_token_ms: warm_ttft_median_ms,
+        prefill_ms: first_gen_token_ms,
+        decode_ms_excl_prefill,
+        prompt_tokens: last_usage.0,
+        completion_tokens: last_usage.1,
+        usage_estimated_from_chunks: last_usage.2,
+    });
+    let run = EvaluationRun {
+        run_id: Uuid::new_v4().to_string(),
+        artifact_id: req.artifact_id,
+        profile_id: req.profile.profile_id.clone(),
+        profile_fingerprint: req.profile.compute_fingerprint(),
+        suite_version: "extended-v2".into(),
+        hardware_summary: req.hardware_summary,
+        cold_load: warmup == 0,
+        recorded_at: Utc::now(),
+        load_ms: None,
+        ttft_ms: warm_ttft_median_ms,
+        tok_per_sec: decode_tok_per_sec_median,
+        measurement_version: last_validity.or(Some(MeasurementValidity::MonotonicStreamingV2)),
+        first_gen_token_ms,
+        first_visible_token_ms: warm_ttft_median_ms,
+        decode_ms_excl_prefill,
+        prompt_tokens: last_usage.0,
+        completion_tokens: last_usage.1,
+        phase_trace,
+        checks,
+    };
+    Ok(ExtendedEvalSummary {
+        run,
+        warmup_runs: warmup,
+        samples_collected: sample_wall_ms.len() as u32,
+        warm_ttft_median_ms,
+        decode_tok_per_sec_median,
+        p50_ms,
+        p95_ms,
+    })
+}
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct CompareTargetInput { pub label: String, pub artifact_id: String, pub base_url: String,
     pub model_id: String, pub profile_fingerprint: String, }
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct CompareProfilesRequest { pub prompt: String, pub baseline: CompareTargetInput,
@@ -510,7 +565,7 @@ mod tests { use super::*; use crate::local_models_studio::{HfInspectConfig, insp
             profile_id: "p1".into(), artifact_id: "a1".into(), engine_name: "llama.cpp".into(), engine_build: "b5200".into(), backend: "metal".into(), context_length: 16_384,
             kv_cache_type_k: "q8_0".into(), kv_cache_type_v: "q8_0".into(), gpu_offload_layers: Some(-1),
             parallel_slots: 1, adapter_paths: vec![], speculative_draft_id: None, chat_template_hash: None,
-            temperature: Some(0.0), top_p: None, seed: None, fingerprint: String::new(), }; prof.refresh_fingerprint(); let eval = run_extended_evaluation(ExtendedEvalRequest {
+            temperature: Some(0.0), top_p: None, seed: None, fingerprint: String::new(), ..ExecutionProfile::default() }; prof.refresh_fingerprint(); let eval = run_extended_evaluation(ExtendedEvalRequest {
             base_url: base.clone(), model_id: "m".into(), artifact_id: "a1".into(), profile: prof.clone(),
             hardware_summary: "M4 Max".into(), warmup_runs: 1, sample_runs: 2, timeout_secs: Some(10), run_json_fixture: true, run_tool_fixture: true,
             personal_prompts: vec![PersonalPromptCheck { id: "math".into(), title: "Primes".into(), prompt: "primes".into(), expected_substring: "verified".into() }],

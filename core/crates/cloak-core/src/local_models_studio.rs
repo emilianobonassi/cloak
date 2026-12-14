@@ -107,6 +107,87 @@ pub fn inspect_remote_gguf_with_fetcher<F: RangeFetcher>(fetcher: F,) -> (Result
                 None => CompatibilityVerdict::Unsupported { reason: format!("Not a supported GGUF header: {err}") }, }; (Err(verdict), stats) } } }
 // ---- Canonical Data Records ----
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub enum ArtifactFormat { Gguf, MlxSnapshot }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerFormat {
+    #[default]
+    Gguf,
+    SafetensorsDirectory,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TensorEncoding {
+    GgufQuant { quant_label: String },
+    MlxAffine { bits: u32, group_size: u32 },
+    OqhHadamardV1 { avg_bits_x100: Option<u32>, hadamard_block: Option<u32> },
+    OqhTrellisV2 { variant: String, trellis_bits: Option<u32> },
+    Exl3 { avg_bpw_x100: Option<u32> },
+    Exl3MlxQ6Overlay { avg_bpw_x100: Option<u32>, overlay_sha256: String, overlay_tensor_count: u32, total_tensor_count: u32 },
+    Bf16OrFp16,
+    #[default]
+    Unknown,
+}
+impl TensorEncoding {
+    pub fn canonical_tag(&self) -> String {
+        match self {
+            Self::GgufQuant { quant_label } => format!("gguf:{quant_label}"),
+            Self::MlxAffine { bits, group_size } => format!("mlx-affine:{bits}b-g{group_size}"),
+            Self::OqhHadamardV1 { avg_bits_x100, hadamard_block } => format!("oqh-v1:{:?}:{:?}", avg_bits_x100, hadamard_block),
+            Self::OqhTrellisV2 { variant, trellis_bits } => format!("oqh-v2:{variant}:{:?}", trellis_bits),
+            Self::Exl3 { avg_bpw_x100 } => format!("exl3:{:?}", avg_bpw_x100),
+            Self::Exl3MlxQ6Overlay { avg_bpw_x100, overlay_sha256, overlay_tensor_count, total_tensor_count } => {
+                format!("exl3-v2-q6:{:?}:{overlay_sha256}:{overlay_tensor_count}/{total_tensor_count}", avg_bpw_x100)
+            }
+            Self::Bf16OrFp16 => "bf16-fp16".into(),
+            Self::Unknown => "unknown".into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpeculativeMode {
+    #[default]
+    None,
+    Mtp,
+    DFlash,
+    ExternalDraft,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrefixCacheMode {
+    #[default]
+    Disabled,
+    RamOnly,
+    UnverifiedExternal,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VerifierPolicy {
+    #[default]
+    NotApplicable,
+    ExactLogits,
+    CertifiedBound,
+    GreedyUnverifiedExternal,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeasurementValidity {
+    #[default]
+    LegacyWallClockNonStreaming,
+    MonotonicStreamingV2,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseTimestampSummary {
+    pub first_gen_token_ms: Option<u64>,
+    pub first_visible_token_ms: Option<u64>,
+    pub prefill_ms: Option<u64>,
+    pub decode_ms_excl_prefill: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub usage_estimated_from_chunks: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "camelCase")] pub enum ArtifactProvenance { LocalFile { path: String },
     HuggingFace { repo_id: String, revision: String, gated: bool, browser_url: String }, }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "camelCase")] pub enum CompatibilityVerdict { Supported,
@@ -132,28 +213,58 @@ pub fn all_required_files_hashed(files: &[ArtifactFileEntry]) -> bool {
         && f.sha256.as_deref().is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ModelArtifact { pub artifact_id: String, pub display_name: String,
-    pub format: ArtifactFormat, pub provenance: ArtifactProvenance, pub files: Vec<ArtifactFileEntry>, pub gguf_metadata: Option<GgufMetadata>,
+    pub format: ArtifactFormat, #[serde(default)] pub container_format: Option<ContainerFormat>, #[serde(default)] pub tensor_encoding: Option<TensorEncoding>,
+    pub provenance: ArtifactProvenance, pub files: Vec<ArtifactFileEntry>, pub gguf_metadata: Option<GgufMetadata>,
     #[serde(default)] pub mlx_metadata: Option<MlxSnapshotMetadata>, pub split_shard_count: u32, pub has_mmproj_sibling: bool, pub compatibility: CompatibilityVerdict,
     pub resource_estimate: EstimatedMemoryRange, pub local_dir: Option<String>, pub files_verified: bool, #[serde(default)] pub distribution_trust: DistributionTrustStatus,
     pub installed_at: Option<DateTime<Utc>>, pub badge_text: String, }
+impl ModelArtifact {
+    pub fn effective_container_format(&self) -> ContainerFormat {
+        self.container_format.unwrap_or(match self.format {
+            ArtifactFormat::Gguf => ContainerFormat::Gguf,
+            ArtifactFormat::MlxSnapshot => ContainerFormat::SafetensorsDirectory,
+        })
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ExecutionProfile { pub profile_id: String, pub artifact_id: String,
     pub engine_name: String, pub engine_build: String, pub backend: String, pub context_length: u32, pub kv_cache_type_k: String, pub kv_cache_type_v: String,
     pub gpu_offload_layers: Option<i32>, pub parallel_slots: u32, #[serde(default)] pub adapter_paths: Vec<String>, pub speculative_draft_id: Option<String>,
+    #[serde(default)] pub speculative_mode: SpeculativeMode, #[serde(default)] pub speculative_depth: Option<u32>,
+    #[serde(default)] pub prefix_cache_mode: PrefixCacheMode, #[serde(default)] pub prefill_chunk_size: Option<u32>,
+    #[serde(default)] pub verifier_policy: VerifierPolicy, #[serde(default)] pub container_format: Option<ContainerFormat>,
+    #[serde(default)] pub tensor_encoding: Option<TensorEncoding>, #[serde(default)] pub resident_policy: Option<String>,
     pub chat_template_hash: Option<String>, pub temperature: Option<f32>, pub top_p: Option<f32>, pub seed: Option<u64>, pub fingerprint: String, }
+impl Default for ExecutionProfile {
+    fn default() -> Self {
+        Self {
+            profile_id: String::new(), artifact_id: String::new(), engine_name: "llama.cpp".into(), engine_build: "built-in".into(),
+            backend: "cpu".into(), context_length: 8_192, kv_cache_type_k: "q8_0".into(), kv_cache_type_v: "q8_0".into(),
+            gpu_offload_layers: Some(-1), parallel_slots: 1, adapter_paths: Vec::new(), speculative_draft_id: None,
+            speculative_mode: SpeculativeMode::None, speculative_depth: None, prefix_cache_mode: PrefixCacheMode::Disabled,
+            prefill_chunk_size: None, verifier_policy: VerifierPolicy::NotApplicable, container_format: None,
+            tensor_encoding: None, resident_policy: None, chat_template_hash: None, temperature: Some(0.7), top_p: Some(0.95),
+            seed: None, fingerprint: String::new(),
+        }
+    }
+}
 impl ExecutionProfile {
     pub fn default_for_artifact(artifact: &ModelArtifact, engine_build: impl Into<String>, backend: impl Into<String>) -> Self {
         let context = artifact.gguf_metadata.as_ref().and_then(|m| m.context_length)
             .or_else(|| artifact.mlx_metadata.as_ref().and_then(|m| m.max_position_embeddings));
-        Self::defaults(&artifact.artifact_id, artifact.format, context, engine_build, backend)
+        let mut p = Self::defaults(&artifact.artifact_id, artifact.format, context, engine_build, backend);
+        p.container_format = Some(artifact.effective_container_format());
+        p.tensor_encoding = artifact.tensor_encoding.clone();
+        p.refresh_fingerprint();
+        p
     }
 
     fn defaults(
         artifact_id: &str, format: ArtifactFormat, context: Option<u32>,
         engine_build: impl Into<String>, backend: impl Into<String>,
     ) -> Self {
-        let (engine, backend, cache) = match format {
-            ArtifactFormat::Gguf => ("llama.cpp", backend.into(), "q8_0"),
-            ArtifactFormat::MlxSnapshot => ("vmlx-swift", "metal".into(), "ram_paged"),
+        let (engine, backend, cache, prefix_cache, container) = match format {
+            ArtifactFormat::Gguf => ("llama.cpp", backend.into(), "q8_0", PrefixCacheMode::RamOnly, ContainerFormat::Gguf),
+            ArtifactFormat::MlxSnapshot => ("vmlx-swift", "metal".into(), "ram_paged", PrefixCacheMode::RamOnly, ContainerFormat::SafetensorsDirectory),
         };
         let mut end = artifact_id.len().min(20);
         while !artifact_id.is_char_boundary(end) {
@@ -165,25 +276,79 @@ impl ExecutionProfile {
             context_length: context.unwrap_or(8_192).clamp(2_048, 32_768),
             kv_cache_type_k: cache.into(), kv_cache_type_v: cache.into(), gpu_offload_layers: Some(-1),
             parallel_slots: 1, adapter_paths: Vec::new(), speculative_draft_id: None,
-            chat_template_hash: None, temperature: Some(0.7), top_p: Some(0.95), seed: None, fingerprint: String::new(),
+            speculative_mode: SpeculativeMode::None, speculative_depth: None, prefix_cache_mode: prefix_cache,
+            prefill_chunk_size: None, verifier_policy: VerifierPolicy::NotApplicable, container_format: Some(container),
+            tensor_encoding: None, resident_policy: None, chat_template_hash: None, temperature: Some(0.7), top_p: Some(0.95),
+            seed: None, fingerprint: String::new(),
         };
         profile.refresh_fingerprint();
         profile
     }
-    /// Deterministic hash over every behavior-affecting field; any change invalidates/re-scopes prior evaluation evidence.
-    pub fn compute_fingerprint(&self) -> String { let mut h = Sha256::new(); for part in [self.artifact_id.as_str(), &self.engine_name, &self.engine_build, &self.backend,
-            &self.context_length.to_string(), &self.kv_cache_type_k, &self.kv_cache_type_v, &self.gpu_offload_layers.map(|n| n.to_string()).unwrap_or_default(),
-            &self.parallel_slots.to_string(), &self.adapter_paths.join(","), self.speculative_draft_id.as_deref().unwrap_or(""), self.chat_template_hash.as_deref().unwrap_or(""),
-            &self.temperature.map(|f| f.to_bits().to_string()).unwrap_or_default(), &self.top_p.map(|f| f.to_bits().to_string()).unwrap_or_default(),
-            &self.seed.map(|n| n.to_string()).unwrap_or_default(),] { h.update(part.as_bytes()); h.update(b"\x1f"); } hex::encode(h.finalize())[..24].to_string() }
+    /// Rejects incompatible execution combinations before dispatch (e.g., MTP + DFlash or adaptive-loop + speculation).
+    pub fn validate(&self) -> Result<(), StudioError> {
+        let draft_low = self.speculative_draft_id.as_deref().unwrap_or("").to_ascii_lowercase();
+        if self.speculative_mode == SpeculativeMode::Mtp && draft_low.contains("dflash") {
+            return Err(StudioError::InvalidRef("MTP and DFlash speculative modes are mutually exclusive; pick one.".into()));
+        }
+        if self.speculative_mode == SpeculativeMode::DFlash && draft_low.contains("mtp") {
+            return Err(StudioError::InvalidRef("DFlash and MTP speculative modes are mutually exclusive; pick one.".into()));
+        }
+        if self.resident_policy.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("adaptive_loop")) {
+            if self.speculative_mode != SpeculativeMode::None || self.speculative_draft_id.is_some() {
+                return Err(StudioError::InvalidRef("Adaptive recurrent loop profiles cannot combine with speculative decoding.".into()));
+            }
+            if self.prefix_cache_mode != PrefixCacheMode::Disabled {
+                return Err(StudioError::InvalidRef("Adaptive recurrent loop profiles require prefix_cache_mode = disabled.".into()));
+            }
+        }
+        Ok(())
+    }
+    /// Deterministic `fp-v2:` hash over every behavior-affecting field; any change invalidates/re-scopes prior evaluation evidence.
+    pub fn compute_fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        let mut sorted_adapters = self.adapter_paths.clone();
+        sorted_adapters.sort();
+        let encoding_tag = self.tensor_encoding.as_ref().map(TensorEncoding::canonical_tag).unwrap_or_default();
+        let parts = [
+            "fp-v2".to_string(), self.artifact_id.clone(), self.engine_name.clone(), self.engine_build.clone(), self.backend.clone(),
+            self.context_length.to_string(), self.kv_cache_type_k.clone(), self.kv_cache_type_v.clone(),
+            self.gpu_offload_layers.map(|n| n.to_string()).unwrap_or_default(), self.parallel_slots.to_string(),
+            sorted_adapters.join(","), self.speculative_draft_id.clone().unwrap_or_default(),
+            format!("{:?}", self.speculative_mode), self.speculative_depth.map(|n| n.to_string()).unwrap_or_default(),
+            format!("{:?}", self.prefix_cache_mode), self.prefill_chunk_size.map(|n| n.to_string()).unwrap_or_default(),
+            format!("{:?}", self.verifier_policy), self.container_format.map(|c| format!("{c:?}")).unwrap_or_default(),
+            encoding_tag, self.resident_policy.clone().unwrap_or_default(), self.chat_template_hash.clone().unwrap_or_default(),
+            self.temperature.map(|f| f.to_bits().to_string()).unwrap_or_default(),
+            self.top_p.map(|f| f.to_bits().to_string()).unwrap_or_default(),
+            self.seed.map(|n| n.to_string()).unwrap_or_default(),
+        ];
+        for part in &parts {
+            h.update(part.as_bytes());
+            h.update(b"\x1f");
+        }
+        format!("fp-v2:{}", &hex::encode(h.finalize())[..24])
+    }
     pub fn refresh_fingerprint(&mut self) { self.fingerprint = self.compute_fingerprint(); } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub enum CheckOutcome { Passed, Failed, Skipped, Inconclusive }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct EvaluationCheckResult { pub id: String, pub title: String,
     pub outcome: CheckOutcome, pub duration_ms: u64, pub detail: String, pub capability_tag: Option<String>, }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct EvaluationRun { pub run_id: String, pub artifact_id: String,
     pub profile_id: String, pub profile_fingerprint: String, pub suite_version: String, pub hardware_summary: String, pub cold_load: bool, pub recorded_at: DateTime<Utc>,
-    pub load_ms: Option<u64>, pub ttft_ms: Option<u64>, pub tok_per_sec: Option<f64>, pub checks: Vec<EvaluationCheckResult>, }
+    pub load_ms: Option<u64>, pub ttft_ms: Option<u64>, pub tok_per_sec: Option<f64>,
+    #[serde(default)] pub measurement_version: Option<MeasurementValidity>,
+    #[serde(default)] pub first_gen_token_ms: Option<u64>,
+    #[serde(default)] pub first_visible_token_ms: Option<u64>,
+    #[serde(default)] pub decode_ms_excl_prefill: Option<u64>,
+    #[serde(default)] pub prompt_tokens: Option<u64>,
+    #[serde(default)] pub completion_tokens: Option<u64>,
+    #[serde(default)] pub phase_trace: Option<PhaseTimestampSummary>,
+    pub checks: Vec<EvaluationCheckResult>, }
 impl EvaluationRun {
+    pub fn effective_measurement_validity(&self) -> MeasurementValidity {
+        self.measurement_version.unwrap_or_else(|| {
+            if self.suite_version.ends_with("-v1") { MeasurementValidity::LegacyWallClockNonStreaming } else { MeasurementValidity::MonotonicStreamingV2 }
+        })
+    }
     pub fn passed_capabilities(&self) -> Vec<String> { let mut caps = BTreeSet::new(); for c in &self.checks {
             if c.outcome == CheckOutcome::Passed && let Some(tag) = &c.capability_tag { caps.insert(tag.clone()); } } caps.into_iter().collect() } }
 /// Accurate per-model capability & limit export consumed by Connected Apps (Prime Agent, Pi, fx) and Cloak Incognito.
@@ -450,7 +615,10 @@ pub fn inspect_local_gguf_file(path: &Path, host_ram_bytes: u64, host_free_disk_
     let display_name = meta.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| fname.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string());
     let complete_verified = all_required_files_hashed(&files) && files.iter().filter(|f| f.role == "shard" || f.role == "weights").count() == split_shard_count as usize;
     let badge_text = if complete_verified { PINNED_VERIFIED_BADGE.into() } else { "Incomplete local GGUF — missing or unverified sibling file(s)".into() };
-    let artifact_id = format!("local-gguf-{}", &digest[..16]); Ok(ModelArtifact { artifact_id, display_name, format: ArtifactFormat::Gguf,
+    let artifact_id = format!("local-gguf-{}", &digest[..16]);
+    let gguf_encoding = TensorEncoding::GgufQuant { quant_label: infer_quant_label(fname) };
+    Ok(ModelArtifact { artifact_id, display_name, format: ArtifactFormat::Gguf,
+        container_format: Some(ContainerFormat::Gguf), tensor_encoding: Some(gguf_encoding),
         provenance: ArtifactProvenance::LocalFile { path: path.to_string_lossy().into_owned() }, files, gguf_metadata: Some(meta), mlx_metadata: None, split_shard_count,
         has_mmproj_sibling, compatibility, resource_estimate, local_dir: parent.map(|p| p.to_string_lossy().into_owned()), files_verified: complete_verified,
         distribution_trust: DistributionTrustStatus::LocalUnverifiedImport, installed_at: Some(Utc::now()), badge_text, }) }
@@ -487,8 +655,25 @@ impl Default for HfInspectConfig {
 fn infer_quant_label(filename: &str) -> String { let upper = filename.to_ascii_uppercase();
     for tag in ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "IQ4_XS", "IQ4_NL", "Q3_K_M", "Q2_K", "F16", "BF16"] { if upper.contains(tag) { return tag.into(); } }
     "GGUF".into() }
-fn build_hf_client() -> Result<reqwest::Client, StudioError> { reqwest::Client::builder().connect_timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS)).user_agent("RegentsCloak/0.9").build().map_err(|e| StudioError::Network(e.to_string())) }
+fn build_hf_client() -> Result<reqwest::Client, StudioError> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() == "https" {
+            attempt.follow()
+        } else {
+            attempt.error("refusing non-HTTPS redirect during Hugging Face inspection")
+        }
+    });
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS))
+        .no_proxy()
+        .redirect(redirect_policy)
+        .user_agent("RegentsCloak/0.9")
+        .build()
+        .map_err(|e| StudioError::Network(e.to_string()))
+}
 struct HfRepoMeta { repo_id: String, base: String, browser_url: String, client: reqwest::Client, api: HfApiModelResponse, commit_sha: String, gated: bool, license: Option<String> }
 enum HfMetaFetch { Ready(Box<HfRepoMeta>), Gated { repo_id: String, browser_url: String } }
 async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label: &str) -> Result<HfMetaFetch, StudioError> {
@@ -558,7 +743,9 @@ pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, 
     let artifact_id = make_hf_artifact_id("hf", &repo_id, &format!("{repo_id}@{commit_sha}/{}", selected.filename));
     let display_name = gguf_meta.as_ref().and_then(|m| m.name.clone()).filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{} ({})", repo_id.split('/').next_back().unwrap_or(&repo_id), selected.quant_label)); let artifact = ModelArtifact { artifact_id, display_name,
-        format: ArtifactFormat::Gguf, provenance: ArtifactProvenance::HuggingFace { repo_id: repo_id.clone(), revision: commit_sha.clone(), gated, browser_url: browser_url.clone(),
+        format: ArtifactFormat::Gguf, container_format: Some(ContainerFormat::Gguf),
+        tensor_encoding: Some(TensorEncoding::GgufQuant { quant_label: selected.quant_label.clone() }),
+        provenance: ArtifactProvenance::HuggingFace { repo_id: repo_id.clone(), revision: commit_sha.clone(), gated, browser_url: browser_url.clone(),
         }, files: selected.files.clone(), gguf_metadata: gguf_meta, mlx_metadata: None, split_shard_count: selected.split_shard_count,
         has_mmproj_sibling: selected.has_mmproj_sibling, compatibility: compatibility.clone(), resource_estimate, local_dir: None, files_verified: false,
         distribution_trust: DistributionTrustStatus::LocalUnverifiedImport, installed_at: None,
@@ -639,49 +826,301 @@ pub(crate) fn build_loopback_http_client(timeout: Duration) -> Result<reqwest::C
     reqwest::Client::builder().timeout(timeout).no_proxy().redirect(reqwest::redirect::Policy::none()).build()
 }
 
-pub async fn run_loopback_smoke_check(req: SmokeCheckRequest) -> Result<EvaluationRun, StudioError> { if !is_strict_loopback_endpoint(&req.base_url) {
-        return Err(StudioError::NonLoopbackUrl(req.base_url)); } let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 60));
-    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
-    let mut checks = Vec::new(); let mut load_ms = None; let mut ttft_ms = None; let mut tok_per_sec = None;
-    // 1. Endpoint availability (/v1/models)
-    let t0 = Instant::now(); let models_res = client.get(format!("{base}/v1/models")).send().await; let m_ms = t0.elapsed().as_millis() as u64;
-    let endpoint_ok = match models_res {
-        Ok(r) if r.status().is_success() => { load_ms = Some(m_ms); checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Passed, m_ms, format!("GET /v1/models returned 200 in {m_ms} ms."), None)); true }
-        Ok(r) => { checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Failed, m_ms, format!("GET /v1/models returned HTTP {}.", r.status().as_u16()), None)); false }
-        Err(e) => { checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, m_ms, format!("Could not reach loopback endpoint: {e}"), None)); false }
-    };
-    // 2. Short completion smoke test
-    if !endpoint_ok { checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable.", None)); } else {
-        let t1 = Instant::now();
-        let body = serde_json::json!({ "model": req.model_id, "messages": [{"role": "user", "content": "Reply with the single word: OK"}], "max_tokens": 24, "temperature": 0.0 });
-        let chat_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t1.elapsed().as_millis() as u64;
-        match chat_res {
-            Ok(r) if r.status().is_success() => {
-                let parsed = r.json::<serde_json::Value>().await.ok();
-                let text = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/content")).and_then(|v| v.as_str()).unwrap_or("").trim();
-                let completion_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/completion_tokens")).and_then(|v| v.as_u64());
-                if !text.is_empty() {
-                    ttft_ms = Some(dur_ms);
-                    if let Some(toks) = completion_tokens && dur_ms > 0 { tok_per_sec = Some((toks as f64) / (dur_ms as f64 / 1000.0)); }
-                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Passed, dur_ms, format!("Received non-empty reply in {dur_ms} ms under this execution profile."), Some("text")));
-                } else {
-                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Failed, dur_ms, "Model returned an empty response.", None));
-                }
-            }
-            Ok(r) => checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Failed, dur_ms, format!("POST /v1/chat/completions returned HTTP {}.", r.status().as_u16()), None)),
-            Err(e) => checks.push(smoke_check_item("basic_response", "Short text response", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, dur_ms, if e.is_timeout() { format!("Timed out after {}s (never counted as pass).", timeout.as_secs()) } else { e.to_string() }, None)),
+const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_STREAM_PROBE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EndpointHealthState {
+    Ready,
+    Warming(String),
+    NotSupported,
+    Unavailable(String),
+}
+
+async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        let take = max_bytes.saturating_sub(out.len()).min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes { break; }
+    }
+    Ok(out)
+}
+
+/// Bounded `<= 64 KiB` loopback `/health` probe distinguishing `mlx-serve` `503 warming`/`loading`
+/// from unreachable or ready endpoints (Watchdog P2-1).
+pub(crate) async fn probe_loopback_health(client: &reqwest::Client, base: &str) -> EndpointHealthState {
+    let Ok(resp) = client.get(format!("{base}/health")).send().await else { return EndpointHealthState::NotSupported; };
+    let status = resp.status().as_u16();
+    let body = read_bounded_bytes(resp, MAX_HEALTH_BODY_BYTES).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&body);
+    let low = text.to_ascii_lowercase();
+    if status == 200 {
+        EndpointHealthState::Ready
+    } else if status == 503 && (low.contains("warming") || low.contains("loading")) {
+        let state = if low.contains("loading") { "loading" } else { "warming" };
+        EndpointHealthState::Warming(format!("GET /health returned 503 ({state}); wait for 200 before benchmarking."))
+    } else if status == 404 || status == 405 {
+        EndpointHealthState::NotSupported
+    } else {
+        EndpointHealthState::Unavailable(format!("GET /health returned HTTP {status}."))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StreamingProbeResult {
+    pub validity: MeasurementValidity,
+    pub content: String,
+    pub reasoning: String,
+    pub echoed_model: Option<String>,
+    pub wall_ms: u64,
+    pub first_gen_token_ms: Option<u64>,
+    pub first_visible_token_ms: Option<u64>,
+    pub decode_ms_excl_prefill: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub decode_tok_per_sec: Option<f64>,
+    pub usage_estimated_from_chunks: bool,
+    pub raw_json: Option<serde_json::Value>,
+}
+
+struct SseProbeAccumulator {
+    started: Instant,
+    first_gen_at: Option<Instant>,
+    first_vis_at: Option<Instant>,
+    last_delta_at: Option<Instant>,
+    chunk_deltas: u64,
+    content: String,
+    reasoning: String,
+    echoed_model: Option<String>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
+impl SseProbeAccumulator {
+    fn new(started: Instant) -> Self {
+        Self {
+            started, first_gen_at: None, first_vis_at: None, last_delta_at: None, chunk_deltas: 0,
+            content: String::new(), reasoning: String::new(), echoed_model: None, prompt_tokens: None, completion_tokens: None,
         }
     }
-    // 3. Optional short strict JSON fixture (only grants `json_schema` on actual parse pass)
+
+    fn push_data(&mut self, data: &str) {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" { return; }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else { return; };
+        if self.echoed_model.is_none()
+            && let Some(m) = v.get("model").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty())
+        {
+            self.echoed_model = Some(m.to_string());
+        }
+        if let Some(u) = v.get("usage") {
+            if let Some(pt) = u.get("prompt_tokens").and_then(|n| n.as_u64()) { self.prompt_tokens = Some(pt); }
+            if let Some(ct) = u.get("completion_tokens").and_then(|n| n.as_u64()) { self.completion_tokens = Some(ct); }
+        }
+        if let Some(delta) = v.pointer("/choices/0/delta") {
+            let now = Instant::now().max(self.started);
+            let rc = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|s| s.as_str()).unwrap_or("");
+            let ct = delta.get("content").and_then(|s| s.as_str()).unwrap_or("");
+            let has_tools = delta.get("tool_calls").and_then(|a| a.as_array()).is_some_and(|a| !a.is_empty());
+            if !rc.is_empty() { self.reasoning.push_str(rc); }
+            if !ct.is_empty() { self.content.push_str(ct); }
+            if !rc.is_empty() || !ct.is_empty() || has_tools {
+                if self.first_gen_at.is_none() { self.first_gen_at = Some(now); }
+                if (!ct.is_empty() || has_tools) && self.first_vis_at.is_none() { self.first_vis_at = Some(now); }
+                self.last_delta_at = Some(now);
+                self.chunk_deltas = self.chunk_deltas.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Shared monotonic SSE chat probe used by `smoke-v2`, `extended-v2`, and speculative qualification.
+/// Records real streaming phase timestamps when the server returns `text/event-stream`, and cleanly
+/// classifies non-streaming JSON responses as `LegacyWallClockNonStreaming` without mislabeling wall clock as TTFT.
+pub(crate) async fn execute_streaming_chat_probe(
+    client: &reqwest::Client,
+    base: &str,
+    mut body: serde_json::Value,
+) -> Result<StreamingProbeResult, (bool, String)> {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("stream".into(), serde_json::Value::Bool(true));
+        obj.entry("stream_options").or_insert_with(|| serde_json::json!({ "include_usage": true }));
+    }
+    let started = Instant::now();
+    let mut resp = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await
+        .map_err(|e| (e.is_timeout(), e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err((false, format!("POST /v1/chat/completions returned HTTP {}.", resp.status().as_u16())));
+    }
+    let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    if !is_sse {
+        let bytes = read_bounded_bytes(resp, MAX_STREAM_PROBE_BYTES).await.map_err(|e| (false, e))?;
+        let wall_ms = started.elapsed().as_millis() as u64;
+        let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        let content = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/content")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let reasoning = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/reasoning_content")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let echoed_model = parsed.as_ref().and_then(|v| v.get("model")).and_then(|v| v.as_str()).map(str::to_string);
+        let prompt_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/prompt_tokens")).and_then(|v| v.as_u64());
+        let completion_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/completion_tokens")).and_then(|v| v.as_u64());
+        return Ok(StreamingProbeResult {
+            validity: MeasurementValidity::LegacyWallClockNonStreaming, content, reasoning, echoed_model, wall_ms,
+            first_gen_token_ms: None, first_visible_token_ms: None, decode_ms_excl_prefill: None,
+            prompt_tokens, completion_tokens, decode_tok_per_sec: None, usage_estimated_from_chunks: false, raw_json: parsed,
+        });
+    }
+    let (mut buf, mut total_read) = (Vec::<u8>::new(), 0usize);
+    let mut acc = SseProbeAccumulator::new(started);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| (e.is_timeout(), e.to_string()))? {
+        total_read = total_read.saturating_add(chunk.len());
+        if total_read > MAX_STREAM_PROBE_BYTES {
+            return Err((false, "SSE stream exceeded 4 MiB probe limit.".into()));
+        }
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let drain_to = if buf[pos] == b'\r' && buf.get(pos + 1) == Some(&b'\n') { pos + 2 } else { pos + 1 };
+            buf.drain(..drain_to);
+            if let Some(payload) = line.strip_prefix("data:") { acc.push_data(payload); }
+        }
+    }
+    if !buf.is_empty() {
+        let tail = String::from_utf8_lossy(&buf).into_owned();
+        if let Some(payload) = tail.strip_prefix("data:") { acc.push_data(payload); }
+    }
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let first_gen_token_ms = acc.first_gen_at.map(|t| t.saturating_duration_since(started).as_millis() as u64);
+    let first_visible_token_ms = acc.first_vis_at.map(|t| t.saturating_duration_since(started).as_millis() as u64);
+    let decode_dur = acc.first_gen_at.zip(acc.last_delta_at).map(|(a, b)| b.saturating_duration_since(a));
+    let decode_ms_excl_prefill = decode_dur.map(|d| d.as_millis() as u64);
+    let usage_estimated_from_chunks = acc.completion_tokens.is_none() && acc.chunk_deltas > 0;
+    let effective_toks = acc.completion_tokens.or((acc.chunk_deltas > 0).then_some(acc.chunk_deltas));
+    let decode_tok_per_sec = match (effective_toks, decode_dur) {
+        (Some(toks), Some(dur)) if toks > 1 && dur.as_secs_f64() > 0.0 => Some(((toks - 1) as f64) / dur.as_secs_f64()),
+        _ => None,
+    };
+    Ok(StreamingProbeResult {
+        validity: MeasurementValidity::MonotonicStreamingV2, content: acc.content, reasoning: acc.reasoning, echoed_model: acc.echoed_model, wall_ms,
+        first_gen_token_ms, first_visible_token_ms, decode_ms_excl_prefill,
+        prompt_tokens: acc.prompt_tokens, completion_tokens: effective_toks, decode_tok_per_sec, usage_estimated_from_chunks, raw_json: None,
+    })
+}
+
+pub async fn run_loopback_smoke_check(req: SmokeCheckRequest) -> Result<EvaluationRun, StudioError> {
+    if !is_strict_loopback_endpoint(&req.base_url) {
+        return Err(StudioError::NonLoopbackUrl(req.base_url));
+    }
+    req.profile.validate()?;
+    let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 60));
+    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?;
+    let base = req.base_url.trim_end_matches('/');
+    let mut checks = Vec::new();
+    let (mut ttft_ms, mut tok_per_sec, mut first_gen_token_ms, mut first_visible_token_ms, mut decode_ms_excl_prefill) = (None, None, None, None, None);
+    let (mut prompt_tokens, mut completion_tokens, mut measurement_version, mut phase_trace) = (None, None, None, None);
+    // 1. Optional bounded /health warming check (`mlx-serve` 503 warming/loading -> Inconclusive)
+    let warming_reason = match probe_loopback_health(&client, base).await {
+        EndpointHealthState::Warming(msg) => Some(msg),
+        _ => None,
+    };
+    // 2. Endpoint availability (/v1/models — NEVER written into model `load_ms`)
+    let t0 = Instant::now();
+    let models_res = client.get(format!("{base}/v1/models")).send().await;
+    let m_ms = t0.elapsed().as_millis() as u64;
+    let endpoint_ok = if let Some(warm_msg) = warming_reason {
+        checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Inconclusive, m_ms, warm_msg, None));
+        false
+    } else {
+        match models_res {
+            Ok(r) if r.status().is_success() => {
+                checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Passed, m_ms, format!("GET /v1/models returned 200 in {m_ms} ms."), None));
+                true
+            }
+            Ok(r) => {
+                checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Failed, m_ms, format!("GET /v1/models returned HTTP {}.", r.status().as_u16()), None));
+                false
+            }
+            Err(e) => {
+                checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, m_ms, format!("Could not reach loopback endpoint: {e}"), None));
+                false
+            }
+        }
+    };
+    // 3. Monotonic streaming smoke probe (`smoke-v2`)
+    if !endpoint_ok {
+        checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable or warming.", None));
+    } else {
+        let body = serde_json::json!({
+            "model": req.model_id,
+            "messages": [{"role": "user", "content": "Reply with the single word: OK"}],
+            "max_tokens": 24,
+            "temperature": 0.0
+        });
+        match execute_streaming_chat_probe(&client, base, body).await {
+            Ok(probe) => {
+                measurement_version = Some(probe.validity);
+                if !probe.content.trim().is_empty() {
+                    first_gen_token_ms = probe.first_gen_token_ms;
+                    first_visible_token_ms = probe.first_visible_token_ms;
+                    ttft_ms = probe.first_visible_token_ms.or(probe.first_gen_token_ms);
+                    decode_ms_excl_prefill = probe.decode_ms_excl_prefill;
+                    prompt_tokens = probe.prompt_tokens;
+                    completion_tokens = probe.completion_tokens;
+                    tok_per_sec = probe.decode_tok_per_sec;
+                    phase_trace = Some(PhaseTimestampSummary {
+                        first_gen_token_ms, first_visible_token_ms, prefill_ms: first_gen_token_ms,
+                        decode_ms_excl_prefill, prompt_tokens, completion_tokens,
+                        usage_estimated_from_chunks: probe.usage_estimated_from_chunks,
+                    });
+                    let detail = match probe.validity {
+                        MeasurementValidity::MonotonicStreamingV2 => format!(
+                            "Streamed reply in {} ms (TTFT {} ms).",
+                            probe.wall_ms,
+                            ttft_ms.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into())
+                        ),
+                        MeasurementValidity::LegacyWallClockNonStreaming => format!(
+                            "Server returned non-streaming JSON in {} ms (TTFT not measured without SSE).",
+                            probe.wall_ms
+                        ),
+                    };
+                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Passed, probe.wall_ms, detail, Some("text")));
+                } else {
+                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Failed, probe.wall_ms, "Model returned an empty response.", None));
+                }
+            }
+            Err((timed_out, msg)) => checks.push(smoke_check_item(
+                "basic_response",
+                "Short text response",
+                if timed_out { CheckOutcome::Inconclusive } else { CheckOutcome::Failed },
+                0,
+                if timed_out { format!("Timed out after {}s (never counted as pass).", timeout.as_secs()) } else { msg },
+                None,
+            )),
+        }
+    }
+    // 4. Optional short strict JSON fixture (only grants `json_schema` on actual parse pass)
     if req.run_json_fixture {
-        if !endpoint_ok { checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable.", None)); } else {
-            let t2 = Instant::now(); let body = serde_json::json!({ "model": req.model_id, "messages": [{"role": "user", "content": "Return only valid JSON: {\"status\":\"ok\"}"}],
-                "response_format": {"type": "json_object"}, "max_tokens": 32, "temperature": 0.0 });
-            let json_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t2.elapsed().as_millis() as u64;
+        if !endpoint_ok {
+            checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable or warming.", None));
+        } else {
+            let t2 = Instant::now();
+            let body = serde_json::json!({
+                "model": req.model_id,
+                "messages": [{"role": "user", "content": "Return only valid JSON: {\"status\":\"ok\"}"}],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 32,
+                "temperature": 0.0
+            });
+            let json_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await;
+            let dur_ms = t2.elapsed().as_millis() as u64;
             match json_res {
                 Ok(r) if r.status().is_success() => {
-                    let content = r.json::<serde_json::Value>().await.ok().and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string)).unwrap_or_default();
-                    let valid_obj = serde_json::from_str::<serde_json::Value>(content.trim()).ok().is_some_and(|v| v.as_object().is_some_and(|o| o.get("status").and_then(|s| s.as_str()) == Some("ok")));
+                    let content = r.json::<serde_json::Value>().await.ok()
+                        .and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string)).unwrap_or_default();
+                    let valid_obj = serde_json::from_str::<serde_json::Value>(content.trim()).ok()
+                        .is_some_and(|v| v.as_object().is_some_and(|o| o.get("status").and_then(|s| s.as_str()) == Some("ok")));
                     checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", if valid_obj { CheckOutcome::Passed } else { CheckOutcome::Failed }, dur_ms, if valid_obj { "Returned valid JSON matching fixture schema." } else { "Output did not match required JSON fixture." }, valid_obj.then_some("json_schema")));
                 }
                 Ok(r) => checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", CheckOutcome::Failed, dur_ms, format!("JSON fixture returned HTTP {}.", r.status().as_u16()), None)),
@@ -689,9 +1128,29 @@ pub async fn run_loopback_smoke_check(req: SmokeCheckRequest) -> Result<Evaluati
             }
         }
     }
-    let fp = req.profile.compute_fingerprint(); Ok(EvaluationRun { run_id: Uuid::new_v4().to_string(), artifact_id: req.artifact_id, profile_id: req.profile.profile_id,
-        profile_fingerprint: fp, suite_version: "smoke-v1".into(), hardware_summary: req.hardware_summary, cold_load: req.cold_load, recorded_at: Utc::now(), load_ms, ttft_ms,
-        tok_per_sec, checks, }) }
+    let fp = req.profile.compute_fingerprint();
+    Ok(EvaluationRun {
+        run_id: Uuid::new_v4().to_string(),
+        artifact_id: req.artifact_id,
+        profile_id: req.profile.profile_id,
+        profile_fingerprint: fp,
+        suite_version: "smoke-v2".into(),
+        hardware_summary: req.hardware_summary,
+        cold_load: req.cold_load,
+        recorded_at: Utc::now(),
+        load_ms: None,
+        ttft_ms,
+        tok_per_sec,
+        measurement_version,
+        first_gen_token_ms,
+        first_visible_token_ms,
+        decode_ms_excl_prefill,
+        prompt_tokens,
+        completion_tokens,
+        phase_trace,
+        checks,
+    })
+}
 // ---- Milestone 1B: Dedicated Apple Silicon MLX Snapshot Profile ----
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct HfMlxInspection { pub repo_id: String, pub commit_sha: String,
     pub browser_url: String, pub gated: bool, pub gated_notice: Option<String>, pub license: Option<String>, pub mlx_metadata: Option<MlxSnapshotMetadata>,
@@ -730,8 +1189,60 @@ pub fn estimate_mlx_memory_range(files: &[ArtifactFileEntry], meta: Option<&MlxS
 fn parse_safetensors_index_shards(raw: &[u8]) -> Vec<String> { let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else { return Vec::new(); };
     let Some(map) = v.get("weight_map").and_then(|w| w.as_object()) else { return Vec::new(); }; let mut set = BTreeSet::new(); for val in map.values() {
         if let Some(s) = val.as_str() { set.insert(s.to_string()); } } set.into_iter().collect() }
+fn detect_mlx_tensor_encoding(
+    cfg_raw: &[u8],
+    meta: &MlxSnapshotMetadata,
+    present_names: &BTreeSet<String>,
+    local_dir: Option<&Path>,
+) -> TensorEncoding {
+    let v = serde_json::from_slice::<serde_json::Value>(cfg_raw).ok();
+    if let Some(oqh) = v.as_ref().and_then(|root| root.get("omlx_oqh")) {
+        let ver = oqh.get("version").and_then(|n| n.as_u64()).unwrap_or(1);
+        let avg_x100 = oqh.get("avg_bits").or_else(|| oqh.get("bpw")).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
+        if ver >= 2 {
+            let variant = oqh.get("variant").or_else(|| oqh.get("code_type")).and_then(|s| s.as_str()).unwrap_or("trellis-v2").to_string();
+            let bits = oqh.get("trellis_bits").or_else(|| oqh.get("bits")).and_then(|n| n.as_u64()).map(|n| n as u32);
+            return TensorEncoding::OqhTrellisV2 { variant, trellis_bits: bits };
+        }
+        let had = oqh.get("hadamard_block").or_else(|| oqh.get("block_size")).and_then(|n| n.as_u64()).map(|n| n as u32);
+        return TensorEncoding::OqhHadamardV1 { avg_bits_x100: avg_x100, hadamard_block: had };
+    }
+    if local_dir.is_some_and(|d| d.join("packed/experts/codebook.safetensors").is_file()) {
+        return TensorEncoding::OqhTrellisV2 { variant: "inkling_packed_v1".into(), trellis_bits: Some(2) };
+    }
+    if present_names.contains("jang_config.json") {
+        let jang = local_dir.and_then(|d| fs::read(d.join("jang_config.json")).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let avg_x100 = jang.as_ref().and_then(|j| j.get("avg_bits").or_else(|| j.get("bpw"))).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
+        let had = jang.as_ref().and_then(|j| j.get("hadamard_block").or_else(|| j.get("block_size"))).and_then(|n| n.as_u64()).map(|n| n as u32);
+        return TensorEncoding::OqhHadamardV1 { avg_bits_x100: avg_x100, hadamard_block: had };
+    }
+    let has_exl3_v2 = present_names.contains("mlx-exl3-v2.json") || present_names.contains("q6_overlay.safetensors");
+    if has_exl3_v2 {
+        let manifest = local_dir.and_then(|d| fs::read(d.join("mlx-exl3-v2.json")).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let avg_bpw_x100 = manifest.as_ref().and_then(|m| m.get("avg_bpw").or_else(|| m.get("bpw"))).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
+        let overlay_sha256 = manifest.as_ref().and_then(|m| m.get("overlay_sha256")).and_then(|s| s.as_str()).unwrap_or("").to_string();
+        let overlay_tensor_count = manifest.as_ref().and_then(|m| m.get("overlay_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(160) as u32;
+        let total_tensor_count = manifest.as_ref().and_then(|m| m.get("total_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(480) as u32;
+        return TensorEncoding::Exl3MlxQ6Overlay { avg_bpw_x100, overlay_sha256, overlay_tensor_count, total_tensor_count };
+    }
+    let quant_method = v.as_ref()
+        .and_then(|root| root.get("quantization_config").or_else(|| root.get("quantization")))
+        .and_then(|q| q.get("quant_method"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if quant_method.eq_ignore_ascii_case("exl3") || present_names.contains("exl3_config.json") {
+        let bpw = v.as_ref().and_then(|r| r.pointer("/quantization_config/bpw")).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
+        return TensorEncoding::Exl3 { avg_bpw_x100: bpw };
+    }
+    if let Some(bits) = meta.quantization_bits {
+        return TensorEncoding::MlxAffine { bits, group_size: meta.quantization_group_size.unwrap_or(64) };
+    }
+    TensorEncoding::Bf16OrFp16
+}
 fn is_mlx_support_file(name: &str) -> Option<&'static str> { let lower = name.to_ascii_lowercase();
-    if lower == "config.json" || lower == "generation_config.json" || lower == "model.safetensors.index.json" { return Some("config"); }
+    if matches!(lower.as_str(), "config.json" | "generation_config.json" | "model.safetensors.index.json" | "jang_config.json" | "exl3_config.json" | "mlx-exl3-v2.json") { return Some("config"); }
     if lower == "tokenizer.json" || lower == "tokenizer_config.json" || lower == "tokenizer.model" || lower == "special_tokens_map.json" || lower == "vocab.json" || lower == "merges.txt" || lower == "chat_template.jinja" || lower == "chat_template.json" { return Some("tokenizer"); }
     if lower == "preprocessor_config.json" || lower == "processor_config.json" || lower == "video_preprocessor_config.json" { return Some("processor"); }
     if lower.ends_with(".safetensors") { return Some("weights"); } None }
@@ -775,7 +1286,9 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
     let badge_text = if files_verified { PINNED_VERIFIED_BADGE.into() } else if !missing_shards.is_empty() {
         format!("Incomplete local MLX snapshot — {} missing shard(s)", missing_shards.len())
     } else { "Local MLX snapshot inspected · Full shard SHA-256 not yet verified".into() };
+    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, Some(dir));
     Ok(ModelArtifact { artifact_id, display_name: folder_name, format: ArtifactFormat::MlxSnapshot,
+        container_format: Some(ContainerFormat::SafetensorsDirectory), tensor_encoding: Some(tensor_encoding),
         provenance: ArtifactProvenance::LocalFile { path: dir.to_string_lossy().into_owned() }, files, gguf_metadata: None, mlx_metadata: Some(meta),
         split_shard_count: shard_count.max(1), has_mmproj_sibling: false, compatibility, resource_estimate, local_dir: Some(dir.to_string_lossy().into_owned()),
         files_verified, distribution_trust: DistributionTrustStatus::LocalUnverifiedImport, installed_at: Some(Utc::now()), badge_text, }) }
@@ -830,8 +1343,10 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
     );
     let artifact_id = make_hf_artifact_id("mlx", &repo_id, &format!("mlx:{repo_id}@{commit_sha}"));
     let quant_note = meta.quantization_bits.map(|b| format!(" ({b}-bit MLX)")).unwrap_or_else(|| " (MLX)".into());
+    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, None);
     let display_name = format!("{}{}", repo_id.split('/').next_back().unwrap_or(&repo_id), quant_note); let artifact = ModelArtifact {
         artifact_id, display_name, format: ArtifactFormat::MlxSnapshot,
+        container_format: Some(ContainerFormat::SafetensorsDirectory), tensor_encoding: Some(tensor_encoding),
         provenance: ArtifactProvenance::HuggingFace { repo_id: repo_id.clone(), revision: commit_sha.clone(), gated, browser_url: browser_url.clone() },
         files, gguf_metadata: None, mlx_metadata: Some(meta.clone()), split_shard_count: shard_count, has_mmproj_sibling: false,
         compatibility: compatibility.clone(), resource_estimate, local_dir: None, files_verified: false,
@@ -905,6 +1420,8 @@ mod tests { use super::*; use axum::{Router, http::{HeaderMap, StatusCode, Uri},
         let run = EvaluationRun { run_id: "run-1".into(), artifact_id: art1.artifact_id.clone(), profile_id: p1.profile_id.clone(),
             profile_fingerprint: p1.fingerprint.clone(), suite_version: "smoke-v1".into(), hardware_summary: "M4 Max".into(),
             cold_load: true, recorded_at: Utc::now(), load_ms: Some(120), ttft_ms: Some(45), tok_per_sec: Some(65.0),
+            measurement_version: None, first_gen_token_ms: None, first_visible_token_ms: None, decode_ms_excl_prefill: None,
+            prompt_tokens: None, completion_tokens: None, phase_trace: None,
             checks: vec![EvaluationCheckResult { id: "json_fixture".into(), title: "JSON".into(), outcome: CheckOutcome::Passed, duration_ms: 40, detail: "ok".into(), capability_tag: Some("json_schema".into()) }],
         }; store.record_evaluation(run).unwrap(); assert_eq!(store.valid_evaluations_for(&p1).len(), 1); let spec = store.export_connected_app_spec(&art1.artifact_id).unwrap();
         assert!(spec.supports_json_schema && spec.input_modalities.contains(&"image".to_string())); assert_eq!(spec.context_window, 32_768); let mut mutated_p1 = p1.clone();

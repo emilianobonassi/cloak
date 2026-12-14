@@ -59,6 +59,7 @@ final class MajoranaWorker: @unchecked Sendable {
         if promptIDs.isEmpty {
             return host.error(400, "empty prompt")
         }
+        _ = Frames.phase(.tokenizeDone, tokenDelta: UInt32(min(promptIDs.count, Int(UInt32.max))))
 
         let effortThinkingCap: Int = switch effortLevel {
         case 0: 512
@@ -75,13 +76,17 @@ final class MajoranaWorker: @unchecked Sendable {
         }
 
         let cache = model.makeCache()
+        _ = Frames.phase(.prefillBegin)
         var logits = model.forwardLastLogits(promptIDs, cache: cache)
         var nextTok = Int(argMax(logits).item(Int32.self))
+        _ = Frames.phase(.prefillEnd)
 
         var inAnswer = (effortLevel == 0)
         var thinkingIDs: [Int] = []
         var answerIDs: [Int] = []
         var emitter = PartialFrameEmitter()
+        var sawFirstGen = false
+        var sawFirstVisible = false
         var stoppedByBudget = false
         var channelClosed = false
         var generatedCount = 0
@@ -93,11 +98,19 @@ final class MajoranaWorker: @unchecked Sendable {
             if nextTok == Self.endMessageTokenID {
                 break
             }
+            if !sawFirstGen {
+                sawFirstGen = true
+                _ = Frames.phase(.firstGenToken)
+            }
             generatedCount += 1
 
             if !inAnswer && nextTok == Self.contentTextTokenID {
                 inAnswer = true
             } else if inAnswer {
+                if !sawFirstVisible {
+                    sawFirstVisible = true
+                    _ = Frames.phase(.firstVisibleToken)
+                }
                 answerIDs.append(nextTok)
                 let visible = tokenizer.decode(tokenIds: answerIDs, skipSpecialTokens: true)
                 if !emitter.emitIfDue(visible, count: answerIDs.count) {
@@ -137,6 +150,7 @@ final class MajoranaWorker: @unchecked Sendable {
         }
 
         emitter.flush(visibleText)
+        _ = Frames.phase(.decodeFinished, tokenDelta: UInt32(min(max(0, generatedCount), Int(UInt32.max))))
         return host.ok(
             started: started,
             text: visibleText,

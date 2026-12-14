@@ -9,6 +9,61 @@ public final class WorkerChannel: Sendable {
     public enum Kind: UInt8, Sendable { case request = 0x52, conversation = 0x4C }
     private enum State { case idle, running, cancelling, lost }
 
+    public struct PhaseTrace: Sendable, Equatable {
+        public var modelLoadBeginNs: UInt64?
+        public var modelLoadEndNs: UInt64?
+        public var acceptedNs: UInt64?
+        public var admittedNs: UInt64?
+        public var tokenizeDoneNs: UInt64?
+        public var prefillBeginNs: UInt64?
+        public var prefillEndNs: UInt64?
+        public var firstGenTokenNs: UInt64?
+        public var firstVisibleTokenNs: UInt64?
+        public var decodeFinishedNs: UInt64?
+        public var cancelAckNs: UInt64?
+        public var computeQuiescentNs: UInt64?
+        public var completionTokens: UInt32 = 0
+
+        public init() {}
+
+        public mutating func record(payload: Data) -> UInt8? {
+            guard payload.count == 13 else { return nil }
+            let base = payload.startIndex
+            let id = payload[base]
+            var ns: UInt64 = 0
+            for i in 1..<9 { ns = (ns << 8) | UInt64(payload[base + i]) }
+            var delta: UInt32 = 0
+            for i in 9..<13 { delta = (delta << 8) | UInt32(payload[base + i]) }
+            switch id {
+            case 0: acceptedNs = acceptedNs ?? ns
+            case 1: admittedNs = admittedNs ?? ns
+            case 2: tokenizeDoneNs = ns
+            case 3: prefillBeginNs = prefillBeginNs ?? ns
+            case 4: prefillEndNs = ns
+            case 5: firstGenTokenNs = firstGenTokenNs ?? ns
+            case 6: firstVisibleTokenNs = firstVisibleTokenNs ?? ns
+            case 7: decodeFinishedNs = ns; if delta > 0 { completionTokens = delta }
+            case 8: modelLoadBeginNs = modelLoadBeginNs ?? ns
+            case 9: modelLoadEndNs = ns
+            case 11: cancelAckNs = cancelAckNs ?? ns
+            case 12: computeQuiescentNs = ns
+            default: break
+            }
+            return id
+        }
+
+        private static func diffMs(_ a: UInt64?, _ b: UInt64?) -> UInt64? {
+            guard let a, let b, b >= a else { return nil }
+            return (b - a) / 1_000_000
+        }
+
+        public var loadMs: UInt64? { Self.diffMs(modelLoadBeginNs, modelLoadEndNs) }
+        public var prefillMs: UInt64? { Self.diffMs(prefillBeginNs, prefillEndNs) }
+        public var firstGenTokenMs: UInt64? { Self.diffMs(admittedNs ?? acceptedNs, firstGenTokenNs) }
+        public var firstVisibleTokenMs: UInt64? { Self.diffMs(admittedNs ?? acceptedNs, firstVisibleTokenNs) }
+        public var decodeMsExclPrefill: UInt64? { Self.diffMs(firstGenTokenNs, decodeFinishedNs) }
+    }
+
     public struct NotReady: Error, CustomStringConvertible {
         public let ended: Termination
         public var description: String { "it did not become ready (\(ended))" }
@@ -18,6 +73,7 @@ public final class WorkerChannel: Sendable {
     private let input: FileHandle
     private let output: FileHandle
     private let state = Mutex(State.idle)
+    private let traceState = Mutex(PhaseTrace())
 
     private init(executable: URL, arguments: [String], environment: [String: String]? = nil) throws {
         let toWorker = Pipe(), fromWorker = Pipe(), process = Process()
@@ -41,8 +97,14 @@ public final class WorkerChannel: Sendable {
         defer { watchdog.cancel() }
         let ready = try await withTaskCancellationHandler {
             try await onThread { () -> Bool in
-                guard let (kind, payload) = channel.readFrame() else { return false }
-                return kind == 0x59 && payload.isEmpty
+                while let (kind, payload) = channel.readFrame() {
+                    if kind == 0x45 {
+                        channel.traceState.withLock { _ = $0.record(payload: payload) }
+                        continue
+                    }
+                    return kind == 0x59 && payload.isEmpty
+                }
+                return false
             }
         } onCancel: { stopWithKill() }
         watchdog.cancel()
@@ -57,6 +119,7 @@ public final class WorkerChannel: Sendable {
 
     public var processIdentifier: Int32 { child.process.processIdentifier }
     public var command: [String] { child.command }
+    public var lastPhaseTrace: PhaseTrace { traceState.withLock { $0 } }
     public func exited() async -> Termination { await child.exited() }
 
     func send(_ request: Data, as kind: Kind) -> Bool {
@@ -80,10 +143,27 @@ public final class WorkerChannel: Sendable {
         }
     }
 
-    func answer(onPartial: (@Sendable (Data) -> Void)? = nil) -> Data? {
+    func answer(
+        onPartial: (@Sendable (Data) -> Void)? = nil,
+        onPhase: (@Sendable (UInt8, PhaseTrace) -> Void)? = nil
+    ) -> Data? {
+        traceState.withLock { t in
+            let loadStart = t.modelLoadBeginNs, loadEnd = t.modelLoadEndNs
+            t = PhaseTrace()
+            t.modelLoadBeginNs = loadStart
+            t.modelLoadEndNs = loadEnd
+        }
         while true {
             let frame = readFrame()
             if let (kind, payload) = frame, kind == 0x50 { onPartial?(payload); continue }
+            if let (kind, payload) = frame, kind == 0x45 || kind == 0x4B {
+                let recorded = traceState.withLock { t -> (UInt8, PhaseTrace)? in
+                    guard let id = t.record(payload: payload) else { return nil }
+                    return (id, t)
+                }
+                if let (id, snap) = recorded { onPhase?(id, snap) }
+                continue
+            }
             return state.withLock { s in
                 switch s {
                 case .idle: preconditionFailure("an answer awaited with no request at the worker")

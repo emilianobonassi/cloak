@@ -80,12 +80,37 @@ pub enum MemoryPressureLevel {
     Critical,
 }
 
+/// 4-state cancellation lifecycle holding heavy memory leases until GPU compute drains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CancellationPhase {
+    Requested,
+    TransportClosed,
+    EngineAcknowledged,
+    ComputeQuiescent,
+}
+
+/// Computes authoritative physical usable GPU/RAM ceiling:
+/// `min(metal_recommended_max_working_set, physical_ram - max(4 GiB, ceil(15% of physical_ram)))`.
+pub fn physical_usable_budget_bytes(
+    physical_ram_bytes: u64,
+    metal_recommended_max_working_set: Option<u64>,
+) -> u64 {
+    let fifteen_pct = ((u128::from(physical_ram_bytes) * 15).div_ceil(100)) as u64;
+    let reserve = (4u64 << 30).max(fifteen_pct);
+    let ram_cap = physical_ram_bytes.saturating_sub(reserve);
+    metal_recommended_max_working_set
+        .filter(|&w| w > 0)
+        .map_or(ram_cap, |w| w.min(ram_cap))
+}
+
 #[derive(Debug, Clone)]
 struct HeavySlot {
     kind: HeavyModelKind,
     model_id: String,
     estimated_bytes: u64,
     in_flight: u32,
+    cancel_phase: Option<CancellationPhase>,
     last_used: Instant,
 }
 
@@ -99,7 +124,14 @@ struct AuxiliarySlot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LoadedHeavySlotInfo { pub kind: HeavyModelKind, pub model_id: String, pub estimated_bytes: u64, pub in_flight: u32 }
+pub struct LoadedHeavySlotInfo {
+    pub kind: HeavyModelKind,
+    pub model_id: String,
+    pub estimated_bytes: u64,
+    pub in_flight: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_phase: Option<CancellationPhase>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,20 +224,74 @@ impl MemoryGovernor {
                         g.heavy_slots.iter().find(|s| s.in_flight > 0).map_or(kind, |s| s.kind),
                     );
                 } else {
-                    g.heavy_slots.push(HeavySlot { kind, model_id, estimated_bytes, in_flight: 1, last_used: now });
+                    g.heavy_slots.push(HeavySlot { kind, model_id, estimated_bytes, in_flight: 1, cancel_phase: None, last_used: now });
                 }
             }
         } else if let Some(busy) = g.heavy_slots.iter().find(|s| s.in_flight > 0) {
             blocked_by_in_flight = Some(busy.kind);
         } else {
             evict_models.extend(g.heavy_slots.drain(..).map(|p| (p.kind, p.model_id)));
-            g.heavy_slots.push(HeavySlot { kind, model_id, estimated_bytes, in_flight: 1, last_used: now });
+            g.heavy_slots.push(HeavySlot { kind, model_id, estimated_bytes, in_flight: 1, cancel_phase: None, last_used: now });
             if !evict_models.is_empty() {
                 g.auxiliaries.retain(|k, s| if s.in_flight == 0 { evict_auxiliaries.push(*k); false } else { true });
             }
         }
         let (evict_previous, evict_previous_model_id) = evict_models.first().map_or((None, None), |(k, id)| (Some(*k), Some(id.clone())));
         AcquireHeavyPlan { evict_previous, evict_previous_model_id, evict_models, evict_auxiliaries, blocked_by_in_flight }
+    }
+
+    /// Begins a 4-state cancellation for an in-flight heavy lease, holding `in_flight`
+    /// and its byte reservation until [`Self::advance_cancel_phase`] reaches `ComputeQuiescent`.
+    pub fn begin_cancel(&self, kind: HeavyModelKind, model_id: &str, now: Instant) -> bool {
+        let mut g = self.state.lock().expect("memory governor lock");
+        let Some(slot) = g.heavy_slots.iter_mut().find(|s| s.kind == kind && s.model_id == model_id && s.in_flight > 0) else {
+            return false;
+        };
+        if slot.cancel_phase.is_none() {
+            slot.cancel_phase = Some(CancellationPhase::Requested);
+        }
+        slot.last_used = now;
+        true
+    }
+
+    /// Monotonically advances an active cancellation phase (`Requested -> TransportClosed ->
+    /// EngineAcknowledged -> ComputeQuiescent`). The heavy lease is only released once
+    /// `ComputeQuiescent` is reached.
+    pub fn advance_cancel_phase(
+        &self,
+        kind: HeavyModelKind,
+        model_id: &str,
+        phase: CancellationPhase,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.state.lock().expect("memory governor lock");
+        let key = (kind, model_id.to_string());
+        if phase == CancellationPhase::ComputeQuiescent
+            && let Some(cnt) = g.evicted_in_flight_heavy.get_mut(&key)
+            && *cnt > 0
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.evicted_in_flight_heavy.remove(&key);
+            }
+            return true;
+        }
+        let Some(slot) = g.heavy_slots.iter_mut().find(|s| s.kind == kind && s.model_id == model_id && s.in_flight > 0) else {
+            return false;
+        };
+        if let Some(current) = slot.cancel_phase
+            && phase < current
+        {
+            return false;
+        }
+        slot.last_used = now;
+        if phase == CancellationPhase::ComputeQuiescent {
+            slot.cancel_phase = None;
+            slot.in_flight = slot.in_flight.saturating_sub(1);
+        } else {
+            slot.cancel_phase = Some(phase);
+        }
+        true
     }
 
     pub fn release_heavy(&self, kind: HeavyModelKind, now: Instant) {
@@ -217,7 +303,7 @@ impl MemoryGovernor {
             }
             return;
         }
-        if let Some(s) = g.heavy_slots.iter_mut().filter(|s| s.kind == kind && s.in_flight > 0).max_by_key(|s| s.last_used) {
+        if let Some(s) = g.heavy_slots.iter_mut().filter(|s| s.kind == kind && s.in_flight > 0 && s.cancel_phase.is_none()).max_by_key(|s| s.last_used) {
             s.in_flight = s.in_flight.saturating_sub(1);
             s.last_used = now;
         }
@@ -233,7 +319,7 @@ impl MemoryGovernor {
             if *cnt == 0 { g.evicted_in_flight_heavy.remove(&key); }
             return;
         }
-        if let Some(s) = g.heavy_slots.iter_mut().find(|s| s.kind == kind && s.model_id == model_id) {
+        if let Some(s) = g.heavy_slots.iter_mut().find(|s| s.kind == kind && s.model_id == model_id && s.cancel_phase.is_none()) {
             s.in_flight = s.in_flight.saturating_sub(1);
             s.last_used = now;
         }
@@ -336,7 +422,13 @@ impl MemoryGovernor {
             active_heavy: primary.map(|s| s.kind),
             active_heavy_model_id: primary.map(|s| s.model_id.clone()),
             active_heavy_bytes,
-            resident_heavy_slots: g.heavy_slots.iter().map(|s| LoadedHeavySlotInfo { kind: s.kind, model_id: s.model_id.clone(), estimated_bytes: s.estimated_bytes, in_flight: s.in_flight }).collect(),
+            resident_heavy_slots: g.heavy_slots.iter().map(|s| LoadedHeavySlotInfo {
+                kind: s.kind,
+                model_id: s.model_id.clone(),
+                estimated_bytes: s.estimated_bytes,
+                in_flight: s.in_flight,
+                cancel_phase: s.cancel_phase,
+            }).collect(),
             memory_budget_bytes: g.memory_budget_bytes,
             active_auxiliaries: g.auxiliaries.keys().copied().collect(),
             active_auxiliary_bytes,

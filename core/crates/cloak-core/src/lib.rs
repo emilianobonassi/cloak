@@ -252,13 +252,15 @@ pub use linux_sandbox::{
 };
 pub use local_models_studio::{
     ArtifactFileEntry, ArtifactFormat, ArtifactProvenance, BoundedRemoteRangeReader, CheckOutcome,
-    CompatibilityVerdict, ConnectedAppModelSpec, DEFAULT_SMOKE_TIMEOUT_SECS, DistributionTrustStatus,
-    EstimatedMemoryRange, EvaluationCheckResult, EvaluationRun, ExecutionProfile, FOLLOWUP_RANGE_BYTES,
-    HF_GATED_NOTICE, HF_PRIVACY_NOTICE, HfGgufCandidate, HfInspectConfig, HfMlxInspection,
-    HfRepoInspection, HfSearchHit, HfSearchResponse, INITIAL_RANGE_BYTES, MAX_REMOTE_INSPECT_BYTES,
-    MAX_REMOTE_RANGE_REQUESTS, MlxSnapshotMetadata, ModelArtifact, PINNED_VERIFIED_BADGE,
-    PinnedArtifactStore, PinnedArtifactStoreData, REMOTE_INSPECT_TIMEOUT_SECS, RangeFetcher,
-    RangeInspectStats, RangeResponse, RemoteRangeError, SmokeCheckRequest, StudioError,
+    CompatibilityVerdict, ConnectedAppModelSpec, ContainerFormat, DEFAULT_SMOKE_TIMEOUT_SECS,
+    DistributionTrustStatus, EstimatedMemoryRange, EvaluationCheckResult, EvaluationRun,
+    ExecutionProfile, FOLLOWUP_RANGE_BYTES, HF_GATED_NOTICE, HF_PRIVACY_NOTICE, HfGgufCandidate,
+    HfInspectConfig, HfMlxInspection, HfRepoInspection, HfSearchHit, HfSearchResponse,
+    INITIAL_RANGE_BYTES, MAX_REMOTE_INSPECT_BYTES, MAX_REMOTE_RANGE_REQUESTS, MeasurementValidity,
+    MlxSnapshotMetadata, ModelArtifact, PINNED_VERIFIED_BADGE, PhaseTimestampSummary,
+    PinnedArtifactStore, PinnedArtifactStoreData, PrefixCacheMode, REMOTE_INSPECT_TIMEOUT_SECS,
+    RangeFetcher, RangeInspectStats, RangeResponse, RemoteRangeError, SmokeCheckRequest,
+    SpeculativeMode, StudioError, TensorEncoding, VerifierPolicy,
     all_required_files_hashed, classify_gguf_compatibility, classify_mlx_compatibility,
     detect_split_gguf_shard, estimate_gguf_memory_range, estimate_mlx_memory_range,
     inspect_hf_gguf_repo, inspect_hf_mlx_repo, inspect_local_gguf_file, inspect_local_mlx_dir,
@@ -320,12 +322,13 @@ pub use mcp_firewall::{
     McpSemanticRisk, evaluate_mcp_semantic_risk,
 };
 pub use memory_governor::{
-    AcquireHeavyPlan, AuxiliaryRuntimeKind, DEFAULT_AUXILIARY_IDLE_TIMEOUT,
+    AcquireHeavyPlan, AuxiliaryRuntimeKind, CancellationPhase, DEFAULT_AUXILIARY_IDLE_TIMEOUT,
     DEFAULT_DECISION_IDLE_TIMEOUT, DEFAULT_HEAVY_IDLE_TIMEOUT,
     DEFAULT_SIDECAR_PROVER_IDLE_TIMEOUT, DEFAULT_WEBVIEW_HIBERNATE_DELAY, HeavyModelKind,
     LoadedHeavySlotInfo, MemoryGovernor, MemoryGovernorSnapshot, MemoryPressureLevel,
     autofit_context_tokens, classify_linux_cgroup_events, classify_linux_meminfo,
-    classify_linux_psi, max_memory_pressure, moe_offload_override_arg, probe_linux_memory_pressure,
+    classify_linux_psi, max_memory_pressure, moe_offload_override_arg, physical_usable_budget_bytes,
+    probe_linux_memory_pressure,
 };
 pub use models::{
     AdapterSpec, AdapterStatus, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome,

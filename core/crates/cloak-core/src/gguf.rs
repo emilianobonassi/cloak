@@ -36,6 +36,10 @@ pub struct GgufMetadata {
     pub decision_model_type: Option<String>,
     pub has_vision_projector: bool,
     pub has_audio_projector: bool,
+    #[serde(default)]
+    pub tokenizer_model: Option<String>,
+    #[serde(default)]
+    pub vocab_size: Option<u32>,
     pub capabilities: Vec<String>,
 }
 
@@ -90,7 +94,8 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(mut r: R) -> Result<GgufMetadata
 
 fn is_interesting_key(k: &str) -> bool {
     matches!(k, "general.architecture" | "general.name" | "general.file_type" | "pooling_type"
-        | "clip.has_vision_encoder" | "clip.has_audio_encoder" | "decision.model_type" | "systemone.model_type")
+        | "clip.has_vision_encoder" | "clip.has_audio_encoder" | "decision.model_type" | "systemone.model_type"
+        | "tokenizer.ggml.model" | "tokenizer.ggml.tokens")
         || [".context_length", ".block_count", ".embedding_length", ".attention.head_count_kv",
             ".expert_count", ".expert_used_count", ".pooling_type", ".decision_model_type",
             ".nextn_predict_layers", ".has_mtp"].iter().any(|s| k.ends_with(s))
@@ -103,9 +108,15 @@ fn apply_scalar_kv<R: Read + Seek>(m: &mut GgufMetadata, k: &str, vt: u32, r: &m
             let s = read_bounded_string(r, 4096)?;
             if k == "general.architecture" { m.architecture = Some(s); }
             else if k == "general.name" { m.name = Some(s); }
+            else if k == "tokenizer.ggml.model" && !s.trim().is_empty() { m.tokenizer_model = Some(s); }
             else if (k == "decision.model_type" || k == "systemone.model_type" || k.ends_with(".decision_model_type")) && !s.trim().is_empty() {
                 m.decision_model_type = Some(s);
             }
+        }
+        9 if k == "tokenizer.ggml.tokens" => {
+            let (et, count) = (read_u32(r)?, read_u64(r)?);
+            m.vocab_size = Some(count.min(u64::from(u32::MAX)) as u32);
+            skip_array_body(r, et, count, 0)?;
         }
         7 => {
             let b = read_u8(r)? != 0;
@@ -136,6 +147,15 @@ fn scalar_width(vt: u32) -> Option<u64> {
     match vt { 0 | 1 | 7 => Some(1), 2 | 3 => Some(2), 4..=6 => Some(4), 10..=12 => Some(8), _ => None }
 }
 
+fn skip_array_body<R: Read + Seek>(r: &mut R, et: u32, count: u64, depth: u8) -> Result<(), GgufError> {
+    if let Some(w) = scalar_width(et) {
+        seek_fwd(r, count.checked_mul(w).ok_or_else(|| GgufError::Malformed("array overflow".into()))?)
+    } else {
+        for _ in 0..count { skip_value(r, et, depth + 1)?; }
+        Ok(())
+    }
+}
+
 pub(crate) fn skip_value<R: Read + Seek>(r: &mut R, vt: u32, depth: u8) -> Result<(), GgufError> {
     if depth > 4 { return Err(GgufError::Malformed("nested array depth exceeded".into())); }
     if let Some(w) = scalar_width(vt) { return seek_fwd(r, w); }
@@ -143,12 +163,7 @@ pub(crate) fn skip_value<R: Read + Seek>(r: &mut R, vt: u32, depth: u8) -> Resul
         8 => { let len = read_u64(r)?; seek_fwd(r, len) }
         9 => {
             let (et, count) = (read_u32(r)?, read_u64(r)?);
-            if let Some(w) = scalar_width(et) {
-                seek_fwd(r, count.checked_mul(w).ok_or_else(|| GgufError::Malformed("array overflow".into()))?)
-            } else {
-                for _ in 0..count { skip_value(r, et, depth + 1)?; }
-                Ok(())
-            }
+            skip_array_body(r, et, count, depth)
         }
         other => Err(GgufError::Malformed(format!("unknown GGUF value type {other}"))),
     }

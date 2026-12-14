@@ -17,8 +17,10 @@ use uuid::Uuid;
 use crate::encrypted_kv_cache::{DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode};
 use crate::gguf::parse_gguf_header_path;
 use crate::local_ai_power::{ RecipeConversationInput, RecipeTurnInput, estimate_apple_silicon_lora_plan, is_secret_filename, render_mlx_lora_config_yaml, };
-use crate::local_models_studio::{ ArtifactFormat, ArtifactProvenance, ExecutionProfile, ModelArtifact, PinnedArtifactStore, build_loopback_http_client, has_gguf_magic,
-    inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host, is_strict_loopback_endpoint, is_verified_ollama_gguf_blob, resolve_cache_entry_file, };
+use crate::local_models_studio::{ ArtifactFormat, ArtifactProvenance, EndpointHealthState, ExecutionProfile, ModelArtifact, PinnedArtifactStore, build_loopback_http_client,
+    execute_streaming_chat_probe, has_gguf_magic, inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host, is_strict_loopback_endpoint,
+    is_verified_ollama_gguf_blob, probe_loopback_health, resolve_cache_entry_file, };
+use crate::memory_governor::physical_usable_budget_bytes;
 use crate::model_matrix::{ModelMatrixStore, detect_host_machine_spec, resolve_machine_model_matrix};
 use crate::models::detect_system_memory_gib;
 use crate::privacy_shield::PrivacyShield;
@@ -512,14 +514,38 @@ pub fn validate_speculative_pair(target_path: &Path, draft_path: &Path, host_ram
     };
     let (t_sz, d_sz) = (fs::metadata(target_path).map(|m| m.len()).unwrap_or(0), fs::metadata(draft_path).map(|m| m.len()).unwrap_or(0));
     let combined = ((t_sz.saturating_add(d_sz)) as f64 * 1.18) as u64;
-    let fits_ram = combined <= ((host_ram_bytes as f64) * 0.78) as u64;
-    let arch_match = tm.architecture.as_deref().map(str::to_ascii_lowercase) == dm.architecture.as_deref().map(str::to_ascii_lowercase);
-    let smaller_draft = d_sz < t_sz || d_sz == 0;
-    let compatible = arch_match && smaller_draft && fits_ram;
-    let reason = if !arch_match { format!("Tokenizer/architecture mismatch: target={:?} vs draft={:?}.", tm.architecture, dm.architecture) }
-        else if !smaller_draft { "Draft model must be smaller than target model.".into() }
-        else if !fits_ram { "Combined target + draft working memory exceeds host RAM headroom.".into() }
-        else { "Tokenizer architecture matches and combined footprint fits RAM — ready for A/B speed check.".into() };
+    let usable_ram = physical_usable_budget_bytes(host_ram_bytes, None);
+    let fits_ram = usable_ram > 0 && combined <= usable_ram;
+    let arch_match = match (tm.architecture.as_deref(), dm.architecture.as_deref()) {
+        (Some(ta), Some(da)) if !ta.trim().is_empty() && !da.trim().is_empty() => ta.eq_ignore_ascii_case(da),
+        _ => false,
+    };
+    let tokenizer_model_mismatch = match (tm.tokenizer_model.as_deref(), dm.tokenizer_model.as_deref()) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let vocab_mismatch = match (tm.vocab_size, dm.vocab_size) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    let tokenizer_verified = tm.tokenizer_model.is_some() && dm.tokenizer_model.is_some() && tm.vocab_size.is_some() && dm.vocab_size.is_some();
+    let smaller_draft = d_sz > 0 && d_sz < t_sz;
+    let compatible = arch_match && !tokenizer_model_mismatch && !vocab_mismatch && smaller_draft && fits_ram;
+    let reason = if !arch_match {
+        format!("Architecture missing or mismatched: target={:?} vs draft={:?}.", tm.architecture, dm.architecture)
+    } else if tokenizer_model_mismatch {
+        format!("Tokenizer model mismatch: target={:?} vs draft={:?}.", tm.tokenizer_model, dm.tokenizer_model)
+    } else if vocab_mismatch {
+        format!("Tokenizer vocab size mismatch: target={:?} vs draft={:?}.", tm.vocab_size, dm.vocab_size)
+    } else if !smaller_draft {
+        "Draft model must be non-empty and strictly smaller than target model.".into()
+    } else if !fits_ram {
+        "Combined target + draft working memory exceeds physical RAM budget (reserving >= max(4 GiB, 15%) for OS).".into()
+    } else if tokenizer_verified {
+        "Architecture, tokenizer model, and vocab size match; combined footprint fits RAM — ready for A/B speed check.".into()
+    } else {
+        "Architecture matches and fits RAM (tokenizer metadata unverified in GGUF header) — verify with A/B check.".into()
+    };
     SpeculativeValidation { compatible, target_arch: tm.architecture, draft_arch: dm.architecture, combined_ram_bytes: combined, fits_ram, reason }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct SpeculativeQualificationReport { pub keep_enabled: bool, pub baseline_tok_per_sec: f64, pub draft_tok_per_sec: f64, pub speedup_ratio: f64, pub summary: String, }
@@ -536,19 +562,26 @@ pub fn evaluate_speculative_benchmark(baseline_tps: f64, draft_tps: f64) -> Spec
 pub async fn qualify_speculative_loopback(base_url: &str, target_model: &str, draft_model: &str) -> Result<SpeculativeQualificationReport, String> {
     if !is_strict_loopback_endpoint(base_url) { return Err("Speculative qualification only runs against strict loopback endpoints.".into()); }
     let client = build_loopback_http_client(std::time::Duration::from_secs(45)).map_err(|e| e.to_string())?;
-    let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    let base = base_url.trim_end_matches('/');
+    if let EndpointHealthState::Warming(msg) = probe_loopback_health(&client, base).await {
+        return Err(msg);
+    }
     let measure = |extra_draft: Option<&str>| {
-        let (client, endpoint, target_model, draft) = (client.clone(), endpoint.clone(), target_model.to_string(), extra_draft.map(ToString::to_string));
+        let (client, base, target_model, draft) = (client.clone(), base.to_string(), target_model.to_string(), extra_draft.map(ToString::to_string));
         async move {
             let mut body = json!({"model": target_model, "messages": [{"role": "user", "content": "Write a 40-word summary of local AI privacy."}], "max_tokens": 64, "temperature": 0.0});
             if let Some(d) = draft { body["speculative_draft_model"] = json!(d); }
-            let t0 = std::time::Instant::now();
-            let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("Loopback endpoint returned HTTP {}.", resp.status().as_u16()));
+            let probe = execute_streaming_chat_probe(&client, &base, body).await.map_err(|(_, msg)| msg)?;
+            if let Some(tps) = probe.decode_tok_per_sec {
+                return Ok::<f64, String>(tps);
             }
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            Ok::<f64, String>(v.pointer("/usage/completion_tokens").and_then(Value::as_f64).unwrap_or(32.0) / t0.elapsed().as_secs_f64().max(0.01))
+            if let Some(toks) = probe.completion_tokens
+                && toks > 0
+                && probe.wall_ms > 0
+            {
+                return Ok((toks as f64) / ((probe.wall_ms as f64) / 1000.0));
+            }
+            Err("Endpoint did not report real streaming token timestamps or usage.completion_tokens.".into())
         }
     };
     Ok(evaluate_speculative_benchmark(measure(None).await?, measure(Some(draft_model)).await?))
