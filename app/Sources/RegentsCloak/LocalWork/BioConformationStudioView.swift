@@ -134,27 +134,41 @@ struct BioHardwareGaugeStrip: View {
 /// Upgrade #1: Native Metal-backed SceneKit 3D Protein Conformation Viewer + Trajectory Scrubber & RMSD Trace.
 struct BioConformationStudioView: View {
     let isLocalOnly: Bool
-    let openBioEmu2Notebook: () -> Void
+    let openBioEmu2Notebook: (URL?, String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var preset: BioTrajectoryPreset = .ubiquitin
     @State private var loadedPDB: ParsedPDBBackbone?
     @State private var progress: Double = 0.25
     @State private var isPlaying = false
+    @State private var isDropTargeted = false
     @State private var loadError: String?
     @State private var pdbLoadGeneration: UInt64 = 0
 
+    private var canScrub: Bool { loadedPDB?.isTrajectory ?? true }
+    private var totalFrames: Int { loadedPDB?.frameCount ?? preset.frameCount }
+
     private var frameIndex: Int {
+        if let pdb = loadedPDB { return pdb.frameIndex(forProgress: progress) }
         let maxIdx = max(1, preset.frameCount - 1)
         return Int((progress * Double(maxIdx)).rounded())
     }
 
     private var rmsdSeries: [Double] {
-        (0..<24).map { i in
+        if let pdb = loadedPDB { return pdb.rmsdSeriesAngstrom }
+        return (0..<24).map { i in
             let u = Double(i) / 23.0
             return preset == .ubiquitin
                 ? 0.65 + 0.95 * sin(u * .pi * 1.8) * sin(u * .pi * 1.8) + 0.25 * u
                 : 0.8 + 2.6 * sin(u * .pi) + 0.35 * cos(u * 9.0)
         }
+    }
+
+    private var activeSubtitle: String {
+        guard let pdb = loadedPDB else { return "Preview trajectory: \(preset.benchmarkCaption)" }
+        let frameLabel = pdb.isTrajectory
+            ? "\(pdb.frameCount) MODEL frames\(pdb.truncatedFrames ? "+" : "")"
+            : "1 conformation"
+        return "Loaded local PDB: \(pdb.fileName) · \(pdb.coords.count) Cα · \(frameLabel)"
     }
 
     var body: some View {
@@ -165,7 +179,7 @@ struct BioConformationStudioView: View {
                         Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
                         StatusPill(isLocalOnly ? "Local Metal · 0 B egress" : "Local Metal Render", .ready, symbol: "cpu")
                     }
-                    Text(verbatim: loadedPDB.map { "Loaded local PDB: \($0.fileName) (\($0.coords.count) Cα atoms)" } ?? "Preview trajectory: \(preset.benchmarkCaption)")
+                    Text(verbatim: activeSubtitle)
                         .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer(minLength: 8)
@@ -201,30 +215,37 @@ struct BioConformationStudioView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    if !reduceMotion { isPlaying.toggle() }
+                    if !reduceMotion && canScrub { isPlaying.toggle() }
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.cloakPush).controlSize(.small)
-                .disabled(reduceMotion || loadedPDB != nil)
+                .disabled(reduceMotion || !canScrub)
                 .accessibilityLabel(isPlaying ? "Pause trajectory playback" : "Play trajectory preview")
-                .help(reduceMotion ? "Reduce Motion is enabled; scrub slider manually." : "Play conformational morph")
+                .help(reduceMotion ? "Reduce Motion is enabled; scrub slider manually." : (canScrub ? "Play conformational trajectory" : "Single-frame PDB (load multi-MODEL .pdb to scrub)"))
 
                 Slider(value: $progress, in: 0...1)
-                    .disabled(loadedPDB != nil)
+                    .disabled(!canScrub)
                     .accessibilityLabel("Conformational trajectory position")
 
-                Text(verbatim: loadedPDB != nil ? "Static PDB" : "Frame \(frameIndex + 1)/\(preset.frameCount) (\(String(format: "%.1f", progress * Double(preset.frameCount))) \(preset.unitSuffix))")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 135, alignment: .trailing)
+                Text(verbatim: {
+                    if let pdb = loadedPDB {
+                        return pdb.isTrajectory
+                            ? "Model \(frameIndex + 1)/\(pdb.frameCount) · PDB"
+                            : "Static PDB (1 model)"
+                    }
+                    return "Frame \(frameIndex + 1)/\(totalFrames) (\(String(format: "%.1f", progress * Double(totalFrames))) \(preset.unitSuffix))"
+                }())
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 145, alignment: .trailing)
             }
         }
         .padding(14)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
         .task(id: isPlaying) {
-            guard isPlaying, !reduceMotion else { return }
-            while !Task.isCancelled && isPlaying {
+            guard isPlaying, !reduceMotion, canScrub else { return }
+            while !Task.isCancelled && isPlaying && canScrub {
                 try? await Task.sleep(for: .milliseconds(60))
                 progress = (progress + 0.015).truncatingRemainder(dividingBy: 1.0)
             }
@@ -236,38 +257,65 @@ struct BioConformationStudioView: View {
         ZStack(alignment: .topLeading) {
             ProteinSceneKitView(preset: preset, progress: progress, loadedPDB: loadedPDB)
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(isDropTargeted ? Color.accentColor : Color.white.opacity(0.08), lineWidth: isDropTargeted ? 2 : 0.75)
+                )
             HStack(spacing: 6) {
-                let count = loadedPDB?.coords.count ?? preset.residueCount
-                Text(verbatim: "\(count) Cα · Drag to orbit · Scroll to zoom")
+                let count = loadedPDB?.frame(atProgress: progress).coords.count ?? preset.residueCount
+                Text(verbatim: isDropTargeted ? "Drop local .pdb to inspect in Metal…" : "\(count) Cα · Drag to orbit · Drop .pdb")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.82))
+                    .foregroundStyle(Color.white.opacity(0.86))
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color.black.opacity(0.48), in: Capsule())
+                    .background(Color.black.opacity(0.52), in: Capsule())
             }
             .padding(8)
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handlePDBDrop(providers)
         }
     }
 
     private var metricsColumn: some View {
-        let idx = min(rmsdSeries.count - 1, max(0, Int((progress * Double(rmsdSeries.count - 1)).rounded())))
-        let currentRMSD = rmsdSeries[idx]
+        let series = rmsdSeries
+        let idx = min(max(0, series.count - 1), max(0, Int((progress * Double(max(1, series.count - 1))).rounded())))
+        let currentRMSD = series.indices.contains(idx) ? series[idx] : 0.0
+        let activeFrame = loadedPDB?.frame(atProgress: progress)
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Backbone RMSD").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(loadedPDB == nil ? "Reference Backbone RMSD" : "Measured Cα-RMSD (vs Model 1)")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(verbatim: String(format: "%.2f Å", currentRMSD)).font(.title3.weight(.semibold)).monospacedDigit()
-                    Text(verbatim: loadedPDB == nil ? "reference trace" : "loaded structure").font(.caption2).foregroundStyle(.secondary)
+                    if let frame = activeFrame {
+                        Text(verbatim: String(format: "· R_g %.1f Å", frame.rgAngstrom))
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    } else {
+                        Text("preview trace").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
             }
-            rmsdChart
-                .frame(height: 92)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                    guard loadedPDB == nil else { return }
-                    progress = min(1, max(0, g.location.x / 220.0))
-                })
-                .accessibilityLabel("RMSD trajectory curve")
+            if series.count > 1 {
+                rmsdChart
+                    .frame(height: 92)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                        guard canScrub else { return }
+                        progress = min(1, max(0, g.location.x / 220.0))
+                    })
+                    .accessibilityLabel("RMSD trajectory curve")
+            } else if let frame = activeFrame {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Single Conformation Metrics").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(verbatim: "Cα count: \(frame.coords.count) · Radius of gyration: \(String(format: "%.2f Å", frame.rgAngstrom))")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("Load a multi-MODEL BioEmu2-MLX .pdb to plot real per-frame Cα-RMSD.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text("Secondary Structure Key").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 HStack(spacing: 10) {
@@ -278,8 +326,15 @@ struct BioConformationStudioView: View {
             }
             Divider()
             ScienceUI.wrappedNote("Benign conformational inspection only. Supply a local .a3m/.fasta alignment in marimo to keep unpublished sequences on this Mac.")
-            Button("Run Full Sampling in marimo") { openBioEmu2Notebook() }
+            if let pdb = loadedPDB, let path = pdb.sourcePath {
+                Button("Analyze \(pdb.fileName) in marimo") {
+                    openBioEmu2Notebook(URL(fileURLWithPath: path), activeSubtitle)
+                }
                 .buttonStyle(.cloakProminent).controlSize(.small)
+            } else {
+                Button("Run Full Sampling in marimo") { openBioEmu2Notebook(nil, nil) }
+                    .buttonStyle(.cloakProminent).controlSize(.small)
+            }
         }
         .padding(10)
         .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -333,6 +388,28 @@ struct BioConformationStudioView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "pdb") ?? .plainText, .plainText]
         panel.prompt = "Load Local PDB"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadPDB(from: url)
+    }
+
+    private func handlePDBDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL? = if let data = item as? Data {
+                URL(dataRepresentation: data, relativeTo: nil)
+            } else if let u = item as? URL {
+                u
+            } else {
+                nil
+            }
+            guard let url else { return }
+            Task { @MainActor in loadPDB(from: url) }
+        }
+        return true
+    }
+
+    private func loadPDB(from url: URL) {
         pdbLoadGeneration &+= 1
         let gen = pdbLoadGeneration
         loadError = nil
@@ -344,6 +421,7 @@ struct BioConformationStudioView: View {
             switch result {
             case .success(let parsed):
                 isPlaying = false
+                progress = 0.0
                 loadedPDB = parsed
                 loadError = nil
             case .failure(let err):
@@ -446,13 +524,17 @@ private struct ProteinSceneKitView: NSViewRepresentable {
     }
 
     private func updateGeometry(in coord: Coordinator) {
-        let bucket = Int((progress * 60).rounded())
-        let key = loadedPDB.map { "pdb:\($0.fileName):\($0.coords.count)" } ?? "\(preset.rawValue):\(bucket)"
-        guard key != coord.lastKey else { return }
-        coord.lastKey = key
         if let pdb = loadedPDB {
-            coord.rebuild(coords: pdb.coords, kinds: pdb.secondaryKind)
+            let frame = pdb.frame(atProgress: progress)
+            let key = "pdb:\(pdb.fileName):\(frame.index):\(frame.coords.count)"
+            guard key != coord.lastKey else { return }
+            coord.lastKey = key
+            coord.rebuild(coords: frame.coords, kinds: frame.kinds)
         } else {
+            let bucket = Int((progress * 60).rounded())
+            let key = "\(preset.rawValue):\(bucket)"
+            guard key != coord.lastKey else { return }
+            coord.lastKey = key
             let (pts, kinds) = ParsedPDBBackbone.synthetic(preset: preset, progress: progress)
             coord.rebuild(coords: pts, kinds: kinds)
         }

@@ -35,6 +35,7 @@ final class NotebookStore {
     private let procGuard = NotebookProcessGuard()
     private var launchGeneration: UInt64 = 0
     private var loadGeneration: UInt64 = 0
+    private var importGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
@@ -117,8 +118,17 @@ final class NotebookStore {
         panel.allowedContentTypes = [UTType(filenameExtension: "ipynb") ?? .json]
         panel.prompt = "Import Notebook (Source Only)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
-            errorText = "Could not read selected .ipynb file as UTF-8."
+        importGeneration &+= 1
+        let gen = importGeneration
+        let readResult = await Task.detached(priority: .userInitiated) {
+            SafeLocalFileReader.readUTF8(url: url, maxBytes: SafeLocalFileReader.defaultMaxBytes)
+        }.value
+        guard gen == importGeneration else { return }
+        let raw: String
+        switch readResult {
+        case .success(let text): raw = text
+        case .failure(let err):
+            errorText = err.message(fileName: url.lastPathComponent, kindLabel: ".ipynb import")
             return
         }
         let args: [String: Any] = ["title": url.deletingPathExtension().lastPathComponent, "ipynbJson": raw]
@@ -334,9 +344,33 @@ final class NotebookStore {
         }
     }
 
+    func stageNotebookToMoleculeAirlock(doc: NotebookDocumentDTO, labID: String = "mol-local-draft-lab") async {
+        guard let sourcePath = doc.sourcePath, !sourcePath.isEmpty else {
+            errorText = "Notebook durable .py path is unavailable in preview mode."
+            return
+        }
+        let fileName = URL(fileURLWithPath: sourcePath).lastPathComponent
+        let args: [String: Any] = [
+            "labId": labID,
+            "fileName": fileName.isEmpty ? "\(doc.documentId).py" : fileName,
+            "mimeType": "text/plain",
+            "sourcePath": sourcePath,
+        ]
+        if let staged: StagedSciencePayloadDTO = await call("molecule.stage_upload", args) {
+            let secrets = staged.disclosure?.leakScan?.secretCount ?? 0
+            let terms = staged.disclosure?.leakScan?.privateTermHits.count ?? 0
+            noticeText = staged.readyForReview
+                ? "Molecule IP X-Ray Clear: \(staged.fileName) frozen (sha256 \(staged.frozenSha256.prefix(12))…) — review in Work → Bio → Labs."
+                : "Molecule IP X-Ray Blocked \(staged.fileName): \(secrets) secret(s), \(terms) private-term hit(s)."
+        }
+    }
+
     private func locateMarimoBinary() -> URL? {
-        [
+        let home = NSHomeDirectory()
+        return [
             Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,
+            home + "/.local/bin/marimo",
+            home + "/.local/share/uv/tools/marimo/bin/marimo",
             "/opt/homebrew/bin/marimo",
             "/usr/local/bin/marimo",
         ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }

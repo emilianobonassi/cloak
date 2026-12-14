@@ -21,12 +21,14 @@ use crate::security_profile::SecurityProfile;
 use crate::spend_guard::SpendLedger;
 use crate::storage;
 use crate::taskmarket::{
-    ArtifactLeakScan, MetadataScrubReport, is_safe_mcp_staging_path, scan_for_disclosure,
-    scrub_deliverable_metadata, sha256_hex_bytes,
+    ArtifactLeakScan, MetadataScrubReport, read_safe_mcp_staging_bytes,
+    scan_for_disclosure, scrub_deliverable_metadata, sha256_hex_bytes,
 };
 use crate::vault::is_valid_evm_address;
 
 pub const MAX_REMOTE_SCIENCE_INLINE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_LOCAL_SCIENCE_STAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STAGED_SCIENCE_UPLOADS: usize = 100;
 pub const RIGHTS_INTERPRETATION_NOT_COMPUTED: &str = "Rights interpretation: Not computed by Cloak";
 pub const MOLECULE_PRIVATE_ENCRYPTED_LABEL: &str =
     "Private · Encrypted locally · Key access: Contributors + Owner · Molecule key service involved";
@@ -658,6 +660,8 @@ pub struct DisclosurePreview {
 #[serde(rename_all = "camelCase")]
 pub struct StagedSciencePayload {
     pub stage_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_id: Option<String>,
     pub file_name: String,
     pub staged_path: PathBuf,
     pub size_bytes: usize,
@@ -686,9 +690,12 @@ pub fn stage_science_payload(
     let raw = match (source_path, inline_bytes) {
         (Some(path), None) => {
             reject_any_symlink_in_path(path)?;
-            let safe = is_safe_mcp_staging_path(data_dir, path)
-                .ok_or_else(|| ScienceError::UnsafePath(format!("disallowed path rejected: {}", path.display())))?;
-            fs::read(&safe).map_err(|e| ScienceError::InvalidState(format!("read {}: {e}", safe.display())))?
+            let (_safe, bytes) = read_safe_mcp_staging_bytes(data_dir, path, MAX_LOCAL_SCIENCE_STAGE_BYTES, false)
+                .map_err(|e| match e {
+                    crate::taskmarket::TaskmarketError::AuthorizationDenied(m) => ScienceError::UnsafePath(m),
+                    other => ScienceError::InvalidState(other.to_string()),
+                })?;
+            bytes
         }
         (None, Some(bytes)) => {
             if bytes.len() > MAX_REMOTE_SCIENCE_INLINE_BYTES {
@@ -709,6 +716,7 @@ pub fn stage_science_payload(
         .unwrap_or_else(|_| format!("<binary {} bytes · sha256:{frozen_sha256}>", clean.len()));
     Ok(StagedSciencePayload {
         stage_id,
+        lab_id: None,
         file_name: file_name.into(),
         staged_path,
         size_bytes: clean.len(),
@@ -1191,13 +1199,15 @@ impl ScienceController {
         private_corpus: &[(String, String)],
     ) -> Result<StagedSciencePayload, ScienceError> {
         let _ = self.get_lab(lab_id)?;
-        let staged = stage_science_payload(
+        let mut staged = stage_science_payload(
             &self.data_dir, &format!("Molecule Lab {lab_id}"), SciencePrivacyProfile::Publish,
             source_path, inline_bytes, file_name, mime_type, is_remote, &self.config.private_terms, private_corpus, false,
         )?;
+        staged.lab_id = Some(lab_id.to_string());
         let path = self.data_dir.join("science").join("staged-uploads.json");
         let mut all: Vec<StagedSciencePayload> = load_json_or_default(&path);
         all.insert(0, staged.clone());
+        all.truncate(MAX_STAGED_SCIENCE_UPLOADS);
         save_json_atomic(&path, &all)?;
         Ok(staged)
     }
@@ -1207,6 +1217,11 @@ impl ScienceController {
         let all: Vec<StagedSciencePayload> = load_json_or_default(&self.data_dir.join("science").join("staged-uploads.json"));
         let staged = all.into_iter().find(|s| s.stage_id == stage_id)
             .ok_or_else(|| ScienceError::InvalidState(format!("staged upload '{stage_id}' not found")))?;
+        if let Some(staged_lab) = staged.lab_id.as_deref()
+            && staged_lab != lab_id
+        {
+            return Err(ScienceError::InvalidState(format!("staged upload '{stage_id}' belongs to lab '{staged_lab}', not '{lab_id}'")));
+        }
         if !staged.ready_for_review {
             return Err(ScienceError::DisclosureBlocked("Staged Lab artifact blocked by PrivacyShield.".into()));
         }
@@ -1301,13 +1316,13 @@ pub fn science_mcp_tool_definitions() -> Vec<Value> {
         ("cloak_mol_list_labs", "List Molecule Labs.", &[], &[]),
         ("cloak_mol_get_lab", "Inspect Molecule Lab & contract evidence.", &["labId"], &["labId"]),
         ("cloak_mol_list_files", "List Molecule Lab files with honest non-ZK labels.", &["labId"], &["labId"]),
-        ("cloak_mol_stage_upload", "Stage upload: reject symlinks, scan secrets, freeze SHA-256.", &["labId", "fileName", "mimeType", "sourcePath", "inlineContent"], &["labId", "fileName"]),
         ("cloak_science_list_ops", "List durable Bio/Molecule operations.", &[], &[]),
         ("cloak_science_reconcile_op", "Reconcile in-flight op without duplicate retry.", &["opId"], &["opId"]),
     ];
     let mut out: Vec<Value> = simple.iter().map(|(n, d, p, r)| mcp_tool_def(n, d, build_string_props(p), r)).collect();
     out.extend([
         mcp_tool_def("cloak_bio_research", "Literature/evidence ONLY (never design or wet-lab).", json!({"question":{"type":"string"},"queryKind":{"type":"string","enum":["papers","patents","clinicalTrials","publicDatabase","evidenceSynthesis"]}}), &["question"]),
+        mcp_tool_def("cloak_mol_stage_upload", "Stage upload: reject symlinks, scan secrets/privateTerms, freeze SHA-256.", json!({"labId":{"type":"string"},"fileName":{"type":"string"},"mimeType":{"type":"string"},"sourcePath":{"type":"string"},"inlineContent":{"type":"string"},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["labId", "fileName"]),
         mcp_tool_def("cloak_mol_propose_upload", "Queue staged Molecule upload for human review.", json!({"labId":{"type":"string"},"stageId":{"type":"string"},"visibility":{"type":"string","enum":["localConfidential","public","privateEncryptedLocally"]}}), &["labId", "stageId"]),
         mcp_tool_def("cloak_mol_propose_role_change", "Propose Contributor/Viewer/AgentContributor role.", json!({"labId":{"type":"string"},"memberId":{"type":"string"},"role":{"type":"string","enum":["contributor","viewer","agentContributor"]}}), &["labId", "memberId", "role"]),
     ]);
@@ -1351,7 +1366,16 @@ pub fn dispatch_science_mcp_tool_with_context(
         "cloak_mol_list_labs" => json!({"labs": baseline_molecule_labs()}),
         "cloak_mol_get_lab" => json!({"lab": ctrl.get_lab(req("labId")?).map_err(err)?}),
         "cloak_mol_list_files" => json!({"files": ctrl.list_files(req("labId")?).map_err(err)?}),
-        "cloak_mol_stage_upload" => json!({"staged": ctrl.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), ctx.is_remote, &ctx.private_corpus).map_err(err)?}),
+        "cloak_mol_stage_upload" => {
+            if let Some(terms) = args.get("privateTerms").and_then(Value::as_array) {
+                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if !ctrl.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        ctrl.config.private_terms.push(t.into());
+                    }
+                }
+            }
+            json!({"staged": ctrl.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), ctx.is_remote, &ctx.private_corpus).map_err(err)?})
+        }
         "cloak_mol_propose_upload" => json!({"operation": ctrl.propose_upload(req("labId")?, req("stageId")?, opt("visibility").unwrap_or("localConfidential")).map_err(err)?}),
         "cloak_mol_propose_role_change" => json!({"operation": ctrl.propose_role_change(req("labId")?, req("memberId")?, req("role")?).map_err(err)?}),
         "cloak_science_list_ops" => json!({"operations": ScienceOpJournal::open(data_dir).map_err(err)?.list()}),

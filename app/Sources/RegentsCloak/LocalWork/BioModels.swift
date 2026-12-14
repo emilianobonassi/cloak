@@ -124,6 +124,7 @@ struct ArtifactLeakScanDTO: Codable, Sendable {
     let piiCount: Int
     let binaryUnscanned: Bool
     let privateTermHits: [String]
+    let corpusOverlapHits: [String]
     let findings: [String]
 
     init(from decoder: Decoder) throws {
@@ -133,6 +134,7 @@ struct ArtifactLeakScanDTO: Codable, Sendable {
         piiCount = (try? c.decode(Int.self, forKey: .piiCount)) ?? 0
         binaryUnscanned = (try? c.decode(Bool.self, forKey: .binaryUnscanned)) ?? false
         privateTermHits = (try? c.decode([String].self, forKey: .privateTermHits)) ?? []
+        corpusOverlapHits = (try? c.decode([String].self, forKey: .corpusOverlapHits)) ?? []
         findings = (try? c.decode([String].self, forKey: .findings)) ?? []
     }
 }
@@ -155,6 +157,7 @@ struct BioDisclosurePreviewDTO: Codable, Sendable {
 struct StagedSciencePayloadDTO: Codable, Sendable, Identifiable {
     var id: String { stageId }
     let stageId: String
+    let labId: String?
     let fileName: String
     let sizeBytes: Int
     let frozenSha256: String

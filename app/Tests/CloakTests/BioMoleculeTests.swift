@@ -1,5 +1,6 @@
 import CloakChat
 import CloakFFI
+import Darwin
 import Foundation
 import Testing
 
@@ -264,5 +265,108 @@ struct BioMoleculeAndNotebookFFITests {
         let tinyURL = dir.appendingPathComponent("tiny.pdb")
         try "ATOM      1  CA  ALA A   1       1.000   2.000   3.000\n".write(to: tinyURL, atomically: true, encoding: .utf8)
         #expect(ParsedPDBBackbone.parse(url: tinyURL) == .failure(.insufficientAtoms))
+
+        // FIFO (named pipe) refusal without hanging (O_NONBLOCK + S_IFREG).
+        let fifoURL = dir.appendingPathComponent("block.fifo")
+        #expect(Darwin.mkfifo(fifoURL.path, 0o600) == 0)
+        #expect(ParsedPDBBackbone.parse(url: fifoURL) == .failure(.notRegularFile))
+        #expect(SafeLocalFileReader.readUTF8(url: fifoURL) == .failure(.notRegularFile))
+        #expect(SafeLocalFileReader.readUTF8(url: linkURL) == .failure(.notRegularFile))
+        #expect(SafeLocalFileReader.readUTF8(url: validURL, maxBytes: 16) == .failure(.tooLarge(limitBytes: 16)))
+    }
+
+    @Test("ParsedPDBBackbone parses multi-MODEL BioEmu2 trajectories with exact real C-alpha RMSD and Rg")
+    func multiModelBioEmu2TrajectoryAndRMSD() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Model 1: baseline; Model 2: rigid translation (+5,0,0 -> 0.00 Å centroid-aligned RMSD);
+        // Model 3: +/- 1.5 Å alternating X deformation (exact centroid-aligned RMSD = 1.50 Å).
+        let multiModel = [
+            "MODEL        1",
+            "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C",
+            "ATOM      2  CA  GLY A   2       3.800   0.000   0.000  1.00 20.00           C",
+            "ATOM      3  CA  VAL A   3       7.600   0.000   0.000  1.00 20.00           C",
+            "ATOM      4  CA  LEU A   4      11.400   0.000   0.000  1.00 20.00           C",
+            "ENDMDL",
+            "MODEL        2",
+            "ATOM      1  CA  ALA A   1       5.000   0.000   0.000  1.00 20.00           C",
+            "ATOM      2  CA  GLY A   2       8.800   0.000   0.000  1.00 20.00           C",
+            "ATOM      3  CA  VAL A   3      12.600   0.000   0.000  1.00 20.00           C",
+            "ATOM      4  CA  LEU A   4      16.400   0.000   0.000  1.00 20.00           C",
+            "ENDMDL",
+            "MODEL        3",
+            "ATOM      1  CA  ALA A   1      -1.500   0.000   0.000  1.00 20.00           C",
+            "ATOM      2  CA  GLY A   2       5.300   0.000   0.000  1.00 20.00           C",
+            "ATOM      3  CA  VAL A   3       6.100   0.000   0.000  1.00 20.00           C",
+            "ATOM      4  CA  LEU A   4      12.900   0.000   0.000  1.00 20.00           C",
+            "ENDMDL",
+        ].joined(separator: "\n") + "\n"
+        let trajURL = dir.appendingPathComponent("bioemu2_ubq.pdb")
+        try multiModel.write(to: trajURL, atomically: true, encoding: .utf8)
+
+        let parsed = ParsedPDBBackbone.parse(url: trajURL)
+        guard case .success(let traj) = parsed else {
+            Issue.record("Expected multi-MODEL PDB parse to succeed, got \(parsed)")
+            return
+        }
+        #expect(traj.isTrajectory == true)
+        #expect(traj.frameCount == 3)
+        #expect(traj.sourcePath == trajURL.path)
+        #expect(abs(traj.rmsdSeriesAngstrom[0]) < 0.001)
+        #expect(abs(traj.rmsdSeriesAngstrom[1]) < 0.001)
+        #expect(abs(traj.rmsdSeriesAngstrom[2] - 1.5) < 0.01)
+        #expect(traj.radiusOfGyrationAngstrom[0] > 3.0)
+        #expect(traj.frame(atProgress: 1.0).index == 2)
+
+        // Verify FFI notebooks.create_bioemu2_analysis attaches the PDB read-only, plus human op approval & role proposal.
+        struct BioEmuReq: Encodable { let dataDir, title, pdbPath, pdbLabel: String }
+        struct NBWithGrants: Decodable {
+            let documentId: String
+            let fileGrants: [Grant]
+            struct Grant: Decodable { let readOnly: Bool; let label: String }
+        }
+        let nb: NBWithGrants = try CloakFFI.invoke("notebooks.create_bioemu2_analysis", params: BioEmuReq(
+            dataDir: dir.path, title: "BioEmu2 UBQ", pdbPath: trajURL.path, pdbLabel: "bioemu2_ubq.pdb"
+        ))
+        #expect(nb.fileGrants.count == 1)
+        #expect(nb.fileGrants[0].readOnly == true)
+
+        struct RoleReq: Encodable { let dataDir, labId, memberId, role: String }
+        struct OpRes: Decodable { let opId, phase, payloadSha256: String }
+        #expect(throws: CloakFFIError.self) {
+            let _: OpRes = try CloakFFI.invoke("molecule.propose_role_change", params: RoleReq(
+                dataDir: dir.path, labId: "mol-local-draft-lab", memberId: "agent-1", role: "owner"
+            ))
+        }
+        let roleOp: OpRes = try CloakFFI.invoke("molecule.propose_role_change", params: RoleReq(
+            dataDir: dir.path, labId: "mol-local-draft-lab", memberId: "researcher-1", role: "contributor"
+        ))
+        #expect(roleOp.phase == "prepared")
+
+        struct ApproveReq: Encodable { let dataDir, opId, expectedPayloadSha256: String; let humanConfirmed: Bool }
+        let approved: OpRes = try CloakFFI.invoke("science.approve_op", params: ApproveReq(
+            dataDir: dir.path, opId: roleOp.opId, expectedPayloadSha256: roleOp.payloadSha256, humanConfirmed: true
+        ))
+        #expect(approved.phase == "approved")
+    }
+
+    @Test("UnifiedLineDiff preserves unchanged middle context on multi-hunk edits and flags truncation")
+    func unifiedLineDiffLCSAndTruncation() {
+        let oldText = "line1\noldA\nmid1\nmid2\noldB\nline6"
+        let newText = "line1\nnewA\nmid1\nmid2\nnewB\nline6"
+        let diff = UnifiedLineDiff.compute(old: oldText, new: newText, contextLines: 1, maxLines: 40)
+        // Unchanged middle lines stay .context rather than being falsely removed+added.
+        #expect(diff.contains { $0.kind == .context && $0.text == "mid1" })
+        #expect(diff.contains { $0.kind == .context && $0.text == "mid2" })
+        #expect(!diff.contains { $0.kind == .removed && $0.text == "mid1" })
+        #expect(diff.contains { $0.kind == .removed && $0.text == "oldA" })
+        #expect(diff.contains { $0.kind == .added && $0.text == "newB" })
+
+        let bigOld = (0..<30).map { "a\($0)" }.joined(separator: "\n")
+        let bigNew = (0..<30).map { "b\($0)" }.joined(separator: "\n")
+        let truncated = UnifiedLineDiff.compute(old: bigOld, new: bigNew, maxLines: 8)
+        #expect(truncated.count == 8)
+        #expect(truncated.last?.kind == .truncated)
     }
 }
