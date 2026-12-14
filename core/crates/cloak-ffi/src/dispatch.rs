@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use cloak_core::benchmarks::{
+    self as bench, BenchEnvelope, BenchError, BenchPayload, BenchProgress, BenchRunConfig,
+    BenchStore, BenchSubmissionReceipt, BenchSuiteKind, ToolCallResponse,
+};
 use cloak_core::bridge::{BridgeAsset, CrossRailBridgePolicy};
 use cloak_core::cloud_usage::csv_formula_safe;
 use cloak_core::diagnostics::redact_diagnostic_text;
@@ -113,10 +117,10 @@ fn next_download_finish_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
-fn prune_finished_download_tasks(map: &mut HashMap<String, Arc<DownloadTaskEntry>>) {
+fn prune_finished_tasks<T>(map: &mut HashMap<String, Arc<T>>, finish_seq: impl Fn(&T) -> u64) {
     let mut finished: Vec<(u64, String)> = map.iter()
         .filter_map(|(k, v)| {
-            let seq = v.finished_seq.load(Ordering::Acquire);
+            let seq = finish_seq(v);
             (seq > 0).then(|| (seq, k.clone()))
         })
         .collect();
@@ -126,6 +130,9 @@ fn prune_finished_download_tasks(map: &mut HashMap<String, Arc<DownloadTaskEntry
     for (_, k) in finished.into_iter().take(drop_count) {
         map.remove(&k);
     }
+}
+fn prune_finished_download_tasks(map: &mut HashMap<String, Arc<DownloadTaskEntry>>) {
+    prune_finished_tasks(map, |v| v.finished_seq.load(Ordering::Acquire));
 }
 fn shared_provider_health() -> &'static Mutex<ProviderHealth> {
     static H: OnceLock<Mutex<ProviderHealth>> = OnceLock::new();
@@ -211,6 +218,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "agent_home" => dispatch_agent_home(op, params),
         "imd" => dispatch_imd(op, params),
         "arkhai" => dispatch_arkhai(op, params),
+        "benchmarks" => dispatch_benchmarks(op, params),
         "regents_agent" if op == "regents_agent.run" => {
             let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::AgentRequest);
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
@@ -2286,5 +2294,198 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
             cloak_core::dispatch_pearl_mcp_tool(&ctx, name, &args).map_err(pearl_err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported pearl op: {op}"))),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BenchmarkTaskSnapshot {
+    task_id: String,
+    status: String,
+    progress: Option<BenchProgress>,
+    envelope: Option<BenchEnvelope>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+}
+
+struct BenchmarkTaskEntry {
+    cancel: Arc<AtomicBool>,
+    finished_seq: AtomicU64,
+    snapshot: Mutex<BenchmarkTaskSnapshot>,
+}
+
+fn benchmark_tasks() -> &'static Mutex<HashMap<String, Arc<BenchmarkTaskEntry>>> {
+    static T: OnceLock<Mutex<HashMap<String, Arc<BenchmarkTaskEntry>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bench_err(e: BenchError) -> FfiError {
+    let msg = match &e {
+        BenchError::UnknownPayloadFields(fields) => fields.join(","),
+        BenchError::PayloadTooLarge(bytes) => bytes.to_string(),
+        _ => e.to_string(),
+    };
+    FfiError::new(e.code(), msg)
+}
+
+fn bench_str<'a>(params: &'a Value, k: &str) -> FfiResult<&'a str> {
+    params.get(k).and_then(Value::as_str).ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+}
+fn bench_path(params: &Value, k: &str) -> FfiResult<PathBuf> {
+    bench_str(params, k).map(PathBuf::from)
+}
+fn bench_field(params: &Value, k: &str) -> FfiResult<Value> {
+    params.get(k).cloned().ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+}
+fn bench_store(params: &Value) -> FfiResult<BenchStore> {
+    Ok(BenchStore::at_bench_dir(&bench_path(params, "benchDir")?))
+}
+
+#[inline(never)]
+fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
+    match op {
+        "benchmarks.constants" => Ok(json!({
+            "schema": bench::BENCH_SCHEMA,
+            "defaultApiBaseUrl": bench::DEFAULT_BENCH_API_URL,
+            "trustBoundariesUrl": bench::BENCH_TRUST_BOUNDARIES_URL,
+            "benchmarksHubUrl": bench::BENCH_HUB_URL,
+            "speedMemSuite": BenchSuiteKind::SpeedMem.metadata(),
+            "toolCallSuite": BenchSuiteKind::ToolCall.metadata(),
+            "toolCallCases": bench::TOOL_CALL_CASES,
+        })),
+        "benchmarks.is_loopback_url" => Ok(json!({ "loopback": bench::is_strict_loopback_bench_url(bench_str(&params, "url")?) })),
+        "benchmarks.validate_payload" => {
+            bench::validate_payload(&parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)?;
+            Ok(json!({ "valid": true }))
+        }
+        "benchmarks.validate_strict_json" => {
+            bench::validate_strict_json_object(bench_str(&params, "canonicalJson")?).map_err(bench_err)?;
+            Ok(json!({ "valid": true }))
+        }
+        "benchmarks.canonical_json" => Ok(json!({ "canonicalJson": bench::canonical_payload_json(&parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)? })),
+        "benchmarks.ensure_signing_key" => Ok(json!({ "publicKeyB64": bench::ensure_signing_key_public_b64(&bench_path(&params, "keyPath")?).map_err(bench_err)? })),
+        "benchmarks.sign" => val(bench::sign_payload_at_key_path(&bench_path(&params, "keyPath")?, &parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)?),
+        "benchmarks.verify" => val(bench::verify_envelope(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(bench_err)?),
+        "benchmarks.pretty_envelope" => Ok(json!({ "json": serde_json::to_string_pretty(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(|e| FfiError::failed("serialize", e))? })),
+        "benchmarks.pretty_payload" => {
+            let payload: BenchPayload = parse_params(bench_field(&params, "payload")?)?;
+            bench::validate_payload(&payload).map_err(bench_err)?;
+            Ok(json!({ "json": serde_json::to_string_pretty(&payload).map_err(|e| FfiError::failed("serialize", e))? }))
+        }
+        "benchmarks.score_tool_call" => {
+            let (case_id, resp) = (bench_str(&params, "caseId")?, parse_params::<ToolCallResponse>(bench_field(&params, "response")?)?);
+            Ok(json!({ "passed": bench::TOOL_CALL_CASES.iter().find(|c| c.id == case_id).is_some_and(|c| bench::score_tool_call_response(c, &resp)) }))
+        }
+        "benchmarks.store_save" => val(bench_store(&params)?.save(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(bench_err)?),
+        "benchmarks.store_list" => val(bench_store(&params)?.list().map_err(bench_err)?),
+        "benchmarks.store_delete" => {
+            bench_store(&params)?.delete(bench_str(&params, "payloadSha256")?).map_err(bench_err)?;
+            Ok(json!({ "deleted": true }))
+        }
+        "benchmarks.store_replace" => val(bench_store(&params)?.replace_envelope(bench_str(&params, "oldPayloadSha256")?, &parse_params::<BenchEnvelope>(bench_field(&params, "newEnvelope")?)?).map_err(bench_err)?),
+        "benchmarks.store_record_submission" => {
+            bench_store(&params)?.record_submission(bench_str(&params, "payloadSha256")?, parse_params::<BenchSubmissionReceipt>(bench_field(&params, "receipt")?)?).map_err(bench_err)?;
+            Ok(json!({ "recorded": true }))
+        }
+        "benchmarks.suite_requests" => {
+            let suite = BenchSuiteKind::parse(bench_str(&params, "suite")?).ok_or_else(|| FfiError::new("schema_mismatch", "unknown suite"))?;
+            let url = bench::chat_completions_url(bench_str(&params, "endpoint")?).map_err(bench_err)?;
+            let bodies: Vec<String> = bench::suite_request_bodies(suite, bench_str(&params, "modelId")?)
+                .map_err(bench_err)?
+                .into_iter()
+                .map(|v| v.to_string())
+                .collect();
+            Ok(json!({ "url": url, "bodies": bodies }))
+        }
+        "benchmarks.finalize_mock_run" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RawTurn { #[serde(default)] lines: Vec<String>, #[serde(default)] raw_body_base64: Option<String>, duration_ms: u64 }
+            let p = ffi_params!(params; config: BenchRunConfig, turns: Vec<RawTurn>);
+            let summaries = p.turns.into_iter().map(|t| {
+                let raw = t.raw_body_base64.as_deref().map(b64_decode).transpose()?;
+                bench::parse_stream_turn(&t.lines, raw.as_deref(), t.duration_ms, 0.05).map_err(bench_err)
+            }).collect::<Result<Vec<_>, _>>()?;
+            val(bench::finalize_mock_run(&p.config, &summaries).map_err(bench_err)?)
+        }
+        "benchmarks.run_start" => {
+            let cfg: BenchRunConfig = parse_params(params)?;
+            let _ = bench::chat_completions_url(&cfg.endpoint).map_err(bench_err)?;
+            let task_id = Uuid::new_v4().to_string();
+            let entry = Arc::new(BenchmarkTaskEntry {
+                cancel: Arc::new(AtomicBool::new(false)),
+                finished_seq: AtomicU64::new(0),
+                snapshot: Mutex::new(BenchmarkTaskSnapshot {
+                    task_id: task_id.clone(), status: "running".into(), progress: None,
+                    envelope: None, error_code: None, error_message: None,
+                }),
+            });
+            benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), Arc::clone(&entry));
+            let worker = Arc::clone(&entry);
+            ffi_runtime().spawn(async move {
+                let cancel = Arc::clone(&worker.cancel);
+                let progress_entry = Arc::clone(&worker);
+                let progress_cb = move |p: BenchProgress| {
+                    progress_entry.snapshot.lock().unwrap_or_else(|e| e.into_inner()).progress = Some(p);
+                };
+                let progress_ref: &(dyn Fn(BenchProgress) + Send + Sync) = &progress_cb;
+                let result = bench::run_benchmark_with_progress(&cfg, Some(cancel.as_ref()), Some(progress_ref)).await;
+                {
+                    let mut snap = worker.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    match result {
+                        Ok(env) => { snap.status = "completed".into(); snap.envelope = Some(env); }
+                        Err(err) => {
+                            let fe = bench_err(err);
+                            snap.status = if fe.code == "cancelled" { "cancelled" } else { "failed" }.into();
+                            snap.error_code = Some(fe.code);
+                            snap.error_message = Some(fe.message);
+                        }
+                    }
+                }
+                worker.finished_seq.store(next_download_finish_seq(), Ordering::Release);
+                prune_finished_tasks(
+                    &mut benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()),
+                    |v| v.finished_seq.load(Ordering::Acquire),
+                );
+            });
+            Ok(json!({ "taskId": task_id }))
+        }
+        "benchmarks.run_poll" => {
+            let task_id = bench_str(&params, "taskId")?;
+            let mut map = benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.get(task_id).cloned().ok_or_else(|| FfiError::new("invalid_response", "Unknown benchmark task ID."))?;
+            let snap = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if snap.status != "running" { map.remove(task_id); }
+            val(snap)
+        }
+        "benchmarks.run_cancel" => {
+            let cancelled = benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(bench_str(&params, "taskId")?).is_some_and(|e| {
+                e.cancel.store(true, Ordering::Release);
+                true
+            });
+            Ok(json!({ "cancelled": cancelled }))
+        }
+        "benchmarks.prepare_submit" | "benchmarks.submit" => {
+            let p = ffi_params!(params;
+                envelope: BenchEnvelope, security_profile: SecurityProfile,
+                #[serde(default)] offline_session_enforced: bool,
+                #[serde(default)] base_url: Option<String>, #[serde(default)] cloak_version: Option<String>,
+            );
+            let (eff_profile, eff_offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
+            let effective = if eff_offline { SecurityProfile::LocalOnly } else { eff_profile };
+            let base = p.base_url.as_deref().unwrap_or(bench::DEFAULT_BENCH_API_URL);
+            let ua = format!("Regents-Cloak/{}", p.cloak_version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")));
+            if op == "benchmarks.prepare_submit" {
+                bench::check_submission_allowed(effective).map_err(bench_err)?;
+                let _ = bench::verify_envelope(&p.envelope).map_err(bench_err)?;
+                let url = bench::submission_endpoint_url(base).map_err(bench_err)?;
+                let body_utf8 = serde_json::to_string(&p.envelope).map_err(|e| FfiError::failed("serialize", e))?;
+                Ok(json!({ "url": url, "bodyUtf8": body_utf8, "userAgent": ua }))
+            } else {
+                val(ffi_runtime().block_on(bench::submit_envelope_with_agent(&p.envelope, effective, base, &ua)).map_err(bench_err)?)
+            }
+        }
+        "benchmarks.extract_server_error" => Ok(json!({ "detail": bench::extract_server_error_message(&b64_decode(bench_str(&params, "bodyBase64")?)?) })),
+        _ => Err(FfiError::new("unknown_op", format!("unsupported benchmarks op: {op}"))),
     }
 }

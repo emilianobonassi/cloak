@@ -8,6 +8,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -27,16 +28,17 @@ use crate::jcs::{canonical_jcs_string, parse_strict_json_no_dups};
 use crate::models::detect_linux_vram_bytes;
 use crate::models::detect_system_memory_gib;
 use crate::security_profile::SecurityProfile;
-use crate::storage::{
-    make_owner_only_dir, set_owner_only_file_permissions, with_file_lock,
-    write_owner_only_atomically,
-};
+use crate::storage::{make_owner_only_dir, with_file_lock, write_owner_only_atomically};
+#[cfg(not(unix))]
+use crate::storage::set_owner_only_file_permissions;
 
 pub const BENCH_SCHEMA: &str = "cloak-bench/1";
 pub const BENCH_SIGNING_DOMAIN_PREFIX: &str = "cloak-bench/1:";
 pub const BENCH_MAX_CANONICAL_PAYLOAD_BYTES: usize = 32_768;
 pub const DEFAULT_BENCH_API_URL: &str = "https://regents.sh";
 pub const BENCH_TRUST_BOUNDARIES_URL: &str = "https://regents.sh/docs/trust-boundaries";
+pub const BENCH_HUB_URL: &str = "https://regents.sh/cloak/benchmarks";
+pub const MAX_NON_STREAMING_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const SPEED_MEM_SUITE_ID: &str = "speed-mem-v1";
 pub const SPEED_MEM_SUITE_VERSION: &str = "1.0.0";
@@ -68,6 +70,8 @@ pub enum BenchError {
     InvalidBounds(String),
     #[error("Invalid benchmark schema: {0}")]
     SchemaMismatch(String),
+    #[error("Unexpected fields rejected by strict schema check: {}", .0.join(", "))]
+    UnknownPayloadFields(Vec<String>),
     #[error("Canonical benchmark payload exceeds 32,768 bytes ({0} bytes).")]
     PayloadTooLarge(usize),
     #[error("Receipt payload SHA-256 digest does not match payload_canonical_json.")]
@@ -84,6 +88,30 @@ pub enum BenchError {
     Storage(#[from] io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Benchmark cancelled.")]
+    Cancelled,
+}
+
+impl BenchError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NonLoopbackEndpoint(_) => "non_loopback_endpoint",
+            Self::BlockedByLocalOnlyProfile => "blocked_by_local_only_profile",
+            Self::HttpsRequired(_) => "https_required",
+            Self::PrivacyViolation(_) => "privacy_violation",
+            Self::InvalidBounds(_) => "invalid_bounds",
+            Self::SchemaMismatch(_) | Self::Json(_) => "schema_mismatch",
+            Self::UnknownPayloadFields(_) => "unknown_payload_fields",
+            Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::Sha256Mismatch => "sha256_mismatch",
+            Self::InvalidSignature(_) => "invalid_signature",
+            Self::SigningKey(_) => "signing_key_error",
+            Self::Endpoint(_) => "endpoint_error",
+            Self::Submission(_) => "invalid_response",
+            Self::Storage(_) => "storage_error",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 // MARK: - Wire Schema (`cloak-bench/1`)
@@ -245,6 +273,14 @@ pub struct BenchPayload {
 pub enum BenchSuiteKind {
     SpeedMem,
     ToolCall,
+}
+
+impl<'de> Deserialize<'de> for BenchSuiteKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown benchmark suite '{raw}'")))
+    }
 }
 
 impl BenchSuiteKind {
@@ -498,13 +534,29 @@ impl BenchModel {
         draft_model: Option<&str>,
         weights_sha256: Option<&str>,
     ) -> Self {
+        Self::infer_with_display_name(id, None, quantization_override, adapter_name, draft_model, weights_sha256)
+    }
+
+    pub fn infer_with_display_name(
+        id: &str,
+        display_name_override: Option<&str>,
+        quantization_override: Option<&str>,
+        adapter_name: Option<&str>,
+        draft_model: Option<&str>,
+        weights_sha256: Option<&str>,
+    ) -> Self {
         let clean_id = id.trim().to_string();
         let tail = clean_id.rsplit('/').next().unwrap_or(&clean_id);
-        let display_name = tail
-            .strip_suffix(".gguf")
-            .or_else(|| tail.strip_suffix(".GGUF"))
-            .unwrap_or(tail)
-            .to_string();
+        let display_name = display_name_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                tail.strip_suffix(".gguf")
+                    .or_else(|| tail.strip_suffix(".GGUF"))
+                    .unwrap_or(tail)
+                    .to_string()
+            });
         let low = clean_id.to_ascii_lowercase();
         let maker = if low.contains("qwen") { Some("Alibaba") }
             else if low.contains("llama") { Some("Meta") }
@@ -782,28 +834,82 @@ fn contains_forbidden_control_char(s: &str) -> bool {
     })
 }
 
-fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "benchmark signing key path must be a regular file, not a symlink",
-        ));
+pub fn validate_strict_json_object(canonical_json: &str) -> Result<(), BenchError> {
+    if canonical_json.len() > BENCH_MAX_CANONICAL_PAYLOAD_BYTES {
+        return Err(BenchError::PayloadTooLarge(canonical_json.len()));
     }
+    check_string_safety(canonical_json, "payload_canonical_json")?;
+    let parsed = parse_strict_json_no_dups(canonical_json.as_bytes())
+        .map_err(|e| BenchError::SchemaMismatch(format!("strict JSON parse failed: {e}")))?;
+    let Value::Object(map) = parsed else {
+        return Err(BenchError::SchemaMismatch("payload_canonical_json must be a valid JSON object.".into()));
+    };
+    const ALLOWED_TOP: &[&str] = &[
+        "recorded_at", "machine_slug", "hardware", "model", "runtime", "suite", "metrics", "attribution",
+    ];
+    let mut unknown: Vec<String> = map.keys().filter(|k| !ALLOWED_TOP.contains(&k.as_str())).cloned().collect();
+    if !unknown.is_empty() {
+        unknown.sort();
+        return Err(BenchError::UnknownPayloadFields(unknown));
+    }
+    const SECTIONS: &[(&str, &[&str])] = &[
+        ("hardware", &["chip", "chip_family", "ram_gib", "gpu_vram_gib", "os", "os_version", "arch", "form_factor"]),
+        ("model", &["id", "display_name", "maker", "quantization", "weights_sha256", "adapter_name", "draft_model"]),
+        ("runtime", &["engine", "engine_version", "cloak_version", "cloak_channel", "setup_label"]),
+        ("suite", &["id", "version", "digest_sha256", "category", "used_for"]),
+        ("metrics", &["headline_value", "headline_numeric", "headline_unit", "decode_tok_s", "prefill_tok_s", "ttft_ms", "peak_ram_gb", "context_tokens", "duration_ms", "cases_ok", "cases_total", "tokens_used", "thermal_state", "thinking_enabled"]),
+        ("attribution", &["anonymous", "handle", "x_handle", "source_url"]),
+    ];
+    for (section, allowed) in SECTIONS {
+        let Some(Value::Object(sub)) = map.get(*section) else {
+            return Err(BenchError::SchemaMismatch(format!("Missing object section '{section}'.")));
+        };
+        let mut bad: Vec<String> = sub.keys().filter(|k| !allowed.contains(&k.as_str())).map(|k| format!("{section}.{k}")).collect();
+        if !bad.is_empty() {
+            bad.sort();
+            return Err(BenchError::UnknownPayloadFields(bad));
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "benchmark signing key path must be a regular file, not a symlink");
     #[cfg(unix)]
     let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => {
+                if !file.metadata()?.file_type().is_file() {
+                    return Err(not_regular());
+                }
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                file
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
+            Err(e) => return Err(e),
+        }
     };
     #[cfg(not(unix))]
-    let file = fs::File::open(path)?;
+    let file = {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(not_regular());
+        }
+        let _ = set_owner_only_file_permissions(path);
+        fs::File::open(path)?
+    };
     let mut buf = Vec::new();
-    let mut limited = io::Read::take(file, 4096);
-    io::Read::read_to_end(&mut limited, &mut buf)?;
+    io::Read::read_to_end(&mut io::Read::take(file, 4096), &mut buf)?;
     Ok(Some(buf))
 }
 
@@ -824,35 +930,43 @@ pub fn signing_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BENCH_DIR).join(SIGNING_KEY_FILE)
 }
 
-pub fn load_or_create_signing_key(data_dir: &Path) -> Result<Ed25519KeyPair, BenchError> {
-    let bench_dir = data_dir.join(BENCH_DIR);
-    make_owner_only_dir(&bench_dir)?;
-    let path = signing_key_path(data_dir);
-    with_file_lock(&path, || {
-        match read_regular_file_no_follow(&path) {
-            Ok(Some(raw)) => {
-                let raw = Zeroizing::new(raw);
-                let _ = set_owner_only_file_permissions(&path);
-                if raw.len() == 32 {
-                    return Ed25519KeyPair::from_seed_unchecked(&raw)
-                        .map_err(|_| BenchError::SigningKey("corrupt 32-byte Ed25519 seed".into()));
-                }
-                Ed25519KeyPair::from_pkcs8(&raw)
-                    .map_err(|_| BenchError::SigningKey("corrupt Ed25519 signing key file".into()))
+pub fn load_or_create_signing_key_at(path: &Path) -> Result<Ed25519KeyPair, BenchError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        make_owner_only_dir(parent)?;
+    }
+    with_file_lock(path, || match read_regular_file_no_follow(path) {
+        Ok(Some(raw)) => {
+            let raw = Zeroizing::new(raw);
+            if raw.len() == 32 {
+                return Ed25519KeyPair::from_seed_unchecked(&raw)
+                    .map_err(|_| BenchError::SigningKey("corrupt 32-byte Ed25519 seed".into()));
             }
-            Ok(None) => {
-                let mut seed = Zeroizing::new([0u8; 32]);
-                SystemRandom::new()
-                    .fill(seed.as_mut())
-                    .map_err(|_| BenchError::SigningKey("system CSPRNG failure".into()))?;
-                let pair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
-                    .map_err(|_| BenchError::SigningKey("failed constructing Ed25519 key".into()))?;
-                write_owner_only_atomically(&path, seed.as_ref())?;
-                Ok(pair)
-            }
-            Err(e) => Err(BenchError::Storage(e)),
+            Ed25519KeyPair::from_pkcs8(&raw)
+                .map_err(|_| BenchError::SigningKey("corrupt Ed25519 signing key file".into()))
         }
+        Ok(None) => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            SystemRandom::new()
+                .fill(seed.as_mut())
+                .map_err(|_| BenchError::SigningKey("system CSPRNG failure".into()))?;
+            let pair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
+                .map_err(|_| BenchError::SigningKey("failed constructing Ed25519 key".into()))?;
+            write_owner_only_atomically(path, seed.as_ref())?;
+            Ok(pair)
+        }
+        Err(e) => Err(BenchError::SigningKey(e.to_string())),
     })
+}
+
+pub fn ensure_signing_key_public_b64(path: &Path) -> Result<String, BenchError> {
+    let key = load_or_create_signing_key_at(path)?;
+    Ok(B64URL.encode(key.public_key().as_ref()))
+}
+
+pub fn load_or_create_signing_key(data_dir: &Path) -> Result<Ed25519KeyPair, BenchError> {
+    load_or_create_signing_key_at(&signing_key_path(data_dir))
 }
 
 pub fn sign_payload_with_key(payload: &BenchPayload, key: &Ed25519KeyPair) -> Result<BenchEnvelope, BenchError> {
@@ -872,9 +986,13 @@ pub fn sign_payload_with_key(payload: &BenchPayload, key: &Ed25519KeyPair) -> Re
     })
 }
 
-pub fn sign_payload(data_dir: &Path, payload: &BenchPayload) -> Result<BenchEnvelope, BenchError> {
-    let key = load_or_create_signing_key(data_dir)?;
+pub fn sign_payload_at_key_path(key_path: &Path, payload: &BenchPayload) -> Result<BenchEnvelope, BenchError> {
+    let key = load_or_create_signing_key_at(key_path)?;
     sign_payload_with_key(payload, &key)
+}
+
+pub fn sign_payload(data_dir: &Path, payload: &BenchPayload) -> Result<BenchEnvelope, BenchError> {
+    sign_payload_at_key_path(&signing_key_path(data_dir), payload)
 }
 
 pub fn verify_envelope(envelope: &BenchEnvelope) -> Result<BenchVerification, BenchError> {
@@ -950,19 +1068,21 @@ pub fn verify_envelope(envelope: &BenchEnvelope) -> Result<BenchVerification, Be
 
 // MARK: - Deterministic 12-Case Tool-Calling Suite (`tool-call-v1`)
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallInvocation {
     pub name: String,
     pub arguments_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ToolCallResponse {
+    #[serde(default)]
     pub tool_calls: Vec<ToolCallInvocation>,
+    #[serde(default)]
     pub assistant_text: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolCallBenchCase {
     pub id: &'static str,
     pub title: &'static str,
@@ -1217,32 +1337,45 @@ fn extract_fallback_json_tool_call(text: &str) -> Option<ToolCallInvocation> {
 // MARK: - Local Receipt Store
 
 pub struct BenchStore {
-    data_dir: PathBuf,
+    bench_dir: PathBuf,
 }
 
 impl BenchStore {
     pub fn new(data_dir: &Path) -> Self {
-        Self { data_dir: data_dir.to_path_buf() }
+        Self { bench_dir: data_dir.join(BENCH_DIR) }
+    }
+
+    pub fn at_bench_dir(bench_dir: &Path) -> Self {
+        Self { bench_dir: bench_dir.to_path_buf() }
     }
 
     pub fn bench_dir(&self) -> PathBuf {
-        self.data_dir.join(BENCH_DIR)
+        self.bench_dir.clone()
     }
 
     pub fn receipts_dir(&self) -> PathBuf {
-        self.bench_dir().join(RECEIPTS_DIR)
+        self.bench_dir.join(RECEIPTS_DIR)
     }
 
     pub fn submissions_index_path(&self) -> PathBuf {
-        self.bench_dir().join(SUBMISSIONS_INDEX_FILE)
+        self.bench_dir.join(SUBMISSIONS_INDEX_FILE)
+    }
+
+    fn receipt_file_path(&self, payload_sha256: &str) -> PathBuf {
+        let safe: String = payload_sha256
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit() || *c == '-')
+            .take(24)
+            .collect();
+        let stem = if safe.is_empty() { "receipt".to_string() } else { safe };
+        self.receipts_dir().join(format!("bench-{stem}.json"))
     }
 
     pub fn save(&self, envelope: &BenchEnvelope) -> Result<StoredBenchReceipt, BenchError> {
         let verification = verify_envelope(envelope)?;
         make_owner_only_dir(&self.bench_dir())?;
         make_owner_only_dir(&self.receipts_dir())?;
-        let short = &envelope.payload_sha256[..24.min(envelope.payload_sha256.len())];
-        let path = self.receipts_dir().join(format!("bench-{short}.json"));
+        let path = self.receipt_file_path(&envelope.payload_sha256);
         let bytes = serde_json::to_vec_pretty(envelope)?;
         write_owner_only_atomically(&path, &bytes)?;
         let subs = self.load_submissions();
@@ -1252,6 +1385,45 @@ impl BenchStore {
             verification,
             submission: subs.get(&envelope.payload_sha256).cloned(),
         })
+    }
+
+    pub fn delete(&self, payload_sha256: &str) -> Result<(), BenchError> {
+        let target = self.receipt_file_path(payload_sha256);
+        if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        if let Ok(entries) = fs::read_dir(self.receipts_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(env) = serde_json::from_slice::<BenchEnvelope>(&bytes)
+                    && env.payload_sha256 == payload_sha256
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        let mut subs = self.load_submissions();
+        if subs.remove(payload_sha256).is_some() {
+            let bytes = serde_json::to_vec_pretty(&subs)?;
+            let _ = write_owner_only_atomically(&self.submissions_index_path(), &bytes);
+        }
+        Ok(())
+    }
+
+    pub fn replace_envelope(
+        &self,
+        old_payload_sha256: &str,
+        new_envelope: &BenchEnvelope,
+    ) -> Result<StoredBenchReceipt, BenchError> {
+        let saved = self.save(new_envelope)?;
+        if old_payload_sha256 != new_envelope.payload_sha256 {
+            let _ = self.delete(old_payload_sha256);
+        }
+        Ok(saved)
     }
 
     pub fn list(&self) -> Result<Vec<StoredBenchReceipt>, BenchError> {
@@ -1312,12 +1484,15 @@ impl BenchStore {
 
 // MARK: - Loopback-Only Runner
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct BenchRunConfig {
     pub suite: BenchSuiteKind,
     pub endpoint: String,
     pub model_id: String,
+    pub display_name: Option<String>,
     pub quantization: Option<String>,
+    pub weights_sha256: Option<String>,
     pub runtime_engine: String,
     pub runtime_version: Option<String>,
     pub adapter_name: Option<String>,
@@ -1326,6 +1501,11 @@ pub struct BenchRunConfig {
     pub api_key: Option<String>,
     pub cloak_version: String,
     pub cloak_channel: String,
+    pub hardware_override: Option<BenchHardware>,
+    pub thermal_state: Option<String>,
+    pub attribution: BenchAttribution,
+    pub key_path: Option<PathBuf>,
+    pub save_bench_dir: Option<PathBuf>,
 }
 
 impl Default for BenchRunConfig {
@@ -1334,7 +1514,9 @@ impl Default for BenchRunConfig {
             suite: BenchSuiteKind::SpeedMem,
             endpoint: "http://127.0.0.1:8742".into(),
             model_id: String::new(),
+            display_name: None,
             quantization: None,
+            weights_sha256: None,
             runtime_engine: "Local server".into(),
             runtime_version: None,
             adapter_name: None,
@@ -1343,6 +1525,11 @@ impl Default for BenchRunConfig {
             api_key: None,
             cloak_version: env!("CARGO_PKG_VERSION").to_string(),
             cloak_channel: format!("cli-{}", current_os_channel()),
+            hardware_override: None,
+            thermal_state: None,
+            attribution: BenchAttribution::default(),
+            key_path: None,
+            save_bench_dir: None,
         }
     }
 }
@@ -1415,15 +1602,210 @@ pub fn current_resident_memory_gb() -> f64 {
     0.05
 }
 
-struct StreamTurn {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchProgress {
+    pub stage: String,
+    pub completed_units: u32,
+    pub total_units: u32,
+    pub live_tok_per_sec: Option<f64>,
+    pub live_ttft_ms: Option<u64>,
+    pub cases_passed: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchTurnSummary {
+    pub assistant_text: String,
+    pub tool_calls: Vec<ToolCallInvocation>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub chunk_tokens: u64,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub peak_ram_gb: f64,
+}
+
+#[derive(Default)]
+struct TurnAccumulator {
     assistant_text: String,
-    tool_calls: Vec<ToolCallInvocation>,
+    tc_names: BTreeMap<usize, String>,
+    tc_args: BTreeMap<usize, String>,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     chunk_tokens: u64,
     ttft_ms: Option<u64>,
+}
+
+impl TurnAccumulator {
+    fn apply_usage(&mut self, v: &Value) {
+        if let Some(p) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
+            self.prompt_tokens = Some(p);
+        }
+        if let Some(c) = v.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
+            self.completion_tokens = Some(c);
+        }
+    }
+
+    fn apply_message(&mut self, msg: &Value) {
+        if let Some(content) = msg.get("content").and_then(Value::as_str) {
+            self.assistant_text.push_str(content);
+        }
+        if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(name) = item.pointer("/function/name").and_then(Value::as_str) {
+                    self.tc_names.insert(i, name.to_string());
+                }
+                if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str) {
+                    self.tc_args.insert(i, args.to_string());
+                }
+            }
+        }
+    }
+
+    fn apply_non_streaming_json(&mut self, raw: &[u8], elapsed_ms: u64) -> Result<(), BenchError> {
+        if raw.len() > MAX_NON_STREAMING_RESPONSE_BYTES {
+            return Err(BenchError::Endpoint("loopback endpoint JSON response exceeded 4 MiB limit".into()));
+        }
+        let v: Value = serde_json::from_slice(raw)
+            .map_err(|e| BenchError::Endpoint(format!("invalid JSON response: {e}")))?;
+        self.apply_usage(&v);
+        if let Some(msg) = v.pointer("/choices/0/message") {
+            self.apply_message(msg);
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(elapsed_ms.max(1));
+            }
+            if self.chunk_tokens == 0 {
+                self.chunk_tokens = self.assistant_text.split_whitespace().count().max(1) as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_sse_line(&mut self, line: &str, started: Instant) -> bool {
+        let Some(rest) = line.strip_prefix("data:") else { return false };
+        let payload_str = rest.trim();
+        if payload_str.is_empty() || payload_str == "[DONE]" {
+            return false;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(payload_str) else { return false };
+        self.apply_usage(&v);
+
+        let mut emitted = false;
+        if let Some(delta) = v.pointer("/choices/0/delta") {
+            if let Some(c) = delta.get("content").and_then(Value::as_str)
+                && !c.is_empty()
+            {
+                self.assistant_text.push_str(c);
+                emitted = true;
+            }
+            if delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.is_empty())
+            {
+                emitted = true;
+            }
+            if let Some(arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                for item in arr {
+                    let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(name) = item.pointer("/function/name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        self.tc_names.entry(idx).or_default().push_str(name);
+                        emitted = true;
+                    }
+                    if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str)
+                        && !args.is_empty()
+                    {
+                        self.tc_args.entry(idx).or_default().push_str(args);
+                        emitted = true;
+                    }
+                }
+            }
+        } else if let Some(msg) = v.pointer("/choices/0/message") {
+            self.apply_message(msg);
+            emitted = true;
+        }
+        if emitted {
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(started.elapsed().as_millis().max(1) as u64);
+            }
+            self.chunk_tokens += 1;
+        }
+        emitted
+    }
+
+    fn into_summary(mut self, duration_ms: u64, peak_ram_gb: f64) -> BenchTurnSummary {
+        let tool_calls = self
+            .tc_names
+            .into_iter()
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(i, name)| ToolCallInvocation {
+                name,
+                arguments_json: self.tc_args.remove(&i).unwrap_or_else(|| "{}".into()),
+            })
+            .collect();
+        BenchTurnSummary {
+            assistant_text: self.assistant_text,
+            tool_calls,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            chunk_tokens: self.chunk_tokens,
+            ttft_ms: self.ttft_ms,
+            duration_ms: duration_ms.max(1),
+            peak_ram_gb: round2(peak_ram_gb.max(current_resident_memory_gb()).clamp(0.05, 2048.0)),
+        }
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), BenchError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(BenchError::Cancelled);
+    }
+    Ok(())
+}
+
+pub fn parse_stream_turn(
+    lines: &[String],
+    raw_body: Option<&[u8]>,
     duration_ms: u64,
     peak_ram_gb: f64,
+) -> Result<BenchTurnSummary, BenchError> {
+    let started = Instant::now();
+    let mut acc = TurnAccumulator::default();
+    for line in lines {
+        acc.ingest_sse_line(line.trim(), started);
+    }
+    if acc.chunk_tokens == 0
+        && let Some(raw) = raw_body
+    {
+        acc.apply_non_streaming_json(raw, duration_ms.max(1))?;
+    }
+    Ok(acc.into_summary(duration_ms, peak_ram_gb))
+}
+
+async fn read_bounded_response(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+    cancel: Option<&AtomicBool>,
+    is_submission: bool,
+    label: &str,
+) -> Result<Vec<u8>, BenchError> {
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let msg = format!("{label} read error: {e}");
+        if is_submission { BenchError::Submission(msg) } else { BenchError::Endpoint(msg) }
+    })? {
+        check_cancelled(cancel)?;
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            let msg = format!("{label} exceeded 4 MiB limit");
+            return Err(if is_submission { BenchError::Submission(msg) } else { BenchError::Endpoint(msg) });
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
 }
 
 async fn execute_loopback_turn(
@@ -1431,11 +1813,11 @@ async fn execute_loopback_turn(
     url: &str,
     api_key: Option<&str>,
     body: &Value,
-) -> Result<StreamTurn, BenchError> {
-    let mut req = client
-        .post(url)
-        .header("Accept", "text/event-stream, application/json")
-        .json(body);
+    cancel: Option<&AtomicBool>,
+    on_chunk: Option<&(dyn Fn(u64, Option<u64>, u64) + Send + Sync)>,
+) -> Result<BenchTurnSummary, BenchError> {
+    check_cancelled(cancel)?;
+    let mut req = client.post(url).header("Accept", "text/event-stream, application/json").json(body);
     if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
@@ -1445,14 +1827,20 @@ async fn execute_loopback_turn(
         .send()
         .await
         .map_err(|e| BenchError::Endpoint(format!("failed contacting loopback endpoint: {e}")))?;
+    check_cancelled(cancel)?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        let snippet: String = text.trim().chars().take(240).collect();
+        let mut err_buf = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let rem = 4096usize.saturating_sub(err_buf.len());
+            if rem == 0 { break; }
+            err_buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        }
+        let detail = extract_server_error_message(&err_buf).unwrap_or_default();
         return Err(BenchError::Endpoint(format!(
             "HTTP {}{}",
             status.as_u16(),
-            if snippet.is_empty() { String::new() } else { format!(": {snippet}") }
+            if detail.is_empty() { String::new() } else { format!(": {detail}") }
         )));
     }
 
@@ -1462,57 +1850,12 @@ async fn execute_loopback_turn(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-
-    let mut assistant_text = String::new();
-    let mut tc_names: BTreeMap<usize, String> = BTreeMap::new();
-    let mut tc_args: BTreeMap<usize, String> = BTreeMap::new();
-    let mut prompt_tokens: Option<u64> = None;
-    let mut completion_tokens: Option<u64> = None;
-    let mut chunk_tokens: u64 = 0;
-    let mut ttft_ms: Option<u64> = None;
+    let mut acc = TurnAccumulator::default();
     let mut peak_ram_gb = current_resident_memory_gb();
 
     if content_type.contains("application/json") {
-        const MAX_NON_STREAMING_BYTES: usize = 4 * 1024 * 1024;
-        let mut raw = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| BenchError::Endpoint(format!("JSON response read error: {e}")))?
-        {
-            if raw.len().saturating_add(chunk.len()) > MAX_NON_STREAMING_BYTES {
-                return Err(BenchError::Endpoint(
-                    "loopback endpoint JSON response exceeded 4 MiB limit".into(),
-                ));
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let v: Value = serde_json::from_slice(&raw)
-            .map_err(|e| BenchError::Endpoint(format!("invalid JSON response: {e}")))?;
-        let elapsed = started.elapsed().as_millis().max(1) as u64;
-        if let Some(p) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
-            prompt_tokens = Some(p);
-        }
-        if let Some(c) = v.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
-            completion_tokens = Some(c);
-        }
-        if let Some(msg) = v.pointer("/choices/0/message") {
-            if let Some(content) = msg.get("content").and_then(Value::as_str) {
-                assistant_text.push_str(content);
-            }
-            if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
-                for (i, item) in arr.iter().enumerate() {
-                    if let Some(name) = item.pointer("/function/name").and_then(Value::as_str) {
-                        tc_names.insert(i, name.to_string());
-                    }
-                    if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str) {
-                        tc_args.insert(i, args.to_string());
-                    }
-                }
-            }
-            ttft_ms = Some(elapsed);
-            chunk_tokens = assistant_text.split_whitespace().count().max(1) as u64;
-        }
+        let raw = read_bounded_response(&mut resp, MAX_NON_STREAMING_RESPONSE_BYTES, cancel, false, "loopback endpoint JSON response").await?;
+        acc.apply_non_streaming_json(&raw, started.elapsed().as_millis().max(1) as u64)?;
     } else {
         let mut buf = String::new();
         while let Some(chunk) = resp
@@ -1520,267 +1863,89 @@ async fn execute_loopback_turn(
             .await
             .map_err(|e| BenchError::Endpoint(format!("stream read error: {e}")))?
         {
+            check_cancelled(cancel)?;
+            if buf.len().saturating_add(chunk.len()) > MAX_NON_STREAMING_RESPONSE_BYTES {
+                return Err(BenchError::Endpoint(
+                    "loopback endpoint stream line exceeded 4 MiB limit".into(),
+                ));
+            }
             buf.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(nl) = buf.find('\n') {
                 let line = buf[..nl].trim().to_string();
                 buf.drain(..=nl);
-                ingest_sse_line(
-                    &line,
-                    started,
-                    &mut assistant_text,
-                    &mut tc_names,
-                    &mut tc_args,
-                    &mut prompt_tokens,
-                    &mut completion_tokens,
-                    &mut chunk_tokens,
-                    &mut ttft_ms,
-                );
-                if chunk_tokens % 16 == 0 {
+                if acc.ingest_sse_line(&line, started)
+                    && let Some(cb) = on_chunk
+                {
+                    cb(acc.chunk_tokens, acc.ttft_ms, started.elapsed().as_millis().max(1) as u64);
+                }
+                if acc.chunk_tokens % 16 == 0 {
                     peak_ram_gb = peak_ram_gb.max(current_resident_memory_gb());
                 }
             }
         }
-        if !buf.trim().is_empty() {
-            ingest_sse_line(
-                buf.trim(),
-                started,
-                &mut assistant_text,
-                &mut tc_names,
-                &mut tc_args,
-                &mut prompt_tokens,
-                &mut completion_tokens,
-                &mut chunk_tokens,
-                &mut ttft_ms,
-            );
+        if !buf.trim().is_empty()
+            && acc.ingest_sse_line(buf.trim(), started)
+            && let Some(cb) = on_chunk
+        {
+            cb(acc.chunk_tokens, acc.ttft_ms, started.elapsed().as_millis().max(1) as u64);
         }
     }
 
-    let duration_ms = started.elapsed().as_millis().max(1) as u64;
-    let tool_calls = tc_names
-        .into_iter()
-        .filter(|(_, n)| !n.is_empty())
-        .map(|(i, name)| ToolCallInvocation {
-            name,
-            arguments_json: tc_args.remove(&i).unwrap_or_else(|| "{}".into()),
-        })
-        .collect();
-
-    Ok(StreamTurn {
-        assistant_text,
-        tool_calls,
-        prompt_tokens,
-        completion_tokens,
-        chunk_tokens,
-        ttft_ms,
-        duration_ms,
-        peak_ram_gb: peak_ram_gb.max(current_resident_memory_gb()),
-    })
+    Ok(acc.into_summary(started.elapsed().as_millis().max(1) as u64, peak_ram_gb))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ingest_sse_line(
-    line: &str,
-    started: Instant,
-    assistant_text: &mut String,
-    tc_names: &mut BTreeMap<usize, String>,
-    tc_args: &mut BTreeMap<usize, String>,
-    prompt_tokens: &mut Option<u64>,
-    completion_tokens: &mut Option<u64>,
-    chunk_tokens: &mut u64,
-    ttft_ms: &mut Option<u64>,
-) {
-    let Some(rest) = line.strip_prefix("data:") else { return };
-    let payload_str = rest.trim();
-    if payload_str.is_empty() || payload_str == "[DONE]" {
-        return;
-    }
-    let Ok(v) = serde_json::from_str::<Value>(payload_str) else { return };
-
-    if let Some(p) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
-        *prompt_tokens = Some(p);
-    }
-    if let Some(c) = v.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
-        *completion_tokens = Some(c);
-    }
-
-    let mut emitted = false;
-    if let Some(delta) = v.pointer("/choices/0/delta") {
-        if let Some(c) = delta.get("content").and_then(Value::as_str)
-            && !c.is_empty()
-        {
-            assistant_text.push_str(c);
-            emitted = true;
-        }
-        if let Some(r) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-            && !r.is_empty()
-        {
-            emitted = true;
-        }
-        if let Some(arr) = delta.get("tool_calls").and_then(Value::as_array) {
-            for item in arr {
-                let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some(name) = item.pointer("/function/name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    tc_names.entry(idx).or_default().push_str(name);
-                    emitted = true;
-                }
-                if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str)
-                    && !args.is_empty()
-                {
-                    tc_args.entry(idx).or_default().push_str(args);
-                    emitted = true;
-                }
-            }
-        }
-    }
-    if emitted {
-        if ttft_ms.is_none() {
-            *ttft_ms = Some(started.elapsed().as_millis().max(1) as u64);
-        }
-        *chunk_tokens += 1;
-    }
+fn normalized_thermal_state(cfg: &BenchRunConfig) -> String {
+    cfg.thermal_state
+        .as_deref()
+        .filter(|s| matches!(*s, "nominal" | "fair" | "serious" | "critical" | "unknown"))
+        .unwrap_or("unknown")
+        .to_string()
 }
 
-pub async fn run_benchmark(
-    data_dir: &Path,
-    cfg: &BenchRunConfig,
-) -> Result<StoredBenchReceipt, BenchError> {
-    let completions_url = chat_completions_url(&cfg.endpoint)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| BenchError::Endpoint(e.to_string()))?;
-
-    let resolved_model_id = if cfg.model_id.trim().is_empty() {
-        discover_first_model_id(&client, &cfg.endpoint, cfg.api_key.as_deref()).await?
+fn build_speed_mem_metrics(turn: &BenchTurnSummary, thermal_state: String, thinking_enabled: bool) -> BenchMetrics {
+    let total_ms = turn.duration_ms.max(10);
+    let prompt_tokens = turn.prompt_tokens.unwrap_or(512);
+    let completion_tokens = turn.completion_tokens.unwrap_or(turn.chunk_tokens.max(1)).max(1);
+    let ttft_ms = turn.ttft_ms.unwrap_or((total_ms / 4).max(1));
+    let decode_ms = if completion_tokens > 1 && total_ms > ttft_ms { total_ms - ttft_ms } else { total_ms };
+    let decode_tok_s = round2(((completion_tokens as f64) / ((decode_ms as f64) / 1000.0)).clamp(0.01, 5000.0));
+    let prefill_tok_s = if ttft_ms > 0 {
+        Some(round2(((prompt_tokens as f64) / ((ttft_ms as f64) / 1000.0)).clamp(0.01, 1_000_000.0)))
     } else {
-        cfg.model_id.trim().to_string()
+        None
     };
+    BenchMetrics {
+        headline_value: format!("{decode_tok_s:.1} tok/s"),
+        headline_numeric: decode_tok_s,
+        headline_unit: "tok/s".into(),
+        decode_tok_s: Some(decode_tok_s),
+        prefill_tok_s,
+        ttft_ms: Some(ttft_ms),
+        peak_ram_gb: round2(turn.peak_ram_gb.clamp(0.05, 2048.0)),
+        context_tokens: prompt_tokens.min(u32::MAX as u64) as u32,
+        duration_ms: total_ms,
+        cases_ok: None,
+        cases_total: None,
+        tokens_used: prompt_tokens + completion_tokens,
+        thermal_state,
+        thinking_enabled,
+    }
+}
 
-    let metrics = match cfg.suite {
-        BenchSuiteKind::SpeedMem => {
-            let body = json!({
-                "model": resolved_model_id,
-                "messages": [{"role": "user", "content": SPEED_MEM_PROMPT}],
-                "temperature": 0.0,
-                "max_tokens": 256,
-                "stream": true,
-                "stream_options": { "include_usage": true }
-            });
-            let turn = execute_loopback_turn(&client, &completions_url, cfg.api_key.as_deref(), &body).await?;
-            let total_ms = turn.duration_ms.max(10);
-            let prompt_tokens = turn.prompt_tokens.unwrap_or(512);
-            let completion_tokens = turn.completion_tokens.unwrap_or(turn.chunk_tokens.max(1)).max(1);
-            let ttft_ms = turn.ttft_ms.unwrap_or((total_ms / 4).max(1));
-            let decode_ms = if completion_tokens > 1 && total_ms > ttft_ms {
-                total_ms - ttft_ms
-            } else {
-                total_ms
-            };
-            let decode_tok_s = round2(((completion_tokens as f64) / ((decode_ms as f64) / 1000.0)).clamp(0.01, 5000.0));
-            let prefill_tok_s = if ttft_ms > 0 {
-                Some(round2(((prompt_tokens as f64) / ((ttft_ms as f64) / 1000.0)).clamp(0.01, 1_000_000.0)))
-            } else {
-                None
-            };
-            BenchMetrics {
-                headline_value: format!("{decode_tok_s:.1} tok/s"),
-                headline_numeric: decode_tok_s,
-                headline_unit: "tok/s".into(),
-                decode_tok_s: Some(decode_tok_s),
-                prefill_tok_s,
-                ttft_ms: Some(ttft_ms),
-                peak_ram_gb: round2(turn.peak_ram_gb.clamp(0.05, 2048.0)),
-                context_tokens: prompt_tokens.min(u32::MAX as u64) as u32,
-                duration_ms: total_ms,
-                cases_ok: None,
-                cases_total: None,
-                tokens_used: prompt_tokens + completion_tokens,
-                thermal_state: "unknown".into(),
-                thinking_enabled: cfg.thinking_enabled,
-            }
-        }
-        BenchSuiteKind::ToolCall => {
-            let mut passed: u32 = 0;
-            let mut total_ms: u64 = 0;
-            let mut total_prompt: u64 = 0;
-            let mut total_completion: u64 = 0;
-            let mut first_ttft: Option<u64> = None;
-            let mut peak_ram = current_resident_memory_gb();
-
-            for case in &TOOL_CALL_CASES {
-                let schema_val: Value = serde_json::from_str(case.parameters_schema_json)?;
-                let body = json!({
-                    "model": resolved_model_id,
-                    "messages": [
-                        {"role": "system", "content": case.system_prompt},
-                        {"role": "user", "content": case.user_prompt}
-                    ],
-                    "tools": [{
-                        "type": "function",
-                        "function": {
-                            "name": case.tool_name,
-                            "description": case.tool_description,
-                            "parameters": schema_val
-                        }
-                    }],
-                    "tool_choice": "auto",
-                    "temperature": 0.0,
-                    "max_tokens": 256,
-                    "stream": true,
-                    "stream_options": { "include_usage": true }
-                });
-                let turn = execute_loopback_turn(&client, &completions_url, cfg.api_key.as_deref(), &body).await?;
-                total_ms += turn.duration_ms.max(1);
-                total_prompt += turn.prompt_tokens.unwrap_or(120);
-                total_completion += turn.completion_tokens.unwrap_or(turn.chunk_tokens.max(1)).max(1);
-                if first_ttft.is_none() {
-                    first_ttft = turn.ttft_ms;
-                }
-                peak_ram = peak_ram.max(turn.peak_ram_gb);
-                let resp = ToolCallResponse {
-                    tool_calls: turn.tool_calls,
-                    assistant_text: turn.assistant_text,
-                };
-                if score_tool_call_response(case, &resp) {
-                    passed += 1;
-                }
-            }
-            let total_ms = total_ms.max(10);
-            let decode_tok_s = round2(((total_completion as f64) / ((total_ms as f64) / 1000.0)).clamp(0.01, 5000.0));
-            BenchMetrics {
-                headline_value: format!("{passed}/{}", TOOL_CALL_CASES.len()),
-                headline_numeric: passed as f64,
-                headline_unit: "cases".into(),
-                decode_tok_s: Some(decode_tok_s),
-                prefill_tok_s: None,
-                ttft_ms: first_ttft,
-                peak_ram_gb: round2(peak_ram.clamp(0.05, 2048.0)),
-                context_tokens: 512,
-                duration_ms: total_ms,
-                cases_ok: Some(passed),
-                cases_total: Some(TOOL_CALL_CASES.len() as u32),
-                tokens_used: total_prompt + total_completion,
-                thermal_state: "unknown".into(),
-                thinking_enabled: cfg.thinking_enabled,
-            }
-        }
-    };
-
-    let hardware = BenchHardware::detect_current();
+fn assemble_and_sign_benchmark(
+    cfg: &BenchRunConfig,
+    resolved_model_id: &str,
+    metrics: BenchMetrics,
+) -> Result<BenchEnvelope, BenchError> {
+    let hardware = cfg.hardware_override.clone().unwrap_or_else(BenchHardware::detect_current);
     let machine_slug = machine_slug_for(&hardware.chip, hardware.ram_gib);
-    let model = BenchModel::infer(
-        &resolved_model_id,
+    let model = BenchModel::infer_with_display_name(
+        resolved_model_id,
+        cfg.display_name.as_deref(),
         cfg.quantization.as_deref(),
         cfg.adapter_name.as_deref(),
         cfg.draft_model.as_deref(),
-        None,
+        cfg.weights_sha256.as_deref(),
     );
     let mut setup_label = if model.quantization != "unknown" {
         format!("{} {}", cfg.runtime_engine, model.quantization)
@@ -1792,7 +1957,6 @@ pub async fn run_benchmark(
     } else if let Some(ref draft) = model.draft_model {
         setup_label.push_str(&format!(" · {draft}"));
     }
-
     let payload = BenchPayload {
         recorded_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         machine_slug,
@@ -1807,10 +1971,203 @@ pub async fn run_benchmark(
         },
         suite: cfg.suite.metadata(),
         metrics,
-        attribution: BenchAttribution::default(),
+        attribution: cfg.attribution.clone(),
+    };
+    let key_path = cfg.key_path.clone().unwrap_or_else(|| signing_key_path(&crate::storage::default_data_dir()));
+    let envelope = sign_payload_at_key_path(&key_path, &payload)?;
+    if let Some(ref bench_dir) = cfg.save_bench_dir {
+        BenchStore::at_bench_dir(bench_dir).save(&envelope)?;
+    }
+    Ok(envelope)
+}
+
+pub fn suite_request_bodies(suite: BenchSuiteKind, model_id: &str) -> Result<Vec<Value>, BenchError> {
+    match suite {
+        BenchSuiteKind::SpeedMem => Ok(vec![json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": SPEED_MEM_PROMPT}],
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })]),
+        BenchSuiteKind::ToolCall => TOOL_CALL_CASES
+            .iter()
+            .map(|c| {
+                let schema: Value = serde_json::from_str(c.parameters_schema_json)?;
+                Ok(json!({
+                    "model": model_id,
+                    "messages": [{"role": "system", "content": c.system_prompt}, {"role": "user", "content": c.user_prompt}],
+                    "tools": [{ "type": "function", "function": { "name": c.tool_name, "description": c.tool_description, "parameters": schema } }],
+                    "tool_choice": "auto",
+                    "temperature": 0.0,
+                    "max_tokens": 256,
+                    "stream": true,
+                    "stream_options": { "include_usage": true }
+                }))
+            })
+            .collect(),
+    }
+}
+
+struct ToolCallAccumulator {
+    passed: u32,
+    total_ms: u64,
+    total_prompt: u64,
+    total_completion: u64,
+    first_ttft: Option<u64>,
+    peak_ram: f64,
+}
+
+impl ToolCallAccumulator {
+    fn new() -> Self {
+        Self {
+            passed: 0,
+            total_ms: 0,
+            total_prompt: 0,
+            total_completion: 0,
+            first_ttft: None,
+            peak_ram: current_resident_memory_gb(),
+        }
+    }
+
+    fn record(&mut self, case: &ToolCallBenchCase, turn: &BenchTurnSummary) {
+        self.total_ms += turn.duration_ms.max(1);
+        self.total_prompt += turn.prompt_tokens.unwrap_or(120);
+        self.total_completion += turn.completion_tokens.unwrap_or(turn.chunk_tokens.max(1)).max(1);
+        self.first_ttft = self.first_ttft.or(turn.ttft_ms);
+        self.peak_ram = self.peak_ram.max(turn.peak_ram_gb);
+        let resp = ToolCallResponse { tool_calls: turn.tool_calls.clone(), assistant_text: turn.assistant_text.clone() };
+        if score_tool_call_response(case, &resp) {
+            self.passed += 1;
+        }
+    }
+
+    fn live_tok_s(&self) -> f64 {
+        round2(((self.total_completion as f64) / ((self.total_ms.max(1) as f64) / 1000.0)).clamp(0.01, 5000.0))
+    }
+
+    fn into_metrics(self, thermal_state: String, thinking_enabled: bool) -> BenchMetrics {
+        let total_cases = TOOL_CALL_CASES.len() as u32;
+        let bounded_ms = self.total_ms.max(10);
+        let decode_tok_s = round2(((self.total_completion as f64) / ((bounded_ms as f64) / 1000.0)).clamp(0.01, 5000.0));
+        BenchMetrics {
+            headline_value: format!("{}/{total_cases}", self.passed),
+            headline_numeric: self.passed as f64,
+            headline_unit: "cases".into(),
+            decode_tok_s: Some(decode_tok_s),
+            prefill_tok_s: None,
+            ttft_ms: self.first_ttft,
+            peak_ram_gb: round2(self.peak_ram.clamp(0.05, 2048.0)),
+            context_tokens: 512,
+            duration_ms: bounded_ms,
+            cases_ok: Some(self.passed),
+            cases_total: Some(total_cases),
+            tokens_used: self.total_prompt + self.total_completion,
+            thermal_state,
+            thinking_enabled,
+        }
+    }
+}
+
+pub fn finalize_mock_run(cfg: &BenchRunConfig, turns: &[BenchTurnSummary]) -> Result<BenchEnvelope, BenchError> {
+    let _ = chat_completions_url(&cfg.endpoint)?;
+    let thermal = normalized_thermal_state(cfg);
+    let metrics = match cfg.suite {
+        BenchSuiteKind::SpeedMem => {
+            let turn = turns.first().ok_or_else(|| BenchError::Endpoint("missing speed-mem turn result".into()))?;
+            build_speed_mem_metrics(turn, thermal, cfg.thinking_enabled)
+        }
+        BenchSuiteKind::ToolCall => {
+            let mut acc = ToolCallAccumulator::new();
+            for (case, turn) in TOOL_CALL_CASES.iter().zip(turns.iter()) {
+                acc.record(case, turn);
+            }
+            acc.into_metrics(thermal, cfg.thinking_enabled)
+        }
+    };
+    assemble_and_sign_benchmark(cfg, cfg.model_id.trim(), metrics)
+}
+
+pub async fn run_benchmark_with_progress(
+    cfg: &BenchRunConfig,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&(dyn Fn(BenchProgress) + Send + Sync)>,
+) -> Result<BenchEnvelope, BenchError> {
+    let completions_url = chat_completions_url(&cfg.endpoint)?;
+    check_cancelled(cancel)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| BenchError::Endpoint(e.to_string()))?;
+
+    let resolved_model_id = if cfg.model_id.trim().is_empty() {
+        discover_first_model_id(&client, &cfg.endpoint, cfg.api_key.as_deref()).await?
+    } else {
+        cfg.model_id.trim().to_string()
+    };
+    let bodies = suite_request_bodies(cfg.suite, &resolved_model_id)?;
+    let thermal = normalized_thermal_state(cfg);
+
+    let metrics = match cfg.suite {
+        BenchSuiteKind::SpeedMem => {
+            if let Some(cb) = on_progress {
+                cb(BenchProgress { stage: "Sending pinned 512-token prompt…".into(), completed_units: 0, total_units: 256, live_tok_per_sec: None, live_ttft_ms: None, cases_passed: None });
+            }
+            let chunk_cb = move |chunks: u64, ttft: Option<u64>, elapsed: u64| {
+                if let Some(cb) = on_progress {
+                    let decode_sec = (elapsed.saturating_sub(ttft.unwrap_or(0)).max(1) as f64) / 1000.0;
+                    let live_tok = (chunks > 0).then(|| round2((chunks as f64) / decode_sec));
+                    cb(BenchProgress { stage: format!("Streaming tokens ({chunks}/256)…"), completed_units: chunks.min(256) as u32, total_units: 256, live_tok_per_sec: live_tok, live_ttft_ms: ttft, cases_passed: None });
+                }
+            };
+            let turn = execute_loopback_turn(
+                &client,
+                &completions_url,
+                cfg.api_key.as_deref(),
+                &bodies[0],
+                cancel,
+                on_progress.map(|_| &chunk_cb as &(dyn Fn(u64, Option<u64>, u64) + Send + Sync)),
+            )
+            .await?;
+            if let Some(cb) = on_progress {
+                cb(BenchProgress { stage: "Signing receipt…".into(), completed_units: 256, total_units: 256, live_tok_per_sec: None, live_ttft_ms: turn.ttft_ms, cases_passed: None });
+            }
+            build_speed_mem_metrics(&turn, thermal, cfg.thinking_enabled)
+        }
+        BenchSuiteKind::ToolCall => {
+            let total_cases = TOOL_CALL_CASES.len() as u32;
+            let mut acc = ToolCallAccumulator::new();
+            for (idx, (case, body)) in TOOL_CALL_CASES.iter().zip(bodies.iter()).enumerate() {
+                check_cancelled(cancel)?;
+                if let Some(cb) = on_progress {
+                    cb(BenchProgress { stage: format!("Case {}/{total_cases}: {}", idx + 1, case.title), completed_units: idx as u32, total_units: total_cases, live_tok_per_sec: None, live_ttft_ms: acc.first_ttft, cases_passed: Some(acc.passed) });
+                }
+                let turn = execute_loopback_turn(&client, &completions_url, cfg.api_key.as_deref(), body, cancel, None).await?;
+                acc.record(case, &turn);
+                if let Some(cb) = on_progress {
+                    cb(BenchProgress { stage: format!("Completed {}/{total_cases} ({} passed)", idx + 1, acc.passed), completed_units: (idx + 1) as u32, total_units: total_cases, live_tok_per_sec: Some(acc.live_tok_s()), live_ttft_ms: acc.first_ttft, cases_passed: Some(acc.passed) });
+                }
+            }
+            acc.into_metrics(thermal, cfg.thinking_enabled)
+        }
     };
 
-    let envelope = sign_payload(data_dir, &payload)?;
+    assemble_and_sign_benchmark(cfg, &resolved_model_id, metrics)
+}
+
+pub async fn run_benchmark(
+    data_dir: &Path,
+    cfg: &BenchRunConfig,
+) -> Result<StoredBenchReceipt, BenchError> {
+    let mut run_cfg = cfg.clone();
+    if run_cfg.key_path.is_none() {
+        run_cfg.key_path = Some(signing_key_path(data_dir));
+    }
+    run_cfg.save_bench_dir = None;
+    let envelope = run_benchmark_with_progress(&run_cfg, None, None).await?;
     BenchStore::new(data_dir).save(&envelope)
 }
 
@@ -1832,7 +2189,7 @@ async fn discover_first_model_id(
     if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| BenchError::Endpoint(format!("failed querying {models_url} for model ID: {e}")))?;
@@ -1842,9 +2199,8 @@ async fn discover_first_model_id(
             resp.status().as_u16()
         )));
     }
-    let v: Value = resp
-        .json()
-        .await
+    let raw = read_bounded_response(&mut resp, MAX_NON_STREAMING_RESPONSE_BYTES, None, false, "/v1/models response").await?;
+    let v: Value = serde_json::from_slice(&raw)
         .map_err(|e| BenchError::Endpoint(format!("invalid /v1/models JSON: {e}")))?;
     v.pointer("/data/0/id")
         .and_then(Value::as_str)
@@ -1877,10 +2233,27 @@ pub fn check_submission_allowed(profile: SecurityProfile) -> Result<(), BenchErr
     Ok(())
 }
 
-pub async fn submit_envelope(
+pub fn extract_server_error_message(body: &[u8]) -> Option<String> {
+    if let Ok(v) = serde_json::from_slice::<Value>(body)
+        && let Some(msg) = v
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| v.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .or_else(|| v.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()))
+    {
+        return Some(msg.to_string());
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(256)]);
+    let trimmed = text.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.chars().take(240).collect()) }
+}
+
+pub async fn submit_envelope_with_agent(
     envelope: &BenchEnvelope,
     profile: SecurityProfile,
     api_base_url: &str,
+    user_agent: &str,
 ) -> Result<BenchSubmissionReceipt, BenchError> {
     check_submission_allowed(profile)?;
     verify_envelope(envelope)?;
@@ -1888,14 +2261,14 @@ pub async fn submit_envelope(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
-        .user_agent(format!("Regents-Cloak-CLI/{}", env!("CARGO_PKG_VERSION")));
+        .user_agent(user_agent);
     if is_strict_loopback_bench_url(&url) {
         builder = builder.no_proxy();
     }
     let client = builder
         .build()
         .map_err(|e| BenchError::Submission(e.to_string()))?;
-    let resp = client
+    let mut resp = client
         .post(&url)
         .header("Accept", "application/json")
         .json(envelope)
@@ -1903,28 +2276,26 @@ pub async fn submit_envelope(
         .await
         .map_err(|e| BenchError::Submission(format!("network error: {e}")))?;
     let status = resp.status();
+    let raw = read_bounded_response(&mut resp, MAX_NON_STREAMING_RESPONSE_BYTES, None, true, "submission server response").await?;
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| v.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                    .or_else(|| v.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| body.trim().chars().take(240).collect());
+        let detail = extract_server_error_message(&raw).unwrap_or_default();
         return Err(BenchError::Submission(format!(
             "HTTP {}: {}",
             status.as_u16(),
             if detail.is_empty() { "rejected" } else { &detail }
         )));
     }
-    resp.json::<BenchSubmissionReceipt>()
-        .await
+    serde_json::from_slice::<BenchSubmissionReceipt>(&raw)
         .map_err(|e| BenchError::Submission(format!("invalid server response: {e}")))
+}
+
+pub async fn submit_envelope(
+    envelope: &BenchEnvelope,
+    profile: SecurityProfile,
+    api_base_url: &str,
+) -> Result<BenchSubmissionReceipt, BenchError> {
+    let ua = format!("Regents-Cloak-CLI/{}", env!("CARGO_PKG_VERSION"));
+    submit_envelope_with_agent(envelope, profile, api_base_url, &ua).await
 }
 
 // MARK: - Unit Tests
@@ -2264,6 +2635,15 @@ mod tests {
                 }),
             )
             .route(
+                "/nested-err/v1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        axum::Json(json!({"error": {"code": "invalid_model", "message": "Nested loopback rejection"}})),
+                    )
+                }),
+            )
+            .route(
                 "/nested-err/api/v1/cloak/benchmarks",
                 post(|| async {
                     (
@@ -2300,6 +2680,14 @@ mod tests {
         assert!(submit_envelope(&env, SecurityProfile::PrivateCloud, &format!("http://{addr}")).await.is_err());
         assert_eq!(followed_hits.load(Ordering::SeqCst), 0, "HTTP redirect MUST NOT be followed");
 
+        let nested_run_cfg = BenchRunConfig {
+            endpoint: format!("http://{addr}/nested-err"),
+            model_id: "test-model".into(),
+            ..Default::default()
+        };
+        let nested_run_err = run_benchmark(dir.path(), &nested_run_cfg).await.unwrap_err();
+        assert!(nested_run_err.to_string().contains("Nested loopback rejection"));
+
         let nested_err = submit_envelope(
             &env,
             SecurityProfile::PrivateCloud,
@@ -2321,6 +2709,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let decoy = dir.path().join("decoy.key");
             fs::write(&decoy, [7u8; 32]).unwrap();
@@ -2328,6 +2717,44 @@ mod tests {
             fs::create_dir_all(key_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&decoy, &key_path).unwrap();
             assert!(load_or_create_signing_key(dir.path()).is_err());
+
+            // Existing regular key with loose 0o644 permissions is tightened via fchmod(0600) on O_NOFOLLOW fd.
+            let loose_key = dir.path().join("loose.key");
+            fs::write(&loose_key, [9u8; 32]).unwrap();
+            fs::set_permissions(&loose_key, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_or_create_signing_key_at(&loose_key).is_ok());
+            assert_eq!(fs::metadata(&loose_key).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn strict_json_store_crud_and_parse_turn_cap() {
+        let valid = canonical_payload_json(&sample_payload()).unwrap();
+        assert!(validate_strict_json_object(&valid).is_ok());
+        let injected = format!("{},\"prompt\":\"secret\"}}", &valid[..valid.len() - 1]);
+        assert!(matches!(
+            validate_strict_json_object(&injected),
+            Err(BenchError::UnknownPayloadFields(ref f)) if f == &vec!["prompt".to_string()]
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BenchStore::at_bench_dir(dir.path());
+        let key_path = dir.path().join("bench-signing.key");
+        let env1 = sign_payload_at_key_path(&key_path, &sample_payload()).unwrap();
+        let saved1 = store.save(&env1).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        let mut p2 = sample_payload();
+        p2.attribution = BenchAttribution::normalized(false, Some("sean".into()), Some("@sean".into()), None);
+        let env2 = sign_payload_at_key_path(&key_path, &p2).unwrap();
+        let saved2 = store.replace_envelope(&saved1.envelope.payload_sha256, &env2).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(saved2.envelope.payload_sha256, env2.payload_sha256);
+
+        store.delete(&env2.payload_sha256).unwrap();
+        assert!(store.list().unwrap().is_empty());
+
+        let oversized = vec![b'a'; MAX_NON_STREAMING_RESPONSE_BYTES + 1];
+        assert!(matches!(parse_stream_turn(&[], Some(&oversized), 10, 1.0), Err(BenchError::Endpoint(_))));
     }
 }
