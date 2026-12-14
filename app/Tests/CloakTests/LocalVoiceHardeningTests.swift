@@ -70,15 +70,16 @@ struct LocalVoiceHardeningTests {
 
     // MARK: - 2. Offline / LocalOnly Speech & Supertonic Asset Download Gating
 
-    @Test("VoiceSessionPolicy blocks Apple speech asset downloads under LocalOnly or Offline Session while allowing online profiles")
+    @Test("VoiceSessionPolicy blocks Apple speech asset downloads under LocalOnly, AnonCloud (Tor-only), and Offline Session")
     func speechAssetOfflinePolicyGating() {
         #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "localOnly", offlineSessionEnforced: false))
         #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "localOnly", offlineSessionEnforced: true))
-        #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "privateCloud", offlineSessionEnforced: true))
+        #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "anonCloud", offlineSessionEnforced: false))
         #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "anonCloud", offlineSessionEnforced: true))
+        #expect(!VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "privateCloud", offlineSessionEnforced: true))
         #expect(VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "privateCloud", offlineSessionEnforced: false))
-        #expect(VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: "anonCloud", offlineSessionEnforced: false))
         #expect(VoiceSessionPolicy.offlineAssetBlockedMessage.contains("Local only"))
+        #expect(VoiceSessionPolicy.offlineAssetBlockedMessage.contains("Anon only"))
         #expect(VoiceSessionPolicy.offlineAssetBlockedMessage.contains("Offline Session"))
     }
 
@@ -138,15 +139,17 @@ struct LocalVoiceHardeningTests {
         let weightURL = modelDir.appending(path: fx.file.path)
         try FileManager.default.createDirectory(at: weightURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        // 4a. Uninstalled voice download MUST be rejected by Rust policy under LocalOnly / Offline Session (zero network).
-        let offlineDL = ModelDownload(model: fx.model, manifest: fx.manifest, layout: fx.layout)
-        offlineDL.policyProvider = { ("localOnly", false) }
-        offlineDL.start()
-        await offlineDL.waitForWork()
-        if case .stopped(.failed(.other(let detail))) = offlineDL.state {
-            #expect(!detail.isEmpty)
-        } else {
-            Issue.record("Expected LocalOnly voice download to fail closed via policy_blocked, got \(offlineDL.state)")
+        // 4a. Uninstalled voice download MUST fail closed via Rust policy_blocked (zero network) under both Strict Offline Session and AnonCloud (Tor-only).
+        for (label, policy) in [("Strict Offline Session", ("localOnly", true)), ("AnonCloud Tor-only", ("anonCloud", false))] {
+            let blockedDL = ModelDownload(model: fx.model, manifest: fx.manifest, layout: fx.layout)
+            blockedDL.policyProvider = { policy }
+            blockedDL.start()
+            await blockedDL.waitForWork()
+            if case .stopped(.failed(.other(let detail))) = blockedDL.state {
+                #expect(!detail.isEmpty, "Expected non-empty policy_blocked reason for \(label)")
+            } else {
+                Issue.record("Expected \(label) voice download to fail closed via policy_blocked, got \(blockedDL.state)")
+            }
         }
 
         // 4b. Partial download artifacts are detected via hasPartials and removed by cancel().
@@ -253,13 +256,21 @@ struct LocalVoiceHardeningTests {
 
     @Test("Duration/timestamp formatting, VoiceNote search, VoiceText, and VoiceNoteSummarizer survive worst-case inputs without crashing")
     func breakUIWorstCaseVoiceInputs() {
-        // Non-finite and extreme durations must never trap on Double -> Int conversion.
-        for badDuration in [Double.nan, .infinity, -.infinity, -42.5, 0.0] {
+        // Non-finite, negative-overflow, and negative durations must never trap on Double -> Int conversion.
+        for badDuration in [Double.nan, .infinity, -.infinity, -Double.greatestFiniteMagnitude, -1e20, -42.5, 0.0] {
             let note = VoiceNote(title: "Edge", durationSeconds: badDuration, source: .importedAudio, transcript: "ok")
             #expect(note.formattedDuration == "0:00")
             #expect(LocalAttachment.formatDuration(badDuration) == "0s")
             #expect(LocalAttachment.formatTimestamp(badDuration, includeHours: false) == "00:00")
             #expect(LocalAttachment.formatTimestamp(badDuration, includeHours: true) == "00:00:00")
+        }
+        // Huge finite positive durations must clamp safely before Int conversion without trapping.
+        for hugeDuration in [Double.greatestFiniteMagnitude, 1e20] {
+            let note = VoiceNote(title: "Huge", durationSeconds: hugeDuration, source: .importedAudio, transcript: "ok")
+            #expect(note.formattedDuration == "99999:59:59")
+            #expect(LocalAttachment.formatDuration(hugeDuration) == "99999h 59m")
+            #expect(LocalAttachment.formatTimestamp(hugeDuration, includeHours: false) == "99999:59:59")
+            #expect(LocalAttachment.formatTimestamp(hugeDuration, includeHours: true) == "99999:59:59")
         }
         #expect(VoiceNote(title: "Long", durationSeconds: 3665, source: .importedAudio, transcript: "ok").formattedDuration == "1:01:05")
         #expect(LocalAttachment.formatDuration(3665) == "1h 1m")

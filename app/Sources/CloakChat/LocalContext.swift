@@ -476,12 +476,12 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     }
 
     public static func formatDuration(_ seconds: Double) -> String {
-        let t = seconds.isFinite ? max(0, Int(seconds.rounded())) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
+        let t = (seconds.isFinite && seconds > 0) ? Int(min(seconds, 359_999_999).rounded()) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         return h > 0 ? "\(h)h \(m)m" : (m > 0 ? "\(m)m \(s)s" : "\(s)s")
     }
 
     public static func formatTimestamp(_ seconds: Double, includeHours: Bool) -> String {
-        let t = seconds.isFinite ? max(0, Int(seconds.rounded(.down))) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
+        let t = (seconds.isFinite && seconds > 0) ? Int(min(seconds, 359_999_999).rounded(.down)) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         return (includeHours || h > 0) ? String(format: "%02d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }
