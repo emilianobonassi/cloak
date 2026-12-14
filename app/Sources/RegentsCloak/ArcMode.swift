@@ -66,6 +66,7 @@ final class ArcMode: EVMWalletMode {
     private var activeExchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
 
     func dismissStop() { stop = nil }
+    func rejectPreflight(_ detail: String) { stop = RemoteStop(code: .failed, detail: detail) }
     func clearSensitiveState() { refreshGeneration &+= 1; reading = false; status = nil; stop = nil; lastNotice = nil }
 
     private func loadJournals(filterClaimed: Bool) {

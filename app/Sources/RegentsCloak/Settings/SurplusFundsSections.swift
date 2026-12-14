@@ -55,10 +55,7 @@ struct SurplusFundsSections: View {
                 }
                 if let c = surplus.providerCatalog {
                     let pill = StatusPill(c.zdrRoutingAvailable ? "ZDR Live" : "ZDR Off Upstream", c.zdrRoutingAvailable ? .ready : .attention).fixedSize()
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 6) { textBlock.frame(minWidth: 140, idealWidth: 200, maxWidth: .infinity, alignment: .leading); pill }
-                        VStack(alignment: .leading, spacing: 4) { textBlock; pill }
-                    }
+                    AdaptiveSplitRow(alignment: .top, spacing: 6, verticalSpacing: 4, minSpacer: nil, leadingMinWidth: 140) { textBlock } trailing: { pill }
                 } else { textBlock }
             }
             if settings.surplusRequireZDR, let c = surplus.providerCatalog, !c.zdrRoutingAvailable {
@@ -81,10 +78,7 @@ struct SurplusFundsSections: View {
                     : (settings.surplusPays == .key ? (surplus.hasKey != true ? "Add your Surplus API key first." : nil)
                         : (surplus.isBaseNetworkBlocked ? "Base is disabled in Spend Guardrails." : (surplus.presence.address == nil ? "Create a Surplus Base USDC wallet first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : nil)))))
             let probeBtn = Button(surplus.probing ? "Testing…" : "Run Check") { Task { await surplus.runRouteProbe() } }.controlSize(.small).fixedSize().disabled(probeBlocked != nil || surplus.probing).tip(probeBlocked ?? "Send a tiny zero-PII probe prompt (capped at $0.05).")
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { probeInfo.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); probeBtn }
-                VStack(alignment: .leading, spacing: 6) { probeInfo; HStack { Spacer(minLength: 0); probeBtn } }
-            }
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 8, leadingMinWidth: 160, trailingWrap: .trailing) { probeInfo } trailing: { probeBtn }
             if let stop = surplus.probeStop { Label(stop.message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             if let r = surplus.probeResult {
                 VStack(alignment: .leading, spacing: 4) {
@@ -158,10 +152,9 @@ struct SurplusFundsSections: View {
             else { StatusPill("Gasless exact", .ready).fixedSize() }
         }
         VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { Text("Exact-Usage Billing (Permit2)").font(.callout.weight(.medium)).fixedSize(horizontal: true, vertical: false); Spacer(minLength: 6); statusBadge }
-                VStack(alignment: .leading, spacing: 4) { Text("Exact-Usage Billing (Permit2)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true); statusBadge }
-            }
+            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4, minSpacer: 6) {
+                Text("Exact-Usage Billing (Permit2)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            } trailing: { statusBadge }
             if hasAllowance { Toggle("Prefer exact-usage settlement (`upto`)", isOn: $settings.surplusPreferExactUsage).font(.caption) }
             else { Text("Optional one-time bounded Base USDC approval to Permit2 (`0x0000…8BA3`) so turns settle actual token cost instead of the quoted max. Requires ~$0.01 Base ETH for approval gas.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             TMFlowLayout(spacing: 8) {

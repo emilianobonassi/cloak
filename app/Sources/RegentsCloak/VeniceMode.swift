@@ -285,6 +285,9 @@ final class VeniceMode: EVMWalletMode {
         if policy.enabled && !policy.allowedNetworks.contains(.base) {
             topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."); return
         }
+        if let liveFunds = funds, amount > liveFunds {
+            topUpStop = VeniceStop(.paymentRefused, sent: false, "Not enough Base USDC in your Venice wallet (\(liveFunds.usdcText) available for \(amount.usdcText) top-up)."); return
+        }
         adding = true; topUpStop = nil; topUpSettledNotice = nil; added = nil; defer { adding = false }
         let beforeUsdc = funds, beforeCredit = credit?.usd, walletSigner = signer(address)
         let venice = Venice(auth: .wallet(walletSigner), transport: transport(walletIdentity))
@@ -295,7 +298,7 @@ final class VeniceMode: EVMWalletMode {
             topUpStop = VeniceStop(error.kind, sent: false, "the terms stopped: \(error.text)")
             logger.error("Venice top-up terms stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .public)"); return
         }
-        if amount < liveTerms.least { topUpStop = VeniceStop(.belowLeast, sent: false, "below Venice's minimum top-up (\(liveTerms.least.text))"); return }
+        if amount < liveTerms.least { topUpStop = VeniceStop(.belowLeast, sent: false, "below Venice's minimum top-up (\(liveTerms.least.usdcText))"); return }
         if policy.enabled && !policy.allowedRecipients.isEmpty
             && !policy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(liveTerms.payTo) == .orderedSame })
         {

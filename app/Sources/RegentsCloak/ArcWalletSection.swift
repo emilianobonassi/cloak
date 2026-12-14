@@ -9,6 +9,7 @@ struct ArcFundsSections: View {
     @State private var recoveryBurnTxHash = ""; @State private var showRecoveryInput = false
     @State private var confirmingAction: PendingAction?; @State private var mintGasWallet: ArcMode.MintGasWallet = .veniceBase
     @State private var clearingBurnTxHash: String?; @State private var refreshedAt: Date?; @State private var showExistingWallet = false; @State private var burnsLimit = 50
+    @State private var gatewayLimit = 3
 
     private enum BridgeRail: String, CaseIterable, Identifiable {
         case gateway, cctpV2
@@ -50,8 +51,8 @@ struct ArcFundsSections: View {
         if !arc.isAllowedByProfile {
             Section {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: settings.securityProfile.symbol).foregroundStyle(.orange).accessibilityHidden(true)
-                    Text("\(settings.securityProfile.title) turns off Arc and Circle Bridge, because Arc is a public ledger. Choose \(SecurityProfile.privateCloud.title) in Settings → General to use them.")
+                    Image(systemName: settings.effectiveSecurityProfile.symbol).foregroundStyle(.orange).accessibilityHidden(true)
+                    Text("\(settings.effectiveSecurityProfile.title) turns off Arc and Circle Bridge, because Arc is a public ledger. Choose \(SecurityProfile.privateCloud.title) in Settings → General to use them.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -144,10 +145,9 @@ struct ArcFundsSections: View {
                     Button { Task { await arc.refresh(); if arc.stop == nil { refreshedAt = .now } } } label: { Label(arc.reading ? "Refreshing…" : "Refresh Arc", systemImage: "arrow.clockwise") }
                         .controlSize(.small).fixedSize().disabled(arc.working || arc.reading)
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { ExportPrivateKeyButton(title: "Arc Wallet", address: address, loadKey: { try ArcWalletKeychain.key() }); Spacer(minLength: 8); refreshTrailing }
-                    VStack(alignment: .leading, spacing: 8) { ExportPrivateKeyButton(title: "Arc Wallet", address: address, loadKey: { try ArcWalletKeychain.key() }); HStack { Spacer(minLength: 0); refreshTrailing } }
-                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+                    ExportPrivateKeyButton(title: "Arc Wallet", address: address, loadKey: { try ArcWalletKeychain.key() })
+                } trailing: { refreshTrailing }
             } header: {
                 HStack(spacing: 2) { Text("Arc Wallet"); InfoButton("Arc Wallet", note: "Arc's native USDC uses 18 decimals. The ERC-20 USDC at 0x3600…0000 uses 6.") }
             } footer: { Text("Arc gas is paid in USDC. Keys stay in this Mac's Keychain and never sync to iCloud.").foregroundStyle(.secondary) }
@@ -196,7 +196,18 @@ struct ArcFundsSections: View {
                 let dest = bridgeRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard ArcClient.isValidEVMAddress(dest) else { return }
                 if bridgeProtocol == .gateway {
-                    Task { let q = await arc.estimateGatewayBridge(recipient: dest, amount: p); if arc.stop == nil { confirmingAction = .bridgeGateway(recipient: dest, amount: p, estimate: q) } }
+                    Task {
+                        let q = await arc.estimateGatewayBridge(recipient: dest, amount: p)
+                        guard arc.stop == nil else { return }
+                        if let q, let avail = arc.status?.gatewayArcUnits?.units {
+                            let (total, ov) = p.microUnits.addingReportingOverflow(q.recommendedMaxFee.microUnits)
+                            if ov || total > avail {
+                                arc.rejectPreflight("Insufficient Circle Gateway Arc balance for \(p.formattedUSD) + estimated max fee (\(q.recommendedMaxFee.formattedUSD)). Available: \(ArcUSDC(microUnits: avail).formattedUSD).")
+                                return
+                            }
+                        }
+                        confirmingAction = .bridgeGateway(recipient: dest, amount: p, estimate: q)
+                    }
                 } else { confirmingAction = .bridgeCCTP(recipient: dest, amount: p) }
             }
             if let c = arc.journalCorruption {
@@ -215,10 +226,7 @@ struct ArcFundsSections: View {
                     .labelsHidden().controlSize(.small).frame(minWidth: 140, maxWidth: 200)
                     .help("Choose which local wallet pays Base ETH gas for MessageTransmitterV2.receiveMessage (USDC always mints to the burn's recipient).")
                 VStack(alignment: .leading, spacing: 10) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { burnsTitle.fixedSize(); Spacer(minLength: 8); gasPicker }
-                        VStack(alignment: .leading, spacing: 6) { burnsTitle; gasPicker }
-                    }
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) { burnsTitle.fixedSize() } trailing: { gasPicker }
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(shownBurns, id: \.burnTxHash) { rec in
                             let att = arc.attestation(for: rec.burnTxHash)
@@ -245,7 +253,7 @@ struct ArcFundsSections: View {
                     PagedListFooter(total: arc.queuedCCTPBurns.count, visible: $burnsLimit, style: .pushFullWidth)
                 }.padding(.vertical, 4)
             }
-            ForEach(arc.recentGatewayTransfers.prefix(3)) { rec in
+            ForEach(arc.recentGatewayTransfers.prefix(gatewayLimit)) { rec in
                 let refHash = rec.mintTxHash ?? rec.transferId
                 let infoBlock = VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: "Gateway \(rec.amount.formattedUSD) USDC → Base · \(rec.status.capitalized)").font(.caption.weight(.medium)).monospacedDigit()
@@ -255,10 +263,10 @@ struct ArcFundsSections: View {
                     }
                 }
                 let statusBtn = Button(arc.activeAction == .checkingGatewayStatus ? "Checking…" : "Check Status") { Task { await arc.checkGatewayTransferStatus(transferId: rec.transferId) } }.controlSize(.small).fixedSize().disabled(arc.working)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { infoBlock.frame(minWidth: 140, idealWidth: 200, maxWidth: .infinity, alignment: .leading); statusBtn }
-                    VStack(alignment: .leading, spacing: 6) { infoBlock; HStack { Spacer(minLength: 0); statusBtn } }
-                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, leadingMinWidth: 140, trailingWrap: .trailing) { infoBlock } trailing: { statusBtn }
+            }
+            if arc.recentGatewayTransfers.count > 3 {
+                PagedListFooter(total: arc.recentGatewayTransfers.count, visible: $gatewayLimit, style: .pushFullWidth)
             }
             if bridgeProtocol == .cctpV2 {
                 DisclosureGroup("Resume Burn", isExpanded: $showRecoveryInput) {

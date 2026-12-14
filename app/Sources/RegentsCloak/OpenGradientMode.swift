@@ -71,11 +71,31 @@ final class OpenGradientMode: EVMWalletMode {
         }
     }
 
+    private struct IgnoredRes: Decodable, Sendable {}
+    private struct ContextReq: Encodable, Sendable {
+        let dataDir, profile: String
+        let torSocksProxy, walletAddress, address: String?
+        let viaTor: Bool?
+    }
+
+    private func contextReq(walletAddress: String? = nil, address: String? = nil, viaTor: Bool? = nil) -> ContextReq {
+        ContextReq(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress, address: address, viaTor: viaTor)
+    }
+
+    private func authenticateOwner(reason: String) async -> Bool {
+        do throws(OwnerAuth.Failure) {
+            try await OwnerAuth.authenticateForSigning(reason: reason)
+            return true
+        } catch {
+            if error != .cancelled { self.errorMessage = error.localizedDescription }
+            return false
+        }
+    }
+
     func refreshAll() { Task { await findWallet(); refreshStatus(); loadModels() } }
 
     func refreshStatus() {
-        struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String? }
-        runFFI("opengradient.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress), clearError: false) {
+        runFFI("opengradient.status", params: contextReq(walletAddress: walletAddress), clearError: false) {
             self.status = $0
         }
     }
@@ -93,8 +113,7 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func disconnectPrivate() {
-        struct Res: Decodable, Sendable { let disconnected: Bool }
-        runFFI("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: Res) in }
+        runFFI("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: IgnoredRes) in }
     }
 
     func openBrowserCliAuth() {
@@ -130,20 +149,17 @@ final class OpenGradientMode: EVMWalletMode {
 
     func savePcrPin(_ pin: String) {
         struct Req: Encodable, Sendable { let dataDir: String; let pcrHash: String? }
-        struct Res: Decodable, Sendable { let expectedPcrHash: String? }
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
-        runFFI("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed), refreshAfter: true) { (_: Res) in }
+        runFFI("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed), refreshAfter: true) { (_: IgnoredRes) in }
     }
 
     func setSettlementMode(_ mode: String) {
         struct Req: Encodable, Sendable { let dataDir, settlementMode: String }
-        struct Res: Decodable, Sendable { let settlementMode: String }
-        runFFI("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode), refreshAfter: true) { (_: Res) in }
+        runFFI("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode), refreshAfter: true) { (_: IgnoredRes) in }
     }
 
     func clearPaymentGuard() {
-        struct Res: Decodable, Sendable { let cleared: Bool }
-        runFFI("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: Res) in
+        runFFI("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: IgnoredRes) in
             self.doctorSummary = "Cleared pending Base $OPG payment guard after verification."
         }
     }
@@ -156,8 +172,7 @@ final class OpenGradientMode: EVMWalletMode {
 
     func refreshOpgWalletStatus() {
         guard let addr = walletAddress else { return }
-        struct Req: Encodable, Sendable { let dataDir, profile, address: String; let torSocksProxy: String?; let viaTor: Bool }
-        runFFI("opengradient.opg_status", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Checking Base $OPG balance & Permit2 allowance…") {
+        runFFI("opengradient.opg_status", params: contextReq(address: addr, viaTor: AppSettings.standard.tokenTor), busy: "Checking Base $OPG balance & Permit2 allowance…") {
             self.opgWallet = $0
         }
     }
@@ -198,8 +213,7 @@ final class OpenGradientMode: EVMWalletMode {
         errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
-            do throws(OwnerAuth.Failure) { try await OwnerAuth.authenticateForSigning(reason: authReason) }
-            catch { if error != .cancelled { self.errorMessage = error.localizedDescription }; return }
+            guard await self.authenticateOwner(reason: authReason) else { return }
             self.busyMessage = busyText
             struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool; let spendPolicy: TMFFISpendPolicy }
             struct Res: Decodable, Sendable { let txHash: String }
@@ -220,15 +234,14 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func runDoctor() {
-        let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor, addr = walletAddress
+        let viaTor = AppSettings.standard.tokenTor
+        let req = contextReq(walletAddress: walletAddress, viaTor: viaTor)
         busyMessage = "Querying on-chain TEERegistry…"; errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
-            struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String?; let viaTor: Bool }
-            struct TeesReq: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String?; let viaTor: Bool }
             do {
-                self.activeTees = try await CloakFFI.invokeDetached("opengradient.list_active_tees", params: TeesReq(dataDir: dir, profile: prof, torSocksProxy: tor, viaTor: viaTor))
-                let raw = try await Task.detached { try CloakFFI.invokeRawJSONData("opengradient.doctor", params: Req(dataDir: dir, profile: prof, torSocksProxy: tor, walletAddress: addr, viaTor: viaTor)) }.value
+                self.activeTees = try await CloakFFI.invokeDetached("opengradient.list_active_tees", params: req)
+                let raw = try await Task.detached { try CloakFFI.invokeRawJSONData("opengradient.doctor", params: req) }.value
                 self.doctorSummary = String(decoding: raw, as: UTF8.self)
             } catch { self.errorMessage = error.localizedDescription }
         }
@@ -245,12 +258,19 @@ final class OpenGradientMode: EVMWalletMode {
             spendPolicy = AppSettings.spendPolicy(in: .standard)
         }
         let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor, addr = walletAddress, settlement = status?.settlementMode ?? "private"
-        errorMessage = nil; progressStage = verifiedX402 ? "Pinning TLS & signing $OPG x402 → Verifying…" : "Encrypting → Running in TEE → Verifying…"; busyMessage = progressStage
+        if verifiedX402 && addr == nil { errorMessage = "Create an isolated OpenGradient Base wallet first."; return }
+        errorMessage = nil
+        progressStage = verifiedX402 ? "Authenticating Base $OPG x402 payment…" : "Encrypting → Running in TEE → Verifying…"
+        busyMessage = progressStage
         Task {
             defer { self.busyMessage = nil; self.progressStage = nil }
+            if verifiedX402 {
+                guard await self.authenticateOwner(reason: "Authenticate to sign a Base $OPG x402 payment for OpenGradient.") else { return }
+                self.progressStage = "Pinning TLS & signing $OPG x402 → Verifying…"
+                self.busyMessage = self.progressStage
+            }
             do {
                 let op = verifiedX402 ? "opengradient.run_verified_chat" : "opengradient.run_private_chat"
-                if verifiedX402 && addr == nil { throw NSError(domain: "OpenGradient", code: 2, userInfo: [NSLocalizedDescriptionKey: "Create an isolated OpenGradient Base wallet first."]) }
                 self.lastResult = try await Task.detached(priority: .userInitiated) {
                     var payload: [String: Any] = ["dataDir": dir, "profile": prof, "viaTor": viaTor, "body": ["model": model, "messages": [["role": "user", "content": prompt]], "max_tokens": 512, "stream": !verifiedX402]]
                     if let polData = try? JSONEncoder().encode(spendPolicy), let polObj = try? JSONSerialization.jsonObject(with: polData) { payload["spendPolicy"] = polObj }

@@ -69,10 +69,7 @@ struct VeniceAccountCreditSection: View {
                     if let onManage { Button("Manage…", action: onManage).controlSize(.small).fixedSize() }
                     if running { Button { Task { await venice.refreshKeyAccount() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.controlSize(.small).fixedSize().disabled(venice.checkingKeyAccount) }
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) { statusSide.fixedSize(horizontal: true, vertical: false); Spacer(minLength: 8); actionSide.fixedSize(horizontal: true, vertical: false) }
-                    VStack(alignment: .leading, spacing: 6) { statusSide; HStack { Spacer(minLength: 0); actionSide } }
-                }.padding(.vertical, 1)
+                AdaptiveSplitRow(alignment: .firstTextBaseline, spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) { statusSide } trailing: { actionSide }.padding(.vertical, 1)
 
                 infoRow("DIEM credits available") {
                     if let diem = account?.diem {

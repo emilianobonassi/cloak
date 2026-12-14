@@ -31,10 +31,8 @@ struct WalletRecoverySheet: View {
         } content: {
             Form {
                 Section {
-                    let modeChoices = ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
-                    ViewThatFits(in: .horizontal) {
-                        Picker("Action", selection: $mode) { modeChoices }.pickerStyle(.segmented).labelsHidden()
-                        Picker("Action", selection: $mode) { modeChoices }.pickerStyle(.menu).labelsHidden()
+                    AdaptiveSegmentedPicker(title: "Action", selection: $mode, labelsHidden: true, fixedSegmented: false) {
+                        ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
                     }
                 }
                 Section { InlineNoticeBanner(WalletRecoveryVault.zcashNonOverlapWarning, tone: .working) }
@@ -117,10 +115,7 @@ struct WalletRecoverySheet: View {
                                 CopyButton("Copy \(entry.kind.title) address", side: 20, text: entry.address)
                                 StatusPill(st.label, st.tone).fixedSize()
                             }
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) { titleView; Spacer(minLength: 6); trailingView }
-                                VStack(alignment: .leading, spacing: 4) { titleView; HStack { Spacer(minLength: 0); trailingView } }
-                            }
+                            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 6, trailingWrap: .trailing) { titleView } trailing: { trailingView }
                             Text(entry.address).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
                     }

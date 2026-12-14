@@ -296,13 +296,10 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), OpenGradientError> {
     Ok((tag, val, &input[end..]))
 }
 
-fn norm_hex(s: &str) -> String {
-    let t = s.trim();
-    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t).to_ascii_lowercase()
-}
-
 fn check_hex_eq(actual: &str, expected: &str, err_msg: impl FnOnce() -> String) -> Result<(), OpenGradientError> {
-    if norm_hex(actual) != norm_hex(expected) {
+    if !crate::taskmarket_tempo::strip_hex_prefix(actual)
+        .eq_ignore_ascii_case(crate::taskmarket_tempo::strip_hex_prefix(expected))
+    {
         return Err(verify_err(err_msg()));
     }
     Ok(())

@@ -71,21 +71,23 @@ struct WalletView: View {
         self.settings = settings; self.nearMode = nearMode; self.download = download; self.kind = kind; self.tokens = tokens
         self.conversations = conversations; self.spendReceipts = spendReceipts; self.loadAllSpendReceipts = loadAllSpendReceipts
         self.showDetails = showDetails; self.showNearSettings = showNearSettings
-        let allowed = FundsTab.visibleTabs(for: settings.securityProfile)
-        _tab = State(initialValue: initialTab.flatMap { allowed.contains($0) ? $0 : nil } ?? FundsTab(kind: kind, payProvider: settings.payProvider, profile: settings.securityProfile))
+        let allowed = FundsTab.visibleTabs(for: settings.effectiveSecurityProfile)
+        _tab = State(initialValue: initialTab.flatMap { allowed.contains($0) ? $0 : nil } ?? FundsTab(kind: kind, payProvider: settings.payProvider, profile: settings.effectiveSecurityProfile))
     }
 
     var body: some View {
         let running = wallet.supervisor.phase == .running
         let tokenReady = !settings.tokenTor || running
-        let visibleTabs = FundsTab.visibleTabs(for: settings.securityProfile)
+        let visibleTabs = FundsTab.visibleTabs(for: settings.effectiveSecurityProfile)
         Group {
-            if !settings.securityProfile.allowsAnyCloud {
+            if !settings.effectiveSecurityProfile.allowsAnyCloud {
                 ActionSheetChrome(title: "Funds", width: 680) {
                     LocalOnlyDisabledPane(
                         title: "Wallets Off",
-                        message: "\(settings.securityProfile.title) allows no cloud wallet reads, crypto deposits or cloud API keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) in Settings → General.",
-                        profile: settings.securityProfile, showOffPill: false
+                        message: settings.offlineSessionEnforced
+                            ? "Strict Offline Session is active — cloud wallet reads, crypto deposits, and cloud API keys are paused until you end the offline session."
+                            : "\(settings.effectiveSecurityProfile.title) allows no cloud wallet reads, crypto deposits or cloud API keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) in Settings → General.",
+                        profile: settings.effectiveSecurityProfile, showOffPill: false
                     ).formStyle(.grouped).scrollContentBackground(.hidden)
                 } footer: {
                     Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -150,8 +152,8 @@ struct WalletView: View {
             footerBar(running: running, tokenReady: tokenReady)
         }
         .frame(minWidth: 360, idealWidth: 760, maxWidth: 760).frame(maxHeight: 660).textSelection(.enabled)
-        .onChange(of: kind) { _, next in tab = FundsTab(kind: next, payProvider: settings.payProvider, profile: settings.securityProfile) }
-        .onChange(of: settings.securityProfile) { _, p in
+        .onChange(of: kind) { _, next in tab = FundsTab(kind: next, payProvider: settings.payProvider, profile: settings.effectiveSecurityProfile) }
+        .onChange(of: settings.effectiveSecurityProfile) { _, p in
             let allowed = FundsTab.visibleTabs(for: p)
             if !allowed.contains(tab), let fallback = allowed.first { tab = fallback }
         }
@@ -167,9 +169,9 @@ struct WalletView: View {
             let unified = UnifiedBalanceBuilder.snapshot(settings: settings, wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode, payer: payer, nearMode: nearMode)
             UnifiedBalanceCard(
                 summary: unified,
-                primaryActionTitle: settings.securityProfile == .privateCloud ? "Bridge Funds…" : nil,
-                primaryAction: settings.securityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil)
-            if settings.securityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
+                primaryActionTitle: settings.effectiveSecurityProfile == .privateCloud ? "Bridge Funds…" : nil,
+                primaryAction: settings.effectiveSecurityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil)
+            if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
                 VeniceAccountCreditSection(venice: veniceMode, running: tokenReady, compact: true) { tab = .venice }
             }
             let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: spendReceipts, timeframe: .thirtyDays)
@@ -610,7 +612,7 @@ struct StartRow: View {
                         case .showModel?: Button(Fix.showModel.title, action: Fix.showModel)
                         case nil: EmptyView()
                         }
-                    case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(AppSettings.standard.securityProfile == .localOnly)
+                    case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(AppSettings.standard.effectiveSecurityProfile == .localOnly)
                     case .preparing, .stopping, .running: ProgressView().controlSize(.small)
                     }
                 }
@@ -635,10 +637,9 @@ struct VeniceFundsSections: View {
 
     var body: some View {
         Section {
-            let payChoices = Group { Text("Base USDC").tag(VeniceChat.Pays.wallet); Text("Venice Account").tag(VeniceChat.Pays.key) }
-            ViewThatFits(in: .horizontal) {
-                Picker("Pay with", selection: $settings.venicePays) { payChoices }.pickerStyle(.segmented)
-                Picker("Pay with", selection: $settings.venicePays) { payChoices }.pickerStyle(.menu)
+            AdaptiveSegmentedPicker(title: "Pay with", selection: $settings.venicePays, labelsHidden: false, fixedSegmented: false) {
+                Text("Base USDC").tag(VeniceChat.Pays.wallet)
+                Text("Venice Account").tag(VeniceChat.Pays.key)
             }
         } footer: {
             Text(settings.venicePays == .key ? "Uses daily DIEM credits or account credits on your Venice Inference API key. No Base USDC wallet needed." : "Separate wallet-funded x402 prepaid credit from Base USDC on this Mac (does not use Venice account DIEM credits).").foregroundStyle(.secondary)
@@ -868,7 +869,7 @@ struct WalletSections: View {
 private struct BoundlessAttributionSection: View {
     @Bindable var settings: AppSettings
     var body: some View {
-        let allowed = settings.securityProfile.allowsBoundlessAttribution
+        let allowed = settings.effectiveSecurityProfile.allowsBoundlessAttribution
         Section {
             Toggle(isOn: $settings.boundlessAttribution) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -879,7 +880,7 @@ private struct BoundlessAttributionSection: View {
                     Text("Lets Boundless count Cloak's total spend toward community discounts. No user ID or prompts are logged.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }.disabled(!allowed)
-            if !allowed { Label("\(settings.securityProfile.title) turns this off.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary) }
+            if !allowed { Label("\(settings.effectiveSecurityProfile.title) turns this off.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary) }
         } header: { Text("Attribution") } footer: { Text("Off by default. Only Boundless chat requests carry it.").foregroundStyle(.secondary) }
     }
 }
@@ -1049,7 +1050,8 @@ struct ExportPrivateKeyButton: View {
             defer { authenticating = false }
             do {
                 try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
-                let data = try await Task.detached(priority: .userInitiated) { try readKey() }.value
+                var data = try await Task.detached(priority: .userInitiated) { try readKey() }.value
+                defer { Places.zeroize(&data) }
                 revealedHex = "0x" + data.cloakHexString
             } catch OwnerAuth.Failure.cancelled {
             } catch OwnerAuth.Failure.unavailable { errorMessage = "Device authentication unavailable." }

@@ -205,6 +205,10 @@ struct V03Tests {
         var dedup = ArcTransferDeduplicator()
         let firstRecord = dedup.recordIfNew(receipt.deduplicationKey), duplicateRecord = dedup.recordIfNew(.init(txHash: "0xaaa", from: "0x0000000000000000000000000000000000000001", to: "0x0000000000000000000000000000000000000002", microUnits: 1_000_000))
         #expect(firstRecord); #expect(!duplicateRecord)
+        #expect(ArcClient.recommendedCCTPMaxFee(amount: ArcUSDC(microUnits: 10_000), fastFeeBps: 2) == ArcUSDC(microUnits: 1_000))
+        #expect(ArcClient.recommendedCCTPMaxFee(amount: ArcUSDC(microUnits: 50_000), fastFeeBps: 2) == ArcUSDC(microUnits: 5_000))
+        #expect(ArcClient.recommendedCCTPMaxFee(amount: ArcUSDC(microUnits: 5_000_000), fastFeeBps: 2) == ArcUSDC(microUnits: 10_000))
+        #expect(ArcClient.recommendedCCTPMaxFee(amount: ArcUSDC(microUnits: 1), fastFeeBps: 2) == .zero)
     }
     @Test func macHardwareProfileRightSizesM5M5MaxM5UltraAndRanksInkling2Small() {
         let m5Base = MacHardwareProfile(brandString: "Apple M5", memoryBytes: 32 * (1 << 30))
