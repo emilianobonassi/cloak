@@ -597,11 +597,17 @@ final class ShieldedWallet {
     func runPrivacyAudit() async throws -> PrivacyAuditReport { try await loadIfCurrent({ latestAudit = $0 }) { try await engine().privacyAudit() } }
     func loadHardeningMetadataQuietly() async {
         let gen = sessionGeneration
+        #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
         guard showing, case .ready(let opened) = phase else { return }
+        #else
+        guard showing, case .ready = phase else { return }
+        #endif
         if let adv = try? await engine().bn254Advisory(), showing, sessionGeneration == gen { bn254Advisory = adv }
         if showing, sessionGeneration == gen, let sc = try? await engine().syncCacheStatus(), showing, sessionGeneration == gen { syncCacheStatus = sc }
         if showing, sessionGeneration == gen, let pp = try? await engine().privacyPoolsState(), showing, sessionGeneration == gen { privacyPoolsState = pp }
+        #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
         if opened.canSend, showing, sessionGeneration == gen, let st = try? await engine().stealthAddress(), showing, sessionGeneration == gen { stealthAddressInfo = st }
+        #endif
     }
     func refreshPrivacyPoolsState() async {
         let gen = sessionGeneration; guard showing, !ppRefreshing else { return }
