@@ -144,6 +144,7 @@ struct LlamaStop: View {
             switch block {
             case .missing(let dl): Button(dl.isUnderWay ? "Downloading Model…" : "Download Model…", action: dl.rewords ? showDetails : showLlamaSettings)
             case .mac(let dl) where dl.rewords: EmptyView()
+            case .engineUnavailable: Button("Local Models…", action: showLlamaSettings)
             case .unknown, .mac: Button("Choose Model…", action: showLlamaSettings)
             }
         }.padding(.horizontal, 12).padding(.vertical, 8).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))

@@ -91,9 +91,13 @@ struct LlamaPane: View {
         Form {
             tasksSection(hardware: hardware, chipTier: chipTier, chatDownloads: chatDownloads, externalSelection: externalSelection, chosenBuiltIn: chosenBuiltIn)
             let hasMLXActivity = chatDownloads.contains { $0.model.engine == .vmlx && ($0.state == .installed || $0.isUnderWay) }
+            let managedMlxReady = MacHardwareProfile.supportsManagedMlxServe
+                && Launch.supervisor.manifest.pack(.mlxServe) != nil
+                && Launch.supervisor.runtimePacks.state(for: .mlxServe).isReady
             if let vmlxPack = Launch.supervisor.manifest.pack(.vmlx) {
                 let vmlxState = Launch.supervisor.runtimePacks.state(for: .vmlx)
-                if vmlxState.isBusy || trackedVmlxDownload || (hasMLXActivity && !vmlxState.isReady) {
+                let needsVmlx = hasMLXActivity && !vmlxState.isReady && !(settings.preferredMlxEngine == .managedMlxServe && managedMlxReady)
+                if vmlxState.isBusy || trackedVmlxDownload || needsVmlx {
                     vmlxRuntimeBanner(pack: vmlxPack, state: vmlxState, hasModel: hasMLXActivity)
                 }
             }
@@ -101,9 +105,25 @@ struct LlamaPane: View {
                let mlxServePack = Launch.supervisor.manifest.pack(.mlxServe) {
                 let mlxState = Launch.supervisor.runtimePacks.state(for: .mlxServe)
                 let isStale: Bool = if case .stalePin = mlxState { true } else { false }
-                if mlxState.isBusy || isStale || mlxState.isReady {
+                if hasMLXActivity || mlxState.isBusy || isStale || mlxState.isReady || settings.preferredMlxEngine == .managedMlxServe {
                     mlxServeRuntimeBanner(pack: mlxServePack, state: mlxState)
                 }
+            } else if settings.preferredMlxEngine == .managedMlxServe {
+                Section {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Managed mlx-serve is unavailable on this Mac", systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout.weight(.medium)).foregroundStyle(.orange)
+                            Text("Managed mlx-serve requires Apple Silicon, macOS 26.2 or later, and a signed mlx-serve runtime pack. Cloak will not silently switch engines.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Button("Switch to vmlx-worker") {
+                            settings.preferredMlxEngine = .vmlxWorker
+                            Launch.supervisor.unloadLocalModels()
+                        }.controlSize(.small)
+                    }.padding(.vertical, 2)
+                } header: { Text("Apple Silicon MLX Engine") }
             }
             let pinnedSet = Set(settings.pinnedLocalModels)
             let installedModels = chatDownloads.filter { $0.state == .installed || ($0.isReplacing && $0.verification != nil) }
@@ -644,20 +664,32 @@ struct LlamaPane: View {
         let offline = settings.effectiveSecurityProfile == .localOnly
         let sizeText = CloakByteFormat.string(pack.archiveSize)
         let isStale: Bool = if case .stalePin = state { true } else { false }
+        let engineBinding = Binding<ManagedMlxEnginePreference>(
+            get: { settings.preferredMlxEngine },
+            set: { next in
+                guard settings.preferredMlxEngine != next else { return }
+                settings.preferredMlxEngine = next
+                Launch.supervisor.unloadLocalModels()
+            }
+        )
         return Section {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         if state.isReady {
                             Label("Managed mlx-serve runtime verified (macOS 26.2+)", systemImage: "checkmark.seal.fill")
                                 .font(.callout.weight(.medium)).foregroundStyle(.green)
-                            Text("SHA-256 verified against this build’s notarized manifest (Seatbelt-confined).")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Label(isStale ? "Managed mlx-serve update required" : "Installing managed mlx-serve", systemImage: state.isBusy ? "arrow.down.circle" : "cpu")
-                                .font(.callout.weight(.medium)).foregroundStyle(state.isBusy ? Color.primary : .orange)
-                            Text("Optional Apple Silicon macOS 26.2+ engine (\(sizeText)).")
+                            Text("SHA-256 verified against this build’s notarized manifest (Seatbelt-confined, RAM-only).")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Label(isStale ? "Managed mlx-serve update required" : "Optional managed mlx-serve runtime", systemImage: state.isBusy ? "arrow.down.circle" : "cpu")
+                                .font(.callout.weight(.medium)).foregroundStyle(state.isBusy ? Color.primary : .orange)
+                            Text("Optional Apple Silicon macOS 26.2+ engine (\(sizeText)). Default stays vmlx-worker until selected.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if offline && !state.isBusy {
+                                Text(settings.offlineSessionEnforced ? "Strict Offline Session blocks engine downloads." : "Local only blocks engine downloads.")
+                                    .font(.caption)
+                            }
                         }
                         DownloadSourceLink(url: pack.archiveURL)
                     }
@@ -671,6 +703,20 @@ struct LlamaPane: View {
                         }.buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
                     }
                 }
+                if state.isReady || settings.preferredMlxEngine == .managedMlxServe {
+                    Divider().opacity(0.45)
+                    Picker("MLX engine", selection: engineBinding) {
+                        ForEach(ManagedMlxEnginePreference.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityLabel("Preferred Apple Silicon MLX engine")
+                    if settings.preferredMlxEngine == .managedMlxServe {
+                        Text("Opt-in Seatbelt-confined engine · RAM-only (no SSD cache) · strict model ID verification · Unfiltered LoRA requires vmlx-worker.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 RuntimePackStateDetail(state: state, subject: "mlx-serve")
             }.padding(.vertical, 2)
         } header: { Text("Managed mlx-serve (Optional · macOS 26.2+)") }
@@ -679,11 +725,18 @@ struct LlamaPane: View {
     private func chatRequirement(for download: ModelDownload, selected: Bool) -> String? {
         if !download.fits || download.state != .installed { return nil }
         if case .mismatch = download.verification { return nil }
-        if download.model.engine == .vmlx, Launch.supervisor.manifest.pack(.vmlx) != nil,
-           !Launch.supervisor.runtimePacks.state(for: .vmlx).isReady {
-            return "Finish installing the Apple Silicon MLX engine to chat."
+        let activeLora = settings.unfilteredLocal ? download.model.unfilteredLora : nil
+        if download.model.engine == .vmlx {
+            if settings.preferredMlxEngine == .managedMlxServe {
+                if let reason = Launch.supervisor.managedMlxServeBlockReason(for: download.model, lora: activeLora) {
+                    return reason
+                }
+            } else if Launch.supervisor.manifest.pack(.vmlx) != nil,
+                      !Launch.supervisor.runtimePacks.state(for: .vmlx).isReady {
+                return "Finish installing the Apple Silicon MLX engine to chat."
+            }
         }
-        if settings.unfilteredLocal, let adapter = download.model.unfilteredLora,
+        if let adapter = activeLora,
            adapterDownloads[adapter.name]?.state != .installed {
             let instruction = "In Behavior, install the adapter or turn off Unfiltered."
             return selected ? instruction : "Select this model first. " + instruction

@@ -114,6 +114,7 @@ extension AppDelegate {
             }
         }
         supervisor.persistEncryptedKVCache = { AppSettings.standard.persistEncryptedKVCache }
+        supervisor.preferredMlxEngine = { AppSettings.standard.preferredMlxEngine }
         supervisor.door = { [door] socket in door.accept(guest: socket) }
         Task { [door] in await door.refreshSpendSnapshot() }
         do {
