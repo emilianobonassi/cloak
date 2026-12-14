@@ -1,0 +1,1006 @@
+//! Confined execution engine & authenticated loopback JSON-RPC bridge for the dev-gated SEAL rail.
+//!
+//! Upstream `seal-cli` compiles `reqwest` without `socks` or `system-proxy`, and calls
+//! `eth_chainId` even during `account export`. Cloak confines `seal` inside macOS `sandbox-exec`,
+//! stages a SHA-256-verified `0500` copy in an owner-only `work_dir` (eliminating TOCTOU), writes
+//! pinned Sepolia `testnet-config.json` and RAII-zeroized `0600` ephemeral keys, and serves JSON-RPC
+//! on a per-run 256-bit-token-authenticated loopback endpoint (`eth_chainId` offline for
+//! `account export`, or isolated Tor pinned Sepolia HTTPS for live actions).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, oneshot};
+use zeroize::Zeroizing;
+
+use crate::seal::{
+    MAX_BACKUP_BYTES, MAX_CLI_OUTPUT_BYTES, SealAction, SealBackupReceipt, SealBalanceSnapshot,
+    SealError, SealProverMemoryStatus, build_cli_invocation, build_loopback_rpc_seatbelt_profile,
+    canonical_sepolia_config_json, canonicalize_seatbelt_path, ensure, err, parse_balance_envelope,
+    parse_cli_envelope, redact_seal_secrets, reject_http_redirect_status,
+    validate_encrypted_backup_bytes, validate_safe_path, write_atomic_owner_file,
+    write_encrypted_backup_atomic,
+};
+use crate::security_profile::SecurityProfile;
+use crate::taskmarket_tempo::TorSocksResolver;
+use crate::work_http::read_bounded_bytes;
+
+pub const MAX_SEAL_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
+const MAX_RPC_REQUEST_BYTES: usize = 1_048_576;
+const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 65_536;
+const ALLOWED_RPC_METHODS: &[&str] = &[
+    "eth_chainId",
+    "eth_getBlockByNumber",
+    "eth_getLogs",
+    "eth_call",
+    "eth_estimateGas",
+    "eth_getTransactionCount",
+    "eth_gasPrice",
+    "eth_sendRawTransaction",
+    "eth_getTransactionReceipt",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SealVerifiedBinary {
+    pub executable_path: String,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealExecuteRequest {
+    pub action: SealAction,
+    pub binary_path: String,
+    pub expected_binary_sha256: String,
+    pub work_dir: String,
+    pub security_profile: SecurityProfile,
+    #[serde(default)]
+    pub offline_session_enforced: bool,
+    pub tor_socks_proxy: Option<String>,
+    pub rpc_url: String,
+    pub signer_key_hex: Option<String>,
+    pub recovery_words: Option<String>,
+    pub backup_dest_path: Option<String>,
+    #[serde(default)]
+    pub touch_id_confirmed: bool,
+    #[serde(default)]
+    pub host_ram_bytes: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SealExecuteResult {
+    pub data: Value,
+    pub balances: Option<SealBalanceSnapshot>,
+    pub backup_receipt: Option<SealBackupReceipt>,
+    pub recovery_words: Option<String>,
+    pub payment_file_path: Option<String>,
+    pub prover_memory: SealProverMemoryStatus,
+    pub disclosures: Vec<String>,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    zeroize_bytes: usize,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.zeroize_bytes > 0 {
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Ok(mut f) = opts.open(&self.path) {
+                let mut remaining = f
+                    .metadata()
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(self.zeroize_bytes)
+                    .max(self.zeroize_bytes);
+                let _ = f.seek(SeekFrom::Start(0));
+                let zeros = [0u8; 4096];
+                while remaining > 0 {
+                    let n = remaining.min(zeros.len());
+                    if f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+                let _ = f.sync_all();
+            }
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn map_err<E: std::fmt::Display>(
+    code: &'static str,
+    ctx: &'static str,
+) -> impl FnOnce(E) -> SealError {
+    move |e| SealError::new(code, format!("{ctx}: {e}"))
+}
+
+fn open_nofollow(path: &str, dir: bool) -> Result<File, SealError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | if dir { libc::O_DIRECTORY } else { 0 });
+    }
+    opts.open(path)
+        .map_err(map_err("seal_io_error", "Cannot open path safely"))
+}
+
+/// Prepares an owner-only (`0700`) directory, rejecting symlinks, non-owner dirs, and loose perms.
+pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| SealError::new("seal_unsafe_path", "Directory path must be UTF-8."))?;
+    let clean = validate_safe_path(raw, true)?;
+    let dir = PathBuf::from(&clean);
+    let existed = match fs::symlink_metadata(&dir) {
+        Ok(md) => {
+            ensure(
+                !md.file_type().is_symlink(),
+                "seal_symlink_rejected",
+                "Refused symlink work dir.",
+            )?;
+            ensure(
+                md.file_type().is_dir(),
+                "seal_unsafe_path",
+                "Expected a directory for work dir.",
+            )?;
+            true
+        }
+        Err(_) => {
+            fs::create_dir_all(&dir).map_err(|e| {
+                SealError::new("seal_unsafe_path", format!("Cannot create work dir: {e}"))
+            })?;
+            false
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let handle = open_nofollow(&clean, true)?;
+        let md = handle.metadata().map_err(|e| {
+            SealError::new("seal_unsafe_path", format!("Cannot stat work dir: {e}"))
+        })?;
+        ensure(
+            md.uid() == unsafe { libc::geteuid() },
+            "seal_unsafe_path",
+            "SEAL work directory must be owned by the current user.",
+        )?;
+        if existed {
+            ensure(
+                (md.permissions().mode() & 0o077) == 0,
+                "seal_unsafe_path",
+                "Existing SEAL work directory must be owner-only (0700).",
+            )?;
+        } else {
+            handle
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|e| {
+                    SealError::new("seal_unsafe_path", format!("fchmod 0700 failed: {e}"))
+                })?;
+        }
+    }
+    Ok(PathBuf::from(canonicalize_seatbelt_path(&clean)?))
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SealError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| SealError::new("seal_unsafe_path", "File path must be UTF-8."))?;
+    let clean = validate_safe_path(raw, true)?;
+    let mut f = open_nofollow(&clean, false)?;
+    let md = f
+        .metadata()
+        .map_err(|e| SealError::new("seal_io_error", format!("Cannot stat file: {e}")))?;
+    ensure(
+        md.file_type().is_file(),
+        "seal_unsafe_path",
+        "Expected a regular file.",
+    )?;
+    let mut buf = Vec::new();
+    (&mut f)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| SealError::new("seal_io_error", format!("Read failed: {e}")))?;
+    ensure(
+        buf.len() <= max_bytes,
+        "seal_output_too_large",
+        "File exceeded maximum allowed size.",
+    )?;
+    Ok(buf)
+}
+
+fn verify_or_stage_binary(
+    path: &str,
+    expected_sha256_hex: &str,
+    stage_dir: Option<&Path>,
+) -> Result<(SealVerifiedBinary, Option<TempFileGuard>), SealError> {
+    let expected = hex::decode(expected_sha256_hex.trim().to_ascii_lowercase())
+        .ok()
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| SealError::new("seal_invalid_pin", "Expected 64-hex SHA-256 binary pin."))?;
+    let clean = validate_safe_path(path, true)?;
+    let mut src = open_nofollow(&clean, false)
+        .map_err(|e| SealError::new("seal_binary_unreadable", e.message))?;
+    let md = src.metadata().map_err(|e| {
+        SealError::new("seal_binary_unreadable", format!("Cannot stat binary: {e}"))
+    })?;
+    ensure(
+        md.file_type().is_file(),
+        "seal_unsafe_path",
+        "SEAL binary must be a regular file.",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = md.permissions().mode();
+        let euid = unsafe { libc::geteuid() };
+        ensure(
+            md.uid() == euid || md.uid() == 0,
+            "seal_unsafe_path",
+            "Binary must be user/root-owned.",
+        )?;
+        ensure(
+            (mode & 0o002) == 0,
+            "seal_unsafe_path",
+            "Refused world-writable SEAL binary.",
+        )?;
+        ensure(
+            (mode & 0o111) != 0,
+            "seal_binary_unreadable",
+            "SEAL binary is not executable.",
+        )?;
+    }
+
+    let mut staged = if let Some(dir) = stage_dir {
+        let dest = dir.join(format!(".cloak-seal-bin-{}", uuid::Uuid::new_v4()));
+        let mut wopts = OpenOptions::new();
+        wopts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            wopts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+        }
+        let f = wopts
+            .open(&dest)
+            .map_err(|e| SealError::new("seal_io_error", format!("Cannot stage binary: {e}")))?;
+        Some((
+            f,
+            TempFileGuard {
+                path: dest,
+                zeroize_bytes: 0,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut chunk = [0u8; 65_536];
+    loop {
+        let n = src
+            .read(&mut chunk)
+            .map_err(|e| SealError::new("seal_binary_unreadable", format!("Read error: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        ensure(
+            total <= MAX_SEAL_BINARY_BYTES,
+            "seal_binary_unreadable",
+            "Binary exceeded 256 MiB.",
+        )?;
+        hasher.update(&chunk[..n]);
+        if let Some((f, _)) = staged.as_mut() {
+            f.write_all(&chunk[..n])
+                .map_err(|e| SealError::new("seal_io_error", format!("Stage write failed: {e}")))?;
+        }
+    }
+    ensure(total > 0, "seal_binary_unreadable", "SEAL binary is empty.")?;
+    let actual = hasher.finalize();
+    ensure(
+        ct_eq(actual.as_slice(), &expected),
+        "seal_binary_pin_mismatch",
+        format!(
+            "SEAL binary SHA-256 mismatch (got {}…).",
+            &hex::encode(actual)[..16]
+        ),
+    )?;
+
+    let guard = if let Some((f, guard)) = staged {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o500))
+                .map_err(|e| SealError::new("seal_io_error", format!("fchmod 0500 failed: {e}")))?;
+        }
+        f.sync_all()
+            .map_err(|e| SealError::new("seal_io_error", format!("Binary sync failed: {e}")))?;
+        drop(f);
+        Some(guard)
+    } else {
+        None
+    };
+    Ok((
+        SealVerifiedBinary {
+            executable_path: clean,
+            sha256_hex: hex::encode(actual),
+            size_bytes: total,
+        },
+        guard,
+    ))
+}
+
+/// Verifies a SEAL binary via `O_NOFOLLOW` + `fstat` + streaming SHA-256 without executing it.
+pub fn verify_pinned_binary(
+    path: &str,
+    expected_sha256_hex: &str,
+) -> Result<SealVerifiedBinary, SealError> {
+    verify_or_stage_binary(path, expected_sha256_hex, None).map(|(v, _)| v)
+}
+
+/// Validates an encrypted `seal-account` backup file on disk via `O_NOFOLLOW`.
+pub fn verify_backup_file(path: &str) -> Result<SealBackupReceipt, SealError> {
+    let bytes = read_regular_file_nofollow(Path::new(path), MAX_BACKUP_BYTES)?;
+    let (format, stack) = validate_encrypted_backup_bytes(&bytes)?;
+    #[cfg(unix)]
+    let mode_octal = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path)
+            .map(|m| format!("{:04o}", m.permissions().mode() & 0o777))
+            .unwrap_or_else(|_| "0600".into())
+    };
+    #[cfg(not(unix))]
+    let mode_octal = "0600".into();
+    Ok(SealBackupReceipt {
+        path: path.trim().into(),
+        bytes: bytes.len(),
+        sha256_hex: hex::encode(Sha256::digest(&bytes)),
+        mode_octal,
+        format,
+        stack,
+    })
+}
+
+fn write_ephemeral_secret(
+    dir: &Path,
+    prefix: &str,
+    content: &[u8],
+) -> Result<TempFileGuard, SealError> {
+    let path = dir.join(format!(".cloak-seal-{prefix}-{}", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&path).map_err(|e| {
+        SealError::new(
+            "seal_io_error",
+            format!("Cannot create ephemeral file: {e}"),
+        )
+    })?;
+    let guard = TempFileGuard {
+        path,
+        zeroize_bytes: content.len().max(1),
+    };
+    f.write_all(content)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| SealError::new("seal_io_error", format!("Ephemeral write failed: {e}")))?;
+    Ok(guard)
+}
+
+fn normalize_signer_key_hex(raw: &str) -> Result<Zeroizing<String>, SealError> {
+    let hex_body = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    ensure(
+        hex_body.len() == 64 && hex_body.bytes().all(|b| b.is_ascii_hexdigit()),
+        "seal_invalid_signer_key",
+        "SEAL signer key must be a 32-byte hexadecimal secp256k1 key.",
+    )?;
+    Ok(Zeroizing::new(format!("0x{hex_body}\n")))
+}
+
+#[derive(Clone)]
+enum RpcBridgeMode {
+    OfflineChainIdOnly,
+    TorPinnedSepolia {
+        client: reqwest::Client,
+        upstream_url: String,
+    },
+}
+
+struct SealLoopbackRpcBridge {
+    port: u16,
+    token: String,
+    _shutdown: oneshot::Sender<()>,
+    _tor_resolver: Option<TorSocksResolver>,
+}
+
+impl SealLoopbackRpcBridge {
+    async fn start(
+        mode: RpcBridgeMode,
+        tor_resolver: Option<TorSocksResolver>,
+    ) -> Result<Self, SealError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            SealError::new(
+                "seal_rpc_bridge_error",
+                format!("Loopback bind failed: {e}"),
+            )
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| SealError::new("seal_rpc_bridge_error", format!("Bind addr failed: {e}")))?
+            .port();
+        let mut raw_tok = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw_tok);
+        let token = hex::encode(raw_tok);
+        let expected_path = Arc::new(format!("/{token}"));
+        let sem = Arc::new(Semaphore::new(16));
+        let (tx, mut rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let Ok(permit) = sem.clone().try_acquire_owned() else { continue };
+                        let (path, m) = (Arc::clone(&expected_path), mode.clone());
+                        tokio::spawn(async move { let _p = permit; let _ = handle_rpc_conn(stream, &path, &m).await; });
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            token,
+            _shutdown: tx,
+            _tor_resolver: tor_resolver,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, self.token)
+    }
+}
+
+async fn write_http_json(stream: &mut TcpStream, status: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_rpc_conn(
+    mut stream: TcpStream,
+    expected_path: &str,
+    mode: &RpcBridgeMode,
+) -> Result<(), ()> {
+    let (mut buf, mut chunk) = (Vec::with_capacity(2048), [0u8; 2048]);
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_RPC_HEADER_BYTES {
+            write_http_json(&mut stream, "431 Request Header Fields Too Large", b"{}").await;
+            return Err(());
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| ())?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().ok_or(())?.split_whitespace();
+    let (method, path, ver) = (
+        parts.next().ok_or(())?,
+        parts.next().ok_or(())?,
+        parts.next().ok_or(())?,
+    );
+    if method != "POST" || !ver.starts_with("HTTP/1.") {
+        write_http_json(&mut stream, "405 Method Not Allowed", b"{}").await;
+        return Err(());
+    }
+    if !ct_eq(path.as_bytes(), expected_path.as_bytes()) {
+        write_http_json(&mut stream, "403 Forbidden", b"{}").await;
+        return Err(());
+    }
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                || (key.eq_ignore_ascii_case("content-length") && content_len.is_some())
+            {
+                write_http_json(&mut stream, "400 Bad Request", b"{}").await;
+                return Err(());
+            }
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let Some(clen) = content_len else {
+        write_http_json(&mut stream, "411 Length Required", b"{}").await;
+        return Err(());
+    };
+    if clen > MAX_RPC_REQUEST_BYTES {
+        write_http_json(&mut stream, "413 Payload Too Large", b"{}").await;
+        return Err(());
+    }
+    let mut body = buf.split_off(header_end + 4);
+    while body.len() < clen {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(clen);
+    let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+        write_http_json(&mut stream, "400 Bad Request", b"{}").await;
+        return Err(());
+    };
+    if !parsed.is_object() {
+        write_http_json(&mut stream, "400 Bad Request", b"{}").await;
+        return Err(());
+    }
+    let rpc_method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+    match mode {
+        RpcBridgeMode::OfflineChainIdOnly => {
+            if rpc_method == "eth_chainId" {
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": "0xaa36a7"}).to_string();
+                write_http_json(&mut stream, "200 OK", resp.as_bytes()).await;
+            } else {
+                let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "offline export allows eth_chainId only"}}).to_string();
+                write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
+            }
+        }
+        RpcBridgeMode::TorPinnedSepolia {
+            client,
+            upstream_url,
+        } => {
+            if !ALLOWED_RPC_METHODS.contains(&rpc_method) {
+                let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not on SEAL allowlist"}}).to_string();
+                write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
+                return Ok(());
+            }
+            let Ok(mut resp) = client
+                .post(upstream_url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+            else {
+                let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Sepolia Tor RPC unreachable"}}).to_string();
+                write_http_json(&mut stream, "502 Bad Gateway", resp.as_bytes()).await;
+                return Ok(());
+            };
+            if reject_http_redirect_status(resp.status().as_u16()).is_err() {
+                write_http_json(&mut stream, "502 Bad Gateway", b"{}").await;
+                return Ok(());
+            }
+            let status_code = resp.status();
+            let Ok(resp_bytes) = read_bounded_bytes(&mut resp, MAX_RPC_RESPONSE_BYTES).await else {
+                write_http_json(&mut stream, "502 Bad Gateway", b"{}").await;
+                return Ok(());
+            };
+            let status_line = format!(
+                "{} {}",
+                status_code.as_u16(),
+                status_code.canonical_reason().unwrap_or("OK")
+            );
+            write_http_json(&mut stream, &status_line, &resp_bytes).await;
+        }
+    }
+    Ok(())
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut r: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, bool> {
+    let (mut out, mut buf) = (Vec::new(), [0u8; 16_384]);
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return Ok(out),
+            Ok(n) if out.len().saturating_add(n) > max_bytes => return Err(true),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Runs a verified `seal` binary inside macOS `sandbox-exec` with authenticated loopback JSON-RPC.
+pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecuteResult, SealError> {
+    let signer_key_in = req.signer_key_hex.take().map(Zeroizing::new);
+    let recovery_words_in = req.recovery_words.take().map(Zeroizing::new);
+    let work_dir = prepare_owner_only_dir(Path::new(&req.work_dir))?;
+    let state_dir = prepare_owner_only_dir(&work_dir.join("state"))?;
+    let config_path = work_dir.join("testnet-config.json");
+    write_atomic_owner_file(&config_path, canonical_sepolia_config_json()?.as_bytes())?;
+    let db_path = state_dir.join("seal-wallet.json");
+
+    let (_verified, staged_bin_guard) = verify_or_stage_binary(
+        &req.binary_path,
+        &req.expected_binary_sha256,
+        Some(&work_dir),
+    )?;
+    let staged_bin_path = staged_bin_guard
+        .as_ref()
+        .map(|g| g.path.clone())
+        .ok_or_else(|| SealError::new("seal_io_error", "Missing staged SEAL binary."))?;
+
+    let mut guards: Vec<TempFileGuard> = Vec::new();
+    let key_file_path = if matches!(req.action, SealAction::Positions) {
+        work_dir.join(".cloak-seal-unused.key")
+    } else {
+        let raw_key = signer_key_in.as_deref().ok_or_else(|| {
+            SealError::new(
+                "seal_signer_key_required",
+                "Cloak Sepolia signer key is required.",
+            )
+        })?;
+        let g = write_ephemeral_secret(
+            &work_dir,
+            "key",
+            normalize_signer_key_hex(raw_key)?.as_bytes(),
+        )?;
+        let p = g.path.clone();
+        guards.push(g);
+        p
+    };
+    drop(signer_key_in);
+
+    let (mut export_staging, mut export_dest, mut words_out_staging, mut payment_out_path) =
+        (None, None, None, None);
+    let effective_action = match req.action {
+        SealAction::AccountExport { .. } => {
+            let dest = req.backup_dest_path.as_deref().ok_or_else(|| {
+                SealError::new("seal_unsafe_path", "Backup destination path is required.")
+            })?;
+            export_dest = Some(validate_safe_path(dest, true)?);
+            let stg = state_dir.join(format!("export-{}.json", uuid::Uuid::new_v4()));
+            guards.push(TempFileGuard {
+                path: stg.clone(),
+                zeroize_bytes: 0,
+            });
+            export_staging = Some(stg.clone());
+            SealAction::AccountExport {
+                output_path: stg.to_string_lossy().into_owned(),
+            }
+        }
+        SealAction::AccountNew { .. } => {
+            let wp = state_dir.join(format!("words-{}.txt", uuid::Uuid::new_v4()));
+            guards.push(TempFileGuard {
+                path: wp.clone(),
+                zeroize_bytes: 4096,
+            });
+            words_out_staging = Some(wp.clone());
+            SealAction::AccountNew {
+                words_out: wp.to_string_lossy().into_owned(),
+            }
+        }
+        SealAction::AccountImportBackup { input_path } => {
+            let raw = read_regular_file_nofollow(Path::new(&input_path), MAX_BACKUP_BYTES)?;
+            let _ = validate_encrypted_backup_bytes(&raw)?;
+            let g = write_ephemeral_secret(&work_dir, "import", &raw)?;
+            let p = g.path.to_string_lossy().into_owned();
+            guards.push(g);
+            SealAction::AccountImportBackup { input_path: p }
+        }
+        SealAction::AccountImportWords { .. } => {
+            let words = recovery_words_in.unwrap_or_else(|| Zeroizing::new(String::new()));
+            ensure(
+                words.split_whitespace().count() == 24 && words.is_ascii(),
+                "seal_invalid_words",
+                "Recovery import requires exactly 24 ASCII words.",
+            )?;
+            let g = write_ephemeral_secret(&work_dir, "words-in", words.as_bytes())?;
+            let p = g.path.to_string_lossy().into_owned();
+            guards.push(g);
+            SealAction::AccountImportWords { words_file: p }
+        }
+        SealAction::PaymentSend {
+            position,
+            shares,
+            recipient_seal,
+            direct_final,
+            execute,
+            ..
+        } => {
+            let p = state_dir
+                .join(format!("payment-{}.json", uuid::Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned();
+            if execute {
+                payment_out_path = Some(p.clone());
+            }
+            SealAction::PaymentSend {
+                position,
+                shares,
+                recipient_seal,
+                output_path: p,
+                direct_final,
+                execute,
+            }
+        }
+        other => other,
+    };
+
+    let mut invocation = build_cli_invocation(
+        &effective_action,
+        req.security_profile,
+        req.offline_session_enforced,
+        req.tor_socks_proxy.as_deref(),
+        &req.rpc_url,
+        &config_path.to_string_lossy(),
+        &db_path.to_string_lossy(),
+        &key_file_path.to_string_lossy(),
+        &state_dir.to_string_lossy(),
+        req.touch_id_confirmed,
+        req.host_ram_bytes.unwrap_or(16 * 1_073_741_824),
+    )?;
+    let needs_prover = invocation.executes_on_chain
+        || matches!(
+            effective_action,
+            SealAction::RfqLegPreview { execute: true, .. }
+        );
+    ensure(
+        !needs_prover || invocation.prover_memory.sufficient,
+        "seal_insufficient_memory",
+        "SEAL prover requires at least 750 MiB of available RAM. Pause local AI models and retry.",
+    )?;
+
+    let bridge = if matches!(effective_action, SealAction::AccountExport { .. }) {
+        SealLoopbackRpcBridge::start(RpcBridgeMode::OfflineChainIdOnly, None).await?
+    } else {
+        let normalized_tor = invocation
+            .tor_proxy_env
+            .strip_prefix("unix://")
+            .or_else(|| invocation.tor_proxy_env.strip_prefix("unix:"))
+            .unwrap_or(&invocation.tor_proxy_env)
+            .to_string();
+        let resolver = TorSocksResolver::new(Some(normalized_tor));
+        let client = resolver.build_http_client(
+            true,
+            Duration::from_secs(25),
+            Some("cloak-seal/0.2"),
+            "Start Cloak's isolated Tor transport first.",
+            |m| SealError::new("seal_needs_tor", m),
+            |m| SealError::new("seal_rpc_bridge_error", m),
+        )?;
+        SealLoopbackRpcBridge::start(
+            RpcBridgeMode::TorPinnedSepolia {
+                client,
+                upstream_url: req.rpc_url.trim().into(),
+            },
+            Some(resolver),
+        )
+        .await?
+    };
+
+    if let Some(idx) = invocation.argv.iter().position(|a| a == "--rpc-url")
+        && idx + 1 < invocation.argv.len()
+    {
+        invocation.argv[idx + 1] = bridge.url();
+    }
+    let sbpl = build_loopback_rpc_seatbelt_profile(&state_dir.to_string_lossy(), bridge.port)?;
+    let (exit_code, stdout, stderr) = run_sandboxed_process(
+        &staged_bin_path,
+        &invocation.argv,
+        &sbpl,
+        &state_dir,
+        req.timeout_secs.unwrap_or(120).clamp(5, 300),
+    )
+    .await?;
+    drop(bridge);
+    drop(staged_bin_guard);
+
+    let raw_stdout = String::from_utf8_lossy(&stdout);
+    let mut data = if !raw_stdout.trim().is_empty() {
+        parse_cli_envelope(&raw_stdout)?
+    } else if exit_code == 0 {
+        return err(
+            "seal_invalid_envelope",
+            "SEAL worker exited without emitting a JSON envelope.",
+        );
+    } else {
+        let detail = redact_seal_secrets(&String::from_utf8_lossy(&stderr));
+        return err(
+            "seal_cli_error",
+            if detail.trim().is_empty() {
+                format!("SEAL worker exited with status {exit_code}.")
+            } else {
+                detail
+            },
+        );
+    };
+    if let Some(map) = data.as_object_mut() {
+        map.remove("wordsFile");
+    }
+    ensure(
+        exit_code == 0,
+        "seal_cli_error",
+        format!("SEAL worker exited with status {exit_code}."),
+    )?;
+
+    let balances = if matches!(
+        effective_action,
+        SealAction::Balance
+            | SealAction::Sync
+            | SealAction::AccountImportBackup { .. }
+            | SealAction::AccountImportWords { .. }
+    ) {
+        Some(parse_balance_envelope(&raw_stdout)?)
+    } else {
+        None
+    };
+    let backup_receipt = if let (Some(stg), Some(dest)) = (export_staging, export_dest) {
+        let exported = read_regular_file_nofollow(&stg, MAX_BACKUP_BYTES)?;
+        Some(write_encrypted_backup_atomic(&dest, &exported)?)
+    } else {
+        None
+    };
+    let recovery_words = if let Some(wp) = words_out_staging {
+        let raw_w = Zeroizing::new(read_regular_file_nofollow(&wp, 4096)?);
+        let text = String::from_utf8_lossy(&raw_w).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+    drop(guards);
+    Ok(SealExecuteResult {
+        data,
+        balances,
+        backup_receipt,
+        recovery_words,
+        payment_file_path: payment_out_path,
+        prover_memory: invocation.prover_memory,
+        disclosures: invocation.disclosures,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn run_sandboxed_process(
+    binary: &Path,
+    argv: &[String],
+    seatbelt_profile: &str,
+    state_dir: &Path,
+    timeout_secs: u64,
+) -> Result<(i32, Vec<u8>, Vec<u8>), SealError> {
+    let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(seatbelt_profile)
+        .arg(binary)
+        .args(argv)
+        .current_dir(state_dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", state_dir)
+        .env("TMPDIR", state_dir)
+        .env("NO_PROXY", "*")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            SealError::new(
+                "seal_launch_failed",
+                format!("Could not start SEAL worker: {e}"),
+            )
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| SealError::new("seal_launch_failed", "Missing stdout."))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| SealError::new("seal_launch_failed", "Missing stderr."))?;
+    let out_task = tokio::spawn(read_bounded_pipe(stdout, MAX_CLI_OUTPUT_BYTES));
+    let err_task = tokio::spawn(async move {
+        let (mut collected, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let rem = MAX_STDERR_BYTES.saturating_sub(collected.len());
+            if rem > 0 {
+                collected.extend_from_slice(&buf[..n.min(rem)]);
+            }
+        }
+        collected
+    });
+    let (out_abort, err_abort) = (out_task.abort_handle(), err_task.abort_handle());
+    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let out = out_task.await.unwrap_or(Ok(Vec::new()));
+        if out.is_err() {
+            err_abort.abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return err(
+                "seal_output_too_large",
+                "SEAL worker output exceeded 1 MiB safety limit.",
+            );
+        }
+        let status = child.wait().await.map_err(|e| {
+            SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
+        })?;
+        Ok((
+            status.code().unwrap_or(-1),
+            out.unwrap(),
+            err_task.await.unwrap_or_default(),
+        ))
+    })
+    .await;
+    match wait_res {
+        Ok(res) => res,
+        Err(_) => {
+            out_abort.abort();
+            err_abort.abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            err(
+                "seal_worker_timeout",
+                "SEAL worker timed out and was stopped.",
+            )
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn run_sandboxed_process(
+    _binary: &Path,
+    _argv: &[String],
+    _seatbelt_profile: &str,
+    _state_dir: &Path,
+    _timeout_secs: u64,
+) -> Result<(i32, Vec<u8>, Vec<u8>), SealError> {
+    err(
+        "seal_unsupported_platform",
+        "Confined SEAL worker execution is currently available on macOS only.",
+    )
+}

@@ -69,11 +69,15 @@ impl std::fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
-fn err<T>(code: &'static str, msg: impl Into<String>) -> Result<T, SealError> {
+pub(crate) fn err<T>(code: &'static str, msg: impl Into<String>) -> Result<T, SealError> {
     Err(SealError::new(code, msg))
 }
 
-fn ensure(cond: bool, code: &'static str, msg: impl Into<String>) -> Result<(), SealError> {
+pub(crate) fn ensure(
+    cond: bool,
+    code: &'static str,
+    msg: impl Into<String>,
+) -> Result<(), SealError> {
     if cond { Ok(()) } else { err(code, msg) }
 }
 
@@ -200,6 +204,19 @@ pub enum SealAction {
     Balance,
     Sync,
     AccountAddress,
+    AccountNew {
+        words_out: String,
+    },
+    AccountImportBackup {
+        input_path: String,
+    },
+    AccountImportWords {
+        words_file: String,
+    },
+    PaymentList,
+    RfqPrecommitment {
+        position: String,
+    },
     Deposit {
         position: String,
         amount_atomic: String,
@@ -275,11 +292,54 @@ pub struct SealBackupReceipt {
     pub stack: String,
 }
 
-fn pins() -> &'static SealSepoliaPins {
+pub(crate) fn pins() -> &'static SealSepoliaPins {
     static PINS: OnceLock<SealSepoliaPins> = OnceLock::new();
     PINS.get_or_init(|| {
         serde_json::from_str(SEPOLIA_PINS_JSON).expect("valid seal-sepolia-pins.v1.json")
     })
+}
+
+/// Builds the canonical pinned Sepolia `testnet-config.json` document expected by upstream `seal-cli`.
+pub fn canonical_sepolia_config_json() -> Result<String, SealError> {
+    let p = pins();
+    let cfg = serde_json::json!({
+        "version": 1,
+        "local": false,
+        "deploymentId": p.deployment_id,
+        "chainId": p.chain_id,
+        "chainName": "Ethereum Sepolia",
+        "rpcUrl": p.default_rpc_url,
+        "rpcPolicy": {
+            "checkpoint": {
+                "number": p.deployment_block,
+                "hash": p.checkpoint_hash,
+            },
+            "maxHeadAgeSeconds": 300,
+            "maxHeadLagBlocks": 8,
+            "requestTimeoutMs": 8000
+        },
+        "pool": p.pool,
+        "aavePool": p.aave_pool,
+        "sealPool": {
+            "chainId": p.chain_id,
+            "deploymentBlock": p.deployment_block,
+            "fromBlock": p.deployment_block,
+            "aavePool": p.aave_pool,
+            "pool": p.pool,
+            "intentAdapter": p.intent_adapter,
+            "rfqAdapter": p.rfq_adapter,
+            "convertAdapter": p.convert_adapter,
+            "positions": p.positions,
+            "codeHashes": p.code_hashes,
+        },
+        "codeHashes": p.code_hashes,
+        "relayerUrl": p.relayer_url,
+    });
+    let text = serde_json::to_string_pretty(&cfg).map_err(|_| {
+        SealError::new("seal_invalid_config", "Failed to serialize Sepolia config.")
+    })?;
+    let _ = validate_deployment_config(&text, None)?;
+    Ok(text)
 }
 
 pub fn check_prover_memory(
@@ -748,7 +808,7 @@ fn validate_seatbelt_literal(raw: &str) -> Result<(), SealError> {
     )
 }
 
-fn validate_safe_path(raw: &str, check_symlinks: bool) -> Result<String, SealError> {
+pub(crate) fn validate_safe_path(raw: &str, check_symlinks: bool) -> Result<String, SealError> {
     let trimmed = raw.trim();
     ensure(
         !trimmed.starts_with('-'),
@@ -773,31 +833,30 @@ fn validate_safe_path(raw: &str, check_symlinks: bool) -> Result<String, SealErr
             .skip(1)
             .take_while(|a| !a.as_os_str().is_empty() && *a != Path::new("/"))
         {
-            let is_allowed_macos_link = matches!(anc.to_str(), Some("/var" | "/tmp" | "/etc"));
-            ensure(
-                !fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink())
-                    || is_allowed_macos_link,
-                "seal_symlink_rejected",
-                "Refused path traversing a symbolic link.",
-            )?;
-        }
-        #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && let Ok(pmd) = fs::symlink_metadata(parent)
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = pmd.permissions().mode();
-            ensure(
-                (mode & 0o002) == 0 || (mode & 0o1000) != 0,
-                "seal_unsafe_path",
-                "Refused world-writable parent directory.",
-            )?;
+            if let Ok(md) = fs::symlink_metadata(anc) {
+                let is_allowed_macos_link = matches!(anc.to_str(), Some("/var" | "/tmp" | "/etc"));
+                ensure(
+                    !md.file_type().is_symlink() || is_allowed_macos_link,
+                    "seal_symlink_rejected",
+                    "Refused path traversing a symbolic link.",
+                )?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = md.permissions().mode();
+                    ensure(
+                        (mode & 0o002) == 0 || (mode & 0o1000) != 0,
+                        "seal_unsafe_path",
+                        "Refused path under a world-writable directory.",
+                    )?;
+                }
+            }
         }
     }
     Ok(trimmed.into())
 }
 
-fn canonicalize_seatbelt_path(raw: &str) -> Result<String, SealError> {
+pub(crate) fn canonicalize_seatbelt_path(raw: &str) -> Result<String, SealError> {
     let path = Path::new(raw);
     let resolved = if let Ok(canon) = fs::canonicalize(path) {
         canon.to_string_lossy().into_owned()
@@ -913,6 +972,21 @@ pub fn build_seatbelt_profile(work_dir: &str, tor_socks_proxy: &str) -> Result<S
     Ok(format!("{base}{net_rule}"))
 }
 
+pub fn build_loopback_rpc_seatbelt_profile(
+    writable_state_dir: &str,
+    loopback_port: u16,
+) -> Result<String, SealError> {
+    ensure(
+        loopback_port > 0,
+        "seal_needs_tor",
+        "Loopback RPC bridge port must be positive.",
+    )?;
+    let base = build_offline_seatbelt_profile(writable_state_dir)?;
+    Ok(format!(
+        r#"{base}(allow network-outbound (remote tcp "localhost:{loopback_port}"))"#
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_cli_invocation(
     action: &SealAction,
@@ -977,6 +1051,50 @@ pub fn build_cli_invocation(
         SealAction::Balance => argv.push("balance".into()),
         SealAction::Sync => argv.push("sync".into()),
         SealAction::AccountAddress => argv.extend(["account".into(), "address".into()]),
+        SealAction::AccountNew { words_out } => {
+            tid(true, "creating a new SEAL account")?;
+            req_tid = true;
+            argv.extend([
+                "account".into(),
+                "new".into(),
+                "--words-out".into(),
+                validate_safe_path(words_out, true)?,
+            ]);
+            disclosures.push(BACKUP_WARNING.into());
+        }
+        SealAction::AccountImportBackup { input_path } => {
+            tid(true, "importing an encrypted SEAL backup")?;
+            req_tid = true;
+            argv.extend([
+                "account".into(),
+                "import".into(),
+                validate_safe_path(input_path, true)?,
+            ]);
+        }
+        SealAction::AccountImportWords { words_file } => {
+            tid(true, "restoring a SEAL account from 24 words")?;
+            req_tid = true;
+            argv.extend([
+                "--words-file".into(),
+                validate_safe_path(words_file, true)?,
+                "account".into(),
+                "import".into(),
+                "--words".into(),
+            ]);
+            disclosures.push(BACKUP_WARNING.into());
+        }
+        SealAction::PaymentList => argv.extend(["payment".into(), "list".into()]),
+        SealAction::RfqPrecommitment { position } => {
+            tid(true, "creating an RFQ precommitment")?;
+            req_tid = true;
+            argv.extend([
+                "rfq".into(),
+                "precommitment".into(),
+                "--position".into(),
+                validate_position_arg(position)?,
+            ]);
+            disclosures.push(BACKUP_WARNING.into());
+        }
         SealAction::Deposit {
             position,
             amount_atomic,
@@ -984,6 +1102,11 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "executing a deposit")?;
+            ensure(
+                !*execute || min_shares.is_some(),
+                "seal_min_required",
+                "Run a dry-run deposit quote first and pass minShares when executing.",
+            )?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "deposit".into(),
@@ -1003,6 +1126,11 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "executing a withdrawal")?;
+            ensure(
+                !*execute || min_assets.is_some(),
+                "seal_min_required",
+                "Run a dry-run withdrawal quote first and pass minAssets when executing.",
+            )?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "withdraw".into(),
@@ -1026,6 +1154,11 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "converting to/from Aave V3")?;
+            ensure(
+                !*execute || min_shares.is_some(),
+                "seal_min_required",
+                "Run a dry-run conversion quote first and pass minShares when executing.",
+            )?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "convert".into(),
@@ -1160,15 +1293,8 @@ pub fn build_cli_invocation(
     })
 }
 
-/// Atomically writes a cryptographically validated encrypted `seal-account` backup (`0600` + `O_NOFOLLOW`).
-///
-/// Matches upstream `seal-cli/src/store.rs`: exact 4-key JSON object (`format: "seal-account"`,
-/// `stack: "hash-based"`, `nonce`: base64-encoded 12-byte AES-256-GCM nonce, `ciphertext`:
-/// base64-encoded AES-256-GCM ciphertext >= 17 bytes including 16-byte auth tag).
-pub fn write_encrypted_backup_atomic(
-    dest_path: &str,
-    bytes: &[u8],
-) -> Result<SealBackupReceipt, SealError> {
+/// Validates a `seal-account` AES-256-GCM encrypted backup payload matching upstream `seal-cli/src/store.rs`.
+pub fn validate_encrypted_backup_bytes(bytes: &[u8]) -> Result<(String, String), SealError> {
     ensure(
         !bytes.is_empty() && bytes.len() <= MAX_BACKUP_BYTES,
         "seal_invalid_backup",
@@ -1198,13 +1324,14 @@ pub fn write_encrypted_backup_atomic(
         "seal_invalid_backup",
         "Refused backup: expected encrypted seal-account (hash-based) envelope with 12-byte base64 AES-256-GCM nonce and ciphertext.",
     )?;
+    Ok((format.into(), stack.into()))
+}
 
-    let clean = validate_safe_path(dest_path, true)?;
-    let dest = Path::new(&clean);
+pub(crate) fn write_atomic_owner_file(dest: &Path, bytes: &[u8]) -> Result<(), SealError> {
     let parent = dest.parent().ok_or_else(|| {
-        SealError::new("seal_unsafe_path", "Backup path has no parent directory.")
+        SealError::new("seal_unsafe_path", "Target path has no parent directory.")
     })?;
-    let tmp = parent.join(format!(".cloak-seal-backup-{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = parent.join(format!(".cloak-seal-atomic-{}.tmp", uuid::Uuid::new_v4()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1215,12 +1342,12 @@ pub fn write_encrypted_backup_atomic(
     let mut file = opts.open(&tmp).map_err(|e| {
         SealError::new(
             "seal_backup_io",
-            format!("Cannot create backup temp file: {e}"),
+            format!("Cannot create atomic temp file: {e}"),
         )
     })?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&tmp);
-        return err("seal_backup_io", format!("Backup write failed: {e}"));
+        return err("seal_backup_io", format!("Atomic write failed: {e}"));
     }
     drop(file);
     if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1232,14 +1359,25 @@ pub fn write_encrypted_backup_atomic(
     }
     if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
-        return err("seal_backup_io", format!("Atomic backup save failed: {e}"));
+        return err("seal_backup_io", format!("Atomic save failed: {e}"));
     }
+    Ok(())
+}
+
+/// Atomically writes a cryptographically validated encrypted `seal-account` backup (`0600` + `O_NOFOLLOW`).
+pub fn write_encrypted_backup_atomic(
+    dest_path: &str,
+    bytes: &[u8],
+) -> Result<SealBackupReceipt, SealError> {
+    let (format, stack) = validate_encrypted_backup_bytes(bytes)?;
+    let clean = validate_safe_path(dest_path, true)?;
+    write_atomic_owner_file(Path::new(&clean), bytes)?;
     Ok(SealBackupReceipt {
         path: clean,
         bytes: bytes.len(),
         sha256_hex: hex::encode(Sha256::digest(bytes)),
         mode_octal: "0600".into(),
-        format: format.into(),
-        stack: stack.into(),
+        format,
+        stack,
     })
 }

@@ -145,6 +145,9 @@ fn seal_dispatch_strictly_matches_dev_private_funds_feature() {
             "seal.plan_command",
             "seal.parse_envelope",
             "seal.write_backup",
+            "seal.verify_binary",
+            "seal.verify_backup",
+            "seal.execute",
         ] {
             let res = invoke(op, json!({}));
             assert_eq!(res["ok"], false, "{op}: {res}");

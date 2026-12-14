@@ -2157,6 +2157,30 @@ fn dispatch_seal(op: &str, params: Value) -> FfiResult {
                     .map_err(map_err)?,
             )
         }
+        "seal.verify_binary" => {
+            let p = ffi_params!(params; binary_path: String, expected_sha256: String);
+            val(
+                cloak_core::seal_exec::verify_pinned_binary(&p.binary_path, &p.expected_sha256)
+                    .map_err(map_err)?,
+            )
+        }
+        "seal.verify_backup" => {
+            let p = ffi_params!(params; backup_path: String);
+            val(cloak_core::seal_exec::verify_backup_file(&p.backup_path).map_err(map_err)?)
+        }
+        "seal.execute" => {
+            let mut req: cloak_core::seal_exec::SealExecuteRequest =
+                serde_json::from_value(params)
+                    .map_err(|e| FfiError::invalid(format!("invalid seal.execute params: {e}")))?;
+            let (profile, offline) =
+                effective_science_policy(req.security_profile, req.offline_session_enforced);
+            req.security_profile = profile;
+            req.offline_session_enforced = offline;
+            req.host_ram_bytes = Some(default_host_ram_bytes(req.host_ram_bytes));
+            val(ffi_runtime()
+                .block_on(cloak_core::seal_exec::execute_confined(req))
+                .map_err(map_err)?)
+        }
         _ => Err(FfiError::new("unknown_op", format!("unsupported seal op: {op}"))),
     }
 }
