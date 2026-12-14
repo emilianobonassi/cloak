@@ -142,6 +142,7 @@ public struct CloudUsageReceipt: Codable, Sendable, Equatable {
         fundingKind: SpendFundingKind = .accountCredit,
         promptTokens: Int?,
         answerTokens: Int?,
+        cachedInputTokens: Int? = nil,
         inputPerMillionUSD: Decimal? = nil,
         outputPerMillionUSD: Decimal? = nil
     ) -> CloudUsageReceipt {
@@ -159,7 +160,8 @@ public struct CloudUsageReceipt: Codable, Sendable, Equatable {
                 railLabel: rail,
                 note: "Estimated \(ArcUSDC(microUnits: est).formattedUSD) compute value from token counts (\(rail)).",
                 promptTokens: promptTokens,
-                completionTokens: answerTokens
+                completionTokens: answerTokens,
+                cachedInputTokens: cachedInputTokens
             )
         }
         let tokNote = (promptTokens != nil || answerTokens != nil)
@@ -173,7 +175,8 @@ public struct CloudUsageReceipt: Codable, Sendable, Equatable {
             railLabel: rail,
             note: "\(rail) did not report request cost\(tokNote).",
             promptTokens: promptTokens,
-            completionTokens: answerTokens
+            completionTokens: answerTokens,
+            cachedInputTokens: cachedInputTokens
         )
     }
     public static func unresolvedProvider(

@@ -225,7 +225,7 @@ extension Chat {
             let data = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/models", method: "GET", body: nil)
             let parsed = Self.parseCompatModels(data)
             compatModels[provider] = parsed
-            if settings.compatChatModels[provider.rawValue] == nil, let first = parsed.first {
+            if provider != .pearl, settings.compatChatModels[provider.rawValue] == nil, let first = parsed.first {
                 settings.setCompatModel(first.id, for: provider)
             }
         } catch {

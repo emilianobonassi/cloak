@@ -62,7 +62,7 @@ struct PrivateCloudPane: View {
                         #endif
                         case .near: nearSections
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
-                        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes:
+                        case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
@@ -76,7 +76,7 @@ struct PrivateCloudPane: View {
                             if !settings.walletTermsAccepted { Section { walletTermsPrompt } }
                             else { if !running { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }; VWallet(payer: payer, settings: settings, running: running) }
                         }
-                        if [.boundless, .surplus, .venice, .near, .phala, .orbio, .openGradient, .zkapi].contains(activeProvider) {
+                        if [.boundless, .surplus, .venice, .near, .phala, .pearl, .orbio, .openGradient, .zkapi].contains(activeProvider) {
                             let modes = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running).modes(for: activeProvider)
                             if !modes.isEmpty { Section { ProviderPrivacyModesView(modes: modes) } }
                         }
@@ -233,7 +233,7 @@ struct PrivateCloudPane: View {
         guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
-        case .wallets, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
+        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }
@@ -258,6 +258,7 @@ struct PrivateCloudPane: View {
         .deepInfra: ("deepinfra", .deepinfra, .deepInfra, "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models."),
         .akashMl: ("akashml", .akashml, .akashMl, "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none."),
         .chutes: ("chutes", .chutes, .chutes, "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback."),
+        .pearl: ("pearl", .pearl, .pearl, "Prepaid USD credits (HTTP 402 on exhaustion). Store prompts: Unknown / user declared — verify in platform.pearlresearch.ai. Dynamic GET /models with zero silent fallback."),
     ]
 
     @ViewBuilder private func compatSections(providerID: String, keychain: ProviderKeychain, route: Door.MacRoute, running: Bool, note: String) -> some View {
@@ -276,9 +277,12 @@ struct PrivateCloudPane: View {
         if providerID == "prime_inference" && settings.primeTor && !running {
             Section { InlineStartTorBanner(message: "Prime Inference is set to route through Tor, and Tor isn't running.", supervisor: supervisor, settings: settings) }
         }
+        if providerID == "pearl" && settings.pearlTor && !running {
+            Section { InlineStartTorBanner(message: "Pearl is set to route through Tor, and Tor isn't running.", supervisor: supervisor, settings: settings) }
+        }
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
         Section {
-            CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.effectiveSecurityProfile.allowsTokenInference, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
+            CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.effectiveSecurityProfile.allowsTokenInference, torBlocked: (providerID == "prime_inference" && settings.primeTor && !running) || (providerID == "pearl" && settings.pearlTor && !running), chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
         } footer: { Text(providerID == "chutes" && settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — chat sends fail closed with HTTP 501 until E2EE session negotiation is wired." : note) }
         compatRoutingSection(providerID: providerID)
     }
@@ -337,6 +341,22 @@ struct PrivateCloudPane: View {
         case "chutes":
             Section { Toggle("Require Attested ML-KEM-768 E2EE (fail-closed)", isOn: $settings.chutesE2EEEnabled) }
                 header: { Text("Transport") } footer: { Text("Live E2EE session negotiation is not yet wired; turning this on blocks Standard HTTPS fallback with HTTP 501.") }
+        case "pearl":
+            let residency = PearlResidency(rawValue: settings.pearlResidency) ?? .global
+            let posture = PearlStorePromptsPosture(rawValue: settings.pearlStorePrompts) ?? .unknownUserDeclared
+            Section {
+                LabeledContent("Residency") { Text(verbatim: residency.title).foregroundStyle(.secondary) }
+                LabeledContent("Data Posture") { Text(verbatim: posture.pickerTitle).foregroundStyle(.secondary) }
+                LabeledContent("Tor Routing") { Text(settings.pearlTor ? "Fail-closed via Tor" : "Direct HTTPS").foregroundStyle(.secondary) }
+                HStack(spacing: 8) {
+                    Button("Configure in Pearl Workspace…") {
+                        AppDelegate.current?.mainSelection.localWorkTab = .pearl
+                        AppDelegate.current?.mainSelection.navigate(to: .localWork)
+                    }.buttonStyle(.cloakProminent).controlSize(.small)
+                    Button("Top Up Credits…") { pendingExternalURL = PearlConstants.dashboardURL }.controlSize(.small)
+                }
+            } header: { Text("Residency & Workspace") }
+            footer: { Text(verbatim: "\(posture.honestyLabel). Prepaid USD billing via platform.pearlresearch.ai (no crypto wallet).") }
         default: EmptyView()
         }
     }
@@ -420,17 +440,22 @@ private struct CloudAPIKeyRow: View {
     @State private var confirmingRemove = false
     @State private var errorMessage: String?
     @State private var testStatus: (ok: Bool, text: String)?
+    @State private var activeTask: Task<Void, Never>?
     @FocusState private var keyFocused: Bool
 
     private func loadStatus() async {
+        let targetID = ops.id
         loaded = false
         readFailed = false
         errorMessage = nil
         testStatus = nil
         do {
-            hasKey = try await ops.load()
+            let present = try await ops.load()
+            guard !Task.isCancelled, ops.id == targetID else { return }
+            hasKey = present
             loaded = true
         } catch {
+            guard !Task.isCancelled, ops.id == targetID else { return }
             hasKey = false
             readFailed = true
             loaded = true
@@ -441,33 +466,44 @@ private struct CloudAPIKeyRow: View {
     private func saveKey() {
         let k = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty, !busy else { return }
+        let targetID = ops.id, route = ops.route
         busy = true
         errorMessage = nil
         testStatus = nil
-        Task {
-            defer { busy = false }
+        activeTask?.cancel()
+        activeTask = Task {
+            defer { if self.ops.id == targetID { self.busy = false } }
             do {
                 try await ops.save(k)
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 draft = ""
                 hasKey = true
                 replacing = false
+                if let route { AppDelegate.current?.door.invalidateModelsCache(route: route) }
             } catch {
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 errorMessage = "Couldn't save the key."
             }
         }
     }
 
     private func removeKey() {
+        guard !busy, !testing else { return }
+        let targetID = ops.id, route = ops.route
         busy = true
         errorMessage = nil
         testStatus = nil
-        Task {
-            defer { busy = false }
+        activeTask?.cancel()
+        activeTask = Task {
+            defer { if self.ops.id == targetID { self.busy = false } }
             do {
                 try await ops.remove()
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 hasKey = false
                 replacing = false
+                if let route { AppDelegate.current?.door.invalidateModelsCache(route: route) }
             } catch {
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 errorMessage = "Couldn't remove the key."
             }
         }
@@ -475,12 +511,14 @@ private struct CloudAPIKeyRow: View {
 
     private func testConnection() {
         guard let route = ops.route, !testing else { return }
+        let targetID = ops.id
         testing = true
         testStatus = nil
         errorMessage = nil
         let started = ContinuousClock.now
-        Task {
-            defer { testing = false }
+        activeTask?.cancel()
+        activeTask = Task {
+            defer { if self.ops.id == targetID { self.testing = false } }
             do {
                 let data = try await AppDelegate.compatDoorHTTP(
                     route: route,
@@ -488,16 +526,28 @@ private struct CloudAPIKeyRow: View {
                     method: "GET",
                     body: nil
                 )
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 let elapsed = started.duration(to: .now).components
                 let ms = max(1, Int((elapsed.seconds * 1000) + (elapsed.attoseconds / 1_000_000_000_000_000)))
                 let root = try? JSONSerialization.jsonObject(with: data)
                 let list = ((root as? [String: Any])?["data"] as? [Any]) ?? (root as? [Any])
                 let count = list?.count ?? 0
-                let preview = ((list?.first as? [String: Any])?["id"] as? String).map { " · e.g. \($0)" } ?? ""
-                testStatus = ops.chutesE2EE
-                    ? (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(ms) ms · \(count) models)")
-                    : (count > 0, "Catalog reachable · \(ms) ms · \(count) \(count == 1 ? "model" : "models")\(preview)")
+                let countLabel = PearlFormatting.formatCount(count, singular: "model", plural: "models")
+                let firstModel = ((list?.first as? [String: Any])?["id"] as? String).map { id in
+                    id.count > 44 ? "\(id.prefix(20))…\(id.suffix(20))" : id
+                }
+                let preview = firstModel.map { " · e.g. \($0)" } ?? ""
+                if ops.chutesE2EE {
+                    testStatus = (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(PearlFormatting.formatLatencyMs(ms)) · \(countLabel))")
+                } else if count == 0 {
+                    testStatus = (false, "Catalog reachable · \(PearlFormatting.formatLatencyMs(ms)) · 0 models returned")
+                } else {
+                    testStatus = (true, "Catalog reachable · \(PearlFormatting.formatLatencyMs(ms)) · \(countLabel)\(preview)")
+                }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled, self.ops.id == targetID else { return }
                 testStatus = (false, error.localizedDescription)
             }
         }
@@ -515,15 +565,16 @@ private struct CloudAPIKeyRow: View {
                     }.overhanging()
                 }
             } else if hasKey && !replacing && draft.isEmpty {
-                HStack(spacing: 8) {
+                let titleRow = HStack(spacing: 8) {
                     if ops.inlineLabel {
                         Text(verbatim: "\(ops.label) API Key").lineLimit(1)
-                        Spacer(minLength: 8)
                     }
                     StatusPill(
                         ops.chutesE2EE ? "E2EE blocked (501)" : "Saved",
                         ops.chutesE2EE ? .attention : .ready
                     ).fixedSize()
+                }
+                let actionRow = HStack(spacing: 8) {
                     if ops.route != nil {
                         Button(testing ? "Testing…" : "Test", action: testConnection)
                             .controlSize(.small)
@@ -549,6 +600,14 @@ private struct CloudAPIKeyRow: View {
                     .controlSize(.small)
                     .fixedSize()
                     .disabled(busy || testing)
+                }
+                if ops.inlineLabel {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { titleRow; Spacer(minLength: 8); actionRow }
+                        VStack(alignment: .leading, spacing: 6) { titleRow; actionRow }
+                    }
+                } else {
+                    HStack(spacing: 8) { titleRow; actionRow }
                 }
             } else {
                 let field = SecureField(
@@ -580,7 +639,7 @@ private struct CloudAPIKeyRow: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
                             HStack(spacing: 0) {
-                                Text(verbatim: "\(ops.label) API Key").fixedSize()
+                                Text(verbatim: "\(ops.label) API Key").lineLimit(1)
                                 Spacer(minLength: 8)
                             }
                             .contentShape(Rectangle())
@@ -609,7 +668,7 @@ private struct CloudAPIKeyRow: View {
                     Image(systemName: testStatus.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.caption2)
                     Text(verbatim: testStatus.text)
-                        .font(.caption)
+                        .font(.caption.monospacedDigit())
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(testStatus.ok ? .green : .orange)
@@ -620,10 +679,14 @@ private struct CloudAPIKeyRow: View {
             }
         }
         .task(id: ops.id) {
+            activeTask?.cancel(); activeTask = nil
             replacing = false
             draft = ""
+            busy = false
+            testing = false
             await loadStatus()
         }
+        .onDisappear { activeTask?.cancel(); activeTask = nil }
         .alert("Remove Key", isPresented: $confirmingRemove) {
             Button("Remove", role: .destructive, action: removeKey)
             Button("Cancel", role: .cancel) {}

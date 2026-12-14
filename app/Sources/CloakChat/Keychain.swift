@@ -45,9 +45,14 @@ public struct ProviderKeychain: Sendable {
     public static let akashml = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.akashml"), account: "akashml", label: "Regents Cloak AkashML key")
     public static let phala = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.phala"), account: "phala", label: "Regents Cloak Phala key")
     public static let chutes = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.chutes"), account: "chutes", label: "Regents Cloak Chutes key")
+    public static let pearl = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.pearl"), account: "pearl", label: "Regents Cloak Pearl Inference key")
 
     private var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    public func hasSync() -> Bool {
+        KeychainStore.readAttributes(matching: item).status == errSecSuccess
     }
 
     @concurrent

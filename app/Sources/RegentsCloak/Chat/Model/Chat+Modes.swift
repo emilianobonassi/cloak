@@ -192,7 +192,7 @@ extension Chat {
         let p = activePayProvider(for: conversation)
         if p == .primeInference { return settings.primeTor }
         if p.usesOrbioTor { return settings.orbioTor }
-        if p == .primeInference { return settings.primeTor }
+        if p.usesPearlTor { return settings.pearlTor }
         return p.usesTokenTor ? settings.tokenTor : false
     }
 

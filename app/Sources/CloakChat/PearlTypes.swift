@@ -1,0 +1,530 @@
+import CloakControl
+import Darwin
+import Foundation
+
+public enum PearlConstants {
+    public static let globalBaseURL = "https://inference.pearlresearch.ai/v1"
+    public static let euBaseURL = "https://inference-eu.pearlresearch.ai/v1"
+    public static let dashboardURLString = "https://platform.pearlresearch.ai"
+    public static let dashboardURL = URL(string: dashboardURLString)!
+    public static let apiKeyPrefix = "sk-prl-infapi-"
+    public static let maxCustomURLLength = 2048
+}
+
+public enum PearlResidency: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case global, enterpriseEu, enterpriseCustom
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .global: "Global (US / Global)"
+        case .enterpriseEu: "Enterprise EU"
+        case .enterpriseCustom: "Enterprise Custom HTTPS"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .global: "Global"
+        case .enterpriseEu: "EU Residency"
+        case .enterpriseCustom: "Custom HTTPS"
+        }
+    }
+
+    public var defaultBaseURL: String? {
+        switch self {
+        case .global: PearlConstants.globalBaseURL
+        case .enterpriseEu: PearlConstants.euBaseURL
+        case .enterpriseCustom: nil
+        }
+    }
+}
+
+public enum PearlStorePromptsPosture: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case unknownUserDeclared, declaredOff, declaredOn
+    public var id: Self { self }
+
+    public var pickerTitle: String {
+        switch self {
+        case .unknownUserDeclared: "Unknown / verify in dashboard"
+        case .declaredOff: "User declared Off"
+        case .declaredOn: "User declared On"
+        }
+    }
+
+    public var honestyLabel: String {
+        switch self {
+        case .unknownUserDeclared: "Store prompts: Unknown / user declared"
+        case .declaredOff: "Store prompts: User declared Off (verify in Pearl dashboard)"
+        case .declaredOn: "Store prompts: User declared On (verify in Pearl dashboard)"
+        }
+    }
+}
+
+public enum PearlCapability: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case chat, completions, vision, tools, reasoning, structuredJson
+    public var id: Self { self }
+
+    public var badgeLabel: String {
+        switch self {
+        case .chat: "Chat"
+        case .completions: "Completions"
+        case .vision: "Vision"
+        case .tools: "Tools"
+        case .reasoning: "Reasoning"
+        case .structuredJson: "JSON Schema"
+        }
+    }
+}
+
+public struct PearlConnectionProfileDTO: Codable, Equatable, Sendable {
+    public var residency: PearlResidency
+    public var customBaseUrl: String?
+    public var storePrompts: PearlStorePromptsPosture
+    public var viaTor: Bool
+    public var selectedModelId: String?
+    public var maxConcurrency: UInt8
+    public var dailySpendCapMicroUsd: UInt64
+    public var perRequestCapMicroUsd: UInt64
+
+    public init(
+        residency: PearlResidency = .global, customBaseUrl: String? = nil,
+        storePrompts: PearlStorePromptsPosture = .unknownUserDeclared, viaTor: Bool = false,
+        selectedModelId: String? = nil, maxConcurrency: UInt8 = 4,
+        dailySpendCapMicroUsd: UInt64 = 25_000_000, perRequestCapMicroUsd: UInt64 = 2_000_000
+    ) {
+        self.residency = residency
+        self.customBaseUrl = customBaseUrl
+        self.storePrompts = storePrompts
+        self.viaTor = viaTor
+        self.selectedModelId = selectedModelId
+        self.maxConcurrency = maxConcurrency
+        self.dailySpendCapMicroUsd = dailySpendCapMicroUsd
+        self.perRequestCapMicroUsd = perRequestCapMicroUsd
+    }
+
+    public var resolvedEndpointDisplay: String {
+        if let fixed = residency.defaultBaseURL { return fixed }
+        let trimmed = customBaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Not configured" : trimmed
+    }
+}
+
+public struct PearlModelRecordDTO: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let ownedBy: String?
+    public let contextWindow: UInt64?
+    public let inputUsdPerMtok: Double?
+    public let outputUsdPerMtok: Double?
+    public let capabilities: [PearlCapability]
+
+    public init(
+        id: String, ownedBy: String? = nil, contextWindow: UInt64? = nil,
+        inputUsdPerMtok: Double? = nil, outputUsdPerMtok: Double? = nil,
+        capabilities: [PearlCapability] = [.chat]
+    ) {
+        self.id = id
+        self.ownedBy = ownedBy
+        self.contextWindow = contextWindow
+        self.inputUsdPerMtok = inputUsdPerMtok
+        self.outputUsdPerMtok = outputUsdPerMtok
+        self.capabilities = capabilities
+    }
+}
+
+public struct PearlCatalogSnapshotDTO: Codable, Equatable, Sendable {
+    public let residency: PearlResidency
+    public let endpointOrigin: String
+    public let keyFingerprintPrefix: String
+    public let fetchedAt: Date
+    public let models: [PearlModelRecordDTO]
+
+    public init(
+        residency: PearlResidency, endpointOrigin: String, keyFingerprintPrefix: String,
+        fetchedAt: Date, models: [PearlModelRecordDTO]
+    ) {
+        self.residency = residency
+        self.endpointOrigin = endpointOrigin
+        self.keyFingerprintPrefix = keyFingerprintPrefix
+        self.fetchedAt = fetchedAt
+        self.models = models
+    }
+}
+
+public struct PearlUsageReceiptDTO: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let timestamp: Date
+    public let residency: PearlResidency
+    public let endpointHost: String
+    public let modelId: String
+    public let upstreamRequestId: String?
+    public let promptTokens: UInt64?
+    public let completionTokens: UInt64?
+    public let cachedPromptTokens: UInt64?
+    public let reasoningTokens: UInt64?
+    public let estimatedMicroUsd: UInt64?
+    public let status: String
+    public let partialStream: Bool
+    public let clientStopped: Bool
+    public let storePromptsPosture: PearlStorePromptsPosture
+    public let redactedSummary: String
+
+    public init(
+        id: String = UUID().uuidString, timestamp: Date = .now, residency: PearlResidency,
+        endpointHost: String, modelId: String, upstreamRequestId: String? = nil,
+        promptTokens: UInt64? = nil, completionTokens: UInt64? = nil,
+        cachedPromptTokens: UInt64? = nil, reasoningTokens: UInt64? = nil,
+        estimatedMicroUsd: UInt64? = nil, status: String, partialStream: Bool = false,
+        clientStopped: Bool = false, storePromptsPosture: PearlStorePromptsPosture = .unknownUserDeclared,
+        redactedSummary: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.residency = residency
+        self.endpointHost = endpointHost
+        self.modelId = modelId
+        self.upstreamRequestId = upstreamRequestId
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.cachedPromptTokens = cachedPromptTokens
+        self.reasoningTokens = reasoningTokens
+        self.estimatedMicroUsd = estimatedMicroUsd
+        self.status = status
+        self.partialStream = partialStream
+        self.clientStopped = clientStopped
+        self.storePromptsPosture = storePromptsPosture
+        self.redactedSummary = redactedSummary
+    }
+}
+
+public struct PearlPersistedStateDTO: Codable, Equatable, Sendable {
+    public var profile: PearlConnectionProfileDTO
+    public var cachedCatalog: PearlCatalogSnapshotDTO?
+    public var recentReceipts: [PearlUsageReceiptDTO]
+    public var quarantinedCorruptPath: String?
+}
+
+public struct PearlSchemaValidationErrorDTO: Codable, Equatable, Identifiable, Sendable {
+    public let path: String
+    public let message: String
+    public var id: String { "\(path):\(message)" }
+
+    public init(path: String, message: String) {
+        self.path = path
+        self.message = message
+    }
+}
+
+public struct PearlSchemaValidationResultDTO: Codable, Equatable, Sendable {
+    public let valid: Bool
+    public let validatedBy: String
+    public let errors: [PearlSchemaValidationErrorDTO]
+
+    public init(valid: Bool, validatedBy: String = "Cloak", errors: [PearlSchemaValidationErrorDTO] = []) {
+        self.valid = valid
+        self.validatedBy = validatedBy
+        self.errors = errors
+    }
+}
+
+public enum PearlToolRiskTier: String, Codable, Equatable, Sendable {
+    case readOnly, mutating, highRisk, secretBearing
+
+    public var label: String {
+        switch self {
+        case .readOnly: "Read-only"
+        case .mutating: "Mutating"
+        case .highRisk: "High risk"
+        case .secretBearing: "Secret blocked"
+        }
+    }
+}
+
+public struct PearlToolApprovalDecisionDTO: Codable, Equatable, Sendable {
+    public let decision: String
+    public let riskTier: PearlToolRiskTier?
+    public let reason: String?
+}
+
+public struct PearlToolCallGateResultDTO: Codable, Equatable, Sendable {
+    public let toolName: String
+    public let canonicalArgsJson: String
+    public let riskTier: PearlToolRiskTier
+    public let decision: PearlToolApprovalDecisionDTO
+    public let schemaErrors: [PearlSchemaValidationErrorDTO]
+    public let detectedSecretKinds: [String]
+}
+
+// MARK: - Explicit Pearl State Machines (SM-15)
+
+public enum PearlConnectionState: Equatable, Sendable {
+    case unconfigured
+    case probing(generation: UInt64)
+    case connected(modelCount: Int, latencyMs: Int, host: String)
+    case authFailed(String)
+    case creditExhausted(String)
+    case residencyBlocked(String)
+    case profileBlocked(String)
+    case networkError(String)
+
+    public var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    public var badgeTitle: String {
+        switch self {
+        case .unconfigured: "Not connected"
+        case .probing: "Testing…"
+        case .connected(let n, _, _): "Connected · \(PearlFormatting.formatCount(n, singular: "model", plural: "models"))"
+        case .authFailed: "Auth error (401)"
+        case .creditExhausted: "Credit exhausted (402)"
+        case .residencyBlocked: "Residency blocked"
+        case .profileBlocked: "Blocked by Profile"
+        case .networkError: "Unavailable"
+        }
+    }
+}
+
+public enum PearlCatalogState: Equatable, Sendable {
+    case idle
+    case loading(generation: UInt64)
+    case loaded(PearlCatalogSnapshotDTO)
+    case stale(PearlCatalogSnapshotDTO, reason: String)
+    case failed(String)
+
+    public var snapshot: PearlCatalogSnapshotDTO? {
+        switch self {
+        case .loaded(let snap), .stale(let snap, _): snap
+        case .idle, .loading, .failed: nil
+        }
+    }
+}
+
+public enum PearlStreamState: Equatable, Sendable {
+    case idle
+    case preparing
+    case streaming(content: String, reasoning: String, emittedTokens: Bool)
+    case completed(content: String, reasoning: String, promptTokens: Int?, completionTokens: Int?, cachedTokens: Int?)
+    case partialStream(content: String, reasoning: String, reason: String)
+    case clientStopped(content: String, reasoning: String)
+    case failed(code: String, message: String, preCharge: Bool)
+
+    public var isInFlight: Bool {
+        switch self {
+        case .preparing, .streaming: true
+        default: false
+        }
+    }
+}
+
+public struct PearlToolApprovalItem: Identifiable, Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case pendingApproval, approved, denied, blocked(String)
+    }
+
+    public let id: UUID
+    public let createdAt: Date
+    public let toolName: String
+    public let canonicalArgsJSON: String
+    public let riskTier: PearlToolRiskTier
+    public let reason: String
+    public var status: Status
+
+    public init(
+        id: UUID = UUID(), createdAt: Date = .now, toolName: String, canonicalArgsJSON: String,
+        riskTier: PearlToolRiskTier, reason: String, status: Status = .pendingApproval
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.toolName = toolName
+        self.canonicalArgsJSON = canonicalArgsJSON
+        self.riskTier = riskTier
+        self.reason = reason
+        self.status = status
+    }
+}
+
+// MARK: - Deterministic Formatting, SSRF & Spend Cap Validation (/break-ui #7)
+
+public enum PearlFormatting {
+    private static let usdRateFormat = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
+
+    public static func formatCount(_ count: Int, singular: String, plural: String) -> String {
+        let clamped = max(0, count)
+        return "\(clamped.formatted(.number)) \(clamped == 1 ? singular : plural)"
+    }
+
+    public static func formatLatencyMs(_ ms: Int) -> String {
+        "\(max(1, ms).formatted(.number)) ms"
+    }
+
+    public static func formatMicroUSD(_ microUSD: UInt64?) -> String {
+        guard let microUSD else { return "Pricing unknown" }
+        return ArcUSDC(microUnits: microUSD).formattedUSD
+    }
+
+    public static func formatRatePerMillion(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite, rate >= 0 else { return "Pricing unknown" }
+        return "\(Decimal(rate).formatted(usdRateFormat)) / 1M"
+    }
+
+    public static func formatPricingPair(input: Double?, output: Double?) -> String {
+        guard let i = input, let o = output, i.isFinite, o.isFinite, i >= 0, o >= 0 else {
+            return "Pricing unknown"
+        }
+        return "\(Decimal(i).formatted(usdRateFormat)) in · \(Decimal(o).formatted(usdRateFormat)) out / 1M"
+    }
+
+    public static func formatContextWindow(_ tokens: UInt64?) -> String? {
+        guard let tokens, tokens > 0 else { return nil }
+        if tokens >= 1_000_000 { return String(format: "%.1fM ctx", Double(tokens) / 1_000_000.0) }
+        if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K ctx" }
+        return "\(tokens.formatted(.number)) ctx"
+    }
+
+    public static func clampedSpendProgress(spentMicroUSD: UInt64, capMicroUSD: UInt64) -> Double {
+        guard capMicroUSD > 0 else { return 0 }
+        let ratio = Double(spentMicroUSD) / Double(capMicroUSD)
+        return ratio.isFinite ? min(1.0, max(0.0, ratio)) : 1.0
+    }
+
+    public static func formatRelativeTimestamp(_ date: Date, now: Date = .now) -> String {
+        guard date.timeIntervalSince1970 > 0 else { return "Unknown" }
+        let delta = now.timeIntervalSince(date)
+        if abs(delta) < 60 { return "just now" }
+        if delta > 0 && delta < 3_600 { return "\(Int(delta / 60))m ago" }
+        if delta > 0 && delta < 86_400 { return "\(Int(delta / 3_600))h ago" }
+        if delta > 0 && delta < 7 * 86_400 { return "\(Int(delta / 86_400))d ago" }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private static func isDisallowedIPv4(_ b: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        let cgnat = b.0 == 100 && (b.1 & 0xC0) == 64
+        let bench = b.0 == 198 && (b.1 == 18 || b.1 == 19)
+        let doc = (b.0 == 192 && b.1 == 0 && b.2 == 2)
+            || (b.0 == 198 && b.1 == 51 && b.2 == 100)
+            || (b.0 == 203 && b.1 == 0 && b.2 == 113)
+        return b.0 == 0 || b.0 == 10 || b.0 == 127
+            || (b.0 == 169 && b.1 == 254)
+            || (b.0 == 172 && (16...31).contains(b.1))
+            || (b.0 == 192 && b.1 == 168)
+            || b.0 >= 224 || cgnat || bench || doc
+    }
+
+    /// Validates Enterprise Custom HTTPS URL on the client before saving (mirrors Rust `validate_custom_base_url`).
+    public static func validateCustomHTTPSURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= PearlConstants.maxCustomURLLength else {
+            return "Custom Pearl URL must be between 1 and 2,048 characters."
+        }
+        if trimmed.contains("..") || trimmed.lowercased().contains("%2e%2e") {
+            return "Custom Pearl URL cannot contain path traversal segments."
+        }
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "https",
+              let rawHost = comps.host?.lowercased(), !rawHost.isEmpty else {
+            return "Enterprise Custom endpoint must be a valid HTTPS URL."
+        }
+        if comps.user != nil || comps.password != nil {
+            return "Custom Pearl URL cannot contain embedded credentials."
+        }
+        if comps.query != nil || comps.fragment != nil {
+            return "Custom Pearl base URL cannot include query parameters or fragments."
+        }
+        let host = (rawHost.hasPrefix("[") && rawHost.hasSuffix("]"))
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
+        if host.isEmpty || host.contains("%") || host.contains("[") || host.contains("]") {
+            return "Custom Pearl URL contains an invalid or zone-scoped host."
+        }
+        let norm = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if norm.isEmpty || norm == "localhost" || norm.hasSuffix(".localhost")
+            || norm.hasSuffix(".local") || norm.hasSuffix(".internal") {
+            return "Custom Pearl URL cannot target localhost or local-network hosts."
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, norm, &v4) == 1 || inet_aton(norm, &v4) != 0 {
+            let bytes = withUnsafeBytes(of: v4.s_addr) { ($0[0], $0[1], $0[2], $0[3]) }
+            if isDisallowedIPv4(bytes) {
+                return "Custom Pearl URL cannot target private, loopback, CGNAT, or reserved IPv4 addresses."
+            }
+            return nil
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let a = withUnsafeBytes(of: v6) { Array($0) }
+            guard a.count == 16 else { return "Custom Pearl URL contains an invalid IPv6 host." }
+            let zero10 = a[0..<10].allSatisfy { $0 == 0 }
+            let zero12 = zero10 && a[10] == 0 && a[11] == 0
+            let isUnspecified = zero12 && a[12..<16].allSatisfy { $0 == 0 }
+            let isLoopback = zero12 && a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 1
+            let isULA = (a[0] & 0xFE) == 0xFC
+            let isLinkLocal = a[0] == 0xFE && (a[1] & 0xC0) == 0x80
+            let isMulticast = a[0] == 0xFF
+            let isMappedLocal = zero10 && a[10] == 0xFF && a[11] == 0xFF && isDisallowedIPv4((a[12], a[13], a[14], a[15]))
+            let isCompatLocal = zero12 && isDisallowedIPv4((a[12], a[13], a[14], a[15]))
+            if isUnspecified || isLoopback || isULA || isLinkLocal || isMulticast || isMappedLocal || isCompatLocal {
+                return "Custom Pearl URL cannot target private, loopback, link-local, or IPv4-mapped local IPv6 addresses."
+            }
+        }
+        return nil
+    }
+
+    public static func validateInlineVisionDataURI(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.lowercased().hasPrefix("data:image/"), trimmed.contains(";base64,") else {
+            return "Pearl vision images must be inline data:image/...;base64,... URIs (remote URLs are blocked)."
+        }
+        guard trimmed.utf8.count <= 2 * 1024 * 1024 else {
+            return "Inline vision image exceeds the 2 MiB size bound."
+        }
+        return nil
+    }
+
+    /// Enforces Pearl's local per-request and daily spend caps before dispatching a request (mirrors Rust `check_pearl_spend_cap`).
+    public static func checkLocalSpendCap(
+        profile: PearlConnectionProfileDTO,
+        spentTodayMicroUSD: UInt64,
+        estimatedTurnMicroUSD: UInt64
+    ) -> String? {
+        if profile.perRequestCapMicroUsd > 0 && estimatedTurnMicroUSD > profile.perRequestCapMicroUsd {
+            return "Estimated turn cost (\(formatMicroUSD(estimatedTurnMicroUSD))) exceeds your Pearl per-request cap (\(formatMicroUSD(profile.perRequestCapMicroUsd)))."
+        }
+        if profile.dailySpendCapMicroUsd > 0 {
+            let (projected, overflow) = spentTodayMicroUSD.addingReportingOverflow(estimatedTurnMicroUSD)
+            if overflow || projected > profile.dailySpendCapMicroUsd {
+                return "Projected Pearl daily spend (\(formatMicroUSD(overflow ? .max : projected))) exceeds your daily cap (\(formatMicroUSD(profile.dailySpendCapMicroUsd)))."
+            }
+        }
+        return nil
+    }
+}
+
+public struct PearlBreakUISnapshot: Sendable {
+    public let profile: PearlConnectionProfileDTO
+    public let hasAPIKey: Bool
+    public let connectionState: PearlConnectionState
+    public let catalog: PearlCatalogSnapshotDTO?
+    public let receipts: [PearlUsageReceiptDTO]
+    public let toolApprovals: [PearlToolApprovalItem]
+    public let streamState: PearlStreamState
+    public let validation: PearlSchemaValidationResultDTO?
+
+    public init(
+        profile: PearlConnectionProfileDTO, hasAPIKey: Bool, connectionState: PearlConnectionState,
+        catalog: PearlCatalogSnapshotDTO?, receipts: [PearlUsageReceiptDTO],
+        toolApprovals: [PearlToolApprovalItem], streamState: PearlStreamState,
+        validation: PearlSchemaValidationResultDTO?
+    ) {
+        self.profile = profile
+        self.hasAPIKey = hasAPIKey
+        self.connectionState = connectionState
+        self.catalog = catalog
+        self.receipts = receipts
+        self.toolApprovals = toolApprovals
+        self.streamState = streamState
+        self.validation = validation
+    }
+}

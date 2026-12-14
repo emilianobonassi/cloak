@@ -199,6 +199,7 @@ struct CloudProviderLogo: View {
             case "akashml": .akashMl
             case "phala": .phala
             case "chutes": .chutes
+            case "pearl", "pearl inference": .pearl
             default: .boundless
             }
         }
@@ -224,6 +225,7 @@ struct CloudProviderLogo: View {
             case .engy: EngyMark(size: size)
             case .deepInfra: DeepInfraMark(size: size)
             case .akashMl: BrandMark.akashML.fill(.primary, style: FillStyle(eoFill: true)).frame(width: size, height: size)
+            case .pearl: Image(systemName: "sparkles.rectangle.stack.fill").font(.system(size: size * 0.85, weight: .semibold)).foregroundStyle(.primary)
             case .wallets: Image(systemName: "square.grid.2x2").font(.system(size: size * 0.82, weight: .semibold))
             }
         }

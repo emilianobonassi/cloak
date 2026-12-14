@@ -7,23 +7,23 @@ let torSymbol = "point.3.connected.trianglepath.dotted"
 
 enum CloudPickerProvider: String, CaseIterable, Identifiable {
     case zkapi, near, phala, boundless, venice, surplus, chutes, orbioIncognito, orbioGateway, openGradientPrivate, openGradientVerified
-    case primeInference, openRouter, engy, deepInfra, akashMl
+    case pearl, primeInference, openRouter, engy, deepInfra, akashMl
     var id: Self { self }
     static let privateGroup: [Self] = [.zkapi, .near, .phala, .boundless, .venice, .surplus, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified]
-    static let otherGroup: [Self] = [.primeInference, .openRouter, .engy, .deepInfra, .akashMl]
+    static let otherGroup: [Self] = [.pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl]
     var title: String {
         switch self {
         case .zkapi: Chat.Kind.v.name; case .near: Chat.Kind.near.name; case .phala: "Phala"; case .boundless: "Boundless"; case .venice: "Venice"; case .surplus: "Surplus"
         case .chutes: "Chutes"; case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
         case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"
-        case .primeInference: "Prime"; case .openRouter: "OpenRouter"; case .engy: "Engy"; case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"
+        case .pearl: "Pearl"; case .primeInference: "Prime"; case .openRouter: "OpenRouter"; case .engy: "Engy"; case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"
         }
     }
     var logo: SettingsView.CloudProviderTab {
         switch self {
         case .zkapi: .zkapi; case .near: .near; case .phala: .phala; case .boundless: .boundless; case .venice: .venice; case .surplus: .surplus
         case .chutes: .chutes; case .orbioIncognito, .orbioGateway: .orbio; case .openGradientPrivate, .openGradientVerified: .openGradient
-        case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy; case .deepInfra: .deepInfra; case .akashMl: .akashMl
+        case .pearl: .pearl; case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy; case .deepInfra: .deepInfra; case .akashMl: .akashMl
         }
     }
     var chatKind: Chat.Kind { self == .zkapi ? .v : (self == .near ? .near : .token) }
@@ -32,7 +32,7 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         case .zkapi, .near: nil; case .phala: .phala; case .boundless: .boundless; case .venice: .venice; case .surplus: .surplus
         case .chutes: .chutes; case .orbioIncognito: .orbioIncognito; case .orbioGateway: .orbioGateway
         case .openGradientPrivate: .openGradientPrivate; case .openGradientVerified: .openGradientVerified
-        case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy; case .deepInfra: .deepInfra; case .akashMl: .akashMl
+        case .pearl: .pearl; case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy; case .deepInfra: .deepInfra; case .akashMl: .akashMl
         }
     }
     func isAllowed(in profile: SecurityProfile) -> Bool {

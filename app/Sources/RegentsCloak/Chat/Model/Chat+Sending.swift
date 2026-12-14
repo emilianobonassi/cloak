@@ -67,7 +67,8 @@ extension Chat {
         }
 
         if mode == .token {
-            switch settings.payProvider {
+            let targetPay = approvedProvider ?? activePayProvider(for: conversation)
+            switch targetPay {
             case .venice:
                 if conversation.venice == nil {
                     guard let chatConfig = veniceMode.newChat else {
@@ -164,7 +165,7 @@ extension Chat {
                         let body = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: nil)
                         guard let route else { throw NearStop(kind: .connect, sent: false, text: "Tor is not running") }
                         let answer = try await self.phalaMode.send(body, route: route)
-                        let (rawText, tokens) = Self.parseCompatCompletion(answer.reply)
+                        let (rawText, tokens, _) = Self.parseCompatCompletion(answer.reply)
                         guard !rawText.isEmpty else { throw NearStop(kind: .reply, sent: true, text: "Phala's reply carried no text") }
                         let usage = CloudUsageReceipt.forProviderCompletion(
                             rail: "Phala account (API key)", promptTokens: tokens?.input, answerTokens: tokens?.output,
@@ -180,32 +181,53 @@ extension Chat {
                 return
 
             default:
-                let provider = settings.payProvider, modelID = settings.compatModel(for: provider)
+                let provider = targetPay, modelID = settings.compatModel(for: provider)
+                if provider == .pearl && modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "Select a Pearl model from GET /models before sending.", sent: false)))
+                    return
+                }
                 let fk: SpendFundingKind = provider == .openGradientVerified ? .walletPayment : .accountCredit
+                let rail = provider.macRoute.title
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: provider, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
                     do {
                         let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
                         let resData = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
-                        let (rawText, tokens) = Self.parseCompatCompletion(resData)
-                        guard !rawText.isEmpty else {
-                            self.applyUsageReceipt(.unresolvedProvider(rail: provider.macRoute.title, fundingKind: fk, reason: "empty_response"), for: turn)
-                            self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true)))
+                        guard !Task.isCancelled else {
+                            self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
                         }
+                        let (rawText, tokens, cachedTokens) = Self.parseCompatCompletion(resData)
+                        guard !rawText.isEmpty else {
+                            let unresolved = CloudUsageReceipt.unresolvedProvider(rail: rail, fundingKind: fk, reason: "empty_response")
+                            self.applyUsageReceipt(unresolved, for: turn)
+                            self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true)), cloudUsage: unresolved)
+                            return
+                        }
+                        let meta = self.compatModels[provider]?.first { $0.id == modelID }
                         let usage = CloudUsageReceipt.forProviderCompletion(
-                            rail: provider.macRoute.title,
+                            rail: rail,
                             fundingKind: fk,
                             promptTokens: tokens?.input,
-                            answerTokens: tokens?.output
+                            answerTokens: tokens?.output,
+                            cachedInputTokens: cachedTokens,
+                            inputPerMillionUSD: meta?.inputPerMillion,
+                            outputPerMillionUSD: meta?.outputPerMillion
                         )
                         self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens, usage: usage)
+                    } catch is CancellationError {
+                        self.sent(turn, in: id, answer: nil, tokens: nil)
                     } catch {
+                        if Task.isCancelled {
+                            self.sent(turn, in: id, answer: nil, tokens: nil)
+                            return
+                        }
                         let doorErr = error as? CloakDoor.Failure
                         let sent = doorErr.map { !Door.isDefinitePreChargeFailure($0) } ?? false
-                        if sent { self.applyUsageReceipt(.unresolvedProvider(rail: provider.macRoute.title, fundingKind: fk, reason: doorErr?.code), for: turn) }
+                        let unresolved: CloudUsageReceipt? = sent ? .unresolvedProvider(rail: rail, fundingKind: fk, reason: doorErr?.code ?? "request_failed") : nil
+                        if let unresolved { self.applyUsageReceipt(unresolved, for: turn) }
                         let msg = doorErr?.message ?? error.localizedDescription
-                        self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: sent)))
+                        self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: sent)), cloudUsage: unresolved)
                     }
                 }
                 return
@@ -342,8 +364,8 @@ extension Chat {
         }
     }
 
-    static func parseCompatCompletion(_ data: Data) -> (String, Tokens?) {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ("", nil) }
+    static func parseCompatCompletion(_ data: Data) -> (String, Tokens?, Int?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ("", nil, nil) }
         var text = ""
         if let choices = root["choices"] as? [[String: Any]], let first = choices.first {
             if let msg = first["message"] as? [String: Any] {
@@ -352,10 +374,17 @@ extension Chat {
             } else if let t = first["text"] as? String { text = t }
         } else if let t = root["text"] as? String { text = t }
         var tokens: Tokens? = nil
-        if let u = root["usage"] as? [String: Any], let i = (u["prompt_tokens"] as? NSNumber)?.intValue, let o = (u["completion_tokens"] as? NSNumber)?.intValue {
-            tokens = Tokens(input: i, output: o)
+        var cachedTokens: Int? = nil
+        if let u = root["usage"] as? [String: Any] {
+            if let i = (u["prompt_tokens"] as? NSNumber)?.intValue, let o = (u["completion_tokens"] as? NSNumber)?.intValue {
+                tokens = Tokens(input: i, output: o)
+            }
+            let details = u["prompt_tokens_details"] as? [String: Any]
+            cachedTokens = (details?["cached_tokens"] as? NSNumber)?.intValue
+                ?? (u["cache_read_input_tokens"] as? NSNumber)?.intValue
+                ?? (u["input_cache_read"] as? NSNumber)?.intValue
         }
-        return (text, tokens)
+        return (text, tokens, cachedTokens)
     }
 
     private func press(_ turn: UUID, at index: Int, in conversation: inout Conversation) {

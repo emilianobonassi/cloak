@@ -23,9 +23,9 @@ enum LocalWorkCategory: String, CaseIterable, Identifiable {
 }
 
 enum LocalWorkTab: String, CaseIterable, Identifiable {
-    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon"
+    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon", pearl = "Pearl"
     var id: Self { self }
-    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .yukon, .bio, .imd]
+    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .yukon, .bio, .pearl, .imd]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
         case .overview: ("square.grid.2x2", "cloak.localWork.tab.overview")
@@ -37,11 +37,12 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: ("server.rack", "cloak.localWork.tab.arkhai")
         case .bio: ("atom", "cloak.localWork.tab.bio")
         case .yukon: ("mountain.2", "cloak.localWork.tab.yukon")
+        case .pearl: ("sparkles.rectangle.stack", "cloak.localWork.tab.pearl")
         }
     }
     var category: LocalWorkCategory {
         switch self {
-        case .overview, .darkbloom, .antseed: .earnCompute
+        case .overview, .darkbloom, .antseed, .pearl: .earnCompute
         case .taskmarket, .poidh, .arkhai, .yukon: .marketsBounties
         case .bio: .scienceBio
         case .imd: .monitoring
@@ -58,6 +59,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: "Alkahest GPU compute escrow, quote triage, hardware truth receipts, and 5 MCP tools."
         case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
+        case .pearl: "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals."
         }
     }
     var websiteURL: URL? {
@@ -71,13 +73,14 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: URL(string: "https://arkhai.io")
         case .bio: URL(string: "https://bio.xyz")
         case .yukon: URL(string: "https://www.yukon.org")
+        case .pearl: URL(string: "https://platform.pearlresearch.ai")
         }
     }
     var postureSupport: AppPostureSupport {
         switch self {
         case .overview, .bio: .localFirst
         case .yukon, .imd, .arkhai: .torSupported
-        case .darkbloom, .antseed, .taskmarket, .poidh: .privateCloudOnly
+        case .darkbloom, .antseed, .taskmarket, .poidh, .pearl: .privateCloudOnly
         }
     }
     var mcpToolCount: Int {
@@ -85,6 +88,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .taskmarket: 19
         case .bio: 12
         case .imd: 6
+        case .pearl: 6
         case .arkhai: 5
         default: 0
         }
@@ -110,6 +114,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: ["arkhai", "scm", "escrow", "contracts", "gpu", "h200", "alkahest", "mcp"]
         case .bio: ["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]
         case .yukon: ["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]
+        case .pearl: ["pearl", "inference", "prepaid", "usd", "eu", "residency", "json schema", "openai"]
         }
     }
 }

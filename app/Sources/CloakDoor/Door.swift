@@ -118,14 +118,14 @@ public final class Door {
         case local, near, venice, surplus, tempo, zkapi
         case primeInference = "prime_inference", openRouter = "openrouter", engy, deepInfra = "deepinfra", akashMl = "akashml", chutes
         case orbioIncognito = "orbio_incognito", orbioGateway = "orbio_gateway"
-        case openGradientPrivate = "opengradient_private", openGradientVerified = "opengradient_verified", phala
+        case openGradientPrivate = "opengradient_private", openGradientVerified = "opengradient_verified", phala, pearl
         public var id: Self { self }; public var isCloud: Bool { self != .local }
-        public var isCompatCloud: Bool { switch self { case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified: true; default: false } }
+        public var isCompatCloud: Bool { switch self { case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl: true; default: false } }
         public var providerName: String { switch self {
         case .local: "Local"; case .near: "NEAR AI"; case .venice: "Venice"; case .surplus: "Surplus"; case .tempo: "Boundless"; case .zkapi: "Anon Inference"
         case .primeInference: "Prime Inference"; case .openRouter: "OpenRouter"; case .engy: "Engy"; case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"; case .chutes: "Chutes"
         case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
-        case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"; case .phala: "Phala"
+        case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"; case .phala: "Phala"; case .pearl: "Pearl"
         } }
         public var title: String { switch self {
         case .local: "Local · Free"; case .near: "NEAR AI"; case .venice: "Venice · DIEM / Credits or Base USDC"
@@ -135,7 +135,7 @@ public final class Door {
         case .akashMl: "AkashML · Direct API Key"; case .chutes: "Chutes (SN64) · API Key"
         case .orbioIncognito: "Orbio Incognito · Attested Private Text"; case .orbioGateway: "Orbio Gateway · Standard Cloud"
         case .openGradientPrivate: "OpenGradient Private · Confidential OHTTP"; case .openGradientVerified: "OpenGradient Verified · Base $OPG x402"
-        case .phala: "Phala · Hardware TEE"
+        case .phala: "Phala · Hardware TEE"; case .pearl: "Pearl Inference · Prepaid USD Key"
         } }
         public var usesSpendLedger: Bool { self != .local && self != .near }
         /// Hardware-attested / encrypted enclave routes that must fail closed and never silently downgrade.
@@ -218,6 +218,7 @@ public final class Door {
             case .orbioIncognito: "Attested E2EE · Orbio Incognito"; case .orbioGateway: "Standard HTTPS · Orbio Gateway"
             case .openGradientPrivate: "Confidential OHTTP · OpenGradient TEE"; case .openGradientVerified: "Pinned TLS + Base $OPG x402 · OpenGradient TEE"
             case .phala: "Hardware-checked Phala gateway"
+            case .pearl: "HTTPS · Pearl Inference"
             } }
             self.boundlessAttribution = boundlessAttribution; self.neuralDetector = neuralDetector
             self.autoFailoverRoutes = autoFailoverRoutes; self.onRailOutcome = onRailOutcome; self.contextProvider = contextProvider
@@ -246,14 +247,14 @@ public final class Door {
             case payer, wallet(DepositStore), local, near, venice(VeniceChat.Pays), surplus, phala, compat(MacRoute)
             var route: MacRoute { switch self { case .payer: .zkapi; case .wallet: .tempo; case .local: .local; case .near: .near; case .venice: .venice; case .surplus: .surplus; case .phala: .phala; case .compat(let r): r } }
         }
-        enum WireFormat: Sendable { case chatCompletions, anthropic(model: String), responses(model: String) }
+        enum WireFormat: Sendable { case chatCompletions, legacyCompletions(model: String), anthropic(model: String), responses(model: String) }
         let app: UUID, sessionKey: SessionKey, listed: AgentRequest.ID, body: Data, identity: String, streaming: Bool, wire: WireFormat
         let reservationID, permissionHoldID: UUID?, estimatedMaxMicroUSD: UInt64, pricing: ModelPricing?, restoreMap: RedactionMap?, degradedPrivacyReason: String?, way: Way
         let declaredTools: [String], scanSecretsOnHeal: Bool
         let taskID, appName: String?
         let economyDecision, economyReason: String?
     }
-    private enum RequestWire: Sendable { case chatCompletions, anthropic, responses }
+    private enum RequestWire: Sendable { case chatCompletions, legacyCompletions, anthropic, responses }
 
     private var opened: UInt16?; private var serving: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var access = Access.unread; @ObservationIgnored private var listener: NWListener?; @ObservationIgnored private var openWaiters: [CheckedContinuation<Void, Never>] = []
@@ -267,7 +268,7 @@ public final class Door {
 
     private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, modelsCacheTTL: TimeInterval = 60, maxSessionScopes = 64
     private static let cloudSwitchedOff = Failure(403, "private_cloud_off", "Private cloud was switched off for this app before sending. Try the request again.")
-    private static let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
+    private nonisolated static let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
     private nonisolated static let fallbackInputPerMillionUSD = 5.0, fallbackOutputPerMillionUSD = 15.0, defaultUnboundedOutputTokens = 4_096, minAllowedOutputTokens = 64
 
     public init(file: URL, wallet: URL, parts: Parts, permissionCenter: PermissionCenter? = nil, port: @escaping () -> UInt16) {
@@ -295,6 +296,14 @@ public final class Door {
             let pending = preparingCancels.filter { $0.value.isMacUserApp }; pending.keys.forEach { preparingCancels.removeValue(forKey: $0) }; pending.values.forEach { $0.cancel(false) }
             logger.notice("connected apps paused; cancelled \(pending.count, privacy: .public) queued request(s)")
         } else { logger.notice("connected apps resumed") }
+    }
+
+    public func invalidateModelsCache(route: MacRoute? = nil) {
+        if let route {
+            modelsCache.removeValue(forKey: route)
+        } else {
+            modelsCache.removeAll()
+        }
     }
 
     public func effectiveRoute(for app: AgentApp) -> MacRoute { app.policy.localOnly ? .local : (app.policy.route ?? parts.macRoute()) }
@@ -672,8 +681,8 @@ public final class Door {
         return rec.policy.localOnly ? [.local] : configuredRoutes(primary: primary, policy: rec.policy)
     }
     private func configuredRoutes(primary: MacRoute, policy: AgentAppPolicy) -> [MacRoute] {
-        // Strict hardware-attested/encrypted routes must fail closed and never silently downgrade.
-        if primary.requiresStrictPrivacyBoundary { return [primary] }
+        // Strict hardware-attested/encrypted routes and Pearl (hard prepaid credit + residency lock) must fail closed.
+        if primary.requiresStrictPrivacyBoundary || primary == .pearl { return [primary] }
         var seen: Set<MacRoute> = [primary], list = [primary]
         for alt in policy.allowedAlternatives where seen.insert(alt).inserted { list.append(alt) }
         if primary.isCloud { for a in parts.autoFailoverRoutes(primary) where a.isCloud && seen.insert(a).inserted { list.append(a) } }
@@ -711,7 +720,7 @@ public final class Door {
         let isAnthropic = path.hasPrefix("/v1/messages")
         do throws(Failure) {
             if candidateRoutes(primary: route, for: app, from: side).allSatisfy({ parts.routeAllowed($0) != nil }) {
-                let isCompletion = request.method == "POST" && (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses")
+                let isCompletion = request.method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" || path == "/v1/responses")
                 let peekModel = isCompletion ? ((try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])?["model"] as? String ?? "") : ""
                 let allowLocalOrEconomy = isCompletion && parts.routeAllowed(.local) == nil && (Self.requestsLocalOnly(headers: request.headers, model: peekModel) || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
                 if !allowLocalOrEconomy {
@@ -740,18 +749,23 @@ public final class Door {
                 }
                 do { return .answer(HTTPResponse(status: 200, body: try await parts.localEmbeddings(Data(body)))) }
                 catch let f as Failure { throw f } catch { throw Failure(503, "local_embeddings_unavailable", error.localizedDescription) }
-            case ("POST", "/v1/chat/completions"), ("POST", "/v1/messages"), ("POST", "/v1/responses"):
+            case ("POST", "/v1/chat/completions"), ("POST", "/v1/completions"), ("POST", "/v1/messages"), ("POST", "/v1/responses"):
                 let name = side == .mac ? (app == Self.probeAppID ? "Connection test" : (apps.first { $0.id == app }?.name ?? "Connected app")) : "Cloak agent"
                 var listed = AgentRequest(sender: side == .mac ? .app(app) : .agent, senderName: name); listed.route = route
                 requests.insert(listed, at: 0); if requests.count > 200 { requests.removeLast() }; if requests.count > Self.latest { requests[Self.latest].messages = [] }
-                let wire: RequestWire = path == "/v1/messages" ? .anthropic : (path == "/v1/responses" ? .responses : .chatCompletions)
+                let wire: RequestWire = switch path {
+                case "/v1/messages": .anthropic
+                case "/v1/responses": .responses
+                case "/v1/completions": .legacyCompletions
+                default: .chatCompletions
+                }
                 do throws(Failure) { return .ready(try await prepare(request, body: body, for: app, primaryRoute: route, from: side, wire: wire, listed: listed.id)) }
                 catch { return .stopped(listed.id, error) }
-            case (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/messages"), (_, "/v1/messages/count_tokens"), (_, "/v1/responses"),
+            case (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/completions"), (_, "/v1/messages"), (_, "/v1/messages/count_tokens"), (_, "/v1/responses"),
                  (_, "/v1/decisions"), (_, "/v1/systemone"), (_, "/v1/embeddings"):
                 throw Failure(405, "method_not_allowed", "Method not allowed.")
             default:
-                throw Failure(404, "not_found", "Cloak answers /v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, /v1/embeddings, and /v1/models only.")
+                throw Failure(404, "not_found", "Cloak answers /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, /v1/embeddings, and /v1/models only.")
             }
         } catch { return .answer(error.response(anthropic: isAnthropic)) }
     }
@@ -770,7 +784,7 @@ public final class Door {
         case .venice: fresh = try await fetch("venice_unavailable", parts.veniceModels)
         case .surplus: fresh = try await fetch("surplus_unavailable", parts.surplusModels)
         case .phala: fresh = try await fetch("phala_unavailable", parts.phalaModels)
-        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified:
+        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
             fresh = try await fetch("provider_unavailable") { try await parts.compatModels(route) }
         }
         if route != .local { modelsCache[route] = (fresh, .now) }; return fresh
@@ -779,6 +793,10 @@ public final class Door {
     private func resolveModel(route: MacRoute, askedModel: String, ordered: [String], forced: String?, side: Side, anthropic: Bool) throws(Failure) -> String {
         let ids = Set(ordered)
         switch route {
+        case .pearl:
+            if let forced, ids.contains(forced) { return forced }
+            if ids.contains(askedModel) { return askedModel }
+            throw Failure(404, "pearl_model_not_found", "Model '\(askedModel)' is not in Pearl's live /models catalog. Refresh models and choose an available model explicitly.")
         case .local, .near, .venice, .surplus, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified:
             let pref: String? = route == .venice ? parts.preferredVeniceModel() : (route == .surplus ? parts.preferredSurplusModel() : nil)
             if let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
@@ -803,9 +821,21 @@ public final class Door {
         try Asked.check(type: request.headers["content-type"])
         var openAIBytes: [UInt8]; let requestedModel: String
         switch wire {
-        case .anthropic: let t = try Anthropic.translateRequest(body); openAIBytes = t.openAIBytes; requestedModel = t.requestedModel
-        case .responses: let t = try Responses.translateRequest(body); openAIBytes = t.openAIBytes; requestedModel = t.requestedModel
-        case .chatCompletions: openAIBytes = body; requestedModel = ""
+        case .anthropic:
+            let t = try Anthropic.translateRequest(body)
+            openAIBytes = t.openAIBytes
+            requestedModel = t.requestedModel
+        case .responses:
+            let t = try Responses.translateRequest(body)
+            openAIBytes = t.openAIBytes
+            requestedModel = t.requestedModel
+        case .legacyCompletions:
+            let t = try Self.translateLegacyCompletionsRequest(body)
+            openAIBytes = t.openAIBytes
+            requestedModel = t.requestedModel
+        case .chatCompletions:
+            openAIBytes = body
+            requestedModel = ""
         }
         var asked = try await Asked.read(openAIBytes); let clientModel = wire == .chatCompletions ? asked.model : requestedModel
         let appRecord = side == .mac ? apps.first(where: { $0.id == app }) : nil, (policy, projectName) = parts.privacyPolicyForProject(appRecord?.policy.projectID)
@@ -863,14 +893,25 @@ public final class Door {
             }
         }
 
-        let resolved = try await resolveRouteAndModels(primary: effectivePrimary, for: app, from: side, forceLocalOnly: forceLocalAux || reroutedLocal || economyLockLocal, preferLocalFirst: economyPreferLocal), route = resolved.route; note(listed) { $0.route = route }
+        var resolved = try await resolveRouteAndModels(primary: effectivePrimary, for: app, from: side, forceLocalOnly: forceLocalAux || reroutedLocal || economyLockLocal, preferLocalFirst: economyPreferLocal)
+        let route = resolved.route
+        note(listed) { $0.route = route }
         if route == .orbioIncognito && asked.streaming {
             throw Failure(422, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming.")
         }
         let appForced = appRecord?.policy.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), globalForced = parts.forcedModel()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawForced = (appForced?.isEmpty == false ? appForced : nil) ?? (globalForced?.isEmpty == false ? globalForced : nil)
         let forced = ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local) ? nil : rawForced
-        let effectiveModel = try resolveModel(route: route, askedModel: asked.model, ordered: resolved.ordered, forced: forced, side: side, anthropic: wire == .anthropic)
+        let effectiveModel: String
+        do throws(Failure) {
+            effectiveModel = try resolveModel(route: route, askedModel: asked.model, ordered: resolved.ordered, forced: forced, side: side, anthropic: wire == .anthropic)
+        } catch let firstErr where route == .pearl && firstErr.status == 404 {
+            invalidateModelsCache(route: .pearl)
+            let refreshedList = try await models(route: .pearl)
+            guard let refreshedIDs = Self.orderedIDs(refreshedList) else { throw Self.unreadable }
+            resolved = (route: .pearl, modelList: refreshedList, ordered: refreshedIDs)
+            effectiveModel = try resolveModel(route: .pearl, askedModel: asked.model, ordered: refreshedIDs, forced: forced, side: side, anthropic: wire == .anthropic)
+        }
         let destination = "\(route.providerName) · \(effectiveModel.split(separator: "/").last.map(String.init) ?? effectiveModel)"
         note(listed) { $0.destination = destination; if effectiveModel != clientModel { $0.model = "\(clientModel) → \(effectiveModel)" } }
 
@@ -885,7 +926,7 @@ public final class Door {
         let way: Ready.Way
         switch route {
         case .local: way = .local; case .near: way = .near; case .venice: way = .venice(parts.venicePays()); case .surplus: way = .surplus; case .zkapi: way = .payer; case .phala: way = .phala
-        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified: way = .compat(route)
+        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl: way = .compat(route)
         case .tempo:
             let key = try await sealing()
             do { guard try await parts.wallet() != nil else { throw Failure(402, "no_wallet", "Cloak has no wallet yet. Create one in Chat, under Funds.") } }
@@ -947,7 +988,12 @@ public final class Door {
                 spending: CloudSpendingSummary(method: spendMethod, detail: spendDetail), rewrittenLocally: rewrittenLocally, restoresInReply: restoreMap != nil, degradedNotice: degradedReason)
             note(listed) { $0.sentReceipt = SentCloudReceipt(from: prepared, sentAt: .now) }
         }
-        let readyWire: Ready.WireFormat = switch wire { case .chatCompletions: .chatCompletions; case .anthropic: .anthropic(model: clientModel); case .responses: .responses(model: clientModel) }
+        let readyWire: Ready.WireFormat = switch wire {
+        case .chatCompletions: .chatCompletions
+        case .legacyCompletions: .legacyCompletions(model: clientModel)
+        case .anthropic: .anthropic(model: clientModel)
+        case .responses: .responses(model: clientModel)
+        }
         return Ready(app: app, sessionKey: sessionKey, listed: listed, body: outboundBody, identity: identity, streaming: asked.streaming, wire: readyWire, reservationID: resID, permissionHoldID: holdID,
                      estimatedMaxMicroUSD: estMax, pricing: pricing, restoreMap: restoreMap, degradedPrivacyReason: degradedReason, way: way,
                      declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets, taskID: taskID, appName: appRecord?.name,
@@ -975,7 +1021,7 @@ public final class Door {
         }
         let venicePays: VeniceChat.Pays? = if case .venice(let p) = way { p } else { nil }
         let funding: SpendFundingKind = (route == .near || route == .phala || route == .openGradientPrivate || (route.isCompatCloud && route != .openGradientVerified) || venicePays == .key) ? .accountCredit : .walletPayment
-        let netID: PaymentNetwork.ID? = switch route { case .zkapi: .ethereum; case .venice: venicePays == .key ? nil : .base; case .surplus, .openGradientVerified: .base; case .near, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate: nil; case .tempo, .local: .tempo }
+        let netID: PaymentNetwork.ID? = switch route { case .zkapi: .ethereum; case .venice: venicePays == .key ? nil : .base; case .surplus, .openGradientVerified: .base; case .near, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate: nil; case .tempo, .local: .tempo }
         let spec = netID.map(PaymentNetwork.network(for:))
         let (slug, asset, method, detail): (String, String, String, String) = switch route {
         case .zkapi: ("zkapi", "ETH", "Ethereum ETH deposit (zkAPI)", "Reserved up to \(estStr) (pending settlement).")
@@ -984,6 +1030,7 @@ public final class Door {
         case .surplus: ("surplus", spec?.stableAsset ?? "USDC", "Surplus · Base USDC x402 / API key", "Reserved up to \(estStr) (Surplus Base USDC x402 / API key).")
         case .near: ("near", "NEAR credits", "NEAR AI account (API key)", "Reserved up to \(estStr) compute budget (NEAR AI account · \(Near.encryptionLabel)).")
         case .phala: ("phala", "Phala credits", "Phala account (API key)", "Reserved up to \(estStr) local spend budget (Phala account).")
+        case .pearl: ("pearl", "Pearl USD credits", "Pearl Inference account (prepaid USD key)", "Reserved up to \(estStr) local spend budget (Pearl prepaid USD credits).")
         case .orbioIncognito:
             ("orbio_incognito", "Orbio credits", "Orbio account (OAuth · Incognito attested)", "Reserved up to \(estStr) local spend budget (Orbio Incognito attested private text).")
         case .orbioGateway:
@@ -1103,7 +1150,11 @@ public final class Door {
             case .compat(let r):
                 dispatchedPaid = true
                 do { completion = try await parts.compatComplete(r, ready.body, ready.identity) }
-                catch let f as Failure { if f.code == "provider_unavailable" || f.code == "engy_no_eligible_worker" || f.code == "chutes_attestation_failed" || Self.isDefinitePreChargeFailure(f) { definitePreCharge = true }; throw f }
+                catch let f as Failure {
+                    if r == .pearl && f.status == 404 { invalidateModelsCache(route: .pearl) }
+                    if f.code == "provider_unavailable" || f.code == "engy_no_eligible_worker" || f.code == "chutes_attestation_failed" || Self.isDefinitePreChargeFailure(f) { definitePreCharge = true }
+                    throw f
+                }
                 catch { logger.error("door \(r.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .private)"); throw Failure(502, "provider_failed", error.localizedDescription) }
             }
             providerResponded = true; var completionData = completion
@@ -1137,6 +1188,7 @@ public final class Door {
             var response = switch ready.wire {
             case .anthropic(let m): try Anthropic.answer(completionData, requestedModel: m, streaming: ready.streaming)
             case .responses(let m): try Responses.answer(completionData, requestedModel: m, streaming: ready.streaming)
+            case .legacyCompletions(let m): try Self.translateLegacyCompletionsAnswer(completionData, requestedModel: m, streaming: ready.streaming)
             case .chatCompletions: try Asked.answer(completionData, streaming: ready.streaming)
             }
             if let pct = parsedUsage?.hitPct { response.headers.append(("X-Cloak-Prompt-Cache-Hit-Pct", String(pct))) }
@@ -1250,12 +1302,14 @@ public final class Door {
         }
     }
 
-    public nonisolated static func isDefinitePreChargeFailure(_ error: Failure) -> Bool {
-        [400, 401, 402, 403, 404, 422, 429, 501].contains(error.status) || [
+    public nonisolated static func isDefinitePreChargeCode(_ code: String, status: Int? = nil) -> Bool {
+        if let status, [400, 401, 402, 403, 404, 422, 429, 501].contains(status) { return true }
+        return [
             "no_funds", "no_wallet", "model_not_found", "model_unavailable", "capability_unsupported",
             "offline_session", "offline_session_enforced", "security_profile_blocked", "wallet_terms_required",
             "network_not_allowed", "invalid_request", "disallowed_url", "budget_limit_exceeded",
             "venice_topup_pending", "chutes_e2ee_not_configured", "tor_required",
+            "provider_unavailable", "engy_no_eligible_worker", "chutes_attestation_failed",
             "orbio_tor_not_qualified", "orbio_worker_unavailable", "orbio_trust_policy_outdated",
             "orbio_broker_blocked", "orbio_not_connected", "orbio_scope_required", "orbio_profile_blocked",
             "orbio_incognito_unavailable", "orbio_gateway_unavailable",
@@ -1263,11 +1317,21 @@ public final class Door {
             "opengradient_profile_blocked", "opengradient_wallet_missing",
             "opengradient_payment_pending", "opengradient_budget_rejected",
             "opengradient_disallowed_url", "opengradient_unsupported",
-        ].contains(error.code)
+            "pearl_profile_blocked", "pearl_not_configured", "pearl_residency_mismatch",
+            "pearl_redirect_refused", "pearl_unauthorized", "pearl_credit_exhausted",
+            "pearl_model_not_found", "pearl_bad_request", "pearl_rate_limited",
+            "pearl_spend_cap_exceeded", "pearl_tor_required", "pearl_schema_invalid",
+        ].contains(code)
     }
-    private nonisolated static func safeMicroUSD(tokens: Int, ratePerMillion: Double) -> UInt64 {
+
+    public nonisolated static func isDefinitePreChargeFailure(_ error: Failure) -> Bool {
+        isDefinitePreChargeCode(error.code, status: error.status)
+    }
+
+    public nonisolated static func safeMicroUSD(tokens: Int, ratePerMillion: Double) -> UInt64 {
         guard tokens > 0, ratePerMillion.isFinite, ratePerMillion > 0 else { return 0 }
-        let p = ceil(Double(tokens) * ratePerMillion); return (!p.isFinite || p >= Double(UInt64.max)) ? .max : UInt64(p)
+        let p = ceil(Double(tokens) * ratePerMillion)
+        return (!p.isFinite || p >= Double(UInt64.max)) ? .max : UInt64(p)
     }
     internal nonisolated static func planSpendAndCapOutput(body: Data, pricing: ModelPricing?, fallbackMinMicroUSD: UInt64, policyEnabled: Bool, effectiveCapMicroUSD: UInt64) -> (body: Data, estimatedMaxMicroUSD: UInt64) {
         let inRate = pricing?.inputPerMillionUSD ?? fallbackInputPerMillionUSD, outRate = pricing?.outputPerMillionUSD ?? fallbackOutputPerMillionUSD
@@ -1280,7 +1344,9 @@ public final class Door {
         }
         if policyEnabled {
             if inCost < effectiveCapMicroUSD {
-                let raw = floor(Double(effectiveCapMicroUSD - inCost) / max(0.01, outRate)), aff = raw >= 16_384 ? 16_384 : Int(max(0, raw))
+                let safeOutRate = (outRate.isFinite && outRate > 0.01) ? outRate : 0.01
+                let raw = floor(Double(effectiveCapMicroUSD - inCost) / safeOutRate)
+                let aff = (!raw.isFinite || raw >= 16_384) ? 16_384 : Int(max(0, raw))
                 if aff >= minAllowedOutputTokens {
                     let capped = min(aff, 16_384); root["max_tokens"] = capped
                     let cb = (try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes])) ?? body
@@ -1300,7 +1366,7 @@ public final class Door {
         let prompt = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int)
         let comp = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int)
         let details = u["prompt_tokens_details"] as? [String: Any]
-        let cached = (details?["cached_tokens"] as? Int) ?? (u["cache_read_input_tokens"] as? Int)
+        let cached = (details?["cached_tokens"] as? Int) ?? (u["cache_read_input_tokens"] as? Int) ?? (u["input_cache_read"] as? Int)
         let write = (u["cache_creation_input_tokens"] as? Int) ?? (details?["cache_write_tokens"] as? Int)
         guard prompt != nil || comp != nil || cached != nil else { return nil }
         let cachedIncluded = (u["cache_read_input_tokens"] == nil)
@@ -1313,7 +1379,8 @@ public final class Door {
     }
     internal nonisolated static func estimatedMicroUSDFromUsage(from completion: Data, pricing: ModelPricing?) -> UInt64? {
         guard let u = (try? JSONSerialization.jsonObject(with: completion) as? [String: Any])?["usage"] as? [String: Any] else { return nil }
-        let inp = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0, out = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
+        let inp = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0
+        let out = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
         guard inp > 0 || out > 0 else { return nil }
         let inMicro = safeMicroUSD(tokens: inp, ratePerMillion: pricing?.inputPerMillionUSD ?? fallbackInputPerMillionUSD)
         let outMicro = safeMicroUSD(tokens: out, ratePerMillion: pricing?.outputPerMillionUSD ?? fallbackOutputPerMillionUSD)
@@ -1324,12 +1391,66 @@ public final class Door {
         let cap: UInt64? = (m["oaRequestLimitMicroUsd"] as? UInt64) ?? (m["oaRequestLimitMicroUsd"] as? Int).flatMap { $0 > 0 ? UInt64($0) : nil } ?? (m["oaRequestLimitMicroUsd"] as? String).flatMap(UInt64.init)
         var inp: Double?, out: Double?
         if let p = m["pricing"] as? [String: Any] {
-            if let v = doubleValue(p["input"]), v >= 0 { inp = v }; if let v = doubleValue(p["output"]), v >= 0 { out = v }
-            if inp == nil, let v = doubleValue(p["prompt"]), v >= 0 { inp = v * 1_000_000.0 }; if out == nil, let v = doubleValue(p["completion"]), v >= 0 { out = v * 1_000_000.0 }
+            if let v = doubleValue(p["input"]), v.isFinite, v >= 0 { inp = v }
+            if let v = doubleValue(p["output"]), v.isFinite, v >= 0 { out = v }
+            if inp == nil, let v = doubleValue(p["prompt"]), v.isFinite, v >= 0 { inp = v * 1_000_000.0 }
+            if out == nil, let v = doubleValue(p["completion"]), v.isFinite, v >= 0 { out = v * 1_000_000.0 }
         }
         return (cap != nil || inp != nil || out != nil) ? ModelPricing(protocolCapMicroUSD: cap, inputPerMillionUSD: inp, outputPerMillionUSD: out) : nil
     }
-    private nonisolated static func doubleValue(_ raw: Any?) -> Double? { (raw as? Double) ?? (raw as? Int).map(Double.init) ?? (raw as? String).flatMap(Double.init) }
+    private nonisolated static func doubleValue(_ raw: Any?) -> Double? {
+        let val = (raw as? Double) ?? (raw as? Int).map(Double.init) ?? (raw as? String).flatMap(Double.init)
+        return val.flatMap { $0.isFinite ? $0 : nil }
+    }
+    private nonisolated static func translateLegacyCompletionsRequest(_ body: [UInt8]) throws(Failure) -> (openAIBytes: [UInt8], requestedModel: String) {
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any] else {
+            throw .invalid("The body must be a JSON object.")
+        }
+        guard let model = (obj["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty else {
+            throw .invalid("model is required.")
+        }
+        let promptText: String
+        if let s = obj["prompt"] as? String {
+            promptText = s
+        } else if let arr = obj["prompt"] as? [String], !arr.isEmpty {
+            promptText = arr.joined(separator: "\n")
+        } else {
+            throw .invalid("prompt must be a non-empty string or array of strings.")
+        }
+        var chat: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": promptText]],
+        ]
+        for key in ["stream", "temperature", "top_p", "max_tokens", "stop", "seed", "presence_penalty", "frequency_penalty", "n"] {
+            if let val = obj[key] { chat[key] = val }
+        }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: chat, options: [.withoutEscapingSlashes]) else {
+            throw .invalid("Could not encode /v1/completions request.")
+        }
+        return (Array(encoded), model)
+    }
+    private nonisolated static func translateLegacyCompletionsAnswer(_ completion: Data, requestedModel: String, streaming: Bool) throws(Failure) -> HTTPResponse {
+        guard let root = try? JSONSerialization.jsonObject(with: completion) as? [String: Any] else { throw Self.unreadable }
+        let choices = (root["choices"] as? [[String: Any]]) ?? []
+        let first = choices.first ?? [:]
+        let text = ((first["message"] as? [String: Any])?["content"] as? String) ?? (first["text"] as? String) ?? ""
+        let finishReason = (first["finish_reason"] as? String) ?? "stop"
+        var payload: [String: Any] = [
+            "id": (root["id"] as? String) ?? "cmpl-\(UUID().uuidString.prefix(12))",
+            "object": "text_completion",
+            "created": (root["created"] as? Int) ?? Int(Date.now.timeIntervalSince1970),
+            "model": (root["model"] as? String) ?? requestedModel,
+            "choices": [["text": text, "index": 0, "finish_reason": finishReason]],
+        ]
+        if let usage = root["usage"] { payload["usage"] = usage }
+        guard let json = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else { throw Self.unreadable }
+        if streaming {
+            let line = String(data: json, encoding: .utf8) ?? "{}"
+            let sse = Data("data: \(line)\n\ndata: [DONE]\n\n".utf8)
+            return HTTPResponse(status: 200, headers: [("Content-Type", "text/event-stream; charset=utf-8")], body: sse)
+        }
+        return HTTPResponse(status: 200, body: json)
+    }
     @concurrent private static func pairs(_ asked: Asked, sent: [[UInt8]]) async -> [AgentRequest.Message] {
         zip(asked.messages, sent).compactMap { msg, s in guard let d = msg.draft, let t = text(ofUser: s) else { return nil }; return AgentRequest.Message(written: d.texts.joined(separator: "\n"), sent: t) }
     }

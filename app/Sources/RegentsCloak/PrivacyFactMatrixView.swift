@@ -76,30 +76,44 @@ struct PrivacyFactMatrixView: View {
                 fact("Verification", formatCamel(m.verificationStatus))
                 fact("Cancellation", formatCamel(info.cancellationSemantics))
                 if let modes = info.modes, !modes.isEmpty { Divider().padding(.vertical, 2); ProviderPrivacyModesView(modes: modes) }
-                Text("Policy source: \(m.retentionPolicy.policySource) (checked \(m.retentionPolicy.checkedAt))")
-                    .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Policy source: \(m.retentionPolicy.policySource) (checked \(m.retentionPolicy.checkedAt))")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(2).truncationMode(.middle)
+                    .help(m.retentionPolicy.policySource)
                 if let disclaimer = info.localSpendCapDisclaimer {
-                    Text(disclaimer).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: disclaimer).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }.padding(.vertical, 2)
         }
     }
 
     private func fact(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Text(value).font(.caption.weight(.medium)).multilineTextAlignment(.trailing)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                Text(verbatim: value).font(.caption.weight(.medium)).multilineTextAlignment(.trailing).lineLimit(1)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: value).font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
     private func formatCamel(_ raw: String) -> String {
-        let acronyms: [String: String] = ["api": "API", "e2ee": "E2EE", "tee": "TEE", "zdr": "ZDR", "ohttp": "OHTTP", "zk": "ZK", "https": "HTTPS", "ip": "IP", "tls": "TLS"]
+        let acronyms: [String: String] = [
+            "api": "API", "e2ee": "E2EE", "tee": "TEE", "zdr": "ZDR", "ohttp": "OHTTP",
+            "zk": "ZK", "https": "HTTPS", "ip": "IP", "tls": "TLS",
+            "eu": "EU", "usd": "USD", "json": "JSON", "mcp": "MCP", "sse": "SSE",
+        ]
         var spaced = ""
-        for (i, ch) in raw.enumerated() {
-            let prev = i > 0 ? raw[raw.index(raw.startIndex, offsetBy: i - 1)] : nil
-            if ch.isUppercase, let prev, prev.isLowercase { spaced.append(" ") }
+        spaced.reserveCapacity(raw.count + 8)
+        var prev: Character?
+        for ch in raw {
+            if ch.isUppercase, let p = prev, p.isLowercase { spaced.append(" ") }
             spaced.append(ch)
+            prev = ch
         }
         return spaced.split(separator: " ").map { acronyms[$0.lowercased()] ?? $0.capitalized }.joined(separator: " ")
     }

@@ -14,6 +14,9 @@ public struct LocalContextSnapshot: Sendable {
     public let taskmarketDataDir: String?
     public let taskmarketSecurityProfile: String?
     public let offlineSessionEnforced: Bool
+    public let securityProfile: String
+    public let pearlHasAPIKey: Bool
+    public let pearlDataDir: String?
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
 
@@ -25,6 +28,7 @@ public struct LocalContextSnapshot: Sendable {
         inboxStore: PrivateInboxStore = .shared,
         taskmarketDataDir: String? = nil, taskmarketSecurityProfile: String? = nil,
         offlineSessionEnforced: Bool = false,
+        securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil
     ) {
@@ -34,6 +38,13 @@ public struct LocalContextSnapshot: Sendable {
         self.ragIndex = ragIndex; self.inboxStore = inboxStore
         self.taskmarketDataDir = taskmarketDataDir; self.taskmarketSecurityProfile = taskmarketSecurityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
+        let resolvedProfile = securityProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackProfile = taskmarketSecurityProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.securityProfile = (resolvedProfile?.isEmpty == false ? resolvedProfile! : nil)
+            ?? (fallbackProfile?.isEmpty == false ? fallbackProfile! : nil)
+            ?? "localOnly"
+        self.pearlHasAPIKey = pearlHasAPIKey
+        self.pearlDataDir = pearlDataDir
         self.taskmarketTorSocketProvider = taskmarketTorSocketProvider; self.onTaskmarketProposal = onTaskmarketProposal
     }
 
@@ -345,6 +356,8 @@ enum LocalContextAPI {
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let imd where imd.hasPrefix("cloak_imd_"):
                 outcome = await domainToolData(op: "imd.mcp_call", name: imd, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let pearl where pearl.hasPrefix("cloak_pearl_"):
+                outcome = await pearlToolData(name: pearl, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
@@ -486,6 +499,52 @@ enum LocalContextAPI {
                 return .success(obj)
             case .failure(let err):
                 let status = ["permission_forbidden", "taskmarket_disabled", "remote_host_path_forbidden", "disclosure_blocked", "network_gate_blocked", "remote_mcp_tool_forbidden", "tor_required"].contains(err.code) ? 403 : 400
+                return .failure(APIError(status: status, code: err.code, message: err.message))
+            }
+        }
+    }
+
+    private static func pearlToolData(
+        name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String,
+        app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot
+    ) async -> Result<[String: Any], APIError> {
+        let scope: AgentPermissionScope = (name == "cloak_pearl_propose_run") ? .writeDrafts : .readProjects
+        switch await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Pearl MCP tool \(name)") {
+        case .denied(let c, let m):
+            return .failure(APIError(status: 403, code: c, message: m))
+        case .allowed:
+            var payload: [String: Any] = [
+                "name": name,
+                "arguments": args,
+                "profile": snapshot.securityProfile,
+                "hasApiKey": snapshot.pearlHasAPIKey,
+                "isRemoteLease": isRemote,
+            ]
+            if let dir = snapshot.pearlDataDir ?? snapshot.taskmarketDataDir, !dir.isEmpty {
+                payload["dataDir"] = dir
+            }
+            guard let reqData = try? JSONSerialization.data(withJSONObject: payload),
+                  let reqJSON = String(data: reqData, encoding: .utf8) else {
+                return .failure(APIError(status: 400, code: "invalid_request", message: "Could not encode Pearl MCP arguments."))
+            }
+            let rawResult: Result<Data, CloakFFIError> = await Task.detached(priority: .userInitiated) {
+                do { return .success(try CloakFFI.invokeRawJSONData("pearl.mcp_dispatch", rawParamsJSON: reqJSON)) }
+                catch let e as CloakFFIError { return .failure(e) }
+                catch { return .failure(CloakFFIError(code: "pearl_error", message: error.localizedDescription)) }
+            }.value
+            switch rawResult {
+            case .success(let data):
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]
+                pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked \(name).")
+                return .success(obj)
+            case .failure(let err):
+                let status: Int = switch err.code {
+                case "pearl_profile_blocked", "pearl_residency_mismatch", "permission_forbidden": 403
+                case "pearl_not_configured", "pearl_unauthorized": 401
+                case "pearl_credit_exhausted", "pearl_spend_cap_exceeded": 402
+                case "pearl_model_not_found": 404
+                default: 400
+                }
                 return .failure(APIError(status: status, code: err.code, message: err.message))
             }
         }

@@ -64,8 +64,11 @@ struct AgentsView: View {
             guard AppSettings.doorRouteRefusal(for: route, in: .standard) == nil else { return false }
             return switch route {
             case .local: true; case .near: !settings.nearTor
-            case .venice, .surplus, .phala, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
-            case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: true; case .tempo, .zkapi: false
+            case .orbioIncognito, .orbioGateway: !settings.orbioTor
+            case .pearl: !settings.pearlTor
+            case .primeInference: !settings.primeTor
+            case .venice, .surplus, .phala, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
+            case .openRouter, .engy, .deepInfra, .akashMl, .chutes: true; case .tempo, .zkapi: false
             }
         }
         return isNoVM(settings.doorPayment.macRoute) || door.apps.contains { !$0.policy.isPaused && (isNoVM(door.effectiveRoute(for: $0)) || $0.policy.allowedAlternatives.contains(where: isNoVM)) }

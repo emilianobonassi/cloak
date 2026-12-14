@@ -500,10 +500,10 @@ final class BreakUIStore {
         case .empty: return []
         case .one: return [SpendReceipt(id: UUID(), idempotencyKey: "k1", appID: nil, timestamp: .now, service: "Cloak Chat", provider: "venice", recipient: nil, network: nil, chainID: nil, asset: "DIEM", authorizedMaxMicroUSD: 50_000, actualChargeMicroUSD: 12_500, networkFeeMicroUSD: nil, txHash: nil, status: .settled, leavesThisMac: "prompt", fundingKind: .accountCredit, costSource: .reported, diemCreditsMicroUSD: 12_500, usdCreditsMicroUSD: nil)]
         default:
-            let isW = mode == .worst || mode == .huge, n = mode == .huge ? 1000 : (isW ? 12 : 4), provs = ["venice", "boundless", "surplus", "near"]
+            let isW = mode == .worst || mode == .huge, n = mode == .huge ? 1000 : (isW ? 12 : 4), provs = ["venice", "boundless", "surplus", "near", "pearl"]
             return (0..<n).map { i in
                 let p = provs[i % provs.count]
-                return SpendReceipt(id: UUID(), idempotencyKey: "k-\(i)", appID: i % 2 == 0 ? UUID() : nil, timestamp: Date().addingTimeInterval(Double(-i * 3600)), service: isW ? "Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya — Hermes Benachrichtigungseinstellungen #\(i)" : "Hermes Desktop", provider: p, recipient: nil, network: p == "boundless" ? .tempo : (p == "surplus" ? .base : nil), chainID: nil, asset: p == "venice" ? "DIEM" : "USDC", authorizedMaxMicroUSD: isW ? 999_999_990_000 : 250_000, actualChargeMicroUSD: isW ? 123_456_780_000 : 18_500, networkFeeMicroUSD: nil, txHash: nil, status: i % 4 == 3 ? .ambiguous : .settled, leavesThisMac: "prompt", fundingKind: p == "boundless" || p == "surplus" ? .walletPayment : .accountCredit, costSource: i % 4 == 3 ? .unknown : .reported, diemCreditsMicroUSD: p == "venice" ? (isW ? 99_999_990_000 : 250_000) : nil, usdCreditsMicroUSD: p == "near" ? (isW ? 12_345_670_000 : 85_000) : nil)
+                return SpendReceipt(id: UUID(), idempotencyKey: "k-\(i)", appID: i % 2 == 0 ? UUID() : nil, timestamp: Date().addingTimeInterval(Double(-i * 3600)), service: isW ? "Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya — Hermes Benachrichtigungseinstellungen #\(i)" : "Hermes Desktop", provider: p, recipient: nil, network: p == "boundless" ? .tempo : (p == "surplus" ? .base : nil), chainID: nil, asset: p == "venice" ? "DIEM" : "USDC", authorizedMaxMicroUSD: isW ? 999_999_990_000 : 250_000, actualChargeMicroUSD: isW ? 123_456_780_000 : 18_500, networkFeeMicroUSD: nil, txHash: nil, status: i % 4 == 3 ? .ambiguous : .settled, leavesThisMac: "prompt", fundingKind: p == "boundless" || p == "surplus" ? .walletPayment : .accountCredit, costSource: i % 4 == 3 ? .unknown : .reported, diemCreditsMicroUSD: p == "venice" ? (isW ? 99_999_990_000 : 250_000) : nil, usdCreditsMicroUSD: p == "near" || p == "pearl" ? (isW ? 12_345_670_000 : 85_000) : nil)
             }
         }
     }
@@ -736,6 +736,29 @@ final class BreakUIStore {
     }()
     var tacitFixture: TacitBreakUIFixture? { mode == .off ? nil : Self.tacitFixtures[mode.rawValue] }
     #endif
+
+    var pearlSnapshot: PearlBreakUISnapshot? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 3)))
+        let res: PearlResidency = isW ? .enterpriseEu : .global
+        let host = isW ? "inference-eu.pearlresearch.ai" : "inference.pearlresearch.ai"
+        let models = (0..<n).map { i in
+            let id = isW ? "pearl-eu/benachrichtigungseinstellungen-v12-\(i)" : "pearl/demo-\(i + 1)"
+            let price: Double? = (isW && i == 0) ? nil : 0.45
+            return PearlModelRecordDTO(id: id, contextWindow: 131_072, inputUsdPerMtok: price, outputUsdPerMtok: price)
+        }
+        let receipts = (0..<n).map { i in
+            let ts = (isW && i == 0) ? Date(timeIntervalSince1970: 0) : Date().addingTimeInterval(Double(-i * 180))
+            let cost: UInt64? = (isW && i == 0) ? nil : (isW ? 999_999_990_000 : 12_500)
+            let note = isW ? "<script>alert(1)</script> [click](https://evil.example) · 👩🏽‍💻 Priya" : "Completed via Pearl"
+            return PearlUsageReceiptDTO(timestamp: ts, residency: res, endpointHost: host, modelId: models[i].id, estimatedMicroUsd: cost, status: "completed", redactedSummary: note)
+        }
+        let cat = n == 0 ? nil : PearlCatalogSnapshotDTO(residency: res, endpointOrigin: host, keyFingerprintPrefix: "deadbeef", fetchedAt: .now, models: models)
+        let conn: PearlConnectionState = mode == .empty ? .unconfigured : (isW ? .creditExhausted("Top up at platform.pearlresearch.ai") : .connected(modelCount: n, latencyMs: 118, host: host))
+        let apprs = isW ? [PearlToolApprovalItem(toolName: "shell_exec", canonicalArgsJSON: #"{"cmd":"ls"}"#, riskTier: .highRisk, reason: "Touch ID required.")] : []
+        return PearlBreakUISnapshot(profile: PearlConnectionProfileDTO(residency: res, selectedModelId: models.first?.id), hasAPIKey: mode != .empty, connectionState: conn, catalog: cat, receipts: receipts, toolApprovals: apprs, streamState: .idle, validation: nil)
+    }
 }
 
 #if CLOAK_DEV_PRIVATE_FUNDS

@@ -13,9 +13,19 @@ public enum CloudSpendAnalytics {
     }
 
     public enum ProviderFilter: String, CaseIterable, Identifiable, Codable, Sendable {
-        case all, boundless, near, surplus, venice, zkapi
+        case all, boundless, near, pearl, surplus, venice, zkapi
         public var id: Self { self }
-        public var title: String { switch self { case .all: "All Providers"; case .boundless: "Boundless"; case .near: "NEAR AI"; case .surplus: "Surplus"; case .venice: "Venice"; case .zkapi: "Anon Inference" } }
+        public var title: String {
+            switch self {
+            case .all: "All Providers"
+            case .boundless: "Boundless"
+            case .near: "NEAR AI"
+            case .pearl: "Pearl"
+            case .surplus: "Surplus"
+            case .venice: "Venice"
+            case .zkapi: "Anon Inference"
+            }
+        }
         public func matches(providerID: String) -> Bool { self == .all || providerID == rawValue }
     }
 
@@ -228,6 +238,7 @@ public enum CloudSpendAnalytics {
         ("deepinfra", "DeepInfra", ["deepinfra"]),
         ("akashml", "AkashML", ["akashml"]),
         ("chutes", "Chutes", ["chutes"]),
+        ("pearl", "Pearl", ["pearl"]),
     ]
 
     public static func matchProvider(_ raw: String?, fallback: String, matchAnon: Bool = false) -> String {

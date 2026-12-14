@@ -213,6 +213,8 @@ struct LocalWorkWorkspaceView: View {
                 openDraft: { brief in openDraft(brief, from: LocalWorkTab.yukon.rawValue, tab: .yukon) },
                 onExternalURL: { confirmExternalURL = $0 }
             )
+        case .pearl:
+            PearlWorkspaceView(settings: settings, supervisor: supervisor)
         }
     }
 
@@ -374,7 +376,6 @@ private struct LocalWorkHeaderBar: View {
                         .font(.headline)
                         .lineLimit(1)
                 }
-
                 Spacer(minLength: 8)
                 TMFlowLayout(spacing: 8) {
                     if let stopDarkbloom {

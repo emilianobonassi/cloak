@@ -160,13 +160,14 @@ struct CloudActivityView: View {
         switch id.lowercased() {
         case "boundless": CloudProviderLogo(provider: .boundless, size: size)
         case "near": CloudProviderLogo(provider: .near, size: size)
+        case "pearl": CloudProviderLogo(provider: .pearl, size: size)
         case "surplus": CloudProviderLogo(provider: .surplus, size: size)
         case "venice": CloudProviderLogo(provider: .venice, size: size)
         case "zkapi": CloudProviderLogo(provider: .zkapi, size: size)
         default: Image(systemName: "cloud").font(.caption).foregroundStyle(tint(for: id)).frame(width: size).accessibilityHidden(true)
         }
     }
-    private func tint(for id: String) -> Color { switch id { case "venice": .purple; case "boundless": .blue; case "near": .teal; case "zkapi": .indigo; default: .secondary } }
+    private func tint(for id: String) -> Color { switch id { case "venice": .purple; case "boundless": .blue; case "near": .teal; case "pearl": .mint; case "zkapi": .indigo; default: .secondary } }
     private func tone(for ev: CloudSpendAnalytics.Event) -> Tone {
         if ev.isUnresolved { return .attention }
         switch ev.status { case "settled": return ev.costSource == .estimated ? .off : .ready; case "reserved": return .attention; case "failed": return .blocked; default: return .off }

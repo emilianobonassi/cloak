@@ -517,12 +517,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let tokenTor = d.object(forKey: AppSettings.Key.tokenTor.rawValue) as? Bool ?? AppSettings.defaultTokenTor
                     let orbioTor = d.bool(forKey: AppSettings.Key.orbioTor.rawValue)
                     let primeTor = d.bool(forKey: AppSettings.Key.primeTor.rawValue)
+                    let pearlTor = d.bool(forKey: AppSettings.Key.pearlTor.rawValue)
+                    let pearlRes = PearlResidency(rawValue: d.string(forKey: AppSettings.Key.pearlResidency.rawValue) ?? "") ?? .global
                     return switch route {
                     case .local: AppSettings.externalLocalSelection(in: d).map { "Another app on this Mac · \($0.serverName)" } ?? "On this Mac"
                     case .near: "\(nearTor ? "Tor" : "Direct HTTPS") · hardware-attested NEAR enclave · \(Near.encryptionLabel)"
                     case .venice: "\(tokenTor ? "Tor" : "Direct HTTPS") · Venice AI"
                     case .surplus: "\(tokenTor ? "Tor" : "Direct HTTPS") · Surplus Intelligence"
                     case .phala: "\(tokenTor ? "Tor" : "Direct HTTPS") · hardware-checked Phala gateway"
+                    case .pearl: "\(pearlTor ? "Tor" : "Direct HTTPS") · Pearl Inference (\(pearlRes.shortBadge))"
                     case .tempo: "\(tokenTor ? "Tor" : "Direct HTTPS") · Boundless (Tempo USDC.e)\(AppSettings.boundlessAttribution(in: d) ? " · User-Agent: Cloak" : "")"
                     case .zkapi: "Tor · fresh circuit · unlinkable zkAPI"
                     case .orbioIncognito:
@@ -542,7 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 boundlessAttribution: { AppSettings.boundlessAttribution(in: .standard) },
                 neuralDetector: NeuralPIIManager.shared.detector,
                 autoFailoverRoutes: { primary in
-                    guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary,
+                    guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary, primary != .pearl,
                           !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else { return [] }
                     let preset = UserDefaults.standard.string(forKey: AppSettings.Key.smartPrivatePreset.rawValue).flatMap { SmartPrivatePreset(rawValue: $0) } ?? .coding
                     let plan = SmartPrivateRouter.plan(preset: preset, availability: .init(nearReady: true, veniceReady: true, surplusReady: true, boundlessReady: true, zkapiReady: true), profile: AppSettings.effectiveSecurityProfile(in: .standard), health: SmartRouterHealthTracker.shared.snapshot())
@@ -563,14 +566,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let d = UserDefaults.standard
                     let scoped = appProjectID.flatMap { id in AppSettings.projectProfiles(in: d).first { $0.id == id } } ?? AppSettings.activeProjectProfile(in: d)
                     let memoryOn = AppSettings.localUseMemory(in: d)
+                    let liveProfile = AppSettings.effectiveSecurityProfile(in: d).rawValue
+                    let pearlKeySaved = ProviderKeychain.pearl.hasSync()
                     return LocalContextSnapshot(
                         approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: scoped, globalFolders: AppSettings.localApprovedFolders(in: d)),
                         profile: PortableAIProfileStore.shared.load(), sharedProfileCategories: AppSettings.localSharedProfileCategories(in: d),
                         memoryEnabled: memoryOn, memory: memoryOn ? LocalMemoryStore().load(syncHermes: AppSettings.localSyncHermesMemory(in: d)) : .init(),
                         scopedProject: scoped, ragIndex: .shared,
                         taskmarketDataDir: tmDataDir,
-                        taskmarketSecurityProfile: AppSettings.effectiveSecurityProfile(in: d).rawValue,
+                        taskmarketSecurityProfile: liveProfile,
                         offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),
+                        securityProfile: liveProfile,
+                        pearlHasAPIKey: pearlKeySaved,
+                        pearlDataDir: tmDataDir,
                         taskmarketTorSocketProvider: { [weak self] in self?.supervisor.torSocket },
                         onTaskmarketProposal: { [weak self] op in
                             guard let opID = op["opId"] as? String else { return }
@@ -784,30 +792,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         let spec: (doorRoute: String, kc: ProviderKeychain)? = switch route {
+        case .pearl: ("pearl", .pearl)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
         case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .chutes: ("chutes", .chutes); default: nil
         }
-        guard let spec else { throw LocalServerDiscovery.DiscoveryError.unreachable("Unsupported compat route \(route.rawValue)") }
+        guard let spec else { throw CloakDoor.Failure(400, "unsupported_route", "Unsupported compat route \(route.rawValue).") }
         let effectiveProfile = await MainActor.run { AppSettings.standard.effectiveSecurityProfile }
         guard effectiveProfile.allowsTokenInference else {
-            throw CloakDoor.Failure(403, "profile_blocked", effectiveProfile.refusalMessage(for: route.providerName))
+            throw CloakDoor.Failure(403, route == .pearl ? "pearl_profile_blocked" : "profile_blocked", effectiveProfile.refusalMessage(for: route.providerName))
         }
         struct CompatCfg: Sendable {
-            let primeTeamId: String?; let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled: Bool
+            let primeTeamId, pearlResidency: String?; let pearlCustomBaseUrl: String?
+            let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled, pearlTor: Bool
             let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?
-            var dict: [String: Any] { ["primeTeamId": primeTeamId ?? NSNull(), "primeShowGatewayModels": primeShowGatewayModels, "openrouterRequireZdr": openrouterRequireZdr, "openrouterAllowedHosts": openrouterAllowedHosts, "openrouterAttribution": openrouterAttribution, "engyRequireZdr": engyRequireZdr, "engyAllowedRegions": engyAllowedRegions, "engyRequestToploc": engyRequestToploc, "chutesE2eeEnabled": chutesE2eeEnabled] }
+            var dict: [String: Any] {
+                [
+                    "primeTeamId": primeTeamId ?? NSNull(),
+                    "primeShowGatewayModels": primeShowGatewayModels,
+                    "openrouterRequireZdr": openrouterRequireZdr,
+                    "openrouterAllowedHosts": openrouterAllowedHosts,
+                    "openrouterAttribution": openrouterAttribution,
+                    "engyRequireZdr": engyRequireZdr,
+                    "engyAllowedRegions": engyAllowedRegions,
+                    "engyRequestToploc": engyRequestToploc,
+                    "chutesE2eeEnabled": chutesE2eeEnabled,
+                    "pearlResidency": pearlResidency ?? PearlResidency.global.rawValue,
+                    "pearlCustomBaseUrl": pearlCustomBaseUrl ?? NSNull(),
+                    "pearlTor": pearlTor,
+                ]
+            }
         }
         let compatState = await MainActor.run {
             let s = AppSettings.standard
             let team = s.primeTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
-            return CompatCfg(primeTeamId: team.isEmpty ? nil : team, primeTor: s.primeTor, primeShowGatewayModels: s.primeShowGatewayModels, openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution, engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC, chutesE2eeEnabled: s.chutesE2EEEnabled, openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions, torSocket: Launch.supervisor.torSocket)
+            let customPearl = s.pearlCustomBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return CompatCfg(
+                primeTeamId: team.isEmpty ? nil : team,
+                pearlResidency: s.pearlResidency,
+                pearlCustomBaseUrl: customPearl.isEmpty ? nil : customPearl,
+                primeTor: s.primeTor, primeShowGatewayModels: s.primeShowGatewayModels,
+                openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution,
+                engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC,
+                chutesE2eeEnabled: s.chutesE2EEEnabled, pearlTor: s.pearlTor,
+                openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions,
+                torSocket: Launch.supervisor.torSocket
+            )
         }
         let cfg = compatState.dict
-        let useTor = route == .primeInference && compatState.primeTor
+        let useTor = (route == .primeInference && compatState.primeTor) || (route == .pearl && compatState.pearlTor)
         let session: URLSession
         if useTor {
             guard let sock = compatState.torSocket, !sock.isEmpty else {
-                throw CloakDoor.Failure(503, "tor_required", "Prime Tor routing is enabled, but Tor is not running. Start Tor or disable Prime Tor routing.")
+                let code = route == .pearl ? "pearl_tor_required" : "tor_required"
+                throw CloakDoor.Failure(503, code, "\(route.providerName) Tor routing is enabled, but Tor is not running. Start Tor or disable Tor routing.")
             }
             let config = URLSessionConfiguration.ephemeral
             var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: sock))
@@ -831,17 +868,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let out = try await Task.detached(priority: .userInitiated) {
                 try CloakFFI.invokeRawJSONData("providers.compat_prepare_request", rawParamsJSON: prepJSON)
             }.value
-            guard let obj = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw LocalServerDiscovery.DiscoveryError.unreachable("Invalid prepared compat request.") }
+            guard let obj = try JSONSerialization.jsonObject(with: out) as? [String: Any] else {
+                throw CloakDoor.Failure(502, "invalid_prepared_request", "Invalid prepared compat request.")
+            }
             prepRes = obj
-        } catch let err as CloakFFIError { throw CloakDoor.Failure(err.code == "chutes_e2ee_not_configured" ? 501 : (err.code == "disallowed_url" ? 403 : 400), err.code, err.message) }
-        guard let urlStr = prepRes["url"] as? String, let url = URL(string: urlStr) else { throw LocalServerDiscovery.DiscoveryError.unreachable("Origin not in compiled allowlist.") }
+        } catch let err as CloakFFIError {
+            let status: Int = switch err.code {
+            case "chutes_e2ee_not_configured": 501
+            case "disallowed_url", "pearl_residency_mismatch", "pearl_profile_blocked": 403
+            default: 400
+            }
+            throw CloakDoor.Failure(status, err.code, err.message)
+        }
+        guard let urlStr = prepRes["url"] as? String, let url = URL(string: urlStr) else {
+            throw CloakDoor.Failure(403, route == .pearl ? "pearl_residency_mismatch" : "disallowed_url", "Origin not in compiled allowlist.")
+        }
         let preparedBody: Data? = (prepRes["body"].flatMap { $0 is NSNull ? nil : try? JSONSerialization.data(withJSONObject: $0) }) ?? body
         var req = URLRequest(url: url); req.httpMethod = method; req.httpBody = preparedBody; req.setValue("application/json", forHTTPHeaderField: "Accept")
         if preparedBody != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
-        if let key = try? spec.kc.key(), !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        else if method == "POST" { throw LocalServerDiscovery.DiscoveryError.unreachable("Save a \(route.providerName) API key in Settings → Cloud first.") }
+        let requiresKey = (method == "POST") || (route == .pearl)
+        do {
+            let key = try spec.kc.key().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty {
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            } else if requiresKey {
+                throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
+            }
+        } catch let err as Keychain.Failure {
+            if err.status == errSecItemNotFound {
+                if requiresKey {
+                    throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
+                }
+            } else {
+                throw CloakDoor.Failure(401, "keychain_error", "Could not read \(route.providerName) API key from macOS Keychain (\(err.description)).")
+            }
+        }
         let (data, resp) = try await session.data(for: req); let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
+        if route == .pearl && (300...399).contains(code) {
+            throw CloakDoor.Failure(502, "pearl_redirect_refused", "Pearl returned an HTTP \(code) redirect, which Cloak refuses fail-closed.")
+        }
         let respHeaders = ((resp as? HTTPURLResponse)?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { acc, kv in
             acc[String(describing: kv.key).lowercased()] = String(describing: kv.value)
         }

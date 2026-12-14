@@ -164,6 +164,7 @@ public final class PermissionCenter {
     public static let maxAuditEvents = 200
     public enum InferenceBudgetReservation: Equatable, Sendable { case notRequired, reserved(holdID: UUID, maxMicroUSD: UInt64), exhausted(remainingMicroUSD: UInt64) }
     private struct ActiveBudgetHold { let appID: UUID; let grantIDs: [UUID]; let maxMicroUSD: UInt64 }
+    private struct PromptCoalesceKey: Hashable { let appID: UUID; let scope: AgentPermissionScope }
     private struct FileStamp: Equatable {
         let inode: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int
         static func read(_ url: URL) -> FileStamp? { var st = stat(); return stat(url.path, &st) == 0 ? FileStamp(inode: st.st_ino, size: st.st_size, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec) : nil }
@@ -176,6 +177,7 @@ public final class PermissionCenter {
     @ObservationIgnored public let folder: URL
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeBudgetHolds: [UUID: ActiveBudgetHold] = [:]
+    @ObservationIgnored private var inFlightPrompts: [PromptCoalesceKey: Task<PermissionDecision, Never>] = [:]
     @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.door", category: "permissions")
     @ObservationIgnored private var grantsStamp: FileStamp?; @ObservationIgnored private var auditStamp: FileStamp?
     private var grantsURL: URL { folder.appending(path: "grants.json") }
@@ -274,7 +276,16 @@ public final class PermissionCenter {
     }
 
     public func recordInferenceSpend(for appID: UUID, microUSD: UInt64) {
-        reloadGrantsIfChanged(); let t = now(); applyBudgetCharge(grantIDs: grants.filter { $0.appID == appID && $0.isActive(at: t) }.map(\.id), microUSD: microUSD)
+        reloadGrantsIfChanged()
+        let t = now()
+        // Include non-revoked budgeted grants that expired or consumed their final use mid-flight (within 5 min).
+        let eligible = grants.filter { grant in
+            guard grant.appID == appID, grant.revokedAt == nil, grant.inferenceBudgetMicroUSD != nil else { return false }
+            if grant.isActive(at: t) { return true }
+            if let exp = grant.expiresAt { return t.timeIntervalSince(exp) < 300 }
+            return grant.remainingUses == 0
+        }
+        applyBudgetCharge(grantIDs: eligible.map(\.id), microUSD: microUSD)
     }
 
     public func authorize(
@@ -294,32 +305,65 @@ public final class PermissionCenter {
             recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .allowedByGrant, detail: "Matched \(matched.duration.label.lowercased()) grant.")
             return .allowed(matched)
         }
+        let coalesceKey = PromptCoalesceKey(appID: appID, scope: scope)
+        if let pending = inFlightPrompts[coalesceKey] {
+            let sharedDecision = await pending.value
+            reloadGrantsIfChanged()
+            let nowAfter = now()
+            if case .deny = sharedDecision {
+                recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedByUser, detail: "Denied via coalesced permission prompt.")
+                return .denied(code: "permission_denied", message: "The user denied \(appName) access to \(scope.title).")
+            }
+            if let idx = grants.firstIndex(where: { $0.appID == appID && $0.covers(scope: scope, requestedCategories: requestedCategories, at: nowAfter) }) {
+                var matched = grants[idx]
+                if let uses = matched.remainingUses { matched.remainingUses = max(0, uses - 1); grants[idx] = matched; persist(grants, to: grantsURL) }
+                recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .allowedByGrant, detail: "Matched coalesced \(matched.duration.label.lowercased()) grant.")
+                return .allowed(matched)
+            }
+            recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedNoGrant, detail: "One-time permission was already consumed by a concurrent request.")
+            return .denied(code: "permission_denied", message: "The one-time grant for \(scope.title) was already used by a concurrent request.")
+        }
         guard let handler = onRequestPermission else {
             recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedNoGrant, detail: "No active permission grant for \(scope.title).")
             return .denied(code: "permission_denied", message: "Access to \(scope.title) is not granted for \(appName). Approve it in Cloak → Local AI & Data → Permissions.")
         }
-        let decision = await handler(PermissionRequestPrompt(
+        let prompt = PermissionRequestPrompt(
             appID: appID, appName: appName, purpose: cleanPurpose, endpoint: endpoint, requestedScopes: [scope],
-            requestedCategories: requestedCategories, folderNames: folderNames, outputDestinationLabel: outputDestinationLabel))
-        let decisionTime = now(), allCats = Set(AIProfileCategory.allCases)
-        let parsed: (PermissionDuration, Set<AIProfileCategory>, UInt64?, String)? = switch decision {
-        case .deny: nil
-        case .allowOnce(let c, let b): (.once, scope == .readAIProfile ? c.intersection(requestedCategories.isEmpty ? allCats : requestedCategories) : allCats, b, "Allowed once by user.")
-        case .allowForOneHour(let c, let b): (.oneHour, scope == .readAIProfile ? c : allCats, b, "Allowed for 1 hour by user.")
-        case .allowUntilRevoked(let c, let b): (.untilRevoked, scope == .readAIProfile ? c : allCats, b, "Allowed until revoked by user.")
+            requestedCategories: requestedCategories, folderNames: folderNames, outputDestinationLabel: outputDestinationLabel
+        )
+        let promptTask = Task { @MainActor () -> (PermissionDecision, PermissionGrant?, String?) in
+            let decision = await handler(prompt)
+            let decisionTime = self.now(), allCats = Set(AIProfileCategory.allCases)
+            let parsed: (PermissionDuration, Set<AIProfileCategory>, UInt64?, String)? = switch decision {
+            case .deny: nil
+            case .allowOnce(let c, let b): (.once, scope == .readAIProfile ? c.intersection(requestedCategories.isEmpty ? allCats : requestedCategories) : allCats, b, "Allowed once by user.")
+            case .allowForOneHour(let c, let b): (.oneHour, scope == .readAIProfile ? c : allCats, b, "Allowed for 1 hour by user.")
+            case .allowUntilRevoked(let c, let b): (.untilRevoked, scope == .readAIProfile ? c : allCats, b, "Allowed until revoked by user.")
+            }
+            guard let (duration, effectiveCats, budgetCap, detail) = parsed else {
+                return (.deny, nil, nil)
+            }
+            if scope == .readAIProfile && effectiveCats.isEmpty {
+                return (.deny, nil, "no_categories")
+            }
+            let outFolder = scope == .writeDrafts ? allowedOutputFolder : nil
+            let grant: PermissionGrant = duration == .once
+                ? PermissionGrant(appID: appID, appName: appName, scopes: [scope], allowedProfileCategories: effectiveCats, allowedOutputFolder: outFolder, inferenceBudgetMicroUSD: budgetCap, purpose: cleanPurpose, duration: .once, createdAt: decisionTime, remainingUses: 0)
+                : self.createGrant(appID: appID, appName: appName, scopes: [scope], allowedProfileCategories: effectiveCats, allowedOutputFolder: outFolder, inferenceBudgetMicroUSD: budgetCap, purpose: cleanPurpose, duration: duration, at: decisionTime)
+            return (decision, grant, detail)
         }
-        guard let (duration, effectiveCats, budgetCap, detail) = parsed else {
+        inFlightPrompts[coalesceKey] = Task { @MainActor in (await promptTask.value).0 }
+        let (decision, createdGrant, detailOrReason) = await promptTask.value
+        inFlightPrompts.removeValue(forKey: coalesceKey)
+        guard let grant = createdGrant, let detail = detailOrReason else {
+            if detailOrReason == "no_categories" {
+                recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedByUser, detail: "No AI Profile categories selected.")
+                return .denied(code: "permission_denied", message: "No AI Profile categories were approved.")
+            }
+            let _ = decision
             recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedByUser, detail: "Denied in permission prompt.")
             return .denied(code: "permission_denied", message: "The user denied \(appName) access to \(scope.title).")
         }
-        if scope == .readAIProfile && effectiveCats.isEmpty {
-            recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .deniedByUser, detail: "No AI Profile categories selected.")
-            return .denied(code: "permission_denied", message: "No AI Profile categories were approved.")
-        }
-        let outFolder = scope == .writeDrafts ? allowedOutputFolder : nil
-        let grant: PermissionGrant = duration == .once
-            ? PermissionGrant(appID: appID, appName: appName, scopes: [scope], allowedProfileCategories: effectiveCats, allowedOutputFolder: outFolder, inferenceBudgetMicroUSD: budgetCap, purpose: cleanPurpose, duration: .once, createdAt: decisionTime, remainingUses: 0)
-            : createGrant(appID: appID, appName: appName, scopes: [scope], allowedProfileCategories: effectiveCats, allowedOutputFolder: outFolder, inferenceBudgetMicroUSD: budgetCap, purpose: cleanPurpose, duration: duration, at: decisionTime)
         recordAudit(appID: appID, appName: appName, endpoint: endpoint, scope: scope, purpose: cleanPurpose, verdict: .allowedByPrompt, detail: detail)
         return .allowed(grant)
     }
