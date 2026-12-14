@@ -66,6 +66,11 @@ pub fn json_str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
 pub fn tor_socks5h_proxy(rt: &crate::CloakRuntime) -> Option<String> {
     rt.tor_manager.socks_addr().map(|addr| format!("socks5h://{addr}"))
 }
+pub fn resolve_via_tor(cfg_tor: bool, p: &serde_json::Value, refusal: &str) -> Result<bool, AppError> {
+    let req = p.get("viaTor").or_else(|| p.get("via_tor")).and_then(serde_json::Value::as_bool);
+    if cfg_tor && req == Some(false) { return Err(AppError::SecurityProfileBlocked(refusal.into())); }
+    Ok(req.unwrap_or(cfg_tor))
+}
 pub fn load_or_create_secret_key(data_dir: &Path, file: &str, domain: &[u8], allow_create: bool) -> Result<Zeroizing<[u8; 32]>, String> {
     let (store, key_path) = (SecretStore::new(data_dir), data_dir.join(file));
     match fs::read(&key_path) {

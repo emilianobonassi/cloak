@@ -459,9 +459,9 @@ impl CloakRuntime {
                     cloak_core::TaskmarketController::open(dir).ok().and_then(|mut c| c.enqueue_companion_approval_for_op(op_uuid).ok().flatten())
                 };
                 if let Some(d) = draft { let _ = pc.run_if_running(json!({ "command": "approval-create", "approval": d })).await; }
-                let profile = ds.config().security_profile();
-                if profile == SecurityProfile::PrivateCloud {
-                    let _ = ra.post_inbox_approval(profile, &cloak_core::regents_account::RegentsInboxApprovalRequest {
+                let cfg = ds.config();
+                if !cfg.offline_session_enforced && cfg.security_profile() == SecurityProfile::PrivateCloud {
+                    let _ = ra.post_inbox_approval(cfg.security_profile(), &cloak_core::regents_account::RegentsInboxApprovalRequest {
                         kind: "cloak_approval".into(), approval_kind: Some("taskmarket_action".into()),
                         external_id: Some(op_id_str), machine_id: None, machine_name: None,
                         title, summary, metadata: None, expires_at: None,
@@ -566,7 +566,7 @@ impl CloakRuntime {
         self.helper_sender().await
     }
     async fn helper_sender(&self) -> Result<Arc<SenderSidecarClient>, AppError> {
-        if self.door_state.config().security_profile() != SecurityProfile::PrivateCloud { return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed to use this wallet.".into())); }
+        require_clearnet_session(&self.door_state.config(), "This wallet")?;
         start_helper(Arc::clone(&self.helper), self.data_dir.clone()).await.map_err(|s| AppError::Runtime(s.message))
     }
     pub(crate) fn reset_vm_clients(&self) {
@@ -1447,19 +1447,27 @@ tauri_rt_cmd!(get_app_state() -> AppStateSnapshot, |rt| Ok(rt.snapshot()));
 tauri_emit_cmd!(acknowledge_corrupt_config() -> AppStateSnapshot, |_app, rt| rt.update_and_save_cfg(|c| { c.acknowledge_corrupt_config(); }));
 #[tauri::command] fn quit_app(app: AppHandle) { shutdown_app_resources(&app, true); app.exit(0); }
 
+async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
+    let _ = cloak_model_share::runtime::global_share_runtime()
+        .sync_policy(data_dir, cfg.security_profile(), cfg.offline_session_enforced)
+        .await;
+}
+
+fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntime) {
+    if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
+    runtime.phone_companion.shutdown();
+    runtime.regents_account.clear_pending();
+}
+
 #[tauri::command]
 async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev_tor = runtime.door_state.config().firewall_snapshot.token_tor;
     let updated = runtime.door_state.update_config(|c| { c.set_security_profile(profile); enforce_core_profile_invariants(c); });
     if !updated.security_profile().allows_near() { runtime.trust_state.clear_checks(); }
     runtime.save_config_and_sync(&updated)?;
-    let _ = cloak_model_share::runtime::global_share_runtime()
-        .sync_policy(&runtime.data_dir, updated.security_profile(), updated.offline_session_enforced)
-        .await;
-    if !updated.security_profile().allows_cloud_integrations()
-        && let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>()
-    {
-        sb.on_profile_changed(false);
+    sync_model_share_policy(&runtime.data_dir, &updated).await;
+    if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
+        teardown_restricted_cloud_integrations(&app, &runtime);
     }
     if !updated.security_profile().allows_any_cloud() {
         if let Some(c) = app.try_state::<Arc<Control>>() { c.force_local_only().await; return Ok(runtime.snapshot()); }
@@ -1489,6 +1497,12 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
             .await;
     }
     if updated.security_profile() != prev.security_profile() || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
+        if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
+            teardown_restricted_cloud_integrations(&app, &runtime);
+        }
+        if updated.security_profile() != prev.security_profile() {
+            sync_model_share_policy(&runtime.data_dir, &updated).await;
+        }
         stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
     }
@@ -1583,16 +1597,12 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
             let voice = Arc::clone(&runtime.supertonic_voice);
             tauri::async_runtime::spawn(async move { let _ = voice.pause_download_async().await; });
-            if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() {
-                sb.on_profile_changed(false);
-            }
+            teardown_restricted_cloud_integrations(&app, &runtime);
+            runtime.invalidate_sender_client().await;
+            stop_all_wallet_sessions(&app).await;
         }
         let data_dir = runtime.data_dir.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = cloak_model_share::runtime::global_share_runtime()
-                .sync_policy(&data_dir, cfg.security_profile(), cfg.offline_session_enforced)
-                .await;
-        });
+        tauri::async_runtime::spawn(async move { sync_model_share_policy(&data_dir, &cfg).await; });
     }
     Ok(snap)
 }
@@ -3063,274 +3073,123 @@ tauri_sync_cmd!(start_openrouter_pkce(callback_port: u16) -> Result<Value, AppEr
     Ok(json!({ "authUrl": s.auth_url, "callbackUrl": s.callback_url, "state": s.state, "challenge": s.challenge, "expiresAt": s.expires_at.to_rfc3339() }))
 });
 
-#[tauri::command]
-async fn get_model_share_status(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    let data_dir = runtime.data_dir.clone();
-    let snap = tokio::task::spawn_blocking(move || {
-        cloak_model_share::runtime::global_share_runtime().snapshot(&data_dir)
-    })
-    .await
-    .map_err(|e| AppError::Runtime(e.to_string()))?
-    .map_err(AppError::Storage)?;
-    serde_json::to_value(snap).map_err(|e| AppError::Runtime(e.to_string()))
-}
+blocking_rt_cmd!(get_model_share_status() -> Value, |rt| {
+    let snap = cloak_model_share::runtime::global_share_runtime().snapshot(&rt.data_dir).map_err(AppError::Storage)?;
+    platform_io::to_json_value(snap)
+});
 
 #[tauri::command]
-fn show_model_share_install(install_id: String, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), AppError> {
-    let snap = cloak_model_share::runtime::global_share_runtime().snapshot(&runtime.data_dir).map_err(AppError::Storage)?;
-    let install = snap.coordinator.installs.get(install_id.trim()).ok_or_else(|| AppError::Model("That bundle is no longer on this device.".into()))?;
-    app.opener().reveal_item_in_dir(&install.runtime_view_dir).map_err(|e| { session_log::note("model", format!("could not show shared bundle {}: {e:?}", install.install_id)); AppError::Model("Cloak couldn't open the bundle's folder. Try again.".into()) })
+async fn show_model_share_install(install_id: String, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), AppError> {
+    let (data_dir, id) = (runtime.data_dir.clone(), install_id.trim().to_string());
+    let (view_dir, found_id) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), AppError> {
+        let snap = cloak_model_share::runtime::global_share_runtime().snapshot(&data_dir).map_err(AppError::Storage)?;
+        let install = snap.coordinator.installs.get(&id).ok_or_else(|| AppError::Model("That bundle is no longer on this device.".into()))?;
+        Ok((install.runtime_view_dir.clone(), install.install_id.clone()))
+    }).await??;
+    app.opener().reveal_item_in_dir(&view_dir).map_err(|e| { session_log::note("model", format!("could not show shared bundle {found_id}: {e:?}")); AppError::Model("Cloak couldn't open the bundle's folder. Try again.".into()) })
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn browse_openface_catalog(
-    mirror_url: Option<String>,
-    query: Option<String>,
-    health: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-    max_size_bytes: Option<u64>,
-    safe_only: Option<bool>,
-    via_tor: Option<bool>,
-    offline_snapshot_only: Option<bool>,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-        mirror_url: mirror_url.clone(),
-        query: query.unwrap_or_default(),
-        repo_type: Some("model".into()),
-        health,
-        sort_by: Some("seeders_desc".into()),
-        limit: Some(limit.unwrap_or(25).clamp(1, 50)),
-        offset,
-        max_size_bytes,
-        safe_only: safe_only.unwrap_or(false),
-    };
-    if offline_snapshot_only.unwrap_or(false) {
-        let data_dir = runtime.data_dir.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            cloak_model_share::snapshot::search_local_snapshot(&data_dir, &q)
-        })
-        .await
-        .map_err(|e| AppError::Runtime(e.to_string()))?
-        .map_err(|e| AppError::Runtime(e.to_string()))?;
-        return serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()));
+fn share_control_ctx<'a>(cfg: &CloakConfig, tor_proxy: Option<&'a str>, via_tor: Option<bool>) -> cloak_model_share::openface::ControlPlaneContext<'a> {
+    cloak_model_share::openface::ControlPlaneContext {
+        tor_socks_proxy: tor_proxy, via_tor: via_tor.unwrap_or(false),
+        profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced,
     }
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let tor_routed = via_tor.unwrap_or(false)
-        || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
-    let res = cloak_model_share::openface::fetch_openface_browse_with_options(
-        &q,
-        cfg.security_profile(),
-        cfg.offline_session_enforced,
-        tor_proxy.as_deref(),
-        tor_routed,
-    )
-    .await
-    .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
 }
 
-#[tauri::command]
-async fn sync_openface_snapshot(
-    mirror_url: Option<String>,
-    via_tor: Option<bool>,
-    force_refresh: Option<bool>,
-    offline_only: Option<bool>,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let ctx = cloak_model_share::openface::ControlPlaneContext {
-        tor_socks_proxy: tor_proxy.as_deref(),
-        via_tor: via_tor.unwrap_or(false),
-        profile: cfg.security_profile(),
-        offline_session_enforced: cfg.offline_session_enforced,
+rt_cmds! {
+    async
+    browse_openface_catalog(
+        mirror_url: Option<String>, query: Option<String>, health: Option<String>, limit: Option<u32>, offset: Option<u32>,
+        max_size_bytes: Option<u64>, safe_only: Option<bool>, via_tor: Option<bool>, offline_snapshot_only: Option<bool>
+    ) -> Value, |rt| {
+        let cfg = rt.door_state.config();
+        let q = cloak_model_share::openface::OpenFaceBrowseQuery {
+            mirror_url: mirror_url.clone(), query: query.unwrap_or_default(), repo_type: Some("model".into()), health,
+            sort_by: Some("seeders_desc".into()), limit: Some(limit.unwrap_or(25).clamp(1, 50)), offset, max_size_bytes, safe_only: safe_only.unwrap_or(false),
+        };
+        if offline_snapshot_only.unwrap_or(false) {
+            let data_dir = rt.data_dir.clone();
+            let res = tokio::task::spawn_blocking(move || cloak_model_share::snapshot::search_local_snapshot(&data_dir, &q))
+                .await?.map_err(|e| AppError::Runtime(e.to_string()))?;
+            return platform_io::to_json_value(res);
+        }
+        let tor_proxy = platform_io::tor_socks5h_proxy(rt);
+        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
+        let res = cloak_model_share::openface::fetch_openface_browse_with_options(&q, cfg.security_profile(), cfg.offline_session_enforced, tor_proxy.as_deref(), tor_routed)
+            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
     };
-    let res = cloak_model_share::snapshot::sync_openface_snapshot(
-        &runtime.data_dir,
-        mirror_url.as_deref(),
-        force_refresh.unwrap_or(false),
-        offline_only.unwrap_or(false),
-        ctx,
-    )
-    .await
-    .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
-#[tauri::command]
-async fn get_pirateface_home(
-    api_base: Option<String>,
-    via_tor: Option<bool>,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let ctx = cloak_model_share::openface::ControlPlaneContext {
-        tor_socks_proxy: tor_proxy.as_deref(),
-        via_tor: via_tor.unwrap_or(false),
-        profile: cfg.security_profile(),
-        offline_session_enforced: cfg.offline_session_enforced,
+    sync_openface_snapshot(mirror_url: Option<String>, via_tor: Option<bool>, force_refresh: Option<bool>, offline_only: Option<bool>) -> Value, |rt| {
+        let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
+        let res = cloak_model_share::snapshot::sync_openface_snapshot(&rt.data_dir, mirror_url.as_deref(), force_refresh.unwrap_or(false), offline_only.unwrap_or(false), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
+            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
     };
-    let res = cloak_model_share::pirateface::fetch_pirateface_home(
-        Some(&runtime.data_dir),
-        api_base.as_deref(),
-        ctx,
-    )
-    .await
-    .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
-#[tauri::command]
-async fn lookup_pirateface_repo(
-    repo_id: String,
-    quant: Option<String>,
-    api_base: Option<String>,
-    via_tor: Option<bool>,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let ctx = cloak_model_share::openface::ControlPlaneContext {
-        tor_socks_proxy: tor_proxy.as_deref(),
-        via_tor: via_tor.unwrap_or(false),
-        profile: cfg.security_profile(),
-        offline_session_enforced: cfg.offline_session_enforced,
+    get_pirateface_home(api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
+        let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
+        let res = cloak_model_share::pirateface::fetch_pirateface_home(Some(&rt.data_dir), api_base.as_deref(), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
+            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
     };
-    let res = cloak_model_share::pirateface::lookup_pirateface_repo(
-        Some(&runtime.data_dir),
-        api_base.as_deref(),
-        &repo_id,
-        quant.as_deref(),
-        ctx,
-    )
-    .await
-    .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+    lookup_pirateface_repo(repo_id: String, quant: Option<String>, api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
+        let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
+        let res = cloak_model_share::pirateface::lookup_pirateface_repo(Some(&rt.data_dir), api_base.as_deref(), &repo_id, quant.as_deref(), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
+            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
+    };
+    start_pirateface_download(
+        repo_id: String, quant: Option<String>, include_patterns: Option<Vec<String>>, license_hint: Option<String>,
+        expected_revision: Option<String>, expected_infohash: Option<String>, expected_manifest_fingerprint: Option<String>,
+        api_base: Option<String>, use_p2p: bool, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool
+    ) -> Value, |rt| {
+        let cfg = rt.door_state.config();
+        let st = cloak_model_share::runtime::global_share_runtime()
+            .start_pirateface_download(cloak_model_share::runtime::PirateFaceDownloadRequest {
+                data_dir: rt.data_dir.clone(), api_base, repo_id, quant, include_patterns: include_patterns.unwrap_or_default(),
+                license_hint, expected_revision, expected_infohash, expected_manifest_fingerprint, use_p2p,
+                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: via_tor.unwrap_or(false),
+                profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
+            }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(st)
+    };
+    start_openface_download(selection: cloak_model_share::openface::OpenFaceSelection, include_patterns: Option<Vec<String>>, use_p2p: bool, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool) -> Value, |rt| {
+        let cfg = rt.door_state.config();
+        let st = cloak_model_share::runtime::global_share_runtime()
+            .start_openface_download_with_options(cloak_model_share::runtime::OpenFaceDownloadRequest {
+                data_dir: rt.data_dir.clone(), selection, include_patterns: include_patterns.unwrap_or_default(), use_p2p,
+                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: via_tor.unwrap_or(false),
+                profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
+            }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(st)
+    };
+    start_model_share_seed(install_id: String, upload_cap_bps: Option<u64>, allow_dht: Option<bool>, explicit_seed_consent: bool) -> Value, |rt| {
+        let cfg = rt.door_state.config();
+        let st = cloak_model_share::runtime::global_share_runtime()
+            .start_seed_for_install(rt.data_dir.clone(), install_id, upload_cap_bps, allow_dht.unwrap_or(true), cfg.security_profile(), cfg.offline_session_enforced, explicit_seed_consent)
+            .await.map_err(AppError::Runtime)?;
+        platform_io::to_json_value(st)
+    };
+    stop_model_share(id: Option<String>) -> Value, |rt| {
+        let stopped = cloak_model_share::runtime::global_share_runtime()
+            .stop_transfers(&rt.data_dir, id.as_deref()).await.map_err(AppError::Runtime)?;
+        Ok(json!({ "stopped": stopped }))
+    };
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn start_pirateface_download(
-    repo_id: String,
-    quant: Option<String>,
-    include_patterns: Option<Vec<String>>,
-    license_hint: Option<String>,
-    expected_revision: Option<String>,
-    expected_infohash: Option<String>,
-    expected_manifest_fingerprint: Option<String>,
-    api_base: Option<String>,
-    use_p2p: bool,
-    allow_dht: Option<bool>,
-    via_tor: Option<bool>,
-    explicit_p2p_consent: bool,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let st = cloak_model_share::runtime::global_share_runtime()
-        .start_pirateface_download(cloak_model_share::runtime::PirateFaceDownloadRequest {
-            data_dir: runtime.data_dir.clone(),
-            api_base,
-            repo_id,
-            quant,
-            include_patterns: include_patterns.unwrap_or_default(),
-            license_hint,
-            expected_revision,
-            expected_infohash,
-            expected_manifest_fingerprint,
-            use_p2p,
-            allow_dht: allow_dht.unwrap_or(true),
-            tor_socks_proxy: tor_proxy,
-            via_tor: via_tor.unwrap_or(false),
-            profile: cfg.security_profile(),
-            offline_session_enforced: cfg.offline_session_enforced,
-            explicit_p2p_consent,
-        })
-        .await
-        .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
-#[tauri::command]
-async fn start_openface_download(
-    selection: cloak_model_share::openface::OpenFaceSelection,
-    include_patterns: Option<Vec<String>>,
-    use_p2p: bool,
-    allow_dht: Option<bool>,
-    via_tor: Option<bool>,
-    explicit_p2p_consent: bool,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    let st = cloak_model_share::runtime::global_share_runtime()
-        .start_openface_download_with_options(cloak_model_share::runtime::OpenFaceDownloadRequest {
-            data_dir: runtime.data_dir.clone(),
-            selection,
-            include_patterns: include_patterns.unwrap_or_default(),
-            use_p2p,
-            allow_dht: allow_dht.unwrap_or(true),
-            tor_socks_proxy: tor_proxy,
-            via_tor: via_tor.unwrap_or(false),
-            profile: cfg.security_profile(),
-            offline_session_enforced: cfg.offline_session_enforced,
-            explicit_p2p_consent,
-        })
-        .await
-        .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
-#[tauri::command]
-async fn start_model_share_seed(
-    install_id: String,
-    upload_cap_bps: Option<u64>,
-    allow_dht: Option<bool>,
-    explicit_seed_consent: bool,
-    runtime: State<'_, Arc<CloakRuntime>>,
-) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    let st = cloak_model_share::runtime::global_share_runtime()
-        .start_seed_for_install(
-            runtime.data_dir.clone(),
-            install_id,
-            upload_cap_bps,
-            allow_dht.unwrap_or(true),
-            cfg.security_profile(),
-            cfg.offline_session_enforced,
-            explicit_seed_consent,
-        )
-        .await
-        .map_err(AppError::Runtime)?;
-    serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
-#[tauri::command]
-async fn stop_model_share(id: Option<String>, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    let stopped = cloak_model_share::runtime::global_share_runtime()
-        .stop_transfers(&runtime.data_dir, id.as_deref())
-        .await
-        .map_err(AppError::Runtime)?;
-    Ok(json!({ "stopped": stopped }))
-}
-
-#[tauri::command]
-fn inspect_local_torrent(input: String) -> Result<Value, AppError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() { return Err(AppError::InvalidInput("Enter a .torrent file path or magnet: URI.".into())); }
-    if trimmed.starts_with("magnet:") {
-        let mag = cloak_model_share::inspect_magnet_uri(trimmed, &[]).map_err(|e| AppError::InvalidInput(e.to_string()))?;
-        Ok(json!({ "kind": "magnet", "magnet": mag }))
-    } else {
-        let bytes = fs::read(PathBuf::from(trimmed)).map_err(|e| AppError::Storage(format!("Could not read .torrent file: {e}")))?;
-        let tor = cloak_model_share::inspect_local_torrent_bytes(&bytes, &[]).map_err(|e| AppError::InvalidInput(e.to_string()))?;
-        Ok(json!({ "kind": "torrent", "torrent": tor }))
-    }
+async fn inspect_local_torrent(input: String) -> Result<Value, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = input.trim();
+        if trimmed.is_empty() { return Err(AppError::InvalidInput("Enter a .torrent file path or magnet: URI.".into())); }
+        if trimmed.starts_with("magnet:") {
+            let mag = cloak_model_share::inspect_magnet_uri(trimmed, &[]).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            Ok(json!({ "kind": "magnet", "magnet": mag }))
+        } else {
+            let bytes = fs::read(PathBuf::from(trimmed)).map_err(|e| AppError::Storage(format!("Could not read .torrent file: {e}")))?;
+            let tor = cloak_model_share::inspect_local_torrent_bytes(&bytes, &[]).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            Ok(json!({ "kind": "torrent", "torrent": tor }))
+        }
+    }).await?
 }
 
 #[tauri::command]
@@ -3339,13 +3198,13 @@ async fn fetch_antscan_marketplace(runtime: State<'_, Arc<CloakRuntime>>) -> Res
     if cfg.offline_session_enforced || cfg.security_profile() != SecurityProfile::PrivateCloud {
         return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed to browse Antscan offers.".into()));
     }
-    let client = if cfg.firewall_snapshot.token_tor {
+    let mut resp = if cfg.firewall_snapshot.token_tor {
         let addr = runtime.tor_manager.socks_addr().ok_or_else(|| AppError::Runtime("Start Tor to browse Antscan over Tor, or turn off Tor for cloud connections.".into()))?;
-        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
+        let tor_client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?;
+        tor_client.get("https://antscan.co/api/marketplace?limit=5000").send().await
     } else {
-        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
-    };
-    let mut resp = client.get("https://antscan.co/api/marketplace?limit=5000").send().await.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
+        platform_io::http_client_no_redirect().map_err(AppError::Runtime)?.get("https://antscan.co/api/marketplace?limit=5000").timeout(Duration::from_secs(20)).send().await
+    }.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
     if !resp.status().is_success() { return Err(AppError::Runtime(format!("Antscan returned HTTP {}.", resp.status().as_u16()))); }
     const MAX_ANTSCAN_BYTES: usize = 8 * 1024 * 1024;
     if resp.content_length().is_some_and(|n| n > MAX_ANTSCAN_BYTES as u64) { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
@@ -4504,7 +4363,10 @@ pub fn run() {
                 }
             });
             runtime.parity.attach_app_handle(handle.clone()); runtime.phone_companion.attach_app_handle(handle.clone());
-            if runtime.phone_companion.has_persisted_pairing() { let r = Arc::clone(&runtime); tauri::async_runtime::spawn(async move { let _ = r.phone_companion.status(&r, true, true).await; }); }
+            if runtime.phone_companion.has_persisted_pairing() && phone_companion::check_companion_allowed(&runtime.door_state.config()).is_ok() {
+                let r = Arc::clone(&runtime);
+                tauri::async_runtime::spawn(async move { let _ = r.phone_companion.status(&r, true, true).await; });
+            }
             let initial = runtime.snapshot();
             match setup_tray(app, &runtime, &initial) {
                 Ok(()) => { #[cfg(target_os = "linux")] let v = linux_tray_host_available(); #[cfg(not(target_os = "linux"))] let v = true; app.state::<TrayAvailable>().0.store(v, Ordering::SeqCst); }
