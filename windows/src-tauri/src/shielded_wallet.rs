@@ -1196,20 +1196,9 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                     "Network or wallet session changed during verification. Review the transaction again.",
                 ).await?;
             }
-            let mut params = match p { Value::Object(m) => m, _ => serde_json::Map::new() };
             let cfg = rt.door_state.config();
             let effective_profile = if cfg.offline_session_enforced { CoreSecurityProfile::LocalOnly } else { cfg.security_profile() };
-            let profile_str = match effective_profile {
-                CoreSecurityProfile::LocalOnly => "localOnly",
-                CoreSecurityProfile::AnonCloud => "anonCloud",
-                CoreSecurityProfile::PrivateCloud => "privateCloud",
-            };
-            params.insert("securityProfile".into(), Value::String(profile_str.into()));
-            let wants_live = is_broadcast
-                || matches!(op.as_str(), "allowanceScan" | "safeState" | "defiReadState")
-                || params.get("simulate").and_then(Value::as_bool).unwrap_or(false)
-                || params.get("populateLiveParams").and_then(Value::as_bool).unwrap_or(false);
-            let body = Value::Object(params);
+            let (body, wants_live) = prepare_signer_op_params(op.as_str(), p, effective_profile, cfg.anon_funds_terms_accepted())?;
             let op_name = op.clone();
             if wants_live {
                 w.run_live_op(rt, "Wallet signer op", true, move |l| Ok(l.client.call_op(&op_name, &body, None)?)).await
@@ -1219,6 +1208,27 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         other => Err(AppError::InvalidInput(format!("Unknown Cloak Private Funds op '{other}'."))),
     }
+}
+
+fn prepare_signer_op_params(op: &str, p: Value, profile: CoreSecurityProfile, terms_accepted: bool) -> Result<(Value, bool), AppError> {
+    let mut params = match p { Value::Object(m) => m, _ => serde_json::Map::new() };
+    params.remove("secondaryRpcUrl");
+    params.remove("secondary_rpc_url");
+    params.remove("security_profile");
+    let profile_str = match profile {
+        CoreSecurityProfile::LocalOnly => "localOnly",
+        CoreSecurityProfile::AnonCloud => "anonCloud",
+        CoreSecurityProfile::PrivateCloud => "privateCloud",
+    };
+    params.insert("securityProfile".into(), Value::String(profile_str.into()));
+    let wants_live = matches!(op, "allowanceRevokeBroadcast" | "eip1559SignAndBroadcast" | "safeTxExecute" | "allowanceScan" | "safeState" | "defiReadState")
+        || params.get("simulate").and_then(Value::as_bool).unwrap_or(false)
+        || params.get("populateLiveParams").and_then(Value::as_bool).unwrap_or(false)
+        || params.get("populate_live_params").and_then(Value::as_bool).unwrap_or(false);
+    if wants_live && !terms_accepted {
+        return Err(AppError::SecurityProfileBlocked("Review and sign Cloak Private Funds Beta Terms locally first.".into()));
+    }
+    Ok((Value::Object(params), wants_live))
 }
 
 #[cfg(test)]
@@ -1288,6 +1298,18 @@ mod tests {
         for op in ["allowanceScan", "allowanceRevokeBroadcast", "eip1559SignAndBroadcast", "safeState", "safeTxExecute", "hardwareSignTx", "defiReadState"] {
             assert!(TERMS_OPS.contains(&op), "TERMS_OPS must gate {op}");
         }
+        // Watchdog P1-3 & P1-5: WebView secondaryRpcUrl stripped; live simulate/populateLiveParams require terms!
+        let (san, live) = prepare_signer_op_params(
+            "eip1559SignAndBroadcast",
+            json!({ "secondaryRpcUrl": "http://127.0.0.1:8545", "secondary_rpc_url": "http://localhost:9999", "securityProfile": "privateCloud" }),
+            CoreSecurityProfile::LocalOnly,
+            true,
+        ).unwrap();
+        assert!(live && san.get("secondaryRpcUrl").is_none() && san.get("secondary_rpc_url").is_none() && san["securityProfile"] == "localOnly");
+        assert!(prepare_signer_op_params("allowanceRevokeBuild", json!({ "simulate": true }), CoreSecurityProfile::AnonCloud, false).is_err());
+        assert!(prepare_signer_op_params("defiBuildPlan", json!({ "populateLiveParams": true }), CoreSecurityProfile::AnonCloud, false).is_err());
+        let (_, offline_live) = prepare_signer_op_params("clearSignPreview", json!({ "simulate": false }), CoreSecurityProfile::LocalOnly, false).unwrap();
+        assert!(!offline_live);
         assert!(validate_hardware_tx_policy(&json!({
             "vendor": "ledger", "model": "nano_x", "transport": "usb_hid",
             "firmwareVersion": "2.2.4", "appVersion": "1.12.0",

@@ -12,7 +12,7 @@ use crate::{
         ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag, RiskSeverity,
         decode_calldata, default_true, empty_hex, enforce_broadcast_chain_gate,
         enforce_rpc_privacy_gate, is_unlimited_approval, parse_hex_bytes, parse_u256_dec, req_addr,
-        zero_str,
+        validate_secondary_rpc_url, zero_str,
     },
     hardware,
     protocol::{Code, Failure},
@@ -659,8 +659,8 @@ impl SafePolicyGuard {
         flatten_multisend_calls(initial_calls, initial_depth, &mut flat_calls)?;
 
         let mut direct_transfers = U256::ZERO;
-        let mut approvals_by_spender: BTreeMap<Address, U256> = BTreeMap::new();
-        let mut vault_spends_by_target: BTreeMap<Address, U256> = BTreeMap::new();
+        let mut vault_spent = U256::ZERO;
+        let mut remaining_allowance: BTreeMap<Address, U256> = BTreeMap::new();
         for c in &flat_calls {
             let sel = if c.data.len() >= 4 {
                 format!("0x{}", hex::encode(&c.data[..4]))
@@ -703,13 +703,10 @@ impl SafePolicyGuard {
                             direct_transfers = direct_transfers.saturating_add(amt);
                         }
                         Some(Erc20SpendAction::Approve(spender, amt)) => {
-                            approvals_by_spender
-                                .entry(spender)
-                                .and_modify(|prev| *prev = (*prev).max(amt))
-                                .or_insert(amt);
+                            remaining_allowance.insert(spender, amt);
                         }
                         Some(Erc20SpendAction::IncreaseAllowance(spender, delta)) => {
-                            approvals_by_spender
+                            remaining_allowance
                                 .entry(spender)
                                 .and_modify(|prev| *prev = prev.saturating_add(delta))
                                 .or_insert(delta);
@@ -731,10 +728,10 @@ impl SafePolicyGuard {
                             .into(),
                     );
                 } else if let Some(amt) = decode_vault_deposit_amount(&c.data) {
-                    vault_spends_by_target
-                        .entry(c.to)
-                        .and_modify(|prev| *prev = prev.saturating_add(amt))
-                        .or_insert(amt);
+                    vault_spent = vault_spent.saturating_add(amt);
+                    if let Some(rem) = remaining_allowance.get_mut(&c.to) {
+                        *rem = rem.saturating_sub(amt);
+                    }
                 } else {
                     return deny(
                         false,
@@ -747,25 +744,16 @@ impl SafePolicyGuard {
                 }
             }
         }
-        // Only deduplicate an ERC-20 approve against a vault deposit targeting the SAME spender/vault address.
-        // Direct transfers and distinct-spender approvals/vault deposits ALWAYS sum so mixed batches cannot bypass daily caps.
-        let mut spenders_and_vaults: BTreeSet<Address> =
-            approvals_by_spender.keys().copied().collect();
-        spenders_and_vaults.extend(vault_spends_by_target.keys().copied());
-        let paired_spend = spenders_and_vaults
-            .into_iter()
-            .fold(U256::ZERO, |acc, addr| {
-                let a = approvals_by_spender
-                    .get(&addr)
-                    .copied()
-                    .unwrap_or(U256::ZERO);
-                let v = vault_spends_by_target
-                    .get(&addr)
-                    .copied()
-                    .unwrap_or(U256::ZERO);
-                acc.saturating_add(a.max(v))
-            });
-        let tx_spend = direct_transfers.saturating_add(paired_spend);
+        // Sequential exposure accounting: direct transfers + actual vault deposits + any lingering
+        // unconsumed allowance across every spender. `[approve(v, 50), deposit(50), approve(v, 50)]`
+        // accounts for 100 (50 spent + 50 lingering), while `[approve(v, 50), deposit(50), approve(v, 0)]`
+        // accounts for exactly 50.
+        let lingering_allowance = remaining_allowance
+            .values()
+            .fold(U256::ZERO, |acc, &v| acc.saturating_add(v));
+        let tx_spend = direct_transfers
+            .saturating_add(vault_spent)
+            .saturating_add(lingering_allowance);
         let projected = spent_today.checked_add(tx_spend).unwrap_or(U256::MAX);
         if projected > daily_limit {
             return deny(
@@ -803,19 +791,20 @@ pub fn preview_safe_tx(req: &SafeTxPreviewRequest) -> Result<SafeTxPreviewRespon
         .as_ref()
         .map(|p| SafePolicyGuard::evaluate(&h, req.safe_tx.operation, &decoded, &risks, p))
         .transpose()?;
-    let binding = ClearSignReviewBinding::bind_digest(
+    let requires_explicit_risk_ack = decoded.blind_calldata_warning
+        || risks.iter().any(|r| r.severity >= RiskSeverity::High)
+        || policy_decision
+            .as_ref()
+            .is_some_and(|d| d.blocked || d.requires_owner_quorum);
+    let binding = ClearSignReviewBinding::bind_digest_with_risk(
         req.safe_tx.chain_id,
         h.safe_tx_hash,
         h.struct_hash,
         &decoded,
         "0".into(),
         "cloak-safe-v1.4.1/v1",
+        requires_explicit_risk_ack,
     );
-    let requires_explicit_risk_ack = decoded.blind_calldata_warning
-        || risks.iter().any(|r| r.severity >= RiskSeverity::High)
-        || policy_decision
-            .as_ref()
-            .is_some_and(|d| d.blocked || d.requires_owner_quorum);
     Ok(SafeTxPreviewResponse {
         domain_separator_hex: format!("{:#x}", h.domain),
         struct_hash_hex: format!("{:#x}", h.struct_hash),
@@ -985,6 +974,7 @@ pub async fn execute_safe_tx(
     )?;
     let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
     enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
+    let secondary_rpc = validate_secondary_rpc_url(chain_id, req.secondary_rpc_url.as_deref())?;
     let expected = preview_safe_tx(&SafeTxPreviewRequest {
         safe_tx: req.safe_tx.clone(),
         policy: req.policy.clone(),
@@ -993,12 +983,13 @@ pub async fn execute_safe_tx(
     let h = compute_safe_tx_hashes(&req.safe_tx)?;
     req.binding
         .verify_digest_unmutated(chain_id, h.safe_tx_hash, h.struct_hash)?;
-    Failure::reject_if(
-        req.binding.human_intent != expected.binding.human_intent
-            || !req
-                .binding
-                .local_clear_signing_digest_hex
-                .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+    let effective_risk_ack = req.binding.verify_matches_decoded_intent(
+        "cloak-safe-v1.4.1/v1",
+        h.safe_tx_hash,
+        h.struct_hash,
+        &expected.decoded,
+        "0".into(),
+        expected.requires_explicit_risk_ack,
         "Safe execution review binding does not match decoded transaction intent.",
         "safe review_intent_mismatch",
     )?;
@@ -1010,7 +1001,7 @@ pub async fn execute_safe_tx(
         )?;
     }
     Failure::reject_if(
-        expected.requires_explicit_risk_ack && !req.risk_acknowledged,
+        effective_risk_ack && !req.risk_acknowledged,
         "Safe transaction requires explicit risk acknowledgment before execution.",
         "safe risk_ack_required",
     )?;
@@ -1125,13 +1116,12 @@ pub async fn execute_safe_tx(
         .pop()
         .ok_or_else(|| Failure::internal("safe broadcast_empty"))?;
     let tx_hash = *sent.tx_hash();
-    let status =
-        match broadcast::confirm_dual_receipt(rpc, req.secondary_rpc_url.as_deref(), tx_hash).await
-        {
-            Ok(_) => "confirmed",
-            Err(f) if matches!(f.code, Code::Reverted) => "reverted",
-            Err(_) => "submitted",
-        };
+    let status = match broadcast::confirm_dual_receipt(rpc, secondary_rpc.as_deref(), tx_hash).await
+    {
+        Ok(_) => "confirmed",
+        Err(f) if matches!(f.code, Code::Reverted) => "reverted",
+        Err(_) => "submitted",
+    };
     Ok(SafeTxExecuteResponse {
         status: status.to_owned(),
         chain_id,

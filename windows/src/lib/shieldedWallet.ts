@@ -264,7 +264,7 @@ export function evaluateClearSignApprovalGate(input: ClearSignApprovalGateInput)
   if (!input.isPreviewOnly && isMainnetChainId(input.chainId) && !input.allowMainnet) {
     return "Mainnet broadcast is off by default. Enable mainnet opt-in above to continue.";
   }
-  if (input.preview.requiresExplicitRiskAck && !input.riskAcknowledged) {
+  if ((input.preview.requiresExplicitRiskAck || input.preview.binding.requiresExplicitRiskAck === true) && !input.riskAcknowledged) {
     return "Confirm that you understand the safety warning above first.";
   }
   return null;

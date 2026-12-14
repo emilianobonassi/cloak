@@ -220,6 +220,8 @@ pub struct ClearSignReviewBinding {
     pub tx_fields_digest_hex: String,
     pub local_clear_signing_digest_hex: String,
     pub human_intent: HumanReadableIntent,
+    #[serde(default)]
+    pub requires_explicit_risk_ack: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1285,15 +1287,40 @@ fn decode_depth(
     ))
 }
 
+pub fn validate_secondary_rpc_url(
+    chain_id: u64,
+    raw: Option<&str>,
+) -> Result<Option<String>, Failure> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if chain_id == 31_337 && trimmed.starts_with("http://127.0.0.1:") {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    let url = crate::stealth::validate_ccip_gateway_url(trimmed).map_err(|_| {
+        Failure::rejected(
+            "Secondary RPC URL must be a public HTTPS endpoint (loopback, private IPs, and HTTP are blocked).",
+            "clear_sign secondary_rpc_ssrf",
+        )
+    })?;
+    Ok(Some(url.to_string()))
+}
+
 impl ClearSignReviewBinding {
-    pub fn bind_digest(
+    pub fn bind_digest_with_risk(
         chain_id: u64,
         signing_hash: B256,
         fields_digest: B256,
         decoded: &DecodedCallIntent,
         max_fee_wei: String,
         profile: &str,
+        requires_explicit_risk_ack: bool,
     ) -> Self {
+        let profile_id = if requires_explicit_risk_ack {
+            format!("{profile}+risk_ack")
+        } else {
+            profile.to_owned()
+        };
         let intent = HumanReadableIntent {
             action_summary: decoded.summary.clone(),
             chain_id,
@@ -1307,11 +1334,11 @@ impl ClearSignReviewBinding {
                 .unwrap_or_else(|| "ETH".to_owned()),
             amount_decimal: decoded.amount_raw.clone().unwrap_or_else(zero_str),
             max_network_fee_wei: max_fee_wei,
-            protocol_profile_id: profile.to_owned(),
+            protocol_profile_id: profile_id.clone(),
             crypto_posture: CryptoPosture {
                 account_authorization: "ecdsa-secp256k1 / safe-v1.4.1-p256 / usb-hid-hardware"
                     .into(),
-                application_proof_and_wrapper: format!("{profile} + erc7730-clear-sign"),
+                application_proof_and_wrapper: format!("{profile_id} + erc7730-clear-sign"),
                 privacy_rail_spend_auth: "rail-agnostic (EOA / PPv2 / RAILGUN / SEAL)".into(),
                 note_encryption: "none".into(),
                 recovery_and_upgrade_authority: "keychain-hardware-or-safe".into(),
@@ -1324,14 +1351,34 @@ impl ClearSignReviewBinding {
             tx_fields_digest_hex: format!("{fields_digest:#x}"),
             local_clear_signing_digest_hex: format!("0x{}", hex::encode(local_digest)),
             human_intent: intent,
+            requires_explicit_risk_ack,
         }
     }
-    pub fn bind_eip1559(
+    pub fn bind_digest(
+        chain_id: u64,
+        signing_hash: B256,
+        fields_digest: B256,
+        decoded: &DecodedCallIntent,
+        max_fee_wei: String,
+        profile: &str,
+    ) -> Self {
+        Self::bind_digest_with_risk(
+            chain_id,
+            signing_hash,
+            fields_digest,
+            decoded,
+            max_fee_wei,
+            profile,
+            false,
+        )
+    }
+    pub fn bind_eip1559_with_risk(
         tx: &UnsignedEip1559Tx,
         decoded: &DecodedCallIntent,
+        requires_explicit_risk_ack: bool,
     ) -> Result<Self, Failure> {
         let (b, _, _) = to_alloy_eip1559(tx)?;
-        Ok(Self::bind_digest(
+        Ok(Self::bind_digest_with_risk(
             tx.chain_id,
             b.signature_hash(),
             tx_fields_digest(tx)?,
@@ -1340,7 +1387,14 @@ impl ClearSignReviewBinding {
                 .saturating_mul(U256::from(b.max_fee_per_gas))
                 .to_string(),
             "cloak-eip1559-erc7730/v1",
+            requires_explicit_risk_ack,
         ))
+    }
+    pub fn bind_eip1559(
+        tx: &UnsignedEip1559Tx,
+        decoded: &DecodedCallIntent,
+    ) -> Result<Self, Failure> {
+        Self::bind_eip1559_with_risk(tx, decoded, false)
     }
     pub fn verify_digest_unmutated(
         &self,
@@ -1355,7 +1409,10 @@ impl ClearSignReviewBinding {
                 signing_hash.as_ref()
             ))
         );
+        let risk_flag_mismatch = self.human_intent.protocol_profile_id.ends_with("+risk_ack")
+            != self.requires_explicit_risk_ack;
         let mutated = self.chain_id != chain_id
+            || risk_flag_mismatch
             || !self
                 .tx_signing_hash_hex
                 .eq_ignore_ascii_case(&format!("{signing_hash:#x}"))
@@ -1370,6 +1427,43 @@ impl ClearSignReviewBinding {
             "Transaction mutated after clear-signing review; renewed confirmation required.",
             "clear_sign review_mutation_detected",
         )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_matches_decoded_intent(
+        &self,
+        base_profile: &str,
+        signing_hash: B256,
+        fields_digest: B256,
+        decoded: &DecodedCallIntent,
+        max_fee_wei: String,
+        min_requires_risk_ack: bool,
+        mismatch_msg: &'static str,
+        mismatch_place: &'static str,
+    ) -> Result<bool, Failure> {
+        Failure::reject_if(
+            min_requires_risk_ack && !self.requires_explicit_risk_ack,
+            "Review binding omitted required risk acknowledgment.",
+            mismatch_place,
+        )?;
+        let effective_risk_ack = min_requires_risk_ack || self.requires_explicit_risk_ack;
+        let expected = Self::bind_digest_with_risk(
+            self.chain_id,
+            signing_hash,
+            fields_digest,
+            decoded,
+            max_fee_wei,
+            base_profile,
+            effective_risk_ack,
+        );
+        Failure::reject_if(
+            self.human_intent != expected.human_intent
+                || !self
+                    .local_clear_signing_digest_hex
+                    .eq_ignore_ascii_case(&expected.local_clear_signing_digest_hex),
+            mismatch_msg,
+            mismatch_place,
+        )?;
+        Ok(effective_risk_ack)
     }
     pub fn verify_unmutated(&self, tx: &UnsignedEip1559Tx) -> Result<B256, Failure> {
         let (b, _, _) = to_alloy_eip1559(tx)?;
@@ -1485,9 +1579,13 @@ fn preview_decoded(
             format!("ENS name '{ens}' is not a valid resolvable domain."),
         ));
     }
-    let binding = ClearSignReviewBinding::bind_eip1559(&req.tx, &decoded)?;
     let requires_explicit_risk_ack =
         decoded.blind_calldata_warning || risks.iter().any(|r| r.severity >= RiskSeverity::High);
+    let binding = ClearSignReviewBinding::bind_eip1559_with_risk(
+        &req.tx,
+        &decoded,
+        requires_explicit_risk_ack,
+    )?;
     Ok((
         ClearSignPreviewResponse {
             decoded,
@@ -1616,6 +1714,11 @@ pub async fn preview_clear_sign_with_rpc(
     }
     resp.requires_explicit_risk_ack = resp.decoded.blind_calldata_warning
         || resp.risks.iter().any(|r| r.severity >= RiskSeverity::High);
+    resp.binding = ClearSignReviewBinding::bind_eip1559_with_risk(
+        &req.tx,
+        &resp.decoded,
+        resp.requires_explicit_risk_ack,
+    )?;
     resp.simulation = Some(SimulationReport {
         status,
         routed_via_tor: via_tor,
@@ -1812,6 +1915,7 @@ pub async fn sign_and_broadcast_eip1559(
     )?;
     let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
     enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
+    let secondary_rpc = validate_secondary_rpc_url(chain_id, req.secondary_rpc_url.as_deref())?;
     let expected = preview_clear_sign_offline(&ClearSignPreviewRequest {
         tx: req.tx.clone(),
         simulate: false,
@@ -1819,21 +1923,40 @@ pub async fn sign_and_broadcast_eip1559(
         security_profile: None,
     })?;
     let signing_hash = req.binding.verify_unmutated(&req.tx)?;
-    Failure::reject_if(
-        req.binding.human_intent != expected.binding.human_intent
-            || !req
-                .binding
-                .local_clear_signing_digest_hex
-                .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+    let (built, _, _) = to_alloy_eip1559(&req.tx)?;
+    let max_fee_wei = U256::from(built.gas_limit)
+        .saturating_mul(U256::from(built.max_fee_per_gas))
+        .to_string();
+    let effective_risk_ack = req.binding.verify_matches_decoded_intent(
+        "cloak-eip1559-erc7730/v1",
+        signing_hash,
+        tx_fields_digest(&req.tx)?,
+        &expected.decoded,
+        max_fee_wei,
+        expected.requires_explicit_risk_ack,
         "Broadcast review binding does not match decoded transaction intent.",
         "clear_sign review_intent_mismatch",
     )?;
+    let mut requires_risk_ack = effective_risk_ack;
+    if let Some(ens) = req.tx.ens_name.as_deref().filter(|s| !s.trim().is_empty())
+        && let Ok(rec) = crate::stealth::resolve_ens_over_tor(rpc, ens, None).await
+        && rec.address.as_deref().is_some_and(|a| {
+            !a.eq_ignore_ascii_case(
+                expected
+                    .decoded
+                    .spender_or_recipient
+                    .as_deref()
+                    .unwrap_or(&expected.decoded.target),
+            )
+        })
+    {
+        requires_risk_ack = true;
+    }
     Failure::reject_if(
-        expected.requires_explicit_risk_ack && !req.risk_acknowledged,
+        requires_risk_ack && !req.risk_acknowledged,
         "High-risk transaction requires explicit risk acknowledgment before broadcast.",
         "clear_sign risk_ack_required",
     )?;
-    let (built, _, _) = to_alloy_eip1559(&req.tx)?;
     let (sig, signer_address, signer_mode) =
         if let Some(sig_hex) = req.hardware_signature_hex.as_deref() {
             let hw_addr_raw = req.hardware_signer_address.as_deref().ok_or_else(|| {
@@ -1885,13 +2008,12 @@ pub async fn sign_and_broadcast_eip1559(
             _ => Failure::network("clear_sign eth_sendRawTransaction"),
         })?;
     let tx_hash = *pending.tx_hash();
-    let status =
-        match broadcast::confirm_dual_receipt(rpc, req.secondary_rpc_url.as_deref(), tx_hash).await
-        {
-            Ok(_) => "confirmed",
-            Err(f) if matches!(f.code, Code::Reverted) => "reverted",
-            Err(_) => "submitted",
-        };
+    let status = match broadcast::confirm_dual_receipt(rpc, secondary_rpc.as_deref(), tx_hash).await
+    {
+        Ok(_) => "confirmed",
+        Err(f) if matches!(f.code, Code::Reverted) => "reverted",
+        Err(_) => "submitted",
+    };
     Ok(Eip1559SignAndBroadcastResponse {
         status: status.to_owned(),
         chain_id,

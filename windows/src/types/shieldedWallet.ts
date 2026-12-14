@@ -138,6 +138,7 @@ export interface ClearSignHumanIntentDto {
 export interface ClearSignReviewBindingDto {
   chainId: number; txSigningHashHex: string; txFieldsDigestHex: string;
   localClearSigningDigestHex: string; humanIntent: ClearSignHumanIntentDto;
+  requiresExplicitRiskAck?: boolean;
 }
 export interface ClearSignSimulationReportDto {
   status: string; routedViaTor: boolean; recipientIsContract?: boolean | null;

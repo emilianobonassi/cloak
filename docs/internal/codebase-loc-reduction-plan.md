@@ -1,7 +1,7 @@
 # Cloak Codebase `-30%` Production LOC Reduction Plan
 
-**Baseline (`origin/main @ d7d412b0`, Cloak `0.11.0-1188`):** `305,215` prod LOC (`391,425` total tracked LOC including uncapped tests, `formal/`, `scripts/`, `docs/`, and `Dev/` harnesses).  
-**Budget Gate (`scripts/check_budgets.py`, untouched):** `<= 306,000` prod LOC (`+785` headroom at `d7d412b0`).  
+**Baseline (`origin/main @ d7d412b0`, Cloak `0.11.0-1188`):** `305,215` prod LOC (`391,425` total tracked LOC including uncapped tests, `formal/`, `scripts/`, `docs/`, and `Dev/` harnesses).
+**Budget Gate (`scripts/check_budgets.py`, untouched):** `<= 306,000` prod LOC (`+785` headroom at `d7d412b0`).
 **Target (`-30%` from `305,215`):** `-91,565` prod LOC -> `~213,650` prod LOC.
 
 ---

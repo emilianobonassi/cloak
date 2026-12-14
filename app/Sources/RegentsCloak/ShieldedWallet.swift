@@ -742,17 +742,21 @@ final class ShieldedWallet {
     func broadcastAllowanceRevoke(
         _ req: Eip1559SignAndBroadcastRequest
     ) async throws -> Eip1559SignAndBroadcastResponse {
-        guard online else { throw ShieldedWalletProblem.offline }
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-        return try await engine().allowanceRevokeBroadcast(req)
+        return try await runAuthorizedOnlineAction(reason: "sign and broadcast token allowance revoke") { _ in
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+            return try await engine().allowanceRevokeBroadcast(req)
+        }
     }
 
     func signAndBroadcastEip1559(
         _ req: Eip1559SignAndBroadcastRequest
     ) async throws -> Eip1559SignAndBroadcastResponse {
-        guard online else { throw ShieldedWalletProblem.offline }
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-        return try await engine().eip1559SignAndBroadcast(req)
+        return try await runAuthorizedOnlineAction(reason: "sign and broadcast clear-signed transaction") { _ in
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+            return try await engine().eip1559SignAndBroadcast(req)
+        }
     }
 
     func previewSafeTx(_ req: SafeTxPreviewRequest) async throws -> SafeTxPreviewResponse {
@@ -768,9 +772,11 @@ final class ShieldedWallet {
     }
 
     func executeSafeTx(_ req: SafeTxExecuteRequest) async throws -> SafeTxExecuteResponse {
-        guard online else { throw ShieldedWalletProblem.offline }
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-        return try await engine().safeTxExecute(req)
+        return try await runAuthorizedOnlineAction(reason: "sign and execute Gnosis Safe transaction") { _ in
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
+            return try await engine().safeTxExecute(req)
+        }
     }
 
     func hardwareSignTx(_ req: HardwareSignTxRequest) async throws -> HardwareSignTxResponse {

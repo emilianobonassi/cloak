@@ -99,6 +99,23 @@ public struct ClearSignReviewBinding: ShieldedRPCModel, Equatable, Sendable {
     public let txFieldsDigestHex: String
     public let localClearSigningDigestHex: String
     public let humanIntent: ClearSignHumanIntent
+    public let requiresExplicitRiskAck: Bool?
+
+    public init(
+        chainId: UInt64,
+        txSigningHashHex: String,
+        txFieldsDigestHex: String,
+        localClearSigningDigestHex: String,
+        humanIntent: ClearSignHumanIntent,
+        requiresExplicitRiskAck: Bool? = nil
+    ) {
+        self.chainId = chainId
+        self.txSigningHashHex = txSigningHashHex
+        self.txFieldsDigestHex = txFieldsDigestHex
+        self.localClearSigningDigestHex = localClearSigningDigestHex
+        self.humanIntent = humanIntent
+        self.requiresExplicitRiskAck = requiresExplicitRiskAck
+    }
 }
 
 public struct ClearSignSimulationReport: ShieldedRPCModel, Equatable, Sendable {
@@ -400,18 +417,36 @@ public struct SafeTxPreviewResponse: ShieldedRPCModel, Equatable, Sendable {
     public let requiresExplicitRiskAck: Bool
 
     public func asClearSignPreview(displayTx: ClearSignUnsignedTx) -> ClearSignPreviewResponse {
-        ClearSignPreviewResponse(
+        var mergedRisks = risks
+        if let dec = policyDecision,
+           (dec.blocked || dec.requiresOwnerQuorum),
+           let reason = dec.reason,
+           !reason.isEmpty,
+           !mergedRisks.contains(where: { $0.code == "safe_policy_escalation" })
+        {
+            mergedRisks.append(
+                ClearSignRiskFlag(
+                    severity: dec.blocked ? .critical : .high,
+                    code: "safe_policy_escalation",
+                    title: dec.blocked ? "Blocked by Safe policy" : "Safe owner quorum required",
+                    detail: reason
+                )
+            )
+        }
+        let needsAck = requiresExplicitRiskAck || binding.requiresExplicitRiskAck == true
+        return ClearSignPreviewResponse(
             decoded: decoded,
-            risks: risks,
+            risks: mergedRisks,
             binding: ClearSignReviewBinding(
                 chainId: displayTx.chainId,
                 txSigningHashHex: safeTxHashHex,
                 txFieldsDigestHex: WalletClearSignGuard.txFieldsDigestHex(for: displayTx) ?? structHashHex,
                 localClearSigningDigestHex: binding.localClearSigningDigestHex,
-                humanIntent: binding.humanIntent
+                humanIntent: binding.humanIntent,
+                requiresExplicitRiskAck: needsAck
             ),
             simulation: nil,
-            requiresExplicitRiskAck: requiresExplicitRiskAck
+            requiresExplicitRiskAck: needsAck
         )
     }
 }
@@ -824,7 +859,7 @@ public enum WalletClearSignGuard {
         if !isPreviewOnly && isMainnetChain(tx.chainId) && !allowMainnet {
             return "Mainnet broadcast is off by default. Enable mainnet opt-in above to continue."
         }
-        if preview.requiresExplicitRiskAck && !riskAcknowledged {
+        if (preview.requiresExplicitRiskAck || preview.binding.requiresExplicitRiskAck == true) && !riskAcknowledged {
             return "Confirm that you understand the safety warning above first."
         }
         return nil

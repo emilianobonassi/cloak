@@ -42,6 +42,10 @@ struct WalletClearSignSheet: View {
         WalletClearSignGuard.isMutated(tx: tx, against: preview.binding)
     }
 
+    private var needsRiskAck: Bool {
+        preview.requiresExplicitRiskAck || preview.binding.requiresExplicitRiskAck == true
+    }
+
     private var isMainnet: Bool {
         WalletClearSignGuard.isMainnetChain(tx.chainId)
     }
@@ -95,7 +99,7 @@ struct WalletClearSignSheet: View {
             symbol: preview.decoded.blindCalldataWarning
                 ? "exclamationmark.triangle.fill"
                 : "checkmark.shield.fill",
-            symbolTint: isMutated || preview.requiresExplicitRiskAck ? .red : .accentColor,
+            symbolTint: isMutated || needsRiskAck ? .red : .accentColor,
             width: 520,
             minWidth: 340,
             height: 560,
@@ -200,16 +204,24 @@ struct WalletClearSignSheet: View {
                     }
                 }
 
-                if !preview.risks.isEmpty {
+                if !preview.risks.isEmpty || needsRiskAck {
                     Section("Safety warnings") {
-                        ForEach(preview.risks) { flag in
+                        if preview.risks.isEmpty {
                             InlineNoticeBanner(
-                                flag.detail,
-                                title: flag.title,
-                                tone: flag.severity >= .critical ? .blocked : .attention
+                                "This transaction requires explicit confirmation before signing or broadcasting.",
+                                title: "Additional confirmation required",
+                                tone: .attention
                             )
+                        } else {
+                            ForEach(preview.risks) { flag in
+                                InlineNoticeBanner(
+                                    flag.detail,
+                                    title: flag.title,
+                                    tone: flag.severity >= .critical ? .blocked : .attention
+                                )
+                            }
                         }
-                        if preview.requiresExplicitRiskAck {
+                        if needsRiskAck {
                             Toggle(
                                 "I understand this warning and still want to continue.",
                                 isOn: $riskAcknowledged

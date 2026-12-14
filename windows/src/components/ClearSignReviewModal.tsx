@@ -18,6 +18,7 @@ export interface ClearSignReviewModalProps {
   preview: ClearSignPreviewResponseDto;
   isOffline: boolean;
   isSafeMode?: boolean;
+  policyNotice?: string | null;
   mutated?: boolean;
   onCopy: (text: string, label: string) => void;
   onClose: () => void;
@@ -31,6 +32,7 @@ export function ClearSignReviewModal({
   preview,
   isOffline,
   isSafeMode = false,
+  policyNotice = null,
   mutated = false,
   onCopy,
   onClose,
@@ -53,6 +55,7 @@ export function ClearSignReviewModal({
 
   const destination = preview.decoded.spenderOrRecipient ?? preview.decoded.target;
   const isMainnet = isMainnetChainId(chainId);
+  const needsRiskAck = preview.requiresExplicitRiskAck || preview.binding.requiresExplicitRiskAck === true;
 
   async function submit() {
     if (disabledReason || busy) return;
@@ -150,8 +153,13 @@ export function ClearSignReviewModal({
           )}
         </SubtlePanel>
 
-        {preview.risks.length > 0 && (
+        {(preview.risks.length > 0 || Boolean(policyNotice) || needsRiskAck) && (
           <div className="space-y-2">
+            {policyNotice && (
+              <AlertBanner tone="warn" title="Safe policy escalation">
+                {policyNotice}
+              </AlertBanner>
+            )}
             {preview.risks.map((flag) => (
               <AlertBanner
                 key={`${flag.code}:${flag.title}`}
@@ -161,7 +169,12 @@ export function ClearSignReviewModal({
                 {flag.detail}
               </AlertBanner>
             ))}
-            {preview.requiresExplicitRiskAck && (
+            {preview.risks.length === 0 && !policyNotice && needsRiskAck && (
+              <AlertBanner tone="warn" title="Additional confirmation required">
+                This transaction requires explicit confirmation before signing or broadcasting.
+              </AlertBanner>
+            )}
+            {needsRiskAck && (
               <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer">
                 <input
                   type="checkbox"

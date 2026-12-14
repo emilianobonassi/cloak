@@ -76,6 +76,12 @@ export function WalletSignerToolsPanel({
   const [defiState, setDefiState] = useState<DefiReadStateResponseDto | null>(null);
 
   const canRunTor = onlineAllowed && (activeChainId === 31337 || transportMode === "tor");
+  const defiBlockedReason =
+    defiMod === "stake_eth" && activeChainId !== 1 && activeChainId !== 31337
+      ? "Lido and Rocket Pool staking is only available on Ethereum Mainnet (Chain 1) or Local Test Chain (31337)."
+      : defiMod === "cow_orders" && (!safeUseMode || !safeAddress.trim())
+        ? "CoW standing orders require Gnosis Safe Vault mode (ERC-1271). Enable Safe Vault mode and enter your Safe address first."
+        : null;
 
   async function scanAllowances() {
     setBusy("scan");
@@ -435,11 +441,17 @@ export function WalletSignerToolsPanel({
               )}
             </div>
 
+            {defiBlockedReason && (
+              <AlertBanner tone="warn" title="Module unavailable on current setup">
+                {defiBlockedReason}
+              </AlertBanner>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button type="button" className="cloak-btn-secondary" disabled={!canRunTor || busy !== null} onClick={() => void readDefi()}>
                 {busy === "defi-read" ? "Checking…" : "Check Live State"}
               </button>
-              <button type="button" className="cloak-btn-primary" disabled={busy !== null} onClick={() => void buildDefi()}>
+              <button type="button" className="cloak-btn-primary" disabled={busy !== null || defiBlockedReason !== null} onClick={() => void buildDefi()}>
                 {busy === "defi-build" ? "Building…" : "Review Clear-Sign Plan…"}
               </button>
             </div>
@@ -476,6 +488,7 @@ export function WalletSignerToolsPanel({
           }
           isOffline={transportMode === "offline"}
           isSafeMode={review.kind === "safe"}
+          policyNotice={review.kind === "safe" ? (review.safePreview.policyDecision?.reason ?? null) : null}
           onCopy={(t, l) => onCopyText(t, l, false)}
           onClose={() => setReview(null)}
           onConfirm={async ({ allowMainnet, riskAcknowledged }) => {

@@ -300,6 +300,29 @@ test("Windows/Linux clear-sign approval gate enforces mainnet opt-in, mutation g
     evaluateClearSignApprovalGate({ chainId: 1, preview: { ...preview, requiresExplicitRiskAck: true }, mutated: false, isOffline: false, allowMainnet: true, riskAcknowledged: false }) ?? "",
     /safety warning/,
   );
+  // Watchdog P1-4a/b: bound requiresExplicitRiskAck on binding still blocks even if top-level flag is false or risks are empty
+  assert.match(
+    evaluateClearSignApprovalGate({
+      chainId: 11155111,
+      preview: { ...sepoliaPreview, requiresExplicitRiskAck: false, binding: { ...sepoliaPreview.binding, requiresExplicitRiskAck: true } },
+      mutated: false,
+      isOffline: false,
+      allowMainnet: false,
+      riskAcknowledged: false,
+    }) ?? "",
+    /safety warning/,
+  );
+  assert.equal(
+    evaluateClearSignApprovalGate({
+      chainId: 11155111,
+      preview: { ...sepoliaPreview, requiresExplicitRiskAck: false, binding: { ...sepoliaPreview.binding, requiresExplicitRiskAck: true } },
+      mutated: false,
+      isOffline: false,
+      allowMainnet: false,
+      riskAcknowledged: true,
+    }),
+    null,
+  );
   assert.equal(hasClearSignTxChanged(tx, { ...tx }), false);
   assert.equal(hasClearSignTxChanged(tx, { ...tx, nonce: 5 }), true);
   assert.equal(hasClearSignTxChanged(tx, { ...tx, valueWei: "1" }), true);

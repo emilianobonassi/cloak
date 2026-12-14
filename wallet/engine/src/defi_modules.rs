@@ -409,6 +409,12 @@ pub async fn read_defi_state(
                     fields.push(field("1 rETH ≈ ETH", format_token_units(rate, 18)));
                 }
             }
+            if !matches!(chain_id, 1 | 31_337) {
+                fields.push(field(
+                    "Staking availability",
+                    "Ethereum Mainnet (Chain 1) and Local Test Chain (31337) only",
+                ));
+            }
             format!(
                 "Staking balances loaded ({} ETH available)",
                 format_token_units(eth_bal, 18)
@@ -602,33 +608,55 @@ pub async fn build_defi_plan(
             );
             (MORPHO_BLUE, U256::ZERO, cd)
         }
-        ("stake_eth", "lido_stake") => {
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "stake lido_amount")?;
-            let cd = Bytes::from(
-                IClearSignAbi::submitCall {
-                    _referral: Address::ZERO,
+        ("stake_eth", act) => {
+            Failure::reject_if(
+                !matches!(req.chain_id, 1 | 31_337),
+                "Lido and Rocket Pool ETH staking is only available on Ethereum Mainnet (Chain 1) or Local Test Chain (31337). Switch networks before staking to avoid burning funds.",
+                "stake unsupported_chain",
+            )?;
+            match act {
+                "lido_stake" => {
+                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake lido_amount")?;
+                    let cd = Bytes::from(
+                        IClearSignAbi::submitCall {
+                            _referral: Address::ZERO,
+                        }
+                        .abi_encode(),
+                    );
+                    (LIDO_STETH, amt, cd)
                 }
-                .abi_encode(),
-            );
-            (LIDO_STETH, amt, cd)
-        }
-        ("stake_eth", "lido_wrap") => {
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "stake wrap_amount")?;
-            approve_pair = Some((LIDO_STETH, LIDO_WSTETH, amt));
-            let cd = Bytes::from(IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode());
-            (LIDO_WSTETH, U256::ZERO, cd)
-        }
-        ("stake_eth", "lido_unwrap") => {
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "stake unwrap_amount")?;
-            let cd = Bytes::from(IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode());
-            (LIDO_WSTETH, U256::ZERO, cd)
-        }
-        ("stake_eth", "rocketpool_stake") => {
-            let amt = require_pos_exact(req.amount_raw.as_deref(), "stake rp_amount")?;
-            let cd = Bytes::from(IClearSignAbi::deposit_0Call {}.abi_encode());
-            (ROCKET_DEPOSIT_POOL, amt, cd)
+                "lido_wrap" => {
+                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake wrap_amount")?;
+                    approve_pair = Some((LIDO_STETH, LIDO_WSTETH, amt));
+                    let cd =
+                        Bytes::from(IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode());
+                    (LIDO_WSTETH, U256::ZERO, cd)
+                }
+                "lido_unwrap" => {
+                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake unwrap_amount")?;
+                    let cd =
+                        Bytes::from(IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode());
+                    (LIDO_WSTETH, U256::ZERO, cd)
+                }
+                "rocketpool_stake" => {
+                    let amt = require_pos_exact(req.amount_raw.as_deref(), "stake rp_amount")?;
+                    let cd = Bytes::from(IClearSignAbi::deposit_0Call {}.abi_encode());
+                    (ROCKET_DEPOSIT_POOL, amt, cd)
+                }
+                _ => {
+                    return Err(Failure::invalid_request(
+                        "Unsupported DeFi module/action combination.",
+                        "defi action",
+                    ));
+                }
+            }
         }
         ("cow_orders", "create_twap") => {
+            Failure::reject_if(
+                safe_addr.is_none(),
+                "CoW standing orders require a Gnosis Safe vault (ERC-1271 smart wallet); plain EOAs cannot be filled by CoW solvers.",
+                "cow safe_required",
+            )?;
             let sell = req_addr(
                 req.sell_token.as_deref().unwrap_or(""),
                 true,
@@ -651,6 +679,7 @@ pub async fn build_defi_plan(
             let min_part = require_pos_exact(req.min_part_limit_raw.as_deref(), "cow min_part")?;
             let n = req.num_parts.unwrap_or(0);
             let freq = req.frequency_seconds.unwrap_or(0);
+            let span = req.span_seconds.unwrap_or(0);
             Failure::reject_if(
                 n == 0 || n > 365,
                 "Number of TWAP parts must be 1..=365.",
@@ -660,6 +689,11 @@ pub async fn build_defi_plan(
                 freq < 60,
                 "TWAP part interval must be at least 60 seconds.",
                 "cow freq",
+            )?;
+            Failure::reject_if(
+                span > freq,
+                "TWAP order span cannot exceed the part interval (frequencySeconds).",
+                "cow invalid_span",
             )?;
             let total_sell = part_sell
                 .checked_mul(U256::from(n))
@@ -677,7 +711,7 @@ pub async fn build_defi_plan(
                     t0: U256::from(req.start_time_unix.unwrap_or(0)),
                     n: U256::from(n),
                     t: U256::from(freq),
-                    span: U256::from(req.span_seconds.unwrap_or(0)),
+                    span: U256::from(span),
                     appData: keccak256(b"cloak-composable-cow-twap/v1"),
                 }
                 .abi_encode(),
@@ -702,6 +736,11 @@ pub async fn build_defi_plan(
             (COMPOSABLE_COW, U256::ZERO, cd)
         }
         ("cow_orders", "cancel_order") => {
+            Failure::reject_if(
+                safe_addr.is_none(),
+                "CoW standing order cancellation requires the owning Gnosis Safe vault.",
+                "cow safe_required",
+            )?;
             let h = parse_b256(
                 req.order_hash_hex.as_deref().unwrap_or(""),
                 "cow cancel_hash",

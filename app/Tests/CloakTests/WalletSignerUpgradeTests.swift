@@ -28,7 +28,8 @@ struct WalletSignerUpgradeTests {
             txSigningHashHex: "0x" + String(repeating: "11", count: 32),
             txFieldsDigestHex: digest,
             localClearSigningDigestHex: "0x" + String(repeating: "22", count: 32),
-            humanIntent: intent
+            humanIntent: intent,
+            requiresExplicitRiskAck: requiresAck
         )
         let decoded = ClearSignDecodedIntent(
             protocol: verified ? "ERC-20" : "Unverified Contract", action: action, summary: summary,
@@ -197,6 +198,36 @@ struct WalletSignerUpgradeTests {
         let sepoliaTx = ClearSignUnsignedTx(chainId: 11_155_111, nonce: 1, to: Self.usdc, valueWei: "0", dataHex: "0x")
         let sepoliaClean = try makePreview(tx: sepoliaTx, risks: [], requiresAck: false)
         #expect(WalletClearSignGuard.canApprove(preview: sepoliaClean, tx: sepoliaTx, isOffline: false, riskAcknowledged: false, allowMainnet: false, isPreviewOnly: false))
+
+        // Watchdog P1-4b: Safe policy owner-quorum escalation with empty `risks: []` MUST still surface warning and gate risk ack
+        let safePolicyPreview = SafeTxPreviewResponse(
+            domainSeparatorHex: "0x" + String(repeating: "aa", count: 32),
+            structHashHex: "0x" + String(repeating: "bb", count: 32),
+            safeTxHashHex: "0x" + String(repeating: "cc", count: 32),
+            decoded: sepoliaClean.decoded,
+            risks: [],
+            binding: ClearSignReviewBinding(
+                chainId: 11_155_111,
+                txSigningHashHex: "0x" + String(repeating: "cc", count: 32),
+                txFieldsDigestHex: "0x" + String(repeating: "bb", count: 32),
+                localClearSigningDigestHex: "0x" + String(repeating: "dd", count: 32),
+                humanIntent: sepoliaClean.binding.humanIntent,
+                requiresExplicitRiskAck: true
+            ),
+            policyDecision: SafePolicyDecisionModel(
+                allowedWithinDailyCap: false,
+                requiresOwnerQuorum: true,
+                blocked: false,
+                signerTier: "owner_quorum_required",
+                reason: "Spend exceeds Zodiac daily cap; Safe owner quorum required."
+            ),
+            requiresExplicitRiskAck: true
+        )
+        let adaptedSafe = safePolicyPreview.asClearSignPreview(displayTx: sepoliaTx)
+        #expect(adaptedSafe.requiresExplicitRiskAck == true)
+        #expect(adaptedSafe.risks.contains(where: { $0.code == "safe_policy_escalation" && $0.detail.contains("daily cap") }))
+        #expect(!WalletClearSignGuard.canApprove(preview: adaptedSafe, tx: sepoliaTx, isOffline: false, riskAcknowledged: false, allowMainnet: false, isPreviewOnly: false))
+        #expect(WalletClearSignGuard.canApprove(preview: adaptedSafe, tx: sepoliaTx, isOffline: false, riskAcknowledged: true, allowMainnet: false, isPreviewOnly: false))
     }
 
     @Test("Live Rust cloak-wallet subprocess RPC round-trip: clearSignPreview, allowanceRevokeBuild, safeTxPreview, hardwareSignTx, and LocalOnly block")

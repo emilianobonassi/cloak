@@ -1534,10 +1534,12 @@ async fn phase2_mainnet_opt_in_gate_and_all_four_native_defi_modules() {
     assert_eq!(cow_sub[1].protocol, "ComposableCoW");
 
     let mut cow_cancel = base_req("cow_orders", "cancel_order");
+    cow_cancel.safe_address = Some(safe.to_checksum(None));
     cow_cancel.order_hash_hex = cow_plan.order_hash_hex;
     let cancel_plan = build_defi_plan(&cow_cancel, None, None).await.unwrap();
+    assert_eq!(cancel_plan.execution_mode, "safe_vault");
     assert_eq!(
-        cancel_plan.clear_sign_preview.unwrap().decoded.action,
+        cancel_plan.safe_preview.unwrap().decoded.action,
         "Cancel standing order"
     );
 
@@ -1574,4 +1576,339 @@ async fn phase2_mainnet_opt_in_gate_and_all_four_native_defi_modules() {
         }
         _ => panic!("expected DefiBuildPlan reply"),
     }
+}
+
+#[tokio::test]
+async fn watchdog_phase2_p1_and_p2_regressions() {
+    use cloak_wallet::{
+        clear_sign::{ClearSignReviewBinding, validate_secondary_rpc_url},
+        defi_modules::{DefiBuildPlanRequest, build_defi_plan},
+    };
+
+    let owner = address!("0x1111111111111111111111111111111111111111");
+    let safe = address!("0x2222222222222222222222222222222222222222");
+    let vault_a = address!("0x4444444444444444444444444444444444444444");
+    let base_req = |module: &str, action: &str, chain_id: u64| DefiBuildPlanRequest {
+        module: module.into(),
+        action: action.into(),
+        chain_id,
+        from: Some(owner.to_checksum(None)),
+        receiver: None,
+        safe_address: None,
+        safe_nonce: 0,
+        safe_policy: None,
+        reset_approval_after: false,
+        vault_address: None,
+        asset_token: None,
+        amount_raw: Some("100000000000000000".into()),
+        market: None,
+        sell_token: Some(chains::ETHEREUM_USDC.to_checksum(None)),
+        buy_token: Some(chains::ETHEREUM_WETH.to_checksum(None)),
+        part_sell_amount_raw: Some("10000000".into()),
+        min_part_limit_raw: Some("1000000000000000".into()),
+        start_time_unix: None,
+        num_parts: Some(7),
+        frequency_seconds: Some(86_400),
+        span_seconds: None,
+        order_hash_hex: Some(format!("0x{}", "ab".repeat(32))),
+        ens_name: None,
+        ens_resolver: None,
+        ens_target_address: None,
+        ens_text_key: None,
+        ens_text_value: None,
+        nonce: Some(1),
+        gas_limit: Some(250_000),
+        max_fee_per_gas_wei: Some("2000000000".into()),
+        max_priority_fee_per_gas_wei: Some("100000000".into()),
+        simulate: false,
+        populate_live_params: false,
+        security_profile: None,
+    };
+
+    // P1-1: Stake ETH (Lido & Rocket Pool) MUST reject non-mainnet / non-testchain chains (loss-of-funds guard)
+    for bad_chain in [11_155_111u64, 8_453, 42_161, 137] {
+        for act in ["lido_stake", "lido_wrap", "lido_unwrap", "rocketpool_stake"] {
+            let err = build_defi_plan(&base_req("stake_eth", act, bad_chain), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.place, "stake unsupported_chain",
+                "chain {bad_chain} action {act} must fail closed"
+            );
+        }
+    }
+    for ok_chain in [1u64, 31_337] {
+        let ok = build_defi_plan(&base_req("stake_eth", "lido_stake", ok_chain), None, None).await;
+        assert!(ok.is_ok(), "chain {ok_chain} must allow lido_stake");
+    }
+
+    // P1-2: ComposableCoW requires Safe Vault (ERC-1271) and span <= frequency
+    for act in ["create_twap", "cancel_order"] {
+        let err = build_defi_plan(&base_req("cow_orders", act, 1), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.place, "cow safe_required", "EOA {act} must fail closed");
+    }
+    let mut bad_span = base_req("cow_orders", "create_twap", 1);
+    bad_span.safe_address = Some(safe.to_checksum(None));
+    bad_span.frequency_seconds = Some(3_600);
+    bad_span.span_seconds = Some(7_200);
+    assert_eq!(
+        build_defi_plan(&bad_span, None, None)
+            .await
+            .unwrap_err()
+            .place,
+        "cow invalid_span"
+    );
+    bad_span.span_seconds = Some(3_600);
+    assert!(build_defi_plan(&bad_span, None, None).await.is_ok());
+
+    // P1-3: validate_secondary_rpc_url blocks SSRF/loopback/private/cleartext/credentials
+    for bad_url in [
+        "http://evil.example/rpc",
+        "http://127.0.0.1:8545",
+        "https://127.0.0.1:8545",
+        "https://localhost:443/rpc",
+        "https://10.0.0.1/rpc",
+        "https://169.254.169.254/latest/meta-data",
+        "https://user:pass@rpc.example.org",
+    ] {
+        let err = validate_secondary_rpc_url(1, Some(bad_url)).unwrap_err();
+        assert_eq!(err.place, "clear_sign secondary_rpc_ssrf", "url={bad_url}");
+    }
+    assert_eq!(
+        validate_secondary_rpc_url(1, Some("https://ethereum-rpc.publicnode.com"))
+            .unwrap()
+            .as_deref(),
+        Some("https://ethereum-rpc.publicnode.com/")
+    );
+    assert_eq!(
+        validate_secondary_rpc_url(31_337, Some("http://127.0.0.1:8545"))
+            .unwrap()
+            .as_deref(),
+        Some("http://127.0.0.1:8545")
+    );
+    assert_eq!(
+        validate_secondary_rpc_url(31_337, Some("http://10.0.0.1:8545"))
+            .unwrap_err()
+            .place,
+        "clear_sign secondary_rpc_ssrf"
+    );
+
+    // P1-4a: Cryptographic binding of requires_explicit_risk_ack prevents dropping simulated risk ack
+    let tx = sample_tx(31_337, chains::ETHEREUM_USDC, U256::ZERO, vec![]);
+    let (decoded, _) =
+        decode_calldata(31_337, chains::ETHEREUM_USDC, U256::ZERO, &[], None).unwrap();
+    let sim_risk_binding =
+        ClearSignReviewBinding::bind_eip1559_with_risk(&tx, &decoded, true).unwrap();
+    assert!(sim_risk_binding.requires_explicit_risk_ack);
+    assert!(
+        sim_risk_binding
+            .human_intent
+            .protocol_profile_id
+            .ends_with("+risk_ack")
+    );
+    // Hardware sign accepts a valid simulated +risk_ack binding!
+    let hw_signer = PrivateKeySigner::random();
+    let hw_ok = hardware_sign_tx(&HardwareSignTxRequest {
+        vendor: "ledger".into(),
+        model: "nano_x".into(),
+        transport: "usb_hid".into(),
+        firmware_version: "2.2.4".into(),
+        app_version: Some("1.12.0".into()),
+        account_index: 0,
+        device_address: hw_signer.address().to_checksum(None),
+        binding: sim_risk_binding.clone(),
+        tx: Some(tx.clone()),
+        safe_tx: None,
+        signature_hex: None,
+    });
+    assert!(
+        hw_ok.is_ok(),
+        "simulated +risk_ack binding must verify cleanly"
+    );
+    // Passing a simulated +risk_ack binding with risk_acknowledged = false to broadcast MUST fail closed!
+    let dummy_rpc =
+        cloak_wallet::chain::QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap();
+    let risk_err = cloak_wallet::clear_sign::sign_and_broadcast_eip1559(
+        31_337,
+        &dummy_rpc,
+        Some(&hw_signer),
+        &cloak_wallet::clear_sign::Eip1559SignAndBroadcastRequest {
+            tx: tx.clone(),
+            binding: sim_risk_binding.clone(),
+            allow_mainnet: false,
+            risk_acknowledged: false,
+            hardware_signature_hex: None,
+            hardware_signer_address: None,
+            secondary_rpc_url: None,
+            security_profile: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(risk_err.place, "clear_sign risk_ack_required");
+    // Tampering requires_explicit_risk_ack to false without matching digest MUST fail closed!
+    let mut tampered = sim_risk_binding.clone();
+    tampered.requires_explicit_risk_ack = false;
+    assert_eq!(
+        tampered.verify_unmutated(&tx).unwrap_err().place,
+        "clear_sign review_mutation_detected"
+    );
+    // Trying to submit an un-flagged binding for a tx that offline-requires risk ack MUST fail closed!
+    let unlim_data = Erc20::approveCall {
+        spender: vault_a,
+        value: U256::MAX,
+    }
+    .abi_encode();
+    let unlim_tx = sample_tx(
+        31_337,
+        chains::ETHEREUM_USDC,
+        U256::ZERO,
+        unlim_data.clone(),
+    );
+    let (unlim_dec, _) =
+        decode_calldata(31_337, chains::ETHEREUM_USDC, U256::ZERO, &unlim_data, None).unwrap();
+    let downgraded =
+        ClearSignReviewBinding::bind_eip1559_with_risk(&unlim_tx, &unlim_dec, false).unwrap();
+    assert_eq!(
+        hardware_sign_tx(&HardwareSignTxRequest {
+            vendor: "ledger".into(),
+            model: "nano_x".into(),
+            transport: "usb_hid".into(),
+            firmware_version: "2.2.4".into(),
+            app_version: Some("1.12.0".into()),
+            account_index: 0,
+            device_address: hw_signer.address().to_checksum(None),
+            binding: downgraded,
+            tx: Some(unlim_tx),
+            safe_tx: None,
+            signature_hex: None,
+        })
+        .unwrap_err()
+        .place,
+        "clear_sign review_intent_mismatch"
+    );
+
+    // P2-1: Sequential Zodiac allowance tracking catches [approve(v, 50), deposit(50), approve(v, 50)] = 100 > 80!
+    let usdc = chains::BASE_USDC;
+    let fifty = U256::from(50_000_000u64);
+    let eighty = U256::from(80_000_000u64);
+    let seq_policy = ZodiacDailyCapPolicy {
+        token: usdc.to_checksum(None),
+        daily_limit_raw: eighty.to_string(),
+        spent_today_raw: "0".into(),
+        allowed_targets: vec![
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(Erc20::approveCall::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: vault_a.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(IClearSignAbi::deposit_1Call::SELECTOR)),
+            },
+        ],
+        forbid_delegatecall: true,
+        forbid_unlimited_approval: true,
+    };
+    let run_seq = |calls: &[MultiSendCall]| {
+        let batch = encode_multi_send_call_only(calls).unwrap();
+        let stx = SafeTxInput {
+            chain_id: 8_453,
+            safe_address: safe.to_checksum(None),
+            to: SAFE_MULTISEND_CALL_ONLY_V141.to_checksum(None),
+            value_wei: "0".into(),
+            data_hex: format!("0x{}", hex::encode(&batch)),
+            operation: 1,
+            safe_tx_gas: "0".into(),
+            base_gas: "0".into(),
+            gas_price: "0".into(),
+            gas_token: Address::ZERO.to_checksum(None),
+            refund_receiver: Address::ZERO.to_checksum(None),
+            nonce: 0,
+        };
+        preview_safe_tx(&SafeTxPreviewRequest {
+            safe_tx: stx,
+            policy: Some(seq_policy.clone()),
+            recovery: None,
+        })
+        .unwrap()
+        .policy_decision
+        .unwrap()
+    };
+    let reapprove_attack = run_seq(&[
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: fifty,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: vault_a,
+            value: U256::ZERO,
+            data: Bytes::from(
+                IClearSignAbi::deposit_1Call {
+                    assets: fifty,
+                    receiver: safe,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: fifty,
+                }
+                .abi_encode(),
+            ),
+        },
+    ]);
+    assert!(
+        !reapprove_attack.allowed_within_daily_cap && reapprove_attack.requires_owner_quorum,
+        "50 spent + 50 lingering allowance = 100 > 80 cap must escalate"
+    );
+    let clean_reset = run_seq(&[
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: fifty,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: vault_a,
+            value: U256::ZERO,
+            data: Bytes::from(
+                IClearSignAbi::deposit_1Call {
+                    assets: fifty,
+                    receiver: safe,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: usdc,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender: vault_a,
+                    value: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+        },
+    ]);
+    assert!(clean_reset.allowed_within_daily_cap && !clean_reset.requires_owner_quorum);
 }

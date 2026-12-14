@@ -933,12 +933,17 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
                 },
             )?;
             let h = req.binding.verify_unmutated(tx)?;
-            Failure::reject_if(
-                req.binding.human_intent != expected.binding.human_intent
-                    || !req
-                        .binding
-                        .local_clear_signing_digest_hex
-                        .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+            let (built, _, _) = crate::clear_sign::to_alloy_eip1559(tx)?;
+            let max_fee_wei = alloy::primitives::U256::from(built.gas_limit)
+                .saturating_mul(alloy::primitives::U256::from(built.max_fee_per_gas))
+                .to_string();
+            req.binding.verify_matches_decoded_intent(
+                "cloak-eip1559-erc7730/v1",
+                h,
+                crate::clear_sign::tx_fields_digest(tx)?,
+                &expected.decoded,
+                max_fee_wei,
+                expected.requires_explicit_risk_ack,
                 "Hardware signing review binding does not match decoded transaction intent.",
                 "clear_sign review_intent_mismatch",
             )?;
@@ -965,12 +970,13 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
             let h = crate::safe_vault::compute_safe_tx_hashes(stx)?;
             req.binding
                 .verify_digest_unmutated(stx.chain_id, h.safe_tx_hash, h.struct_hash)?;
-            Failure::reject_if(
-                req.binding.human_intent != expected.binding.human_intent
-                    || !req
-                        .binding
-                        .local_clear_signing_digest_hex
-                        .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+            req.binding.verify_matches_decoded_intent(
+                "cloak-safe-v1.4.1/v1",
+                h.safe_tx_hash,
+                h.struct_hash,
+                &expected.decoded,
+                "0".into(),
+                expected.requires_explicit_risk_ack,
                 "Hardware signing review binding does not match decoded Safe transaction intent.",
                 "clear_sign review_intent_mismatch",
             )?;

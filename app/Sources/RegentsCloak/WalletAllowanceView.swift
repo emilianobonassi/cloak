@@ -88,6 +88,16 @@ struct WalletAllowanceView: View {
         wallet.hasOpenedSession && wallet.canRunTorAllowanceRPC
     }
 
+    private var defiBlockedReason: String? {
+        if defiKind == .stakeEth && wallet.network.chainId != 1 && wallet.network.chainId != 31_337 {
+            return "Lido and Rocket Pool staking is only available on Ethereum Mainnet (Chain 1) or Local Test Chain (31337)."
+        }
+        if defiKind == .cowOrders && (!safeUseMode || safeAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            return "CoW standing orders require Gnosis Safe Vault mode (ERC-1271). Enable Safe Vault mode and enter your Safe address first."
+        }
+        return nil
+    }
+
     private var unavailableReason: (title: String, message: String)? {
         if !wallet.hasOpenedSession {
             return ("Wallet not opened", "Open your Private Funds wallet first to inspect allowances, Safe vaults, or live DeFi state over Tor.")
@@ -374,6 +384,10 @@ struct WalletAllowanceView: View {
                 }
             }
 
+            if let blocked = defiBlockedReason {
+                InlineNoticeBanner(blocked, title: "Module unavailable on current setup", tone: .attention)
+            }
+
             HStack {
                 Button(busyActionId == "defi-read" ? "Checking…" : "Check Live State") {
                     Task { await readDefiState() }
@@ -387,7 +401,7 @@ struct WalletAllowanceView: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.cloakProminent)
-                .disabled(busyActionId != nil)
+                .disabled(busyActionId != nil || defiBlockedReason != nil)
                 .fixedSize()
             }
         }
@@ -483,10 +497,6 @@ struct WalletAllowanceView: View {
     ) async throws {
         switch signer {
         case .eoaTouchID:
-            try await OwnerAuth.authenticateForSigning(
-                reason: isRevoke ? "sign and broadcast token allowance revoke" : "sign and broadcast clear-signed transaction",
-                bypassGrace: true
-            )
             let req = Eip1559SignAndBroadcastRequest(
                 tx: tx,
                 binding: preview.binding,
@@ -568,7 +578,6 @@ struct WalletAllowanceView: View {
             )
             return
         }
-        try await OwnerAuth.authenticateForSigning(reason: "sign and execute Gnosis Safe transaction", bypassGrace: true)
         let resp = try await wallet.executeSafeTx(
             SafeTxExecuteRequest(
                 safeTx: safeTx,
