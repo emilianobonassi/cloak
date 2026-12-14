@@ -7,7 +7,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloak_core::mcp_firewall::{MCPFirewallDecision, MCPFirewallEngine, MCPFirewallPolicy};
-use cloak_core::memory_governor::{AuxiliaryRuntimeKind, CancellationPhase, HeavyModelKind, MemoryGovernor, MemoryPressureLevel, physical_usable_budget_bytes};
+use cloak_core::memory_governor::{
+    AuxiliaryRuntimeKind, CancellationPhase, HeavyModelKind, LeasePriority, MemoryGovernor,
+    MemoryPressureLevel, Preemptibility, WorkLeaseKind, physical_usable_budget_bytes,
+};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap, StreamingUnscrubber};
 use cloak_core::rag::LocalFolderRagIndex;
 use cloak_core::secrets_broker::{SecretsBroker, SecretsBrokerPolicy};
@@ -454,8 +457,64 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
             Ok(json!({ "released": true }))
         }
         (HandleInner::MemoryGovernor(gov), "clear_heavy") => { gov.clear_heavy(ffi_params!(params; kind: Option<HeavyModelKind>).kind); Ok(json!({ "cleared": true })) }
-        (HandleInner::MemoryGovernor(gov), "acquire_auxiliary") => { let p = ffi_params!(params; kind: AuxiliaryRuntimeKind, estimated_bytes: u64); gov.acquire_auxiliary(p.kind, p.estimated_bytes, Instant::now()); Ok(json!({ "acquired": true })) }
+        (HandleInner::MemoryGovernor(gov), "acquire_auxiliary") => {
+            let p = ffi_params!(
+                params;
+                kind: AuxiliaryRuntimeKind,
+                estimated_bytes: u64,
+                #[serde(default)]
+                priority: Option<LeasePriority>
+            );
+            match gov.try_acquire_auxiliary(
+                p.kind,
+                p.estimated_bytes,
+                p.priority.unwrap_or(LeasePriority::ForegroundUser),
+                Instant::now(),
+            ) {
+                Ok(plan) => Ok(json!({
+                    "acquired": true,
+                    "evictModels": plan.evict_models,
+                    "evictAuxiliaries": plan.evict_auxiliaries,
+                    "preemptWorkLeases": plan.preempt_work_leases,
+                })),
+                Err(denied) => Ok(json!({
+                    "acquired": false,
+                    "denied": denied,
+                })),
+            }
+        }
         (HandleInner::MemoryGovernor(gov), "release_auxiliary") => Ok(json!({ "evictImmediately": gov.release_auxiliary(ffi_params!(params; kind: AuxiliaryRuntimeKind).kind, Instant::now()) })),
+        (HandleInner::MemoryGovernor(gov), "try_acquire_work_lease") => {
+            let p = ffi_params!(
+                params;
+                kind: WorkLeaseKind,
+                estimated_bytes: u64,
+                #[serde(default)]
+                priority: Option<LeasePriority>,
+                #[serde(default)]
+                preemptibility: Option<Preemptibility>
+            );
+            match gov.try_acquire_work_lease(
+                p.kind,
+                p.priority.unwrap_or(LeasePriority::BackgroundWork),
+                p.preemptibility.unwrap_or(Preemptibility::Checkpointable),
+                p.estimated_bytes,
+                Instant::now(),
+            ) {
+                Ok(plan) => Ok(json!({
+                    "acquired": true,
+                    "plan": plan,
+                })),
+                Err(denied) => Ok(json!({
+                    "acquired": false,
+                    "denied": denied,
+                })),
+            }
+        }
+        (HandleInner::MemoryGovernor(gov), "release_work_lease") => {
+            let kind = ffi_params!(params; kind: WorkLeaseKind).kind;
+            Ok(json!({ "released": gov.release_work_lease(kind) }))
+        }
         (HandleInner::MemoryGovernor(gov), "sweep_idle") => { let (h, a) = gov.sweep_idle(Instant::now()); Ok(json!({ "evictHeavy": h, "evictAuxiliaries": a })) }
         (HandleInner::MemoryGovernor(gov), "handle_memory_pressure") => { let (h, a) = gov.handle_memory_pressure(ffi_params!(params; level: MemoryPressureLevel).level); Ok(json!({ "evictHeavy": h, "evictAuxiliaries": a })) }
         (HandleInner::MemoryGovernor(gov), "snapshot") => val(gov.snapshot()),
@@ -545,5 +604,69 @@ fn encode_mcp_decision(decision: MCPFirewallDecision) -> Value {
         MCPFirewallDecision::Forward { payload, audit } => json!({ "kind": "forward", "payloadBase64": b64_encode(&payload), "audit": audit }),
         MCPFirewallDecision::BlockWithResponse { response, audit } => json!({ "kind": "blockWithResponse", "responseBase64": b64_encode(&response), "audit": audit }),
         MCPFirewallDecision::Drop { audit } => json!({ "kind": "drop", "audit": audit }),
+    }
+}
+
+#[cfg(test)]
+mod work_lease_tests {
+    use super::*;
+
+    #[test]
+    fn memory_governor_handle_enforces_aux_admission_single_gpu_work_lease_and_preemption() {
+        let h = open("memory_governor", json!({ "heavyIdleTimeoutSecs": 120 })).unwrap();
+        let gib = 1024u64 * 1024 * 1024;
+        invoke(
+            h,
+            "set_memory_budget",
+            json!({ "usableRam": 10 * gib, "sealedVmBytes": 0, "darkbloomReserve": 0, "marginBytes": 0 }),
+        )
+        .unwrap();
+
+        // Oversized auxiliary must fail closed (acquired=false, denied!=null).
+        let aux_denied = invoke(
+            h,
+            "acquire_auxiliary",
+            json!({ "kind": "ragEmbedder", "estimatedBytes": 12 * gib, "priority": "explicitCompute" }),
+        )
+        .unwrap();
+        assert_eq!(aux_denied["acquired"], json!(false));
+        assert!(aux_denied["denied"]["reason"].is_string());
+
+        // Single active background GPU-serving lease: Darkbloom blocks concurrent Malibu.
+        let db = invoke(
+            h,
+            "try_acquire_work_lease",
+            json!({ "kind": "darkbloom", "estimatedBytes": 5 * gib }),
+        )
+        .unwrap();
+        assert_eq!(db["acquired"], json!(true));
+
+        let malibu = invoke(
+            h,
+            "try_acquire_work_lease",
+            json!({ "kind": "malibu", "estimatedBytes": 2 * gib }),
+        )
+        .unwrap();
+        assert_eq!(malibu["acquired"], json!(false));
+
+        // Foreground heavy model load preempts checkpointable Darkbloom lease cleanly.
+        let fg = invoke(
+            h,
+            "acquire_heavy",
+            json!({ "kind": "localChat", "modelId": "qwen-8b", "estimatedBytes": 8 * gib }),
+        )
+        .unwrap();
+        assert!(fg["blockedByInFlight"].is_null());
+        assert_eq!(fg["preemptWorkLeases"], json!(["darkbloom"]));
+
+        invoke(
+            h,
+            "release_heavy",
+            json!({ "kind": "localChat", "modelId": "qwen-8b" }),
+        )
+        .unwrap();
+        let rel = invoke(h, "release_work_lease", json!({ "kind": "malibu" })).unwrap();
+        assert_eq!(rel["released"], json!(false));
+        assert!(close(h));
     }
 }

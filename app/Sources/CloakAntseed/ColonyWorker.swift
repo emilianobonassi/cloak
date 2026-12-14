@@ -82,6 +82,10 @@ public final class ColonyWorker {
 
     public func start(model: AntseedLocalModel) {
         guard !active, readiness(model: model) == nil else { return }
+        if let denial = parts.acquireWorkLease(4 * 1_073_741_824) {
+            fail(denial)
+            return
+        }
         cancelEstimate()
         let rawPlan = plan
         let selection = rawPlan.trimmed()
@@ -90,14 +94,31 @@ public final class ColonyWorker {
         launch = Task {
             defer { launch = nil }
             await inquiry?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                parts.releaseWorkLease()
+                return
+            }
             await checkInstallation()
-            guard !Task.isCancelled else { return }
-            guard let tool else { fail("Check the worker installation and try again."); return }
+            guard !Task.isCancelled else {
+                parts.releaseWorkLease()
+                return
+            }
+            guard let tool else {
+                parts.releaseWorkLease()
+                fail("Check the worker installation and try again.")
+                return
+            }
             let models = await parts.localModels()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                parts.releaseWorkLease()
+                return
+            }
             guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(),
-                  models.contains(model) else { fail("Setup changed. Refresh your models and check your privacy mode."); return }
+                  models.contains(model) else {
+                parts.releaseWorkLease()
+                fail("Setup changed. Refresh your models and check your privacy mode.")
+                return
+            }
             let (lines, sink) = AsyncStream.makeStream(of: String.self)
             do {
                 let child = try parts.startNode(tool, selection.arguments(model), [:],
@@ -118,6 +139,7 @@ public final class ColonyWorker {
                     if process == child { reap() }
                 }
             } catch {
+                parts.releaseWorkLease()
                 logger.error("colony worker start failed: \(String(describing: error), privacy: .public)")
                 fail("The worker could not start. Check its installation and model server.")
             }
@@ -127,6 +149,7 @@ public final class ColonyWorker {
     public func reap() {
         guard let process, !parts.isAlive(process) else { return }
         self.process = nil
+        parts.releaseWorkLease()
         defaults?.removeObject(forKey: Self.savedProcess)
         if phase == .stopping || phase == .stopUnconfirmed {
             if phase == .stopUnconfirmed { message = nil }
@@ -162,6 +185,7 @@ public final class ColonyWorker {
                 message = "The worker is still running. Retry Stop before leaving Cloak."
             }
         } else {
+            parts.releaseWorkLease()
             phase = .stopped
         }
     }

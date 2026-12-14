@@ -58,9 +58,16 @@ final class MalibuStore {
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
+    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) -> String?
+    @ObservationIgnored private let releaseWorkLease: @MainActor () -> Void
+    private var holdsWorkLease = false
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
-    init(breakUIFixture: Bool) { self.isBreakUIFixture = breakUIFixture }
+    init(breakUIFixture: Bool) {
+        self.isBreakUIFixture = breakUIFixture
+        self.acquireWorkLease = { _ in nil }
+        self.releaseWorkLease = {}
+    }
     func applyBreakUIFixture(
         status: MalibuStatusResponse?, statsByModel: [String: MalibuModelStatRow],
         modelsCatalog: MalibuModelsResponse?, disclosures: MalibuDisclosureSummary,
@@ -90,7 +97,31 @@ final class MalibuStore {
         cfg.httpShouldSetCookies = false
     }
 
-    init() {}
+    init(
+        acquireWorkLease: @escaping @MainActor (UInt64) -> String? = { _ in nil },
+        releaseWorkLease: @escaping @MainActor () -> Void = {}
+    ) {
+        self.acquireWorkLease = acquireWorkLease
+        self.releaseWorkLease = releaseWorkLease
+    }
+
+    func handleWorkLeasePreempted() {
+        holdsWorkLease = false
+        installerMessage = "Paused Malibu background lease to preserve unified memory for foreground local AI."
+    }
+
+    private func syncWorkLease(running: Bool) {
+        if running && !holdsWorkLease {
+            if let denial = acquireWorkLease(4 * 1_073_741_824) {
+                installerMessage = denial
+            } else {
+                holdsWorkLease = true
+            }
+        } else if !running && holdsWorkLease {
+            holdsWorkLease = false
+            releaseWorkLease()
+        }
+    }
 
     func canUseNetwork(settings: AppSettings) -> Bool {
         MalibuPostureGate.canUseNetwork(
@@ -274,10 +305,12 @@ final class MalibuStore {
         }
         if action == .statusJSON, result.exitCode == 0 {
             let lower = result.combinedOutput.lowercased()
-            hostDaemonRunning = lower.contains("\"running\":true")
+            let running = lower.contains("\"running\":true")
                 || lower.contains("\"running\": true")
                 || lower.contains("\"status\":\"ready\"")
                 || lower.contains("\"status\": \"ready\"")
+            hostDaemonRunning = running
+            syncWorkLease(running: running)
         }
     }
 
@@ -418,6 +451,15 @@ final class MalibuStore {
             discardStagedScript()
             return
         }
+        var acquiredForInstall = false
+        if script.kind == .install, !holdsWorkLease {
+            if let denial = acquireWorkLease(4 * 1_073_741_824) {
+                installerMessage = "Cannot start Malibu host right now: \(denial)"
+                return
+            }
+            holdsWorkLease = true
+            acquiredForInstall = true
+        }
 
         isExecutingScript = true
         installerMessage = nil
@@ -437,6 +479,9 @@ final class MalibuStore {
                     )
                 }.value
             } catch {
+                if acquiredForInstall {
+                    syncWorkLease(running: false)
+                }
                 installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
                 return
             }
@@ -462,6 +507,9 @@ final class MalibuStore {
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput
         if script.kind == .install {
+            if result.exitCode != 0 && acquiredForInstall {
+                syncWorkLease(running: false)
+            }
             let classified = MalibuInstallExitClassifier.classify(
                 exitCode: result.exitCode,
                 repairExistingInstall: localProbe.installDirPresent || localProbe.installManifestPresent
@@ -489,6 +537,7 @@ final class MalibuStore {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
+        syncWorkLease(running: false)
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false

@@ -28,6 +28,8 @@ public final class AntseedMode {
         public var openURL: @MainActor @Sendable (URL) -> Void
         public var loadProcesses: @MainActor @Sendable () -> [String: AntseedProcess]
         public var saveProcesses: @MainActor @Sendable ([String: AntseedProcess]) -> Void
+        public var acquireWorkLease: @MainActor @Sendable (UInt64) -> String?
+        public var releaseWorkLease: @MainActor @Sendable () -> Void
 
         var colonyDirectories: [URL] = []
 
@@ -47,13 +49,18 @@ public final class AntseedMode {
             openURL: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
             loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess] = { [:] },
             saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void = { _ in },
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> String? = { _ in nil },
+            releaseWorkLease: @escaping @MainActor @Sendable () -> Void = {},
             colonyDirectories: [URL] = []
         ) {
             self.find = find; self.run = run; self.perform = perform; self.startNode = startNode
             self.isAlive = isAlive; self.stop = stop; self.local = local; self.fetchMarket = fetchMarket
             self.authorize = authorize; self.allowsCloud = allowsCloud; self.allowsServing = allowsServing
             self.localModels = localModels; self.openURL = openURL; self.loadProcesses = loadProcesses
-            self.saveProcesses = saveProcesses; self.colonyDirectories = colonyDirectories
+            self.saveProcesses = saveProcesses
+            self.acquireWorkLease = acquireWorkLease
+            self.releaseWorkLease = releaseWorkLease
+            self.colonyDirectories = colonyDirectories
         }
 
         public static func live(
@@ -62,7 +69,9 @@ public final class AntseedMode {
             requireTor: @escaping @MainActor @Sendable () -> Bool = { false },
             torSocket: @escaping @MainActor @Sendable () -> String? = { nil },
             localModels: @escaping @Sendable () async -> [AntseedLocalModel], openURL: @escaping @MainActor @Sendable (URL) -> Void,
-            loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess], saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void
+            loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess], saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void,
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> String? = { _ in nil },
+            releaseWorkLease: @escaping @MainActor @Sendable () -> Void = {}
         ) -> Parts {
             Parts(
                 find: { () async throws(AntseedFailure) in try await Antseed.find(searchDirectories: searchDirectories) },
@@ -76,7 +85,9 @@ public final class AntseedMode {
                     return try await Antseed.fetchMarket(requireTor: tor, torSocket: socket)
                 },
                 authorize: authorize, allowsCloud: allowsCloud, allowsServing: allowsServing, localModels: localModels,
-                openURL: openURL, loadProcesses: loadProcesses, saveProcesses: saveProcesses, colonyDirectories: searchDirectories)
+                openURL: openURL, loadProcesses: loadProcesses, saveProcesses: saveProcesses,
+                acquireWorkLease: acquireWorkLease, releaseWorkLease: releaseWorkLease,
+                colonyDirectories: searchDirectories)
         }
     }
 

@@ -182,8 +182,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             saveProcesses: {
                 if $0.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
                 else { UserDefaults.standard.set(try? JSONEncoder().encode($0), forKey: key) }
+            },
+            acquireWorkLease: { bytes in
+                switch Launch.supervisor.acquireWorkLease(.antseed, estimatedBytes: bytes) {
+                case .acquired: nil
+                case .denied(let reason): reason
+                }
+            },
+            releaseWorkLease: {
+                Launch.supervisor.releaseWorkLease(.antseed)
             }
         ), colonyDefaults: .standard)
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] in
+            guard let mode else { return }
+            Task { await mode.colony.stop(reason: "Paused Antseed Colony to free unified memory for local AI.") }
+        }
         madeAntseedMode = mode
         return mode
     }
@@ -191,7 +204,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var madeMalibuStore: MalibuStore?
     var malibuStore: MalibuStore {
         if let madeMalibuStore { return madeMalibuStore }
-        let store = MalibuStore()
+        let store = MalibuStore(
+            acquireWorkLease: { bytes in
+                switch Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes) {
+                case .acquired: nil
+                case .denied(let reason): reason
+                }
+            },
+            releaseWorkLease: {
+                Launch.supervisor.releaseWorkLease(.malibu)
+            }
+        )
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .malibu) { [weak store] in
+            store?.handleWorkLeasePreempted()
+        }
         madeMalibuStore = store
         return store
     }
@@ -213,8 +239,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             openURL: { NSWorkspace.shared.open($0) },
             qosPolicy: { AppSettings.servingQoSPolicy(in: .standard) },
-            hostCondition: { AppDelegate.liveServingHostCondition() }
+            hostCondition: { AppDelegate.liveServingHostCondition() },
+            acquireWorkLease: { bytes in
+                switch Launch.supervisor.acquireWorkLease(.darkbloom, estimatedBytes: bytes) {
+                case .acquired: nil
+                case .denied(let reason): reason
+                }
+            },
+            releaseWorkLease: {
+                Launch.supervisor.releaseWorkLease(.darkbloom)
+            }
         ))
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .darkbloom) { [weak mode] in
+            mode?.stop()
+        }
         madeDarkbloomMode = mode
         darkbloomQoSMonitor.start(mode: mode, settings: settings)
         return mode
