@@ -91,14 +91,39 @@ struct TacitAndLifecycleTests {
         #expect(coordinator.sessionGeneration == genActive)
         #expect(clipboardClears == clearsActive)
 
-        // Switching rail via selectRail while active deactivates prior rail and clears clipboard
+        // Switching between Privacy Pools v2 and RAILGUN keeps shared "evm" adapter warm without teardown churn
+        var pqaiDeactivations: [PrivateFundsTeardownReason] = []
+        coordinator.registerAdapter(.init(
+            id: "pqai",
+            deactivate: { pqaiDeactivations.append($0) },
+            profileChanged: { profileChanges.append($0) },
+            stopForQuit: { quitCount += 1 }
+        ))
+        evmDeactivations.removeAll()
+        tacitDeactivations.removeAll()
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        let genEvm = coordinator.sessionGeneration
+        let clearsEvm = clipboardClears
+        #expect(coordinator.selectRail("evm", termsAccepted: true))
+        #expect(coordinator.sessionGeneration == genEvm)
+        #expect(clipboardClears == clearsEvm)
+        #expect(evmDeactivations.isEmpty)
+
+        // Switching from shared EVM to PQAI Ethereum tears down EVM cleanly and activates PQAI
+        #expect(coordinator.selectRail("pqai", termsAccepted: true))
+        #expect(coordinator.surfaceState == .active(railID: "pqai"))
+        #expect(evmDeactivations == [.railSwitched])
+        #expect(pqaiDeactivations.isEmpty)
+        #expect(clipboardClears == clearsEvm + 1)
+
+        // Switching from PQAI Ethereum back to Overview (nil) tears down PQAI cleanly
         #expect(coordinator.selectRail(nil, termsAccepted: true))
         #expect(coordinator.surfaceState == .active(railID: nil))
-        #expect(evmDeactivations == [.railSwitched])
-        #expect(clipboardClears == clearsActive + 1)
+        #expect(pqaiDeactivations == [.railSwitched])
+        #expect(clipboardClears == clearsEvm + 2)
 
         coordinator.stopAllForQuit()
-        #expect(quitCount == 2)
+        #expect(quitCount == 3)
         #expect(coordinator.surfaceState == .inactive)
 
         let hardReasons: [PrivateFundsTeardownReason] = [

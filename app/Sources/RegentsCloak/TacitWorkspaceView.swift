@@ -186,7 +186,7 @@ struct TacitWorkspaceView: View {
 
     private var starfishView: some View {
         Form {
-            Section("STARFISH V2 · Live On-Chain State (Tor-Only)") {
+            Section("Starfish V2 · Live On-Chain State (Tor-Only)") {
                 adaptiveRow {
                     liveControlButtons
                 } trailing: {

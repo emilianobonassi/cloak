@@ -302,12 +302,8 @@ struct SettingsView: View {
             AppDelegate.current?.showPrivateCloudSettings(provider)
         case .work(let tab):
             AppDelegate.current?.showLocalWork(tab: tab)
-        case .privateFunds:
-            AppDelegate.current?.showShieldedWallet()
-        case .evm(let tab):
-            AppDelegate.current?.showShieldedWallet(rail: .evm, tab: tab)
-        case .zcash:
-            AppDelegate.current?.showShieldedWallet(rail: .zcash)
+        case .privateFunds(let rail, let tab):
+            AppDelegate.current?.showShieldedWallet(rail: rail, tab: tab)
         }
     }
 
@@ -420,7 +416,17 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                ViewThatFits(in: .horizontal) { tabStrip; ScrollView(.horizontal, showsIndicators: false) { tabStrip } }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .horizontal) {
+                    tabStrip
+                    ScrollView(.horizontal, showsIndicators: false) { tabStrip }
+                        .mask(
+                            HStack(spacing: 0) {
+                                Rectangle().fill(.black)
+                                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                    .frame(width: 18)
+                            }
+                        )
+                }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()

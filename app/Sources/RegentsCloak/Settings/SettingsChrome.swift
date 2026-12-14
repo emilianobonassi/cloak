@@ -139,9 +139,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         case localSwarm
         case cloud(SettingsView.CloudProviderTab)
         case work(LocalWorkTab)
-        case privateFunds
-        case evm(ShieldedWalletTab)
-        case zcash
+        case privateFunds(PrivateFundsRail?, ShieldedWalletTab? = nil)
 
         var sectionTitle: String {
             switch self {
@@ -149,7 +147,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: "Local · Swarm"
             case .cloud: "Cloud AI"
             case .work: "Work"
-            case .privateFunds, .evm, .zcash: "Private Funds"
+            case .privateFunds(let rail, _): rail.map { "Private · \($0.rawValue)" } ?? "Private Funds"
             }
         }
         var symbol: String {
@@ -158,7 +156,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: "network"
             case .cloud(let provider): provider.symbol
             case .work(let tab): tab.button.symbol
-            case .privateFunds, .evm, .zcash: "lock.shield.fill"
+            case .privateFunds: "lock.shield.fill"
             }
         }
         var iconColors: (Color, Color) {
@@ -167,7 +165,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: (.teal, .blue)
             case .cloud: (.blue, .indigo)
             case .work: (.orange, .pink)
-            case .privateFunds, .evm, .zcash: (.purple, .indigo)
+            case .privateFunds: (.purple, .indigo)
             }
         }
     }
@@ -259,28 +257,39 @@ enum SettingsSearchIndex {
             .init(id: "cloud.relay_bridge", title: "Relay Cross-Rail Bridge", subtitle: "Bridge between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Ethereum ETH", destination: .cloud(.wallets), keywords: ["relay", "bridge", "arc", "base", "tempo", "mpp", "x402", "permit2", "usdc"]),
         ]
         let privateFundsBase: [SettingsSearchEntry] = [
-            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .evm(.privacyPools), keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
-            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .evm(.overview), keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
-            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .zcash, keywords: ["zcash", "zec", "orchard", "shielded"]),
-            .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds, keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
-            .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
-            .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
-            .init(id: "priv.cow", title: "CoW Protocol (Private Swaps)", subtitle: "Same-chain EVM Shielded swap quotes over Tor with Chainlink oracle checks (mainnet preview-only)", destination: .privateFunds, keywords: ["cow", "cowswap", "swap", "eip712", "mev", "private", "chainlink"]),
-            .init(id: "priv.across", title: "Across Protocol (Cross-Chain Swaps)", subtitle: "Cross-chain Across v3 bridge quotes in EVM Shielded wallet over Tor (mainnet preview-only)", destination: .privateFunds, keywords: ["across", "bridge", "spokepool", "cross-chain", "private", "swap"]),
+            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds(.privacyPools, .privacyPools), keywords: ["privacy pools", "ppv2", "0xbow", "eth", "base", "shield", "asp", "tor"]),
+            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds(.railgun, .overview), keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
+            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds(.zcash), keywords: ["zcash", "zec", "orchard", "shielded"]),
+            .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds(nil), keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
+            .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds(.railgun), keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
+            .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds(nil), keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
+            .init(id: "priv.cow", title: "CoW Protocol (Private Swaps)", subtitle: "Same-chain RAILGUN swap quotes over Tor with Chainlink oracle checks (mainnet preview-only)", destination: .privateFunds(.railgun, .swap), keywords: ["cow", "cowswap", "swap", "eip712", "mev", "private", "chainlink"]),
+            .init(id: "priv.across", title: "Across Protocol (Cross-Chain Swaps)", subtitle: "Cross-chain Across v3 bridge quotes in RAILGUN wallet over Tor (mainnet preview-only)", destination: .privateFunds(.railgun, .swap), keywords: ["across", "bridge", "spokepool", "cross-chain", "private", "swap"]),
         ]
         var privateFunds = privateFundsBase
         #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
         privateFunds.append(
-            .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"])
+            .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds(nil), keywords: ["stealth", "erc5564", "fluidkey", "address"])
+        )
+        #endif
+        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        privateFunds.append(
+            .init(
+                id: "priv.pqai",
+                title: "PQAI Ethereum",
+                subtitle: "Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture",
+                destination: .privateFunds(.pqaiEthereum),
+                keywords: ["pqai", "ethereum", "daisugi", "eip8141", "eip8250", "frames", "leansphincs", "leanpcs", "whir", "bn254", "quantum", "post-quantum"]
+            )
         )
         #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
         privateFunds.append(
             .init(
                 id: "priv.tacit",
-                title: "Tacit & STARFISH V2",
-                subtitle: "Dev Preview: Dual-leg Ziren + SP1 archive verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
-                destination: .privateFunds,
+                title: "Tacit",
+                subtitle: "Dev Preview: Starfish V2 dual-leg verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
+                destination: .privateFunds(.tacit),
                 keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
             )
         )
@@ -289,7 +298,7 @@ enum SettingsSearchIndex {
                 id: "priv.seal",
                 title: "SEAL Private Rail (Sepolia)",
                 subtitle: "Dev Preview (Sepolia Only): Post-quantum hash-based SNARK balances, Aave V3 earn, reclaimable/final sends, and RFQ over Tor",
-                destination: .privateFunds,
+                destination: .privateFunds(.seal),
                 keywords: ["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"]
             )
         )
@@ -300,7 +309,7 @@ enum SettingsSearchIndex {
                 id: "priv.aztec",
                 title: "Aztec Private (Dev Alpha)",
                 subtitle: "Sandboxed Aztec v6 private notes and single-use receive requests over Tor in Private Funds",
-                destination: .privateFunds,
+                destination: .privateFunds(.aztec),
                 keywords: ["aztec", "private", "bn254", "ultrahonk", "shielded"]
             )
         )

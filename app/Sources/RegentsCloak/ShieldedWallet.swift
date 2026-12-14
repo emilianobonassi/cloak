@@ -19,6 +19,9 @@ enum ShieldedWalletNetwork: String, CaseIterable, Identifiable {
     var chainId: UInt64 { switch self { case .base: 8_453; case .ethereum: 1; case .arbitrum: 42_161; case .polygon: 137; case .sepolia: 11_155_111; case .testChain: 31_337 } }
     var shieldedChainId: ShieldedChainId { switch self { case .base: .base; case .ethereum: .ethereum; case .arbitrum: .arbitrum; case .polygon: .polygon; case .sepolia: .sepolia; case .testChain: .localTestchain } }
     var hasRailgunPool: Bool { self != .base }
+    var hasPrivacyPoolsV2: Bool { self == .base || self == .ethereum || self == .sepolia }
+    static var privacyPoolsCases: [Self] { userVisibleCases.filter(\.hasPrivacyPoolsV2) }
+    static var railgunCases: [Self] { userVisibleCases.filter(\.hasRailgunPool) }
     var defaultRPCURL: String {
         switch self {
         case .base: "https://base-rpc.publicnode.com"
@@ -172,6 +175,10 @@ final class ShieldedWallet {
     @ObservationIgnored private var testChainInput: FileHandle?
     @ObservationIgnored private var watcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var testChainBytes: Data?
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored var isBreakUIFixture = false
+    @ObservationIgnored private var fixtureNetwork: ShieldedWalletNetwork?
+    #endif
 
     private let folder = Places.support.appending(path: "Shielded Wallet")
     private var torDataDirectory: URL { folder.appending(path: "tor") }
@@ -188,6 +195,52 @@ final class ShieldedWallet {
     private static let relayAdapt7702BuilderKey = "shieldedWalletRelayAdapt7702BuilderRPC"
 
     private init() {}
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    init(breakUIFixture: Bool) {
+        self.isBreakUIFixture = breakUIFixture
+    }
+    func applyBreakUIFixture(
+        network: ShieldedWalletNetwork,
+        phase: Phase,
+        torPosture: TorPosture = .connected,
+        snapshot: ShieldedWalletSnapshot? = nil,
+        savedAt: Date? = nil,
+        syncedCheckpointBlock: UInt64 = 0,
+        syncs: Int = 0,
+        syncProgress: ShieldedWalletSyncProgress? = nil,
+        prewarming: Bool = false,
+        artifactProgress: ShieldedArtifactProgress? = nil,
+        artifactStatus: ShieldedArtifactStatus? = nil,
+        custodyMetadata: HardwareCustodyMetadata? = nil,
+        stealthAddressInfo: ShieldedStealthAddressInfo? = nil,
+        syncCacheStatus: ShieldedSyncCacheStatus? = nil,
+        bn254Advisory: ShieldedBn254Advisory = .standard,
+        privacyPoolsState: PrivacyPoolsLiveState? = nil,
+        ephemeralVaults: [EphemeralVaultStatus] = [],
+        problem: Problem? = nil,
+        lockError: String? = nil
+    ) {
+        self.fixtureNetwork = network
+        self.phase = phase
+        self.torPosture = torPosture
+        self.snapshot = snapshot
+        self.savedAt = savedAt
+        self.syncedCheckpointBlock = syncedCheckpointBlock
+        self.syncs = syncs
+        self.syncProgress = syncProgress
+        self.prewarming = prewarming
+        self.artifactProgress = artifactProgress
+        self.artifactStatus = artifactStatus
+        self.custodyMetadata = custodyMetadata
+        self.stealthAddressInfo = stealthAddressInfo
+        self.syncCacheStatus = syncCacheStatus
+        self.bn254Advisory = bn254Advisory
+        self.privacyPoolsState = privacyPoolsState
+        self.ephemeralVaults = ephemeralVaults
+        self.problem = problem
+        self.lockError = lockError
+    }
+    #endif
 
     private func prefStr(_ key: String, _ kp: KeyPath<ShieldedWallet, String>) -> String { access(keyPath: kp); return UserDefaults.standard.string(forKey: key) ?? "" }
     private func setPref<V>(_ val: V, _ key: String, _ kp: KeyPath<ShieldedWallet, V>) { withMutation(keyPath: kp) { UserDefaults.standard.set(val, forKey: key) } }
@@ -202,8 +255,19 @@ final class ShieldedWallet {
     }
 
     var network: ShieldedWalletNetwork {
-        get { access(keyPath: \.network); return UserDefaults.standard.string(forKey: Self.networkKey).flatMap { ShieldedWalletNetwork(rawValue: $0) } ?? .ethereum }
-        set { withMutation(keyPath: \.network) { UserDefaults.standard.set(newValue.rawValue, forKey: Self.networkKey) }; reopen() }
+        get {
+            access(keyPath: \.network)
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if isBreakUIFixture { return fixtureNetwork ?? .ethereum }
+            #endif
+            return UserDefaults.standard.string(forKey: Self.networkKey).flatMap { ShieldedWalletNetwork(rawValue: $0) } ?? .ethereum
+        }
+        set {
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if isBreakUIFixture { withMutation(keyPath: \.network) { fixtureNetwork = newValue }; return }
+            #endif
+            withMutation(keyPath: \.network) { UserDefaults.standard.set(newValue.rawValue, forKey: Self.networkKey) }; reopen()
+        }
     }
     var allowDirectWithoutTor: Bool {
         get { access(keyPath: \.allowDirectWithoutTor); return UserDefaults.standard.bool(forKey: Self.directOptInKey) }
@@ -607,7 +671,12 @@ final class ShieldedWallet {
             let res = try await engine().privateAIFundExecute(r); await syncAfterMutation(generation: gen, reloadVaults: true); return res
         }
     }
-    func loadEphemeralVaults() async throws -> [EphemeralVaultStatus] { try await loadIfCurrent({ ephemeralVaults = $0 }) { try await engine().ephemeralVaults().vaults } }
+    func loadEphemeralVaults() async throws -> [EphemeralVaultStatus] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return ephemeralVaults }
+        #endif
+        return try await loadIfCurrent({ ephemeralVaults = $0 }) { try await engine().ephemeralVaults().vaults }
+    }
     /// Switches the active Private Funds network and awaits the newly opened engine session
     /// (zero fixed sleep timers) before callers inspect or sweep ephemeral vaults.
     func switchNetworkAndAwaitReady(_ next: ShieldedWalletNetwork) async throws {
@@ -621,6 +690,9 @@ final class ShieldedWallet {
     }
     func runPrivacyAudit() async throws -> PrivacyAuditReport { try await loadIfCurrent({ latestAudit = $0 }) { try await engine().privacyAudit() } }
     func loadHardeningMetadataQuietly() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         let gen = sessionGeneration
         #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
         guard showing, case .ready(let opened) = phase else { return }
@@ -635,6 +707,9 @@ final class ShieldedWallet {
         #endif
     }
     func refreshPrivacyPoolsState() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         let gen = sessionGeneration; guard showing, !ppRefreshing else { return }
         ppRefreshing = true
         defer { if self.sessionGeneration == gen { self.ppRefreshing = false } }
@@ -701,6 +776,7 @@ final class ShieldedWallet {
     }
     func leanPcsStatus() async throws -> LeanPcsStatusResponse { try await engine().leanPcsStatus() }
     func runLeanPcsWhirClaim(numVariables: UInt8 = 15) async throws -> LeanPcsWhirResponse { try await engine().leanPcsProveWhirClaim(numVariables: numVariables) }
+    func runLeanPcsPrototypeMembership() async throws -> LeanPcsProveResponse { try await engine().leanPcsProvePrototypeMembership() }
     func queryHardwareDevices(accountIndex: UInt32 = 0) async throws -> HardwareDevicesResponse {
         try await runStateless { try await $0.hardwareDevices(accountIndex: accountIndex) }
     }
@@ -950,6 +1026,9 @@ final class ShieldedWallet {
     }
 
     func reopen() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         guard ShieldedWalletSessionGate.allowsReopen(isShowing: showing, phase: phase.gateKind) else { return }
         resetBusyFlags(clearProgress: true)
         stopEngine(); resetSnapshots(); testChainMetadata = nil

@@ -1091,7 +1091,7 @@ struct TaskmarketView: View {
                     let postReason: String? = store.isBusy ? "Working…" : (descCount == 0 ? "Enter a task description first." : (descCount > 32_000 ? "Description exceeds 32,000 characters." : (tagCount > 12 ? "Use at most 12 tags." : (rewardMicro == 0 ? "Enter a valid positive reward (e.g. 1.00)." : (durSecs == nil ? "Enter a valid positive duration in hours." : nil)))))
                     Button {
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: .base, target: "taskmarket_requester")
-                        AppDelegate.current?.showShieldedWallet(rail: .evm)
+                        AppDelegate.current?.showShieldedWallet(rail: .privacyPools)
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
                         .controlSize(.small).fixedSize().disabled(net != .base).tip(fundPrivatelyTip)
                     Button("Post a Task…") { store.postChain = net; Task { await store.submitPostTaskDraft() } }

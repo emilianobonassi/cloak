@@ -105,5 +105,36 @@ struct ShieldedWalletPqFramesTests {
         #expect(decoded.protocolVersion == PqFramesDisclosure.pinnedProtocolVersion)
         #expect(decoded.signatureBytes == PqFramesDisclosure.pinnedSignatureBytes)
         #expect(decoded.honestLabel == PqFramesDisclosure.honestSecurityLabel)
+        #expect(decoded.daisugiManifest == nil)
+    }
+
+    @Test("Wire models decode full daisugiManifest and encode pqFramesPlanPreview request")
+    func wireModelDecodesManifestAndEncodesPreviewRequest() throws {
+        let manifest = PqFramesDaisugiManifest.pinned
+        #expect(manifest.chainId == PqFramesDisclosure.pinnedDaisugiChainId)
+        #expect(manifest.pinnedProtocolVersion == PqFramesDisclosure.pinnedProtocolVersion)
+        let req = PqFramesPlanPreviewRequest(
+            opId: "pqai-test-1",
+            chainId: manifest.chainId,
+            framesProfile: .daisugiDemo,
+            authorizedPqPubkeyHex: "0x" + String(repeating: "ab", count: 32),
+            accountDeployed: false,
+            nonce: 0,
+            maxFeePerGasWei: 1_100_000_000,
+            maxPriorityFeePerGasWei: 100_000_000,
+            maxFeeCeilingWei: 5_000_000_000_000_000,
+            atomicBatch: true,
+            calls: [
+                PqFramesActionCallInput(
+                    target: "0x2222222222222222222222222222222222222222",
+                    valueWei: "0x0",
+                    data: [0x09, 0x5e, 0xa7, 0xb3],
+                    label: "Approve token spend"
+                )
+            ]
+        )
+        let encoded = try JSONEncoder().encode(req)
+        let decoded = try JSONDecoder().decode(PqFramesPlanPreviewRequest.self, from: encoded)
+        #expect(decoded == req)
     }
 }

@@ -5,30 +5,60 @@ import Foundation
 
 enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case overview = "Overview"
-    case evm = "EVM Shielded"
+    case privacyPools = "Privacy Pools v2"
+    case railgun = "RAILGUN"
     case zcash = "Zcash (ZEC)"
+    #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    case pqaiEthereum = "PQAI Ethereum"
+    #endif
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     case aztec = "Aztec (Dev)"
     #endif
     #if CLOAK_DEV_PRIVATE_FUNDS
-    case tacit = "Tacit & STARFISH"
+    case tacit = "Tacit"
     case seal = "SEAL (Sepolia)"
     #endif
 
     static let defaultRail: Self = .overview
     var id: Self { self }
 
+    var usesEvmWallet: Bool {
+        self == .privacyPools || self == .railgun
+    }
+
     var adapterID: String? {
         switch self {
         case .overview: nil
-        case .evm: "evm"
+        case .privacyPools, .railgun: "evm"
         case .zcash: "zcash"
+        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .pqaiEthereum: "pqai"
+        #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: "aztec"
         #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
         case .tacit: "tacit"
         case .seal: "seal"
+        #endif
+        }
+    }
+
+    var pinKey: String {
+        switch self {
+        case .overview: "private.overview"
+        case .privacyPools: "private.privacyPools"
+        case .railgun: "private.railgun"
+        case .zcash: "private.zcash"
+        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .pqaiEthereum: "private.pqai"
+        #endif
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .aztec: "private.aztec"
+        #endif
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case .tacit: "private.tacit"
+        case .seal: "private.seal"
         #endif
         }
     }
@@ -73,6 +103,20 @@ enum PrivateFundsLifecycle {
                 ZcashWallet.ifInitialized?.stopForQuit()
             }
         ))
+        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        coordinator.registerAdapter(.init(
+            id: "pqai",
+            deactivate: { reason in
+                PqaiEthereumSession.ifInitialized?.deactivate(reason: reason)
+            },
+            profileChanged: { reason in
+                PqaiEthereumSession.ifInitialized?.profileChanged(reason: reason)
+            },
+            stopForQuit: {
+                PqaiEthereumSession.ifInitialized?.stopForQuit()
+            }
+        ))
+        #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         coordinator.registerAdapter(.init(
             id: "aztec",
@@ -118,7 +162,7 @@ extension PrivateFundsTeardownCoordinator {
             termsAccepted: termsAccepted,
             blockedReason: currentBlockedReason
         )
-        if entered, activeRail == .evm {
+        if entered, activeRail.usesEvmWallet {
             ShieldedWallet.shared.setPaneVisible(true)
         }
     }
@@ -129,7 +173,7 @@ extension PrivateFundsTeardownCoordinator {
             termsAccepted: termsAccepted,
             blockedReason: currentBlockedReason
         )
-        if selected, rail == .evm {
+        if selected, rail.usesEvmWallet {
             ShieldedWallet.shared.setPaneVisible(true)
         }
     }

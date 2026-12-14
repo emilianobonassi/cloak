@@ -169,7 +169,7 @@ final class TacitPreviewSession {
     private static let vanityBatchIterations: UInt32 = 50_000
 
     enum Tab: String, CaseIterable, Identifiable, Sendable {
-        case starfish = "STARFISH V2"
+        case starfish = "Starfish"
         case swarm = "Swarm Node"
         case payPQ = "Pay & PQ"
 
