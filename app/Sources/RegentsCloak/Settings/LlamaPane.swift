@@ -986,29 +986,20 @@ private struct OpenFaceDownloadRequest: Encodable, Sendable {
 }
 
 struct OpenFaceSnapshotSyncDTO: Decodable, Sendable {
-    let fromCache: Bool
     let notModified: Bool
     let staleFallback: Bool
-    let sourceUrl: String
     let viaTor: Bool
-    let cachePath: String
-    let fetchedAt: String
-    let totalEntries: Int
     let verifiedEntries: Int
     let rejectedEntries: Int
 }
 
 private struct Sha256FindResponseDTO: Decodable, Sendable {
     struct OpenFaceHit: Decodable, Identifiable, Sendable {
-        let source: String
         let repoId: String
-        let repoType: String
         let revision: String
         let filePath: String
         let sizeBytes: UInt64
         let sha256: String
-        let infohashV1: String
-        let infohashV2: String
         let license: String?
         let locallyVerifiedWitnesses: Int
         var id: String { "\(repoId):\(revision):\(filePath):\(sha256)" }
@@ -1031,7 +1022,6 @@ struct PirateFaceHomeDTO: Decodable, Sendable {
     struct Spotlight: Decodable, Identifiable, Sendable {
         let repoId: String
         let infohash: String
-        let magnet: String
         let license: String?
         let seeders: UInt64
         let targetSeeders: UInt64
@@ -1048,31 +1038,8 @@ struct PirateFaceHomeDTO: Decodable, Sendable {
         let requestCount: UInt64
         var id: String { repoId }
     }
-    struct Maker: Decodable, Identifiable, Sendable {
-        let repoId: String
-        let author: String
-        let name: String
-        let license: String?
-        let paramLabel: String
-        let sizeBytes: UInt64
-        let sizeLabel: String
-        let format: String
-        let revision: String
-        let seeders: UInt64
-        let leechers: UInt64
-        let trackerSeeders: UInt64
-        let dhtSeeders: UInt64
-        let hfBacked: Bool
-        let openfaceWitnessVerified: Bool
-        var isOfficialOrg: Bool? = nil
-        var typosquatOf: String? = nil
-        var id: String { "\(repoId):\(revision)" }
-    }
-    let apiBase: String
-    let viaTor: Bool
     let spotlights: [Spotlight]
     let needsSeeders: [NeedsSeeder]
-    let makers: [Maker]
     let note: String
 }
 
@@ -1085,24 +1052,14 @@ struct PirateFaceLookupDTO: Decodable, Sendable {
     struct QuantSummary: Decodable, Identifiable, Sendable {
         let quantId: String
         let label: String
-        let revision: String
-        let fileCount: Int
-        let weightFiles: [String]
-        let pickleWarningFiles: [String]
-        let hasPythonCode: Bool
         var id: String { quantId }
     }
-    let apiBase: String
     let repoId: String
     let revision: String
-    let source: String
-    let status: String
     let license: String?
     let seeders: UInt64
     let leechers: UInt64
     let infohash: String
-    let magnet: String
-    let torrentUrl: String?
     let hfBacked: Bool
     let activeQuant: String?
     let files: [FileRef]
@@ -1195,17 +1152,10 @@ struct LocalTorrentInspectDTO: Decodable {
     let kind: String; let torrent: Tor?; let magnet: Mag?
 }
 private struct HfCacheExportDTO: Decodable, Sendable {
-    let hubDir: String
-    let repoCacheDir: String
-    let blobsDir: String
     let snapshotPath: String
     let repoId: String
-    let revision: String
     let filesWritten: Int
-    let totalBytes: UInt64
     let cowClones: Int
-    let atomicCopies: Int
-    let refUpdated: Bool
 }
 private struct DiscoveredModelRootDTO: Decodable, Identifiable, Sendable {
     let label: String
@@ -1221,9 +1171,7 @@ private struct CrossSeedMatchedFileDTO: Codable, Identifiable, Sendable {
 }
 private struct CrossSeedRepoMatchDTO: Decodable, Identifiable, Sendable {
     let repoId: String
-    let repoType: String
     let revision: String
-    let infohashV1: String
     let infohashV2: String
     let license: String?
     let isOfficialOrg: Bool
@@ -1235,42 +1183,23 @@ private struct CrossSeedRepoMatchDTO: Decodable, Identifiable, Sendable {
     let matchedFiles: [CrossSeedMatchedFileDTO]
     let matchedBytes: UInt64
     let totalFiles: Int
-    let totalBytes: UInt64
     var id: String { "\(infohashV2):\(revision)" }
 }
 private struct CrossSeedScanStatsDTO: Decodable, Sendable {
     let filesVisited: Int
-    let sizeCandidates: Int
     let filesHashed: Int
     let cacheHits: Int
-    let bytesHashed: UInt64
-    let matchedRepos: Int
     let fullRepos: Int
-    let matchedBytes: UInt64
 }
 private struct CrossSeedScanResultDTO: Decodable, Sendable {
     let matches: [CrossSeedRepoMatchDTO]
     let stats: CrossSeedScanStatsDTO
-    let scannedDirs: [String]
 }
 private struct CrossSeedIngestDTO: Decodable, Sendable {
-    let installId: String
     let repoId: String
-    let revision: String
-    let infohashV1: String
     let filesIngested: Int
-    let totalBytes: UInt64
     let cowClones: Int
-    let atomicCopies: Int
-    let seedingEligible: Bool
 }
-
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-enum BreakUIFixtureMode: String, CaseIterable, Identifiable {
-    case live = "Live", demo = "Demo", worst = "Worst case", empty = "Empty", one = "One", many = "1,000 rows"
-    var id: Self { self }
-}
-#endif
 
 struct ModelSharingSection: View {
     private static let livePhases: Set<String> = ["checking", "starting", "downloading", "verifying", "seeding", "stopping"]
@@ -1283,27 +1212,28 @@ struct ModelSharingSection: View {
     let chatDownloads: [ModelDownload]
     let standalonePage: Bool
     @State private var expanded: Bool
-    @State private var status: ModelShareStatusDTO?
+    @State var status: ModelShareStatusDTO?
     @State private var statusSeq = 0
     @State private var mirrorURL = "https://openface.co"
     @State private var useTorControlPlane = false
     @State private var offlineSnapshotOnly = false
     @State private var snapshotSyncing = false
-    @State private var snapshotInfo: OpenFaceSnapshotSyncDTO?
+    @State var snapshotInfo: OpenFaceSnapshotSyncDTO?
     @State private var snapshotSeq = 0
     @State private var searchQuery = ""
     @State private var healthFilter = "all"
     @State private var safeOnly = true
     @State private var officialOnly = false
-    @State private var browseResult: OpenFaceBrowseDTO?
+    @State var browseResult: OpenFaceBrowseDTO?
     @State private var browseState = SwarmBrowseState<OpenFaceBrowseDTO.Item>()
     @State private var installsLimit = 8
     @State private var selectedQuantByItem: [String: String] = [:]
     @State private var pendingP2PIncludePatterns: [String] = []
+    @State private var pendingP2PBytes: UInt64 = 0
     @State private var actionMessage: String?
     @State private var actionError: String?
     @State private var inspectInput = ""
-    @State private var inspectResult: LocalTorrentInspectDTO?
+    @State var inspectResult: LocalTorrentInspectDTO?
     @State private var sha256FindResult: Sha256FindResponseDTO?
     @State private var sha256OnlineLoading = false
     @State private var lastInspectedSha256 = ""
@@ -1318,11 +1248,11 @@ struct ModelSharingSection: View {
     @State private var verifyingChat: String?
     @State private var failedChat: String?
     @State private var pendingSeed: ModelShareStatusDTO.Install?
-    @State private var pirateFaceHome: PirateFaceHomeDTO?
+    @State var pirateFaceHome: PirateFaceHomeDTO?
     @State private var pirateFaceLoading = false
     @State private var pirateFaceSeq = 0
     @State private var pirateFaceError: String?
-    @State private var pirateFaceState = SwarmPirateFaceLookupState<PirateFaceLookupDTO>()
+    @State var pirateFaceState = SwarmPirateFaceLookupState<PirateFaceLookupDTO>()
     @State private var startingPirateFaceRepos = Set<String>()
     @State private var exportingHfInstallIDs = Set<String>()
     @State private var crossSeedExpanded = false
@@ -1336,9 +1266,11 @@ struct ModelSharingSection: View {
     @State private var crossSeedIngestingV2 = Set<String>()
     @State private var crossSeedError: String?
     @State private var confirmExternalURL: URL?
+    @State private var expandedFileRows = Set<String>()
+    @State private var freeDiskBytes: UInt64? = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private let pinnedBreakUIMode: Bool
-    @State private var breakUIMode: BreakUIFixtureMode
+    @State var breakUIMode: BreakUIFixtureMode
     init(settings: AppSettings, chatDownloads: [ModelDownload] = [], initialExpanded: Bool = false, standalonePage: Bool = false, initialBreakUIMode: BreakUIFixtureMode? = nil) {
         self._settings = Bindable(wrappedValue: settings)
         self.chatDownloads = chatDownloads
@@ -1357,54 +1289,48 @@ struct ModelSharingSection: View {
     }
     #endif
 
-    private var p2pModeAllowed: Bool { settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced }
-    private var httpsModeAllowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile != .anonCloud }
-    private var torControlPlaneAllowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile != .localOnly }
     private var torSocketAvailable: Bool { Launch.supervisor.torSocket != nil }
     private var mirrorIsOnion: Bool { mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains(".onion") }
-    private var effectiveControlPlaneTor: Bool { useTorControlPlane || mirrorIsOnion || settings.securityProfile == .anonCloud }
-    private var effectiveTorProxy: String? { effectiveControlPlaneTor ? Launch.supervisor.torSocket : nil }
-    private var canQueryControlPlane: Bool {
-        !settings.offlineSessionEnforced && (effectiveControlPlaneTor ? (torControlPlaneAllowed && torSocketAvailable) : httpsModeAllowed)
+    private var posture: SwarmPostureDecision {
+        SwarmClientLogic.evaluatePosture(
+            profileRaw: settings.securityProfile.rawValue,
+            offlineSessionEnforced: settings.offlineSessionEnforced,
+            useTorControlPlane: useTorControlPlane,
+            mirrorIsOnion: mirrorIsOnion,
+            torSocketAvailable: torSocketAvailable,
+            offlineSnapshotOnly: offlineSnapshotOnly,
+            sandboxEnforced: activeStatus?.posture.sandboxEnforced == true,
+            workerBinaryAvailable: activeStatus?.workerBinaryAvailable == true
+        )
     }
-    private var canBrowseCatalog: Bool { offlineSnapshotOnly || canQueryControlPlane }
-    private var activeStatus: ModelShareStatusDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode != .live { return Self.syntheticStatus(mode: breakUIMode) }
-        #endif
-        return status
+    private var p2pModeAllowed: Bool { posture.p2pModeAllowed }
+    private var effectiveTorProxy: String? { posture.effectiveControlPlaneTor ? Launch.supervisor.torSocket : nil }
+    private var volumeSupportsHardLinks: Bool { activeStatus?.fsProbe?.supportsHardLinks ?? true }
+
+    private func diskCheck(forPayloadBytes payloadBytes: UInt64) -> SwarmDiskCheckResult {
+        SwarmClientLogic.checkDownloadDiskSpace(
+            payloadBytes: payloadBytes,
+            availableBytes: freeDiskBytes,
+            supportsHardLinks: volumeSupportsHardLinks
+        )
     }
-    private var activeBrowse: OpenFaceBrowseDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode != .live { return Self.syntheticBrowse(mode: breakUIMode) }
-        #endif
-        return browseResult
+
+    private func switchToClearnetOpenFace() {
+        mirrorURL = "https://openface.co"
+        offlineSnapshotOnly = false
+        if settings.securityProfile != .anonCloud {
+            useTorControlPlane = false
+        }
     }
-    private var activeInspect: LocalTorrentInspectDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode == .worst { return Self.syntheticWorstInspect() }
-        #endif
-        return inspectResult
-    }
-    private var activeSnapshotInfo: OpenFaceSnapshotSyncDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode != .live { return Self.syntheticSnapshotInfo(mode: breakUIMode) }
-        #endif
-        return snapshotInfo
-    }
-    private var activePirateFaceHome: PirateFaceHomeDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode != .live { return Self.syntheticPirateFaceHome(mode: breakUIMode) }
-        #endif
-        return pirateFaceHome
-    }
-    private var isLiveFixtureMode: Bool {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        return breakUIMode == .live
-        #else
-        return true
-        #endif
-    }
+    #if !(DEBUG || CLOAK_SHIELDED_WALLET_DEV)
+    private var activeStatus: ModelShareStatusDTO? { status }
+    private var activeBrowse: OpenFaceBrowseDTO? { browseResult }
+    private var activeInspect: LocalTorrentInspectDTO? { inspectResult }
+    private var activeSnapshotInfo: OpenFaceSnapshotSyncDTO? { snapshotInfo }
+    private var activePirateFaceHome: PirateFaceHomeDTO? { pirateFaceHome }
+    private var activePirateFaceLookup: PirateFaceLookupDTO? { pirateFaceState.lookup }
+    private var isLiveFixtureMode: Bool { true }
+    #endif
     private var currentBrowseQueryKey: SwarmBrowseQueryKey {
         SwarmBrowseQueryKey(
             mirrorURL: mirrorURL,
@@ -1423,12 +1349,6 @@ struct ModelSharingSection: View {
             dirs.append(custom)
         }
         return dirs
-    }
-    private var activePirateFaceLookup: PirateFaceLookupDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if breakUIMode != .live { return Self.syntheticPirateFaceLookup(mode: breakUIMode) }
-        #endif
-        return pirateFaceState.lookup
     }
     private var hasActiveTransfers: Bool {
         !checking.isEmpty
@@ -1487,13 +1407,7 @@ struct ModelSharingSection: View {
         }
     }
 
-    private var peerIssue: String? {
-        if !p2pModeAllowed { return "P2P requires All modes." }
-        if activeStatus?.posture.sandboxEnforced != true || activeStatus?.workerBinaryAvailable != true {
-            return "P2P requires the confined transfer helper."
-        }
-        return nil
-    }
+    private var peerIssue: String? { posture.p2pBlockedReason }
 
     private func inProgress(_ hash: String) -> Bool {
         checking.values.contains { $0.infohashV1 == hash } || (activeStatus?.liveTransfers ?? []).contains {
@@ -1564,6 +1478,39 @@ struct ModelSharingSection: View {
     }
 
     @ViewBuilder
+    private func downloadGuardNotices(
+        incompleteQuant: Bool,
+        diskMessage: String?,
+        showHttpsReason: Bool,
+        peerReason: String?,
+        secondaryFont: Font = .caption
+    ) -> some View {
+        if incompleteQuant {
+            Text("Selected split GGUF is missing shards and cannot run. Choose another quant or All files.")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+        if let diskMessage {
+            Text(verbatim: diskMessage).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+        if showHttpsReason, let httpsReason = posture.httpsBlockedReason {
+            Text(verbatim: httpsReason).font(secondaryFont).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        if let peerReason, peerReason != posture.httpsBlockedReason {
+            Text(verbatim: peerReason).font(secondaryFont).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func controlPlaneSwitchButtons(offerClearnet: Bool, offerSnapshot: Bool) -> some View {
+        if offerClearnet || offerSnapshot {
+            TMFlowLayout(spacing: 6) {
+                if offerClearnet { Button("Use openface.co") { switchToClearnetOpenFace() }.controlSize(.mini).fixedSize() }
+                if offerSnapshot { Button("Use Local Snapshot") { offlineSnapshotOnly = true }.controlSize(.mini).fixedSize() }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func orgTrustBadges(isOfficial: Bool?, typosquatOf: String?) -> some View {
         if isOfficial == true {
             StatusPill("Official Org", .ready).fixedSize()
@@ -1587,7 +1534,12 @@ struct ModelSharingSection: View {
         let witnessLabels = (item.verifiedWitnessLabels ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let quantOptions = openFaceQuantOptions(in: item.files ?? [])
         let selectedQuant = selectedQuantByItem[item.id] ?? ""
+        let selectedOption = quantOptions.first(where: { $0.id == selectedQuant })
+        let incompleteQuant = selectedOption?.isComplete == false
         let includePatterns = SwarmClientLogic.includePatterns(forSelectedOptionID: selectedQuant, in: quantOptions)
+        let targetBytes = SwarmClientLogic.selectedDownloadBytes(itemTotalBytes: item.totalSizeBytes, selectedOptionID: selectedQuant, options: quantOptions)
+        let diskMessage = SwarmClientLogic.diskSpaceInsufficientMessage(diskCheck(forPayloadBytes: targetBytes), formatBytes: fmtBytes)
+        let endangeredHint = SwarmClientLogic.endangeredRescueHint(health: cleanHealth, seederCount: item.seederCount, seedingEligible: item.seedingEligible)
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: item.repoId).font(.caption.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -1606,16 +1558,17 @@ struct ModelSharingSection: View {
                 .accessibilityLabel("Select quantization for \(item.repoId)")
             }
             TMFlowLayout(spacing: 6) {
-                Text(fmtBytes(item.totalSizeBytes)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                Text(fmtBytes(targetBytes)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 if item.issue == nil, let choice = item.selection {
                     Button("HTTPS") {
-                        startDownload(choice, includePatterns: includePatterns, useP2P: false)
-                    }.controlSize(.small).fixedSize().disabled(active || !httpsModeAllowed)
+                        startDownload(choice, includePatterns: includePatterns, expectedBytes: targetBytes, useP2P: false)
+                    }.controlSize(.small).fixedSize().disabled(active || !posture.httpsAllowed || incompleteQuant || diskMessage != nil)
                         .accessibilityLabel("Download \(item.repoId) at \(choice.revision) over HTTPS")
                     Button("P2P") {
                         pendingP2PIncludePatterns = includePatterns
+                        pendingP2PBytes = targetBytes
                         pendingP2PItem = choice
-                    }.controlSize(.small).fixedSize().disabled(active || peerReason != nil)
+                    }.controlSize(.small).fixedSize().disabled(active || peerReason != nil || incompleteQuant || diskMessage != nil)
                         .accessibilityLabel("Review P2P download for \(item.repoId) at \(choice.revision)")
                 }
             }
@@ -1627,31 +1580,51 @@ struct ModelSharingSection: View {
                 Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if let choice = item.selection {
                 openFaceSourceLinks(choice)
-                if active { Text("A transfer for these files is in progress.").font(.caption).fixedSize(horizontal: false, vertical: true) }
-                else if let peerReason { Text(verbatim: peerReason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if active {
+                    downloadGuardNotices(incompleteQuant: incompleteQuant, diskMessage: diskMessage, showHttpsReason: false, peerReason: nil)
+                    Text("A transfer for these files is in progress.").font(.caption).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    downloadGuardNotices(incompleteQuant: incompleteQuant, diskMessage: diskMessage, showHttpsReason: true, peerReason: peerReason)
+                    if let endangeredHint {
+                        Text(verbatim: endangeredHint).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 chatMatch(item)
                 let allFiles = item.files ?? []
                 let shownFiles = Array(allFiles.prefix(25))
-                DisclosureGroup(pluralInt(item.fileCount, "file", "files")) {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(shownFiles.enumerated()), id: \.offset) { _, file in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: "\(file.path) · \(plural(file.size, "byte", "bytes"))").textSelection(.enabled)
-                                if let url = URL(string: file.url) { DownloadSourceLink(url: url) }
-                                Text(verbatim: "SHA-256 \(file.sha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                let filesExpanded = Binding<Bool>(
+                    get: { expandedFileRows.contains(item.id) },
+                    set: { isOpen in
+                        if isOpen { expandedFileRows.insert(item.id) } else { expandedFileRows.remove(item.id) }
+                    }
+                )
+                VStack(alignment: .leading, spacing: 4) {
+                    DisclosureHeader(pluralInt(item.fileCount, "file", "files"), isExpanded: filesExpanded, secondaryTitle: true)
+                    if filesExpanded.wrappedValue {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(shownFiles.enumerated()), id: \.offset) { _, file in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: "\(file.path) · \(plural(file.size, "byte", "bytes"))").textSelection(.enabled)
+                                    if let url = URL(string: file.url) { DownloadSourceLink(url: url) }
+                                    Text(verbatim: "SHA-256 \(file.sha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                                }
                             }
-                        }
-                        if allFiles.count > shownFiles.count {
-                            Text("+\((allFiles.count - shownFiles.count).formatted()) more files in verified torrent manifest")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }.fixedSize(horizontal: false, vertical: true)
+                            if allFiles.count > shownFiles.count {
+                                Text("+\((allFiles.count - shownFiles.count).formatted()) more files in verified torrent manifest")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }.padding(.leading, 18).fixedSize(horizontal: false, vertical: true)
+                    }
                 }.font(.caption)
             }
             TMFlowLayout(spacing: 6) {
                 orgTrustBadges(isOfficial: item.isOfficialOrg, typosquatOf: item.typosquatOf)
                 if cleanHealth.isEmpty { Text("Availability unknown").font(.caption2).foregroundStyle(.secondary).fixedSize() }
-                else { StatusPill(cleanHealth.capitalized, cleanHealth.lowercased() == "endangered" ? .attention : .ready).fixedSize() }
+                else {
+                    StatusPill(cleanHealth.capitalized, cleanHealth.lowercased() == "endangered" ? .attention : .ready)
+                        .fixedSize()
+                        .help(endangeredHint ?? "Swarm availability reported by mirror.")
+                }
                 if !item.pickleWarningFiles.isEmpty { StatusPill("Caution: Pickle (\(item.pickleWarningFiles.count.formatted()))", .attention).fixedSize() }
                 if hasPy {
                     StatusPill("Caution: Python code (\(max(1, pyFiles.count).formatted()))", .attention).fixedSize()
@@ -1682,31 +1655,10 @@ struct ModelSharingSection: View {
     }
 
     @ViewBuilder
-    private var devFixtureBar: some View {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        VStack(alignment: .leading, spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    Text("Dev UI Test:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
-                    Picker("Fixture", selection: $breakUIMode) {
-                        ForEach(BreakUIFixtureMode.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().controlSize(.mini)
-                }
-                HStack(spacing: 6) {
-                    Text("Dev UI Test:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
-                    Picker("Fixture", selection: $breakUIMode) {
-                        ForEach(BreakUIFixtureMode.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu).labelsHidden().controlSize(.small)
-                    Spacer(minLength: 0)
-                }
-            }
-        }.padding(6).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-        #endif
-    }
-
-    @ViewBuilder
     private var postureAndSpotlightBlock: some View {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         devFixtureBar
+        #endif
         if let st = activeStatus {
             VStack(alignment: .leading, spacing: 6) {
                 TMFlowLayout(spacing: 6) {
@@ -1745,7 +1697,7 @@ struct ModelSharingSection: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tint)
                 StatusPill("OpenFace + Pirate Face", .ready).fixedSize()
-                if effectiveControlPlaneTor {
+                if posture.effectiveControlPlaneTor {
                     StatusPill(torSocketAvailable ? "Tor Control Plane" : "Tor Stopped", torSocketAvailable ? .ready : .attention).fixedSize()
                 }
             }
@@ -1759,32 +1711,30 @@ struct ModelSharingSection: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(pirateFaceLoading || !canQueryControlPlane)
+                .disabled(pirateFaceLoading || !posture.canQueryControlPlane)
                 Button("Browse Endangered (<3)") {
                     applyBrowsePreset(health: "endangered", safeOnly: true)
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(!canBrowseCatalog)
+                .disabled(!posture.canBrowseCatalog)
                 Button("Browse All Verified Swarms") {
                     applyBrowsePreset(health: "all", safeOnly: nil)
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(!canBrowseCatalog)
+                .disabled(!posture.canBrowseCatalog)
             }
-            if effectiveControlPlaneTor && !settings.offlineSessionEnforced {
-                if !torControlPlaneAllowed {
-                    Text("Tor catalog routing is disabled in Local-only mode. Switch to Anon Net or All modes for Tor, or switch to openface.co / Local Snapshot.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if !torSocketAvailable {
-                    InlineStartTorBanner(
-                        message: "Start Tor to load live Spotlight campaigns or .onion catalog mirrors over Tor.",
-                        settings: settings
-                    )
+            if let torBlocked = posture.spotlightTorBlockedReason {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: torBlocked).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    controlPlaneSwitchButtons(offerClearnet: true, offerSnapshot: true)
                 }
+            } else if posture.needsStartTor {
+                InlineStartTorBanner(
+                    message: "Start Tor to load live Spotlight campaigns or .onion catalog mirrors over Tor.",
+                    settings: settings
+                )
             }
             if let pfErr = pirateFaceError ?? pirateFaceState.lastError {
                 Text(verbatim: pfErr)
@@ -1825,11 +1775,11 @@ struct ModelSharingSection: View {
                                         .foregroundStyle(sp.seedingEligible ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                                         .fixedSize()
                                     Button("Inspect Quants") {
-                                        inspectPirateFaceRepo(repoId: sp.repoId, quant: nil, licenseHint: sp.license)
+                                        inspectPirateFaceRepo(repoId: sp.repoId, quant: nil, licenseHint: sp.license, estimatedBytes: sp.sizeBytes)
                                     }
                                     .controlSize(.mini)
                                     .fixedSize()
-                                    .disabled(pirateFaceState.isLoading || !canQueryControlPlane)
+                                    .disabled(pirateFaceState.isLoading || !posture.canQueryControlPlane)
                                 }
                             }
                             .padding(8)
@@ -1853,7 +1803,7 @@ struct ModelSharingSection: View {
                                         .truncationMode(.middle)
                                 }
                                 .controlSize(.mini)
-                                .disabled(pirateFaceState.isLoading || !canQueryControlPlane)
+                                .disabled(pirateFaceState.isLoading || !posture.canQueryControlPlane)
                             }
                         }
                     }
@@ -1878,8 +1828,12 @@ struct ModelSharingSection: View {
     @ViewBuilder
     private func pirateFaceLookupCard(_ lookup: PirateFaceLookupDTO) -> some View {
         let quantOptions = pirateFaceQuantOptions(in: lookup.files)
+        let selectedOption = quantOptions.first(where: { $0.id == pirateFaceState.selectedOptionID })
+        let incompleteQuant = selectedOption?.isComplete == false
         let cleanLic = (lookup.license ?? pirateFaceState.licenseHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let includePatterns = SwarmClientLogic.includePatterns(forSelectedOptionID: pirateFaceState.selectedOptionID, in: quantOptions)
+        let estimatedBytes = includePatterns.isEmpty ? pirateFaceState.estimatedBytes : 0
+        let diskMessage = SwarmClientLogic.diskSpaceInsufficientMessage(diskCheck(forPayloadBytes: estimatedBytes), formatBytes: fmtBytes)
         let downloadPin = SwarmPirateFaceDownloadPin(
             repoId: lookup.repoId,
             expectedRevision: lookup.revision,
@@ -1887,7 +1841,8 @@ struct ModelSharingSection: View {
             expectedManifestFingerprint: lookup.manifestFingerprint,
             quant: lookup.activeQuant,
             includePatterns: includePatterns,
-            licenseHint: lookup.license ?? pirateFaceState.licenseHint
+            licenseHint: lookup.license ?? pirateFaceState.licenseHint,
+            estimatedBytes: estimatedBytes
         )
         let active = isPirateFaceInProgress(repoId: lookup.repoId, infohash: lookup.infohash)
         VStack(alignment: .leading, spacing: 6) {
@@ -1949,12 +1904,13 @@ struct ModelSharingSection: View {
                         inspectPirateFaceRepo(
                             repoId: lookup.repoId,
                             quant: chosen.isEmpty ? nil : chosen,
-                            licenseHint: lookup.license ?? pirateFaceState.licenseHint
+                            licenseHint: lookup.license ?? pirateFaceState.licenseHint,
+                            estimatedBytes: pirateFaceState.estimatedBytes
                         )
                     }
                     .controlSize(.mini)
                     .fixedSize()
-                    .disabled(pirateFaceState.isLoading || !canQueryControlPlane)
+                    .disabled(pirateFaceState.isLoading || !posture.canQueryControlPlane)
                 }
             }
             if quantOptions.count >= 2 {
@@ -1974,21 +1930,22 @@ struct ModelSharingSection: View {
                     }
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(active || !httpsModeAllowed)
+                    .disabled(active || !posture.httpsAllowed || incompleteQuant || diskMessage != nil)
                 }
                 Button("P2P") {
                     pirateFaceState.pendingP2P = downloadPin
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(active || peerIssue != nil)
-                if let peerReason = peerIssue {
-                    Text(verbatim: peerReason)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .disabled(active || peerIssue != nil || incompleteQuant || diskMessage != nil)
             }
+            downloadGuardNotices(
+                incompleteQuant: incompleteQuant,
+                diskMessage: diskMessage,
+                showHttpsReason: lookup.hfBacked,
+                peerReason: peerIssue,
+                secondaryFont: .caption2
+            )
             Text(verbatim: lookup.note)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
@@ -2006,9 +1963,9 @@ struct ModelSharingSection: View {
             HStack(spacing: 6) {
                 TextField("Search OpenFace", text: $searchQuery, prompt: Text(offlineSnapshotOnly ? "Search local verified snapshot (zero egress)" : "Search models"))
                     .labelsHidden().textFieldStyle(.roundedBorder).font(.caption).multilineTextAlignment(.leading)
-                    .onSubmit { if canBrowseCatalog && !browseState.isLoadingInitial { browseOpenFace(append: false) } }
+                    .onSubmit { if posture.canBrowseCatalog && !browseState.isLoadingInitial { browseOpenFace(append: false) } }
                 Button(browseState.isLoadingInitial ? "Loading…" : (offlineSnapshotOnly ? "Search Local" : "Browse")) { browseOpenFace(append: false) }
-                    .controlSize(.small).fixedSize().disabled(browseState.isLoadingInitial || !canBrowseCatalog)
+                    .controlSize(.small).fixedSize().disabled(browseState.isLoadingInitial || !posture.canBrowseCatalog)
             }
             TMFlowLayout(spacing: 8) {
                 Picker("Swarm health", selection: $healthFilter) {
@@ -2020,13 +1977,7 @@ struct ModelSharingSection: View {
                     .help("Filter to verified upstream model organizations (Qwen, Meta, DeepSeek, Mistral, Google, Hugging Face, etc.)")
             }
             TMFlowLayout(spacing: 6) {
-                Button("openface.co") {
-                    mirrorURL = "https://openface.co"
-                    offlineSnapshotOnly = false
-                    if settings.securityProfile != .anonCloud {
-                        useTorControlPlane = false
-                    }
-                }.controlSize(.mini).fixedSize()
+                Button("openface.co") { switchToClearnetOpenFace() }.controlSize(.mini).fixedSize()
                 Button("Tor .onion") {
                     mirrorURL = Self.openFaceOnionURL
                     useTorControlPlane = true
@@ -2045,7 +1996,7 @@ struct ModelSharingSection: View {
                 }
                 .controlSize(.mini)
                 .fixedSize()
-                .disabled(snapshotSyncing || !canQueryControlPlane)
+                .disabled(snapshotSyncing || !posture.canQueryControlPlane)
                 .help("Download or revalidate OpenFace's gzipped Ed25519-verified catalog snapshot for zero-query-leak offline search.")
             }
             if let snap = activeSnapshotInfo {
@@ -2053,7 +2004,7 @@ struct ModelSharingSection: View {
                     "\(snap.verifiedEntries.formatted()) verified",
                     snap.rejectedEntries > 0 ? "\(snap.rejectedEntries.formatted()) rejected" : nil,
                     snap.notModified ? "Up to date (304)" : nil,
-                    snap.staleFallback ? "Stale cache fallback" : nil,
+                    snap.staleFallback ? "Cached snapshot (offline fallback)" : nil,
                     snap.viaTor ? "via Tor" : nil,
                 ].compactMap { $0 }.joined(separator: " · ")
                 Text(verbatim: "Local snapshot: \(tags)")
@@ -2066,32 +2017,26 @@ struct ModelSharingSection: View {
                     Text("Mirror:").font(.caption2).foregroundStyle(.secondary).fixedSize()
                     TextField("Mirror", text: $mirrorURL, prompt: Text("https://openface.co"))
                         .labelsHidden().textFieldStyle(.roundedBorder).font(.caption2.monospaced()).multilineTextAlignment(.leading)
-                        .onSubmit { if canBrowseCatalog && !browseState.isLoadingInitial { browseOpenFace(append: false) } }
+                        .onSubmit { if posture.canBrowseCatalog && !browseState.isLoadingInitial { browseOpenFace(append: false) } }
                     if mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines) != "https://openface.co" {
-                        Button("Reset") {
-                            mirrorURL = "https://openface.co"
-                            if settings.securityProfile != .anonCloud {
-                                useTorControlPlane = false
-                            }
-                        }.controlSize(.mini).fixedSize()
+                        Button("Reset") { switchToClearnetOpenFace() }.controlSize(.mini).fixedSize()
                     }
                 }
             }
-            if !canBrowseCatalog {
-                if settings.offlineSessionEnforced {
-                    Text("Strict Offline Session is active. Click Local Snapshot above to search your cached Ed25519-verified catalog with zero network egress.")
-                        .font(.caption).fixedSize(horizontal: false, vertical: true)
-                } else if effectiveControlPlaneTor && !torControlPlaneAllowed {
-                    Text("Tor catalog routing is disabled in Local-only mode. Switch to Anon Net or All modes for Tor, or switch to openface.co / Local Snapshot.")
-                        .font(.caption).fixedSize(horizontal: false, vertical: true)
-                } else if effectiveControlPlaneTor && !torSocketAvailable {
-                    InlineStartTorBanner(
-                        message: "Start Tor to query .onion or Tor-routed catalog mirrors, or switch to Local Snapshot.",
-                        settings: settings
+            if !posture.canBrowseCatalog {
+                VStack(alignment: .leading, spacing: 6) {
+                    if posture.needsStartTor {
+                        InlineStartTorBanner(
+                            message: posture.catalogBlockedReason ?? "Start Tor to query .onion or Tor-routed catalog mirrors, or switch to Local Snapshot.",
+                            settings: settings
+                        )
+                    } else if let reason = posture.catalogBlockedReason {
+                        Text(verbatim: reason).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    }
+                    controlPlaneSwitchButtons(
+                        offerClearnet: posture.canOfferClearnetOpenFaceSwitch,
+                        offerSnapshot: posture.canOfferLocalSnapshotSwitch
                     )
-                } else {
-                    Text("Browsing and downloads require Local-only or All modes with Offline off, or Tor / Local Snapshot.")
-                        .font(.caption).fixedSize(horizontal: false, vertical: true)
                 }
             }
             if let res = activeBrowse {
@@ -2112,7 +2057,7 @@ struct ModelSharingSection: View {
                             .buttonStyle(.borderless)
                             .font(.caption2)
                             .fixedSize()
-                            .disabled(browseState.isBusy || !canBrowseCatalog)
+                            .disabled(browseState.isBusy || !posture.canBrowseCatalog)
                         }
                     }
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -2136,7 +2081,7 @@ struct ModelSharingSection: View {
                         } else if isLiveFixtureMode && browseState.hasMoreBackendPages {
                             Button(browseState.isLoadingMore ? "Loading more…" : "Load more") { browseOpenFace(append: true) }
                                 .buttonStyle(.borderless).font(.caption2).fixedSize()
-                                .disabled(browseState.isBusy || !canBrowseCatalog)
+                                .disabled(browseState.isBusy || !posture.canBrowseCatalog)
                         }
                         if browseState.visibleLimit > 8 && res.items.count > 8 {
                             Button("Show less") { browseState.visibleLimit = 8 }.buttonStyle(.borderless).font(.caption2).fixedSize()
@@ -2195,12 +2140,13 @@ struct ModelSharingSection: View {
                             }
                             openFaceSourceLinks(choice)
                             if t.phase == "checking" || t.phase == "starting" { ProgressView("Checking the listing and torrent…").controlSize(.small) }
-                            if t.phase == "failed" && httpsModeAllowed && !inProgress(choice.infohashV1) {
+                            if t.phase == "failed" && posture.httpsAllowed && !inProgress(choice.infohashV1) {
                                 if t.kind == "download-https" {
-                                    Button("Retry HTTPS") { startDownload(choice, includePatterns: retryPatterns, useP2P: false) }.controlSize(.small).fixedSize()
+                                    Button("Retry HTTPS") { startDownload(choice, includePatterns: retryPatterns, expectedBytes: t.totalBytes, useP2P: false) }.controlSize(.small).fixedSize()
                                 } else if peerIssue == nil {
                                     Button("Retry P2P") {
                                         pendingP2PIncludePatterns = retryPatterns
+                                        pendingP2PBytes = t.totalBytes
                                         pendingP2PItem = choice
                                     }.controlSize(.small).fixedSize()
                                 }
@@ -2221,7 +2167,7 @@ struct ModelSharingSection: View {
                         Text(verbatim: "\(bytes) · \(pluralInt(t.livePeers, "peer", "peers"))")
                             .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let err = t.error, !err.isEmpty {
-                            Text(verbatim: err).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: SwarmClientLogic.friendlyError(err)).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                         }
                     }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
                 }
@@ -2269,14 +2215,24 @@ struct ModelSharingSection: View {
 
     @ViewBuilder
     private var crossSeedBlock: some View {
-        DisclosureGroup("Cross-Seed Local Weights (Zero-Copy APFS)", isExpanded: $crossSeedExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Scan opt-in local AI caches (Hugging Face, Ollama, LM Studio, llama.cpp, ComfyUI, ModelScope, or an external drive) by exact SHA-256 against your local OpenFace snapshot. Complete permissive-license matches stage into Cloak using isolated APFS copy-on-write clones (0 extra disk blocks, never linked to writable caches). Seeding stays OFF until you start it.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if activeSnapshotInfo == nil {
-                    Text("Sync Local Snapshot above first so Cloak can match your local weights offline with zero network egress.")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            DisclosureHeader("Cross-Seed Local Weights", isExpanded: $crossSeedExpanded, secondaryTitle: true)
+                .help("Scan opt-in local AI folders by SHA-256 and stage complete permissive models using isolated APFS copy-on-write clones (0 extra disk blocks).")
+            if crossSeedExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Scan local AI caches (Hugging Face, Ollama, LM Studio, llama.cpp, ComfyUI, ModelScope, or an external drive) against your local OpenFace snapshot. Complete open-license models stage into isolated local copies with zero extra disk blocks on APFS. Seeding stays OFF until you start it.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if activeSnapshotInfo == nil {
+                        TMFlowLayout(spacing: 6) {
+                            Text("Sync Local Snapshot first so Cloak can match your local weights offline.")
+                                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            if posture.canQueryControlPlane {
+                                Button(snapshotSyncing ? "Syncing…" : "Sync Snapshot") {
+                                    syncOpenFaceSnapshot(forceRefresh: true, offlineOnly: false)
+                                }.controlSize(.mini).fixedSize().disabled(snapshotSyncing)
+                            }
+                        }
+                    }
                 if crossSeedLoadingRoots {
                     ProgressView("Discovering local AI model folders…").controlSize(.small)
                 } else if crossSeedRoots.isEmpty {
@@ -2340,11 +2296,11 @@ struct ModelSharingSection: View {
                                     if m.alreadyInstalled {
                                         StatusPill("In Cloak Bundles", .ready).fixedSize()
                                     } else if m.fullMatch && m.seedingEligible {
-                                        Button(ingesting ? "Staging…" : "Stage CoW Copy") {
+                                        Button(ingesting ? "Staging…" : "Stage Local Copy") {
                                             ingestCrossSeedMatch(m)
                                         }
                                         .controlSize(.mini).fixedSize().disabled(ingesting || !isLiveFixtureMode)
-                                        .help("Clone verified files into Cloak's isolated bundle store via APFS copy-on-write and verify exact SHA-256 & hybrid infohash.")
+                                        .help("Clone verified files into Cloak's isolated bundle store via APFS copy-on-write (0 extra blocks) and verify exact SHA-256 & hybrid infohash.")
                                     } else if !m.fullMatch {
                                         Text("Partial match (complete repo required)").font(.caption2).foregroundStyle(.secondary)
                                     } else {
@@ -2358,10 +2314,10 @@ struct ModelSharingSection: View {
                         }
                     }
                 }
+                }
+                .padding(.top, 2)
             }
-            .padding(.top, 4)
         }
-        .font(.caption.weight(.medium))
     }
 
     @ViewBuilder
@@ -2382,7 +2338,7 @@ struct ModelSharingSection: View {
                 piratefaceHitCount: found.piratefaceHits.count,
                 statusRaw: found.piratefaceStatus,
                 error: found.piratefaceError,
-                canQueryControlPlane: canQueryControlPlane
+                canQueryControlPlane: posture.canQueryControlPlane
             )
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(found.openfaceHits) { hit in
@@ -2495,11 +2451,17 @@ struct ModelSharingSection: View {
                     Button {
                         confirmExternalURL = url
                     } label: {
-                        Text(verbatim: raw)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tint)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 4) {
+                            Text(verbatim: raw)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tint)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                        }
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open \(raw) in default browser")
@@ -2527,20 +2489,19 @@ struct ModelSharingSection: View {
             Section { inspectAndLinksBlock } header: { Text("Offline Inspect & Ecosystem") }
         } else {
             Section {
-                DisclosureGroup(isExpanded: $expanded) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        postureAndSpotlightBlock
-                        openFaceBrowserBlock
-                        activeAndCommittedBlock
-                        crossSeedBlock
-                        inspectAndLinksBlock
-                    }.padding(.vertical, 4)
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("Model Sharing (OpenFace + ModelTorrent)")
-                        Spacer()
+                VStack(alignment: .leading, spacing: 8) {
+                    DisclosureHeader(title: "Model Sharing (OpenFace + ModelTorrent)", isExpanded: $expanded) {
                         Text(p2pModeAllowed ? "HTTPS default · P2P opt-in" : "HTTPS / Offline Inspect")
                             .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if expanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            postureAndSpotlightBlock
+                            openFaceBrowserBlock
+                            activeAndCommittedBlock
+                            crossSeedBlock
+                            inspectAndLinksBlock
+                        }.padding(.vertical, 4)
                     }
                 }
             } header: { Text("Model Sharing — OpenFace & ModelTorrent") }
@@ -2564,7 +2525,9 @@ struct ModelSharingSection: View {
     var body: some View {
         observingBreakUI(
             coreContent
+                .textSelection(.enabled)
                 .onAppear {
+                    freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
                     loadStatus()
                     syncOpenFaceSnapshot(forceRefresh: false, offlineOnly: true)
                 }
@@ -2596,6 +2559,7 @@ struct ModelSharingSection: View {
                     if !allowed {
                         pendingP2PItem = nil
                         pendingP2PIncludePatterns = []
+                        pendingP2PBytes = 0
                         pirateFaceState.pendingP2P = nil
                         pendingSeed = nil
                     }
@@ -2610,17 +2574,19 @@ struct ModelSharingSection: View {
                     }
                 }
         )
-        .alert("Join Public BitTorrent Swarm?", isPresented: Binding(get: { pendingP2PItem != nil }, set: { if !$0 { pendingP2PItem = nil; pendingP2PIncludePatterns = [] } })) {
+        .alert("Join Public BitTorrent Swarm?", isPresented: Binding(get: { pendingP2PItem != nil }, set: { if !$0 { pendingP2PItem = nil; pendingP2PIncludePatterns = []; pendingP2PBytes = 0 } })) {
             Button("Cancel", role: .cancel) {
                 pendingP2PItem = nil
                 pendingP2PIncludePatterns = []
+                pendingP2PBytes = 0
             }
             Button("Download via Confined P2P") {
                 if let item = pendingP2PItem {
-                    startDownload(item, includePatterns: pendingP2PIncludePatterns, useP2P: true)
+                    startDownload(item, includePatterns: pendingP2PIncludePatterns, expectedBytes: pendingP2PBytes, useP2P: true)
                 }
                 pendingP2PItem = nil
                 pendingP2PIncludePatterns = []
+                pendingP2PBytes = 0
             }
         } message: {
             let quantNote = pendingP2PIncludePatterns.isEmpty ? "" : " (selected quant: \(pendingP2PIncludePatterns.joined(separator: ", ")))"
@@ -2668,6 +2634,7 @@ struct ModelSharingSection: View {
     }
 
     private func loadStatus() {
+        freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
         statusSeq += 1
         let seq = statusSeq
         struct Req: Encodable, Sendable { let dataDir: String }
@@ -2681,6 +2648,7 @@ struct ModelSharingSection: View {
         browseResult = nil
         pendingP2PItem = nil
         pendingP2PIncludePatterns = []
+        pendingP2PBytes = 0
         verifyingChat = nil
         failedChat = nil
         actionError = nil
@@ -2711,7 +2679,7 @@ struct ModelSharingSection: View {
             safeOnly: newSafeOnly ?? safeOnly,
             officialOnly: officialOnly
         )
-        if canBrowseCatalog {
+        if posture.canBrowseCatalog {
             browseOpenFace(append: false, overrideQueryKey: targetKey)
         }
     }
@@ -2753,8 +2721,8 @@ struct ModelSharingSection: View {
             offset: requestWindow.offset,
             securityProfile: settings.securityProfile.rawValue,
             offlineSessionEnforced: settings.offlineSessionEnforced,
-            torSocksProxy: effectiveTorProxy,
-            viaTor: effectiveControlPlaneTor,
+            torSocksProxy: queryKey.offlineSnapshotOnly ? nil : effectiveTorProxy,
+            viaTor: queryKey.offlineSnapshotOnly ? false : posture.effectiveControlPlaneTor,
             offlineSnapshotOnly: queryKey.offlineSnapshotOnly
         )
         invokeShareFFI("models.openface_browse", params: req) { (res: Result<OpenFaceBrowseDTO, Error>) in
@@ -2778,8 +2746,9 @@ struct ModelSharingSection: View {
                     hasMore: browseState.hasMoreBackendPages
                 )
             case .failure(let err):
-                guard browseState.fail(seq: seq, message: err.localizedDescription) else { return }
-                actionError = err.localizedDescription
+                let friendly = SwarmClientLogic.friendlyError(err.localizedDescription)
+                guard browseState.fail(seq: seq, message: friendly) else { return }
+                actionError = friendly
             }
         }
     }
@@ -2806,7 +2775,7 @@ struct ModelSharingSection: View {
             dataDir: Launch.layout.support.path,
             mirrorUrl: mirrorURL,
             torSocksProxy: offlineOnly ? nil : effectiveTorProxy,
-            viaTor: offlineOnly ? false : effectiveControlPlaneTor,
+            viaTor: offlineOnly ? false : posture.effectiveControlPlaneTor,
             forceRefresh: forceRefresh,
             offlineOnly: offlineOnly,
             securityProfile: settings.securityProfile.rawValue,
@@ -2825,7 +2794,7 @@ struct ModelSharingSection: View {
                 }
             case .failure(let err):
                 if !offlineOnly {
-                    actionError = err.localizedDescription
+                    actionError = SwarmClientLogic.friendlyError(err.localizedDescription)
                 }
             }
         }
@@ -2846,7 +2815,7 @@ struct ModelSharingSection: View {
         let req = Req(
             dataDir: Launch.layout.support.path,
             torSocksProxy: effectiveTorProxy,
-            viaTor: effectiveControlPlaneTor,
+            viaTor: posture.effectiveControlPlaneTor,
             securityProfile: settings.securityProfile.rawValue,
             offlineSessionEnforced: settings.offlineSessionEnforced
         )
@@ -2857,13 +2826,13 @@ struct ModelSharingSection: View {
             case .success(let val):
                 pirateFaceHome = val
             case .failure(let err):
-                pirateFaceError = err.localizedDescription
+                pirateFaceError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
 
-    private func inspectPirateFaceRepo(repoId: String, quant: String?, licenseHint: String?) {
-        let seq = pirateFaceState.beginLookup(licenseHint: licenseHint)
+    private func inspectPirateFaceRepo(repoId: String, quant: String?, licenseHint: String?, estimatedBytes: UInt64 = 0) {
+        let seq = pirateFaceState.beginLookup(licenseHint: licenseHint, estimatedBytes: estimatedBytes)
         pirateFaceError = nil
         struct Req: Encodable, Sendable {
             let dataDir: String
@@ -2879,7 +2848,7 @@ struct ModelSharingSection: View {
             repoId: repoId,
             quant: quant,
             torSocksProxy: effectiveTorProxy,
-            viaTor: effectiveControlPlaneTor,
+            viaTor: posture.effectiveControlPlaneTor,
             securityProfile: settings.securityProfile.rawValue,
             offlineSessionEnforced: settings.offlineSessionEnforced
         )
@@ -2889,13 +2858,19 @@ struct ModelSharingSection: View {
                 let defaultQuant = val.activeQuant ?? val.quants.first?.quantId ?? ""
                 pirateFaceState.complete(seq: seq, value: val, defaultQuantID: defaultQuant)
             case .failure(let err):
-                pirateFaceState.fail(seq: seq, message: err.localizedDescription)
+                pirateFaceState.fail(seq: seq, message: SwarmClientLogic.friendlyError(err.localizedDescription))
             }
         }
     }
 
     private func startPirateFaceDownload(pin: SwarmPirateFaceDownloadPin, useP2P: Bool) {
         guard !startingPirateFaceRepos.contains(pin.repoId) else { return }
+        freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
+        if let diskErr = SwarmClientLogic.diskSpaceInsufficientMessage(diskCheck(forPayloadBytes: pin.estimatedBytes), formatBytes: fmtBytes) {
+            actionMessage = nil
+            actionError = "\(pin.repoId) · \(diskErr)"
+            return
+        }
         actionError = nil
         actionMessage = nil
         startingPirateFaceRepos.insert(pin.repoId)
@@ -2928,7 +2903,7 @@ struct ModelSharingSection: View {
             useP2p: useP2P,
             allowDht: true,
             torSocksProxy: effectiveTorProxy,
-            viaTor: effectiveControlPlaneTor,
+            viaTor: posture.effectiveControlPlaneTor,
             securityProfile: settings.securityProfile.rawValue,
             offlineSessionEnforced: settings.offlineSessionEnforced,
             explicitP2pConsent: useP2P
@@ -2945,15 +2920,21 @@ struct ModelSharingSection: View {
                     pirateFaceState.close()
                     actionError = "\(pin.repoId) · Listing changed since you inspected it. Inspect quants again before downloading."
                 } else {
-                    actionError = code == "pirateface_stopped" ? nil : "\(pin.repoId) · \(error.localizedDescription)"
+                    actionError = code == "pirateface_stopped" ? nil : "\(pin.repoId) · \(SwarmClientLogic.friendlyError(error.localizedDescription))"
                 }
             }
             loadStatus()
         }
     }
 
-    private func startDownload(_ choice: OpenFaceSelection, includePatterns: [String] = [], useP2P: Bool) {
+    private func startDownload(_ choice: OpenFaceSelection, includePatterns: [String] = [], expectedBytes: UInt64 = 0, useP2P: Bool) {
         guard checking[choice.id] == nil else { return }
+        freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support)
+        if let diskErr = SwarmClientLogic.diskSpaceInsufficientMessage(diskCheck(forPayloadBytes: expectedBytes), formatBytes: fmtBytes) {
+            actionMessage = nil
+            actionError = "\(choice.repoId) · \(diskErr)"
+            return
+        }
         actionError = nil
         actionMessage = nil
         checking[choice.id] = choice
@@ -2965,7 +2946,7 @@ struct ModelSharingSection: View {
             useP2p: useP2P,
             allowDht: true,
             torSocksProxy: effectiveTorProxy,
-            viaTor: effectiveControlPlaneTor || choice.mirrorUrl.lowercased().contains(".onion"),
+            viaTor: posture.effectiveControlPlaneTor || choice.mirrorUrl.lowercased().contains(".onion"),
             offlineSessionEnforced: settings.offlineSessionEnforced,
             explicitP2pConsent: useP2P
         )
@@ -2979,7 +2960,7 @@ struct ModelSharingSection: View {
                 checking[choice.id] = nil
                 let code = (error as? CloakFFIError)?.code
                 if code == "openface_catalog_changed", browseResult?.items.contains(where: { $0.id == choice.id }) == true { invalidateBrowse() }
-                actionError = code == "openface_stopped" ? nil : "\(choice.repoId) · \(error.localizedDescription)"
+                actionError = code == "openface_stopped" ? nil : "\(choice.repoId) · \(SwarmClientLogic.friendlyError(error.localizedDescription))"
             }
             loadStatus()
         }
@@ -3000,7 +2981,7 @@ struct ModelSharingSection: View {
                 loadStatus()
             case .failure(let err):
                 startingSeedIDs.remove(installID)
-                actionError = err.localizedDescription
+                actionError = SwarmClientLogic.friendlyError(err.localizedDescription)
                 loadStatus()
             }
         }
@@ -3025,7 +3006,7 @@ struct ModelSharingSection: View {
                     : pluralInt(exported.filesWritten, "file", "files")
                 actionMessage = "Exported \(exported.repoId) to HF cache (\(modeSummary)): \(exported.snapshotPath)"
             case .failure(let err):
-                actionError = "HF cache export failed: \(err.localizedDescription)"
+                actionError = "HF cache export failed: \(SwarmClientLogic.friendlyError(err.localizedDescription))"
             }
         }
     }
@@ -3043,7 +3024,7 @@ struct ModelSharingSection: View {
                     crossSeedSelectedPaths = Set(roots.map(\.path))
                 }
             case .failure(let err):
-                crossSeedError = err.localizedDescription
+                crossSeedError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
@@ -3067,7 +3048,7 @@ struct ModelSharingSection: View {
             case .success(let result):
                 crossSeedScanResult = result
             case .failure(let err):
-                crossSeedError = err.localizedDescription
+                crossSeedError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
@@ -3093,7 +3074,7 @@ struct ModelSharingSection: View {
                 loadStatus()
                 scanCrossSeedDirs()
             case .failure(let err):
-                crossSeedError = err.localizedDescription
+                crossSeedError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
@@ -3115,7 +3096,7 @@ struct ModelSharingSection: View {
             case .success(let r):
                 actionMessage = r.stopped > 0 ? "Stopped \(pluralInt(r.stopped, "transfer", "transfers"))." : nil
                 if r.stopped == 0 { actionError = "No transfer stopped. A final file check may still be finishing." }
-            case .failure(let err): actionMessage = nil; actionError = err.localizedDescription
+            case .failure(let err): actionMessage = nil; actionError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
             loadStatus()
         }
@@ -3145,7 +3126,7 @@ struct ModelSharingSection: View {
             sha256: sha256,
             includePirateface: includePirateface,
             torSocksProxy: includePirateface ? effectiveTorProxy : nil,
-            viaTor: includePirateface ? effectiveControlPlaneTor : false,
+            viaTor: includePirateface ? posture.effectiveControlPlaneTor : false,
             securityProfile: settings.securityProfile.rawValue,
             offlineSessionEnforced: settings.offlineSessionEnforced
         )
@@ -3156,7 +3137,7 @@ struct ModelSharingSection: View {
             case .success(let val):
                 sha256FindResult = val
             case .failure(let err):
-                inspectError = err.localizedDescription
+                inspectError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
@@ -3184,7 +3165,7 @@ struct ModelSharingSection: View {
             case .success(let val):
                 inspectResult = val
             case .failure(let err):
-                inspectError = err.localizedDescription
+                inspectError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
     }
