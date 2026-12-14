@@ -314,6 +314,8 @@ final class TacitPreviewSession {
     @ObservationIgnored private var qosWatchTask: Task<Void, Never>?
     @ObservationIgnored private var registryTask: Task<Void, Never>?
     @ObservationIgnored private var activeWorker: TacitSandboxedWorkerProcess?
+    @ObservationIgnored private var activeWorkerUsesClearnet = false
+    @ObservationIgnored private var activeWorkerKind: TacitManagedWorkerKind?
     @ObservationIgnored private var sleepActivityToken: (any NSObjectProtocol)?
 
     @ObservationIgnored private var liveRunID: UInt64 = 0
@@ -343,6 +345,17 @@ final class TacitPreviewSession {
                     self.cancelProverProbe()
                     self.torLauncher.stop()
                     if self.proverState.isProbing { self.proverState = .unchecked }
+                    if !self.isClearnetAllowed {
+                        self.proverPoolMiningOptIn = false
+                        if self.activeWorkerUsesClearnet {
+                            let kind = self.activeWorkerKind ?? .prover
+                            self.stopManagedWorker(resetState: false)
+                            self.managedWorkerState = .pausedByQoS(
+                                kind: kind,
+                                reason: "Stopped because Anon only (Tor-only) forbids direct clearnet egress."
+                            )
+                        }
+                    }
                 }
             },
             stopForQuit: { [weak self] in
@@ -354,6 +367,13 @@ final class TacitPreviewSession {
     var isNetworkBlocked: Bool {
         AppSettings.standard.effectiveSecurityProfile == .localOnly
             || AppSettings.standard.offlineSessionEnforced
+    }
+
+    /// Direct non-Tor network egress (pool HTTPS 443 and raw HTTP ceremony 18518)
+    /// is permitted ONLY in All modes (Private Cloud) when offline mode is not enforced.
+    var isClearnetAllowed: Bool {
+        AppSettings.standard.effectiveSecurityProfile == .privateCloud
+            && !AppSettings.standard.offlineSessionEnforced
     }
 
     var torIsRunning: Bool { torLauncher.isRunning }
@@ -979,6 +999,13 @@ final class TacitPreviewSession {
             managedWorkerState = .pausedByQoS(kind: .prover, reason: pause)
             return
         }
+        if proverPoolMiningOptIn && !isClearnetAllowed {
+            managedWorkerState = .failed(
+                "Remote proof-pool mining opens direct HTTPS (443) and requires All modes. "
+                    + "Uncheck remote pool mining to run loopback-only in Anon only mode."
+            )
+            return
+        }
         let payout = proverPayoutAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if proverPoolMiningOptIn && !EthereumAddressValidator.isValidAddress(payout) {
             managedWorkerState = .failed(
@@ -1004,6 +1031,7 @@ final class TacitPreviewSession {
                 allowPoolHTTPS: proverPoolMiningOptIn
             ),
             environment: env,
+            usesClearnet: proverPoolMiningOptIn,
             sandboxSummary: proverPoolMiningOptIn
                 ? "sandbox-exec: localhost:47815 + HTTPS pool (443)"
                 : "sandbox-exec: loopback localhost:47815 only",
@@ -1018,9 +1046,10 @@ final class TacitPreviewSession {
             )
             return
         }
-        guard !isNetworkBlocked else {
+        guard isClearnetAllowed else {
             managedWorkerState = .failed(
-                "Ceremony contribution is paused while Local only / Offline mode is active."
+                "Phase-1 ceremony streams over direct HTTP (136.36.139.116:18518) and requires "
+                    + "All modes. Disabled in Anon only (Tor-only) and Local only / Offline modes."
             )
             return
         }
@@ -1043,6 +1072,7 @@ final class TacitPreviewSession {
                 "HOME": workDir.path,
                 "TMPDIR": workDir.appending(path: "tmp").path,
             ],
+            usesClearnet: true,
             sandboxSummary: "sandbox-exec: outbound TCP 18518 only",
             sleepReason: "Regents Cloak BLS12-381 Phase-1 ceremony contribution"
         )
@@ -1056,6 +1086,8 @@ final class TacitPreviewSession {
         qosWatchTask = nil
         activeWorker?.stop()
         activeWorker = nil
+        activeWorkerUsesClearnet = false
+        activeWorkerKind = nil
         releaseSleepGuard()
         if resetState { managedWorkerState = .stopped }
     }
@@ -1066,12 +1098,15 @@ final class TacitPreviewSession {
         workDirectory: URL,
         sandboxPolicy: String,
         environment: [String: String],
+        usesClearnet: Bool,
         sandboxSummary: String,
         sleepReason: String
     ) {
         stopManagedWorker(resetState: false)
         workerRunID &+= 1
         let runID = workerRunID
+        activeWorkerUsesClearnet = usesClearnet
+        activeWorkerKind = binary.kind
         managedWorkerState = .starting(binary.kind)
         workerLogRing.clear()
         workerLogRing.append("Re-verifying SHA-256 before sandboxed exec…")
@@ -1096,8 +1131,21 @@ final class TacitPreviewSession {
             }.value
 
             guard self.workerRunID == runID, !Task.isCancelled else { return }
+            if self.isNetworkBlocked || (usesClearnet && !self.isClearnetAllowed) {
+                self.activeWorkerUsesClearnet = false
+                self.activeWorkerKind = nil
+                self.managedWorkerState = .pausedByQoS(
+                    kind: binary.kind,
+                    reason: usesClearnet
+                        ? "Blocked because Anon only (Tor-only) / Offline forbids clearnet egress."
+                        : "Stopped because Local only / Offline mode became active."
+                )
+                return
+            }
             switch recheck {
             case .failure(let err):
+                self.activeWorkerUsesClearnet = false
+                self.activeWorkerKind = nil
                 self.managedWorkerState = .failed(
                     "Pre-exec integrity check failed: \(err.localizedDescription)"
                 )
@@ -1124,6 +1172,8 @@ final class TacitPreviewSession {
                             Task { @MainActor [weak self] in
                                 guard let self, self.workerRunID == runID else { return }
                                 self.activeWorker = nil
+                                self.activeWorkerUsesClearnet = false
+                                self.activeWorkerKind = nil
                                 self.qosWatchTask?.cancel()
                                 self.qosWatchTask = nil
                                 self.releaseSleepGuard()
@@ -1141,8 +1191,14 @@ final class TacitPreviewSession {
                         pid: proc.pid,
                         sandboxSummary: sandboxSummary
                     )
-                    self.startWorkerQoSWatch(kind: verified.kind, runID: runID)
+                    self.startWorkerQoSWatch(
+                        kind: verified.kind,
+                        usesClearnet: usesClearnet,
+                        runID: runID
+                    )
                 } catch {
+                    self.activeWorkerUsesClearnet = false
+                    self.activeWorkerKind = nil
                     self.releaseSleepGuard()
                     self.managedWorkerState = .failed(
                         "Failed to start sandboxed \(verified.kind.displayTitle): \(error.localizedDescription)"
@@ -1152,7 +1208,11 @@ final class TacitPreviewSession {
         }
     }
 
-    private func startWorkerQoSWatch(kind: TacitManagedWorkerKind, runID: UInt64) {
+    private func startWorkerQoSWatch(
+        kind: TacitManagedWorkerKind,
+        usesClearnet: Bool,
+        runID: UInt64
+    ) {
         qosWatchTask?.cancel()
         qosWatchTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1163,6 +1223,14 @@ final class TacitPreviewSession {
                     self.managedWorkerState = .pausedByQoS(
                         kind: kind,
                         reason: "Stopped because Local only / Offline mode became active."
+                    )
+                    return
+                }
+                if usesClearnet && !self.isClearnetAllowed {
+                    self.stopManagedWorker(resetState: false)
+                    self.managedWorkerState = .pausedByQoS(
+                        kind: kind,
+                        reason: "Stopped because Anon only (Tor-only) forbids direct clearnet egress."
                     )
                     return
                 }

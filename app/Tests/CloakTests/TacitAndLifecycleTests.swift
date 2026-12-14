@@ -310,9 +310,11 @@ struct TacitAndLifecycleTests {
         #expect(localPolicy.contains("(deny network*)"))
         #expect(localPolicy.contains("localhost:47815"))
         #expect(!localPolicy.contains("*:443"))
+        #expect(!localPolicy.contains("mDNSResponder"))
 
         let poolPolicy = TacitSwarmSandboxPolicy.forProver(allowPoolHTTPS: true)
         #expect(poolPolicy.contains("*:443"))
+        #expect(poolPolicy.contains("/private/var/run/mDNSResponder"))
 
         let ceremonyPolicy = TacitSwarmSandboxPolicy.forCeremony()
         #expect(ceremonyPolicy.contains("(deny network*)"))

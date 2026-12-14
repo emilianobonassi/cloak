@@ -220,14 +220,6 @@ public enum TacitBinaryVerifier {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard isValidSha256Hex(expected) else { throw .invalidExpectedPin }
-        let (actualTarSha, _) = try streamSHA256(
-            at: tarballURL,
-            maxBytes: TacitBinaryPins.maxBinaryBytes,
-            requireSafeParent: false
-        )
-        guard actualTarSha == expected else {
-            throw .sha256Mismatch(expected: expected, actual: actualTarSha)
-        }
 
         let fm = FileManager.default
         let stageDir = destinationDir.appending(path: ".stage-\(UUID().uuidString)")
@@ -243,10 +235,48 @@ public enum TacitBinaryVerifier {
         }
         defer { try? fm.removeItem(at: stageDir) }
 
+        // Single-pass copy into owner-only stageDir while computing SHA-256 to prevent TOCTOU.
+        let stagedTarball = stageDir.appending(path: "source.tar.gz")
+        let outFd = open(
+            stagedTarball.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+            mode_t(0o600)
+        )
+        guard outFd >= 0 else {
+            throw .ioFailed(String(cString: strerror(errno)))
+        }
+        var writeErr: TacitBinaryError?
+        var hasher = SHA256()
+        do {
+            _ = try readRegularFileChunks(
+                at: tarballURL,
+                maxBytes: TacitBinaryPins.maxBinaryBytes,
+                requireSafeParent: false
+            ) { chunk in
+                guard writeErr == nil else { return }
+                hasher.update(data: chunk)
+                if let err = writeAll(fd: outFd, bytes: chunk) {
+                    writeErr = err
+                }
+            }
+        } catch {
+            close(outFd)
+            throw error
+        }
+        let closeOk = fsync(outFd) == 0 && close(outFd) == 0
+        if let writeErr { throw writeErr }
+        guard closeOk else {
+            throw .ioFailed("Failed to flush staged archive to disk.")
+        }
+        let actualTarSha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actualTarSha == expected else {
+            throw .sha256Mismatch(expected: expected, actual: actualTarSha)
+        }
+
         let tar = Process()
         tar.executableURL = URL(filePath: "/usr/bin/tar")
         tar.arguments = [
-            "-xzf", tarballURL.path,
+            "-xzf", stagedTarball.path,
             "-C", stageDir.path,
             "--no-same-owner",
             "--no-same-permissions",
@@ -292,6 +322,22 @@ public enum TacitBinaryVerifier {
             throw .ioFailed("Failed to install verified binary into owner-only directory.")
         }
     }
+
+    internal static func writeAll(fd: Int32, bytes: ArraySlice<UInt8>) -> TacitBinaryError? {
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return .ioFailed(String(cString: strerror(errno)))
+                }
+                written += n
+            }
+            return nil
+        }
+    }
 }
 
 /// Strict macOS Seatbelt (`sandbox-exec -p`) profiles for Tacit Swarm workers.
@@ -308,7 +354,8 @@ public enum TacitSwarmSandboxPolicy {
             + "(allow network-inbound (local tcp \"localhost:\(port)\"))"
             + "(allow network-outbound (remote tcp \"localhost:\(port)\"))"
         if allowPoolHTTPS {
-            policy += "(allow network-outbound (remote tcp \"*:443\"))"
+            policy += "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))"
+                + "(allow network-outbound (remote tcp \"*:443\"))"
         }
         return policy
     }
@@ -500,11 +547,23 @@ public enum TacitSafeFileIO {
         if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
             throw .symlinkRejected
         }
-        do {
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        } catch {
-            throw .ioFailed("Could not save export file.")
+        let parent = url.deletingLastPathComponent()
+        let tmpURL = parent.appending(path: ".cloak-export-\(UUID().uuidString).tmp")
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw .ioFailed(String(cString: strerror(errno)))
+        }
+        let bytes = Array(data)
+        let writeErr = TacitBinaryVerifier.writeAll(fd: fd, bytes: bytes[...])
+        let synced = writeErr == nil && fsync(fd) == 0
+        let closed = close(fd) == 0
+        if let writeErr {
+            _ = unlink(tmpURL.path)
+            throw writeErr
+        }
+        guard synced, closed, Darwin.rename(tmpURL.path, url.path) == 0 else {
+            _ = unlink(tmpURL.path)
+            throw .ioFailed("Could not save owner-only export file.")
         }
     }
 }

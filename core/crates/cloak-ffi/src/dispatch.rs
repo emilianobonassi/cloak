@@ -1984,7 +1984,7 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
                 request_id: Option<String>
             );
             let (profile, offline) =
-                effective_regents_policy(p.security_profile, p.offline_session_enforced);
+                effective_science_policy(p.security_profile, p.offline_session_enforced);
             let snap = ffi_runtime()
                 .block_on(starfish_live::fetch_starfish_live_status(
                     profile,
@@ -2005,7 +2005,7 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
                 request_id: Option<String>
             );
             let (profile, offline) =
-                effective_regents_policy(p.security_profile, p.offline_session_enforced);
+                effective_science_policy(p.security_profile, p.offline_session_enforced);
             let report = ffi_runtime()
                 .block_on(starfish_live::fetch_pq_coverage(
                     profile,

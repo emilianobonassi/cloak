@@ -596,14 +596,24 @@ struct TacitWorkspaceView: View {
                     sha: TacitBinaryPins.proverDarwinArm64TarballSha256
                 )
                 Toggle(
-                    "Enable remote proof-pool mining (opens outbound HTTPS 443 in sandbox)",
+                    "Enable remote proof-pool mining (opens direct HTTPS 443; requires All modes)",
                     isOn: $session.proverPoolMiningOptIn
                 )
                 .toggleStyle(.checkbox)
                 .font(.caption)
-                .disabled(session.managedWorkerState.isBusy)
+                .disabled(session.managedWorkerState.isBusy || !session.isClearnetAllowed)
 
-                if session.proverPoolMiningOptIn {
+                if !session.isClearnetAllowed {
+                    Text(
+                        "Direct pool mining is disabled in Anon only (Tor-only) and Local only "
+                            + "modes; local loopback proving on 127.0.0.1:47815 remains available."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if session.proverPoolMiningOptIn && session.isClearnetAllowed {
                     TextField("Payout address (0x… EIP-55)", text: $session.proverPayoutAddress)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
@@ -731,6 +741,16 @@ struct TacitWorkspaceView: View {
                 .toggleStyle(.checkbox)
                 .font(.caption)
 
+                if !session.isClearnetAllowed {
+                    Text(
+                        "Phase-1 ceremony requires direct HTTP (136.36.139.116:18518) and is "
+                            + "disabled in Anon only (Tor-only) and Local only / Offline modes."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 8) {
                     Button("Verify Ceremony Binary…") {
                         session.chooseAndVerifyCeremonyBinary()
@@ -749,7 +769,7 @@ struct TacitWorkspaceView: View {
                         !pre.readyToRun
                             || session.verifiedCeremonyBinary == nil
                             || session.managedWorkerState.isBusy
-                            || session.isNetworkBlocked
+                            || !session.isClearnetAllowed
                     )
                     .fixedSize()
                 }
@@ -775,6 +795,7 @@ struct TacitWorkspaceView: View {
                     session.verifiedProverBinary == nil
                         || session.managedWorkerState.isBusy
                         || session.isNetworkBlocked
+                        || (session.proverPoolMiningOptIn && !session.isClearnetAllowed)
                 )
                 .fixedSize()
 
