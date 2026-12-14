@@ -319,6 +319,7 @@ public struct YukonObservedAttribution: Equatable, Sendable {
 public enum YukonExportKind: String, Sendable {
     case submissionNote = "Submission note"
     case discussionDraft = "GitHub Discussion draft"
+    case trackBrief = "Track research brief"
 }
 
 public func yukonDate(_ value: String) -> Date? {

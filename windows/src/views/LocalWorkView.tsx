@@ -5,6 +5,7 @@ import { errText, formatBytes, formatCountdown, formatDateTime, shortMiddle } fr
 import { useAsyncAction, useCopyText, useKeyedAsync, usePolling, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
+import { YukonView } from "./YukonView";
 import { moveTabFocus, type LocalWorkTab } from "../lib/navigation";
 import {
   formatCompactCount, formatCount, formatMicroUsd, formatSignedUsd, parseUsdToMicro,
@@ -734,7 +735,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
         <div className="min-w-0"><h1 className="flex items-center gap-2 text-[19px] font-semibold tracking-tight"><Briefcase aria-hidden="true" className="h-5 w-5 shrink-0" />Local Work</h1><p dir="auto" className="text-[12.5px] text-sec">Unified local earning, supervised tasks, and local agent harness workflows.</p></div>
         <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
-          {tabBtn("arkhai", "Arkhai SCM")}
+          {tabBtn("arkhai", "Arkhai SCM")}{tabBtn("yukon", "Yukon")}
         </div>
       </Row>
 
@@ -786,6 +787,10 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
 
       {tab === "arkhai" && (
         <ArkhaiView state={state} chatAvailable={chatAvailable} openChat={onOpenInChat} onAnnounce={onAnnounce} />
+      )}
+
+      {tab === "yukon" && (
+        <YukonView state={state} phase3Status={phase3Status} chatAvailable={chatAvailable} onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onOpenInChat={(draft) => onOpenInChat(draft)} onAnnounce={onAnnounce} />
       )}
 
       {tab === "darkbloom" && (

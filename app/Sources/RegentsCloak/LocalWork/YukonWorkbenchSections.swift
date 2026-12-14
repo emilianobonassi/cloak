@@ -11,6 +11,10 @@ struct YukonScopePreflightCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            StatusPill(
+                current.isManifestVerified ? "Pinned manifest verified" : "Unpinned local pre-flight · revision unverified",
+                current.isManifestVerified ? .ready : .attention
+            ).fixedSize()
             if let limit = maxBytes, limit > 0 {
                 let ratio = min(Double(current.totalBytes) / Double(limit), 1.0)
                 let over = UInt64(current.totalBytes) > limit
@@ -61,11 +65,27 @@ struct YukonExperimentLedgerSection: View {
     let privateTerms: [String]
     let chatAvailable: Bool
     let openDraft: (String) -> Void
+    private enum LedgerFilter: String, CaseIterable {
+        case all = "All", active = "Active", deadEnd = "Dead ends", wins = "Wins"
+    }
+
     @State private var lens: YukonLens = .profiler
+    @State private var filter: LedgerFilter = .all
     @State private var hypothesis = ""
     @State private var targetFile = ""
     @State private var baselineText = ""
     @State private var trialInputs: [UUID: String] = [:]
+
+    private var filteredList: [YukonExperiment] {
+        store.trackState.experiments.filter { exp in
+            switch filter {
+            case .all: true
+            case .active: exp.status == .planned || exp.status == .running
+            case .deadEnd: exp.status == .deadEnd
+            case .wins: exp.status == .win || exp.status == .promoted
+            }
+        }
+    }
 
     var body: some View {
         let unit = track.labinius ? " ms" : ""
@@ -76,6 +96,19 @@ struct YukonExperimentLedgerSection: View {
                 higherWins: track.higherIsBetter == true,
                 unitSuffix: unit
             )
+            HStack(spacing: 8) {
+                Picker("Show", selection: $filter) { ForEach(LedgerFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer(minLength: 4)
+                Button("Copy Track Brief") {
+                    Task { @MainActor in
+                        await copyOrDraftYukonExport(
+                            store: store, kind: .trackBrief, track: track,
+                            attribution: attribution, privateTerms: privateTerms
+                        )
+                    }
+                }.controlSize(.small)
+            }
             Picker("Lens", selection: $lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
             TextField("Hypothesis", text: $hypothesis, prompt: Text("One falsifiable mechanism or optimization"))
                 .textFieldStyle(.roundedBorder)
@@ -91,15 +124,18 @@ struct YukonExperimentLedgerSection: View {
                     baselineText = ""
                 }.disabled(hypothesis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).fixedSize()
             }
-            let list = store.trackState.experiments
+            let list = filteredList
             if list.isEmpty {
-                Text("Log hypotheses, local 5-trial timings, and dead ends here so parallel runs don’t repeat failed ideas.")
+                Text(store.trackState.experiments.isEmpty
+                    ? "Log hypotheses, local 5-trial timings, and dead ends here so parallel runs don’t repeat failed ideas."
+                    : "No experiments match this filter.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(list.prefix(20)) { exp in
                     YukonExperimentRow(
                         exp: exp, unitSuffix: unit,
                         trialText: Binding(get: { trialInputs[exp.id] ?? "" }, set: { trialInputs[exp.id] = $0 }),
+                        notesBinding: Binding(get: { exp.notes }, set: { store.updateExperimentNotes($0, for: exp.id) }),
                         chatAvailable: chatAvailable,
                         onRecordTrial: { raw in
                             if let val = Double(raw), val.isFinite, val > 0 {
@@ -128,6 +164,7 @@ private struct YukonExperimentRow: View {
     let exp: YukonExperiment
     let unitSuffix: String
     @Binding var trialText: String
+    @Binding var notesBinding: String
     let chatAvailable: Bool
     let onRecordTrial: (String) -> Void
     let onStatus: (YukonExperiment.Status) -> Void
@@ -166,6 +203,8 @@ private struct YukonExperimentRow: View {
                 Text(verbatim: "Observed · \(model) · \(exp.observedRoute ?? "Incognito") · \(ArcUSDC(microUnits: exp.observedSpendMicroUSD).formattedUSD)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
+            TextField("Notes", text: $notesBinding, prompt: Text("Dead-end takeaway or profiler note (scrubbed on export)"))
+                .textFieldStyle(.roundedBorder).font(.caption)
             HStack(spacing: 8) {
                 TextField("Trial (ms)", text: $trialText).textFieldStyle(.roundedBorder).frame(width: 96)
                 Button("+ Trial") { onRecordTrial(trialText) }.controlSize(.small)

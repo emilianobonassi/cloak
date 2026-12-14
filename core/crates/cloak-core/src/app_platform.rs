@@ -704,6 +704,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "yukon",
+        display_name: "Yukon",
+        sphere: "localWork",
+        tab_id: "yukon",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_yukon_"],
+        read_tools: crate::yukon::YUKON_MCP_READ_TOOLS,
+        propose_tools: crate::yukon::YUKON_MCP_PROPOSE_TOOLS,
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -743,6 +757,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(arkhai_mcp_tool_definitions());
     out.extend(pearl_mcp_tool_definitions());
     out.extend(malibu_mcp_tool_definitions());
+    out.extend(crate::yukon::yukon_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }
@@ -1037,6 +1052,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 .map_err(|msg| (400, "local_ai_mcp_error", msg))
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
+        "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, name, args, ctx),
         other => Err((
             400,
             "async_domain_required",

@@ -234,6 +234,10 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let req: cloak_core::yukon::YukonPreflightRequest = serde_json::from_value(params).map_err(|e| FfiError::invalid(e.to_string()))?;
             val(cloak_core::yukon::preflight_scan(req).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
+        "yukon" if op == "yukon.inspect_checkout" => {
+            let req: cloak_core::yukon::YukonCheckoutInspectRequest = serde_json::from_value(params).map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cloak_core::yukon::inspect_checkout(req).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
+        }
         "yukon" if op == "yukon.cancel" => {
             let p = ffi_params!(params; request_id: String);
             cloak_core::yukon::cancel_request(&p.request_id);
