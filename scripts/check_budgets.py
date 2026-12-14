@@ -35,13 +35,17 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Production-only ceiling for the `beta` Wave 2 integration branch (origin/main
-# remains strictly at 242_000 prod LOC). Raised to 282_000 for Wave #13
-# (Cloak Local Benchmarks V1); Benchmarks Rust/Swift FFI consolidation
-# (-1,000..-1,550 prod LOC) is queued post-beta so this ceiling can ratchet
-# back down cleanly. Tests, formal specs, and Dev harnesses stay uncapped;
-# MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict and zero LOC gaming is enforced.
-MAX_PROD_LOC = 282_000
+# Production-only ceiling for the `beta` Section 3 integration train (owner-
+# authorized 2026-12-14 slight relaxation after landing Benchmarks FFI dedup
+# -891 LOC and Win/Linux dedup -113 LOC, and keeping all 8 initial Section 3
+# waves strictly <= 282_000 at 281_804). Covers the 9 remaining Watchdog-audited
+# Section 3 feature waves (Aztec 1C, Local AI 1B, Windows AppContainer Sandbox,
+# Consolidation Roadmap, Personal Agent Home 3, POIDH M2, Yukon Cross-Platform +
+# MCP, OpenFace v0.4.0 + Swarm B2, Tacit & STARFISH 2B; projected ~297_626,
+# still -8.1% vs 324_016 baseline). Tests, formal specs, and Dev harnesses stay
+# uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict and zero LOC gaming is
+# enforced.
+MAX_PROD_LOC = 299_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
