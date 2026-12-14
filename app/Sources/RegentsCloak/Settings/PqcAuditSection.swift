@@ -52,12 +52,23 @@ struct PqcAuditSection: View {
         .cloakExternalBrowserSheet($confirmExternalURL)
         .onDisappear {
             scanTask?.cancel()
-            probeTask?.cancel()
+            cancelProbe()
         }
-        .onChange(of: settings.effectiveSecurityProfile) { _, _ in
-            probeTask?.cancel()
-            probingEndpoint = false
-        }
+        .onChange(of: settings.effectiveSecurityProfile) { _, _ in cancelProbe() }
+        .onChange(of: settings.tokenTor) { _, _ in cancelProbe() }
+        .onChange(of: settings.offlineSessionEnforced) { _, _ in cancelProbe() }
+    }
+
+    private func cancelProbe() {
+        probeTask?.cancel()
+        probingEndpoint = false
+    }
+
+    private func secondaryCaption(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var overviewSection: some View {
@@ -78,10 +89,7 @@ struct PqcAuditSection: View {
                             Text("Post-Quantum Readiness").font(.headline)
                             StatusPill("Offline Local", .ready)
                         }
-                        Text("Checks SSH, TLS tools, and project folders on this Mac for quantum-safe encryption. Read-only and sends nothing.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        secondaryCaption("Checks SSH, TLS tools, and project folders on this Mac for quantum-safe encryption. Read-only and sends nothing.")
                     }
                 }
             } trailing: {
@@ -179,10 +187,7 @@ struct PqcAuditSection: View {
             if !report.notInUse.isEmpty {
                 DisclosureHeader("Not installed on this Mac (\(report.notInUse.count.formatted()))", isExpanded: $showNotInUse, secondaryTitle: true)
                 if showNotInUse {
-                    Text(report.notInUse.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    secondaryCaption(report.notInUse.joined(separator: " · "))
                 }
             }
             ForEach(report.notes, id: \.self) { note in
@@ -204,10 +209,7 @@ struct PqcAuditSection: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: item.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                secondaryCaption(item.summary)
             }
         } trailing: {
             HStack(spacing: 6) {
@@ -244,10 +246,7 @@ struct PqcAuditSection: View {
                             .controlSize(.small)
                             .disabled(!validHost || probingEndpoint)
                     }
-                    Text("Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. Private and loopback addresses are blocked.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    secondaryCaption("Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. Private and loopback addresses are blocked.")
                     if let probeError { InlineNoticeBanner(probeError, tone: .attention) }
                     if let res = probeResult {
                         HStack(spacing: 6) {
@@ -264,10 +263,7 @@ struct PqcAuditSection: View {
                             }
                             .controlSize(.mini)
                         }
-                        Text(verbatim: res.summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        secondaryCaption(res.summary)
                     }
                 }
             }
@@ -329,7 +325,6 @@ struct PqcAuditSection: View {
         let offline = settings.offlineSessionEnforced
         let proxy = gate.useTor ? Launch.supervisor.torSocket : nil
         probeTask = Task {
-            defer { probingEndpoint = false }
             do {
                 let res = try await CloakFFI.probePqcTlsEndpoint(
                     host: host,
@@ -339,9 +334,11 @@ struct PqcAuditSection: View {
                     torSocksProxy: proxy
                 )
                 guard !Task.isCancelled else { return }
+                probingEndpoint = false
                 probeResult = res
             } catch {
                 guard !Task.isCancelled else { return }
+                probingEndpoint = false
                 probeError = error.localizedDescription
             }
         }

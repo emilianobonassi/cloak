@@ -47,6 +47,18 @@
     "md",
     "html"
   ],
+  "macosOpensslPaths": [
+    "/opt/homebrew/opt/openssl@3/bin/openssl",
+    "/opt/homebrew/bin/openssl",
+    "/usr/local/opt/openssl@3/bin/openssl",
+    "/usr/local/bin/openssl"
+  ],
+  "wireguardDirs": [
+    "/private/etc/wireguard",
+    "/opt/homebrew/etc/wireguard",
+    "/usr/local/etc/wireguard",
+    "/etc/wireguard"
+  ],
   "toolVersionRules": [
     {
       "technology": "openssh",
@@ -131,6 +143,20 @@
       "upgradeSummary": "Upgrade Go to 1.24+ so crypto/tls offers X25519MLKEM768 by default."
     },
     {
+      "technology": "nodejs",
+      "bin": "node",
+      "args": ["-p", "'node ' + process.version + ' (OpenSSL ' + process.versions.openssl + ')'"],
+      "readySummary": "Node.js bundles OpenSSL 3.5+ with hybrid X25519MLKEM768.",
+      "upgradeSummary": "Upgrade Node.js to 24.5+ (or 22.20+) for bundled OpenSSL 3.5+."
+    },
+    {
+      "technology": "python",
+      "bin": "python3",
+      "args": ["-I", "-c", "import ssl, sys; print(sys.version.split()[0], ssl.OPENSSL_VERSION)"],
+      "readySummary": "Python links OpenSSL 3.5+ with hybrid X25519MLKEM768.",
+      "upgradeSummary": "Python links LibreSSL or OpenSSL < 3.5; use a build linked to OpenSSL 3.5+."
+    },
+    {
       "technology": "os-defaults",
       "bin": "sw_vers",
       "args": ["-productVersion"],
@@ -177,6 +203,34 @@
     }
   ],
   "repoPatternRules": [
+    {
+      "technology": "go",
+      "fileNames": ["go.mod"],
+      "regex": "^[[:space:]]*go[[:space:]]+1\\.(1[0-9]|2[0-3]|[0-9])(\\.[0-9]+)?([[:space:]]|$)",
+      "status": "upgradeRecommended",
+      "label": "go.mod targets Go < 1.24 (pins tlsmlkem=0)"
+    },
+    {
+      "technology": "go",
+      "fileNames": ["go.mod"],
+      "regex": "^[[:space:]]*go[[:space:]]+(1\\.(2[4-9]|[3-9][0-9])|[2-9]\\.[0-9]+)(\\.[0-9]+)?([[:space:]]|$)",
+      "status": "quantumReady",
+      "label": "go.mod targets Go 1.24+ (hybrid TLS default)"
+    },
+    {
+      "technology": "swift-apple",
+      "fileNames": ["Package.swift"],
+      "regex": "\\.macOS\\((?:\\.v|\"v?)(1[0-9]|2[0-5]|[0-9])\\b",
+      "status": "upgradeRecommended",
+      "label": "macOS deployment target below 26"
+    },
+    {
+      "technology": "swift-apple",
+      "fileNames": ["Package.swift"],
+      "regex": "\\.macOS\\((?:\\.v|\"v?)(2[6-9]|[3-9][0-9])\\b",
+      "status": "quantumReady",
+      "label": "macOS 26+ deployment target (hybrid URLSession default)"
+    },
     {
       "technology": "docker",
       "fileNames": ["Dockerfile", "Dockerfile.*", "*.dockerfile"],

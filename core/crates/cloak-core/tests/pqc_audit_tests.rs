@@ -188,6 +188,24 @@ fn openssl_and_tool_version_classifiers_enforce_exact_pqc_thresholds() {
             .status,
         PqcStatus::ManualCheck
     );
+    assert_eq!(
+        classify_tool_version("curl-git-https", "curl 8.7.1 OpenSSL/3.0.15")
+            .unwrap()
+            .status,
+        PqcStatus::UpgradeRecommended
+    );
+    assert_eq!(
+        classify_tool_version("curl-git-https", "curl 8.13.0 OpenSSL/3.5.0")
+            .unwrap()
+            .status,
+        PqcStatus::QuantumReady
+    );
+    assert_eq!(
+        classify_tool_version("curl-git-https", "curl 8.7.1 LibreSSL/3.3.6")
+            .unwrap()
+            .status,
+        PqcStatus::UpgradeRecommended
+    );
 }
 
 #[test]
@@ -346,6 +364,16 @@ fn scan_repo_refuses_symlinks_with_o_nofollow_and_parent_traversal() {
 
     // 4. Empty path is refused fail-closed.
     assert_eq!(scan_repo(Path::new("")).unwrap_err().code(), "unsafe_path");
+
+    // 5. Permission-denied regular file (EACCES) does not inflate symlinks_skipped.
+    use std::os::unix::fs::PermissionsExt;
+    let perm_dir = tempdir().expect("perm_dir");
+    let unreadable = perm_dir.path().join("locked.txt");
+    fs::write(&unreadable, "plain text").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let perm_report = scan_repo(perm_dir.path()).expect("scan handles unreadable regular files");
+    let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+    assert_eq!(perm_report.summary.symlinks_skipped, 0);
 }
 
 #[test]
