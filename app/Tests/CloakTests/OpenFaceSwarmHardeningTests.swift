@@ -68,11 +68,12 @@ struct OpenFaceSwarmHardeningTests {
                                         #expect(!text.contains("Anon Net"), "Found non-canonical 'Anon Net' in: \(text)")
                                         #expect(!text.contains("Local-only"), "Found non-canonical 'Local-only' in: \(text)")
                                     }
-                                    if offline {
+                                    if offline || profile == SecurityProfile.localOnly.rawValue {
                                         #expect(!decision.httpsAllowed)
                                         #expect(!decision.p2pModeAllowed)
                                         #expect(!decision.p2pAllowed)
                                         #expect(!decision.canQueryControlPlane)
+                                        #expect(!decision.canOfferClearnetOpenFaceSwitch)
                                         #expect(decision.canBrowseCatalog == localSnap)
                                     }
                                     if localSnap {
@@ -89,7 +90,7 @@ struct OpenFaceSwarmHardeningTests {
         }
     }
 
-    @Test("Local only allows clearnet HTTPS, blocks P2P, and offers 1-click recovery when Tor/.onion is selected")
+    @Test("Strict Local only blocks both clearnet HTTPS and Tor egress, keeps Local Snapshot usable, and offers snapshot recovery")
     func localOnlyPostureAndTorRecovery() {
         let clearnet = SwarmClientLogic.evaluatePosture(
             profileRaw: SecurityProfile.localOnly.rawValue,
@@ -101,14 +102,33 @@ struct OpenFaceSwarmHardeningTests {
             sandboxEnforced: true,
             workerBinaryAvailable: true
         )
-        #expect(clearnet.httpsAllowed)
-        #expect(clearnet.canQueryControlPlane)
-        #expect(clearnet.canBrowseCatalog)
+        #expect(!clearnet.httpsAllowed)
+        #expect(!clearnet.canQueryControlPlane)
+        #expect(!clearnet.canBrowseCatalog)
         #expect(!clearnet.p2pModeAllowed)
         #expect(!clearnet.p2pAllowed)
-        #expect(clearnet.httpsBlockedReason == nil)
+        #expect(!clearnet.canOfferClearnetOpenFaceSwitch)
+        #expect(clearnet.canOfferLocalSnapshotSwitch)
+        #expect(clearnet.httpsBlockedReason?.contains("Local only") == true)
+        #expect(clearnet.httpsBlockedReason?.contains("All modes") == true)
         #expect(clearnet.p2pBlockedReason == "P2P requires All modes.")
-        #expect(clearnet.catalogBlockedReason == nil)
+        #expect(clearnet.catalogBlockedReason?.contains("Local only") == true)
+        #expect(clearnet.spotlightTorBlockedReason == clearnet.catalogBlockedReason)
+
+        let offlineSnapshotInLocalOnly = SwarmClientLogic.evaluatePosture(
+            profileRaw: SecurityProfile.localOnly.rawValue,
+            offlineSessionEnforced: false,
+            useTorControlPlane: false,
+            mirrorIsOnion: false,
+            torSocketAvailable: false,
+            offlineSnapshotOnly: true,
+            sandboxEnforced: true,
+            workerBinaryAvailable: true
+        )
+        #expect(!offlineSnapshotInLocalOnly.httpsAllowed)
+        #expect(!offlineSnapshotInLocalOnly.canQueryControlPlane)
+        #expect(offlineSnapshotInLocalOnly.canBrowseCatalog)
+        #expect(offlineSnapshotInLocalOnly.catalogBlockedReason == nil)
 
         let onionAttempt = SwarmClientLogic.evaluatePosture(
             profileRaw: SecurityProfile.localOnly.rawValue,
@@ -122,13 +142,14 @@ struct OpenFaceSwarmHardeningTests {
         )
         #expect(onionAttempt.effectiveControlPlaneTor)
         #expect(!onionAttempt.torControlPlaneAllowed)
+        #expect(!onionAttempt.httpsAllowed)
         #expect(!onionAttempt.canQueryControlPlane)
         #expect(!onionAttempt.canBrowseCatalog)
         #expect(!onionAttempt.needsStartTor)
-        #expect(onionAttempt.canOfferClearnetOpenFaceSwitch)
+        #expect(!onionAttempt.canOfferClearnetOpenFaceSwitch)
         #expect(onionAttempt.canOfferLocalSnapshotSwitch)
         #expect(onionAttempt.catalogBlockedReason?.contains("Local only") == true)
-        #expect(onionAttempt.catalogBlockedReason?.contains("Anon only") == true)
+        #expect(onionAttempt.catalogBlockedReason?.contains("All modes") == true)
         #expect(onionAttempt.spotlightTorBlockedReason == onionAttempt.catalogBlockedReason)
     }
 

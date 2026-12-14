@@ -360,7 +360,7 @@ public enum SwarmClientLogic {
         let isAllModes = profileRaw == "privateCloud"
         let knownProfile = isLocalOnly || isAnonOnly || isAllModes
 
-        let httpsAllowed = !offlineSessionEnforced && (isLocalOnly || isAllModes)
+        let httpsAllowed = !offlineSessionEnforced && isAllModes
         let p2pModeAllowed = !offlineSessionEnforced && isAllModes
         let p2pAllowed = p2pModeAllowed && sandboxEnforced && workerBinaryAvailable
         let torControlPlaneAllowed = !offlineSessionEnforced && (isAnonOnly || isAllModes)
@@ -370,20 +370,20 @@ public enum SwarmClientLogic {
         )
         let canBrowseCatalog = offlineSnapshotOnly || canQueryControlPlane
         let needsStartTor = !offlineSessionEnforced && effectiveControlPlaneTor && torControlPlaneAllowed && !torSocketAvailable
-        let torDisabledInLocalOnly = !offlineSessionEnforced && effectiveControlPlaneTor && isLocalOnly
+        let localOnlyNetworkBlocked = !offlineSessionEnforced && isLocalOnly
 
-        let torLocalOnlyCopy = "Tor catalog routing is disabled in Local only mode. Switch to Anon only or All modes for Tor, or use openface.co or Local Snapshot."
+        let localOnlyCopy = "External catalog lookups are off in Local only mode (zero external egress). Switch to All modes (or Anon only for Tor), or use Local Snapshot."
         let catalogBlockedReason: String?
         if canBrowseCatalog {
             catalogBlockedReason = nil
         } else if offlineSessionEnforced {
             catalogBlockedReason = "Offline Session is active. Switch to Local Snapshot to search your cached Ed25519-verified catalog with zero network egress."
-        } else if torDisabledInLocalOnly {
-            catalogBlockedReason = torLocalOnlyCopy
+        } else if localOnlyNetworkBlocked {
+            catalogBlockedReason = localOnlyCopy
         } else if needsStartTor {
             catalogBlockedReason = "Start Tor to query .onion or Tor-routed catalog mirrors, or switch to Local Snapshot."
         } else {
-            catalogBlockedReason = "Browsing requires Local only or All modes with Offline Session off, or Local Snapshot."
+            catalogBlockedReason = "Browsing requires All modes (or Anon only with Tor) and Offline Session off, or Local Snapshot."
         }
 
         let httpsBlockedReason: String?
@@ -391,8 +391,10 @@ public enum SwarmClientLogic {
             httpsBlockedReason = nil
         } else if offlineSessionEnforced {
             httpsBlockedReason = "Downloads are paused while Offline Session is on."
+        } else if isLocalOnly {
+            httpsBlockedReason = "Direct HTTPS downloads are off in Local only mode (zero external egress). Switch to All modes to download, or use Local Snapshot."
         } else if isAnonOnly {
-            httpsBlockedReason = "Direct HTTPS downloads are off in Anon only mode. Switch to Local only or All modes to download."
+            httpsBlockedReason = "Direct HTTPS downloads are off in Anon only mode. Switch to All modes to download."
         } else {
             httpsBlockedReason = "Direct HTTPS downloads are disabled in the active privacy mode."
         }
@@ -418,9 +420,9 @@ public enum SwarmClientLogic {
             canBrowseCatalog: canBrowseCatalog,
             needsStartTor: needsStartTor,
             canOfferLocalSnapshotSwitch: !offlineSnapshotOnly && !canBrowseCatalog,
-            canOfferClearnetOpenFaceSwitch: torDisabledInLocalOnly && !offlineSnapshotOnly,
+            canOfferClearnetOpenFaceSwitch: false,
             catalogBlockedReason: catalogBlockedReason,
-            spotlightTorBlockedReason: torDisabledInLocalOnly ? torLocalOnlyCopy : nil,
+            spotlightTorBlockedReason: localOnlyNetworkBlocked ? localOnlyCopy : nil,
             httpsBlockedReason: httpsBlockedReason,
             p2pBlockedReason: p2pBlockedReason
         )

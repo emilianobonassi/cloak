@@ -1815,7 +1815,10 @@ struct ModelSharingSection: View {
             if let torBlocked = posture.spotlightTorBlockedReason {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(verbatim: torBlocked).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    controlPlaneSwitchButtons(offerClearnet: true, offerSnapshot: true)
+                    controlPlaneSwitchButtons(
+                        offerClearnet: posture.canOfferClearnetOpenFaceSwitch,
+                        offerSnapshot: posture.canOfferLocalSnapshotSwitch
+                    )
                 }
             } else if posture.needsStartTor {
                 InlineStartTorBanner(
