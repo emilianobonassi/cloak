@@ -21,6 +21,8 @@ public final class DarkbloomMode {
         public var saveChosenModel: @MainActor @Sendable (String?) -> Void
         public var qosPolicy: @MainActor @Sendable () -> ServingQoSPolicy
         public var hostCondition: @Sendable () -> ServingHostCondition
+        public var acquireWorkLease: @MainActor @Sendable (UInt64) -> String?
+        public var releaseWorkLease: @MainActor @Sendable () -> Void
         public var pollInterval, reconnectDelay: Duration
 
         public init(
@@ -41,6 +43,8 @@ public final class DarkbloomMode {
             saveChosenModel: @escaping @MainActor @Sendable (String?) -> Void = { v in if let v { UserDefaults.standard.set(v, forKey: DarkbloomMode.modelKey) } else { UserDefaults.standard.removeObject(forKey: DarkbloomMode.modelKey) } },
             qosPolicy: @escaping @MainActor @Sendable () -> ServingQoSPolicy = { .default },
             hostCondition: @escaping @Sendable () -> ServingHostCondition = { ServingHostCondition(onBattery: false, thermal: .nominal, hour: 12) },
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> String? = { _ in nil },
+            releaseWorkLease: @escaping @MainActor @Sendable () -> Void = {},
             pollInterval: Duration = .seconds(5), reconnectDelay: Duration = .seconds(3)
         ) {
             self.systemFits = systemFits; self.cloakMemory = cloakMemory; self.find = find; self.discoverControl = discoverControl
@@ -48,6 +52,7 @@ public final class DarkbloomMode {
             self.readSetup = readSetup; self.fetchPricing = fetchPricing; self.fetchCapabilities = fetchCapabilities
             self.hostSupports = hostSupports; self.openURL = openURL; self.loadChosenModel = loadChosenModel
             self.saveChosenModel = saveChosenModel; self.qosPolicy = qosPolicy; self.hostCondition = hostCondition
+            self.acquireWorkLease = acquireWorkLease; self.releaseWorkLease = releaseWorkLease
             self.pollInterval = pollInterval; self.reconnectDelay = reconnectDelay
         }
     }
@@ -329,6 +334,11 @@ public final class DarkbloomMode {
 
     public func start() {
         guard startBlock == nil, let found, let model = recommended else { return }
+        let estimatedBytes = UInt64(max(1.0, Self.need(model) ?? 4.0) * 1_073_741_824)
+        if let denial = parts.acquireWorkLease(estimatedBytes) {
+            failure = DarkbloomFailure("Cannot start Darkbloom right now", detail: denial)
+            return
+        }
         startTask?.cancel(); startGeneration &+= 1; let gen = startGeneration
         failure = nil; lastCloakActionAt = .now; lastChangeFromCLI = false; starting = true
         let policy = parts.qosPolicy(), cap = supportsComputeCap
@@ -344,20 +354,30 @@ public final class DarkbloomMode {
                 let refreshed = await parts.readSetup(snapshot?.endpoint != nil)
                 guard self.startGeneration == gen, !Task.isCancelled else { return }
                 self.setup = refreshed; self.lastSetupReadAt = .now
-            } catch { if self.startGeneration == gen && !Task.isCancelled { failure = error } }
+            } catch {
+                if self.startGeneration == gen && !Task.isCancelled {
+                    parts.releaseWorkLease()
+                    failure = error
+                }
+            }
             if self.startGeneration == gen { starting = false }
         }
     }
 
     private func resetStartState() { startTask?.cancel(); startGeneration &+= 1; starting = false; lastCloakActionAt = .now; lastChangeFromCLI = false; lastSetupReadAt = nil }
-    public func stop() { appliedLaunchSignature = nil; resetStartState(); ask(.stop, failing: "Couldn't stop") }
+    public func stop() {
+        appliedLaunchSignature = nil
+        resetStartState()
+        parts.releaseWorkLease()
+        ask(.stop, failing: "Couldn't stop")
+    }
 
     public func stopNetworkServingForQuit() async {
         let p = parts.qosPolicy(); guard p.pauseOnBattery || p.pauseOnHighThermal || p.quietHoursEnabled else { return }
         var servingNet = alsoServe || setup.job?.mode == .both || setup.job?.mode == .network
         if !servingNet, setup.job == nil, parts.isDaemonAlive() { let s = await parts.readSetup(false); servingNet = s.job?.mode == .both || s.job?.mode == .network }
         guard servingNet, let ctrl = found?.control ?? (try? parts.discoverControl()) else { return }
-        appliedLaunchSignature = nil; resetStartState()
+        appliedLaunchSignature = nil; resetStartState(); parts.releaseWorkLease()
         await withTaskGroup(of: Void.self) { g in g.addTask { _ = try? await ctrl.act(.stop) }; g.addTask { try? await Task.sleep(for: .seconds(3)) }; _ = await g.next(); g.cancelAll() }
     }
     public func downloadModel(_ id: String? = nil) { guard let target = id ?? recommended?.id else { return }; selectModel(target); ask(.download(model: target), failing: "Download failed") }

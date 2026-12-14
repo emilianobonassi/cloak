@@ -165,20 +165,27 @@ public actor MlxServeManagedRuntime {
     private let restAfter: @Sendable () -> Duration?
     private let stateClock = Mutex<UInt64>(0)
     private var onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?
+    private var onPreemptWorkLeases: (@MainActor @Sendable ([String]) -> Void)?
     private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "mlx-serve-managed")
 
     public init(
         memoryGovernor: CloakFFIHandle? = nil,
         restAfter: @escaping @Sendable () -> Duration? = { nil },
-        onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)? = nil
+        onStateChanged: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)? = nil,
+        onPreemptWorkLeases: (@MainActor @Sendable ([String]) -> Void)? = nil
     ) {
         self.governor = memoryGovernor
         self.restAfter = restAfter
         self.onStateChanged = onStateChanged
+        self.onPreemptWorkLeases = onPreemptWorkLeases
     }
 
     public func setStateObserver(_ observer: (@MainActor @Sendable (UInt64, RuntimeSnapshot?) -> Void)?) {
         self.onStateChanged = observer
+    }
+
+    public func setWorkLeasePreemptionObserver(_ observer: (@MainActor @Sendable ([String]) -> Void)?) {
+        self.onPreemptWorkLeases = observer
     }
 
     /// Advances the shared monotonic state generation so synchronous `@MainActor` clears
@@ -744,11 +751,25 @@ public actor MlxServeManagedRuntime {
         try Task.checkCancellation()
 
         if let governor {
-            struct AcquireReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
-            struct AcquireRes: Decodable { let blockedByInFlight: String? }
-            let plan: AcquireRes = try governor.call("acquire_heavy", params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes))
+            struct AcquireReq: Encodable {
+                let kind, modelId: String
+                let estimatedBytes: UInt64
+            }
+            struct AcquireRes: Decodable {
+                let blockedByInFlight: String?
+                let preemptWorkLeases: [String]?
+            }
+            let plan: AcquireRes = try governor.call(
+                "acquire_heavy",
+                params: AcquireReq(kind: "localChat", modelId: modelID, estimatedBytes: estimatedBytes)
+            )
             if let blocker = plan.blockedByInFlight {
                 throw MlxServeManagedError.memoryGovernorBusy(blocker)
+            }
+            if let preempted = plan.preemptWorkLeases, !preempted.isEmpty, let observer = onPreemptWorkLeases {
+                await MainActor.run {
+                    observer(preempted)
+                }
             }
         }
 
