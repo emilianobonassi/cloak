@@ -127,6 +127,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "yukon",
+      "prefixes": ["cloak_yukon_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
     }
   ]
 }
