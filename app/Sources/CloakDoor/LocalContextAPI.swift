@@ -350,7 +350,7 @@ enum LocalContextAPI {
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_"):
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -613,11 +613,11 @@ enum LocalContextAPI {
                 let forbidden = [
                     "scientific_safety_boundary_violation", "network_gate_blocked", "tor_required", "unverified_contract",
                     "unpinned_contract", "legal_non_delegable", "approval_required", "remote_host_path_forbidden",
-                    "unsafe_path", "disclosure_blocked", "prompt_injection_blocked", "secret_detected",
-                    "handoff_secret_detected", "handoff_tampered_or_stale", "handoff_unreadable_or_symlink",
-                    "handoff_not_regular_file", "security_profile_blocked", "offline_session_blocked",
-                    "tor_only_clearnet_blocked", "remote_mcp_tool_forbidden", "permission_forbidden",
-                    "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
+                    "unsafe_path", "disclosure_blocked", "disclosure_guard_blocked", "prompt_injection_blocked",
+                    "secret_detected", "handoff_secret_detected", "handoff_tampered_or_stale",
+                    "handoff_unreadable_or_symlink", "handoff_not_regular_file", "security_profile_blocked",
+                    "offline_session_blocked", "tor_only_clearnet_blocked", "remote_mcp_tool_forbidden",
+                    "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
                 ].contains(err.code)
                 return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
             }

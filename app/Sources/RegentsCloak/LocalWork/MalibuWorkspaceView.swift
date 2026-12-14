@@ -12,6 +12,7 @@ struct MalibuWorkspaceView: View {
     @State private var inviteInput = ""
     @State private var inviteFeedback: String?
     @State private var showScriptPreview = false
+    @State private var confirmDryRunScript = false
     @State private var confirmExecuteScript = false
 
     private static let msFormatter: FloatingPointFormatStyle<Double> = .number.precision(.fractionLength(0))
@@ -46,11 +47,25 @@ struct MalibuWorkspaceView: View {
         }
         .task(id: "\(isVisible)|\(settings.effectiveSecurityProfile.rawValue)|\(settings.offlineSessionEnforced)") {
             await store.refreshKeychainPresence()
-            store.probeLocalHostFiles()
+            await store.refreshLocalHostProbe()
             if isVisible && store.canUseNetwork(settings: settings) {
                 store.refreshPublicTelemetry(settings: settings)
             } else if !store.canUseNetwork(settings: settings) {
                 store.clearForPostureChange()
+            }
+        }
+        .confirmationDialog(
+            "Run Verified Dry-Run Preview?",
+            isPresented: $confirmDryRunScript,
+            titleVisibility: .visible
+        ) {
+            Button("Run --dry-run") {
+                Task { await store.runVerifiedDryRun(settings: settings) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let script = store.stagedScript {
+                Text(verbatim: "Running --dry-run executes the inspected script (\(String(script.sha256Hex.prefix(16)))…) via verified stdin on your Mac. Review the script preview above before proceeding.")
             }
         }
         .confirmationDialog(
@@ -64,7 +79,7 @@ struct MalibuWorkspaceView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             if let script = store.stagedScript {
-                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… right before executing \(script.stagedPath).")
+                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s.")
             }
         }
     }
@@ -373,29 +388,30 @@ struct MalibuWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Verified Script Installer (No curl | bash)", systemImage: "lock.doc")
                 .font(.headline)
-            Text("Cloak fetches scripts once to a 0600 staging file, computes SHA-256, runs bash -n syntax validation and --dry-run preview, and re-verifies the hash before executing with your approval.")
+            Text("Cloak fetches scripts once to an owner-only 0600 file, computes SHA-256, and runs parse-only bash -n (zero execution during inspect). Dry-run and execution both require your explicit approval and pipe verified in-memory bytes via bash -s.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             TMFlowLayout(spacing: 8) {
-                Button(store.isStagingScript ? "Fetching & Verifying…" : "Fetch & Inspect install.sh") {
+                Button(store.isStagingScript ? "Fetching & Checking Syntax…" : "Fetch & Inspect install.sh") {
                     Task { await store.stageAndInspectScript(.install, settings: settings) }
                 }
                 .controlSize(.small)
-                .disabled(!allowed || store.isStagingScript || store.isExecutingScript)
+                .disabled(!allowed || store.isStagingScript || store.isRunningDryRun || store.isExecutingScript)
 
                 Button("Fetch & Inspect uninstall.sh") {
                     Task { await store.stageAndInspectScript(.uninstall, settings: settings) }
                 }
                 .controlSize(.small)
-                .disabled(!allowed || store.isStagingScript || store.isExecutingScript)
+                .disabled(!allowed || store.isStagingScript || store.isRunningDryRun || store.isExecutingScript)
 
                 if store.stagedScript != nil {
                     Button("Discard Staged File") {
                         store.discardStagedScript()
                     }
                     .controlSize(.small)
+                    .disabled(store.isRunningDryRun || store.isExecutingScript)
                 }
             }
 
@@ -422,18 +438,25 @@ struct MalibuWorkspaceView: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
 
-                    Text("Dry-Run Output:")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(verbatim: script.dryRunOutput)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if let dryRun = script.dryRunOutput {
+                        Text("Dry-Run Output:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(verbatim: dryRun)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 120)
+                        .padding(8)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        Text("Script has NOT been executed yet (bash -n is parse-only). Review the preview and SHA-256, then optionally approve --dry-run or full execution.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxHeight: 120)
-                    .padding(8)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                     DisclosureGroup("Inspect Script Preview (first 40 lines)", isExpanded: $showScriptPreview) {
                         ScrollView([.vertical, .horizontal]) {
@@ -448,14 +471,19 @@ struct MalibuWorkspaceView: View {
                     }
                     .font(.caption)
 
-                    HStack {
+                    TMFlowLayout(spacing: 8) {
+                        Button(store.isRunningDryRun ? "Running Dry-Run…" : "Run --dry-run Preview…") {
+                            confirmDryRunScript = true
+                        }
+                        .controlSize(.small)
+                        .disabled(!allowed || !script.canExecuteVerified || store.isRunningDryRun || store.isExecutingScript)
+
                         Button(store.isExecutingScript ? "Running Verified Script…" : "Approve & Run Verified \(script.kind.stagedFilename)") {
                             confirmExecuteScript = true
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(!allowed || !script.canExecuteVerified || store.isExecutingScript)
-                        Spacer()
+                        .disabled(!allowed || !script.canExecuteVerified || store.isRunningDryRun || store.isExecutingScript)
                     }
                 }
                 .padding(12)

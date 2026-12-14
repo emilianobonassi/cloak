@@ -1,6 +1,7 @@
 import CloakChat
 import CloakControl
-import CloakDoor
+@testable import CloakDoor
+import CloakFFI
 import Foundation
 import Testing
 
@@ -127,7 +128,7 @@ struct MalibuTests {
         #expect(disclosures.creditsNotice.contains("USDC payouts are not live"))
     }
 
-    @Test("Verified installer enforces pinned origin, SHA-256 TOCTOU check, and symlink rejection")
+    @Test("Verified installer enforces pinned origin, atomic 0600 write, O_NOFOLLOW verified bytes, and symlink rejection")
     func verifiedInstallerGuardsOriginHashAndSymlinks() throws {
         #expect(MalibuVerifiedInstaller.validateSourceURL(MalibuEndpoints.installScriptURL))
         #expect(MalibuVerifiedInstaller.validateSourceURL(MalibuEndpoints.uninstallScriptURL))
@@ -136,35 +137,51 @@ struct MalibuTests {
         #expect(!MalibuVerifiedInstaller.validateSourceURL(URL(string: "https://get.malibu.tech/other.sh")!))
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-installer-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let file = dir.appendingPathComponent("install.sh")
         let bytes = Data("#!/bin/bash\necho ok\n".utf8)
-        try bytes.write(to: file)
+        let file = try MalibuVerifiedInstaller.writeOwnerOnlyAtomic(data: bytes, toDirectory: dir, filename: "install.sh")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
         let sha = MalibuVerifiedInstaller.sha256Hex(of: bytes)
-        #expect(MalibuVerifiedInstaller.verifyStagedFileMatches(path: file.path, expectedSHA256Hex: sha))
+        let verified = MalibuVerifiedInstaller.readVerifiedStagedBytes(path: file.path, expectedSHA256Hex: sha)
+        #expect(verified == bytes)
 
         // Tampering on disk fails TOCTOU check.
         try Data("#!/bin/bash\necho tampered\n".utf8).write(to: file)
-        #expect(!MalibuVerifiedInstaller.verifyStagedFileMatches(path: file.path, expectedSHA256Hex: sha))
+        #expect(MalibuVerifiedInstaller.readVerifiedStagedBytes(path: file.path, expectedSHA256Hex: sha) == nil)
 
-        // Symlink swap is rejected via O_NOFOLLOW.
+        // Symlink file swap is rejected via O_NOFOLLOW.
         let link = dir.appendingPathComponent("link.sh")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
         let tamperedSha = MalibuVerifiedInstaller.sha256Hex(of: Data("#!/bin/bash\necho tampered\n".utf8))
-        #expect(!MalibuVerifiedInstaller.verifyStagedFileMatches(path: link.path, expectedSHA256Hex: tamperedSha))
+        #expect(MalibuVerifiedInstaller.readVerifiedStagedBytes(path: link.path, expectedSHA256Hex: tamperedSha) == nil)
+
+        // Symlink staging directory is rejected fail-closed.
+        let symDir = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-symdir-\(UUID().uuidString)")
+        try FileManager.default.createSymbolicLink(at: symDir, withDestinationURL: dir)
+        defer { try? FileManager.default.removeItem(at: symDir) }
+        #expect(throws: Error.self) {
+            _ = try MalibuVerifiedInstaller.writeOwnerOnlyAtomic(data: bytes, toDirectory: symDir, filename: "install.sh")
+        }
     }
 
-    @Test("CLI diagnostic actions use fixed read-only argv arrays and never invoke a shell")
-    func cliActionsAreFixedArgvOnly() {
+    @Test("CLI diagnostic actions use fixed argv arrays and restrict isOfflineSafe strictly to guaranteed-offline commands")
+    func cliActionsAreFixedArgvAndFailClosedOffline() {
         for action in MalibuCLIAction.allCases {
             #expect(!action.arguments.isEmpty)
             #expect(!action.arguments.contains("sh"))
             #expect(!action.arguments.contains("-c"))
         }
-        #expect(MalibuCLIAction.autotuneCheckJSON.arguments.contains("--no-submit-hardware-evidence"))
+        #expect(MalibuCLIAction.version.isOfflineSafe)
+        #expect(MalibuCLIAction.doctorOffline.isOfflineSafe)
+        #expect(!MalibuCLIAction.statusJSON.isOfflineSafe)
+        #expect(!MalibuCLIAction.doctorReportJSON.isOfflineSafe)
+        #expect(!MalibuCLIAction.modelsDiscoverJSON.isOfflineSafe)
+        #expect(!MalibuCLIAction.autotuneCheckJSON.isOfflineSafe)
         #expect(!MalibuCLIAction.updateCheck.isOfflineSafe)
+        #expect(MalibuCLIAction.autotuneCheckJSON.arguments.contains("--no-submit-hardware-evidence"))
     }
 
     @Test("Door.MacRoute includes Malibu as an OpenAI-compatible non-strict-enclave cloud route")
@@ -173,5 +190,81 @@ struct MalibuTests {
         #expect(Door.MacRoute.malibu.isCloud)
         #expect(Door.MacRoute.malibu.isCompatCloud)
         #expect(!Door.MacRoute.malibu.requiresStrictPrivacyBoundary)
+    }
+
+    @Test("LocalContextAPI routes cloak_malibu_* locally and fails closed (-32003) on Remote MCP leases")
+    @MainActor
+    func localContextAPIRoutesMalibuLocallyAndRejectsRemote() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-mcp-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pc = PermissionCenter(folder: dir.appendingPathComponent("perms"))
+        let app = AgentApp(id: UUID(), name: "Local Malibu Agent", added: .now, fingerprint: Data())
+        pc.grant(appID: app.id, appName: app.name, scopes: [.readProjects], duration: .oneHour)
+
+        let snap = LocalContextSnapshot(
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "anonCloud",
+            offlineSessionEnforced: false
+        )
+
+        // 1. Local tools/call to cloak_malibu_describe routes cleanly and fails closed on AnonCloud egress.
+        let describeBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": ["name": "cloak_malibu_describe", "arguments": [:]],
+        ])
+        let localReq = HTTPRequest(method: "POST", target: "/v1/context/mcp", headers: [:])
+        let localRes = await LocalContextAPI.handle(localReq, body: Array(describeBody), app: app, permissionCenter: pc, snapshot: snap)
+        #expect(localRes.status == 200)
+        let localObj = try #require(JSONSerialization.jsonObject(with: localRes.body) as? [String: Any])
+        #expect(localObj["error"] == nil)
+        let structured = try #require((localObj["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        #expect(structured["domain"] as? String == "malibu")
+        #expect((structured["egress"] as? [String: Any])?["allowed"] as? Bool == false)
+
+        // 2. Local tools/call to cloak_malibu_host_status routes cleanly without writing disk.
+        let statusBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": ["name": "cloak_malibu_host_status", "arguments": [:]],
+        ])
+        let statusRes = await LocalContextAPI.handle(localReq, body: Array(statusBody), app: app, permissionCenter: pc, snapshot: snap)
+        #expect(statusRes.status == 200)
+        let statusObj = try #require(JSONSerialization.jsonObject(with: statusRes.body) as? [String: Any])
+        #expect(statusObj["error"] == nil)
+
+        // 3. Remote MCP lease fails closed with JSON-RPC error -32003 for cloak_malibu_describe.
+        let lease = try CloakFFI.createHermesRemoteMCPLease(
+            dataDir: dir.path,
+            doorPort: 8742,
+            label: "Remote Scout",
+            ttlMinutes: 15,
+            allowMemory: false,
+            allowWriteDraft: false,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
+        let validated = try #require(try CloakFFI.validateHermesRemoteMCPToken(
+            dataDir: dir.path,
+            token: lease.oneTimeToken,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        ))
+        let remoteRes = await LocalContextAPI.handleRemoteBridge(
+            localReq,
+            body: Array(describeBody),
+            lease: validated,
+            dataDir: dir.path,
+            permissionCenter: pc,
+            snapshot: snap
+        )
+        #expect(remoteRes.status == 200)
+        let remoteObj = try #require(JSONSerialization.jsonObject(with: remoteRes.body) as? [String: Any])
+        let remoteErr = try #require(remoteObj["error"] as? [String: Any])
+        #expect(remoteErr["code"] as? Int == -32003)
     }
 }

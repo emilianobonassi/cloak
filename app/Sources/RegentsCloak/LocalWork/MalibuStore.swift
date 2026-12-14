@@ -43,11 +43,13 @@ final class MalibuStore {
     private(set) var hostDaemonRunning = false
 
     private(set) var isStagingScript = false
+    private(set) var isRunningDryRun = false
     private(set) var isExecutingScript = false
     private(set) var stagedScript: MalibuStagedScript?
     private(set) var installerMessage: String?
 
     private var refreshTask: Task<Void, Never>?
+    private var probeGeneration: UInt64 = 0
 
     private static let directSession = URLSession.cloakEphemeralNoRedirect(
         requestTimeout: 15,
@@ -57,9 +59,7 @@ final class MalibuStore {
         cfg.httpShouldSetCookies = false
     }
 
-    init() {
-        probeLocalHostFiles()
-    }
+    init() {}
 
     func canUseNetwork(settings: AppSettings) -> Bool {
         MalibuPostureGate.canUseNetwork(
@@ -102,7 +102,18 @@ final class MalibuStore {
         hasInviteKey = false
     }
 
-    func probeLocalHostFiles() {
+    /// Offloads local filesystem checks off `@MainActor` with monotonic generation guarding.
+    func refreshLocalHostProbe() async {
+        probeGeneration &+= 1
+        let gen = probeGeneration
+        let probed = await Task.detached(priority: .utility) {
+            Self.probeLocalHostFilesSync()
+        }.value
+        guard gen == probeGeneration else { return }
+        localProbe = probed
+    }
+
+    private nonisolated static func probeLocalHostFilesSync() -> LocalHostProbe {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let fm = FileManager.default
         let candidates = [
@@ -115,7 +126,7 @@ final class MalibuStore {
         let plist = "\(home)/Library/LaunchAgents/live.malibu.provider.plist"
         let cfg = "\(home)/.config/macprovider/config.yaml"
         let dir = "\(home)/macprovider"
-        localProbe = LocalHostProbe(
+        return LocalHostProbe(
             cliPath: cliPath,
             launchAgentInstalled: fm.fileExists(atPath: plist),
             configInstalled: fm.fileExists(atPath: cfg),
@@ -191,7 +202,7 @@ final class MalibuStore {
     }
 
     func runReadOnlyCLI(_ action: MalibuCLIAction, settings: AppSettings) async {
-        probeLocalHostFiles()
+        await refreshLocalHostProbe()
         guard let executable = localProbe.cliPath else {
             lastCLIAction = action
             lastCLIExitCode = nil
@@ -212,6 +223,7 @@ final class MalibuStore {
             executablePath: executable,
             arguments: action.arguments,
             extraEnvironment: [:],
+            stdinData: nil,
             timeoutSeconds: 15
         )
         lastCLIExitCode = result.exitCode
@@ -230,9 +242,11 @@ final class MalibuStore {
         }
     }
 
+    /// Stage 1 & 2 ONLY: Fetch from pinned origin, atomically write `0600` via `O_NOFOLLOW`, compute SHA-256,
+    /// and run parse-only `bash -n -s` over verified in-memory bytes. NEVER executes the script during Fetch & Inspect.
     func stageAndInspectScript(_ kind: MalibuScriptKind, settings: AppSettings) async {
         installerMessage = nil
-        stagedScript = nil
+        discardStagedScript()
         guard canUseNetwork(settings: settings) else {
             installerMessage = blockMessage(settings: settings)
             return
@@ -252,44 +266,23 @@ final class MalibuStore {
             }
             let sha = MalibuVerifiedInstaller.sha256Hex(of: fetched.data)
             let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
-            if let vals = try? stagingDir.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
-                installerMessage = "Refused symlink staging directory."
-                return
-            }
-            try FileManager.default.createDirectory(
-                at: stagingDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let targetURL = stagingDir.appendingPathComponent(kind.stagedFilename)
-            try? FileManager.default.removeItem(at: targetURL)
-            try fetched.data.write(to: targetURL, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            let targetURL = try await Task.detached(priority: .userInitiated) {
+                try MalibuVerifiedInstaller.writeOwnerOnlyAtomic(
+                    data: fetched.data,
+                    toDirectory: stagingDir,
+                    filename: kind.stagedFilename
+                )
+            }.value
 
-            // Stage 2: Syntax check only (`bash -n`), zero execution.
+            // Stage 2: Parse-only syntax check (`bash -n -s` over verified in-memory bytes — ZERO execution).
             let syntax = await Self.runProcess(
                 executablePath: "/bin/bash",
-                arguments: ["-n", targetURL.path],
+                arguments: ["-n", "-s"],
                 extraEnvironment: [:],
+                stdinData: fetched.data,
                 timeoutSeconds: 10
             )
             let syntaxOK = syntax.exitCode == 0
-
-            // Stage 3: Non-destructive `--dry-run` preview when syntax passes.
-            let dryRunOutput: String
-            if syntaxOK {
-                let dry = await Self.runProcess(
-                    executablePath: "/bin/bash",
-                    arguments: [targetURL.path] + kind.dryRunArguments,
-                    extraEnvironment: kind.dryRunEnvironment,
-                    timeoutSeconds: 20
-                )
-                dryRunOutput = dry.combinedOutput.isEmpty
-                    ? "Dry-run exited with status \(dry.exitCode)."
-                    : dry.combinedOutput
-            } else {
-                dryRunOutput = "Skipped dry-run because bash -n syntax check failed."
-            }
 
             stagedScript = MalibuStagedScript(
                 kind: kind,
@@ -299,15 +292,70 @@ final class MalibuStore {
                 sha256Hex: sha,
                 syntaxCheckPassed: syntaxOK,
                 syntaxCheckOutput: syntax.combinedOutput,
-                dryRunOutput: dryRunOutput,
+                dryRunOutput: nil,
                 previewLines: MalibuVerifiedInstaller.boundedPreview(of: fetched.data)
             )
+            installerMessage = syntaxOK
+                ? "Fetched & syntax-checked (bash -n passed; script has NOT been executed). Inspect preview & SHA-256 before running."
+                : "Fetched script failed bash -n syntax check — execution disabled."
         } catch {
             installerMessage = "Staging failed: \(error.localizedDescription)"
         }
     }
 
-    /// Stage 4: Re-verifies exact SHA-256 right before human-approved execution (blocks TOCTOU).
+    /// Stage 3 (Explicit Human-Approved Dry-Run): Re-reads & verifies exact staged bytes into memory via `O_NOFOLLOW`,
+    /// then pipes verified bytes to `/bin/bash -s -- --dry-run` (zero verify->close->exec path TOCTOU).
+    func runVerifiedDryRun(settings: AppSettings) async {
+        guard let script = stagedScript, script.canExecuteVerified else {
+            installerMessage = "Fetch and verify the script first."
+            return
+        }
+        guard canUseNetwork(settings: settings) else {
+            installerMessage = blockMessage(settings: settings)
+            return
+        }
+        let path = script.stagedPath
+        let expectedSHA = script.sha256Hex
+        let verifiedBytes = await Task.detached(priority: .userInitiated) {
+            MalibuVerifiedInstaller.readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA)
+        }.value
+        guard let verifiedBytes else {
+            installerMessage = "Staged script hash changed on disk — dry-run aborted. Re-fetch to inspect."
+            discardStagedScript()
+            return
+        }
+
+        isRunningDryRun = true
+        installerMessage = nil
+        defer { isRunningDryRun = false }
+
+        let dry = await Self.runProcess(
+            executablePath: "/bin/bash",
+            arguments: ["-s", "--"] + script.kind.dryRunArguments,
+            extraEnvironment: script.kind.dryRunEnvironment,
+            stdinData: verifiedBytes,
+            timeoutSeconds: 20
+        )
+        let output = dry.combinedOutput.isEmpty
+            ? "Dry-run exited with status \(dry.exitCode)."
+            : dry.combinedOutput
+        stagedScript = MalibuStagedScript(
+            kind: script.kind,
+            sourceURL: script.sourceURL,
+            stagedPath: script.stagedPath,
+            byteCount: script.byteCount,
+            sha256Hex: script.sha256Hex,
+            syntaxCheckPassed: script.syntaxCheckPassed,
+            syntaxCheckOutput: script.syntaxCheckOutput,
+            dryRunOutput: output,
+            previewLines: script.previewLines,
+            fetchedAt: script.fetchedAt
+        )
+        installerMessage = "Verified dry-run completed (exit \(dry.exitCode))."
+    }
+
+    /// Stage 4 (Explicit Human-Approved Execution): Re-reads & verifies exact staged bytes via `O_NOFOLLOW`,
+    /// then pipes verified in-memory bytes directly to `/bin/bash -s` (eliminates path-swap TOCTOU).
     func executeVerifiedStagedScript(settings: AppSettings) async {
         guard let script = stagedScript, script.canExecuteVerified else {
             installerMessage = "Fetch and verify the script first."
@@ -317,12 +365,14 @@ final class MalibuStore {
             installerMessage = blockMessage(settings: settings)
             return
         }
-        guard MalibuVerifiedInstaller.verifyStagedFileMatches(
-            path: script.stagedPath,
-            expectedSHA256Hex: script.sha256Hex
-        ) else {
+        let path = script.stagedPath
+        let expectedSHA = script.sha256Hex
+        let verifiedBytes = await Task.detached(priority: .userInitiated) {
+            MalibuVerifiedInstaller.readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA)
+        }.value
+        guard let verifiedBytes else {
             installerMessage = "Staged script hash changed on disk — execution aborted. Re-fetch to inspect."
-            stagedScript = nil
+            discardStagedScript()
             return
         }
 
@@ -333,8 +383,9 @@ final class MalibuStore {
         let env = script.kind == .uninstall ? ["MACPROVIDER_NO_PROMPT": "1"] : [:]
         let result = await Self.runProcess(
             executablePath: "/bin/bash",
-            arguments: [script.stagedPath],
+            arguments: ["-s"],
             extraEnvironment: env,
+            stdinData: verifiedBytes,
             timeoutSeconds: 120
         )
         lastCLIAction = nil
@@ -343,12 +394,12 @@ final class MalibuStore {
         installerMessage = result.exitCode == 0
             ? "\(script.kind.title) finished (exit 0)."
             : "\(script.kind.title) exited with status \(result.exitCode)."
-        probeLocalHostFiles()
+        await refreshLocalHostProbe()
     }
 
     func discardStagedScript() {
         if let path = stagedScript?.stagedPath {
-            try? FileManager.default.removeItem(atPath: path)
+            unlink(path)
         }
         stagedScript = nil
         installerMessage = nil
@@ -358,10 +409,16 @@ final class MalibuStore {
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
-        stagedScript = nil
+        discardStagedScript()
+        status = nil
+        statsByModel = [:]
+        modelsCatalog = nil
+        disclosures = .defaultOffline
+        lastUpdated = nil
+        networkError = nil
     }
 
-    // MARK: - Private Network & Process Helpers
+    // MARK: - Private Network & Swift-6-Safe Subprocess Helpers
 
     private struct FetchResult: Sendable {
         let statusCode: Int
@@ -390,67 +447,149 @@ final class MalibuStore {
         executablePath: String,
         arguments: [String],
         extraEnvironment: [String: String],
+        stdinData: Data?,
         timeoutSeconds: TimeInterval
     ) async -> ProcessOutput {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            var env: [String: String] = [
-                "HOME": home,
-                "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                "LANG": "en_US.UTF-8",
-            ]
-            for (k, v) in extraEnvironment { env[k] = v }
-            process.environment = env
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
-
-            do {
-                try process.run()
-            } catch {
-                return ProcessOutput(exitCode: -1, combinedOutput: "Failed to launch \(executablePath): \(error.localizedDescription)")
-            }
-
-            // Drain pipe concurrently so outputs >64 KiB never deadlock while waiting for process exit.
-            let maxOut = 512 * 1024
-            let readHandle = pipe.fileHandleForReading
-            final class Box: @unchecked Sendable { var data = Data() }
-            let box = Box()
-            let readGroup = DispatchGroup()
-            readGroup.enter()
+        await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                defer { readGroup.leave() }
-                while box.data.count < maxOut {
-                    let remaining = maxOut - box.data.count
-                    guard let chunk = try? readHandle.read(upToCount: min(remaining, 16_384)), !chunk.isEmpty else {
-                        break
-                    }
-                    box.data.append(chunk)
+                let output = runProcessSync(
+                    executablePath: executablePath,
+                    arguments: arguments,
+                    extraEnvironment: extraEnvironment,
+                    stdinData: stdinData,
+                    timeoutSeconds: timeoutSeconds
+                )
+                continuation.resume(returning: output)
+            }
+        }
+    }
+
+    /// Synchronous blocking subprocess helper executed strictly on a GCD worker thread (never in a Swift async task):
+    /// - Closes parent's write end of output pipe immediately after `run()`.
+    /// - Feeds `stdinData` asynchronously and closes stdin pipe so scripts >64 KiB never deadlock.
+    /// - Drains stdout/stderr to EOF under `NSLock`, discarding bytes past `512 KiB` so noisy children never deadlock.
+    private nonisolated static func runProcessSync(
+        executablePath: String,
+        arguments: [String],
+        extraEnvironment: [String: String],
+        stdinData: Data?,
+        timeoutSeconds: TimeInterval
+    ) -> ProcessOutput {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var env: [String: String] = [
+            "HOME": home,
+            "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "LANG": "en_US.UTF-8",
+        ]
+        for (k, v) in extraEnvironment { env[k] = v }
+        process.environment = env
+
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = outPipe
+
+        let inPipe: Pipe?
+        if stdinData != nil {
+            let p = Pipe()
+            process.standardInput = p
+            inPipe = p
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            inPipe = nil
+        }
+
+        do {
+            try process.run()
+        } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            if let inPipe {
+                try? inPipe.fileHandleForReading.close()
+                try? inPipe.fileHandleForWriting.close()
+            }
+            return ProcessOutput(exitCode: -1, combinedOutput: "Failed to launch \(executablePath): \(error.localizedDescription)")
+        }
+
+        // Close parent's unused pipe ends immediately so EOF propagates cleanly.
+        try? outPipe.fileHandleForWriting.close()
+        if let inPipe {
+            try? inPipe.fileHandleForReading.close()
+        }
+
+        if let stdinData, let inPipe {
+            let writeHandle = inPipe.fileHandleForWriting
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? writeHandle.write(contentsOf: stdinData)
+                try? writeHandle.close()
+            }
+        }
+
+        final class LockedBuffer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            private var truncated = false
+            private let cap: Int
+
+            init(cap: Int) { self.cap = cap }
+
+            func append(_ chunk: Data) {
+                lock.lock()
+                defer { lock.unlock() }
+                if data.count < cap {
+                    let take = min(chunk.count, cap - data.count)
+                    data.append(chunk.prefix(take))
+                    if take < chunk.count { truncated = true }
+                } else {
+                    truncated = true
                 }
             }
 
-            let deadline = Date().addingTimeInterval(timeoutSeconds)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
+            func snapshot() -> (data: Data, truncated: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (data, truncated)
             }
-            if process.isRunning {
-                process.terminate()
-                Thread.sleep(forTimeInterval: 0.15)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                try? readHandle.close()
-                _ = readGroup.wait(timeout: .now() + 0.5)
-                return ProcessOutput(exitCode: 124, combinedOutput: "Command timed out after \(Int(timeoutSeconds))s.")
-            }
+        }
 
-            _ = readGroup.wait(timeout: .now() + 1.0)
-            let text = String(decoding: box.data, as: UTF8.self)
-            return ProcessOutput(exitCode: process.terminationStatus, combinedOutput: text)
-        }.value
+        let maxOut = 512 * 1024
+        let buffer = LockedBuffer(cap: maxOut)
+        let readHandle = outPipe.fileHandleForReading
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? readHandle.close()
+                readGroup.leave()
+            }
+            // Keep draining to true EOF even past `maxOut` so noisy children never deadlock on a full pipe.
+            while let chunk = try? readHandle.read(upToCount: 16_384), !chunk.isEmpty {
+                buffer.append(chunk)
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+            Thread.sleep(forTimeInterval: 0.15)
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            try? readHandle.close()
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            return ProcessOutput(exitCode: 124, combinedOutput: "Command timed out after \(Int(timeoutSeconds))s.")
+        }
+
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        let snap = buffer.snapshot()
+        var text = String(decoding: snap.data, as: UTF8.self)
+        if snap.truncated {
+            text += "\n… (output truncated at 512 KiB)"
+        }
+        return ProcessOutput(exitCode: process.terminationStatus, combinedOutput: text)
     }
 }

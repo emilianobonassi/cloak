@@ -376,11 +376,13 @@ public enum MalibuCLIAction: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Fail-closed: ONLY guaranteed-offline flags (`--version`, `doctor --offline`) are offline-safe.
+    /// All other CLI actions require `MalibuPostureGate.canUseNetwork` (`All modes`, Offline Session off).
     public var isOfflineSafe: Bool {
         switch self {
-        case .version, .statusJSON, .doctorOffline, .doctorReportJSON, .modelsDiscoverJSON, .autotuneCheckJSON:
+        case .version, .doctorOffline:
             true
-        case .updateCheck:
+        case .statusJSON, .doctorReportJSON, .modelsDiscoverJSON, .autotuneCheckJSON, .updateCheck:
             false
         }
     }
@@ -444,7 +446,7 @@ public struct MalibuStagedScript: Equatable, Sendable {
     public let sha256Hex: String
     public let syntaxCheckPassed: Bool
     public let syntaxCheckOutput: String
-    public let dryRunOutput: String
+    public let dryRunOutput: String?
     public let previewLines: String
     public let fetchedAt: Date
 
@@ -456,7 +458,7 @@ public struct MalibuStagedScript: Equatable, Sendable {
         sha256Hex: String,
         syntaxCheckPassed: Bool,
         syntaxCheckOutput: String,
-        dryRunOutput: String,
+        dryRunOutput: String? = nil,
         previewLines: String,
         fetchedAt: Date = .now
     ) {
@@ -491,23 +493,94 @@ public enum MalibuVerifiedInstaller {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Re-verifies exact staged bytes right before owner-approved execution to prevent TOCTOU tampering.
-    /// Rejects symlinks via `O_NOFOLLOW` / regular-file check.
-    public static func verifyStagedFileMatches(path: String, expectedSHA256Hex: String) -> Bool {
+    /// Atomically stages verified script bytes with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
+    /// inside an owner-only `0700` non-symlink directory, avoiding any `0644 -> 0600` window.
+    public static func writeOwnerOnlyAtomic(data: Data, toDirectory dirURL: URL, filename: String) throws -> URL {
+        guard !data.isEmpty, data.count <= maxScriptBytes else {
+            throw NSError(domain: "MalibuVerifiedInstaller", code: 1, userInfo: [NSLocalizedDescriptionKey: "Script byte size out of bounds."])
+        }
+        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else {
+            throw NSError(domain: "MalibuVerifiedInstaller", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid staged filename."])
+        }
+        var dirStat = stat()
+        if lstat(dirURL.path, &dirStat) == 0 {
+            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw NSError(domain: "MalibuVerifiedInstaller", code: 3, userInfo: [NSLocalizedDescriptionKey: "Refused non-directory or symlink staging directory."])
+            }
+            chmod(dirURL.path, 0o700)
+        } else {
+            try FileManager.default.createDirectory(
+                at: dirURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            guard lstat(dirURL.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw NSError(domain: "MalibuVerifiedInstaller", code: 3, userInfo: [NSLocalizedDescriptionKey: "Staging directory failed safety check."])
+            }
+        }
+
+        let tmpURL = dirURL.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        do {
+            try data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = write(fd, base.advanced(by: written), rawBuf.count - written)
+                    if n <= 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    written += n
+                }
+            }
+            _ = fsync(fd)
+            close(fd)
+            closed = true
+
+            let targetURL = dirURL.appendingPathComponent(filename)
+            if rename(tmpURL.path, targetURL.path) != 0 {
+                let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                unlink(tmpURL.path)
+                throw err
+            }
+            return targetURL
+        } catch {
+            if !closed { close(fd); closed = true }
+            unlink(tmpURL.path)
+            throw error
+        }
+    }
+
+    /// Reads and verifies exact staged bytes into memory via `O_NOFOLLOW` + `fstat` so callers
+    /// can pipe verified bytes directly to `bash -s` on `standardInput` without verify->close->exec path TOCTOU.
+    public static func readVerifiedStagedBytes(path: String, expectedSHA256Hex: String) -> Data? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_size > 0,
               st.st_size <= maxScriptBytes
-        else { return false }
+        else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         guard let data = try? handle.read(upToCount: maxScriptBytes),
               data.count == Int(st.st_size)
-        else { return false }
-        return sha256Hex(of: data) == expectedSHA256Hex
+        else { return nil }
+        return sha256Hex(of: data) == expectedSHA256Hex ? data : nil
+    }
+
+    /// Re-verifies exact staged bytes right before owner-approved execution to prevent TOCTOU tampering.
+    public static func verifyStagedFileMatches(path: String, expectedSHA256Hex: String) -> Bool {
+        readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA256Hex) != nil
     }
 
     public static func boundedPreview(of data: Data, maxLines: Int = 40, maxChars: Int = 4000) -> String {

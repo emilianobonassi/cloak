@@ -868,13 +868,19 @@ fn dispatch_malibu_mcp_tool(
             let journal = OwnerOnlyJournal::<MalibuHostJournal>::new(journal_path)
                 .load_read_only()
                 .map_err(|e| (500, "malibu_journal_error", e.to_string()))?;
-            let cli_path = home_dir.join(".local/bin/macprovider-cli");
+            let cli_candidates = [
+                home_dir.join(".local/bin/malibu-cli"),
+                home_dir.join(".local/bin/macprovider-cli"),
+                PathBuf::from("/opt/homebrew/bin/malibu-cli"),
+                PathBuf::from("/usr/local/bin/malibu-cli"),
+            ];
             let plist_path = home_dir.join("Library/LaunchAgents/live.malibu.provider.plist");
             let config_path = home_dir.join(".config/macprovider/config.yaml");
             let safe_exists = |p: &Path| {
                 reject_symlink_path(p).is_ok()
                     && fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
             };
+            let cli_present = cli_candidates.iter().any(|p| safe_exists(p));
             let pending_proposals = journal
                 .proposals
                 .iter()
@@ -885,7 +891,7 @@ fn dispatch_malibu_mcp_tool(
                 "postureSupport": "privateCloudOnly",
                 "egress": egress,
                 "localHost": {
-                    "cliBinaryPresent": safe_exists(&cli_path),
+                    "cliBinaryPresent": cli_present,
                     "launchAgentPresent": safe_exists(&plist_path),
                     "configPresent": safe_exists(&config_path),
                     "lastCliVersion": journal.last_cli_version,
