@@ -679,7 +679,9 @@ private struct WalletForm: View {
             PrivacyAndNodesSection(wallet: wallet, opened: opened, onConfigureNodes: { activeSheet = .nodes })
             Section("Addresses") {
                 responsiveAddressRow("Private address", address: opened.privateAddress, copyLabel: "Copy private address")
+                #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
                 if let stealth = wallet.stealthAddressInfo { responsiveAddressRow("Stealth address", address: stealth.stealthMetaAddressUri, copyLabel: "Copy stealth address") }
+                #endif
                 if let addr = opened.publicAddress { responsiveAddressRow("Public address", address: addr, copyLabel: "Copy public address") }
             }
             Section {

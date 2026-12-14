@@ -52,7 +52,10 @@ struct WalletView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum ActiveSheet: String, Identifiable {
-        case crossRailBridge, terms, recovery, allowances
+        case crossRailBridge, terms, recovery
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case allowances
+        #endif
         var id: Self { self }
     }
 
@@ -108,8 +111,10 @@ struct WalletView: View {
                 WalletTermsGateView(settings: settings, readOnly: true) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
             case .recovery:
                 WalletRecoverySheet(wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode)
+            #if CLOAK_DEV_PRIVATE_FUNDS
             case .allowances:
                 WalletAllowanceView(wallet: .shared)
+            #endif
             }
         }
         .dismissOnSheetRequest()
@@ -249,8 +254,10 @@ struct WalletView: View {
         }
         let backupBtn = Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
             .controlSize(.small).fixedSize().tip("Back up or restore your wallet keys with a password.")
+        #if CLOAK_DEV_PRIVATE_FUNDS
         let allowBtn = Button { activeSheet = .allowances } label: { Label("Allowances…", systemImage: "hand.raised.shield") }
             .controlSize(.small).fixedSize().tip("Inspect and revoke active ERC-20 token approvals with Clear-Signing.")
+        #endif
         let termsBtn = Button("Terms & Privacy") { activeSheet = .terms }.buttonStyle(.link).font(.callout).fixedSize()
         let primaryActions = HStack(spacing: 10) {
             if canRefresh {
@@ -264,7 +271,9 @@ struct WalletView: View {
             HStack(spacing: 10) {
                 statusView.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
+                #if CLOAK_DEV_PRIVATE_FUNDS
                 allowBtn
+                #endif
                 backupBtn
                 termsBtn
                 primaryActions
@@ -272,7 +281,9 @@ struct WalletView: View {
             VStack(alignment: .leading, spacing: 8) {
                 TMFlowLayout(spacing: 10) {
                     statusView
+                    #if CLOAK_DEV_PRIVATE_FUNDS
                     allowBtn
+                    #endif
                     backupBtn
                     termsBtn
                 }

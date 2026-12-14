@@ -118,7 +118,7 @@ export function ShieldedWalletView({
     const { values: [pool, notes, activity, chains, st, adv], errors } = await settleAll([
       ["Pool stats", shieldedWalletIpc.poolStats()], ["Notes", shieldedWalletIpc.notesAndUtxos()],
       ["Activity", shieldedWalletIpc.activityHistory()], ["Chains", shieldedWalletIpc.supportedChains()],
-      ["Stealth", shieldedWalletIpc.stealthAddress()], ["Advisory", shieldedWalletIpc.bn254Advisory()],
+      ["Stealth", Promise.resolve().then(() => (import.meta.env.DEV ? shieldedWalletIpc.stealthAddress() : null))], ["Advisory", shieldedWalletIpc.bn254Advisory()],
     ] as const);
     if (!isCurrent()) return;
     setPhase2((p) => ({ pool: pool ?? p.pool, notes: notes ?? p.notes, activity: activity ?? p.activity, chains: chains ?? p.chains }));
@@ -241,7 +241,7 @@ export function ShieldedWalletView({
   const bridgeChains = chains.filter((c) => !c.hasNativeRailgunPool && !PPV2_CHAINS.has(c.chainId));
   const onlineAllowed = status.transportMode === "tor" || status.transportMode === "directDegraded", activeChainId = networkKeyToChainId(status.network);
   const cpBlock = status.opened?.syncedCheckpointBlock ?? null, isSynced = Boolean(status.snapshot), hasPaused = !isSynced && cpBlock !== null && cpBlock > 0, artifacts = status.opened?.artifacts ?? null;
-  const addressItems = status.opened ? ([["Private (0zk)", "Private address", status.opened.privateAddress], status.opened.publicAddress ? ["Public (0x)", "Public address", status.opened.publicAddress] : null, stealth?.stealthMetaAddressUri ? ["Stealth address", "Stealth address", stealth.stealthMetaAddressUri, "ERC-5564 stealth meta-address"] : null].filter(Boolean) as Array<[string, string, string, string?]>) : [];
+  const addressItems = status.opened ? ([["Private (0zk)", "Private address", status.opened.privateAddress], status.opened.publicAddress ? ["Public (0x)", "Public address", status.opened.publicAddress] : null, import.meta.env.DEV && stealth?.stealthMetaAddressUri ? ["Stealth address", "Stealth address", stealth.stealthMetaAddressUri, "ERC-5564 stealth meta-address"] : null].filter(Boolean) as Array<[string, string, string, string?]>) : [];
   const networkOptions = [
     ...selectableChains.map((c) => ({ value: chainIdToNetworkKey(c.chainId), label: c.name, title: `${c.name} (${c.hasNativeRailgunPool && PPV2_CHAINS.has(c.chainId) ? "RAILGUN v2 & Privacy Pools v2" : c.hasNativeRailgunPool ? "RAILGUN v2" : "Privacy Pools v2"})`, disabled: switchingNet })),
     { value: "testChain" as ShieldedWalletNetwork, label: "Test chain", disabled: switchingNet },
