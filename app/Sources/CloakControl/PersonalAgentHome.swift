@@ -139,12 +139,14 @@ public enum PersonalAgentHomeError: LocalizedError, Equatable, Sendable {
     case encodingFailed(String)
     case invalidAuthoritativeHash(String)
     case approvalBindingMismatch(String)
+    case legacyProposalRequiresRehearsal(String)
 
     public var errorDescription: String? {
         switch self {
         case .encodingFailed(let msg): "Failed to encode policy snapshot: \(msg)"
         case .invalidAuthoritativeHash: "Policy snapshot lacks an authoritative Rust RFC 8785 JCS posture hash."
         case .approvalBindingMismatch(let msg): msg
+        case .legacyProposalRequiresRehearsal(let msg): msg
         }
     }
 }
@@ -462,13 +464,30 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         self.approvalBindingV3 = approvalBindingV3
     }
 
-    /// Client-side pre-flight guard complementing Rust execution-time `ApprovalBindingV3` revalidation.
+    public static let v3RequiredOperationIds: Set<String> = ["cloak_pack_save_handoff"]
+
+    public var requiresApprovalBindingV3: Bool {
+        Self.v3RequiredOperationIds.contains(opId)
+    }
+
+    public var isLegacyPreV3Proposal: Bool {
+        requiresApprovalBindingV3 && approvalBindingV3 == nil
+    }
+
+    /// Client-side pre-flight guard matching Rust's authoritative `ApprovalBindingV3` policy 1:1.
     public func validateBindingV3ForApproval(
         livePolicy: PolicySnapshot,
         expectedStage: ApprovalStage
     ) throws {
         let authHash = try livePolicy.requireAuthoritativeHash()
-        guard let binding = approvalBindingV3 else { return }
+        guard let binding = approvalBindingV3 else {
+            if requiresApprovalBindingV3 {
+                throw PersonalAgentHomeError.legacyProposalRequiresRehearsal(
+                    "This draft was created before exact-effect ApprovalBindingV3 was required. Its contents are preserved — ask the agent to rehearse it again under the current security posture before approving."
+                )
+            }
+            return
+        }
         guard binding.schemaVersion == 3 else {
             throw PersonalAgentHomeError.approvalBindingMismatch("Unsupported approval binding schema v\(binding.schemaVersion).")
         }

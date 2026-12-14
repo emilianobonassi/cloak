@@ -21,6 +21,19 @@ use crate::jcs::{canonical_jcs_bytes, sha256_prefixed_jcs};
 
 pub const APPROVAL_BINDING_SCHEMA_VERSION: u32 = 3;
 
+/// Operations advertised as requiring exact-effect `ApprovalBindingV3` before execution.
+/// Stored pre-V3 proposals for these operations keep their draft content readable but MUST
+/// be re-rehearsed under the live policy before owner approval and execution.
+pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &["cloak_pack_save_handoff"];
+
+/// Authoritative check for whether an operation requires `ApprovalBindingV3`.
+pub fn requires_approval_binding_v3(op_id: &str) -> bool {
+    let trimmed = op_id.trim();
+    V3_REQUIRED_OPERATION_IDS
+        .iter()
+        .any(|required| required.eq_ignore_ascii_case(trimmed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ApprovalStage {

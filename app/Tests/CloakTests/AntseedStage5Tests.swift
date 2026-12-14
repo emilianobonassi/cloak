@@ -338,6 +338,25 @@ struct AntseedPostureImmutabilityTests {
         #expect(throws: PersonalAgentHomeError.self) {
             try boundProp.validateBindingV3ForApproval(livePolicy: snapA, expectedStage: .finalPublish)
         }
+        let legacyPreV3Prop = WorkProposal(
+            principalId: principal.principalId,
+            opId: "cloak_pack_save_handoff",
+            policyEpoch: 1,
+            postureHash: authSnap.postureHash,
+            stateSnapshotHash: "sha256:" + String(repeating: "c", count: 64),
+            proposalHash: "sha256:" + String(repeating: "d", count: 64),
+            plainEnglishSummary: "Legacy pre-V3 handoff",
+            exactEffect: "Save file",
+            reversibility: .locallyReversible,
+            destinationLabel: "Pack Private Handoffs/legacy.md",
+            costCeilingMicroUsd: 0,
+            expiresAt: Date().addingTimeInterval(300),
+            approvalBindingV3: nil
+        )
+        #expect(legacyPreV3Prop.isLegacyPreV3Proposal)
+        #expect(throws: PersonalAgentHomeError.self) {
+            try legacyPreV3Prop.validateBindingV3ForApproval(livePolicy: authSnap, expectedStage: .finalPublish)
+        }
         #expect(Set([snapA.postureHash, snapB.postureHash, snapC.postureHash, snapD.postureHash]).count == 4)
 
         // 1. Local teardown (`networkRequirement == .none`) succeeds under LocalOnly and even when appsPaused == true.
