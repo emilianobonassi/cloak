@@ -7,6 +7,8 @@ pub mod eip712;
 pub mod journal;
 pub mod mcp;
 pub mod models;
+pub mod paid_flow;
+pub mod wallet;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
