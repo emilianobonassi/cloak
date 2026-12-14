@@ -96,7 +96,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     var mcpToolCount: Int {
         switch self {
         case .taskmarket: 19
-        case .bio: 12
+        case .bio: 20
         case .imd: 6
         case .pearl: 6
         case .arkhai: 5

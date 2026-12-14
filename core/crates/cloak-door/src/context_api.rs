@@ -517,7 +517,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     let required_scope: Option<ContextPermissionScope> = match n {
                         "cloak_regents_describe" | "cloak_regents_prepare" => None,
                         "cloak_mol_stage_upload" => Some(if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles }),
-                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" | "cloak_arkhai_propose_deal" => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_bio_stage_openlabs_post" | "cloak_bio_propose_openlabs_post" | "cloak_bio_propose_launch_action" | "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" | "cloak_mol_propose_tokenization" | "cloak_science_reconcile_op" | "cloak_arkhai_propose_deal" => Some(ContextPermissionScope::WriteDrafts),
                         "cloak_notebook_attach_file" => Some(ContextPermissionScope::ReadLibraryFiles),
                         "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => Some(ContextPermissionScope::ReadProjects),
                         _ if n.starts_with("cloak_notebook_") => Some(ContextPermissionScope::WriteDrafts),

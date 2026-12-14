@@ -277,7 +277,13 @@ struct LocalWorkWorkspaceView: View {
                 openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
             }
         case .bio:
-            BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook, onExternalURL: { confirmExternalURL = $0 })
+            BioWorkspaceView(
+                settings: settings,
+                supervisor: supervisor,
+                openNotebook: openNotebook,
+                openDraft: chatAvailable ? { brief in openDraft(brief, from: LocalWorkTab.bio.rawValue, tab: .bio) } : nil,
+                onExternalURL: { confirmExternalURL = $0 }
+            )
         case .yukon:
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             let resolvedYukon = BreakUIStore.shared.yukonStore ?? yukon

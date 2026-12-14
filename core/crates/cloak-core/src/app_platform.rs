@@ -1185,18 +1185,46 @@ pub fn collect_pending_proposals(
     let sci_path = data_dir.join("science").join("ops-journal.json");
     if let Ok(Some(ops)) = read_bounded_json::<Vec<ScienceOperation>>(&sci_path, DEFAULT_JOURNAL_MAX_BYTES) {
         for op in ops.into_iter().filter(|o| o.phase == ScienceOpPhase::Prepared) {
-            let needs_cloud = matches!(op.kind, ScienceOpKind::MoleculeStageUpload | ScienceOpKind::MoleculeRoleChange);
-            let blocked = offline_enforced || profile == SecurityProfile::LocalOnly || (needs_cloud && profile != SecurityProfile::PrivateCloud);
-            let reason = if needs_cloud && profile != SecurityProfile::PrivateCloud && !offline_enforced {
+            let requires_private_cloud = matches!(
+                op.kind,
+                ScienceOpKind::MoleculeStageUpload
+                    | ScienceOpKind::MoleculeRoleChange
+                    | ScienceOpKind::StageOpenLabsPost
+                    | ScienceOpKind::LaunchpadAction
+                    | ScienceOpKind::MoleculeTokenizationProposal
+            );
+            let is_local_draft_room = op
+                .target_lab_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("mol-local-"));
+            let blocked_by_posture = if is_local_draft_room
+                && matches!(
+                    op.kind,
+                    ScienceOpKind::MoleculeStageUpload | ScienceOpKind::MoleculeRoleChange
+                )
+            {
+                false
+            } else {
+                offline_enforced
+                    || profile == SecurityProfile::LocalOnly
+                    || (requires_private_cloud && profile != SecurityProfile::PrivateCloud)
+            };
+            let reason = if requires_private_cloud && profile != SecurityProfile::PrivateCloud && !offline_enforced {
                 "Bio & Molecule writes require All modes (PrivateCloud) with Offline Session off."
             } else {
                 "Blocked by Local only / Offline posture."
             };
             items.push(proposal_item(
-                op.op_id.to_string(), ("science", "Bio & Molecule", "localWork", "bio"), None,
-                op.summary.clone(), op.exact_effect.clone(), "Connected Agent",
-                if blocked { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
-                op.updated_at.to_rfc3339(), None, blocked.then(|| reason.into()),
+                op.op_id.to_string(),
+                ("science", "Bio & Molecule", "localWork", "bio"),
+                op.target_lab_id.clone(),
+                op.summary.clone(),
+                op.exact_effect.clone(),
+                op.proposed_by.clone().unwrap_or_else(|| "Connected Agent".into()),
+                if blocked_by_posture { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
+                op.updated_at.to_rfc3339(),
+                op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd),
+                blocked_by_posture.then(|| reason.into()),
             ));
         }
     }

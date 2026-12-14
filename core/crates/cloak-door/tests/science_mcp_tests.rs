@@ -62,12 +62,16 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     let allow_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: true, profile: SecurityProfile::LocalOnly, offline: false });
     let deny_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: false, profile: SecurityProfile::LocalOnly, offline: false });
 
-    // 1. tools/list exposes all 12 core science + 12 notebook tools.
+    // 1. tools/list exposes all 20 PRD science + 12 notebook tools.
     let list = call_mcp(&allow_b, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), None, false).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
-        "cloak_bio_search_research", "cloak_bio_research", "cloak_mol_list_labs", "cloak_mol_stage_upload",
-        "cloak_science_list_ops", "cloak_science_reconcile_op",
+        "cloak_bio_search_research", "cloak_bio_get_project", "cloak_bio_research", "cloak_bio_get_research_result",
+        "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_list_launches", "cloak_bio_propose_launch_action",
+        "cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files", "cloak_mol_stage_upload",
+        "cloak_mol_propose_upload", "cloak_mol_get_provenance", "cloak_mol_propose_role_change",
+        "cloak_mol_get_tokenization", "cloak_mol_propose_tokenization",
+        "cloak_science_list_ops", "cloak_science_get_op", "cloak_science_reconcile_op",
         "cloak_notebook_list", "cloak_notebook_create", "cloak_notebook_propose_cell_edit",
         "cloak_notebook_run_cells", "cloak_notebook_export",
     ] {
@@ -75,10 +79,21 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     }
 
     // 2. PermissionCenter denies unapproved callers on both Bio/Molecule and Notebook tools.
-    for tool in ["cloak_bio_search_research", "cloak_mol_list_labs", "cloak_notebook_list", "cloak_notebook_create"] {
-        let denied = call_mcp(&deny_b, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"query":"x","title":"T"}}}), None, false).await;
+    for tool in [
+        "cloak_bio_search_research", "cloak_bio_stage_openlabs_post", "cloak_mol_list_labs",
+        "cloak_mol_get_provenance", "cloak_mol_get_tokenization", "cloak_mol_propose_tokenization",
+        "cloak_notebook_list", "cloak_notebook_create",
+    ] {
+        let denied = call_mcp(&deny_b, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"query":"x","title":"T","body":"B","labId":"mol-local-draft-lab"}}}), None, false).await;
         assert_eq!(denied["error"]["data"]["code"], json!("permission_denied"), "{tool} bypassed PermissionCenter");
     }
+
+    // 2b. Legal acceptance via cloak_mol_propose_tokenization fails closed with legal_non_delegable.
+    let legal_err = call_mcp(&allow_b, json!({
+        "jsonrpc":"2.0","id":22,"method":"tools/call",
+        "params":{"name":"cloak_mol_propose_tokenization","arguments":{"labId":"mol-local-draft-lab","acceptLegalTerms":true}}
+    }), None, false).await;
+    assert_eq!(legal_err["error"]["data"]["code"], json!("legal_non_delegable"));
 
     // 3. Scientific safety boundary enforced end-to-end over JSON-RPC.
     let unsafe_res = call_mcp(&allow_b, json!({
@@ -123,6 +138,22 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
         "params":{"name":"cloak_notebook_create","arguments":{"title":"Blocked"}}
     }), Some(&valid.allowed_tools), true).await;
     assert_eq!(remote_nb_forbidden["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+
+    // Remote read-only bio lease can read tokenization/provenance/launches but cannot propose OpenLabs posts.
+    let read_lease = create_remote_mcp_lease(dir.path(), 8742, &RemoteMcpLeaseOptions {
+        label: "Bio Reader".into(), allow_bio_read: true, ..Default::default()
+    }, SecurityProfile::PrivateCloud, false).unwrap();
+    let read_valid = validate_remote_mcp_token(dir.path(), &read_lease.one_time_token, SecurityProfile::PrivateCloud, false).unwrap();
+    let tok_ok = call_mcp(&cloud_b, json!({
+        "jsonrpc":"2.0","id":8,"method":"tools/call",
+        "params":{"name":"cloak_mol_get_tokenization","arguments":{}}
+    }), Some(&read_valid.allowed_tools), true).await;
+    assert!(tok_ok["result"]["structuredContent"]["inspections"].as_array().is_some_and(|a| a.len() == 3));
+    let draft_forbidden = call_mcp(&cloud_b, json!({
+        "jsonrpc":"2.0","id":9,"method":"tools/call",
+        "params":{"name":"cloak_bio_stage_openlabs_post","arguments":{"title":"T","body":"B"}}
+    }), Some(&read_valid.allowed_tools), true).await;
+    assert_eq!(draft_forbidden["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
 }
 
 #[tokio::test]

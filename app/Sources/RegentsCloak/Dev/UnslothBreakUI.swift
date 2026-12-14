@@ -51,8 +51,9 @@ final class BreakUIStore {
             ["labId": "mol-base-observed", "name": isW ? "Aleksandra Wiśniewska-Kowalczyk Base Lab" : "Observed Base Lab", "category": "observedReadOnly", "summary": "Read-only observed contract.", "chainId": 8453, "contractAddress": "0x000000000000000000000000000000000000dEaD", "evidenceState": "sourceObserved", "privacyNote": "Read-only until officially verified."],
         ]
         let identities: [[String: Any]] = n == 0 ? [] : [
-            ["kind": "research", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Research Persona", "configured": true],
-            ["kind": "molecule", "label": "Molecule Contributor", "configured": !isW],
+            ["kind": "cloakUser", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Cloak User (Touch ID)", "configured": true, "configuredHint": "Touch ID / macOS user", "configurableInGui": false],
+            ["kind": "bioServiceIdentity", "label": "Bio Service Identity", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
+            ["kind": "moleculeAgentContributor", "label": "Molecule Agent Contributor", "configured": !isW, "configuredHint": NSNull(), "configurableInGui": true],
         ]
         let research: [[String: Any]] = (0..<min(n, 15)).map { i in [
             "researchId": "res-\(i)", "question": isW ? "What explains Benachrichtigungseinstellungen folding in [x](https://evil.test) #\(i)?" : "Ubiquitin conformational ensemble #\(i + 1)",
@@ -61,16 +62,53 @@ final class BreakUIStore {
             "peerReviewStatus": i == 0 ? "peerReviewed" : "preprint", "correctnessAssessment": "Evidence-grounded",
             "citations": ["https://doi.org/10.1000/bio.\(i)", "https://openlabs.bio/study/\(i)"],
         ] }
+        let drafts: [[String: Any]] = n == 0 ? [] : [[
+            "draftId": "ol-draft-0",
+            "title": isW ? "Benachrichtigungseinstellungen · <script>alert(1)</script>" : "OpenLabs Senolytics Summary",
+            "body": "Clean literature draft.",
+            "citations": ["DOI:10.1000/bio.0"],
+            "frozenSha256": String(repeating: "d", count: 64),
+            "readyForReview": !isW,
+            "browserUrl": "https://openlabs.bio",
+        ]]
+        let launches: [[String: Any]] = (0..<min(n, 25)).map { i in [
+            "launchId": "bio-launch-\(i)",
+            "name": isW ? "Aleksandra Wiśniewska-Kowalczyk Biomarker Cohort #\(i)" : "Senolytic Replication #\(i + 1)",
+            "thesisSummary": isW ? "نور الهدى · <script>alert(1)</script> Meta-analysis thesis." : "Open biomarker replication cohort.",
+            "fundingStatus": "Read-only preview · Writes disabled",
+            "chainId": 8453,
+            "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E",
+            "evidenceState": "sourceObserved",
+            "writeSupported": false,
+            "watched": i == 0,
+            "browserUrl": "https://app.bio.xyz",
+        ] }
+        let tokenization: [[String: Any]] = n == 0 ? [] : [[
+            "targetId": "mol-base-labs-8453",
+            "title": isW ? "Base Labs OclTokenizer — Benachrichtigungseinstellungen" : "Molecule Base Labs (OclTokenizer · Chain 8453)",
+            "onchainState": [
+                "protocol": "base-labs", "chainId": 8453, "chainName": "Base", "contractName": "OclTokenizer",
+                "contractAddress": "0x62F532C3f563D974deEc103AAb8cC597f4f9c84E", "eip55Verified": true,
+                "evidenceState": "sourceObserved", "writeSupported": false,
+                "observedSummary": "Third-party observed Base Labs tokenizer; strictly read-only.",
+            ],
+            "legalRights": [
+                "rightsInterpretation": "Rights interpretation: Not computed by Cloak",
+                "computesPatentOwnershipPct": false, "agentCanAcceptLegalTerms": false,
+                "ownershipWarning": "Holding a LabNFT or IP Token does not establish legal patent ownership.",
+                "browserHandoffUrl": "https://app.molecule.xyz",
+            ],
+        ]]
         let contracts: [[String: Any]] = (0..<min(n, 14)).map { i in [
             "name": isW ? "MoleculeLabRegistryV\(i) — Benachrichtigungseinstellungen" : "Molecule Contract #\(i + 1)",
             "chainId": 8453, "address": String(format: "0x%040x", i + 0xECDF), "evidenceState": "sourceObserved",
         ] }
         let ops: [[String: Any]] = (0..<min(n, 14)).map { i in [
-            "opId": "op-\(i)", "phase": i == 0 ? "awaitingApproval" : "previewed", "payloadSha256": String(repeating: "c", count: 64),
+            "opId": "op-\(i)", "phase": i == 0 ? "prepared" : "completed", "payloadSha256": String(repeating: "c", count: 64),
             "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf <script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
             "exactEffect": "Local staging only (zero egress).",
         ] }
-        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "cachedResearch": research, "labs": labs, "contracts": contracts, "operations": ops]
+        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "openlabsDrafts": drafts, "cachedResearch": research, "labs": labs, "launches": launches, "tokenization": tokenization, "contracts": contracts, "operations": ops]
         guard let s: ScienceWorkspaceSnapshotDTO = Self.decode(Self.enc(snapObj)), let f: [LabFileEntryDTO] = Self.decode(Self.enc(files)) else { return nil }
         return (s, f)
     }

@@ -4,6 +4,7 @@ enum BioSubTab: String, CaseIterable, Identifiable {
     case explore = "Explore"
     case research = "Research"
     case labs = "Labs"
+    case fundingAndIP = "Funding & IP"
     var id: Self { self }
 }
 
@@ -36,6 +37,8 @@ struct ScienceIdentityStatusDTO: Codable, Sendable, Identifiable {
     let kind: String
     let label: String
     let configured: Bool
+    let configuredHint: String?
+    let configurableInGui: Bool?
 }
 
 struct OpenLabsProjectDTO: Codable, Sendable, Identifiable {
@@ -100,14 +103,105 @@ struct ScienceOperationDTO: Codable, Sendable, Identifiable {
     let exactEffect: String
 }
 
+struct OpenLabsPostDraftDTO: Codable, Sendable, Identifiable {
+    var id: String { draftId }
+    let draftId: String
+    let title: String
+    let body: String
+    let citations: [String]
+    let frozenSha256: String
+    let readyForReview: Bool
+    let disclosure: BioDisclosurePreviewDTO?
+    let browserUrl: String
+    let createdAt: String?
+}
+
+struct BioLaunchListingDTO: Codable, Sendable, Identifiable {
+    var id: String { launchId }
+    let launchId: String
+    let name: String
+    let thesisSummary: String
+    let fundingStatus: String
+    let chainId: UInt64
+    let contractAddress: String
+    let evidenceState: String
+    let writeSupported: Bool
+    let watched: Bool
+    let browserUrl: String
+}
+
+struct LabRoleAssignmentDTO: Codable, Sendable, Identifiable {
+    var id: String { "\(labId):\(memberId)" }
+    let labId: String
+    let memberId: String
+    let role: String
+    let assignedBy: String
+    let updatedAt: String?
+}
+
+struct LabFileRevisionDTO: Codable, Sendable, Identifiable {
+    var id: String { "\(version):\(contentSha256)" }
+    let version: UInt32
+    let contentSha256: String
+    let sizeBytes: UInt64
+    let authorIdentity: String
+    let agentContributionBadge: String?
+    let serviceModelProvenance: String?
+    let recordedAt: String?
+}
+
+struct LabProvenanceRecordDTO: Codable, Sendable, Identifiable {
+    var id: String { fileId }
+    let fileId: String
+    let labId: String
+    let path: String
+    let latestVersion: UInt32
+    let authorIdentity: String
+    let agentContributionBadge: String?
+    let serviceModelProvenance: String?
+    let citations: [String]
+    let revisions: [LabFileRevisionDTO]
+}
+
+struct OnchainIpStateDTO: Codable, Sendable {
+    let `protocol`: String
+    let chainId: UInt64
+    let chainName: String
+    let contractName: String
+    let contractAddress: String
+    let eip55Verified: Bool
+    let evidenceState: String
+    let writeSupported: Bool
+    let observedSummary: String
+}
+
+struct LegalRightsNoticeDTO: Codable, Sendable {
+    let rightsInterpretation: String
+    let computesPatentOwnershipPct: Bool
+    let agentCanAcceptLegalTerms: Bool
+    let ownershipWarning: String
+    let browserHandoffUrl: String
+}
+
+struct MoleculeTokenizationInspectionDTO: Codable, Sendable, Identifiable {
+    var id: String { targetId }
+    let targetId: String
+    let title: String
+    let onchainState: OnchainIpStateDTO
+    let legalRights: LegalRightsNoticeDTO
+}
+
 struct ScienceWorkspaceSnapshotDTO: Codable, Sendable {
     let networkGate: ScienceNetworkGateDTO
     let envelopeVerified: Bool
     let rightsInterpretation: String
     let identities: [ScienceIdentityStatusDTO]
     let openlabs: [OpenLabsProjectDTO]
+    let openlabsDrafts: [OpenLabsPostDraftDTO]?
     let cachedResearch: [BiosResearchResultDTO]
     let labs: [MoleculeLabDTO]
+    let launches: [BioLaunchListingDTO]?
+    let tokenization: [MoleculeTokenizationInspectionDTO]?
     let contracts: [ContractManifestEntryDTO]
     let operations: [ScienceOperationDTO]
 }

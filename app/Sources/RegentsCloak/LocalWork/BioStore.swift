@@ -40,6 +40,75 @@ enum ScienceUI {
             .lineLimit(lineLimit)
             .fixedSize(horizontal: false, vertical: true)
     }
+
+    static func evidenceStatus(_ raw: String, readOnlySuffix: Bool = false) -> (title: String, tone: Tone) {
+        switch raw {
+        case "liveVerified":
+            ("Live-verified", .ready)
+        case "sourceObserved":
+            (readOnlySuffix ? "Source-observed (Read-Only)" : "Source-observed", .attention)
+        default:
+            ("Documented", .off)
+        }
+    }
+
+    static func opPhaseStatus(_ raw: String) -> (title: String, tone: Tone) {
+        switch raw {
+        case "prepared", "awaitingApproval": ("Needs Approval", .attention)
+        case "approved": ("Approved", .working)
+        case "completed": ("Completed", .ready)
+        case "reconciling": ("Reconciling", .attention)
+        case "cancelled": ("Cancelled", .off)
+        case "failed": ("Failed", .blocked)
+        default: (raw.capitalized, .off)
+        }
+    }
+
+    static func roleLabel(_ raw: String) -> String {
+        switch raw {
+        case "owner": "Owner"
+        case "contributor": "Contributor"
+        case "viewer": "Viewer"
+        case "agentContributor": "Agent Contributor"
+        default: raw
+        }
+    }
+
+    static func bibtexEntry(id: String, title: String, author: String, citations: [String]) -> String {
+        let key = id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }
+        let safeKey = String(key).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let citeKey = safeKey.isEmpty ? "cloak_bio_note" : safeKey
+        let cleanTitle = title.replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")
+        let cleanAuthor = author.replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")
+        let note = citations.joined(separator: "; ").replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")
+        return """
+        @misc{\(citeKey),
+          title = {\(cleanTitle)},
+          author = {\(cleanAuthor)},
+          note = {\(note)}
+        }
+        """
+    }
+
+    @MainActor
+    static func externalLinkButton(
+        _ title: String,
+        url: URL,
+        controlSize: ControlSize = .small,
+        onExternalURL: @escaping (URL) -> Void
+    ) -> some View {
+        Button {
+            onExternalURL(url)
+        } label: {
+            HStack(spacing: 4) {
+                Text(verbatim: title)
+                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
+            }
+        }
+        .buttonStyle(.cloakPush)
+        .controlSize(controlSize)
+        .help("Open \(url.host ?? url.absoluteString) in your default browser")
+    }
 }
 
 struct BioEnvCheckItem: Sendable, Identifiable {
@@ -63,6 +132,8 @@ final class BioStore {
     var snap: ScienceWorkspaceSnapshotDTO?
     var selectedLabID = "mol-local-draft-lab"
     var labFiles: [LabFileEntryDTO] = []
+    var labRoles: [LabRoleAssignmentDTO] = []
+    var labProvenance: [LabProvenanceRecordDTO] = []
 
     var privacyProfile: BioPrivacyProfileOption = .localOnly {
         didSet { if oldValue != privacyProfile { researchPreview = nil } }
@@ -72,6 +143,12 @@ final class BioStore {
     var researchQuestion = "" { didSet { if oldValue != researchQuestion { researchPreview = nil } } }
     var researchQueryKind = "papers" { didSet { if oldValue != researchQueryKind { researchPreview = nil } } }
     var researchPreview: BioResearchPreviewResponseDTO?
+    var noteSynthesisDraft = ""
+    var noteCitationsDraft = ""
+    var openLabsDraftTitle = ""
+    var openLabsDraftBody = ""
+    var openLabsDraftCitations = ""
+    var stagedOpenLabsDraft: OpenLabsPostDraftDTO?
     var stagedPayload: StagedSciencePayloadDTO?
     var customPrivateTerms = ""
     var inlineDraftName = "assay-note.md"
@@ -168,17 +245,23 @@ final class BioStore {
         let gen = syncGeneration
         let cfg = gateParams()
         let labID = selectedLabID
-        struct FilesRes: Decodable, Sendable { let files: [LabFileEntryDTO] }
-        let res: (ScienceWorkspaceSnapshotDTO, [LabFileEntryDTO])? = await tracked {
+        struct LabBundleRes: Decodable, Sendable {
+            let files: [LabFileEntryDTO]
+            let roles: [LabRoleAssignmentDTO]?
+            let provenance: [LabProvenanceRecordDTO]?
+        }
+        let res: (ScienceWorkspaceSnapshotDTO, LabBundleRes)? = await tracked {
             let workspace: ScienceWorkspaceSnapshotDTO = try await ScienceFFI.call("science.update_config", cfg)
             let resolved = workspace.labs.first(where: { $0.labId == labID })?.labId
                 ?? workspace.labs.first?.labId ?? labID
-            let files: FilesRes = try await ScienceFFI.call("molecule.list_files", ["dataDir": dataDir, "labId": resolved])
-            return (workspace, files.files)
+            let bundle: LabBundleRes = try await ScienceFFI.call("molecule.list_files", ["dataDir": dataDir, "labId": resolved])
+            return (workspace, bundle)
         }
-        guard gen == syncGeneration, let (workspace, files) = res else { return }
+        guard gen == syncGeneration, let (workspace, bundle) = res else { return }
         snap = workspace
-        labFiles = files
+        labFiles = bundle.files
+        labRoles = bundle.roles ?? []
+        labProvenance = bundle.provenance ?? []
         if let first = workspace.labs.first?.labId,
            !workspace.labs.contains(where: { $0.labId == selectedLabID }) {
             selectedLabID = first
@@ -225,9 +308,28 @@ final class BioStore {
         await stageLabFile(at: url)
     }
 
-    func stageLabFile(at url: URL) async {
+    private func performStageUpload(args baseArgs: [String: Any], targetLab: String, draftLabel: Bool) async {
         stageGeneration &+= 1
         let gen = stageGeneration
+        var args = baseArgs
+        let terms = parsedPrivateTerms()
+        if !terms.isEmpty { args["privateTerms"] = terms }
+        if let staged: StagedSciencePayloadDTO = await tracked({
+            try await ScienceFFI.call("molecule.stage_upload", args)
+        }), gen == stageGeneration, selectedLabID == targetLab {
+            stagedPayload = staged
+            let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
+            if staged.readyForReview {
+                noticeText = draftLabel
+                    ? "X-Ray passed for draft \(staged.fileName) — ready to queue for approval."
+                    : "X-Ray passed: \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(12))…) frozen for review."
+            } else {
+                noticeText = "X-Ray blocked \(staged.fileName): secrets, corpus overlap, or private terms detected."
+            }
+        }
+    }
+
+    func stageLabFile(at url: URL) async {
         let targetLab = selectedLabID
         let ext = url.pathExtension.lowercased()
         let mime = switch ext {
@@ -239,43 +341,140 @@ final class BioStore {
         case "pdb", "fasta", "fa", "a3m", "py", "txt": "text/plain"
         default: "application/octet-stream"
         }
-        var args: [String: Any] = [
-            "dataDir": dataDir, "labId": targetLab,
-            "fileName": url.lastPathComponent, "mimeType": mime, "sourcePath": url.path,
-        ]
-        let terms = parsedPrivateTerms()
-        if !terms.isEmpty { args["privateTerms"] = terms }
-        if let staged: StagedSciencePayloadDTO = await tracked({
-            try await ScienceFFI.call("molecule.stage_upload", args)
-        }), gen == stageGeneration, selectedLabID == targetLab {
-            stagedPayload = staged
-            let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
-            noticeText = staged.readyForReview
-                ? "X-Ray passed: \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(12))…) frozen for review."
-                : "X-Ray blocked \(staged.fileName): secrets, corpus overlap, or private terms detected."
-        }
+        await performStageUpload(
+            args: [
+                "dataDir": dataDir, "labId": targetLab,
+                "fileName": url.lastPathComponent, "mimeType": mime, "sourcePath": url.path,
+            ],
+            targetLab: targetLab,
+            draftLabel: false
+        )
     }
 
     func stageInlineDraft() async {
         let text = inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        stageGeneration &+= 1
-        let gen = stageGeneration
         let targetLab = selectedLabID
         let name = ScienceUI.nonEmpty(inlineDraftName, "assay-note.md")
+        await performStageUpload(
+            args: [
+                "dataDir": dataDir, "labId": targetLab,
+                "fileName": name, "mimeType": "text/markdown", "inlineContent": text,
+            ],
+            targetLab: targetLab,
+            draftLabel: true
+        )
+    }
+
+    func saveLocalResearchNote() async {
+        let q = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        let cites = noteCitationsDraft
+            .split(whereSeparator: { $0 == "\n" || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let args: [String: Any] = [
+            "dataDir": dataDir,
+            "question": q,
+            "queryKind": researchQueryKind,
+            "synthesisMarkdown": noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            "citations": cites,
+        ]
+        if let saved: BiosResearchResultDTO = await tracked({
+            try await ScienceFFI.call("bio.save_research_note", args)
+        }) {
+            noteSynthesisDraft = ""
+            noteCitationsDraft = ""
+            noticeText = "Saved '\(saved.question.prefix(64))' to your local research notebook."
+            await syncAndLoad()
+        }
+    }
+
+    func deleteLocalResearchNote(id: String) async {
+        struct DelRes: Decodable, Sendable { let deleted: Bool }
+        if let res: DelRes = await tracked({
+            try await ScienceFFI.call("bio.delete_research_note", ["dataDir": dataDir, "researchId": id])
+        }), res.deleted {
+            noticeText = "Removed local research note."
+            await syncAndLoad()
+        }
+    }
+
+    func stageOpenLabsDraft() async {
+        let title = openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !body.isEmpty else { return }
+        let cites = openLabsDraftCitations
+            .split(whereSeparator: { $0 == "\n" || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         var args: [String: Any] = [
-            "dataDir": dataDir, "labId": targetLab,
-            "fileName": name, "mimeType": "text/markdown", "inlineContent": text,
+            "dataDir": dataDir, "title": title, "body": body, "citations": cites,
         ]
         let terms = parsedPrivateTerms()
         if !terms.isEmpty { args["privateTerms"] = terms }
-        if let staged: StagedSciencePayloadDTO = await tracked({
-            try await ScienceFFI.call("molecule.stage_upload", args)
-        }), gen == stageGeneration, selectedLabID == targetLab {
-            stagedPayload = staged
-            noticeText = staged.readyForReview
-                ? "X-Ray passed for draft \(staged.fileName) — ready to queue for lab approval."
-                : "X-Ray blocked draft \(staged.fileName): inspect highlighted findings below."
+        if let draft: OpenLabsPostDraftDTO = await tracked({
+            try await ScienceFFI.call("bio.stage_openlabs_post", args)
+        }) {
+            stagedOpenLabsDraft = draft
+            noticeText = draft.readyForReview
+                ? "OpenLabs draft cleared disclosure scan (sha256 \(draft.frozenSha256.prefix(12))…)."
+                : "OpenLabs draft blocked by disclosure scan — review highlighted findings."
+            await syncAndLoad()
+        }
+    }
+
+    func proposeOpenLabsDraft(_ draft: OpenLabsPostDraftDTO) async {
+        if let op: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("bio.propose_openlabs_post", ["dataDir": dataDir, "draftId": draft.draftId])
+        }) {
+            noticeText = "Queued '\(op.summary)' for human review before browser handoff."
+            await syncAndLoad()
+        }
+    }
+
+    func createLocalLab(name: String, summary: String) async {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if let created: MoleculeLabDTO = await tracked({
+            try await ScienceFFI.call("molecule.create_local_lab", [
+                "dataDir": dataDir, "name": clean, "summary": summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            ])
+        }) {
+            selectedLabID = created.labId
+            noticeText = "Created local confidential data room '\(created.name)'."
+            await syncAndLoad()
+        }
+    }
+
+    func toggleLaunchWatchlist(launchID: String) async {
+        struct WatchRes: Decodable, Sendable { let launches: [BioLaunchListingDTO] }
+        if let _: WatchRes = await tracked({
+            try await ScienceFFI.call("bio.toggle_launch_watchlist", ["dataDir": dataDir, "launchId": launchID])
+        }) {
+            await syncAndLoad()
+        }
+    }
+
+    func configureIdentity(kind: String, secret: String) async -> Bool {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let updated: ScienceIdentityStatusDTO = await tracked({
+            try await ScienceFFI.call("science.configure_identity", ["dataDir": dataDir, "kind": kind, "secret": trimmed])
+        }) {
+            noticeText = "Saved isolated credential for \(updated.label) (owner-only 0600, never exposed to agents)."
+            await syncAndLoad()
+            return true
+        }
+        return false
+    }
+
+    func clearIdentity(kind: String) async {
+        if let updated: ScienceIdentityStatusDTO = await tracked({
+            try await ScienceFFI.call("science.clear_identity", ["dataDir": dataDir, "kind": kind])
+        }) {
+            noticeText = "Cleared local credential for \(updated.label)."
+            await syncAndLoad()
         }
     }
 

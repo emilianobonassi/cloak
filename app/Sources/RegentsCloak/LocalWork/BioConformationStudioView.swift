@@ -78,8 +78,7 @@ struct BioHardwareGaugeStrip: View {
                     Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
                 }.buttonStyle(.cloakProminent).controlSize(.small)
                 if let url = model?.repositoryURL {
-                    Button("Hugging Face") { onExternalURL(url) }
-                        .buttonStyle(.cloakPush).controlSize(.small)
+                    ScienceUI.externalLinkButton("Hugging Face", url: url, onExternalURL: onExternalURL)
                 }
             }
         }

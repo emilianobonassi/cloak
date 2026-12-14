@@ -1777,7 +1777,72 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             };
             c.preview_literature_research(&r).map_err(err)
         }
-        "molecule.list_files" => Ok(json!({"files": cloak_core::ScienceController::open(&dir).map_err(err)?.list_files(req("labId")?).map_err(err)?})),
+        "bio.save_research_note" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let cites = params
+                .get("citations")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            val(c
+                .save_research_note(
+                    req("question")?,
+                    opt("queryKind").unwrap_or("papers"),
+                    opt("synthesisMarkdown").unwrap_or(""),
+                    cites,
+                    opt("peerReviewStatus"),
+                )
+                .map_err(err)?)
+        }
+        "bio.delete_research_note" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"deleted": c.delete_research_note(req("researchId")?).map_err(err)?}))
+        }
+        "bio.stage_openlabs_post" => {
+            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
+                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        c.config.private_terms.push(t.into());
+                    }
+                }
+            }
+            let cites = params
+                .get("citations")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            val(c.stage_openlabs_post(req("title")?, req("body")?, cites, &[]).map_err(err)?)
+        }
+        "bio.propose_openlabs_post" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.propose_openlabs_post(req("draftId")?, None).map_err(err)?)
+        }
+        "bio.toggle_launch_watchlist" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"launches": c.toggle_launch_watchlist(req("launchId")?).map_err(err)?}))
+        }
+        "molecule.create_local_lab" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.create_local_lab(req("name")?, opt("summary").unwrap_or("")).map_err(err)?)
+        }
+        "molecule.list_files" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let lab_id = req("labId")?;
+            Ok(json!({
+                "files": c.list_files(lab_id).map_err(err)?,
+                "roles": c.list_roles(lab_id).map_err(err)?,
+                "provenance": c.get_provenance(lab_id, None).map_err(err)?,
+            }))
+        }
+        "molecule.get_provenance" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"provenance": c.get_provenance(req("labId")?, opt("fileId")).map_err(err)?}))
+        }
+        "molecule.get_tokenization" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"inspections": c.inspect_tokenization(opt("targetId")).map_err(err)?}))
+        }
         "molecule.stage_upload" => {
             let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
             if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
@@ -1798,12 +1863,23 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
             val(c.propose_role_change(req("labId")?, req("memberId")?, req("role")?).map_err(err)?)
         }
+        "science.configure_identity" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
+            val(c.configure_identity(kind, req("secret")?).map_err(err)?)
+        }
+        "science.clear_identity" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
+            val(c.clear_identity(kind).map_err(err)?)
+        }
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
         "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         "science.approve_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
             let human_confirmed = params.get("humanConfirmed").and_then(Value::as_bool).unwrap_or(false);
-            val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.approve_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.approve_and_apply_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
         }
         "science.cancel_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;

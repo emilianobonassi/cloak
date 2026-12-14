@@ -55,7 +55,7 @@ struct BioMoleculeAndNotebookFFITests {
 
         struct ToolsRes: Decodable { let tools: [ToolName]; struct ToolName: Decodable { let name: String } }
         let sciTools: ToolsRes = try CloakFFI.invoke("science.mcp_tools", params: [String: String]())
-        #expect(sciTools.tools.count == 12)
+        #expect(sciTools.tools.count == 20)
     }
 
     @Test("Notebooks FFI enforce SourceOnly default, loopback token launch, Bio consumer, and 12 MCP tools")
@@ -348,7 +348,75 @@ struct BioMoleculeAndNotebookFFITests {
         let approved: OpRes = try CloakFFI.invoke("science.approve_op", params: ApproveReq(
             dataDir: dir.path, opId: roleOp.opId, expectedPayloadSha256: roleOp.payloadSha256, humanConfirmed: true
         ))
-        #expect(approved.phase == "approved")
+        #expect(approved.phase == "completed")
+    }
+
+    @Test("Phases 2, 3, 4 & 6 FFI enforce identity redaction, local labs, OpenLabs drafts, Launchpad watchlist & IP separation")
+    func bioMoleculePhases2To6FFIRoundTrip() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Phase 2: Owner-only identity custody never leaks raw secrets in snapshot.
+        struct ConfigIdentReq: Encodable { let dataDir, kind, secret: String }
+        struct IdentStatus: Decodable { let kind: String; let configured: Bool }
+        let savedIdent: IdentStatus = try CloakFFI.invoke(
+            "science.configure_identity",
+            params: ConfigIdentReq(dataDir: dir.path, kind: "bioServiceIdentity", secret: "bios_secret_key_9988776655")
+        )
+        #expect(savedIdent.configured == true)
+        let snapParams = String(decoding: try JSONSerialization.data(withJSONObject: ["dataDir": dir.path]), as: UTF8.self)
+        let snapRaw = try CloakFFI.invokeRawJSONData("science.snapshot", rawParamsJSON: snapParams)
+        #expect(!String(decoding: snapRaw, as: UTF8.self).contains("bios_secret_key_9988776655"))
+
+        // Phase 2: Local Research Notebook persistence.
+        struct NoteReq: Encodable { let dataDir, question, queryKind, synthesisMarkdown: String; let citations: [String] }
+        struct NoteOut: Decodable { let researchId, correctnessAssessment: String }
+        let note: NoteOut = try CloakFFI.invoke("bio.save_research_note", params: NoteReq(
+            dataDir: dir.path, question: "Published senolytic biomarkers?", queryKind: "papers",
+            synthesisMarkdown: "Local bibliography summary.", citations: ["DOI:10.1000/test"]
+        ))
+        #expect(note.correctnessAssessment == "Not Evaluated by Cloak")
+
+        // Phase 3: Local lab room creation + persisted file upload & provenance.
+        struct NewLabReq: Encodable { let dataDir, name, summary: String }
+        struct LabOut: Decodable { let labId, category: String }
+        let lab: LabOut = try CloakFFI.invoke("molecule.create_local_lab", params: NewLabReq(
+            dataDir: dir.path, name: "Aging Cohort Room", summary: "Confidential local room"
+        ))
+        #expect(lab.category == "localDraft")
+
+        // Phase 4: OpenLabs draft staging.
+        struct DraftReq: Encodable { let dataDir, title, body: String; let citations: [String] }
+        struct DraftOut: Decodable { let draftId: String; let readyForReview: Bool }
+        let draft: DraftOut = try CloakFFI.invoke("bio.stage_openlabs_post", params: DraftReq(
+            dataDir: dir.path, title: "Open Proteomics Note", body: "Clean evidence summary.", citations: ["DOI:10.1000/p"]
+        ))
+        #expect(draft.readyForReview == true)
+
+        // Phase 6: Bio Launchpad watchlist + Molecule tokenization inspector separation.
+        struct WatchReq: Encodable { let dataDir, launchId: String }
+        struct WatchOut: Decodable { let launches: [Launch]; struct Launch: Decodable { let launchId: String; let watched: Bool; let writeSupported: Bool } }
+        let watched: WatchOut = try CloakFFI.invoke("bio.toggle_launch_watchlist", params: WatchReq(
+            dataDir: dir.path, launchId: "bio-launch-senolytics-meta"
+        ))
+        #expect(watched.launches.first(where: { $0.launchId == "bio-launch-senolytics-meta" })?.watched == true)
+        #expect(watched.launches.allSatisfy { !$0.writeSupported })
+
+        struct TokReq: Encodable { let dataDir: String }
+        struct TokOut: Decodable {
+            let inspections: [Item]
+            struct Item: Decodable {
+                let legalRights: Legal
+                struct Legal: Decodable { let rightsInterpretation: String; let computesPatentOwnershipPct: Bool; let agentCanAcceptLegalTerms: Bool }
+            }
+        }
+        let tok: TokOut = try CloakFFI.invoke("molecule.get_tokenization", params: TokReq(dataDir: dir.path))
+        #expect(tok.inspections.count == 3)
+        #expect(tok.inspections.allSatisfy {
+            $0.legalRights.rightsInterpretation == "Rights interpretation: Not computed by Cloak"
+                && !$0.legalRights.computesPatentOwnershipPct
+                && !$0.legalRights.agentCanAcceptLegalTerms
+        })
     }
 
     @Test("UnifiedLineDiff preserves unchanged middle context on multi-hunk edits and flags truncation")
