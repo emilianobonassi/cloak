@@ -240,33 +240,41 @@ function shSingleQuote(raw: string): string {
   return `'${raw.replace(/'/g, `'"'"'`)}'`;
 }
 
+function psDoubleQuote(raw: string): string {
+  return `"${raw.replace(/[`"$]/g, "`$&")}"`;
+}
+
 export function buildGuardedAgentCommand(opts: {
   track: YukonTrack;
   agent: string;
   lens: YukonLens;
   doorPort: number;
   platform: "windows" | "macos" | "linux";
+  apiKey?: string;
 }): string {
   const safeAgent = ["claude", "codex", "opencode", "pi"].includes(opts.agent) ? opts.agent : "claude";
   const bench = safeShellLine(opts.track.name, 120);
   const title = safeShellLine(opts.track.title, 120);
+  const key = safeShellLine(opts.apiKey || "<cloak-app-key>", 200) || "<cloak-app-key>";
   const header = [
     "# Copy-only guarded Cloak Incognito research command (never auto-run by Cloak)",
     `# Track: ${title} (${opts.track.id.toLowerCase()}) · Lens: ${opts.lens} · trace_capture=off`,
   ].join("\n");
   if (opts.platform === "windows") {
+    const psKey = psDoubleQuote(key);
     return [
       header,
       `$env:ANTHROPIC_BASE_URL="http://127.0.0.1:${opts.doorPort}"`,
       `$env:OPENAI_BASE_URL="http://127.0.0.1:${opts.doorPort}/v1"`,
-      `$env:ANTHROPIC_API_KEY="<cloak-app-key>"; $env:OPENAI_API_KEY="<cloak-app-key>"`,
+      `$env:ANTHROPIC_API_KEY=${psKey}; $env:OPENAI_API_KEY=${psKey}`,
       `$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"`,
       `# Review editablePaths and Daily Spend Cap in Cloak before running ${safeAgent} against ${bench}`,
     ].join("\n");
   }
+  const shKey = shSingleQuote(key);
   return [
     header,
-    `ANTHROPIC_BASE_URL=http://127.0.0.1:${opts.doorPort} OPENAI_BASE_URL=http://127.0.0.1:${opts.doorPort}/v1 ANTHROPIC_API_KEY='<cloak-app-key>' OPENAI_API_KEY='<cloak-app-key>' CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ${shSingleQuote(safeAgent)} # benchmark=${shSingleQuote(bench)}`,
+    `ANTHROPIC_BASE_URL=http://127.0.0.1:${opts.doorPort} OPENAI_BASE_URL=http://127.0.0.1:${opts.doorPort}/v1 ANTHROPIC_API_KEY=${shKey} OPENAI_API_KEY=${shKey} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ${shSingleQuote(safeAgent)} # benchmark=${shSingleQuote(bench)}`,
   ].join("\n");
 }
 

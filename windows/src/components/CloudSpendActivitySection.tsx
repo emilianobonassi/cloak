@@ -70,10 +70,10 @@ export function CloudSpendActivitySection({ recentReceipts, onAnnounce }: { rece
               return (
                 <div key={r.id} className="flex items-center justify-between gap-3 px-3 py-2 text-[12px]">
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 truncate font-medium" title={r.service}>{r.service}</span>{r.fundingKind === "accountCredit" && <StatusPill tone="neutral">Account credit</StatusPill>}{r.costSource === "reported" && <StatusPill tone="green">Reported</StatusPill>}{r.costSource === "unknown" && <StatusPill tone="amber">Unknown</StatusPill>}</div>
-                    <p className="min-w-0 truncate text-[11px] text-muted" title={rail}>{rail} · {formatDateTime(r.timestamp)}</p>
+                    <div className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 truncate font-medium" title={r.service}>{r.service}</span>{r.costSource === "unknown" && <StatusPill tone="amber">Unknown</StatusPill>}</div>
+                    <p className="min-w-0 truncate text-[11px] text-muted" title={rail}>{rail}{r.fundingKind === "accountCredit" ? " · Account credit" : ""} · {formatDateTime(r.timestamp)}</p>
                   </div>
-                  <div className="text-right shrink-0 tabular-nums"><p className="font-semibold">{r.usageDetailSummary ?? formatMicroUsd(r.actualChargeMicroUsd ?? r.authorizedMaxMicroUsd)}</p><p className="text-[11px] text-sec">{r.status}</p></div>
+                  <div className="text-right shrink-0 tabular-nums"><p className="font-semibold">{r.usageDetailSummary ?? formatMicroUsd(r.actualChargeMicroUsd ?? r.authorizedMaxMicroUsd)}</p><p className="text-[11px] text-sec">{r.status ? r.status[0].toUpperCase() + r.status.slice(1).replaceAll("_", " ") : ""}</p></div>
                 </div>
               );
             })}

@@ -39,16 +39,16 @@ export function parseNearModels(raw: unknown): NearModel[] {
     const pricing = rec(item.pricing), features = strs(item.supported_features) ?? [];
     return [{ id, name, contextLength: Number.isInteger(item.context_length) ? (item.context_length as number) : null, input: num(pricing?.input), output: num(pricing?.output), images: inputs?.includes("image") ?? false, tools: features.includes("tools"), red }];
   });
-  if (!parsed.length) throw new Error("NEAR returned no ready Confidential TEE models");
+  if (!parsed.length) throw new Error("NEAR returned no ready encrypted cloud models.");
   return parsed.sort((a, b) => a.red !== b.red ? (a.red ? 1 : -1) : ((ia, ib) => ia >= 0 && ib >= 0 ? ia - ib : ia >= 0 ? -1 : ib >= 0 ? 1 : a.name.localeCompare(b.name, undefined, { numeric: true }))(NEAR_ORDER.indexOf(a.id), NEAR_ORDER.indexOf(b.id)));
 }
 export const nearRows = (models: NearModel[]): ModelRow[] => models.map((m) => row(m.id, m.name, [
   m.contextLength && m.contextLength > 0 && (m.contextLength >= 1_000_000 ? `${Number.isInteger(m.contextLength / 1_048_576) ? m.contextLength / 1_048_576 : (m.contextLength / 1_048_576).toFixed(1)}M ctx` : `${Math.floor(m.contextLength / 1024)}K ctx`),
   m.input !== null && m.output !== null && `$${m.input.toFixed(2)} / $${m.output.toFixed(2)} per 1M`,
   m.images && "Vision", m.tools && "Tools", m.red && "NEAR AI Red",
-], "Confidential TEE"));
+], "Encrypted Cloud"));
 
-export const parseVeniceModels = (raw: unknown): VeniceModel[] => requireData(raw, "the model list did not read").flatMap((v): VeniceModel[] => {
+export const parseVeniceModels = (raw: unknown): VeniceModel[] => requireData(raw, "Couldn't load the model list. Try again.").flatMap((v): VeniceModel[] => {
   const entry = rec(v), spec = rec(entry?.model_spec), cap = rec(spec?.capabilities), pricing = rec(spec?.pricing);
   const input = rec(pricing?.input)?.usd, output = rec(pricing?.output)?.usd, dep = spec?.deprecation == null ? null : rec(spec.deprecation);
   if (!entry || !spec || typeof entry.id !== "string" || entry.type !== "text" || typeof spec.name !== "string" || (spec.privacy !== "private" && spec.privacy !== "anonymized") || typeof spec.offline !== "boolean" || !Number.isInteger(spec.availableContextTokens) || typeof cap?.supportsTeeAttestation !== "boolean" || typeof input !== "number" || typeof output !== "number" || (dep !== null && typeof dep.autoRemap !== "boolean")) return [];
@@ -65,7 +65,7 @@ export const veniceDefault = (models: VeniceModel[] | null, picked: string | und
 export const BOUNDLESS_DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731";
 export const PHALA_DEFAULT_MODEL = "qwen/qwen3.8-27b";
 export const parseBoundlessModels = (raw: unknown): BoundlessModel[] => {
-  const err = "the provider's models did not read";
+  const err = "Couldn't load the model list. Try again.";
   return requireData(raw, err).flatMap((v): BoundlessModel[] => {
     const entry = rec(v);
     if (!entry || typeof entry.id !== "string") throw new Error(err);
@@ -79,9 +79,9 @@ export const boundlessRows = (models: BoundlessModel[]): ModelRow[] => [...model
 
 const ZKAPI_PREFERRED = ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-5.6-terra", "openai/gpt-5.6-luna", "x-ai/grok-4.7", "google/gemini-3.8-flash", "deepseek/deepseek-v4.1-flash", "qwen/qwen3.8-flash"];
 const ZKAPI_RECOMMENDED = ["anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "openai/gpt-5.6-terra-pro", "openai/gpt-5.6-sol", "openai/gpt-5.6-terra", "x-ai/grok-4.7", "qwen/qwen3.8-max-prime", "anthropic/claude-haiku-5.5", "openai/gpt-5.6-luna", "google/gemini-3.8-flash", "deepseek/deepseek-v4.1-flash"];
-export const parseZkapiModels = (raw: unknown): ZkapiModel[] => requireData(raw, "the model list did not read").map((v) => {
+export const parseZkapiModels = (raw: unknown): ZkapiModel[] => requireData(raw, "Couldn't load the model list. Try again.").map((v) => {
   const entry = rec(v), cap = entry?.oaRequestLimitMicroUsd;
-  if (!entry || typeof entry.id !== "string" || typeof cap !== "number" || !Number.isInteger(cap) || cap < 0) throw new Error("the model list did not read");
+  if (!entry || typeof entry.id !== "string" || typeof cap !== "number" || !Number.isInteger(cap) || cap < 0) throw new Error("Couldn't load the model list. Try again.");
   return { id: entry.id, cap };
 });
 export const zkapiRows = (models: ZkapiModel[]): ModelRow[] => {
@@ -110,5 +110,5 @@ export const parseSurplusModels = (raw: unknown): SurplusModel[] => {
   });
   return parsed.length ? parsed : SURPLUS_CATALOG;
 };
-export const surplusRows = (models: SurplusModel[]): ModelRow[] => models.map((m) => row(m.id, `${m.name} (${m.id})`, [m.discountPct && m.discountPct > 0 && `${Math.round(m.discountPct)}% off`, m.zdr && "ZDR", m.input !== null && m.output !== null && price(m.input, m.output)], "Surplus Intelligence"));
+export const surplusRows = (models: SurplusModel[]): ModelRow[] => models.map((m) => row(m.id, `${m.name} (${m.id})`, [m.discountPct && m.discountPct > 0 && `${Math.round(m.discountPct)}% off`, m.zdr && "No-logging", m.input !== null && m.output !== null && price(m.input, m.output)], "Surplus Intelligence"));
 export const localModelName = (model: string) => lastSeg(model).replace(/\.gguf/gi, "").replaceAll("_", " ");

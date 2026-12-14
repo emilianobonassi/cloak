@@ -34,21 +34,21 @@ export interface CloudProviderMeta {
 }
 
 export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
-  { route: "zkapi", title: "Anon Inference", subtitle: () => "Unlinkable zkAPI · ETH deposit", tab: "zkapi", group: "private" },
-  { route: "near", title: "NEAR TEE", subtitle: () => "Sealed hardware · NEAR key", tab: "near", group: "private" },
-  { route: "phala", title: "Phala", subtitle: () => "Verified TEE · Phala key", tab: "phala", group: "private" },
+  { route: "zkapi", title: "Anon Inference", subtitle: () => "Anonymous · ETH deposit", tab: "zkapi", group: "private" },
+  { route: "near", title: "NEAR TEE", subtitle: () => "Encrypted cloud · NEAR key", tab: "near", group: "private" },
+  { route: "phala", title: "Phala", subtitle: () => "Verified hardware · Phala key", tab: "phala", group: "private" },
   { route: "tempo", title: "Boundless", subtitle: () => "Tempo USDC.e · Local rewrite", tab: "boundless", group: "private" },
-  { route: "venice", title: "Venice", subtitle: (s) => `Zero-retention · ${s.venicePays === "key" ? "DIEM / key" : "Base USDC"}`, tab: "venice", group: "private" },
-  { route: "surplus", title: "Surplus", subtitle: () => "Order-book · ZDR / Base USDC", tab: "surplus", group: "private" },
-  { route: "chutes", title: "Chutes", subtitle: (s) => s.chutesE2eeEnabled ? "SN64 · E2EE blocked (501)" : "SN64 · Standard HTTPS", tab: "chutes", group: "private" },
-  { route: "orbio_incognito", title: "Orbio Incognito", subtitle: () => "Attested TEE · Orbio OAuth", tab: "orbio", group: "private" },
-  { route: "orbio_gateway", title: "Orbio Gateway", subtitle: () => "Model gateway · Orbio OAuth", tab: "orbio", group: "private" },
-  { route: "opengradient_private", title: "OpenGradient Private", subtitle: () => "Confidential OHTTP · No wallet", tab: "opengradient", group: "private" },
-  { route: "opengradient_verified", title: "OpenGradient Verified", subtitle: () => "Base $OPG x402 · Pinned TEE TLS", tab: "opengradient", group: "private" },
+  { route: "venice", title: "Venice", subtitle: (s) => `No-logging · ${s.venicePays === "key" ? "DIEM / key" : "Base USDC"}`, tab: "venice", group: "private" },
+  { route: "surplus", title: "Surplus", subtitle: () => "Discounted no-logging · Base USDC", tab: "surplus", group: "private" },
+  { route: "chutes", title: "Chutes", subtitle: (s) => s.chutesE2eeEnabled ? "Encrypted mode blocked (501)" : "Standard HTTPS", tab: "chutes", group: "private" },
+  { route: "orbio_incognito", title: "Orbio Incognito", subtitle: () => "Verified enclave · Orbio account", tab: "orbio", group: "private" },
+  { route: "orbio_gateway", title: "Orbio Gateway", subtitle: () => "Cloud models · Orbio account", tab: "orbio", group: "private" },
+  { route: "opengradient_private", title: "OpenGradient Private", subtitle: () => "Private relay · Account or key", tab: "opengradient", group: "private" },
+  { route: "opengradient_verified", title: "OpenGradient Verified", subtitle: () => "Pay per message · Base $OPG", tab: "opengradient", group: "private" },
   { route: "prime_inference", title: "Prime", subtitle: () => "Prime Inference · API key", tab: "prime_inference", group: "other" },
-  { route: "openrouter", title: "OpenRouter", subtitle: () => "Hard provider allowlist · API key", tab: "openrouter", group: "other" },
-  { route: "engy", title: "Engy", subtitle: () => "SN53 · ZDR / Region / TOPLOC", tab: "engy", group: "other" },
-  { route: "deepinfra", title: "DeepInfra", subtitle: () => "Direct serving host · API key", tab: "deepinfra", group: "other" },
+  { route: "openrouter", title: "OpenRouter", subtitle: () => "Selected providers · API key", tab: "openrouter", group: "other" },
+  { route: "engy", title: "Engy", subtitle: () => "No-logging & region options · API key", tab: "engy", group: "other" },
+  { route: "deepinfra", title: "DeepInfra", subtitle: () => "Direct host · API key", tab: "deepinfra", group: "other" },
   { route: "akashml", title: "AkashML", subtitle: () => "Direct host · API key", tab: "akashml", group: "other" },
 ];
 
@@ -88,15 +88,15 @@ export function evaluateCloudProviderState(
     case "zkapi": {
       if (state.platform === "linux" || p3?.zkapiSupported === false) {
         return mk(
-          false, "Configure", "Unavailable", "Sealed VM / zkAPI is not available on this platform yet",
+          false, "Configure", "Unavailable", "Anonymous Cloud is not available on this platform yet",
         );
       }
-      if (creditsHidden && !balances) return creditsOff("zkAPI ETH deposit balance");
+      if (creditsHidden && !balances) return creditsOff("Anonymous Cloud ETH deposit");
       const chain = findChain("zkapi", "eth");
-      const hit = chainCheck(chain, "Could not check zkAPI deposit");
+      const hit = chainCheck(chain, "Could not check Anonymous Cloud deposit");
       if (hit) return hit;
       const text = balances?.totalEthText ?? chain?.amountText ?? "0 ETH";
-      return mk(false, "Deposit", text, "Deposit ETH in Cloud AI to use Anon Inference");
+      return mk(false, "Deposit", text, "Deposit ETH in Cloud AI to use Anonymous Cloud");
     }
     case "near":
       return apiKeyState(creds?.hasNearKey, "NEAR AI");
@@ -150,7 +150,7 @@ export function evaluateCloudProviderState(
     }
     case "surplus": {
       if (state.surplusUncertainPayment) {
-        return mk(false, "Configure", "Pending", "Pending Surplus x402 payment guard needs review");
+        return mk(false, "Configure", "Pending", "Pending Surplus payment needs review before sending again");
       }
       if (creds?.hasSurplusKey) return apiKeyState(true, "Surplus");
       if (creditsHidden && !balances) return creditsOff("Surplus Base USDC balance");
@@ -195,12 +195,12 @@ export function evaluateCloudProviderState(
     case "opengradient_verified": {
       if (!og?.walletAddress && !creds?.configuredProviders?.includes(route)) {
         return mk(
-          false, "Add wallet", "No wallet", "Create an OpenGradient Base $OPG wallet in Cloud AI",
+          false, "Add wallet", "No wallet", "Create a Base $OPG wallet in Cloud AI",
         );
       }
       if (og?.paymentUncertainPending) {
         const disp = ogOpg?.opgBalanceDisplay ?? "Pending";
-        return mk(false, "Configure", disp, "Pending $OPG payment guard needs review");
+        return mk(false, "Configure", disp, "Pending $OPG payment needs review before sending again");
       }
       if (ogOpg) {
         const numeric = Number.parseFloat(ogOpg.opgBalanceDisplay.replaceAll(",", ""));
@@ -208,7 +208,7 @@ export function evaluateCloudProviderState(
           ? numeric > 0 : Boolean(ogOpg.opgBalanceWei && ogOpg.opgBalanceWei !== "0");
         const disp = ogOpg.opgBalanceDisplay || "0 OPG";
         if (funded && ogOpg.hasMinimumGas) return mk(true, "Configure", disp, `Ready · ${disp}`);
-        const msg = funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI";
+        const msg = funded ? "Needs a small amount of Base ETH for network gas" : "Fund your Base $OPG wallet in Cloud AI";
         return mk(false, "Fund", disp, msg);
       }
       if (creditsHidden) return creditsOff("Base $OPG balance");
@@ -216,7 +216,7 @@ export function evaluateCloudProviderState(
     }
     default:
       if (route === "chutes" && state.chutesE2eeEnabled) {
-        return mk(false, "Configure", "E2EE blocked", "Chutes E2EE requires session negotiation (chat blocked 501)");
+        return mk(false, "Configure", "E2EE blocked", "Chutes encrypted mode isn't ready yet — chat is blocked (501) until supported");
       }
       return apiKeyState(creds?.configuredProviders?.includes(route), DOOR_ROUTE_META[route].shortLabel);
   }

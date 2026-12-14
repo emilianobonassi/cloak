@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ArrowUpRight, CheckCircle2, Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Lock, RefreshCw, ShieldCheck } from "lucide-react";
 import type {
   OrbioGatewayModelDto, OrbioInfraToolSpecDto, OrbioPrivateModelDto, OrbioPrivateTextResultDto,
   OrbioSuiteStatusDto, OrbioToolSpecDto, OrbioVerificationReceiptDto, SecurityProfile,
@@ -7,8 +7,9 @@ import type {
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatInt } from "../lib/format";
 import { useFilteredPage, useKeyedAsync } from "../lib/hooks";
-import { Modal, SegmentedControl, StatusPill } from "./Controls";
-import { AlertBanner, CollapsiblePills, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, ToggleRow } from "./primitives";
+import { Disclosure, Modal, SegmentedControl, StatusPill } from "./Controls";
+import { OutsideLink } from "./Feedback";
+import { AlertBanner, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, ToggleRow } from "./primitives";
 import { InlineTorBanner } from "./NetworkTrafficSigil";
 
 type OrbioSubTab = "incognito" | "gateway" | "tools" | "infra";
@@ -17,9 +18,9 @@ const PAGE_STEP = 20;
 const MAX_PROMPT_CHARS = 32_000;
 
 const SERVING_PROVIDERS = [
-  { id: "phala", label: "Phala · Attested Gateway (E2EE v2)", defaultModel: "deepseek/deepseek-v3.2", note: "Gateway attestation + signed receipt verified locally. keyCustodyAppraised: false." },
-  { id: "near", label: "NEAR · Model Enclave (E2EE v3)", defaultModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017", note: "Model-enclave TDX + GPU attestation verified locally. keyCustodyAppraised: false." },
-  { id: "orbio-private", label: "Orbio-Private · Pinned Enclave", defaultModel: "orbio/deepseek-v4.1-flash-uncensored", note: "Orbio-operated enclave with pinned compose measurements. keyCustodyAppraised: false." },
+  { id: "phala", label: "Phala · Attested Gateway", defaultModel: "deepseek/deepseek-v3.2", note: "Gateway verification and signed receipt checked locally. Key custody is not independently verified." },
+  { id: "near", label: "NEAR · Model Enclave", defaultModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017", note: "Model server hardware verification checked locally. Key custody is not independently verified." },
+  { id: "orbio-private", label: "Orbio-Private · Pinned Enclave", defaultModel: "orbio/deepseek-v4.1-flash-uncensored", note: "Orbio-operated enclave with pinned software checks. Key custody is not independently verified." },
 ] as const;
 
 const USD_FMT = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
@@ -63,17 +64,17 @@ function OrbioCatalogRunner<T extends { name: string; description: string }>({
       )}
       <textarea rows={3} value={args} onChange={(e) => setArgs(e.target.value)} className="cloak-input w-full font-mono-cloak text-[11.5px]" />
       {children}
-      {output && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">{output}</pre>}
+      {output && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere] select-text">{output}</pre>}
     </div>
   );
 }
 
 export function OrbioSection({
-  profile, orbioTor = false, torRunning = false, torBusy = false, onToggleOrbioTor, onStartTor, onOpenWebsite, onAnnounce,
+  profile, orbioTor = false, torRunning = false, torBusy = false, onToggleOrbioTor, onStartTor, onAnnounce,
 }: {
   profile: SecurityProfile; orbioTor?: boolean; torRunning?: boolean; torBusy?: boolean;
   onToggleOrbioTor?: (next: boolean) => void; onStartTor?: () => void;
-  onOpenWebsite: () => void;
+  onOpenWebsite?: () => void;
   onAnnounce: (msg: string) => void;
 }) {
   const [tab, setTab] = useState<OrbioSubTab>("incognito");
@@ -91,6 +92,8 @@ export function OrbioSection({
   const [receiptsShown, setReceiptsShown] = useState(6);
   const [lastResult, setLastResult] = useState<OrbioPrivateTextResultDto | null>(null);
   const [inspectReceipt, setInspectReceipt] = useState<OrbioVerificationReceiptDto | null>(null);
+  const [showReceiptTech, setShowReceiptTech] = useState(false);
+  const [showOauthTech, setShowOauthTech] = useState(false);
   const [toolName, setToolName] = useState("web.search");
   const [toolArgs, setToolArgs] = useState('{"query": ""}');
   const [toolPublishConfirmed, setToolPublishConfirmed] = useState(false);
@@ -100,7 +103,8 @@ export function OrbioSection({
   const [infraExpiryAccepted, setInfraExpiryAccepted] = useState(false);
   const [infraNonAbortableAccepted, setInfraNonAbortableAccepted] = useState(false);
   const [infraOutput, setInfraOutput] = useState<string | null>(null);
-  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [disconnectOpen, setDisconnectOpen] = useState(false);
+  const [alsoRevokeUpstream, setAlsoRevokeUpstream] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -132,27 +136,25 @@ export function OrbioSection({
   const maxTokensInvalid = parsedMaxTokens !== undefined && (!Number.isInteger(parsedMaxTokens) || parsedMaxTokens <= 0 || parsedMaxTokens > 262_144);
   const recentReceipts = suite?.recentReceipts ?? [];
 
+  const openReceipt = (r: OrbioVerificationReceiptDto) => { setShowReceiptTech(false); setInspectReceipt(r); };
+
   return (
     <SectionCard
-      title="Orbio Suite"
-      subtitle="Optional OAuth 2.1 provider: Attested Private Text, Standard Cloud Gateway, Hosted Tools, and Managed Infra."
+      title="Orbio"
+      subtitle="Encrypted private text, standard cloud models, hosted tools, and managed servers through your Orbio account."
       badge={
         <StatusPill tone={connected ? "green" : (uncertain || revoked) ? "amber" : "neutral"}>
           {connected ? "Connected" : revoked ? "Revoked" : uncertain ? "Reconnect Needed" : "Not Connected"}
         </StatusPill>
       }
-      actions={
-        <button type="button" onClick={onOpenWebsite} title="Open www.orbio.so in browser…" className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec hover:text-ink cursor-pointer">
-          <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-      }
+      actions={<OutsideLink href="https://www.orbio.so" label="Open Orbio" />}
       className="p-5 space-y-4"
     >
 
       {(uncertain || revoked) && (
-        <AlertBanner tone="warn" title={revoked ? "Orbio session revoked upstream" : "OAuth token refresh outcome uncertain"}>
+        <AlertBanner tone="warn" title={revoked ? "Orbio session signed out on server" : "Orbio session needs reconnection"}>
           <p className="text-[12px] [overflow-wrap:anywhere]">
-            {conn?.uncertainReason ?? (revoked ? "Reconnect your Orbio account to issue a fresh OAuth session." : "Reconnect your Orbio account so Cloak does not replay a rotated refresh token.")}
+            {conn?.uncertainReason ?? (revoked ? "Reconnect your Orbio account to sign in again." : "Reconnect your Orbio account to refresh your sign-in session safely.")}
           </p>
         </AlertBanner>
       )}
@@ -169,7 +171,7 @@ export function OrbioSection({
               </div>
             ) : (
               <p className="text-sec text-[12px] [overflow-wrap:anywhere]">
-                Public PKCE S256 client (<code className="font-mono-cloak break-all">orbio_app_5lT7ZcfV-CrUUIpb8hw2-w</code>). Refresh tokens remain inside Cloak&apos;s sealed store.
+                Sign in with your Orbio account in your browser. Credentials stay encrypted on this device.
               </p>
             )}
           </div>
@@ -179,8 +181,7 @@ export function OrbioSection({
                 <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0 inline-flex items-center gap-1" onClick={() => void runAction("Refreshing balance…", "refresh_key_info")}>
                   <RefreshCw className={`h-3 w-3 shrink-0 ${busy ? "animate-spin" : ""}`} />Refresh
                 </button>
-                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Disconnecting locally…", "disconnect_local").then(() => onAnnounce("Orbio disconnected on this device"))}>Disconnect Locally</button>
-                <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0 text-err" onClick={() => setConfirmRevoke(true)}>Revoke Upstream…</button>
+                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => { setAlsoRevokeUpstream(false); setDisconnectOpen(true); }}>Disconnect</button>
               </>
             ) : (
               <button type="button" disabled={Boolean(busy) || profile !== "privateCloud" || torBlocked} className="cloak-btn-primary shrink-0" onClick={() => void runAction("Opening Orbio sign-in…", "start_oauth")}>
@@ -191,31 +192,25 @@ export function OrbioSection({
         </div>
 
         {connected && (
-          <div className="space-y-1.5 text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-muted shrink-0">Scopes:</span>
-              {(conn?.grantedScopes ?? []).length === 0
-                ? <span className="text-muted">None</span>
-                : <CollapsiblePills items={conn?.grantedScopes ?? []} limit={6} pillClassName="max-w-[200px] truncate rounded-full border border-hairline bg-card px-2 py-0.5 font-mono-cloak text-[11px]" />}
+          <div className="space-y-1.5 text-[11.5px]">
+            <div className="flex flex-wrap items-center gap-1.5 text-muted">
+              <span className="shrink-0">Permissions:</span>
+              <span className="text-sec [overflow-wrap:anywhere]">{(conn?.grantedScopes ?? []).length === 0 ? "Basic" : (conn?.grantedScopes ?? []).join(" · ")}</span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {!(conn?.grantedScopes ?? []).includes("tools") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools"] })}>+ Tools</button>}
-              {!(conn?.grantedScopes ?? []).includes("social") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "social"] })}>+ Social</button>}
-              {!(conn?.grantedScopes ?? []).includes("infra") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "infra"] })}>+ Infra</button>}
+              {!(conn?.grantedScopes ?? []).includes("tools") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading permissions…", "start_oauth", { extraScopes: ["tools"] })}>+ Tools</button>}
+              {!(conn?.grantedScopes ?? []).includes("social") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading permissions…", "start_oauth", { extraScopes: ["tools", "social"] })}>+ Social</button>}
+              {!(conn?.grantedScopes ?? []).includes("infra") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading permissions…", "start_oauth", { extraScopes: ["tools", "infra"] })}>+ Infra</button>}
             </div>
           </div>
         )}
-        {onToggleOrbioTor && (
-          <ToggleRow bordered title="Route Orbio through Tor" description="Off by default (Direct HTTPS). Turn on to route Orbio OAuth, Private Text, Gateway, and tools over Tor." disabled={profile !== "privateCloud"} checked={orbioTor} onChange={onToggleOrbioTor} />
+        {!connected && (
+          <Disclosure title="Technical details" open={showOauthTech} onToggle={() => setShowOauthTech((v) => !v)}>
+            <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">Uses public OAuth 2.1 PKCE (S256) client <code className="font-mono-cloak break-all">orbio_app_5lT7ZcfV-CrUUIpb8hw2-w</code>. Refresh tokens stay inside Cloak&apos;s encrypted local store.</p>
+          </Disclosure>
         )}
-        {confirmRevoke && (
-          <AlertBanner tone="warn" title="Revoke Orbio access upstream?">
-            <p className="text-[12px] text-sec">This calls Orbio&apos;s OAuth revocation endpoint (<code className="font-mono-cloak">POST /api/oauth/revoke</code>) and wipes local sealed tokens on this device.</p>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button type="button" disabled={Boolean(busy)} className="cloak-btn-danger" onClick={() => { setConfirmRevoke(false); void runAction("Revoking upstream…", "revoke_upstream").then(() => onAnnounce("Orbio OAuth access revoked upstream")); }}>Revoke &amp; Disconnect</button>
-              <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary" onClick={() => setConfirmRevoke(false)}>Cancel</button>
-            </div>
-          </AlertBanner>
+        {onToggleOrbioTor && (
+          <ToggleRow bordered title="Route Orbio through Tor" description="Off by default (Direct HTTPS). Turn on to route Orbio sign-in, Private Text, Standard Cloud, and tools over Tor." disabled={profile !== "privateCloud"} checked={orbioTor} onChange={onToggleOrbioTor} />
         )}
       </SubtlePanel>
 
@@ -226,7 +221,7 @@ export function OrbioSection({
       <TechnicalErrorBanner error={error} />
 
       <SegmentedControl<OrbioSubTab>
-        ariaLabel="Orbio suite surfaces"
+        ariaLabel="Orbio features"
         value={tab}
         onChange={setTab}
         options={[
@@ -240,10 +235,10 @@ export function OrbioSection({
       {tab === "incognito" && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-            <span className="text-sec">Zero-network sandboxed worker:</span>
-            <StatusPill tone={suite?.incognitoWorkerReady ? "green" : "amber"} icon={suite?.incognitoWorkerReady ? <ShieldCheck className="h-3 w-3" /> : <Lock className="h-3 w-3" />}>
-              {suite?.incognitoWorkerReady ? "Ready" : "Runtime missing"}
-            </StatusPill>
+            <span className="text-sec">Offline verification helper:</span>
+            {suite?.incognitoWorkerReady
+              ? <span className="inline-flex items-center gap-1 font-medium text-ok"><ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />Ready</span>
+              : <StatusPill tone="amber" icon={<Lock className="h-3 w-3" />}>Helper missing</StatusPill>}
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
             <select value={provider} onChange={(e) => { const next = e.target.value as "phala" | "near" | "orbio-private"; setProvider(next); setModel(SERVING_PROVIDERS.find((p) => p.id === next)?.defaultModel ?? model); }} className="cloak-input min-w-0 w-full">
@@ -252,7 +247,7 @@ export function OrbioSection({
             <div className="flex flex-wrap gap-1.5 min-w-0">
               <input value={model} onChange={(e) => setModel(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak text-[12px]" placeholder="Model ID" />
               <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioPrivateModelDto[]>("Fetching private models…", "list_private_models").then((m) => { if (m) setPrivateModels(m); })}>Models</button>
-              <button type="button" disabled={Boolean(busy) || torBlocked || !connected || !suite?.incognitoWorkerReady} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Verifying attestation…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio doctor verified ${provider}`); })}>Doctor</button>
+              <button type="button" disabled={Boolean(busy) || torBlocked || !connected || !suite?.incognitoWorkerReady} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio offline verification helper is missing." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Checking server verification…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio verified ${provider}`); })}>Test Connection</button>
             </div>
           </div>
           <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{providerMeta.note}</p>
@@ -267,14 +262,14 @@ export function OrbioSection({
             )
           )}
           <div className="space-y-1">
-            <textarea rows={4} maxLength={MAX_PROMPT_CHARS} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Enter single text prompt for attested encrypted inference…" className="cloak-input w-full text-[12.5px]" />
+            <textarea rows={4} maxLength={MAX_PROMPT_CHARS} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Enter a single text prompt for encrypted private inference…" className="cloak-input w-full text-[12.5px]" />
             <div className="flex justify-end text-[10.5px] text-muted tabular-nums">{formatInt(prompt.length)} / {formatInt(MAX_PROMPT_CHARS)}</div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-muted">Single text prompt · no streaming · no tools · zero silent fallback</span>
+            <span className="text-[11px] text-muted">Single prompt · no streaming · no tools · never falls back silently</span>
             <div className="flex flex-wrap items-center gap-2">
               <input value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} className="cloak-input min-w-[5.5rem] w-24 text-[12px] tabular-nums" aria-label="Max tokens" placeholder="1024" />
-              <button type="button" disabled={!connected || !suite?.incognitoWorkerReady || !prompt.trim() || maxTokensInvalid || Boolean(busy) || torBlocked} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking evidence → Encrypting → Enclave → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
+              <button type="button" disabled={!connected || !suite?.incognitoWorkerReady || !prompt.trim() || maxTokensInvalid || Boolean(busy) || torBlocked} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio offline verification helper is missing." : undefined} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking server → Encrypting → Sending → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
                 Send Private Text
               </button>
             </div>
@@ -285,9 +280,9 @@ export function OrbioSection({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-ok">
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="[overflow-wrap:anywhere]">Evidence verified · Serving provider: {lastResult.provider}</span>
+                  <span className="[overflow-wrap:anywhere]">Verified · Serving provider: {lastResult.provider}</span>
                 </span>
-                <button type="button" className="cloak-btn-secondary shrink-0 text-[11px] py-0.5 px-2" onClick={() => setInspectReceipt(lastResult.receipt)}>View verification details</button>
+                <button type="button" className="cloak-btn-secondary shrink-0 text-[11px] py-0.5 px-2" onClick={() => openReceipt(lastResult.receipt)}>View verification details</button>
               </div>
               <div className="max-h-64 overflow-y-auto">
                 <p className="text-[12.5px] whitespace-pre-wrap [overflow-wrap:anywhere] select-text">{lastResult.text}</p>
@@ -299,17 +294,17 @@ export function OrbioSection({
 
       {tab === "gateway" && (
         <div className="space-y-3 text-[12px]">
-          <p className="text-sec [overflow-wrap:anywhere]">Standard OpenAI (<code className="font-mono-cloak">/api/v1</code>) and Anthropic (<code className="font-mono-cloak">/api/v1/messages</code>) gateway billed to your Orbio balance. Plaintext is visible to Orbio and the serving host (<code className="font-mono-cloak">verificationStatus: none</code>).</p>
+          <p className="text-sec [overflow-wrap:anywhere]">Standard OpenAI and Anthropic cloud models billed to your Orbio balance. Prompts and replies are visible in plaintext to Orbio and the model host (not independently verified).</p>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="tabular-nums">Loaded: {plural(gatewayModels.length, "model", "models")}</span>
-            <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading gateway models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); gwPage.resetPage(); } })}>Refresh Gateway Catalog</button>
+            <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading cloud models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); gwPage.resetPage(); } })}>Refresh Model List</button>
           </div>
           {gatewayModels.length > 0 && (
             <div className="space-y-2">
               <input value={gwPage.query} onChange={(e) => gwPage.setQuery(e.target.value)} placeholder="Filter models by ID or name…" className="cloak-input w-full text-[12px]" />
               <p className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(gwPage.shown, gwPage.filtered.length))} of {formatInt(gwPage.filtered.length)}</p>
               {gwPage.filtered.length === 0 ? (
-                <p className="text-[12px] text-muted">No gateway models match &ldquo;{gwPage.query}&rdquo;.</p>
+                <p className="text-[12px] text-muted">No cloud models match &ldquo;{gwPage.query}&rdquo;.</p>
               ) : (
                 <ul className="max-h-56 overflow-y-auto space-y-1">
                   {gwPage.filtered.slice(0, gwPage.shown).map((m) => (
@@ -328,7 +323,7 @@ export function OrbioSection({
 
       {tab === "tools" && (
         <OrbioCatalogRunner
-          intro={<>External tools run outside the confidential enclave. Publishing tools (<code className="font-mono-cloak">social.post</code>) require the <code className="font-mono-cloak">social</code> scope and explicit confirmation.</>}
+          intro="External tools run outside encrypted servers. Publishing tools require social permission and your explicit confirmation."
           name={toolName} setName={setToolName} namePlaceholder="Tool name" loadLabel="Load Tools" loadDisabled={Boolean(busy) || torBlocked}
           onLoad={() => void runAction<OrbioToolSpecDto[]>("Loading hosted tools…", "list_tools").then((t) => { if (t) setTools(t); })}
           items={tools} filterPlaceholder="Filter hosted tools…" renderBadge={(t) => t.requiresPublishConsent && <StatusPill tone="amber">Publish</StatusPill>}
@@ -343,10 +338,10 @@ export function OrbioSection({
 
       {tab === "infra" && (
         <OrbioCatalogRunner
-          intro="Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key before dispatch and are never auto-replayed."
+          intro="Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Paid changes save a safety key before sending so they are never retried accidentally."
           name={infraName} setName={setInfraName} namePlaceholder="Infra tool" loadLabel="Load Infra" loadDisabled={!connected || Boolean(busy) || torBlocked}
           onLoad={() => void runAction<OrbioInfraToolSpecDto[]>("Loading infra tools…", "list_infra_tools").then((t) => { if (t) setInfraTools(t); })}
-          items={infraTools} filterPlaceholder="Filter infra operations…" renderBadge={(t) => <StatusPill tone={t.mutatesRemoteState ? "amber" : "neutral"}>{t.mutatesRemoteState ? "Funded" : "Read-only"}</StatusPill>}
+          items={infraTools} filterPlaceholder="Filter infra operations…" renderBadge={(t) => t.mutatesRemoteState ? <StatusPill tone="amber">Funded</StatusPill> : <span className="shrink-0 text-[11px] text-muted">Read-only</span>}
           args={infraArgs} setArgs={setInfraArgs} output={infraOutput}
         >
           <div className="space-y-1 text-[11.5px]">
@@ -354,7 +349,7 @@ export function OrbioSection({
             <label className="flex items-start gap-1.5"><input type="checkbox" className="mt-0.5 shrink-0" checked={infraNonAbortableAccepted} onChange={(e) => setInfraNonAbortableAccepted(e.target.checked)} /><span>I accept local cancel does not stop remote resources.</span></label>
           </div>
           <div className="flex justify-end">
-            <button type="button" disabled={!connected || Boolean(busy) || torBlocked || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : (selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
+            <button type="button" disabled={!connected || Boolean(busy) || torBlocked || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : (selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Run Action</button>
           </div>
         </OrbioCatalogRunner>
       )}
@@ -369,11 +364,11 @@ export function OrbioSection({
                   <p title={`${r.servingProvider} · ${r.model}`} className="font-medium truncate">{r.servingProvider} · {r.model}</p>
                   <p className="text-[11px] text-sec [overflow-wrap:anywhere]">
                     {r.outcome === "evidenceVerified"
-                      ? `Evidence verified · ${plural(r.attestationChecks.length, "check", "checks")}`
+                      ? `Verified · ${plural(r.attestationChecks.length, "check", "checks")}`
                       : (r.chargeNotice ?? "Unverified / Charge status pending")}
                   </p>
                 </div>
-                <button type="button" className="cloak-btn-secondary shrink-0 text-[11px] py-0.5 px-2" onClick={() => setInspectReceipt(r)}>Inspect…</button>
+                <button type="button" className="cloak-btn-secondary shrink-0 text-[11px] py-0.5 px-2" onClick={() => openReceipt(r)}>Inspect…</button>
               </div>
             ))}
           </div>
@@ -381,21 +376,48 @@ export function OrbioSection({
         </SubtlePanel>
       )}
 
+      <Modal open={disconnectOpen} title="Disconnect Orbio?" onClose={() => setDisconnectOpen(false)} maxWidth="max-w-md">
+        <div className="space-y-4 text-[12.5px]">
+          <p className="text-sec">Removes your saved Orbio credentials from this device.</p>
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input type="checkbox" className="mt-0.5 shrink-0" disabled={torBlocked} checked={alsoRevokeUpstream && !torBlocked} onChange={(e) => setAlsoRevokeUpstream(e.target.checked)} />
+            <span>
+              <span className="font-medium text-ink">Also revoke access on Orbio</span>
+              <span className="block text-[11.5px] text-sec">{torBlocked ? "Start Tor or disable Orbio Tor routing to revoke on Orbio's servers." : "Ends this Cloak session on Orbio's servers too."}</span>
+            </span>
+          </label>
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary" onClick={() => setDisconnectOpen(false)}>Cancel</button>
+            <button type="button" disabled={Boolean(busy)} className={alsoRevokeUpstream && !torBlocked ? "cloak-btn-danger" : "cloak-btn-primary"} onClick={() => {
+              const revokeRemote = alsoRevokeUpstream && !torBlocked;
+              setDisconnectOpen(false);
+              void runAction(revokeRemote ? "Revoking on Orbio…" : "Disconnecting…", revokeRemote ? "revoke_upstream" : "disconnect_local")
+                .then(() => onAnnounce(revokeRemote ? "Orbio access revoked and disconnected" : "Orbio disconnected on this device"));
+            }}>Disconnect</button>
+          </div>
+        </div>
+      </Modal>
+
       {inspectReceipt && (
-        <Modal open title="Orbio Incognito Verification Details" subtitle={`${inspectReceipt.servingProvider} · ${inspectReceipt.model}`} onClose={() => setInspectReceipt(null)}>
-          <div className="space-y-2.5 text-[12px] [overflow-wrap:anywhere]">
-            <p><strong>Protocol:</strong> {inspectReceipt.protocol}</p>
-            <p><strong>Upstream evidence:</strong> <code className="font-mono-cloak break-all">{inspectReceipt.scope.upstreamEvidence}</code></p>
-            <p><strong>Key source:</strong> <code className="font-mono-cloak break-all">{inspectReceipt.scope.keySource}</code></p>
-            <p><strong>Compose pinned:</strong> {inspectReceipt.scope.composePinned ? "Yes" : "No"}</p>
-            <p><strong>Key custody appraised:</strong> {inspectReceipt.scope.keyCustodyAppraised ? "Yes" : "No (false — preserved honestly)"}</p>
-            <p><strong>Cost status:</strong> {inspectReceipt.costStatus}{inspectReceipt.chargeNotice ? ` · ${inspectReceipt.chargeNotice}` : ""}</p>
+        <Modal open title="Verification Details" subtitle={`${inspectReceipt.servingProvider} · ${inspectReceipt.model}`} onClose={() => setInspectReceipt(null)}>
+          <div className="space-y-3 text-[12px] [overflow-wrap:anywhere]">
+            <p><strong>Key custody:</strong> {inspectReceipt.scope.keyCustodyAppraised ? "Independently verified" : "Not independently verified (provider manages enclave keys)"}</p>
+            <p><strong>Software pinned:</strong> {inspectReceipt.scope.composePinned ? "Yes" : "No"}</p>
+            <p><strong>Billing status:</strong> {inspectReceipt.costStatus}{inspectReceipt.chargeNotice ? ` · ${inspectReceipt.chargeNotice}` : ""}</p>
             <p className="text-sec [overflow-wrap:anywhere]">{inspectReceipt.scope.honestyNote}</p>
-            {(inspectReceipt.attestationChecks.length > 0 || inspectReceipt.receiptChecks.length > 0) && (
-              <pre className="max-h-48 overflow-auto rounded border border-hairline bg-subtle p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">
-                {[...inspectReceipt.attestationChecks, ...inspectReceipt.receiptChecks].join("\n")}
-              </pre>
-            )}
+            <Disclosure title="Technical details" open={showReceiptTech} onToggle={() => setShowReceiptTech((v) => !v)}>
+              <div className="space-y-1.5 text-[11.5px]">
+                <p><strong>Protocol:</strong> {inspectReceipt.protocol}</p>
+                <p><strong>Upstream evidence:</strong> <code className="font-mono-cloak break-all">{inspectReceipt.scope.upstreamEvidence}</code></p>
+                <p><strong>Key source:</strong> <code className="font-mono-cloak break-all">{inspectReceipt.scope.keySource}</code></p>
+                <p><strong>Key custody appraised:</strong> {inspectReceipt.scope.keyCustodyAppraised ? "true" : "false"}</p>
+                {(inspectReceipt.attestationChecks.length > 0 || inspectReceipt.receiptChecks.length > 0) && (
+                  <pre className="max-h-48 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere] select-text">
+                    {[...inspectReceipt.attestationChecks, ...inspectReceipt.receiptChecks].join("\n")}
+                  </pre>
+                )}
+              </div>
+            </Disclosure>
           </div>
         </Modal>
       )}

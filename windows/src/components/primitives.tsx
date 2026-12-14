@@ -40,7 +40,7 @@ export function AlertBanner({ tone = "info", title, icon, role, actions, classNa
   return (
     <div role={role ?? (tone === "err" ? "alert" : undefined)} className={`flex flex-wrap items-start gap-2.5 rounded-[8px] px-3 py-2.5 text-[12px] ${TONE_CLASS[tone]} ${className}`}>
       <span className={`mt-0.5 shrink-0 ${TONE_TEXT[tone]}`}>{icon ?? <Icon aria-hidden="true" className="h-4 w-4" />}</span>
-      <div className="min-w-[min(100%,150px)] flex-1 space-y-1 [overflow-wrap:anywhere]">{title && <p dir="auto" className="font-semibold break-words">{title}</p>}{children}</div>
+      <div className="min-w-[min(100%,150px)] flex-1 space-y-1 [overflow-wrap:anywhere] select-text">{title && <p dir="auto" className="font-semibold break-words">{title}</p>}{children}</div>
       {actions && <div className="flex min-w-0 flex-wrap max-w-full items-center gap-1.5">{actions}</div>}
     </div>
   );
@@ -51,8 +51,16 @@ export function TechnicalErrorBanner({ error, className = "" }: { error: string 
   const { summary, detail } = summarizeTechnicalError(error);
   return (
     <AlertBanner tone="err" role="alert" className={className}>
-      <p className="break-words">{summary}</p>
-      {detail && <details className="mt-1"><summary className="cursor-pointer text-[11px] font-medium text-sec">Technical details</summary><pre className="mt-1 max-h-32 overflow-auto rounded bg-card p-2 font-mono-cloak text-[11px] whitespace-pre-wrap break-all">{detail}</pre></details>}
+      <p className="break-words select-text">{summary}</p>
+      {detail && (
+        <details className="mt-1">
+          <summary className="block w-full cursor-pointer text-[11px] font-medium text-sec">Technical details</summary>
+          <div className="mt-1 space-y-1.5">
+            <pre className="max-h-32 overflow-auto rounded bg-card p-2 font-mono-cloak text-[11px] whitespace-pre-wrap break-all select-text">{detail}</pre>
+            <div className="flex justify-end"><CopyButton value={detail} label="Copy details" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" /></div>
+          </div>
+        </details>
+      )}
     </AlertBanner>
   );
 }

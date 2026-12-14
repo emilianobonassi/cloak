@@ -100,11 +100,11 @@ export function evaluatePrivacyHints(input: PrivacyHintInput): PrivacyHint[] {
   if (input.transportMode === "directDegraded") hints.push(mkHint("transport-direct-degraded", "caution", "transport", "Direct connection (Tor is off)", "RPC, Subsquid, and Proof-of-Innocence endpoints can observe your IP address. Start Tor in Private Cloud for stronger metadata isolation."));
   else if (input.transportMode !== "tor") hints.push(mkHint("transport-offline", "caution", "transport", "Offline or Tor not connected", "Start Tor before preparing or broadcasting shielded transactions."));
   if (input.isRagequit) hints.push(mkHint("ragequit-public", "caution", "address", "Ragequit publicly exits to depositor", "Ragequit exits straight to your original deposit address and permanently links this note publicly.", { requiresAck: true }));
-  else if (input.kind === "withdraw" && input.usesRelayer === false) hints.push(mkHint("self-eoa-broadcast", "caution", "address", "Self-broadcast exposes your public EOA", "Paying exit gas from your public wallet links it on-chain. Use a relayer or pinned broadcaster instead.", { requiresAck: true }));
+  else if (input.kind === "withdraw" && input.usesRelayer === false) hints.push(mkHint("self-eoa-broadcast", "caution", "address", "Self-broadcast exposes your public wallet", "Paying exit gas from your public wallet links it on-chain. Use a relayer or pinned broadcaster instead.", { requiresAck: true }));
   const rcpt = input.recipientAddress?.trim().toLowerCase() ?? "";
   if (input.kind === "withdraw" && !input.isRagequit && rcpt) {
     if (input.ownDepositAddress && input.ownDepositAddress.trim().toLowerCase() === rcpt) {
-      hints.push(mkHint("self-address-collision", "caution", "address", "Withdrawing back to your deposit address", "Exiting to the exact public EOA that deposited links deposit and withdrawal on-chain. Use a fresh ephemeral address instead.", { requiresAck: true }));
+      hints.push(mkHint("self-address-collision", "caution", "address", "Withdrawing back to your deposit address", "Exiting to the exact public wallet that deposited links deposit and withdrawal on-chain. Use a fresh one-time address instead.", { requiresAck: true }));
     } else {
       const p = input.knownPersonas?.find((k) => k.address.trim().toLowerCase() === rcpt);
       if (p) { const lbl = clipPersona(p.label); hints.push(mkHint("persona-collision", "caution", "address", `Destination is your ${lbl} wallet`, `Withdrawing straight into ${lbl} links this shielded exit directly to that Cloak persona. Use a fresh one-time address instead.`, { requiresAck: true })); }
@@ -173,7 +173,7 @@ export const railBadgeLabel = (rail: ShieldedBridgeRail) => RAIL_LABELS[rail];
 export const evaluatePhase3SwapHints = (p: { sellAmountDecimal: string; sellSymbol: string; sourceChainId: ShieldedChainId; destinationChainId: ShieldedChainId; transportMode: TransportMode; hasIsolatedTorCircuit: boolean; priceImpactBps: number }): PrivacyHint[] => [
   (p.transportMode === "directDegraded" || !p.hasIsolatedTorCircuit) && mkHint("phase3-tor-isolation", "caution", "transport", "Tor circuit isolation missing", "Routing solver quotes without an isolated Tor circuit lets relayers or solvers observe your IP address."),
   (p.sellAmountDecimal.trim().split(".")[1] ?? "").length >= 4 && mkHint("phase3-unique-swap-amount", "info", "amount", "High-precision swap amount", `Highly specific ${p.sellSymbol} decimals are easier to correlate between source shielded unshield and destination fill.`),
-  p.sourceChainId !== p.destinationChainId && mkHint("phase3-cross-chain-timing", "info", "timing", "Cross-chain bridge timing window", "Bridging across chains emits linked fill events on the destination chain. Use round amounts and avoid immediately sweeping to your public EOA."),
+  p.sourceChainId !== p.destinationChainId && mkHint("phase3-cross-chain-timing", "info", "timing", "Cross-chain bridge timing window", "Bridging across chains emits linked fill events on the destination chain. Use round amounts and avoid immediately sweeping to your public wallet."),
   p.priceImpactBps >= 150 && mkHint("phase3-elevated-impact", "caution", "split", `Elevated price impact (${formatBpsPercent(p.priceImpactBps)})`, "Splitting large swaps into smaller batches reduces price impact and improves anonymity bucket blending."),
 ].filter((x): x is PrivacyHint => Boolean(x));
 

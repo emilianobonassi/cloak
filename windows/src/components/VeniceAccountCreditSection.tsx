@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { AlertTriangle, ArrowUpRight, Clock, Coins, KeyRound, RefreshCw } from "lucide-react";
+import { AlertTriangle, Clock, Coins, RefreshCw } from "lucide-react";
 import { dollarsToCents, type VeniceCreditBalanceDto, type VeniceOnChainHoldingsDto } from "../types/cloak";
 import { formatInt } from "../lib/format";
 import { useAsyncAction, usePolling } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { Disclosure, StatusPill } from "./Controls";
+import { OutsideLink } from "./Feedback";
 import { MetricStrip, ShowMoreFooter, SubtlePanel } from "./primitives";
 
 const WATCH_KEY = "cloak.veniceStakingWatchAddress";
@@ -40,11 +41,13 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
           <span className="text-[12.5px] font-semibold">Venice account credits (API key)</span>
           {credit?.apiKeyCanSpend === true && <StatusPill tone="green">Active</StatusPill>}
           {credit?.apiKeyCanSpend === false && <StatusPill tone="amber">No spendable credits</StatusPill>}
-          {expiry && <StatusPill tone={expiry.tone} icon={expiry.tone !== "neutral" ? <AlertTriangle aria-hidden="true" className="h-3 w-3" /> : <KeyRound aria-hidden="true" className="h-3 w-3" />}>{expiry.label}</StatusPill>}
+          {expiry && (expiry.tone === "neutral"
+            ? <span className="text-[11.5px] text-muted">{expiry.label}</span>
+            : <StatusPill tone={expiry.tone} icon={<AlertTriangle aria-hidden="true" className="h-3 w-3" />}>{expiry.label}</StatusPill>)}
         </div>
         {hasVeniceKey && canReachCloud && <button type="button" disabled={refreshing} onClick={onRefresh} className="cloak-btn-secondary inline-flex items-center gap-1.5"><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Checking…" : "Refresh credits"}</button>}
       </div>
-      {!hasVeniceKey ? <p className="text-[12px] leading-relaxed text-sec">Save a Venice API key above to use recurring daily DIEM credits ($1/day of API credit per staked DIEM) or USD account credits. Separate from the Base USDC x402 wallet below.</p>
+      {!hasVeniceKey ? <p className="text-[12px] leading-relaxed text-sec">Save a Venice API key above to use recurring daily DIEM credits ($1/day of API credit per staked DIEM) or USD account credits. Separate from the Base USDC wallet below.</p>
         : credit?.apiKeyStop ? <p role="alert" className="text-[12px] min-w-0 [overflow-wrap:anywhere] text-warn">Couldn&apos;t read Venice API key credits: {credit.apiKeyStop}</p>
         : (
           <MetricStrip cols="grid-cols-1 sm:grid-cols-3" items={[
@@ -61,13 +64,13 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
       )}
       <Disclosure title="How VVV, sVVV & DIEM credits work" open={Boolean(openDisc.info)} onToggle={() => toggle("info")}>
         <div className="space-y-2 text-[12px] text-sec">
-          <p className="leading-relaxed">Stake <strong>VVV</strong> to obtain <strong>sVVV</strong>, lock sVVV to mint <strong>DIEM</strong>, and stake DIEM on Venice for recurring daily API inference credits ($1/day per staked DIEM, refreshed every epoch). Cloak consumes those credits automatically through a standard Venice API key — separate from the Base USDC x402 prepaid wallet.</p>
-          <div className="flex flex-wrap gap-3 pt-0.5 text-[12px]">{LINKS.map(([href, label]) => <a key={href} href={href} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium underline-offset-2 hover:underline text-ink">{label}<ArrowUpRight aria-hidden="true" className="h-3 w-3" /></a>)}</div>
+          <p className="leading-relaxed">Stake <strong>VVV</strong> to obtain <strong>sVVV</strong>, lock sVVV to mint <strong>DIEM</strong>, and stake DIEM on Venice for recurring daily API credits ($1/day per staked DIEM, refreshed every epoch). Cloak uses those credits automatically through your Venice API key — separate from the Base USDC wallet.</p>
+          <div className="flex flex-wrap gap-2 pt-0.5">{LINKS.map(([href, label]) => <OutsideLink key={href} href={href} label={label} />)}</div>
         </div>
       </Disclosure>
-      <Disclosure title="On-chain Base holdings (VVV · sVVV · DIEM · read-only)" open={Boolean(openDisc.holdings)} onToggle={() => toggle("holdings")}>
+      <Disclosure title="Base balance check (VVV · sVVV · DIEM · read-only)" open={Boolean(openDisc.holdings)} onToggle={() => toggle("holdings")}>
         <div className="space-y-2.5">
-          <p className="text-[11.5px] leading-relaxed text-sec">Read-only Base Mainnet ERC-20 balance check for any public address (no private key required). Kept strictly separate from Venice API daily DIEM credits above.</p>
+          <p className="text-[11.5px] leading-relaxed text-sec">Read-only Base balance check for any public address (no private key required). Separate from Venice API daily DIEM credits above.</p>
           <div className="flex flex-wrap gap-2">
             <input type="text" value={watchAddr} placeholder="0x… public Base watch address" aria-label="Base watch address for VVV, sVVV, and DIEM" spellCheck={false} className="cloak-input font-mono-cloak flex-1 min-w-[220px]" onChange={(e) => { setWatchAddr(e.target.value); try { window.localStorage.setItem(WATCH_KEY, e.target.value); } catch { /* ignore */ } }} />
             {veniceWalletAddress && watchAddr.trim().toLowerCase() !== veniceWalletAddress.toLowerCase() && (

@@ -4,7 +4,7 @@ import { AI_PROFILE_CATEGORIES, type AiProfileCategory, type ContextPermissionDe
 import { cloakIpc } from "../lib/ipc";
 import { FailClosedHudShell, useHudPrompt } from "./FailClosedHudShell";
 
-const SAMPLE_PROMPT: ContextPermissionPrompt = { promptId: "preview-perm-1", appId: "app-claude-code", appName: "Claude Code", scope: "read_ai_profile", scopeTitle: "Read Portable AI Profile", detail: "Preview: requesting approved Portable AI Profile categories via MCP", timeoutSeconds: 25 };
+const SAMPLE_PROMPT: ContextPermissionPrompt = { promptId: "preview-perm-1", appId: "app-claude-code", appName: "Claude Code", scope: "read_ai_profile", scopeTitle: "Read AI Profile", detail: "Preview: requesting approved AI Profile categories", timeoutSeconds: 25 };
 const ALL_CATEGORIES = AI_PROFILE_CATEGORIES.map((c) => c.id);
 const DENY_DECISION: ContextPermissionDecision = { allowed: false, duration: null, allowedProfileCategories: [] };
 const respondPermission = (p: ContextPermissionPrompt, d: ContextPermissionDecision) => cloakIpc.respondPermissionPrompt(p.promptId, d);
@@ -34,8 +34,8 @@ export function PermissionPromptHudWindow({ initialPrompt, onResolvedBrowserPrev
       </>}
       actions={<>
         <button type="button" onClick={failClosed} className="inline-flex items-center gap-1 rounded-[7px] bg-[#c92a2a] px-3 py-1.5 text-[12px] font-semibold text-white cursor-pointer"><ShieldBan aria-hidden="true" className="h-3.5 w-3.5" />Deny (Esc)</button>
-        <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={allowDisabled} onClick={() => allow("once")}><Check aria-hidden="true" className="h-3.5 w-3.5" />Allow once</button>
-        <button type="button" className="cloak-btn-primary ms-auto inline-flex items-center gap-1 text-[12px]" disabled={allowDisabled} onClick={() => allow("one_hour")}><Clock aria-hidden="true" className="h-3.5 w-3.5" />Allow 1 hour</button>
+        <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={allowDisabled} onClick={() => allow("one_hour")}><Clock aria-hidden="true" className="h-3.5 w-3.5" />Allow 1 hour</button>
+        <button type="button" className="cloak-btn-primary ms-auto inline-flex items-center gap-1 text-[12px]" disabled={allowDisabled} onClick={() => allow("once")}><Check aria-hidden="true" className="h-3.5 w-3.5" />Allow once</button>
       </>}
     />
   );

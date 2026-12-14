@@ -164,7 +164,7 @@ export function CloudProviderPicker({
               <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
                 Models &amp; Providers
               </span>
-              <div className="inline-flex items-center gap-2 text-[11.5px] font-medium text-sec select-none">
+              <div className="inline-flex items-center gap-2 text-[11.5px] font-medium text-sec">
                 <span>Show Credits</span>
                 <Switch label="Show Credits" checked={showCredits} onChange={toggleShowCredits} />
               </div>
@@ -188,11 +188,11 @@ export function CloudProviderPicker({
           </button>
 
           <div className="border-t border-hairline pt-2 space-y-1">
-            <p className={GROUP_HDR}>Private Cloud &amp; zkAPI</p>
+            <p className={GROUP_HDR}>Private Cloud</p>
             {!allowsCloud ? (
               <div className="flex items-center gap-2 px-2 py-1.5 text-[11.5px] text-sec">
                 <Lock aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-                <span>Cloud routes are off with the Local only profile.</span>
+                <span>Cloud AI is off in Local PC only mode.</span>
               </div>
             ) : (
               <>

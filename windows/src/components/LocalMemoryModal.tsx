@@ -15,8 +15,8 @@ export function LocalMemoryModal({ open, onAnnounce, onClose }: { open: boolean;
 
   const userLimit = snap?.userLimit ?? 1375, memoryLimit = snap?.memoryLimit ?? 2200;
   const fields = [
-    ["local-user-md", "About you (USER.md)", 4, userLimit, userMd, setUserMd, "Role, preferences, or tone for Local AI"],
-    ["local-memory-md", "Ongoing notes (MEMORY.md)", 6, memoryLimit, memoryMd, setMemoryMd, "Project facts or reminders kept strictly on this PC"],
+    ["local-user-md", "About you", 4, userLimit, userMd, setUserMd, "Role, preferences, or tone for Local AI"],
+    ["local-memory-md", "Ongoing notes", 6, memoryLimit, memoryMd, setMemoryMd, "Project facts or reminders kept strictly on this PC"],
   ] as const;
 
   return (
@@ -31,7 +31,7 @@ export function LocalMemoryModal({ open, onAnnounce, onClose }: { open: boolean;
         <ConfirmActionBar confirmLabel="Save" busyLabel="Saving…" busy={act.busy} submitType="submit" onCancel={onClose}
           left={<>
             <button type="button" disabled={act.busy} onClick={() => void cloakIpc.openLocalMemoryFolder().catch((e) => act.setError(errText(e)))} className="cloak-btn-secondary inline-flex items-center gap-1.5"><FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />Open Folder</button>
-            {snap?.hasHermesMemories && <button type="button" disabled={act.busy} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void act.run(async () => { apply(await cloakIpc.importHermesMemory()); onAnnounce("Imported ~/.hermes memories"); })}><Download aria-hidden="true" className="h-3.5 w-3.5" />Import from ~/.hermes</button>}
+            {snap?.hasHermesMemories && <button type="button" disabled={act.busy} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void act.run(async () => { apply(await cloakIpc.importHermesMemory()); onAnnounce("Imported Hermes memory"); })}><Download aria-hidden="true" className="h-3.5 w-3.5" />Import Hermes Memory</button>}
           </>} />
       </form>
     </Modal>

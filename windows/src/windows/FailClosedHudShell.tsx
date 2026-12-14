@@ -80,7 +80,7 @@ export function FailClosedHudShell({
   }, [promptKey, totalMs, onFailClosed]);
 
   return (
-    <div role="alertdialog" aria-label={ariaLabel} className={`flex max-h-[calc(100vh-1rem)] w-full flex-col rounded-[12px] ${paddingClass} select-none bg-card border ${borderClass} shadow-[var(--shadow-float)]`}>
+    <div role="alertdialog" aria-label={ariaLabel} className={`flex max-h-[calc(100vh-1rem)] w-full flex-col rounded-[12px] ${paddingClass} select-text bg-card border ${borderClass} shadow-[var(--shadow-float)]`}>
       <div className="flex shrink-0 items-start justify-between gap-2">
         <div className="flex items-start gap-2.5 min-w-0 flex-1">{icon}<div className="min-w-0 flex-1"><p className="truncate text-[13px] font-semibold leading-tight" title={typeof title === "string" ? title : undefined}>{title}</p><p className={`truncate ${subtitleClass}`} title={typeof subtitle === "string" ? subtitle : undefined}>{subtitle}</p></div></div>
         <span className="tabular-nums shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-semibold text-warn bg-warn-bg">{formatCountdown(secondsLeft)}</span>

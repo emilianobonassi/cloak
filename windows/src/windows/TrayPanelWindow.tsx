@@ -150,15 +150,15 @@ export function TrayPanelWindow() {
 
         {showEndpoints && (
           <section aria-label="Cloak Incognito endpoints" className={`${CARD} space-y-1 p-2`}>
-            {([["openai", "OpenAI", openaiUrl], ["anthropic", "Anthropic", baseUrl], ["mcp", "Context MCP", mcpUrl]] as const).map(([k, lbl, val]) => (
-              <button key={k} type="button" onClick={() => copyFlash(k, val)} title={`Copy ${val}`} className="flex w-full items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-left text-[11px] cursor-pointer hover:bg-hover">
+            {([["openai", "OpenAI", openaiUrl, `Copy OpenAI endpoint: ${openaiUrl}`], ["anthropic", "Anthropic", baseUrl, `Copy Anthropic endpoint: ${baseUrl}`], ["mcp", "Local Context", mcpUrl, `Copy Local Context MCP endpoint: ${mcpUrl}`]] as const).map(([k, lbl, val, tip]) => (
+              <button key={k} type="button" onClick={() => copyFlash(k, val)} title={tip} className="flex w-full items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-left text-[11px] cursor-pointer hover:bg-hover">
                 {copiedKey === k ? <Check aria-hidden="true" className="h-3 w-3 shrink-0 text-ok" /> : <Copy aria-hidden="true" className="h-3 w-3 shrink-0 text-sec" />}
-                <span className="w-[68px] shrink-0 font-semibold text-sec">{lbl}</span>
+                <span className="w-[74px] shrink-0 font-semibold text-sec">{lbl}</span>
                 <code className="font-mono-cloak min-w-0 flex-1 truncate text-ink">{val}</code>
               </button>
             ))}
             <div className="flex items-center justify-between gap-2 border-t border-hairline pt-1.5 px-1.5">
-              <div className="min-w-0"><p className="text-[11.5px] font-medium text-ink">Connected Apps Proxy</p><p className="truncate text-[10.5px] text-sec">{state?.doorPaused ? "All app requests blocked" : `${apps.length} connected · local chat unaffected`}</p></div>
+              <div className="min-w-0"><p className="text-[11.5px] font-medium text-ink">Connected Apps</p><p className="truncate text-[10.5px] text-sec">{state?.doorPaused ? "All app requests blocked" : `${apps.length} connected · local chat unaffected`}</p></div>
               <button type="button" onClick={() => run(cloakIpc.updateSettings({ doorPaused: !state?.doorPaused }), setState)} className="cloak-btn-secondary shrink-0 px-2 py-0.5 text-[11px]">{state?.doorPaused ? "Resume" : "Pause"}</button>
             </div>
           </section>
@@ -167,7 +167,7 @@ export function TrayPanelWindow() {
         <div className="flex items-center justify-between gap-2 border-y border-hairline px-2 py-1.5 text-[11.5px]">
           <div className="min-w-0 space-y-0.5 tabular-nums">
             <div className="flex items-center gap-2"><span className="w-[92px] shrink-0 text-sec">Cloak</span><span className="font-medium text-ink">{version}</span></div>
-            <div className="flex items-center gap-2"><span className="w-[92px] shrink-0 text-sec">Cloak Incognito</span><span className={`truncate ${state?.doorPaused ? "text-warn" : "text-ink"}`}>127.0.0.1:{port} · {doorMode}</span></div>
+            <div className="flex items-center gap-2"><span className="w-[92px] shrink-0 text-sec">Local Proxy</span><button type="button" onClick={() => copyFlash("local-url", baseUrl)} title={`Click to copy ${baseUrl}`} className={`truncate text-left cursor-pointer hover:underline select-text ${state?.doorPaused ? "text-warn" : "text-ink"}`}>{copiedKey === "local-url" ? "Copied local URL" : `127.0.0.1:${port} · ${doorMode}`}</button></div>
           </div>
           <button type="button" onClick={() => copyFlash("versions", allInfoCopy)} aria-label="Copy Cloak version and Incognito endpoints" title="Copy version and Cloak Incognito endpoints." className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-sec cursor-pointer hover:bg-hover hover:text-ink">
             {copiedKey === "versions" ? <Check aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5" />}

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Info } from "lucide-react";
-import { SegmentedControl, StatusPill } from "./Controls";
+import { SegmentedControl } from "./Controls";
 import { AlertBanner, MetricStrip, ProgressBar, SectionCard, SubtlePanel } from "./primitives";
 import type { PoolStatsResponseDto, PoolTokenStatsDto } from "../types/shieldedWallet";
 import { formatInt } from "../lib/format";
@@ -29,7 +29,7 @@ export function PoolExplorerSection({
 
   return (
     <SectionCard title={title} className="p-5 space-y-4"
-      badge={data?.aspApprovedLeafCount != null ? <StatusPill tone="green">{plural(data.aspApprovedLeafCount, "ASP leaf", "ASP leaves")}</StatusPill> : undefined}
+      badge={data?.aspApprovedLeafCount != null ? <span className="text-[12px] tabular-nums text-sec">{plural(data.aspApprovedLeafCount, "approved deposit", "approved deposits")}</span> : undefined}
       subtitle={data?.asOfBlock ? `As of block ${formatInt(data.asOfBlock)} · ${plural(data.totalShieldedEvents, "indexed event", "indexed events")}` : "Common deposit and exit amounts in the shielded pool"}
       actions={<button type="button" className="cloak-btn-secondary" disabled={loading} onClick={onRefresh}>{loading ? "Refreshing…" : "Refresh"}</button>}>
       {data?.isStale && <AlertBanner tone="warn" role="status" actions={onlineAllowed && onSyncNow ? <button type="button" className="cloak-btn-secondary" onClick={onSyncNow}>Sync now</button> : undefined}><p className="font-medium text-warn">{data.staleReason ?? "Pool statistics may be stale. Sync to fetch recent pool activity."}</p></AlertBanner>}
@@ -51,13 +51,13 @@ export function PoolExplorerSection({
           ]} />
           {active.trees.length > 0 && (
             <div className="space-y-1.5">
-              <p className="text-[11.5px] font-medium text-sec">Merkle trees</p>
+              <p className="text-[11.5px] font-medium text-sec">Pool batches</p>
               <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
                 {active.trees.map((t) => {
                   const fillPct = Number.isFinite(t.fillPercent) ? Math.max(0, Math.min(100, t.fillPercent)) : 0;
                   return (
                     <SubtlePanel key={t.treeNumber} className="p-2.5 space-y-1.5">
-                      <div className="flex items-center justify-between gap-1 text-[11.5px]"><span className="font-semibold">#{t.treeNumber}</span>{t.isCurrent ? <StatusPill tone="green">Current</StatusPill> : <span className="text-muted tabular-nums">{fillPct.toFixed(1)}%</span>}</div>
+                      <div className="flex items-center justify-between gap-1 text-[11.5px]"><span className="font-semibold">#{t.treeNumber}</span>{t.isCurrent ? <span className="text-[11px] font-medium text-ok">Current</span> : <span className="text-muted tabular-nums">{fillPct.toFixed(1)}%</span>}</div>
                       <ProgressBar percent={fillPct} tone={t.isCurrent ? "ok" : "cta"} height="h-1.5" />
                       <p className="text-[11px] tabular-nums text-sec">{plural(t.depositCount, "deposit", "deposits")}</p>
                     </SubtlePanel>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeftRight, Clock, Eye, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowLeftRight, Clock, Eye, RefreshCw, ShieldCheck } from "lucide-react";
 import { BRIDGE_ASSET_META, formatRelativeTime, type BridgeAsset, type BridgeQuoteDto, type BridgeTransferRecordDto, type ChainBalanceSummaryDto, type SecurityProfile } from "../types/cloak";
 import { cloakIpc, plural } from "../lib/ipc";
 import { formatCountdown, formatInt } from "../lib/format";
@@ -12,8 +12,8 @@ const ASSETS: BridgeAsset[] = ["arcUSDC", "baseUSDC", "tempoUSDCe", "ethereumETH
 const ORIGIN_ASSETS: BridgeAsset[] = ["arcUSDC", "baseUSDC", "tempoUSDCe"];
 const CHAIN_ID: Record<BridgeAsset, string> = { arcUSDC: "arc", baseUSDC: "base", tempoUSDCe: "tempo", ethereumETH: "ethereum" };
 
-export function BridgeModal({ open, securityProfile, balances, torRequired = false, torRunning = true, torStarting = false, onStartTor, onClose, onBalancesChanged, onAnnounce }: {
-  open: boolean; securityProfile: SecurityProfile; balances: ChainBalanceSummaryDto | null; torRequired?: boolean; torRunning?: boolean; torStarting?: boolean; onStartTor?: () => void; onClose: () => void; onBalancesChanged: () => Promise<void>; onAnnounce: (msg: string) => void;
+export function BridgeModal({ open, securityProfile, balances, torRequired = false, torRunning = true, torStarting = false, onStartTor, onOpenConnections, onClose, onBalancesChanged, onAnnounce }: {
+  open: boolean; securityProfile: SecurityProfile; balances: ChainBalanceSummaryDto | null; torRequired?: boolean; torRunning?: boolean; torStarting?: boolean; onStartTor?: () => void; onOpenConnections?: () => void; onClose: () => void; onBalancesChanged: () => Promise<void>; onAnnounce: (msg: string) => void;
 }) {
   const [f, setF] = useState({ origin: "arcUSDC" as BridgeAsset, dest: "baseUSDC" as BridgeAsset, amt: "5", custom: false, rcpt: "" });
   const [quoted, setQuoted] = useState<{ quote: BridgeQuoteDto; origin: BridgeAsset; destination: BridgeAsset; amountText: string; customRecipient: string | null } | null>(null);
@@ -54,7 +54,7 @@ export function BridgeModal({ open, securityProfile, balances, torRequired = fal
 
   return (
     <Modal open={open} title="Bridge" subtitle="Move funds between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and zkAPI ETH." onClose={onClose} maxWidth="max-w-[620px]">
-      {securityProfile !== "privateCloud" ? <AlertBanner tone="warn" role="status"><p>Bridging needs <strong>Allowed connections</strong> set to <strong>Cloud allowed</strong> in Settings.</p></AlertBanner> : (
+      {securityProfile !== "privateCloud" ? <AlertBanner tone="warn" role="status" actions={onOpenConnections ? <button type="button" className="cloak-btn-secondary" onClick={() => { onClose(); onOpenConnections(); }}>Open Connections</button> : undefined}><p>Bridging needs <strong>Allowed connections</strong> set to <strong>Cloud allowed</strong> in Settings.</p></AlertBanner> : (
         <div className="space-y-4">
           <form onSubmit={(e) => { e.preventDefault(); if (!quoteAct.busy && !execAct.busy && quoteBlockedReason === null) void quoteAct.run(); }} className="space-y-3.5">
             <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-end gap-2">
@@ -83,7 +83,7 @@ export function BridgeModal({ open, securityProfile, balances, torRequired = fal
 
           {quote && (
             <div className="rounded-[9px] bg-subtle border border-strong p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-[13.5px] font-semibold">Quote</h3><div className="flex items-center gap-1.5">{quote.gaslessPermit && <StatusPill tone="green" icon={<Sparkles aria-hidden="true" className="h-3 w-3" />}>Gasless EIP-3009</StatusPill>}<StatusPill tone={quoteExpired ? "red" : "neutral"} icon={<Clock aria-hidden="true" className="h-3 w-3" />}>{quoteExpired ? "Expired — re-quote" : `Expires in ${secondsLeft}s`}</StatusPill><StatusPill tone="neutral" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>~{formatCountdown(quote.etaSeconds)} ETA</StatusPill></div></div>
+              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-[13.5px] font-semibold">Quote</h3><div className="flex items-center gap-2">{quote.gaslessPermit && <span className="text-[11.5px] font-medium text-ok">No gas fee</span>}<StatusPill tone={quoteExpired ? "red" : "neutral"} icon={<Clock aria-hidden="true" className="h-3 w-3" />}>{quoteExpired ? "Expired — re-quote" : `Expires in ${secondsLeft}s`}</StatusPill></div></div>
               <MetricStrip cols="grid-cols-1 sm:grid-cols-2" items={[{ label: "You send", value: `${quote.amountInFormatted} ${quote.amountInSymbol}` }, { label: "Estimated receive", value: `${quote.amountOutFormatted} ${quote.amountOutSymbol}` }, { label: "Relay fee + est. gas", value: `${quote.feeUsd}${quote.gaslessPermit ? " (gasless)" : " + origin gas"}` }, { label: "Estimated arrival", value: `~${formatCountdown(quote.etaSeconds)}` }]} />
               <CopyableField label="Deposit address" value={quote.depositAddress} onAnnounce={onAnnounce} />
               <AlertBanner tone="neutral"><p>{quote.privacyNotice}</p>{quote.circleNote && <p className="text-muted">{quote.circleNote}</p>}</AlertBanner>
@@ -102,7 +102,7 @@ export function BridgeModal({ open, securityProfile, balances, torRequired = fal
                   return (
                     <div key={rec.requestId} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]">
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5 tabular-nums"><span className="font-medium">{rec.amountInFormatted} {rec.amountInSymbol} → {rec.amountOutFormatted} {rec.amountOutSymbol}</span><StatusPill tone={rec.status === "completed" ? "green" : rec.status === "failed" ? "red" : "amber"}>{rec.status}</StatusPill></div>
+                        <div className="flex flex-wrap items-center gap-1.5 tabular-nums"><span className="font-medium">{rec.amountInFormatted} {rec.amountInSymbol} → {rec.amountOutFormatted} {rec.amountOutSymbol}</span><StatusPill tone={rec.status === "completed" ? "green" : rec.status === "failed" ? "red" : "amber"}>{rec.status ? rec.status[0].toUpperCase() + rec.status.slice(1) : ""}</StatusPill></div>
                         <p className="text-[11px] truncate text-muted" title={sub}>{sub}</p>
                       </div>
                       <button type="button" disabled={refreshAct.isBusy(rec.requestId)} className="cloak-btn-secondary py-1 px-2 text-[11.5px]" onClick={() => void refreshAct.run(rec.requestId, async () => { const u = await cloakIpc.refreshBridgeTransferStatus(rec.requestId); setRecords((p) => p.map((r) => (r.requestId === rec.requestId ? u : r))); if (u.status === "completed") await onBalancesChanged(); onAnnounce(`Transfer ${u.status}: ${u.summary}`); })}>{refreshAct.isBusy(rec.requestId) ? "Checking…" : "Check"}</button>
@@ -112,7 +112,7 @@ export function BridgeModal({ open, securityProfile, balances, torRequired = fal
               </div>
             </div>
           )}
-          <div className="flex items-center justify-between pt-2 text-[11.5px] border-t border-hairline text-muted"><span>Powered by Relay.link · 1–5s settlement · Zero arbitrary calldata</span><button type="button" onClick={onClose} className="cloak-btn-secondary">Done</button></div>
+          <div className="flex items-center justify-between pt-2 text-[11.5px] border-t border-hairline text-muted"><span>Powered by Relay · 1–5s settlement</span><button type="button" onClick={onClose} className="cloak-btn-secondary">Done</button></div>
         </div>
       )}
     </Modal>

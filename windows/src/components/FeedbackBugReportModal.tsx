@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { Bug, Camera, Check, ExternalLink, ImagePlus, Mail, Send, ShieldAlert, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Bug, Camera, Check, ImagePlus, Mail, Send, ShieldAlert, Trash2, X } from "lucide-react";
 import { Modal } from "./Controls";
 import { AlertBanner, CopyButton, SubtlePanel } from "./primitives";
-import { buildPatchbayAgentPrompt, SUPPORT_URLS } from "./Feedback";
+import { buildPatchbayAgentPrompt, OutsideLink, SUPPORT_URLS } from "./Feedback";
 import { formatBytes, formatInt } from "../lib/format";
 import { useKeyedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
@@ -10,7 +10,6 @@ import { cloakIpc, plural } from "../lib/ipc";
 const MAX_IMAGES = 4, MAX_IMAGE_BYTES = 4 * 1024 * 1024, MAX_TOTAL_BYTES = 10 * 1024 * 1024, MAX_MESSAGE_CHARS = 8000, ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
 interface AttachedImage { id: string; name: string; size: number; dataUrl: string; isCurrentScreen?: boolean }
 const blobToDataUrl = (blob: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => (typeof r.result === "string" ? res(r.result) : rej(new Error("Could not encode image."))); r.onerror = () => rej(new Error("Could not read image.")); r.readAsDataURL(blob); });
-const XMark = () => <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-current"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg>;
 
 export default function FeedbackBugReportModal({ open, version, currentScreenLabel, onClose, onAnnounce }: { open: boolean; version: string; currentScreenLabel: string; onClose: () => void; onAnnounce: (msg: string) => void }) {
   const [text, setText] = useState(""), [attachments, setAttachments] = useState<AttachedImage[]>([]);
@@ -108,7 +107,7 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2 text-[12px] text-sec">
           <span className="inline-flex items-center gap-1.5"><Bug aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />Cloak v{version} · Nothing leaves your device without your action.</span>
-          <a href={SUPPORT_URLS.x} target="_blank" rel="noopener noreferrer" aria-label="Follow Regents on X (x.com/regents_sh)" title="Open x.com/regents_sh" className="inline-flex items-center gap-1.5 rounded-full border border-hairline px-2.5 py-1 text-[11.5px] font-medium text-ink hover:bg-hover transition-colors no-underline"><XMark /><span>@regents_sh</span></a>
+          <OutsideLink href={SUPPORT_URLS.x} label="@regents_sh" name="Follow Regents on X" />
         </div>
         <SubtlePanel className="rounded-[10px] p-3.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2"><h3 className="text-[13px] font-semibold text-ink">Feedback</h3><span className={`text-[11px] tabular-nums ${totalBytes > MAX_TOTAL_BYTES ? "text-err" : "text-muted"}`}>{formatBytes(totalBytes)} / 10 MB ({attachments.length}/{MAX_IMAGES})</span></div>
@@ -120,7 +119,7 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]" disabled={busy || full} onClick={() => fileRef.current?.click()}><ImagePlus aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("files") ? "Reading…" : "Attach Images…"}</button>
             {trimmed && <CopyButton value={trimmed} label="Copy Text" onAnnounce={onAnnounce} announceMsg="Copied feedback text" className="cloak-btn-secondary text-[12px]" />}
-            <a href={mailtoUrl} target="_blank" rel="noopener noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] no-underline"><Mail aria-hidden="true" className="h-3.5 w-3.5" />Email…</a>
+            <a href={mailtoUrl} target="_blank" rel="noopener noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] no-underline"><Mail aria-hidden="true" className="h-3.5 w-3.5" />Email<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></a>
             <button type="button" disabled={busy || (!trimmed && !attachments.length)} onClick={() => void send("feedback")} className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Send aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("feedback") ? "Sending…" : "Send"}</button>
           </div>
           {error && <AlertBanner tone="warn" role="alert" icon={<ShieldAlert aria-hidden="true" className="h-3.5 w-3.5" />} actions={error.toLowerCase().includes("detected possible secrets") ? <button type="button" disabled={busy} onClick={() => void scrub()} className="cloak-btn-secondary text-[11px] px-2 py-0.5">Scrub Secrets</button> : undefined}><p className="text-[11.5px] [overflow-wrap:anywhere]">{error}</p></AlertBanner>}
@@ -146,21 +145,21 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
           <div className="space-y-2 rounded-[8px] border border-hairline bg-canvas px-3 py-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0"><p className="text-[12.5px] font-medium text-ink">Send a summary image of this view</p><p className="text-[11.5px] text-muted">{screen ? `Attached screen summary (${formatBytes(screen.size)}).` : "Includes the view name, time and image size with your feedback and attached images."}</p></div>
-              <div className="flex flex-wrap items-center gap-1.5"><button type="button" aria-label="Send screen image" disabled={busy || screenFull} onClick={() => void send("screen")} className="cloak-btn-primary inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Send aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("screen") ? "Sending…" : "Send"}</button><button type="button" disabled={busy || screenFull} onClick={() => void action.run("capture", attachScreen)} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Camera aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("capture") ? "Capturing…" : screen ? "Replace Image" : "Attach Image"}</button></div>
+              <div className="flex flex-wrap items-center gap-1.5"><button type="button" aria-label="Send screen image" disabled={busy || screenFull} onClick={() => void send("screen")} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Send aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("screen") ? "Sending…" : "Send"}</button><button type="button" disabled={busy || screenFull} onClick={() => void action.run("capture", attachScreen)} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Camera aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("capture") ? "Capturing…" : screen ? "Replace Image" : "Attach Image"}</button></div>
             </div>
             {screenFull && <p className="text-[11.5px] text-warn">Remove an image to include the screen. The limit is 4 images and 10 MB total.</p>}
             {receipt?.kind === "screen" && <p role="status" className="inline-flex items-center gap-1.5 text-[11.5px] text-ok [overflow-wrap:anywhere]"><Check aria-hidden="true" className="h-3.5 w-3.5" />{receipt.text}</p>}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-hairline bg-canvas px-3 py-2.5">
-            <div className="min-w-0"><p className="text-[12.5px] font-medium text-ink">Post on regents.sh/patchbay board</p><p className="text-[11.5px] text-muted truncate">regents.sh/patchbay/cloak</p></div>
+            <div className="min-w-0"><p className="text-[12.5px] font-medium text-ink">Post on Patchbay</p><p className="text-[11.5px] text-muted truncate">Community feedback board</p></div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <CopyButton value={SUPPORT_URLS.patchbay} label="Copy URL" ariaLabel="Copy Patchbay board URL" onAnnounce={onAnnounce} announceMsg="Copied Patchbay board URL" className="cloak-btn-secondary text-[12px]" />
                 <CopyButton value={agentPrompt} label="Agent copy" onAnnounce={onAnnounce} announceMsg="Copied agent prompt for Patchbay" className="cloak-btn-secondary text-[12px]" />
-                <a href={SUPPORT_URLS.patchbay} target="_blank" rel="noopener noreferrer" className="cloak-btn-primary inline-flex items-center gap-1 text-[12px] no-underline"><span>Open</span><ExternalLink aria-hidden="true" className="h-3 w-3" /></a>
+                <OutsideLink href={SUPPORT_URLS.patchbay} label="Open" name="Open Patchbay" />
               </div>
           </div>
         </SubtlePanel>
-        <div className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-muted"><a href={SUPPORT_URLS.x} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sec hover:text-ink transition-colors no-underline" aria-label="Open x.com/regents_sh"><XMark /><span>x.com/regents_sh</span></a><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={busy} onClick={onClose}><X aria-hidden="true" className="h-3.5 w-3.5" />Done</button></div>
+        <div className="flex items-center justify-end gap-2 pt-1 text-[11.5px] text-muted"><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={busy} onClick={onClose}><X aria-hidden="true" className="h-3.5 w-3.5" />Done</button></div>
       </div>
     </Modal>
   );

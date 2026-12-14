@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Download, Loader2, Lock, RefreshCw, Send, ShieldCheck, Wrench } from "lucide-react";
-import { StatusPill } from "./Controls";
-import { AlertBanner, FormRow, MetricStrip, PrivacyExitRiskAck, PrivacyHintsList, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
+import { CopySnippet, StatusPill } from "./Controls";
+import { OutsideLink } from "./Feedback";
+import { AlertBanner, CopyButton, FormRow, MetricStrip, PrivacyExitRiskAck, PrivacyHintsList, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
 import { PoolExplorerSection } from "./PoolExplorerSection";
 import { ShieldedTxStepModal, useKnownPersonas } from "./ShieldedWalletActionModal";
 import type {
@@ -16,12 +17,31 @@ import { createRefreshLock } from "../lib/stateHelpers";
 
 const OP_META: Record<PrivacyPoolsOpKind, { title: string; verb: string; btn: string; Icon: typeof Send; needsRcpt: boolean; primary?: boolean }> = {
   deposit: { title: "Privacy Pools Deposit", verb: "Deposit", btn: "Deposit", Icon: ArrowDownLeft, needsRcpt: false, primary: true },
-  relayed_withdraw: { title: "Relayed Withdraw", verb: "Withdraw via relayer", btn: "Withdraw", Icon: ArrowUpRight, needsRcpt: true },
+  relayed_withdraw: { title: "Private Withdraw", verb: "Withdraw privately", btn: "Withdraw", Icon: ArrowUpRight, needsRcpt: true },
   private_transfer: { title: "Private Transfer", verb: "Transfer privately", btn: "Transfer", Icon: Send, needsRcpt: true },
-  ragequit_public_exit: { title: "Ragequit (Public Exit)", verb: "Confirm public Ragequit", btn: "Ragequit", Icon: AlertTriangle, needsRcpt: false },
+  ragequit_public_exit: { title: "Emergency Public Exit (Ragequit)", verb: "Confirm public exit", btn: "Ragequit", Icon: AlertTriangle, needsRcpt: false },
 };
+const PRIMARY_OPS: PrivacyPoolsOpKind[] = ["deposit", "relayed_withdraw", "private_transfer"];
 const routeSymbol = (r: PrivacyPoolsRouteDto) => r.symbol ?? r.externalSymbol ?? r.external_symbol ?? "ETH";
 const routeLabel = (r: PrivacyPoolsRouteDto) => { const s = routeSymbol(r), sh = r.shareSymbol ?? r.share_symbol; return sh ? `${s} (yield-wrapped ${sh})` : `${s} (direct pool)`; };
+const humanizeSlug = (raw: string) => raw.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+const formatOpStatus = (raw: string | null | undefined) => {
+  const s = (raw ?? "").toLowerCase();
+  if (!s) return "Submitted";
+  if (s === "asp_screening_pending") return "Pending review";
+  if (s === "in_flight" || s === "in_flight_submitted") return "In flight";
+  if (s === "confirmed" || s === "settled") return "Confirmed";
+  if (s.includes("revert")) return "Reverted";
+  if (s === "failed") return "Failed";
+  return humanizeSlug(raw!);
+};
+const formatOpKind = (kind: string) => OP_META[kind as PrivacyPoolsOpKind]?.btn ?? humanizeSlug(kind);
+const formatTorScope = (scope: string | null | undefined) => {
+  if (!scope) return "Tor protected";
+  const low = scope.toLowerCase();
+  if (low.includes("isolated") || low.includes("per_tx") || low.includes("circuit")) return "Isolated Tor circuit";
+  return humanizeSlug(scope);
+};
 
 export function PrivacyPoolsPanel({
   network, transportMode, onlineAllowed, sidecarVerified, canSend, ownDepositAddress = null, syncing = false, syncSeq = 0, onSwitchNetwork, onAnnounce,
@@ -143,54 +163,62 @@ export function PrivacyPoolsPanel({
   const notes = state?.notes ?? [], inFlight = state?.inFlightOps ?? [], cached = state?.cachedCircuits?.length ?? 0;
   const canOperate = Boolean(onlineAllowed && sidecarVerified && canSend && state?.workerAvailable);
   const hasSpendable = Object.values(state?.spendableByAsset ?? {}).some((v) => Number(v) > 0);
-  const hasRagequitEligible = notes.some((n) => n.ragequitEligible);
 
   return (
     <div className="space-y-4">
       <TechnicalErrorBanner error={errorMsg} />
       <SectionCard title="Privacy Pools v2 (0xbow)" icon={<ShieldCheck aria-hidden="true" className="h-4 w-4" />} className="p-5 space-y-4"
-        badge={<StatusPill tone={state?.perTxTorIsolated && transportMode === "tor" ? "green" : "amber"} icon={<Lock aria-hidden="true" className="h-3 w-3" />}>{transportMode === "tor" ? "Per-tx Tor circuit" : "Tor required for isolation"}</StatusPill>}
-        subtitle={`${state?.chainName ?? network} · Bulk-only ASP firewall · Groth16 BN254`}
+        badge={<StatusPill tone={state?.perTxTorIsolated && transportMode === "tor" ? "green" : "amber"} icon={<Lock aria-hidden="true" className="h-3 w-3" />}>{transportMode === "tor" ? "Private pool · Tor protected" : "Tor required for isolation"}</StatusPill>}
+        subtitle={`${state?.chainName ?? network} · Private pool · Tor protected`}
         actions={<>
-          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || panelOp.busy} onClick={() => runOp("sync", () => shieldedWalletIpc.privacyPoolsSync(), "Privacy Pools v2 ASP state synced")}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${panelOp.isBusy("sync") ? "animate-spin" : ""}`} /><span>{panelOp.isBusy("sync") ? "Syncing ASP…" : "Sync ASP"}</span></button>
-          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || panelOp.busy} onClick={() => runOp("prewarm", () => shieldedWalletIpc.privacyPoolsPrewarm(), "Privacy Pools v2 circuits verified & cached")}><Download aria-hidden="true" className="h-3.5 w-3.5" /><span>{panelOp.isBusy("prewarm") ? (artifactProg ? `Circuit ${artifactProg.done}/${artifactProg.total}…` : "Pre-warming…") : state?.artifactsReady ? "Verify circuits" : "Pre-warm circuits"}</span></button>
+          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || panelOp.busy} onClick={() => runOp("sync", () => shieldedWalletIpc.privacyPoolsSync(), "Privacy Pools v2 synced")}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${panelOp.isBusy("sync") ? "animate-spin" : ""}`} /><span>{panelOp.isBusy("sync") ? "Syncing…" : "Sync"}</span></button>
+          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || panelOp.busy} onClick={() => runOp("prewarm", () => shieldedWalletIpc.privacyPoolsPrewarm(), "Privacy files verified and cached")}><Download aria-hidden="true" className="h-3.5 w-3.5" /><span>{panelOp.isBusy("prewarm") ? (artifactProg ? `Preparing ${artifactProg.done}/${artifactProg.total}…` : "Preparing…") : state?.artifactsReady ? "Verify Privacy Files" : "Prepare Privacy Files"}</span></button>
         </>}>
         {state && !state.workerAvailable && (
-          <AlertBanner tone="warn" title="Privacy Pools v2 proving worker not ready on this device" actions={syncing || loading || loadingPoolStats ? <span className="inline-flex items-center gap-1.5 text-[12px] text-sec"><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />{syncing ? "Waiting for sync…" : "Refreshing…"}</span> : <button type="button" className="cloak-btn-secondary" onClick={() => void refreshAll()}>Refresh</button>}>
-            <p className="text-sec">{syncing ? "Waiting for the active wallet sync to finish before re-checking the Privacy Pools v2 worker…" : (state.workerHint || "Install the anon_funds_ppv2 runtime pack (or bubblewrap on Linux) to generate Privacy Pools v2 proofs locally.")}</p>
-            <p className="mt-1 font-mono-cloak text-[11px] break-all text-sec">Runtime pack source: <a href="https://github.com/regents-ai/cloak/releases" target="_blank" rel="noreferrer" className="text-info hover:underline">https://github.com/regents-ai/cloak/releases</a></p>
+          <AlertBanner tone="warn" title="Privacy Pools helper not ready on this device" actions={syncing || loading || loadingPoolStats ? <span className="inline-flex items-center gap-1.5 text-[12px] text-sec"><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />{syncing ? "Waiting for sync…" : "Refreshing…"}</span> : <><OutsideLink href="https://github.com/regents-ai/cloak/releases" label="Download Cloak" /><button type="button" className="cloak-btn-secondary" onClick={() => void refreshAll()}>Refresh</button></>}>
+            <p className="text-sec">{syncing ? "Waiting for wallet sync to finish before re-checking the Privacy Pools helper…" : (state.workerHint || "Install the Privacy Pools runtime pack (or bubblewrap on Linux) to generate proofs locally.")}</p>
+            {(!state.workerHint || state.workerHint.toLowerCase().includes("bubblewrap") || state.workerHint.toLowerCase().includes("linux")) && (
+              <div className="pt-1.5"><CopySnippet label="Linux bubblewrap install" value="sudo apt install bubblewrap" onCopied={onAnnounce} /></div>
+            )}
           </AlertBanner>
         )}
         {prewarmVerifiedNotice && state?.artifactsReady && (
-          <AlertBanner tone="ok" title="Privacy Pools v2 circuits verified & cached" actions={<button type="button" className="cloak-btn-secondary" onClick={() => setPrewarmVerifiedNotice(false)}>Dismiss</button>}>
-            <p className="text-sec">All SHA-256-pinned Groth16 circuit artifacts are verified locally and ready for proving.</p>
+          <AlertBanner tone="ok" title="Privacy files verified & cached" actions={<button type="button" className="cloak-btn-secondary" onClick={() => setPrewarmVerifiedNotice(false)}>Dismiss</button>}>
+            <p className="text-sec">All privacy files are verified locally and ready for private transactions.</p>
           </AlertBanner>
         )}
         {state && (!state.artifactsReady || panelOp.isBusy("prewarm")) && (
-          <p className="font-mono-cloak text-[11px] break-all text-sec">SHA-256 pinned circuits source: <a href="https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits" target="_blank" rel="noreferrer" className="text-info hover:underline">https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits</a></p>
+          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-sec">
+            <span>Verified privacy files source:</span>
+            <OutsideLink href="https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits" label="0xbow Privacy Pools Circuits" />
+          </div>
         )}
         <MetricStrip cols="grid-cols-2 sm:grid-cols-4" items={[
-          { label: "ASP synced block", value: state?.syncedBlock ? state.syncedBlock.toLocaleString() : "Not synced" },
-          { label: "Approved ASP leaves", value: (state?.aspLeafCount ?? 0).toLocaleString() },
-          { label: "Pinned circuits", value: state?.artifactsReady ? "Ready" : `${cached} / ${cached + (state?.missingCircuits?.length ?? 0)}`, tone: state?.artifactsReady ? "ok" : "warn" },
-          { label: "Verifier / Relayer", value: state?.verifierCodehashVerified && state?.relayerProcessorVerified ? "Pinned" : "Unverified", tone: state?.verifierCodehashVerified ? "ok" : "neutral" },
+          { label: "Synced block", value: state?.syncedBlock ? state.syncedBlock.toLocaleString() : "Not synced" },
+          { label: "Pool deposits", value: (state?.aspLeafCount ?? 0).toLocaleString() },
+          { label: "Privacy files", value: state?.artifactsReady ? "Ready" : `${cached} / ${cached + (state?.missingCircuits?.length ?? 0)}`, tone: state?.artifactsReady ? "ok" : "warn" },
+          { label: "Safety check", value: state?.verifierCodehashVerified && state?.relayerProcessorVerified ? "Verified" : "Unverified", tone: state?.verifierCodehashVerified ? "ok" : "neutral" },
         ]} />
         <div className="space-y-2">
           <p className="text-[12.5px] font-semibold">Shielded balances</p>
-          {!assetSyms.length ? <p className="text-[12.5px] text-sec">No Privacy Pools v2 notes on {state?.chainName ?? network} yet. Sync ASP or deposit to begin.</p> : (
-            <div className="grid gap-2.5 sm:grid-cols-2">{assetSyms.map((sym) => { const pending = state?.pendingByAsset?.[sym]; return <SubtlePanel key={sym} className="min-w-0 p-3 space-y-1"><p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{sym} · Spendable</p><p className="text-[18px] font-semibold tabular-nums [overflow-wrap:anywhere]">{formatDecimalString(state?.spendableByAsset?.[sym] ?? "0")} {sym}</p>{pending && pending !== "0" && <div className="flex flex-wrap items-center gap-2 text-[11.5px]"><StatusPill tone="amber" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>ASP Pending</StatusPill><span className="tabular-nums text-sec [overflow-wrap:anywhere]">+{formatDecimalString(pending)} {sym}</span></div>}</SubtlePanel>; })}</div>
+          {!assetSyms.length ? <p className="text-[12.5px] text-sec">No Privacy Pools v2 notes on {state?.chainName ?? network} yet. Sync or deposit to begin.</p> : (
+            <div className="grid gap-2.5 sm:grid-cols-2">{assetSyms.map((sym) => { const pending = state?.pendingByAsset?.[sym]; return <SubtlePanel key={sym} className="min-w-0 p-3 space-y-1"><p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{sym} · Spendable</p><p className="text-[18px] font-semibold tabular-nums [overflow-wrap:anywhere]">{formatDecimalString(state?.spendableByAsset?.[sym] ?? "0")} {sym}</p>{pending && pending !== "0" && <div className="flex flex-wrap items-center gap-2 text-[11.5px]"><StatusPill tone="amber" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>Pending review</StatusPill><span className="tabular-nums text-sec [overflow-wrap:anywhere]">+{formatDecimalString(pending)} {sym}</span></div>}</SubtlePanel>; })}</div>
           )}
         </div>
-        {canSend && <div className="flex flex-wrap items-center gap-2 pt-1">{(Object.keys(OP_META) as PrivacyPoolsOpKind[]).map((k) => { const { btn, Icon, primary } = OP_META[k]; const noNotes = (k === "relayed_withdraw" || k === "private_transfer") ? !hasSpendable : (k === "ragequit_public_exit" ? !hasRagequitEligible : false); return <button key={k} type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={!canOperate || noNotes} title={noNotes ? (k === "ragequit_public_exit" ? "No ragequit-eligible notes on this chain." : "No ASP-approved spendable notes yet.") : undefined} onClick={() => openOp(k)}><Icon aria-hidden="true" className="h-3.5 w-3.5" /><span>{btn}</span></button>; })}</div>}
+        {canSend && <div className="flex flex-wrap items-center gap-2 pt-1">{PRIMARY_OPS.map((k) => { const { btn, Icon, primary } = OP_META[k]; const noNotes = (k === "relayed_withdraw" || k === "private_transfer") ? !hasSpendable : false; return <button key={k} type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={!canOperate || noNotes} title={noNotes ? "No ready private notes yet." : undefined} onClick={() => openOp(k)}><Icon aria-hidden="true" className="h-3.5 w-3.5" /><span>{btn}</span></button>; })}</div>}
       </SectionCard>
 
       {notes.length > 0 && (
-        <SectionCard title="Privacy Pools Notes" subtitle="Notes stay locked under ASP Pending until included in a verified bulk ASP root. Ragequit exits publicly to the original depositor address." className="p-5 space-y-3">
+        <SectionCard title="Privacy Pools Notes" subtitle="Notes stay pending briefly until screening clears. Emergency Ragequit returns funds publicly to the original depositor address." className="p-5 space-y-3">
           <ul className="divide-y divide-hairline">{notes.slice(0, notesLimit).map((n) => (
             <li key={n.commitment} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[12.5px]">
               <div className="space-y-0.5 min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2"><span className="font-semibold tabular-nums [overflow-wrap:anywhere]">{formatDecimalString(n.amountDecimal)} {n.assetSymbol}</span><StatusPill tone={n.spendable ? "green" : n.status === "in_flight" ? "neutral" : "amber"}>{n.spendable ? "ASP Approved" : n.status === "asp_screening_pending" ? "ASP Pending" : n.status === "in_flight" ? "In flight" : n.status}</StatusPill></div>
-                <p className="text-[11.5px] text-sec font-mono-cloak truncate" title={n.commitment}>Commitment {n.commitmentPrefix}{n.depositTxHash ? ` · tx ${shortShieldedAddress(n.depositTxHash)}` : ""}</p>
+                <div className="flex flex-wrap items-center gap-2"><span className="font-semibold tabular-nums [overflow-wrap:anywhere]">{formatDecimalString(n.amountDecimal)} {n.assetSymbol}</span><StatusPill tone={n.spendable ? "green" : n.status === "in_flight" ? "neutral" : "amber"}>{n.spendable ? "Ready" : formatOpStatus(n.status)}</StatusPill></div>
+                <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-sec">
+                  <span className="font-mono-cloak truncate" title={n.commitment}>Commitment {n.commitmentPrefix}{n.depositTxHash ? ` · tx ${shortShieldedAddress(n.depositTxHash)}` : ""}</span>
+                  <CopyButton value={n.commitment} label="Copy ID" ariaLabel="Copy commitment ID" onAnnounce={onAnnounce} announceMsg="Copied commitment ID" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" />
+                  {n.depositTxHash && <CopyButton value={n.depositTxHash} label="Copy Tx" ariaLabel="Copy deposit transaction hash" onAnnounce={onAnnounce} announceMsg="Copied transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" />}
+                </div>
               </div>
               {n.ragequitEligible && canOperate && <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]" onClick={() => openOp("ragequit_public_exit", { asset: n.assetSymbol, amount: n.amountDecimal, noteCommitment: n.commitment })}>Ragequit note</button>}
             </li>
@@ -204,24 +232,29 @@ export function PrivacyPoolsPanel({
           actions={<button type="button" className="cloak-btn-secondary" disabled={!onlineAllowed || panelOp.busy} onClick={() => runOp("reconcile", () => shieldedWalletIpc.privacyPoolsReconcile(), "Reconciled in-flight Privacy Pools operations")}>{panelOp.isBusy("reconcile") ? "Reconciling…" : "Reconcile all"}</button>}>
           <ul className="divide-y divide-hairline text-[12px]">{inFlight.slice(0, inFlightLimit).map((row) => (
             <li key={row.opId} className="flex flex-wrap items-center justify-between gap-2 py-2">
-              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="font-semibold">{row.kind}</span> · <code className="font-mono-cloak text-sec [overflow-wrap:anywhere]">{row.opId}</code>{row.txHash && <> · <code className="font-mono-cloak">{shortShieldedAddress(row.txHash)}</code></>}</div>
-              <div className="flex shrink-0 items-center gap-2"><StatusPill tone="amber">{row.status}</StatusPill><button type="button" className="cloak-btn-secondary text-[11px]" disabled={!onlineAllowed || panelOp.busy} onClick={() => runOp("reconcile", () => shieldedWalletIpc.privacyPoolsReconcile(row.opId), `Reconciled ${row.opId}`)}>Reconcile</button></div>
+              <div className="min-w-0 flex-1 flex flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
+                <span className="font-semibold">{formatOpKind(row.kind)}</span>
+                <span className="text-muted">·</span>
+                <code className="font-mono-cloak text-sec [overflow-wrap:anywhere]">{row.opId}</code>
+                {row.txHash && <><span className="text-muted">·</span><code className="font-mono-cloak">{shortShieldedAddress(row.txHash)}</code><CopyButton value={row.txHash} label="Copy Tx" ariaLabel="Copy transaction hash" onAnnounce={onAnnounce} announceMsg="Copied transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" /></>}
+              </div>
+              <div className="flex shrink-0 items-center gap-2"><StatusPill tone="amber">{formatOpStatus(row.status)}</StatusPill><button type="button" className="cloak-btn-secondary text-[11px]" disabled={!onlineAllowed || panelOp.busy} onClick={() => runOp("reconcile", () => shieldedWalletIpc.privacyPoolsReconcile(row.opId), `Reconciled ${row.opId}`)}>Reconcile</button></div>
             </li>
           ))}</ul>
           <ShowMoreFooter shown={inFlightLimit} total={inFlight.length} onMore={() => setInFlightLimit((n) => n + 50)} />
         </SectionCard>
       )}
 
-      <PoolExplorerSection title="Privacy Pools v2 Pool Explorer" data={poolStats ?? state?.poolStats ?? null} loading={loading || loadingPoolStats} canSelectAmount={canOperate} onlineAllowed={onlineAllowed} onRefresh={() => void refreshAll()} onSyncNow={() => runOp("sync", () => shieldedWalletIpc.privacyPoolsSync(), "Privacy Pools v2 ASP state synced")} onSelectAmount={(amt, sym) => openOp("deposit", { asset: sym, amount: amt })} />
+      <PoolExplorerSection title="Privacy Pools v2 Pool Explorer" data={poolStats ?? state?.poolStats ?? null} loading={loading || loadingPoolStats} canSelectAmount={canOperate} onlineAllowed={onlineAllowed} onRefresh={() => void refreshAll()} onSyncNow={() => runOp("sync", () => shieldedWalletIpc.privacyPoolsSync(), "Privacy Pools v2 synced")} onSelectAmount={(amt, sym) => openOp("deposit", { asset: sym, amount: amt })} />
 
       {opModal && (() => {
         const exSt = (executed?.status ?? "").toLowerCase(), exRev = exSt.includes("revert") || exSt === "failed", exPend = exSt.includes("in_flight") || exSt.includes("pending");
-        const doneTitle = exRev ? "Reverted on-chain — funds remain in pool" : exPend ? `Submitted (${executed?.status}) — awaiting confirmation` : `Confirmed (${executed?.status ?? ""})`;
+        const doneTitle = exRev ? "Reverted on-chain — funds remain in pool" : exPend ? `Submitted (${formatOpStatus(executed?.status)}) — awaiting confirmation` : `Confirmed (${formatOpStatus(executed?.status)})`;
         return (
-        <ShieldedTxStepModal open title={OP_META[opModal.kind].title} subtitle={`${state?.chainName ?? network} · Per-tx Tor isolated`} busy={execAct.busy || prepareAct.busy} onClose={() => setOpModal(null)} step={executed ? "done" : plan ? "review" : "form"}
-          done={{ title: doneTitle, tone: exRev ? "err" : exPend ? "warn" : "ok", body: <p className="text-sec">Tor circuit scope: <code className="font-mono-cloak">{executed?.torCircuitScope}</code></p>, hashes: executed ? [executed.txHash] : [], onCopyHash: (h) => void shieldedWalletIpc.copySecret(h, true).then(() => onAnnounce("Transaction hash copied")) }}
+        <ShieldedTxStepModal open title={OP_META[opModal.kind].title} subtitle={`${state?.chainName ?? network} · Tor protected`} busy={execAct.busy || prepareAct.busy} onClose={() => setOpModal(null)} step={executed ? "done" : plan ? "review" : "form"}
+          done={{ title: doneTitle, tone: exRev ? "err" : exPend ? "warn" : "ok", body: <p className="text-sec">Privacy route: {formatTorScope(executed?.torCircuitScope)}</p>, hashes: executed ? [executed.txHash] : [], onCopyHash: (h) => void shieldedWalletIpc.copySecret(h, true).then(() => onAnnounce("Transaction hash copied")) }}
           review={{
-            rows: plan ? [{ label: "Route", value: <span className="font-medium">{plan.routeLabel}</span> }, { label: "Amount", value: <span className="font-semibold">{formatDecimalString(plan.amountDecimal)} {plan.assetSymbol}</span> }, { label: "Recipient", value: plan.recipient ? shortShieldedAddress(plan.recipient) : "", mono: true, show: Boolean(plan.recipient) }, { label: "Fee", value: `${formatDecimalString(plan.feeDecimal)} ${plan.feeSymbol}` }, { label: "Tor isolation", value: plan.torCircuitScope, mono: true }, { label: "Expires", value: <span className={planExpired ? "text-err font-semibold" : "text-sec"}>{planExpired ? "Expired — go Back to re-quote" : `In ${formatCountdown(secondsLeft)}`}</span> }] : [],
+            rows: plan ? [{ label: "Route", value: <span className="font-medium">{plan.routeLabel}</span> }, { label: "Amount", value: <span className="font-semibold">{formatDecimalString(plan.amountDecimal)} {plan.assetSymbol}</span> }, { label: "Recipient", value: plan.recipient ? shortShieldedAddress(plan.recipient) : "", mono: true, show: Boolean(plan.recipient) }, { label: "Fee", value: `${formatDecimalString(plan.feeDecimal)} ${plan.feeSymbol}` }, { label: "Privacy route", value: formatTorScope(plan.torCircuitScope) }, { label: "Expires", value: <span className={planExpired ? "text-err font-semibold" : "text-sec"}>{planExpired ? "Expired — go Back to re-quote" : `In ${formatCountdown(secondsLeft)}`}</span> }] : [],
             extra: plan && <><AlertBanner tone={plan.requiresRagequitAck ? "warn" : "info"}><p className="text-sec">{plan.privacyImpactSummary}</p></AlertBanner>{plan.requiresRagequitAck && <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={form.ragequitAck} onChange={(e) => setForm((f) => ({ ...f, ragequitAck: e.target.checked }))} /><span>I understand Ragequit is a <strong>public on-chain exit</strong> back to the original depositor address and permanently links this note publicly.</span></label>}</>,
             error: execAct.error, status: stepLabel ?? "Proving & broadcasting…", confirmLabel: plan ? OP_META[plan.kind].verb : "Confirm", busyLabel: "Executing…", disabled: planExpired || Boolean(plan?.requiresRagequitAck && !form.ragequitAck), busy: execAct.busy,
             onBack: () => { setPlan(null); setForm((f) => ({ ...f, ragequitAck: false })); execAct.clearError(); }, onConfirm: () => void execAct.run(),

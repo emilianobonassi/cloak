@@ -77,3 +77,13 @@ export const lastCheckText = (c: { passed: boolean; at: string } | null) => {
   const d = safeDate(c.at), prefix = c.passed ? "Passed" : "Failed";
   return d ? `${prefix} at ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : prefix;
 };
+export function parsePolicySource(raw: string): { url: string | null; host: string | null; note: string } {
+  const trimmed = raw.trim(), match = trimmed.match(/^(https?:\/\/[^\s]+)(?:\s+([\s\S]+))?$/i);
+  if (!match) return { url: null, host: null, note: trimmed };
+  const candidate = match[1].replace(/[.,;]+$/, ""), note = (match[2] ?? "").trim();
+  try {
+    const parsed = new URL(candidate);
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname) return { url: null, host: null, note: trimmed };
+    return { url: candidate, host: parsed.hostname.replace(/^www\./, ""), note };
+  } catch { return { url: null, host: null, note: trimmed }; }
+}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Disclosure, Modal, StatusPill } from "./Controls";
+import { Disclosure, Modal } from "./Controls";
 import { OutsideLink } from "./Feedback";
 import { useAsyncAction } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
@@ -10,7 +10,7 @@ const GROUPS: Array<[keyof CreditsPayload, string, string]> = [
   ["programs", "Programs", "programs"], ["sealed_vm", "Sealed VM", "parts"], ["models", "Models", "models"], ["npm", "Interface", "packages"], ["rust", "Engine", "crates"],
 ];
 const LINKS: Array<[string, string, string?]> = [
-  ["https://regents.sh/cloak", "regents.sh/cloak"], ["https://x.com/regents_sh", "@regents_sh", "@regents_sh on X"], ["https://regents.sh/patchbay/cloak", "Feedback", "Feedback on Patchbay"],
+  ["https://regents.sh/cloak", "Cloak Website"], ["https://x.com/regents_sh", "@regents_sh", "@regents_sh on X"], ["https://regents.sh/patchbay/cloak", "Feedback", "Feedback on Patchbay"],
 ];
 
 export default function CreditsDialog({ onClose }: { onClose: () => void }) {
@@ -23,7 +23,7 @@ export default function CreditsDialog({ onClose }: { onClose: () => void }) {
     <Modal open title="Credits" subtitle="Open-source parts in Regents Cloak, with their licenses." onClose={onClose} maxWidth="max-w-2xl">
       {notices !== null ? (
         <div className="space-y-3 pt-2">
-          <pre className="font-mono-cloak max-h-[52vh] overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[11.5px]">{notices}</pre>
+          <pre className="font-mono-cloak max-h-[52vh] overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[11.5px] select-text">{notices}</pre>
           <div className="flex justify-end gap-2">
             <button type="button" className="cloak-btn-secondary" onClick={() => setNotices(null)}>Back</button>
             <button type="button" className="cloak-btn-primary" onClick={onClose}>Done</button>
@@ -40,7 +40,7 @@ export default function CreditsDialog({ onClose }: { onClose: () => void }) {
                     {entries.map((e) => (
                       <li key={`${e.name} ${e.version}`} className="flex items-center justify-between gap-3 py-1.5">
                         <span className="min-w-0"><span className="block truncate text-[12.5px] font-medium">{e.name}</span><span className="block truncate text-[11.5px] text-muted">{e.version}</span></span>
-                        <StatusPill tone={e.licence === null ? "amber" : "neutral"}>{e.licence ?? "Unknown"}</StatusPill>
+                        <span className={`shrink-0 text-[11.5px] ${e.licence === null ? "text-warn font-medium" : "text-muted"}`}>{e.licence ?? "Unknown"}</span>
                       </li>
                     ))}
                   </ul>

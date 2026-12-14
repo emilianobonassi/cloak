@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { AlertTriangle, ArrowDownToLine, CheckCircle2, Clock, Copy, Info, Loader2, RefreshCw, ShieldCheck, Vault } from "lucide-react";
-import { StatusPill } from "./Controls";
-import { AlertBanner, KvList, SectionCard, ShowMoreFooter, SubtlePanel } from "./primitives";
+import { Disclosure, StatusPill } from "./Controls";
+import { AlertBanner, CopyButton, KvList, SectionCard, ShowMoreFooter, SubtlePanel } from "./primitives";
 import type { EphemeralVaultStatusDto, EphemeralVaultsResponseDto, LeanPcsWhirResponseDto, PrivacyAuditResponseDto, ShieldedChainId, SweepEphemeralResponseDto } from "../types/shieldedWallet";
 import { chainDisplayName, evaluatePrivacyAuditChecks, formatAiTargetLabel, isSweepDestinationAllowed0zk, shortShieldedAddress } from "../lib/shieldedWallet";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
@@ -15,8 +15,9 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
 }) {
   const [vaultsData, setVaultsData] = useState<EphemeralVaultsResponseDto | null>(null), [auditData, setAuditData] = useState<PrivacyAuditResponseDto | null>(null);
   const [lastSweep, setLastSweep] = useState<SweepEphemeralResponseDto | null>(null), [whirVars, setWhirVars] = useState(15), [whirResp, setWhirResp] = useState<LeanPcsWhirResponseDto | null>(null);
-  const [vaultsLimit, setVaultsLimit] = useState(50);
+  const [vaultsLimit, setVaultsLimit] = useState(50), [advCryptoOpen, setAdvCryptoOpen] = useState(false);
   const id = useId(), sweepAct = useKeyedAsync();
+  const formatVaultStatus = (s: string) => s ? s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()) : "";
 
   const loadAct = useAsyncAction(async () => {
     const [vRes, aRes] = await Promise.allSettled([shieldedWalletIpc.ephemeralVaults(), shieldedWalletIpc.privacyAudit()]);
@@ -46,13 +47,13 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
   return (
     <div className="space-y-4">
       {err && <AlertBanner tone="err" role="alert"><span>{err}</span></AlertBanner>}
-      <SectionCard headingId={`${id}-vaults`} title="Ephemeral AI Funding Vaults" icon={<Vault aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
-        subtitle={<>Re-shield leftover balances or Darkbloom payouts from one-time ephemeral vaults directly into your Private Funds pool (Privacy Pools v2 on Base, <code className="font-mono-cloak">0zk</code> elsewhere). Sweeping to any public <code className="font-mono-cloak">0x</code> EOA is refused fail-closed.</>}
+      <SectionCard headingId={`${id}-vaults`} title="One-Time AI Funding Vaults" icon={<Vault aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
+        subtitle={<>Re-shield leftover balances or Darkbloom payouts from one-time vaults directly into your Private Funds pool (Privacy Pools v2 on Base, <code className="font-mono-cloak">0zk</code> elsewhere). Sweeping to a public wallet is blocked automatically.</>}
         actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={loadAct.busy} onClick={() => void loadAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loadAct.busy ? "animate-spin" : ""}`} /><span>{loadAct.busy ? "Refreshing…" : "Refresh"}</span></button>}>
         {lastSweep && (() => {
           const st = (lastSweep.settlementStatus ?? "").toLowerCase(), isRev = st.includes("revert"), isPend = st === "in_flight_submitted" || st === "asp_screening_pending";
           const dst = lastSweep.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : shortShieldedAddress(lastSweep.destinationPrivateAddress);
-          return <AlertBanner tone={isRev ? "err" : isPend ? "warn" : "ok"} role="status" actions={<code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code>}><span className="font-medium">{isRev ? `Sweep tx reverted on-chain — Vault #${lastSweep.addressIndex} funds remain recoverable` : isPend ? `Submitted ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} → ${dst} (${st === "asp_screening_pending" ? "awaiting ASP approval" : "awaiting confirmation"})` : `Shielded ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} into ${dst}`}</span></AlertBanner>;
+          return <AlertBanner tone={isRev ? "err" : isPend ? "warn" : "ok"} role="status" actions={<><code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code><CopyButton value={lastSweep.txHash} label="Copy" ariaLabel="Copy sweep transaction hash" onAnnounce={onAnnounce} announceMsg="Copied transaction hash" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" /></>}><span className="font-medium">{isRev ? `Sweep tx reverted on-chain — Vault #${lastSweep.addressIndex} funds remain recoverable` : isPend ? `Submitted ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} → ${dst} (${st === "asp_screening_pending" ? "awaiting screening approval" : "awaiting confirmation"})` : `Shielded ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} into ${dst}`}</span></AlertBanner>;
         })()}
         {vaultsData?.status === "unavailable" ? <SubtlePanel className="flex items-start gap-2 p-3.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><span>{vaultsData.reason}</span></SubtlePanel>
           : !vaultsData?.vaults.length ? <p className="text-[12.5px] py-2 text-sec">No ephemeral funding vaults recorded yet. Vaults created by 1-Click Fund Private AI will appear here with their live sweepable balances.</p> : (
@@ -71,7 +72,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
                     <li key={`${v.addressIndex}-${v.ephemeralAddress}`} className="cloak-subtle p-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="space-y-0.5 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{v.status}</StatusPill></div>
+                          <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{formatVaultStatus(v.status)}</StatusPill></div>
                           <p className="text-[12px] tabular-nums text-sec">{chainDisplayName((v.polledChainId ?? v.destinationChainId) as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className={v.balanceReadFailed ? "text-warn" : "text-ink"}>{liveText}</strong></p>
                           {!canSweep && !isSwept && v.sweepBlockedReason && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason}</p>}
                         </div>
@@ -83,9 +84,9 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sec">
                         <div className="flex flex-wrap items-center gap-3 min-w-0">
-                          <span>Ephemeral: <code className="font-mono-cloak">{shortShieldedAddress(v.ephemeralAddress)}</code></span>
-                          {v.sweepTxHash && <span>Sweep tx: <code className="font-mono-cloak">{shortShieldedAddress(v.sweepTxHash)}</code></span>}
-                          {v.activationTxHash && <span>Activation: <code className="font-mono-cloak">{shortShieldedAddress(v.activationTxHash)}</code></span>}
+                          <span>One-time: <code className="font-mono-cloak">{shortShieldedAddress(v.ephemeralAddress)}</code></span>
+                          {v.sweepTxHash && <span className="inline-flex items-center gap-1">Sweep tx: <code className="font-mono-cloak">{shortShieldedAddress(v.sweepTxHash)}</code><CopyButton value={v.sweepTxHash} label="Copy" ariaLabel="Copy sweep tx hash" onAnnounce={onAnnounce} announceMsg="Copied sweep transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" /></span>}
+                          {v.activationTxHash && <span className="inline-flex items-center gap-1">Activation: <code className="font-mono-cloak">{shortShieldedAddress(v.activationTxHash)}</code><CopyButton value={v.activationTxHash} label="Copy" ariaLabel="Copy activation tx hash" onAnnounce={onAnnounce} announceMsg="Copied activation transaction hash" className="cloak-btn-secondary py-0 px-1.5 text-[10.5px]" /></span>}
                         </div>
                         <button type="button" aria-label={`Copy ephemeral address for Vault #${v.addressIndex}`} className="inline-flex items-center gap-1 underline cursor-pointer shrink-0" onClick={() => onCopyAddress(v.ephemeralAddress, `Ephemeral vault #${v.addressIndex}`)}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy address</span></button>
                       </div>
@@ -111,27 +112,29 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
             ))}
           </ul>
         )}
-        {posture && (
-          <SubtlePanel className="p-3.5 space-y-1.5 text-[11.5px] text-sec">
-            <div className="text-[12.5px] font-semibold text-ink">Cryptographic Posture (5-Layer Boundary · 4 Unified Rails)</div>
-            <KvList className="space-y-1" rows={[{ label: "Account Auth", value: posture.accountAuthorization }, { label: "Proof / Wrapper", value: posture.applicationProofAndWrapper }, { label: "Privacy Rail Spend", value: posture.privacyRailSpendAuth }, { label: "Note Encryption", value: posture.noteEncryption }, { label: "Recovery Authority", value: posture.recoveryAndUpgradeAuthority }]} />
-            <div className="pt-1">Execution &amp; Sync Hardening: Sync-cache v2 {report.syncCacheInstalled ? `installed at block ${formatInt(report.syncCacheFinalizedBlock ?? 0)}` : "not installed"} · EIP-7702 collision guard {(report.eip7702CollisionGuardEnabled ?? true) ? "ON" : "OFF"} · Raw tail-calls {(report.rawTailCallsBlocked ?? true) ? "BLOCKED" : "ALLOWED"}</div>
-            <div className="pt-1">Unified Rails: (1) RAILGUN v2 Kohaku (Groth16 BN254 classical ZK) · (2) Privacy Pools v2 @0xbow/sdk@1.1.0 (Groth16 BN254 + bulk ASP) · (3) LeanSPHINCS + EIP-8141/8250 Frames (Daisugi devnet-0 software PQ auth only) · (4) leanPCS WHIR PR #15 (synthetic non-ZK only)</div>
-            {report.networkPrivacyInventory && <div className="pt-1 [overflow-wrap:anywhere]">Tor Request Inventory ({plural(report.networkPrivacyInventory.isolatedTorRequestClasses.length, "class", "classes")}): {report.networkPrivacyInventory.isolatedTorRequestClasses.join(", ")}</div>}
-          </SubtlePanel>
-        )}
-        <SubtlePanel className="p-3.5 space-y-2.5 text-[11.5px] text-sec">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2"><span className="text-[12.5px] font-semibold text-ink">Experimental leanPCS WHIR Lab</span><StatusPill tone="amber">Non-ZK Prototype GF(2^192) · Test Data Only</StatusPill></div>
-            <div className="flex items-center gap-2">
-              <select aria-label="WHIR variables" value={whirVars} onChange={(e) => setWhirVars(Number(e.target.value))} className="rounded-[6px] bg-canvas border border-hairline px-2 py-1 text-[11.5px] text-ink">{[15, 16, 17, 18].map((n) => <option key={n} value={n}>n={n} (2^{n})</option>)}</select>
-              <button type="button" disabled={whirAct.busy} onClick={() => void whirAct.run()} className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium bg-cta text-cta-text cursor-pointer">{whirAct.busy ? "Proving…" : "Run WHIR Proof"}</button>
+        <Disclosure title="Advanced Cryptography & Dev Lab" subtitle="Cryptographic posture & experimental WHIR lab" open={advCryptoOpen} onToggle={() => setAdvCryptoOpen((v) => !v)}>
+          {posture && (
+            <SubtlePanel className="p-3.5 space-y-1.5 text-[11.5px] text-sec">
+              <div className="text-[12.5px] font-semibold text-ink">Cryptographic Posture (5-Layer Boundary · 4 Unified Rails)</div>
+              <KvList className="space-y-1" rows={[{ label: "Account Auth", value: posture.accountAuthorization }, { label: "Proof / Wrapper", value: posture.applicationProofAndWrapper }, { label: "Privacy Rail Spend", value: posture.privacyRailSpendAuth }, { label: "Note Encryption", value: posture.noteEncryption }, { label: "Recovery Authority", value: posture.recoveryAndUpgradeAuthority }]} />
+              <div className="pt-1">Execution &amp; Sync Hardening: Sync-cache v2 {report?.syncCacheInstalled ? `installed at block ${formatInt(report.syncCacheFinalizedBlock ?? 0)}` : "not installed"} · EIP-7702 collision guard {(report?.eip7702CollisionGuardEnabled ?? true) ? "ON" : "OFF"} · Raw tail-calls {(report?.rawTailCallsBlocked ?? true) ? "BLOCKED" : "ALLOWED"}</div>
+              <div className="pt-1">Unified Rails: (1) RAILGUN v2 Kohaku (Groth16 BN254 classical ZK) · (2) Privacy Pools v2 @0xbow/sdk@1.1.0 (Groth16 BN254 + bulk ASP) · (3) LeanSPHINCS + EIP-8141/8250 Frames (Daisugi devnet-0 software PQ auth only) · (4) leanPCS WHIR PR #15 (synthetic non-ZK only)</div>
+              {report?.networkPrivacyInventory && <div className="pt-1 [overflow-wrap:anywhere]">Tor Request Inventory ({plural(report.networkPrivacyInventory.isolatedTorRequestClasses.length, "class", "classes")}): {report.networkPrivacyInventory.isolatedTorRequestClasses.join(", ")}</div>}
+            </SubtlePanel>
+          )}
+          <SubtlePanel className="p-3.5 space-y-2.5 text-[11.5px] text-sec">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2"><span className="text-[12.5px] font-semibold text-ink">Experimental leanPCS WHIR Lab</span><StatusPill tone="amber">Non-ZK Prototype GF(2^192) · Test Data Only</StatusPill></div>
+              <div className="flex items-center gap-2">
+                <select aria-label="WHIR variables" value={whirVars} onChange={(e) => setWhirVars(Number(e.target.value))} className="rounded-[6px] bg-canvas border border-hairline px-2 py-1 text-[11.5px] text-ink">{[15, 16, 17, 18].map((n) => <option key={n} value={n}>n={n} (2^{n})</option>)}</select>
+                <button type="button" disabled={whirAct.busy} onClick={() => void whirAct.run()} className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium bg-cta text-cta-text cursor-pointer">{whirAct.busy ? "Proving…" : "Run WHIR Proof"}</button>
+              </div>
             </div>
-          </div>
-          <p>Runs real upstream leanEthereum/leanPCS WHIR commit/open/verify inside the native Rust engine. Real wallet notes are hard-blocked until ZK-WHIR v1.</p>
-          {whirResp?.result && <div className="tabular-nums space-y-0.5 text-ink"><div>Verified={String(whirResp.result.verifiedByUpstreamWhir)} · ZK={String(whirResp.result.isZeroKnowledge)} · n={whirResp.result.numVariables} ({formatInt(whirResp.result.committedWords)} words) · wire={formatBytes(whirResp.result.claimWireBytes)}</div><div>commit {(whirResp.result.commitTimeUs / 1000).toFixed(2)} ms · open {(whirResp.result.openTimeUs / 1000).toFixed(2)} ms · verify {(whirResp.result.verifyTimeUs / 1000).toFixed(2)} ms · RSS {(whirResp.result.peakRssBytes / 1_048_576).toFixed(1)} MB</div></div>}
-          {whirResp?.status === "unavailable" && whirResp.reason && <div>{whirResp.reason}</div>}
-        </SubtlePanel>
+            <p>Runs real upstream leanEthereum/leanPCS WHIR commit/open/verify inside the native Rust engine. Real wallet notes are hard-blocked until ZK-WHIR v1.</p>
+            {whirResp?.result && <div className="tabular-nums space-y-0.5 text-ink"><div>Verified={String(whirResp.result.verifiedByUpstreamWhir)} · ZK={String(whirResp.result.isZeroKnowledge)} · n={whirResp.result.numVariables} ({formatInt(whirResp.result.committedWords)} words) · wire={formatBytes(whirResp.result.claimWireBytes)}</div><div>commit {(whirResp.result.commitTimeUs / 1000).toFixed(2)} ms · open {(whirResp.result.openTimeUs / 1000).toFixed(2)} ms · verify {(whirResp.result.verifyTimeUs / 1000).toFixed(2)} ms · RSS {(whirResp.result.peakRssBytes / 1_048_576).toFixed(1)} MB</div></div>}
+            {whirResp?.status === "unavailable" && whirResp.reason && <div>{whirResp.reason}</div>}
+          </SubtlePanel>
+        </Disclosure>
       </SectionCard>
     </div>
   );

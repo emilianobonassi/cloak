@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { CalendarDays, ChevronLeft, ChevronRight, Crown, ExternalLink, KeyRound, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
+import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Crown, KeyRound, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
 import { Modal } from "../components/Controls";
+import { CopyButton } from "../components/primitives";
 import { RegentsCrown } from "../components/BrandMark";
 import { errText, formatDateTime } from "../lib/format";
 import { useCopyText } from "../lib/hooks";
@@ -15,7 +16,7 @@ const groups: Record<string, string> = { techtree: "Apps", siwa: "Account", mobi
 const shortcuts = [["patchbay", "Find a fix"], ["techtree", "Compare a result"], ["keyfleet", "Explore a fleet"]];
 const actions: Record<string, string> = {
   fixes: "Search fixes", threads: "Search threads", experiments: "Compare experiments", publications: "Browse publications",
-  fleets: "Browse fleets", auctions: "Browse auctions", stocks: "Browse stocks", staking: "Check staking totals", chains: "Read from chainagent.ai",
+  fleets: "Browse fleets", auctions: "Browse auctions", stocks: "Browse stocks", staking: "Check staking totals", chains: "Read from ChainAgent",
   identities: "Check local identities", mobile: "Check companion", cloak: "Check local models", pulse: "Read activity",
   thread: "Read thread", fix: "Read steps and cautions", publication: "Inspect receipt",
 };
@@ -45,7 +46,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const [catalog, setCatalog] = useState<RegentsItem[]>([]), [slug, setSlug] = useState("today");
   const [pages, setPages] = useState<Record<string, Page>>({}), [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [editing, setEditing] = useState(false), [query, setQuery] = useState(""), [lane, setLane] = useState("");
-  const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false);
+  const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(""), [error, setError] = useState("");
   const request = useRef(0), activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
   const prevAgentsOpen = useRef(agentsOpen), siwaLoaded = useRef(false);
@@ -107,7 +108,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
 
   useEffect(() => {
     if (!catalog.length) void read("catalog");
-    return () => { cancel(); setPages({}); setPrompt(null); };
+    return () => { cancel(); setPages({}); setPrompt(null); setConfirmUrl(null); };
   }, [state.securityProfile, state.offlineSessionEnforced]);
 
   useEffect(() => () => cancel(), []);
@@ -133,8 +134,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const draftText = draft && [draft.title, draft.body].join("\n\n").trim();
   const reference = editing ? draftText : slug === "defend" ? item?.detail : slug === "mobile" ? null : summary;
   const link = (target: string, label: string) => target && (
-    <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!online} title={target}
-      onClick={() => cloakIpc.openRegentsUrl(target).catch((e) => setError(errText(e)))}>{label} <ExternalLink aria-hidden="true" size={13} /></button>
+    <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" disabled={!online} title={target}
+      onClick={() => setConfirmUrl(target)}>{label}<ArrowUpRight aria-hidden="true" size={13} /></button>
   );
   const lookup = (action: string) => {
     const search = action === "fixes" || action === "threads";
@@ -217,8 +218,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
           <div className="divide-y divide-hairline rounded-xl border border-hairline">{shortcuts.map(([id, label]) => shortcut(id, label))}</div>
           <p className="text-sec">No account required. Choose what to share before going online.</p>
         </> : <>
-          {!local && <p className="text-sec text-[12.5px]">{slug === "patchbay" ? "Only your search phrase goes to regents.sh. Leave out personal details." :
-            `Public lookup · ${slug === "chainagent" ? "chainagent.ai is a separate service" : "regents.sh"} · No account details sent`}</p>}
+          {!local && <p className="text-sec text-[12.5px]">{slug === "patchbay" ? "Only your search phrase goes to Regents Patchbay. Leave out personal details." :
+            `Public lookup · ${slug === "chainagent" ? "ChainAgent is a separate service" : "Regents"} · No account details sent`}</p>}
           <div className={row}>
             {slug === "patchbay" && <input type="search" aria-label="Search Patchbay" placeholder="Describe the issue" className="cloak-input min-w-0 flex-auto" maxLength={120} value={query}
               onChange={(e) => { clearPage(); setQuery(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && online && !torNeeded && !busy && query.trim()) void read(op, query.trim()); }} />}
@@ -278,5 +279,12 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
         </footer>}
       </section>
     </div>
+    <Modal open={confirmUrl !== null} title="Open in default web browser?" onClose={() => setConfirmUrl(null)} maxWidth="max-w-md">
+      {confirmUrl && <div className="space-y-4">
+        <p className="text-[13px] text-ink leading-relaxed break-all">Open <span className="font-mono-cloak font-medium select-all">{confirmUrl}</span> in your default web browser?</p>
+        <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
+        <div className="flex flex-wrap items-center justify-between gap-2"><CopyButton value={confirmUrl} label="Copy Link" onAnnounce={onAnnounce} announceMsg="Copied link" /><div className="flex items-center gap-2"><button type="button" onClick={() => setConfirmUrl(null)} className="cloak-btn-secondary">Cancel</button><button type="button" data-autofocus disabled={!online} onClick={() => { const t = confirmUrl; setConfirmUrl(null); void cloakIpc.openRegentsUrl(t).catch((e) => setError(errText(e))); }} className="cloak-btn-primary">Open in Browser</button></div></div>
+      </div>}
+    </Modal>
   </div>;
 }
