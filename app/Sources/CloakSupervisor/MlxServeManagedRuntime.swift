@@ -84,14 +84,6 @@ public actor MlxServeManagedRuntime {
         public let estimatedBytes: UInt64
         public let isLoading: Bool
         public let baseURL: URL?
-
-        public init(modelID: String, pid: Int32, estimatedBytes: UInt64, isLoading: Bool, baseURL: URL?) {
-            self.modelID = modelID
-            self.pid = pid
-            self.estimatedBytes = estimatedBytes
-            self.isLoading = isLoading
-            self.baseURL = baseURL
-        }
     }
 
     public struct RunningTarget: Equatable, Sendable {
@@ -102,19 +94,11 @@ public actor MlxServeManagedRuntime {
         public let wasWarm: Bool
 
         public init(baseURL: URL, servedModelID: String, pid: Int32, wasWarm: Bool) {
-            self.runID = UUID()
-            self.baseURL = baseURL
-            self.servedModelID = servedModelID
-            self.pid = pid
-            self.wasWarm = wasWarm
+            self.init(runID: UUID(), baseURL: baseURL, servedModelID: servedModelID, pid: pid, wasWarm: wasWarm)
         }
 
         internal init(runID: UUID, baseURL: URL, servedModelID: String, pid: Int32, wasWarm: Bool) {
-            self.runID = runID
-            self.baseURL = baseURL
-            self.servedModelID = servedModelID
-            self.pid = pid
-            self.wasWarm = wasWarm
+            self.runID = runID; self.baseURL = baseURL; self.servedModelID = servedModelID; self.pid = pid; self.wasWarm = wasWarm
         }
     }
 
@@ -233,31 +217,7 @@ public actor MlxServeManagedRuntime {
     }
 
     /// Reserves an ephemeral TCP port bound strictly to `127.0.0.1`.
-    public static func reserveLoopbackPort() -> UInt16? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        var reuse: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        guard ok else { return nil }
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &bound) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len) == 0
-            }
-        }
-        return named ? UInt16(bigEndian: bound.sin_port) : nil
-    }
+    public static func reserveLoopbackPort() -> UInt16? { VerifiedScriptEnvelope.reserveLoopbackPort() }
 
     /// Canonicalizes paths via Darwin `realpath` and rejects control/Seatbelt-syntax characters.
     public static func canonicalSafePath(_ url: URL) throws(MlxServeManagedError) -> String {
@@ -346,33 +306,30 @@ public actor MlxServeManagedRuntime {
     }
 
     public static func verifyPinnedFile(at url: URL, expectedSHA256: String, label: String) throws(MlxServeManagedError) {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               attrs[.type] as? FileAttributeType == .typeRegular else {
             throw .pinVerificationFailed("\(label) is missing or not a regular file.")
         }
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
+        guard let actual = PostQuantumReleaseSignature.sha256Hex(ofFileAt: url) else {
             throw .pinVerificationFailed("\(label) could not be opened for SHA-256 check.")
         }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 4 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard actual.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
             throw .pinVerificationFailed("\(label) SHA-256 mismatch (expected \(expectedSHA256.prefix(12)), got \(actual.prefix(12))).")
         }
     }
 
-    /// Bounded `<= 64 KiB` `/health` check distinguishing `200 ok` from `503 loading`/`warming`.
-    public static func probeHealth(baseURL: URL, session: URLSession? = nil) async -> MlxServeHealthProbe {
+    private static func loopbackGet(baseURL: URL, path: String, session: URLSession?) async -> (Data, HTTPURLResponse)? {
         let ownSession = session == nil
         let client = session ?? URLSession.cloakEphemeralNoRedirect(requestTimeout: 2, resourceTimeout: 3, bypassProxies: true)
         defer { if ownSession { client.invalidateAndCancel() } }
-        var req = URLRequest(url: baseURL.appending(path: "health"))
+        var req = URLRequest(url: baseURL.appending(path: path))
         req.httpMethod = "GET"
-        guard let (data, http) = try? await client.cloakBoundedData(for: req, maxBytes: maxHealthBodyBytes) else {
+        return try? await client.cloakBoundedData(for: req, maxBytes: maxHealthBodyBytes)
+    }
+
+    /// Bounded `<= 64 KiB` `/health` check distinguishing `200 ok` from `503 loading`/`warming`.
+    public static func probeHealth(baseURL: URL, session: URLSession? = nil) async -> MlxServeHealthProbe {
+        guard let (data, http) = await loopbackGet(baseURL: baseURL, path: "health", session: session) else {
             return .failed(0)
         }
         let low = String(decoding: data, as: UTF8.self).lowercased()
@@ -391,12 +348,7 @@ public actor MlxServeManagedRuntime {
         fallbackModelID: String,
         session: URLSession? = nil
     ) async -> String {
-        let ownSession = session == nil
-        let client = session ?? URLSession.cloakEphemeralNoRedirect(requestTimeout: 2, resourceTimeout: 3, bypassProxies: true)
-        defer { if ownSession { client.invalidateAndCancel() } }
-        var req = URLRequest(url: baseURL.appending(path: "v1/models"))
-        req.httpMethod = "GET"
-        guard let (data, http) = try? await client.cloakBoundedData(for: req, maxBytes: maxHealthBodyBytes),
+        guard let (data, http) = await loopbackGet(baseURL: baseURL, path: "v1/models", session: session),
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let items = root["data"] as? [[String: Any]] else {
@@ -803,55 +755,38 @@ public actor MlxServeManagedRuntime {
         notifyState(RuntimeSnapshot(modelID: modelID, pid: 0, estimatedBytes: estimatedBytes, isLoading: true, baseURL: nil))
 
         let tmpDir = layout.runtimePacksRoot.appending(path: "mlx_serve/.run-\(UUID().uuidString.prefix(8))")
+        var tmpDirCreated = false
+        var launched = false
+        defer {
+            if !launched {
+                if tmpDirCreated { try? FileManager.default.removeItem(at: tmpDir) }
+                notifyState(nil)
+                releaseGovernorOnEarlyFailure(modelID: modelID)
+            }
+        }
         do {
             try Places.makeOwnerOnly(tmpDir)
+            tmpDirCreated = true
         } catch {
-            notifyState(nil)
-            releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.spawnFailed(error.localizedDescription)
         }
 
         guard let port = Self.reserveLoopbackPort() else {
-            try? FileManager.default.removeItem(at: tmpDir)
-            notifyState(nil)
-            releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.portUnavailable
         }
 
         let spec = LaunchSpec(
-            binaryURL: binaryURL,
-            metallibURL: metallibURL,
-            modelPath: modelPath,
-            modelID: modelID,
-            estimatedBytes: estimatedBytes,
-            port: port,
-            tmpDir: tmpDir
+            binaryURL: binaryURL, metallibURL: metallibURL, modelPath: modelPath,
+            modelID: modelID, estimatedBytes: estimatedBytes, port: port, tmpDir: tmpDir
         )
         let packDir = binaryURL.deletingLastPathComponent()
-        let args: [String]
-        let policy: String
-        let env: [String: String]
-        let binCanonical: String
-        let modelCanonical: String
-        do {
-            args = try Self.buildArguments(for: spec)
-            policy = try Self.sandboxPolicy(packDirectory: packDir, modelPath: modelPath, tmpDirectory: tmpDir, port: port)
-            env = try Self.sanitizedEnvironment(tmpDirectory: tmpDir)
-            binCanonical = try Self.canonicalSafePath(binaryURL)
-            modelCanonical = try Self.canonicalSafePath(modelPath)
-        } catch {
-            try? FileManager.default.removeItem(at: tmpDir)
-            notifyState(nil)
-            releaseGovernorOnEarlyFailure(modelID: modelID)
-            throw error
-        }
+        let args = try Self.buildArguments(for: spec)
+        let policy = try Self.sandboxPolicy(packDirectory: packDir, modelPath: modelPath, tmpDirectory: tmpDir, port: port)
+        let env = try Self.sanitizedEnvironment(tmpDirectory: tmpDir)
+        let binCanonical = try Self.canonicalSafePath(binaryURL)
+        let modelCanonical = try Self.canonicalSafePath(modelPath)
 
-        if Task.isCancelled {
-            try? FileManager.default.removeItem(at: tmpDir)
-            notifyState(nil)
-            releaseGovernorOnEarlyFailure(modelID: modelID)
-            throw CancellationError()
-        }
+        try Task.checkCancellation()
 
         let process = Process()
         let (exits, exitCont) = AsyncStream.makeStream(of: Int32.self)
@@ -869,11 +804,9 @@ public actor MlxServeManagedRuntime {
             try process.run()
         } catch {
             exitCont.finish()
-            try? FileManager.default.removeItem(at: tmpDir)
-            notifyState(nil)
-            releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.spawnFailed(error.localizedDescription)
         }
+        launched = true
 
         let exitTask = Task<Int32, Never> {
             var code: Int32 = -1
@@ -1040,20 +973,17 @@ public actor MlxServeManagedRuntime {
         await stopActiveProcess()
     }
 
-    private func releaseGovernorOnEarlyFailure(modelID: String) {
+    private func callGovernor(_ op: String, modelID: String, phase: String? = nil) {
         guard let governor else { return }
-        struct RelReq: Encodable { let kind, modelId: String }
-        let _: [String: Bool]? = try? governor.call("release_heavy", params: RelReq(kind: "localChat", modelId: modelID))
+        struct GovReq: Encodable { let kind = "localChat", modelId: String; let phase: String? }
+        let _: [String: Bool]? = try? governor.call(op, params: GovReq(modelId: modelID, phase: phase))
+    }
+
+    private func releaseGovernorOnEarlyFailure(modelID: String) {
+        callGovernor("release_heavy", modelID: modelID)
     }
 
     private func advanceGovernorCancel(modelID: String, phase: String, begin: Bool) {
-        guard let governor else { return }
-        if begin {
-            struct BeginReq: Encodable { let kind, modelId: String }
-            let _: [String: Bool]? = try? governor.call("begin_cancel", params: BeginReq(kind: "localChat", modelId: modelID))
-        } else {
-            struct AdvReq: Encodable { let kind, modelId, phase: String }
-            let _: [String: Bool]? = try? governor.call("advance_cancel_phase", params: AdvReq(kind: "localChat", modelId: modelID, phase: phase))
-        }
+        callGovernor(begin ? "begin_cancel" : "advance_cancel_phase", modelID: modelID, phase: begin ? nil : phase)
     }
 }

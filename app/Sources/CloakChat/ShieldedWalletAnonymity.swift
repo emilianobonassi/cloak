@@ -31,24 +31,12 @@ public struct PoolBucketStat: Codable, Hashable, Sendable, Identifiable {
 
 public struct PoolTreeStat: Codable, Hashable, Sendable, Identifiable {
     public let treeNumber: UInt32; public let depositCount, fillPercent: Int; public let isCurrent: Bool
-    public init(treeNumber: UInt32, depositCount: Int, fillPercent: Int, isCurrent: Bool) {
-        self.treeNumber = treeNumber; self.depositCount = depositCount; self.fillPercent = fillPercent; self.isCurrent = isCurrent
-    }
     public var id: UInt32 { treeNumber }
 }
 
 public struct PoolSizeRangeBucket: Codable, Hashable, Sendable, Identifiable {
-    public let minDecimal, maxDecimal: String; public let depositCount, exitCount: Int; public let byTree: [String: Int]
+    public let minDecimal, maxDecimal: String; public let depositCount, exitCount: Int; public var byTree: [String: Int] = [:]
     enum CodingKeys: String, CodingKey { case minDecimal, maxDecimal, depositCount, exitCount, byTree }
-    public init(minDecimal: String, maxDecimal: String, depositCount: Int, exitCount: Int, byTree: [String: Int] = [:]) {
-        self.minDecimal = minDecimal; self.maxDecimal = maxDecimal; self.depositCount = depositCount; self.exitCount = exitCount; self.byTree = byTree
-    }
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        minDecimal = try c.decode(String.self, forKey: .minDecimal); maxDecimal = try c.decode(String.self, forKey: .maxDecimal)
-        depositCount = try c.decode(Int.self, forKey: .depositCount); exitCount = try c.decode(Int.self, forKey: .exitCount)
-        byTree = try c.decodeIfPresent([String: Int].self, forKey: .byTree) ?? [:]
-    }
     public var id: String { "\(minDecimal)-\(maxDecimal)" }
     public var minValue: Double { ShieldedDecimalParser.parsePOSIX(minDecimal).map { NSDecimalNumber(decimal: $0).doubleValue } ?? 0 }
     public var maxValue: Double { ShieldedDecimalParser.parsePOSIX(maxDecimal).map { NSDecimalNumber(decimal: $0).doubleValue } ?? 0 }
@@ -58,21 +46,19 @@ public struct PoolSizeRangeBucket: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public extension PoolSizeRangeBucket {
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        minDecimal = try c.decode(String.self, forKey: .minDecimal); maxDecimal = try c.decode(String.self, forKey: .maxDecimal)
+        depositCount = try c.decode(Int.self, forKey: .depositCount); exitCount = try c.decode(Int.self, forKey: .exitCount)
+        byTree = try c.decodeIfPresent([String: Int].self, forKey: .byTree) ?? [:]
+    }
+}
+
 public struct PoolExactAmountStat: Codable, Hashable, Sendable, Identifiable {
     public let amountDecimal: String; public let depositCount, depositCount30d, exitCount, exitCount30d: Int
-    public let depositsByTree: [String: Int]
+    public var depositsByTree: [String: Int] = [:]
     enum CodingKeys: String, CodingKey { case amountDecimal, depositCount, depositCount30d, exitCount, exitCount30d, depositsByTree }
-    public init(amountDecimal: String, depositCount: Int, depositCount30d: Int, exitCount: Int, exitCount30d: Int, depositsByTree: [String: Int] = [:]) {
-        self.amountDecimal = amountDecimal; self.depositCount = depositCount; self.depositCount30d = depositCount30d
-        self.exitCount = exitCount; self.exitCount30d = exitCount30d; self.depositsByTree = depositsByTree
-    }
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        amountDecimal = try c.decode(String.self, forKey: .amountDecimal)
-        depositCount = try c.decode(Int.self, forKey: .depositCount); depositCount30d = try c.decodeIfPresent(Int.self, forKey: .depositCount30d) ?? depositCount
-        exitCount = try c.decode(Int.self, forKey: .exitCount); exitCount30d = try c.decodeIfPresent(Int.self, forKey: .exitCount30d) ?? exitCount
-        depositsByTree = try c.decodeIfPresent([String: Int].self, forKey: .depositsByTree) ?? [:]
-    }
     public var id: String { PoolBucketStat.canonicalDecimalKey(amountDecimal) }
     public var parsedAmount: Decimal? { ShieldedDecimalParser.parsePOSIX(amountDecimal) }
     public var doubleValue: Double { parsedAmount.map { NSDecimalNumber(decimal: $0).doubleValue } ?? 0 }
@@ -82,17 +68,29 @@ public struct PoolExactAmountStat: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public extension PoolExactAmountStat {
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        amountDecimal = try c.decode(String.self, forKey: .amountDecimal)
+        depositCount = try c.decode(Int.self, forKey: .depositCount); depositCount30d = try c.decodeIfPresent(Int.self, forKey: .depositCount30d) ?? depositCount
+        exitCount = try c.decode(Int.self, forKey: .exitCount); exitCount30d = try c.decodeIfPresent(Int.self, forKey: .exitCount30d) ?? exitCount
+        depositsByTree = try c.decodeIfPresent([String: Int].self, forKey: .depositsByTree) ?? [:]
+    }
+}
+
 public struct PoolTokenStats: Codable, Hashable, Sendable, Identifiable {
     public let tokenSymbol, poolBalanceDecimal: String
-    public let deposits24h, deposits30d, exits24h, exits30d, totalDeposits, totalExits: Int
-    public let trees: [PoolTreeStat]; public let sizeRanges: [PoolSizeRangeBucket]; public let exactAmounts: [PoolExactAmountStat]
+    public let deposits24h, deposits30d, exits24h, exits30d: Int
+    public var totalDeposits: Int = 0; public var totalExits: Int = 0
+    public var trees: [PoolTreeStat] = []; public var sizeRanges: [PoolSizeRangeBucket] = []; public var exactAmounts: [PoolExactAmountStat] = []
     enum CodingKeys: String, CodingKey { case tokenSymbol, poolBalanceDecimal, deposits24h, deposits30d, exits24h, exits30d, totalDeposits, totalExits, trees, sizeRanges, exactAmounts }
-    public init(tokenSymbol: String, poolBalanceDecimal: String, deposits24h: Int, deposits30d: Int, exits24h: Int, exits30d: Int, totalDeposits: Int = 0, totalExits: Int = 0, trees: [PoolTreeStat] = [], sizeRanges: [PoolSizeRangeBucket] = [], exactAmounts: [PoolExactAmountStat] = []) {
-        self.tokenSymbol = tokenSymbol; self.poolBalanceDecimal = poolBalanceDecimal
-        self.deposits24h = deposits24h; self.deposits30d = deposits30d; self.exits24h = exits24h; self.exits30d = exits30d
-        self.totalDeposits = totalDeposits; self.totalExits = totalExits; self.trees = trees; self.sizeRanges = sizeRanges; self.exactAmounts = exactAmounts
-    }
-    public init(from decoder: any Decoder) throws {
+    public var id: String { tokenSymbol.uppercased() }
+    public var currentTree: PoolTreeStat? { trees.first(where: \.isCurrent) ?? trees.max(by: { $0.treeNumber < $1.treeNumber }) }
+    public var poolBalance: Decimal { ShieldedDecimalParser.parsePOSIX(poolBalanceDecimal) ?? 0 }
+}
+
+public extension PoolTokenStats {
+    init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tokenSymbol = try c.decode(String.self, forKey: .tokenSymbol); poolBalanceDecimal = try c.decodeIfPresent(String.self, forKey: .poolBalanceDecimal) ?? "0"
         deposits24h = try c.decodeIfPresent(Int.self, forKey: .deposits24h) ?? 0; deposits30d = try c.decodeIfPresent(Int.self, forKey: .deposits30d) ?? 0
@@ -102,9 +100,6 @@ public struct PoolTokenStats: Codable, Hashable, Sendable, Identifiable {
         sizeRanges = try c.decodeIfPresent([PoolSizeRangeBucket].self, forKey: .sizeRanges) ?? []
         exactAmounts = try c.decodeIfPresent([PoolExactAmountStat].self, forKey: .exactAmounts) ?? []
     }
-    public var id: String { tokenSymbol.uppercased() }
-    public var currentTree: PoolTreeStat? { trees.first(where: \.isCurrent) ?? trees.max(by: { $0.treeNumber < $1.treeNumber }) }
-    public var poolBalance: Decimal { ShieldedDecimalParser.parsePOSIX(poolBalanceDecimal) ?? 0 }
 }
 
 public struct PoolAnonymitySnapshot: ShieldedRPCModel, Hashable, Sendable {
@@ -203,10 +198,7 @@ public enum PrivacyHintCode: String, Codable, Hashable, Sendable {
 }
 
 public struct PrivacyHint: Codable, Hashable, Sendable, Identifiable {
-    public let severity: PrivacyHintSeverity; public let code: PrivacyHintCode; public let title, detail: String; public let suggestedBucketAmount: String?
-    public init(severity: PrivacyHintSeverity, code: PrivacyHintCode, title: String, detail: String, suggestedBucketAmount: String? = nil) {
-        self.severity = severity; self.code = code; self.title = title; self.detail = detail; self.suggestedBucketAmount = suggestedBucketAmount
-    }
+    public let severity: PrivacyHintSeverity; public let code: PrivacyHintCode; public let title, detail: String; public var suggestedBucketAmount: String? = nil
     public var id: String { suggestedBucketAmount.map { "\(code.rawValue):\($0)" } ?? code.rawValue }
 }
 
@@ -229,13 +221,11 @@ public struct ShieldedHintContext: Sendable {
 
 public enum ShieldedPrivacyHintEngine {
     public struct Thresholds: Sendable {
-        public let minimumPopularBucketEvents: Int; public let bucketMatchToleranceRatio, roundTripSimilarityRatio: Decimal
-        public let roundTripWindowSeconds: Int64; public let dustFloors: [String: Decimal]
-
-        public init(minimumPopularBucketEvents: Int = 5, bucketMatchToleranceRatio: Decimal = Decimal(string: "0.005")!, roundTripWindowSeconds: Int64 = 24 * 3600, roundTripSimilarityRatio: Decimal = Decimal(string: "0.10")!, dustFloors: [String: Decimal] = ["USDC": Decimal(5), "USDT": Decimal(5), "DAI": Decimal(5), "ETH": Decimal(string: "0.005")!, "WETH": Decimal(string: "0.005")!]) {
-            self.minimumPopularBucketEvents = minimumPopularBucketEvents; self.bucketMatchToleranceRatio = bucketMatchToleranceRatio
-            self.roundTripWindowSeconds = roundTripWindowSeconds; self.roundTripSimilarityRatio = roundTripSimilarityRatio; self.dustFloors = dustFloors
-        }
+        public var minimumPopularBucketEvents: Int = 5
+        public var bucketMatchToleranceRatio: Decimal = Decimal(string: "0.005")!
+        public var roundTripWindowSeconds: Int64 = 24 * 3600
+        public var roundTripSimilarityRatio: Decimal = Decimal(string: "0.10")!
+        public var dustFloors: [String: Decimal] = ["USDC": Decimal(5), "USDT": Decimal(5), "DAI": Decimal(5), "ETH": Decimal(string: "0.005")!, "WETH": Decimal(string: "0.005")!]
         public static let standard = Self()
     }
 

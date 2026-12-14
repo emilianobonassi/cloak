@@ -57,11 +57,6 @@ public struct PqFramesFrameSummary: Codable, Equatable, Sendable {
     public let calldataBytes: Int
     public let selectorHex: String?
     public let label: String
-
-    public init(index: Int, mode: PqFramesFrameMode, flags: UInt8, target: String, valueWei: String, calldataBytes: Int, selectorHex: String?, label: String) {
-        self.index = index; self.mode = mode; self.flags = flags; self.target = target
-        self.valueWei = valueWei; self.calldataBytes = calldataBytes; self.selectorHex = selectorHex; self.label = label
-    }
 }
 
 public struct PqFramesIntentReviewModel: Codable, Equatable, Sendable {
@@ -77,23 +72,6 @@ public struct PqFramesIntentReviewModel: Codable, Equatable, Sendable {
     public let maxFeePerGasWei, maxPriorityFeePerGasWei, estimatedFeeCeilingWei: UInt64
     public let frameSummaries: [PqFramesFrameSummary]
     public let sigHashHex, approvedIntentSha256, honestLabel: String
-
-    public init(
-        opId: String, chainId: UInt64, framesProfile: PqFramesProfile, protocolVersion: UInt32,
-        routingAddress: String, authorizedPqPubkeyHex: String, authorizedPqPubkeyFingerprint: String,
-        accountDeployed: Bool, includesFirstUseDeployment: Bool, nonce: UInt64, atomicBatch: Bool,
-        feePayer: String, maxFeePerGasWei: UInt64, maxPriorityFeePerGasWei: UInt64, estimatedFeeCeilingWei: UInt64,
-        frameSummaries: [PqFramesFrameSummary], sigHashHex: String, approvedIntentSha256: String, honestLabel: String
-    ) {
-        self.opId = opId; self.chainId = chainId; self.framesProfile = framesProfile; self.protocolVersion = protocolVersion
-        self.routingAddress = routingAddress; self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
-        self.authorizedPqPubkeyFingerprint = authorizedPqPubkeyFingerprint; self.accountDeployed = accountDeployed
-        self.includesFirstUseDeployment = includesFirstUseDeployment; self.nonce = nonce; self.atomicBatch = atomicBatch
-        self.feePayer = feePayer; self.maxFeePerGasWei = maxFeePerGasWei
-        self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei; self.estimatedFeeCeilingWei = estimatedFeeCeilingWei
-        self.frameSummaries = frameSummaries; self.sigHashHex = sigHashHex
-        self.approvedIntentSha256 = approvedIntentSha256; self.honestLabel = honestLabel
-    }
 
     public var senderFrames: [PqFramesFrameSummary] { frameSummaries.filter { $0.mode == .sender } }
     public var batchingDisclosure: String { atomicBatch ? PqFramesDisclosure.atomicBatchNotice : PqFramesDisclosure.nonAtomicBatchNotice }

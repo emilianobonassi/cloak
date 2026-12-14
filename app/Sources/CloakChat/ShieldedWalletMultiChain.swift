@@ -88,12 +88,7 @@ public struct SupportedChainsResponse: ShieldedRPCModel, Hashable, Sendable { pu
 public struct ChainlinkOracleReference: Codable, Hashable, Sendable {
     public static let maxFutureSkewSeconds: Int64 = 120
     public static let maxHeartbeatSeconds = 86_700
-    public let feedAddress, pairLabel, referenceRateDecimal: String; public let updatedAtUnix: Int64; public let heartbeatSeconds: Int; public let roundId: String?
-
-    public init(feedAddress: String, pairLabel: String, referenceRateDecimal: String, updatedAtUnix: Int64, heartbeatSeconds: Int, roundId: String? = nil) {
-        self.feedAddress = feedAddress; self.pairLabel = pairLabel; self.referenceRateDecimal = referenceRateDecimal
-        self.updatedAtUnix = updatedAtUnix; self.heartbeatSeconds = heartbeatSeconds; self.roundId = roundId
-    }
+    public let feedAddress, pairLabel, referenceRateDecimal: String; public let updatedAtUnix: Int64; public let heartbeatSeconds: Int; public var roundId: String?
     public func ageSeconds(nowUnix: Int64) -> Int64 { let (d, ov) = nowUnix.subtractingReportingOverflow(updatedAtUnix); return ov ? (nowUnix >= updatedAtUnix ? Int64.max : 0) : max(0, d) }
     public func futureSkewSeconds(nowUnix: Int64) -> Int64 { let (d, ov) = updatedAtUnix.subtractingReportingOverflow(nowUnix); return ov ? (updatedAtUnix >= nowUnix ? Int64.max : 0) : max(0, d) }
     public func isFutureSkewed(nowUnix: Int64) -> Bool { futureSkewSeconds(nowUnix: nowUnix) > Self.maxFutureSkewSeconds }
@@ -164,9 +159,6 @@ public struct PrivateSwapExecuteRequest: ShieldedRPCModel, Hashable, Sendable {
 
 public struct PrivateSwapExecuteResponse: ShieldedRPCModel, Hashable, Sendable {
     public let quoteId, exactQuoteSha256, txHash: String; public let status: ShieldedActivityStatus; public let submittedAtUnix: Int64
-    public init(quoteId: String, exactQuoteSha256: String, txHash: String, status: ShieldedActivityStatus, submittedAtUnix: Int64) {
-        self.quoteId = quoteId; self.exactQuoteSha256 = exactQuoteSha256; self.txHash = txHash; self.status = status; self.submittedAtUnix = submittedAtUnix
-    }
 }
 
 public enum PrivateSwapRejectionReason: Hashable, Sendable, Identifiable {

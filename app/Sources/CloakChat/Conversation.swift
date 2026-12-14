@@ -200,17 +200,6 @@ public struct ConversationUsageSummary: Equatable, Sendable {
     public let totalDiemMicroUSD, totalUSDCreditsMicroUSD, totalComputeMicroUSD, totalEthGwei: UInt64
     public let tokens: Tokens?
 
-    public init(
-        turnCount: Int, reportedCount: Int, estimatedCount: Int, unresolvedCount: Int,
-        totalDiemMicroUSD: UInt64, totalUSDCreditsMicroUSD: UInt64, totalComputeMicroUSD: UInt64,
-        totalEthGwei: UInt64, tokens: Tokens?
-    ) {
-        self.turnCount = turnCount; self.reportedCount = reportedCount; self.estimatedCount = estimatedCount
-        self.unresolvedCount = unresolvedCount; self.totalDiemMicroUSD = totalDiemMicroUSD
-        self.totalUSDCreditsMicroUSD = totalUSDCreditsMicroUSD; self.totalComputeMicroUSD = totalComputeMicroUSD
-        self.totalEthGwei = totalEthGwei; self.tokens = tokens
-    }
-
     public var compactLabel: String {
         var parts: [String] = []
         if totalDiemMicroUSD > 0 { parts.append("\(SpendReceipt.formatDIEM(microUnits: totalDiemMicroUSD)) DIEM") }

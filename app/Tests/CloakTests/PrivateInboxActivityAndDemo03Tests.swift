@@ -1,5 +1,5 @@
-import CloakChat
-import CloakDoor
+@testable import CloakChat
+@testable import CloakDoor
 import CommonCrypto
 import CryptoKit
 import Foundation

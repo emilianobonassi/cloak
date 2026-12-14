@@ -64,25 +64,11 @@ public struct YukonCacheFile: Codable, Sendable {
 
 public struct YukonFFIReply: Decodable, Sendable {
     public let kind: String
-    public let tracks: [YukonTrack]?
-    public let submissions: [YukonReceipt]?
-    public let leaderboard: YukonLeaderboard?
-    public let content, fetchedAt: String?
-    public let retryAfterSecs: UInt64?
-
-    public init(
-        kind: String, tracks: [YukonTrack]? = nil, submissions: [YukonReceipt]? = nil,
-        leaderboard: YukonLeaderboard? = nil, content: String? = nil,
-        fetchedAt: String? = nil, retryAfterSecs: UInt64? = nil
-    ) {
-        self.kind = kind
-        self.tracks = tracks
-        self.submissions = submissions
-        self.leaderboard = leaderboard
-        self.content = content
-        self.fetchedAt = fetchedAt
-        self.retryAfterSecs = retryAfterSecs
-    }
+    public var tracks: [YukonTrack]?
+    public var submissions: [YukonReceipt]?
+    public var leaderboard: YukonLeaderboard?
+    public var content, fetchedAt: String?
+    public var retryAfterSecs: UInt64?
 }
 
 @MainActor @Observable
@@ -418,33 +404,34 @@ public final class YukonStore {
         return exp
     }
 
-    public func recordTrial(_ valueMs: Double, for experimentID: UUID) {
-        guard let trackID = cache.selected?.id, valueMs.isFinite, valueMs > 0 else { return }
-        guard let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
-        var trials = cache.byTrack[trackID]?.experiments[idx].trialsMs ?? []
-        if trials.count >= 20 { trials.removeFirst() }
-        trials.append(valueMs)
-        cache.byTrack[trackID]?.experiments[idx].trialsMs = trials
+    private func mutateExperiment(_ experimentID: UUID, _ mutate: (inout YukonExperiment) -> Void) {
+        guard let trackID = cache.selected?.id,
+              let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
+        mutate(&cache.byTrack[trackID]!.experiments[idx])
         persistCache()
+    }
+
+    public func recordTrial(_ valueMs: Double, for experimentID: UUID) {
+        guard valueMs.isFinite, valueMs > 0 else { return }
+        mutateExperiment(experimentID) { exp in
+            if exp.trialsMs.count >= 20 { exp.trialsMs.removeFirst() }
+            exp.trialsMs.append(valueMs)
+        }
     }
 
     public func updateExperimentStatus(_ status: YukonExperiment.Status, for experimentID: UUID, attribution: YukonObservedAttribution? = nil) {
-        guard let trackID = cache.selected?.id,
-              let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
-        cache.byTrack[trackID]?.experiments[idx].status = status
-        if let attr = attribution, attr.hasTraffic {
-            cache.byTrack[trackID]?.experiments[idx].observedModel = attr.modelSummary
-            cache.byTrack[trackID]?.experiments[idx].observedRoute = attr.routeSummary
-            cache.byTrack[trackID]?.experiments[idx].observedSpendMicroUSD = attr.chargedMicroUSD
+        mutateExperiment(experimentID) { exp in
+            exp.status = status
+            if let attr = attribution, attr.hasTraffic {
+                exp.observedModel = attr.modelSummary
+                exp.observedRoute = attr.routeSummary
+                exp.observedSpendMicroUSD = attr.chargedMicroUSD
+            }
         }
-        persistCache()
     }
 
     public func updateExperimentNotes(_ notes: String, for experimentID: UUID) {
-        guard let trackID = cache.selected?.id,
-              let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
-        cache.byTrack[trackID]?.experiments[idx].notes = String(notes.prefix(600))
-        persistCache()
+        mutateExperiment(experimentID) { $0.notes = String(notes.prefix(600)) }
     }
 
     public func deleteExperiment(_ experimentID: UUID) {
@@ -726,34 +713,21 @@ public final class YukonStore {
 
     nonisolated private static func defaultRead(_ request: [String: String], _ policy: TransportPolicy) async throws -> YukonFFIReply {
         struct Call: Encodable, Sendable {
-            let securityProfile: String
-            let offlineSessionEnforced, viaTor: Bool
-            let torSocksProxy: String?
-            let request: [String: String]
+            let securityProfile: String; let offlineSessionEnforced, viaTor: Bool; let torSocksProxy: String?; let request: [String: String]
         }
-        let call = Call(
-            securityProfile: policy.securityProfile,
-            offlineSessionEnforced: policy.offline,
-            viaTor: policy.viaTor,
-            torSocksProxy: policy.torProxy,
-            request: request
-        )
-        return try await CloakFFI.invokeDetached("yukon.read", params: call)
+        return try await CloakFFI.invokeDetached("yukon.read", params: Call(
+            securityProfile: policy.securityProfile, offlineSessionEnforced: policy.offline,
+            viaTor: policy.viaTor, torSocksProxy: policy.torProxy, request: request
+        ))
     }
 
     nonisolated private static func defaultCancel(_ reqID: String) {
         struct Cancel: Encodable, Sendable { let requestId: String }
-        let params = Cancel(requestId: reqID)
-        Task.detached(priority: .userInitiated) {
-            _ = try? CloakFFI.invoke("yukon.cancel", params: params) as YukonFFIReply
-        }
+        Task.detached(priority: .userInitiated) { _ = try? CloakFFI.invoke("yukon.cancel", params: Cancel(requestId: reqID)) as YukonFFIReply }
     }
 
     nonisolated private static func defaultPreflight(_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply {
-        struct Payload: Encodable, Sendable {
-            let notes: String
-            let privateTerms: [String]
-        }
+        struct Payload: Encodable, Sendable { let notes: String; let privateTerms: [String] }
         return try await CloakFFI.invokeDetached("yukon.preflight_scan", params: Payload(notes: notes, privateTerms: privateTerms))
     }
 }

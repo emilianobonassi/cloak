@@ -5,14 +5,6 @@ public struct VeniceSigner: Sendable {
     public let address: String
     public let personal: @Sendable (_ message: String) async throws -> String
     public let typed: @Sendable (_ typedData: Data) async throws -> String
-
-    public init(
-        address: String,
-        personal: @escaping @Sendable (_ message: String) async throws -> String,
-        typed: @escaping @Sendable (_ typedData: Data) async throws -> String
-    ) {
-        self.address = address; self.personal = personal; self.typed = typed
-    }
 }
 
 public struct VeniceTopUpTerms: Sendable, Equatable {

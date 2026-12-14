@@ -10,30 +10,25 @@ import os
 
 /// Per-app routing, project, pause, and deterministic spending rules persisted in Cloak's sealed `agents` file.
 public struct AgentAppPolicy: Codable, Sendable, Equatable {
-    public var route: Door.MacRoute?, modelOverride: String?, allowedAlternatives: [Door.MacRoute]
-    public var dailyLimitMicroUSD, monthlyLimitMicroUSD, perRequestLimitMicroUSD: UInt64?
-    public var projectID: UUID?; public var isPaused: Bool, pinnedToMenuBar = false, localOnly = false, leanLocalMode = false
+    public var route: Door.MacRoute? = nil, modelOverride: String? = nil, allowedAlternatives: [Door.MacRoute] = []
+    public var dailyLimitMicroUSD: UInt64? = nil, monthlyLimitMicroUSD: UInt64? = nil, perRequestLimitMicroUSD: UInt64? = nil
+    public var projectID: UUID? = nil, isPaused = false, pinnedToMenuBar = false, localOnly = false, leanLocalMode = false
     public var thinkingBudgetTokens: Int? = nil, repetitionGuardEnabled = true
     public static let `default` = AgentAppPolicy()
+}
 
-    public init(route: Door.MacRoute? = nil, modelOverride: String? = nil, allowedAlternatives: [Door.MacRoute] = [],
-                dailyLimitMicroUSD: UInt64? = nil, monthlyLimitMicroUSD: UInt64? = nil, perRequestLimitMicroUSD: UInt64? = nil,
-                projectID: UUID? = nil, isPaused: Bool = false) {
-        self.route = route; self.modelOverride = modelOverride; self.allowedAlternatives = allowedAlternatives
-        self.dailyLimitMicroUSD = dailyLimitMicroUSD; self.monthlyLimitMicroUSD = monthlyLimitMicroUSD
-        self.perRequestLimitMicroUSD = perRequestLimitMicroUSD; self.projectID = projectID; self.isPaused = isPaused
-    }
-    public init(from decoder: any Decoder) throws {
+public extension AgentAppPolicy {
+    init(from decoder: any Decoder) throws {
         let v = try decoder.container(keyedBy: CodingKeys.self)
         self.init(route: try v.decodeIfPresent(Door.MacRoute.self, forKey: .route), modelOverride: try v.decodeIfPresent(String.self, forKey: .modelOverride),
                   allowedAlternatives: try v.decode([Door.MacRoute].self, forKey: .allowedAlternatives), dailyLimitMicroUSD: try v.decodeIfPresent(UInt64.self, forKey: .dailyLimitMicroUSD),
                   monthlyLimitMicroUSD: try v.decodeIfPresent(UInt64.self, forKey: .monthlyLimitMicroUSD), perRequestLimitMicroUSD: try v.decodeIfPresent(UInt64.self, forKey: .perRequestLimitMicroUSD),
-                  projectID: try v.decodeIfPresent(UUID.self, forKey: .projectID), isPaused: try v.decode(Bool.self, forKey: .isPaused))
-        pinnedToMenuBar = try v.decodeIfPresent(Bool.self, forKey: .pinnedToMenuBar) ?? false
-        localOnly = try v.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false
-        leanLocalMode = try v.decodeIfPresent(Bool.self, forKey: .leanLocalMode) ?? false
-        thinkingBudgetTokens = try v.decodeIfPresent(Int.self, forKey: .thinkingBudgetTokens)
-        repetitionGuardEnabled = try v.decodeIfPresent(Bool.self, forKey: .repetitionGuardEnabled) ?? true
+                  projectID: try v.decodeIfPresent(UUID.self, forKey: .projectID), isPaused: try v.decode(Bool.self, forKey: .isPaused),
+                  pinnedToMenuBar: try v.decodeIfPresent(Bool.self, forKey: .pinnedToMenuBar) ?? false,
+                  localOnly: try v.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false,
+                  leanLocalMode: try v.decodeIfPresent(Bool.self, forKey: .leanLocalMode) ?? false,
+                  thinkingBudgetTokens: try v.decodeIfPresent(Int.self, forKey: .thinkingBudgetTokens),
+                  repetitionGuardEnabled: try v.decodeIfPresent(Bool.self, forKey: .repetitionGuardEnabled) ?? true)
     }
 }
 

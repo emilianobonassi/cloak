@@ -1,5 +1,5 @@
 @testable import CloakAntseed
-import CloakDarkbloom
+@testable import CloakDarkbloom
 import CloakFFI
 import Foundation
 import Synchronization

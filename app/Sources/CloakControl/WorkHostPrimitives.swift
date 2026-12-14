@@ -41,14 +41,6 @@ public struct WorkBinaryCandidate: Equatable, Sendable {
     public let location: Location
     public let requireOwnerPrivateChainUnderHome: Bool
 
-    public init(
-        location: Location,
-        requireOwnerPrivateChainUnderHome: Bool
-    ) {
-        self.location = location
-        self.requireOwnerPrivateChainUnderHome = requireOwnerPrivateChainUnderHome
-    }
-
     public static func relativeToHome(
         _ relativePath: String,
         requireOwnerPrivateChainUnderHome: Bool = true
@@ -81,16 +73,6 @@ public struct DeveloperIDTrustPolicy: Equatable, Sendable {
     public let teamIdentifier: String
     public let signingIdentifier: String
     public let requireHardenedRuntime: Bool
-
-    public init(
-        teamIdentifier: String,
-        signingIdentifier: String,
-        requireHardenedRuntime: Bool = true
-    ) {
-        self.teamIdentifier = teamIdentifier
-        self.signingIdentifier = signingIdentifier
-        self.requireHardenedRuntime = requireHardenedRuntime
-    }
 
     private static let csRuntimeFlag: UInt32 = 0x0001_0000
     private static let csGetTaskAllowFlag: UInt32 = 0x0000_0004
@@ -191,18 +173,6 @@ public struct WorkBinaryProbeResult: Equatable, Sendable {
     public let matchedCandidate: WorkBinaryCandidate?
     public let codesignStatus: WorkBinaryCodesignStatus
     public let rejectedCandidates: [String]
-
-    public init(
-        verifiedURL: URL?,
-        matchedCandidate: WorkBinaryCandidate?,
-        codesignStatus: WorkBinaryCodesignStatus,
-        rejectedCandidates: [String]
-    ) {
-        self.verifiedURL = verifiedURL
-        self.matchedCandidate = matchedCandidate
-        self.codesignStatus = codesignStatus
-        self.rejectedCandidates = rejectedCandidates
-    }
 
     public static let notFound = WorkBinaryProbeResult(
         verifiedURL: nil,
@@ -389,6 +359,33 @@ public enum VerifiedScriptEnvelope {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Reserves an ephemeral TCP port bound strictly to `127.0.0.1`.
+    public static func reserveLoopbackPort() -> UInt16? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard ok else { return nil }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        return named ? UInt16(bigEndian: bound.sin_port) : nil
+    }
+
     /// Ensures `dirURL` is a real non-symlink owner-only `0700` directory owned by `expectedUID`.
     /// Uses `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `fstat` + `fchmod` to eliminate
     /// path-based TOCTOU and fail closed on foreign-owned, symlink, or un-chmodable directories.
@@ -468,32 +465,14 @@ public enum VerifiedScriptEnvelope {
         try ensureOwnerOnlyDirectory(dirURL)
 
         let tmpURL = dirURL.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
-        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        var closed = false
-        defer {
-            if !closed { close(fd) }
-        }
-        do {
-            try writeAllBytes(data, toFD: fd)
-            _ = fsync(fd)
-            close(fd)
-            closed = true
-
-            let targetURL = dirURL.appendingPathComponent(filename)
-            if rename(tmpURL.path, targetURL.path) != 0 {
-                let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                unlink(tmpURL.path)
-                throw err
-            }
-            return targetURL
-        } catch {
-            if !closed { close(fd); closed = true }
+        try writeOwnerOnlyNewFile(data, to: tmpURL)
+        let targetURL = dirURL.appendingPathComponent(filename)
+        if rename(tmpURL.path, targetURL.path) != 0 {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             unlink(tmpURL.path)
-            throw error
+            throw err
         }
+        return targetURL
     }
 
     /// Reads and verifies exact staged bytes into memory via `O_RDONLY | O_NOFOLLOW` + `fstat`
@@ -555,6 +534,25 @@ public enum VerifiedScriptEnvelope {
         return env
     }
 
+    fileprivate static func writeOwnerOnlyNewFile(_ data: Data, to fileURL: URL) throws {
+        let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        var closed = false
+        defer { if !closed { close(fd) } }
+        do {
+            try writeAllBytes(data, toFD: fd)
+            _ = fsync(fd)
+            close(fd)
+            closed = true
+        } catch {
+            if !closed { close(fd); closed = true }
+            unlink(fileURL.path)
+            throw error
+        }
+    }
+
     fileprivate static func writeAllBytes(_ data: Data, toFD fd: Int32) throws {
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -611,25 +609,8 @@ public struct EphemeralSecretFile: Sendable, CustomStringConvertible, CustomDebu
         }
         let name = ".\(String(safePrefix)).\(UUID().uuidString).secret"
         let fileURL = dirURL.appendingPathComponent(name)
-        let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        var closed = false
-        defer {
-            if !closed { close(fd) }
-        }
-        do {
-            try VerifiedScriptEnvelope.writeAllBytes(bytes, toFD: fd)
-            _ = fsync(fd)
-            close(fd)
-            closed = true
-            return EphemeralSecretFile(url: fileURL)
-        } catch {
-            if !closed { close(fd); closed = true }
-            unlink(fileURL.path)
-            throw error
-        }
+        try VerifiedScriptEnvelope.writeOwnerOnlyNewFile(bytes, to: fileURL)
+        return EphemeralSecretFile(url: fileURL)
     }
 
     /// Overwrites the secret file with zero bytes (`O_NOFOLLOW`, owner + single-link verified),
@@ -662,20 +643,6 @@ public struct WorkInstallExitClassification: Equatable, Sendable {
     public let retryable: Bool
     public let userMessage: String
     public let nextAction: String?
-
-    public init(
-        exitCode: Int32,
-        category: String,
-        retryable: Bool,
-        userMessage: String,
-        nextAction: String? = nil
-    ) {
-        self.exitCode = exitCode
-        self.category = category
-        self.retryable = retryable
-        self.userMessage = userMessage
-        self.nextAction = nextAction
-    }
 }
 
 // MARK: - Generic Protocol & Dual-Axis Economics Disclosures (Primitive S4)
@@ -686,20 +653,6 @@ public struct WorkTrustBoundaryDisclosure: Equatable, Sendable {
     public let plaintextBoundaryStatus: String
     public let attestationBoundaryNote: String?
     public let isHardwareTEEVerified: Bool
-
-    public init(
-        weightIntegrityStatus: String,
-        computeIntegrityStatus: String,
-        plaintextBoundaryStatus: String,
-        attestationBoundaryNote: String? = nil,
-        isHardwareTEEVerified: Bool = false
-    ) {
-        self.weightIntegrityStatus = weightIntegrityStatus
-        self.computeIntegrityStatus = computeIntegrityStatus
-        self.plaintextBoundaryStatus = plaintextBoundaryStatus
-        self.attestationBoundaryNote = attestationBoundaryNote
-        self.isHardwareTEEVerified = isHardwareTEEVerified
-    }
 }
 
 /// Separates recorded currency earnings (e.g. Base Mainnet USDC) from beta points / non-withdrawable
@@ -709,32 +662,10 @@ public struct WorkDualAxisEconomics: Equatable, Sendable {
     public let currencyAxisNotice: String
     public let pointsAxisLabel: String?
     public let pointsAxisNotice: String?
-
-    public init(
-        currencyAxisLabel: String,
-        currencyAxisNotice: String,
-        pointsAxisLabel: String? = nil,
-        pointsAxisNotice: String? = nil
-    ) {
-        self.currencyAxisLabel = currencyAxisLabel
-        self.currencyAxisNotice = currencyAxisNotice
-        self.pointsAxisLabel = pointsAxisLabel
-        self.pointsAxisNotice = pointsAxisNotice
-    }
 }
 
 public struct WorkHostDisclosureContract: Equatable, Sendable {
     public let networkId: String
     public let trustBoundary: WorkTrustBoundaryDisclosure
     public let economics: WorkDualAxisEconomics
-
-    public init(
-        networkId: String,
-        trustBoundary: WorkTrustBoundaryDisclosure,
-        economics: WorkDualAxisEconomics
-    ) {
-        self.networkId = networkId
-        self.trustBoundary = trustBoundary
-        self.economics = economics
-    }
 }

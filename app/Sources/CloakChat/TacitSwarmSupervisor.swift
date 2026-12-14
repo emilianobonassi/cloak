@@ -36,20 +36,6 @@ public struct TacitVerifiedBinary: Codable, Equatable, Sendable {
     public let sha256Hex: String
     public let sizeBytes: Int64
     public let verifiedAgainstOfficialPin: Bool
-
-    public init(
-        kind: TacitManagedWorkerKind,
-        executablePath: String,
-        sha256Hex: String,
-        sizeBytes: Int64,
-        verifiedAgainstOfficialPin: Bool
-    ) {
-        self.kind = kind
-        self.executablePath = executablePath
-        self.sha256Hex = sha256Hex
-        self.sizeBytes = sizeBytes
-        self.verifiedAgainstOfficialPin = verifiedAgainstOfficialPin
-    }
 }
 
 public enum TacitBinaryError: LocalizedError, Equatable, Sendable {

@@ -158,31 +158,20 @@ public enum SpendDecision: Equatable, Sendable {
 }
 
 public struct AppSpendSummary: Codable, Equatable, Sendable {
-    public let spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64, spentThisMonthMicroUSD: UInt64, reservedThisMonthMicroUSD: UInt64
+    public let spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64
+    public var spentThisMonthMicroUSD: UInt64 = 0, reservedThisMonthMicroUSD: UInt64 = 0
     public static let empty = AppSpendSummary(spentTodayMicroUSD: 0, reservedMicroUSD: 0)
-
-    public init(spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64, spentThisMonthMicroUSD: UInt64 = 0, reservedThisMonthMicroUSD: UInt64 = 0) {
-        self.spentTodayMicroUSD = spentTodayMicroUSD; self.reservedMicroUSD = reservedMicroUSD
-        self.spentThisMonthMicroUSD = spentThisMonthMicroUSD; self.reservedThisMonthMicroUSD = reservedThisMonthMicroUSD
-    }
 
     public func remainingTodayMicroUSD(limit: UInt64) -> UInt64 { limit.saturatingSub(spentTodayMicroUSD.saturatingAdd(reservedMicroUSD)) }
     public func remainingThisMonthMicroUSD(limit: UInt64) -> UInt64 { limit.saturatingSub(spentThisMonthMicroUSD.saturatingAdd(reservedThisMonthMicroUSD)) }
 }
 
 public struct SpendSnapshot: Equatable, Sendable {
-    public let spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64, spentThisMonthMicroUSD: UInt64, reservedThisMonthMicroUSD: UInt64
-    public let recentReceipts: [SpendReceipt], appTotals: [UUID: AppSpendSummary], corruption: CorruptLedgerState?
+    public let spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64
+    public var spentThisMonthMicroUSD: UInt64 = 0, reservedThisMonthMicroUSD: UInt64 = 0
+    public let recentReceipts: [SpendReceipt]
+    public var appTotals: [UUID: AppSpendSummary] = [:], corruption: CorruptLedgerState? = nil
     public static let empty = SpendSnapshot(spentTodayMicroUSD: 0, reservedMicroUSD: 0, recentReceipts: [])
-
-    public init(
-        spentTodayMicroUSD: UInt64, reservedMicroUSD: UInt64, spentThisMonthMicroUSD: UInt64 = 0, reservedThisMonthMicroUSD: UInt64 = 0,
-        recentReceipts: [SpendReceipt], appTotals: [UUID: AppSpendSummary] = [:], corruption: CorruptLedgerState? = nil
-    ) {
-        self.spentTodayMicroUSD = spentTodayMicroUSD; self.reservedMicroUSD = reservedMicroUSD
-        self.spentThisMonthMicroUSD = spentThisMonthMicroUSD; self.reservedThisMonthMicroUSD = reservedThisMonthMicroUSD
-        self.recentReceipts = recentReceipts; self.appTotals = appTotals; self.corruption = corruption
-    }
 
     public func spendSummary(for appID: UUID) -> AppSpendSummary { appTotals[appID] ?? .empty }
     public func remainingTodayMicroUSD(limit: UInt64) -> UInt64 { corruption == nil ? limit.saturatingSub(spentTodayMicroUSD.saturatingAdd(reservedMicroUSD)) : 0 }

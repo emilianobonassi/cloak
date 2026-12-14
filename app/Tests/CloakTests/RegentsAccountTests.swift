@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 import Testing
 private final class InMemoryRegentsStorage: RegentsAccountSessionStorage, @unchecked Sendable {

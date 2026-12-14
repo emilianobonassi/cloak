@@ -121,37 +121,41 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
         return .success(entry.id)
     }
 
+    private mutating func mutateOpenReservation(
+        _ reservationID: UUID, allowAmbiguous: Bool, _ update: (inout AntseedAttemptRecord) -> Void
+    ) -> Result<Void, AntseedCostError> {
+        guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
+            return .failure(.reservationNotFound(reservationID))
+        }
+        let outcome = attempts[idx].outcome
+        guard outcome == .reserved || (allowAmbiguous && outcome == .ambiguous) else {
+            return .failure(.reservationAlreadyFinalized(reservationID))
+        }
+        update(&attempts[idx])
+        return .success(())
+    }
+
     @discardableResult
     public mutating func settle(
         reservationID: UUID, actualMicroUSD: UInt64?, feeMicroUSD: UInt64 = 0,
         costSource: AntseedCostSource, isPrimarySuccess: Bool, txHash: String? = nil, note: String? = nil
     ) -> Result<Void, AntseedCostError> {
-        guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
-            return .failure(.reservationNotFound(reservationID))
+        mutateOpenReservation(reservationID, allowAmbiguous: true) { entry in
+            entry.actualMicroUSD = actualMicroUSD ?? entry.reservedMaxMicroUSD
+            entry.feeMicroUSD = feeMicroUSD
+            entry.costSource = costSource
+            entry.outcome = isPrimarySuccess ? .settledPrimary : .settledRetryOrFailover
+            entry.txHash = txHash
+            entry.note = note
         }
-        guard attempts[idx].outcome == .reserved || attempts[idx].outcome == .ambiguous else {
-            return .failure(.reservationAlreadyFinalized(reservationID))
-        }
-        attempts[idx].actualMicroUSD = actualMicroUSD ?? attempts[idx].reservedMaxMicroUSD
-        attempts[idx].feeMicroUSD = feeMicroUSD
-        attempts[idx].costSource = costSource
-        attempts[idx].outcome = isPrimarySuccess ? .settledPrimary : .settledRetryOrFailover
-        attempts[idx].txHash = txHash
-        attempts[idx].note = note
-        return .success(())
     }
 
     @discardableResult
     public mutating func markAmbiguous(reservationID: UUID, reason: String) -> Result<Void, AntseedCostError> {
-        guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
-            return .failure(.reservationNotFound(reservationID))
+        mutateOpenReservation(reservationID, allowAmbiguous: false) { entry in
+            entry.outcome = .ambiguous
+            entry.note = reason
         }
-        guard attempts[idx].outcome == .reserved else {
-            return .failure(.reservationAlreadyFinalized(reservationID))
-        }
-        attempts[idx].outcome = .ambiguous
-        attempts[idx].note = reason
-        return .success(())
     }
 
     public mutating func markAllOpenAmbiguous(reason: String) {
@@ -163,17 +167,12 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
 
     @discardableResult
     public mutating func releaseNoCharge(reservationID: UUID, reason: String) -> Result<Void, AntseedCostError> {
-        guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
-            return .failure(.reservationNotFound(reservationID))
+        mutateOpenReservation(reservationID, allowAmbiguous: true) { entry in
+            entry.actualMicroUSD = 0
+            entry.feeMicroUSD = 0
+            entry.outcome = .releasedNoCharge
+            entry.note = reason
         }
-        guard attempts[idx].outcome == .reserved || attempts[idx].outcome == .ambiguous else {
-            return .failure(.reservationAlreadyFinalized(reservationID))
-        }
-        attempts[idx].actualMicroUSD = 0
-        attempts[idx].feeMicroUSD = 0
-        attempts[idx].outcome = .releasedNoCharge
-        attempts[idx].note = reason
-        return .success(())
     }
 
     public func summary() -> JobCostSummary {

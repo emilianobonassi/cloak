@@ -50,9 +50,6 @@ public struct ImportedConversation: Identifiable, Equatable, Sendable {
 
 public struct ConversationExportLoadResult: Equatable, Sendable {
     public let provider: ImportedConversation.Provider, conversations: [ImportedConversation], skippedEmptyCount: Int, totalSecretWarnings: Int
-    public init(provider: ImportedConversation.Provider, conversations: [ImportedConversation], skippedEmptyCount: Int, totalSecretWarnings: Int) {
-        self.provider = provider; self.conversations = conversations; self.skippedEmptyCount = skippedEmptyCount; self.totalSecretWarnings = totalSecretWarnings
-    }
 }
 
 public enum ConversationExportImporter {

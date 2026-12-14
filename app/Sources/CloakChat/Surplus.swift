@@ -164,9 +164,6 @@ public struct SurplusTurnReceipt: Codable, Sendable, Equatable {
 
 public struct SurplusAnswer: Sendable, Equatable {
     public let text: String, finish: String, promptTokens: Int?, answerTokens: Int?, receipt: SurplusTurnReceipt
-    public init(text: String, finish: String, promptTokens: Int?, answerTokens: Int?, receipt: SurplusTurnReceipt) {
-        self.text = text; self.finish = finish; self.promptTokens = promptTokens; self.answerTokens = answerTokens; self.receipt = receipt
-    }
 }
 
 public struct SurplusAccount: Sendable, Equatable {

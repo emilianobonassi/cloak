@@ -222,14 +222,6 @@ public struct DarkbloomControlClient: Sendable {
     public var act: @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation
     public var events: @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
 
-    public init(
-        state: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomSnapshot,
-        cloud: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomCloudEarnings,
-        endpointKey: @escaping @Sendable () async throws(DarkbloomError) -> String?,
-        act: @escaping @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation,
-        events: @escaping @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
-    ) { self.state = state; self.cloud = cloud; self.endpointKey = endpointKey; self.act = act; self.events = events }
-
     public static func live(_ control: DarkbloomControl) -> DarkbloomControlClient {
         DarkbloomControlClient(
             state: { () async throws(DarkbloomError) in try await control.state() },

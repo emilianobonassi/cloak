@@ -8,29 +8,17 @@ public enum AgentAutoWirer {
     public struct WireOutcome: Sendable, Equatable, Decodable {
         public let toolID: String, toolName: String, mode: WiringMode, configPath: String, summary: String, launchHint: String?
         private enum CodingKeys: String, CodingKey { case toolID = "toolId", toolName, mode, configPath, summary, launchHint }
-        public init(toolID: String, toolName: String, mode: WiringMode, configPath: String, summary: String, launchHint: String?) {
-            self.toolID = toolID; self.toolName = toolName; self.mode = mode; self.configPath = configPath; self.summary = summary; self.launchHint = launchHint
-        }
     }
 
     public struct ContextMCPWireOutcome: Sendable, Equatable, Decodable {
         public let toolID: String, toolName: String, configPath: String, summary: String
         private enum CodingKeys: String, CodingKey { case toolID = "toolId", toolName, configPath, summary }
-        public init(toolID: String, toolName: String, configPath: String, summary: String) {
-            self.toolID = toolID; self.toolName = toolName; self.configPath = configPath; self.summary = summary
-        }
     }
 
     public struct PrimeModelCompat: Sendable, Equatable, Codable {
-        public let supportsStore, supportsDeveloperRole, supportsReasoningEffort, supportsUsageInStreaming: Bool
-        public let maxTokensField: String
-        public let supportsStrictMode, sendSessionAffinityHeaders, supportsLongCacheRetention: Bool
-        public init(supportsStore: Bool = false, supportsDeveloperRole: Bool = false, supportsReasoningEffort: Bool = false, supportsUsageInStreaming: Bool = false,
-                    maxTokensField: String = "max_tokens", supportsStrictMode: Bool = false, sendSessionAffinityHeaders: Bool = false, supportsLongCacheRetention: Bool = false) {
-            self.supportsStore = supportsStore; self.supportsDeveloperRole = supportsDeveloperRole; self.supportsReasoningEffort = supportsReasoningEffort
-            self.supportsUsageInStreaming = supportsUsageInStreaming; self.maxTokensField = maxTokensField; self.supportsStrictMode = supportsStrictMode
-            self.sendSessionAffinityHeaders = sendSessionAffinityHeaders; self.supportsLongCacheRetention = supportsLongCacheRetention
-        }
+        public var supportsStore = false, supportsDeveloperRole = false, supportsReasoningEffort = false, supportsUsageInStreaming = false
+        public var maxTokensField = "max_tokens"
+        public var supportsStrictMode = false, sendSessionAffinityHeaders = false, supportsLongCacheRetention = false
     }
 
     public struct PrimeModelProfile: Sendable, Equatable, Codable {

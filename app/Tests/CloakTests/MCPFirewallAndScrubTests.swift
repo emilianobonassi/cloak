@@ -1,4 +1,4 @@
-import CloakDoor
+@testable import CloakDoor
 import Foundation
 import Testing
 @Suite("MCP Privacy Firewall & CLI ScrubEngine")

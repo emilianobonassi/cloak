@@ -193,39 +193,23 @@ public enum CloakBenchError: Error, LocalizedError, Equatable, Sendable {
 // MARK: - Wire Schema (`cloak-bench/1`)
 
 public struct CloakBenchSignature: Codable, Equatable, Hashable, Sendable {
-    public let algorithm, publicKeyB64, signatureB64: String
+    public var algorithm: String = "ed25519"
+    public let publicKeyB64, signatureB64: String
     private enum CodingKeys: String, CodingKey {
         case algorithm
         case publicKeyB64 = "public_key_b64"
         case signatureB64 = "signature_b64"
     }
-
-    public init(algorithm: String = "ed25519", publicKeyB64: String, signatureB64: String) {
-        self.algorithm = algorithm
-        self.publicKeyB64 = publicKeyB64
-        self.signatureB64 = signatureB64
-    }
 }
 
 public struct CloakBenchEnvelope: Codable, Equatable, Hashable, Sendable {
-    public let schema, payloadCanonicalJSON, payloadSHA256: String
+    public var schema: String = CloakBenchConstants.schema
+    public let payloadCanonicalJSON, payloadSHA256: String
     public let signature: CloakBenchSignature?
     private enum CodingKeys: String, CodingKey {
         case schema, signature
         case payloadCanonicalJSON = "payload_canonical_json"
         case payloadSHA256 = "payload_sha256"
-    }
-
-    public init(
-        schema: String = CloakBenchConstants.schema,
-        payloadCanonicalJSON: String,
-        payloadSHA256: String,
-        signature: CloakBenchSignature?
-    ) {
-        self.schema = schema
-        self.payloadCanonicalJSON = payloadCanonicalJSON
-        self.payloadSHA256 = payloadSHA256
-        self.signature = signature
     }
 
     public func decodedPayload() throws -> CloakBenchPayload {
@@ -237,10 +221,13 @@ public struct CloakBenchEnvelope: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct CloakBenchHardware: Codable, Equatable, Hashable, Sendable {
-    public let chip, chipFamily, os, osVersion, arch: String
+    public let chip, chipFamily: String
     public let ramGiB: Int
-    public let gpuVramGiB: Int?
-    public let formFactor: String?
+    public var gpuVramGiB: Int?
+    public var os: String = "macOS"
+    public let osVersion: String
+    public var arch: String = "arm64"
+    public var formFactor: String?
     private enum CodingKeys: String, CodingKey {
         case chip, os, arch
         case chipFamily = "chip_family"
@@ -248,20 +235,6 @@ public struct CloakBenchHardware: Codable, Equatable, Hashable, Sendable {
         case gpuVramGiB = "gpu_vram_gib"
         case osVersion = "os_version"
         case formFactor = "form_factor"
-    }
-
-    public init(
-        chip: String, chipFamily: String, ramGiB: Int, gpuVramGiB: Int? = nil,
-        os: String = "macOS", osVersion: String, arch: String = "arm64", formFactor: String? = nil
-    ) {
-        self.chip = chip
-        self.chipFamily = chipFamily
-        self.ramGiB = ramGiB
-        self.gpuVramGiB = gpuVramGiB
-        self.os = os
-        self.osVersion = osVersion
-        self.arch = arch
-        self.formFactor = formFactor
     }
 
     public var summaryLabel: String { "\(chip) · \(ramGiB) GB" }
@@ -314,8 +287,10 @@ public struct CloakBenchHardware: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct CloakBenchModel: Codable, Equatable, Hashable, Sendable {
-    public let id, displayName, quantization: String
-    public let maker, weightsSHA256, adapterName, draftModel: String?
+    public let id, displayName: String
+    public var maker: String?
+    public var quantization: String = "unknown"
+    public var weightsSHA256, adapterName, draftModel: String?
     private enum CodingKeys: String, CodingKey {
         case id, maker, quantization
         case displayName = "display_name"
@@ -323,43 +298,20 @@ public struct CloakBenchModel: Codable, Equatable, Hashable, Sendable {
         case adapterName = "adapter_name"
         case draftModel = "draft_model"
     }
-
-    public init(
-        id: String, displayName: String, maker: String? = nil, quantization: String = "unknown",
-        weightsSHA256: String? = nil, adapterName: String? = nil, draftModel: String? = nil
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.maker = maker
-        self.quantization = quantization
-        self.weightsSHA256 = weightsSHA256
-        self.adapterName = adapterName
-        self.draftModel = draftModel
-    }
 }
 
 public struct CloakBenchRuntime: Codable, Equatable, Hashable, Sendable {
-    public let engine, cloakVersion, cloakChannel, setupLabel: String
-    public let engineVersion: String?
+    public let engine: String
+    public var engineVersion: String?
+    public var cloakVersion: String = CloakBenchConstants.currentCloakVersion()
+    public var cloakChannel: String = CloakBenchConstants.currentCloakChannel()
+    public let setupLabel: String
     private enum CodingKeys: String, CodingKey {
         case engine
         case engineVersion = "engine_version"
         case cloakVersion = "cloak_version"
         case cloakChannel = "cloak_channel"
         case setupLabel = "setup_label"
-    }
-
-    public init(
-        engine: String, engineVersion: String? = nil,
-        cloakVersion: String = CloakBenchConstants.currentCloakVersion(),
-        cloakChannel: String = CloakBenchConstants.currentCloakChannel(),
-        setupLabel: String
-    ) {
-        self.engine = engine
-        self.engineVersion = engineVersion
-        self.cloakVersion = cloakVersion
-        self.cloakChannel = cloakChannel
-        self.setupLabel = setupLabel
     }
 }
 
@@ -369,14 +321,6 @@ public struct CloakBenchSuite: Codable, Equatable, Hashable, Sendable {
         case id, version, category
         case digestSHA256 = "digest_sha256"
         case usedFor = "used_for"
-    }
-
-    public init(id: String, version: String, digestSHA256: String, category: String, usedFor: String) {
-        self.id = id
-        self.version = version
-        self.digestSHA256 = digestSHA256
-        self.category = category
-        self.usedFor = usedFor
     }
 }
 
@@ -402,11 +346,16 @@ public enum CloakBenchSuiteKind: String, CaseIterable, Identifiable, Codable, Se
 }
 
 public struct CloakBenchMetrics: Codable, Equatable, Hashable, Sendable {
-    public let headlineValue, headlineUnit, thermalState: String
-    public let headlineNumeric, peakRamGB: Double
+    public let headlineValue: String
+    public let headlineNumeric: Double
+    public let headlineUnit: String
     public let decodeTokS, prefillTokS: Double?
-    public let ttftMs, casesOk, casesTotal: Int?
-    public let contextTokens, durationMs, tokensUsed: Int
+    public let ttftMs: Int?
+    public let peakRamGB: Double
+    public let contextTokens, durationMs: Int
+    public var casesOk, casesTotal: Int?
+    public let tokensUsed: Int
+    public let thermalState: String
     public let thinkingEnabled: Bool
 
     private enum CodingKeys: String, CodingKey {
@@ -415,29 +364,6 @@ public struct CloakBenchMetrics: Codable, Equatable, Hashable, Sendable {
         case peakRamGB = "peak_ram_gb", contextTokens = "context_tokens", durationMs = "duration_ms"
         case casesOk = "cases_ok", casesTotal = "cases_total", tokensUsed = "tokens_used"
         case thermalState = "thermal_state", thinkingEnabled = "thinking_enabled"
-    }
-
-    public init(
-        headlineValue: String, headlineNumeric: Double, headlineUnit: String,
-        decodeTokS: Double?, prefillTokS: Double?, ttftMs: Int?,
-        peakRamGB: Double, contextTokens: Int, durationMs: Int,
-        casesOk: Int? = nil, casesTotal: Int? = nil, tokensUsed: Int,
-        thermalState: String, thinkingEnabled: Bool
-    ) {
-        self.headlineValue = headlineValue
-        self.headlineNumeric = headlineNumeric
-        self.headlineUnit = headlineUnit
-        self.decodeTokS = decodeTokS
-        self.prefillTokS = prefillTokS
-        self.ttftMs = ttftMs
-        self.peakRamGB = peakRamGB
-        self.contextTokens = contextTokens
-        self.durationMs = durationMs
-        self.casesOk = casesOk
-        self.casesTotal = casesTotal
-        self.tokensUsed = tokensUsed
-        self.thermalState = thermalState
-        self.thinkingEnabled = thinkingEnabled
     }
 }
 
@@ -583,15 +509,11 @@ public struct CloakBenchToolCall: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct CloakBenchToolCallResponse: Codable, Equatable, Sendable {
-    public let toolCalls: [CloakBenchToolCall]
-    public let assistantText: String
+    public var toolCalls: [CloakBenchToolCall] = []
+    public var assistantText: String = ""
     private enum CodingKeys: String, CodingKey {
         case toolCalls = "tool_calls"
         case assistantText = "assistant_text"
-    }
-    public init(toolCalls: [CloakBenchToolCall] = [], assistantText: String = "") {
-        self.toolCalls = toolCalls
-        self.assistantText = assistantText
     }
 }
 
@@ -740,14 +662,8 @@ public struct BenchmarkProgress: Codable, Equatable, Sendable {
 
 public struct BenchmarkStreamResponse: Sendable {
     public let statusCode: Int
-    public let lines: [String]
-    public let rawBody: Data?
-
-    public init(statusCode: Int, lines: [String] = [], rawBody: Data? = nil) {
-        self.statusCode = statusCode
-        self.lines = lines
-        self.rawBody = rawBody
-    }
+    public var lines: [String] = []
+    public var rawBody: Data?
 }
 
 public struct LocalBenchmarksRunner: Sendable {

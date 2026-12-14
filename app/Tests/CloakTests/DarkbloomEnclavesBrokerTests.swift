@@ -1,6 +1,6 @@
 @testable import CloakChat
-import CloakControl
-import CloakDarkbloom
+@testable import CloakControl
+@testable import CloakDarkbloom
 import Darwin
 import Foundation
 import Testing

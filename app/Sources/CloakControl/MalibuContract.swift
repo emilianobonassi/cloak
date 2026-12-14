@@ -17,35 +17,21 @@ public enum MalibuEndpoints {
 }
 
 public struct MalibuPoolSummary: Codable, Equatable, Sendable {
-    public let totalProviders: Int
-    public let ready: Int
-    public let busy: Int
-    public let degraded: Int
-    public let draining: Int
-    public let unavailable: Int
+    public var totalProviders: Int = 0
+    public var ready: Int = 0
+    public var busy: Int = 0
+    public var degraded: Int = 0
+    public var draining: Int = 0
+    public var unavailable: Int = 0
 
     enum CodingKeys: String, CodingKey {
         case totalProviders = "total_providers"
         case ready, busy, degraded, draining, unavailable
     }
+}
 
-    public init(
-        totalProviders: Int = 0,
-        ready: Int = 0,
-        busy: Int = 0,
-        degraded: Int = 0,
-        draining: Int = 0,
-        unavailable: Int = 0
-    ) {
-        self.totalProviders = totalProviders
-        self.ready = ready
-        self.busy = busy
-        self.degraded = degraded
-        self.draining = draining
-        self.unavailable = unavailable
-    }
-
-    public init(from decoder: Decoder) throws {
+public extension MalibuPoolSummary {
+    init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.totalProviders = try c.decodeIfPresent(Int.self, forKey: .totalProviders) ?? 0
         self.ready = try c.decodeIfPresent(Int.self, forKey: .ready) ?? 0
@@ -263,9 +249,12 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
     public static let defaultAppAttestNote =
         "macOS 27+ Apple App Attest binds to Malibu.app's bundle ID; Cloak never forges another app's attestation."
 
-    public init(contract: WorkHostDisclosureContract) {
-        self.contract = contract
-    }
+    private static let defaultEconomics = WorkDualAxisEconomics(
+        currencyAxisLabel: "USDC Earnings (Base)",
+        currencyAxisNotice: defaultUSDCEarningsNotice,
+        pointsAxisLabel: "MALIBU (Beta Points)",
+        pointsAxisNotice: defaultMalibuPointsNotice
+    )
 
     public static let defaultOffline = MalibuDisclosureSummary(
         contract: WorkHostDisclosureContract(
@@ -277,12 +266,7 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
                 attestationBoundaryNote: defaultAppAttestNote,
                 isHardwareTEEVerified: false
             ),
-            economics: WorkDualAxisEconomics(
-                currencyAxisLabel: "USDC Earnings (Base)",
-                currencyAxisNotice: defaultUSDCEarningsNotice,
-                pointsAxisLabel: "MALIBU (Beta Points)",
-                pointsAxisNotice: defaultMalibuPointsNotice
-            )
+            economics: defaultEconomics
         )
     )
 
@@ -319,12 +303,7 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
                     // Cloak NEVER sets TEE-verified without local cryptographic hardware attestation verification.
                     isHardwareTEEVerified: false
                 ),
-                economics: WorkDualAxisEconomics(
-                    currencyAxisLabel: "USDC Earnings (Base)",
-                    currencyAxisNotice: defaultUSDCEarningsNotice,
-                    pointsAxisLabel: "MALIBU (Beta Points)",
-                    pointsAxisNotice: defaultMalibuPointsNotice
-                )
+                economics: defaultEconomics
             )
         )
     }
@@ -571,112 +550,42 @@ public enum MalibuHostResolver {
 
 /// Maps `install.sh` exit codes to structured recovery guidance matching `MalibuAI/malibu-apple` `CLIInstallRunner`.
 public enum MalibuInstallExitClassifier {
+    private static let exitCatalog: [Int32: (category: String, retryable: Bool, message: String, nextAction: String)] = [
+        8: ("developer_tools_required", true, "This Mac needs a working python3 or Apple Command Line Developer Tools to finish Malibu setup.", "Check network connectivity or install Apple Command Line Tools (`xcode-select --install`), then retry."),
+        20: ("referral_required", true, "A Malibu provider invite key (MAL1-…) is required to join right now.", "Save your invite key in macOS Keychain above and re-run the verified installer."),
+        21: ("referral_invalid", true, "The supplied Malibu invite key was rejected as invalid.", "Re-paste a valid malibu.tech/j#/MAL1-… invite link into Keychain and retry."),
+        22: ("referral_expired", false, "This Malibu invite key has expired.", "Request a fresh invite key from the sender."),
+        23: ("referral_revoked", false, "This Malibu invite key was revoked.", "Request a different invite key from the sender."),
+        24: ("referral_exhausted", false, "This Malibu invite key has no redemptions remaining.", "Request a new single-use invite key."),
+        25: ("referral_conflict", false, "This provider identity is already bound to a different referral attempt.", "Retry with the original invite key or contact Malibu support."),
+        26: ("referral_rate_limited", true, "Too many referral attempts were submitted.", "Wait before retrying."),
+        27: ("referral_unavailable", true, "Invite setup is temporarily unavailable on the Malibu coordinator. Your provider identity is preserved.", "Retry later."),
+        28: ("repair_evidence_missing", true, "Existing Malibu install could not be verified for repair. Your provider identity was not changed.", "Inspect existing provider diagnostics before attempting repair again."),
+        30: ("no_paid_model_available", true, "Couldn't confirm a paid MLX model on this Mac after several tries — nothing was changed.", "Retry after freeing memory, or run as a donor node via Malibu's host portal."),
+    ]
+
     public static func classify(
         exitCode: Int32,
         repairExistingInstall: Bool = false
     ) -> WorkInstallExitClassification? {
         guard exitCode != 0 else { return nil }
-        if exitCode == 8 {
+        let lookupCode: Int32 = (repairExistingInstall && exitCode == 20) ? 28 : exitCode
+        if let entry = exitCatalog[lookupCode] {
             return WorkInstallExitClassification(
                 exitCode: exitCode,
-                category: "developer_tools_required",
-                retryable: true,
-                userMessage: "This Mac needs a working python3 or Apple Command Line Developer Tools to finish Malibu setup.",
-                nextAction: "Check network connectivity or install Apple Command Line Tools (`xcode-select --install`), then retry."
+                category: entry.category,
+                retryable: entry.retryable,
+                userMessage: entry.message,
+                nextAction: entry.nextAction
             )
         }
-        if exitCode == 28 || (repairExistingInstall && exitCode == 20) {
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "repair_evidence_missing",
-                retryable: true,
-                userMessage: "Existing Malibu install could not be verified for repair. Your provider identity was not changed.",
-                nextAction: "Inspect existing provider diagnostics before attempting repair again."
-            )
-        }
-        if exitCode == 30 {
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "no_paid_model_available",
-                retryable: true,
-                userMessage: "Couldn't confirm a paid MLX model on this Mac after several tries — nothing was changed.",
-                nextAction: "Retry after freeing memory, or run as a donor node via Malibu's host portal."
-            )
-        }
-        switch exitCode {
-        case 20:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_required",
-                retryable: true,
-                userMessage: "A Malibu provider invite key (MAL1-…) is required to join right now.",
-                nextAction: "Save your invite key in macOS Keychain above and re-run the verified installer."
-            )
-        case 21:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_invalid",
-                retryable: true,
-                userMessage: "The supplied Malibu invite key was rejected as invalid.",
-                nextAction: "Re-paste a valid malibu.tech/j#/MAL1-… invite link into Keychain and retry."
-            )
-        case 22:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_expired",
-                retryable: false,
-                userMessage: "This Malibu invite key has expired.",
-                nextAction: "Request a fresh invite key from the sender."
-            )
-        case 23:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_revoked",
-                retryable: false,
-                userMessage: "This Malibu invite key was revoked.",
-                nextAction: "Request a different invite key from the sender."
-            )
-        case 24:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_exhausted",
-                retryable: false,
-                userMessage: "This Malibu invite key has no redemptions remaining.",
-                nextAction: "Request a new single-use invite key."
-            )
-        case 25:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_conflict",
-                retryable: false,
-                userMessage: "This provider identity is already bound to a different referral attempt.",
-                nextAction: "Retry with the original invite key or contact Malibu support."
-            )
-        case 26:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_rate_limited",
-                retryable: true,
-                userMessage: "Too many referral attempts were submitted.",
-                nextAction: "Wait before retrying."
-            )
-        case 27:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "referral_unavailable",
-                retryable: true,
-                userMessage: "Invite setup is temporarily unavailable on the Malibu coordinator. Your provider identity is preserved.",
-                nextAction: "Retry later."
-            )
-        default:
-            return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: "non_zero_exit",
-                retryable: true,
-                userMessage: "Provider installer exited with status \(exitCode). Your existing identity was not changed.",
-                nextAction: "Review the command output below for details."
-            )
-        }
+        return WorkInstallExitClassification(
+            exitCode: exitCode,
+            category: "non_zero_exit",
+            retryable: true,
+            userMessage: "Provider installer exited with status \(exitCode). Your existing identity was not changed.",
+            nextAction: "Review the command output below for details."
+        )
     }
 }
 

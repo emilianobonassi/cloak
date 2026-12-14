@@ -69,15 +69,6 @@ public struct MCPAuditEntry: Codable, Equatable, Sendable {
     public let redactionCount: Int
     public let payloadSHA256Prefix: String
     public let durationMicros: Int
-
-    public init(
-        timestamp: String, serverName: String, direction: String, method: String, toolName: String?,
-        verdict: String, secretKinds: [String], redactionCount: Int, payloadSHA256Prefix: String, durationMicros: Int
-    ) {
-        self.timestamp = timestamp; self.serverName = serverName; self.direction = direction; self.method = method
-        self.toolName = toolName; self.verdict = verdict; self.secretKinds = secretKinds
-        self.redactionCount = redactionCount; self.payloadSHA256Prefix = payloadSHA256Prefix; self.durationMicros = durationMicros
-    }
 }
 
 public enum MCPFirewallDecision: Equatable, Sendable {

@@ -76,15 +76,6 @@ public struct PendingRegentsDeviceLink: Sendable, CustomDebugStringConvertible {
     public var debugDescription: String {
         "PendingRegentsDeviceLink(linkId: \(linkId), shortCode: \(shortCode), qrUrl: \(qrUrl.absoluteString), expiresAtUnix: \(expiresAtUnix), pkceVerifier: <redacted>, signingPrivateKeyRaw: <redacted>)"
     }
-
-    public init(
-        linkId: String, shortCode: String, qrUrl: URL, pollIntervalSeconds: Int, expiresAtUnix: Int64, requestedScopes: [String],
-        deviceSigningPubKeyB64Url: String, deviceBoxPubKeyB64Url: String, pkceVerifier: String, signingPrivateKeyRaw: Data
-    ) {
-        self.linkId = linkId; self.shortCode = shortCode; self.qrUrl = qrUrl; self.pollIntervalSeconds = pollIntervalSeconds
-        self.expiresAtUnix = expiresAtUnix; self.requestedScopes = requestedScopes; self.deviceSigningPubKeyB64Url = deviceSigningPubKeyB64Url
-        self.deviceBoxPubKeyB64Url = deviceBoxPubKeyB64Url; self.pkceVerifier = pkceVerifier; self.signingPrivateKeyRaw = signingPrivateKeyRaw
-    }
 }
 
 public enum RegentsDeviceLinkPollStatus: Equatable, Sendable {
@@ -94,11 +85,6 @@ public enum RegentsDeviceLinkPollStatus: Equatable, Sendable {
 public struct RegentsAccountStatus: Equatable, Sendable {
     public let connected: Bool, suspendedByProfile: Bool, allowedInCurrentProfile: Bool
     public let profileNotice: String?, deviceId: String?, account: RegentsAccountSummary?, sessionExpiresAtUnix: Int64?
-
-    public init(connected: Bool, suspendedByProfile: Bool, allowedInCurrentProfile: Bool, profileNotice: String?, deviceId: String?, account: RegentsAccountSummary?, sessionExpiresAtUnix: Int64?) {
-        self.connected = connected; self.suspendedByProfile = suspendedByProfile; self.allowedInCurrentProfile = allowedInCurrentProfile
-        self.profileNotice = profileNotice; self.deviceId = deviceId; self.account = account; self.sessionExpiresAtUnix = sessionExpiresAtUnix
-    }
 }
 
 public struct SealedRegentsAccountSession: Codable, Equatable, Sendable, CustomDebugStringConvertible {
@@ -118,12 +104,8 @@ private func decodeFlexibleID<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forK
 public struct RegentsDirectoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var id: String { deviceId }
     public let deviceId, platform, label: String
-    public let boxPubKeyB64Url, tailscaleOrigin, fingerprint: String?
-    public let activeAtKeyboard: Bool?, lastSeenAtUnix: Int64?
-    public init(deviceId: String, platform: String, label: String, boxPubKeyB64Url: String? = nil, tailscaleOrigin: String? = nil, fingerprint: String? = nil, activeAtKeyboard: Bool? = nil, lastSeenAtUnix: Int64? = nil) {
-        self.deviceId = deviceId; self.platform = platform; self.label = label; self.boxPubKeyB64Url = boxPubKeyB64Url
-        self.tailscaleOrigin = tailscaleOrigin; self.fingerprint = fingerprint; self.activeAtKeyboard = activeAtKeyboard; self.lastSeenAtUnix = lastSeenAtUnix
-    }
+    public var boxPubKeyB64Url, tailscaleOrigin, fingerprint: String?
+    public var activeAtKeyboard: Bool?, lastSeenAtUnix: Int64?
 }
 public struct RegentsDirectorySprite: Codable, Equatable, Identifiable, Sendable {
     public let id, spriteName, status: String; public let url, observedAt: String?; public let wakeOnOpenOnly: Bool
@@ -144,36 +126,25 @@ public struct RegentsDirectoryAgent: Codable, Equatable, Identifiable, Sendable 
     }
 }
 public struct RegentsDirectoryResponse: Codable, Equatable, Sendable {
-    public let privyUserId: String; public let desktopActiveAtKeyboard: Bool
-    public let cloakDesktops: [RegentsDirectoryEntry]; public let cloudSprites: [RegentsDirectorySprite]; public let siwaAgents: [RegentsDirectoryAgent]
-    public init(privyUserId: String = "", desktopActiveAtKeyboard: Bool = false, cloakDesktops: [RegentsDirectoryEntry] = [], cloudSprites: [RegentsDirectorySprite] = [], siwaAgents: [RegentsDirectoryAgent] = []) {
-        self.privyUserId = privyUserId; self.desktopActiveAtKeyboard = desktopActiveAtKeyboard
-        self.cloakDesktops = cloakDesktops; self.cloudSprites = cloudSprites; self.siwaAgents = siwaAgents
-    }
+    public var privyUserId: String = "", desktopActiveAtKeyboard: Bool = false
+    public var cloakDesktops: [RegentsDirectoryEntry] = [], cloudSprites: [RegentsDirectorySprite] = [], siwaAgents: [RegentsDirectoryAgent] = []
 }
 public struct RegentsInboxItem: Codable, Equatable, Identifiable, Sendable {
-    public let id, kind, title, summary, status: String
-    public let approvalKind, externalId, machineId, machineName, pushSuppressedReason, createdAt, expiresAt, updatedAt: String?
-    public init(id: String, kind: String, approvalKind: String? = nil, externalId: String? = nil, machineId: String? = nil, machineName: String? = nil, title: String, summary: String, status: String, pushSuppressedReason: String? = nil, createdAt: String? = nil, expiresAt: String? = nil, updatedAt: String? = nil) {
-        self.id = id; self.kind = kind; self.approvalKind = approvalKind; self.externalId = externalId; self.machineId = machineId
-        self.machineName = machineName; self.title = title; self.summary = summary; self.status = status
-        self.pushSuppressedReason = pushSuppressedReason; self.createdAt = createdAt; self.expiresAt = expiresAt; self.updatedAt = updatedAt
-    }
+    public let id, kind: String
+    public var approvalKind, externalId, machineId, machineName: String?
+    public let title, summary, status: String
+    public var pushSuppressedReason, createdAt, expiresAt, updatedAt: String?
 }
 public struct RegentsInboxResponse: Codable, Equatable, Sendable {
-    public let desktopActiveAtKeyboard: Bool; public let items: [RegentsInboxItem]
-    public init(desktopActiveAtKeyboard: Bool = false, items: [RegentsInboxItem] = []) { self.desktopActiveAtKeyboard = desktopActiveAtKeyboard; self.items = items }
+    public var desktopActiveAtKeyboard: Bool = false, items: [RegentsInboxItem] = []
 }
 public struct RegentsInboxCreateResponse: Codable, Equatable, Sendable {
     public let item: RegentsInboxItem; public let suppressMobilePush: Bool
 }
 public struct RegentsInboxApprovalRequest: Codable, Equatable, Sendable {
-    public let kind, title, summary: String
-    public let approvalKind, externalId, machineId, machineName, expiresAt: String?
-    public init(kind: String = "cloak_approval", approvalKind: String? = nil, externalId: String? = nil, machineId: String? = nil, machineName: String? = nil, title: String, summary: String, expiresAt: String? = nil) {
-        self.kind = kind; self.approvalKind = approvalKind; self.externalId = externalId; self.machineId = machineId
-        self.machineName = machineName; self.title = title; self.summary = summary; self.expiresAt = expiresAt
-    }
+    public var kind: String = "cloak_approval", approvalKind, externalId, machineId, machineName: String?
+    public let title, summary: String
+    public var expiresAt: String?
 }
 public protocol RegentsAccountSessionStorage: Sendable {
     func load() throws(RegentsAccountError) -> SealedRegentsAccountSession?

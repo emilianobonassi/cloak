@@ -97,15 +97,11 @@ public struct PrivateAIFundingExecuteRequest: ShieldedRPCModel, Hashable, Sendab
 }
 
 public struct PrivateAIFundingExecuteResponse: ShieldedRPCModel, Hashable, Sendable {
-    public let quoteId, exactQuoteSha256, freshEphemeralAddress, txHash: String
-    public let destinationDepositAddress, activationTxHash, activationStatus: String?
+    public let quoteId, exactQuoteSha256, freshEphemeralAddress: String
+    public var destinationDepositAddress: String?
+    public let txHash: String
+    public var activationTxHash, activationStatus: String?
     public let status: ShieldedActivityStatus; public let submittedAtUnix: Int64
-
-    public init(quoteId: String, exactQuoteSha256: String, freshEphemeralAddress: String, destinationDepositAddress: String? = nil, txHash: String, activationTxHash: String? = nil, activationStatus: String? = nil, status: ShieldedActivityStatus, submittedAtUnix: Int64) {
-        self.quoteId = quoteId; self.exactQuoteSha256 = exactQuoteSha256; self.freshEphemeralAddress = freshEphemeralAddress
-        self.destinationDepositAddress = destinationDepositAddress; self.txHash = txHash; self.activationTxHash = activationTxHash
-        self.activationStatus = activationStatus; self.status = status; self.submittedAtUnix = submittedAtUnix
-    }
     public var isActivated: Bool { activationStatus?.lowercased() == "activated" }
 }
 
@@ -309,9 +305,6 @@ public struct SweepEphemeralResponse: ShieldedRPCModel, Hashable, Sendable {
     public var isPrivacyPoolsV2: Bool { destinationProtocol == "privacy_pools_v2" }
     public var isReverted: Bool { settlementStatus == "deposit_reverted" || settlementStatus == "reverted_on_chain" }
     public var isPendingInFlight: Bool { settlementStatus == "in_flight_submitted" || settlementStatus == "asp_screening_pending" }
-    public init(addressIndex: UInt32, ephemeralAddress: String, sweptTokenSymbol: String, sweptAmountDecimal: String, destinationPrivateAddress: String, destinationProtocol: String? = nil, txHash: String, status: String, settlementStatus: String? = nil) {
-        self.addressIndex = addressIndex; self.ephemeralAddress = ephemeralAddress; self.sweptTokenSymbol = sweptTokenSymbol; self.sweptAmountDecimal = sweptAmountDecimal; self.destinationPrivateAddress = destinationPrivateAddress; self.destinationProtocol = destinationProtocol; self.txHash = txHash; self.status = status; self.settlementStatus = settlementStatus
-    }
 }
 public struct ShieldedCryptoPosture: Codable, Hashable, Sendable { public let accountAuthorization, applicationProofAndWrapper, privacyRailSpendAuth, noteEncryption, recoveryAndUpgradeAuthority: String }
 public struct NetworkPrivacyInventory: Codable, Hashable, Sendable { public let tlsResumptionDisabled, zeroWitnessEgressGuard: Bool; public let isolatedTorRequestClasses: [String] }
@@ -338,23 +331,10 @@ public struct LeanPcsWhirResponse: ShieldedRPCModel, Hashable, Sendable {
 }
 
 public struct ShieldedBn254Advisory: ShieldedRPCModel, Hashable, Sendable {
-    public let schemaVersion, advisoryDate, title, summary, guidance, migrationStatus, referenceUrl: String
+    public var schemaVersion = "cloak-wallet/v1"
+    public let advisoryDate: String
     public let affectedProtocols: [String]
-
-    public init(
-        schemaVersion: String = "cloak-wallet/v1",
-        advisoryDate: String,
-        affectedProtocols: [String],
-        title: String,
-        summary: String,
-        guidance: String,
-        migrationStatus: String,
-        referenceUrl: String
-    ) {
-        self.schemaVersion = schemaVersion; self.advisoryDate = advisoryDate; self.affectedProtocols = affectedProtocols
-        self.title = title; self.summary = summary; self.guidance = guidance
-        self.migrationStatus = migrationStatus; self.referenceUrl = referenceUrl
-    }
+    public let title, summary, guidance, migrationStatus, referenceUrl: String
 
     public static let standard = Self(
         advisoryDate: "2026-12-06",
@@ -416,30 +396,6 @@ public struct PrivacyAuditReport: ShieldedRPCModel, Hashable, Sendable {
     public let syncCacheInstalled, eip7702CollisionGuardEnabled, rawTailCallsBlocked: Bool?
     public let syncCacheFinalizedBlock: UInt64?
     public let bn254Advisory: ShieldedBn254Advisory?
-
-    public init(
-        chainId: UInt64, auditedAtUnix: Int64, stateFileEncryptedV2: Bool, statePermissionsOctal: String, opaqueStateFilename: Bool,
-        artifactsVerifiedCount: Int, artifactsTotalPinned: Int, tamperedArtifactPaths: [String], rpcQuorumCount: Int, rpcQuorumAgreed: Bool,
-        chainlinkLive: Bool, ethUsdPrice: String?, usdcUsdPrice: String?, oracleAgeSeconds: Int64?, poiPosture: String, poiSynced: Bool? = nil, tlsResumptionDisabled: Bool,
-        ephemeralVaultCount: Int, ephemeralReuseCount: Int, mainEoaCollisionCount: Int, consumedQuoteCount: Int,
-        cryptoPosture: ShieldedCryptoPosture? = nil, networkPrivacyInventory: NetworkPrivacyInventory? = nil,
-        syncCacheInstalled: Bool? = nil, syncCacheFinalizedBlock: UInt64? = nil,
-        eip7702CollisionGuardEnabled: Bool? = nil, rawTailCallsBlocked: Bool? = nil,
-        bn254Advisory: ShieldedBn254Advisory? = nil
-    ) {
-        self.chainId = chainId; self.auditedAtUnix = auditedAtUnix; self.stateFileEncryptedV2 = stateFileEncryptedV2
-        self.statePermissionsOctal = statePermissionsOctal; self.opaqueStateFilename = opaqueStateFilename
-        self.artifactsVerifiedCount = artifactsVerifiedCount; self.artifactsTotalPinned = artifactsTotalPinned
-        self.tamperedArtifactPaths = tamperedArtifactPaths; self.rpcQuorumCount = rpcQuorumCount; self.rpcQuorumAgreed = rpcQuorumAgreed
-        self.chainlinkLive = chainlinkLive; self.ethUsdPrice = ethUsdPrice; self.usdcUsdPrice = usdcUsdPrice
-        self.oracleAgeSeconds = oracleAgeSeconds; self.poiPosture = poiPosture; self.poiSynced = poiSynced; self.tlsResumptionDisabled = tlsResumptionDisabled
-        self.ephemeralVaultCount = ephemeralVaultCount; self.ephemeralReuseCount = ephemeralReuseCount
-        self.mainEoaCollisionCount = mainEoaCollisionCount; self.consumedQuoteCount = consumedQuoteCount
-        self.cryptoPosture = cryptoPosture; self.networkPrivacyInventory = networkPrivacyInventory
-        self.syncCacheInstalled = syncCacheInstalled; self.syncCacheFinalizedBlock = syncCacheFinalizedBlock
-        self.eip7702CollisionGuardEnabled = eip7702CollisionGuardEnabled; self.rawTailCallsBlocked = rawTailCallsBlocked
-        self.bn254Advisory = bn254Advisory
-    }
 
     public var allCriticalChecksPassing: Bool {
         stateFileEncryptedV2 && statePermissionsOctal == "0600" && opaqueStateFilename && tamperedArtifactPaths.isEmpty && tlsResumptionDisabled && ephemeralReuseCount == 0 && mainEoaCollisionCount == 0

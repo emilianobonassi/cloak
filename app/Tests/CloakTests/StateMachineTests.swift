@@ -1,5 +1,5 @@
 @testable import CloakChat
-import CloakControl
+@testable import CloakControl
 @testable import CloakDoor
 import CloakHost
 @testable import CloakSupervisor

@@ -41,18 +41,10 @@ public struct TestedModelRecord: Identifiable, Equatable, Codable, Sendable {
     public let id: String, builtInModelName: String?, name: String, role: LocalModelRole, usedFor: String
     public let repo: String, revision: String, license: String, engine: String, status: QualificationStatus
     public let downloadGB: Double, workingMemoryGB: Double, testedContextTokens: Int, minMacRAMGiB: Int
-    public let recommendedMinChipTier: LocalChipTier, capabilities: LocalModelCapabilities, highlightBadge: String?, evidence: String
-
-    public init(
-        id: String, builtInModelName: String?, name: String, role: LocalModelRole, usedFor: String, repo: String, revision: String, license: String,
-        engine: String, status: QualificationStatus, downloadGB: Double, workingMemoryGB: Double, testedContextTokens: Int, minMacRAMGiB: Int,
-        recommendedMinChipTier: LocalChipTier = .base, capabilities: LocalModelCapabilities, highlightBadge: String? = nil, evidence: String
-    ) {
-        self.id = id; self.builtInModelName = builtInModelName; self.name = name; self.role = role; self.usedFor = usedFor; self.repo = repo
-        self.revision = revision; self.license = license; self.engine = engine; self.status = status; self.downloadGB = downloadGB
-        self.workingMemoryGB = workingMemoryGB; self.testedContextTokens = testedContextTokens; self.minMacRAMGiB = minMacRAMGiB
-        self.recommendedMinChipTier = recommendedMinChipTier; self.capabilities = capabilities; self.highlightBadge = highlightBadge; self.evidence = evidence
-    }
+    public var recommendedMinChipTier: LocalChipTier = .base
+    public let capabilities: LocalModelCapabilities
+    public var highlightBadge: String? = nil
+    public let evidence: String
 
     public var repositoryURL: URL? { URL(string: "https://huggingface.co/\(repo)") }
     public var resourceSummary: String {

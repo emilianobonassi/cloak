@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 import Testing
 @Suite("Shielded Wallet Phase 4B — USB-Only Hardware-Derived Custody & 2-Hop AI Activation")

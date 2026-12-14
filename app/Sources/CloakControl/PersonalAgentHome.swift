@@ -161,38 +161,6 @@ public struct ApprovalBindingV3: Codable, Equatable, Hashable, Sendable {
     public let challengeNonce: String
     public let approvingPrincipalId: UUID
     public let approvingDeviceId: String
-
-    public init(
-        schemaVersion: UInt32 = 3,
-        approvalId: UUID,
-        operationKind: String,
-        stage: ApprovalStage,
-        destination: String,
-        artifactOrArgsSha256: String,
-        maxCostMicroUsd: UInt64,
-        currency: String,
-        expiresAtRfc3339: String,
-        policyEpoch: UInt64,
-        postureHash: String,
-        challengeNonce: String,
-        approvingPrincipalId: UUID,
-        approvingDeviceId: String
-    ) {
-        self.schemaVersion = schemaVersion
-        self.approvalId = approvalId
-        self.operationKind = operationKind
-        self.stage = stage
-        self.destination = destination
-        self.artifactOrArgsSha256 = artifactOrArgsSha256
-        self.maxCostMicroUsd = maxCostMicroUsd
-        self.currency = currency
-        self.expiresAtRfc3339 = expiresAtRfc3339
-        self.policyEpoch = policyEpoch
-        self.postureHash = postureHash
-        self.challengeNonce = challengeNonce
-        self.approvingPrincipalId = approvingPrincipalId
-        self.approvingDeviceId = approvingDeviceId
-    }
 }
 
 extension PolicyDimensions {
@@ -305,20 +273,6 @@ public struct AgentResource: Codable, Equatable, Hashable, Identifiable, Sendabl
     public let displayLabel: String
     public let contentSha256: String?
     public var id: String { resourceId }
-
-    public init(
-        resourceId: String,
-        kind: AgentResourceKind,
-        projectId: UUID? = nil,
-        displayLabel: String,
-        contentSha256: String? = nil
-    ) {
-        self.resourceId = resourceId
-        self.kind = kind
-        self.projectId = projectId
-        self.displayLabel = displayLabel
-        self.contentSha256 = contentSha256
-    }
 }
 
 /// Object 4: Bounded capability grant (strips hard-blocked scopes on construction and decode).
@@ -508,22 +462,6 @@ public struct DeviceReservation: Codable, Equatable, Hashable, Identifiable, Sen
     public let expiresAt: Date
     public var releasedAt: Date?
     public var id: UUID { reservationId }
-
-    public init(
-        reservationId: UUID = UUID(),
-        ownerJobId: UUID,
-        reason: String,
-        acquiredAt: Date = .now,
-        expiresAt: Date,
-        releasedAt: Date? = nil
-    ) {
-        self.reservationId = reservationId
-        self.ownerJobId = ownerJobId
-        self.reason = reason
-        self.acquiredAt = acquiredAt
-        self.expiresAt = expiresAt
-        self.releasedAt = releasedAt
-    }
 }
 
 public struct ServingYieldLease: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -743,23 +681,9 @@ public struct StagedHandoffApproveRequest: Encodable, Sendable {
 public struct CapabilityContext: Sendable {
     public let principal: AgentPrincipal
     public let policy: PolicySnapshot
-    public let grant: AgentGrant?
-    public let projectPack: ProjectContextPack?
+    public var grant: AgentGrant?
+    public var projectPack: ProjectContextPack?
     public let dataDir: URL
-
-    public init(
-        principal: AgentPrincipal,
-        policy: PolicySnapshot,
-        grant: AgentGrant? = nil,
-        projectPack: ProjectContextPack? = nil,
-        dataDir: URL
-    ) {
-        self.principal = principal
-        self.policy = policy
-        self.grant = grant
-        self.projectPack = projectPack
-        self.dataDir = dataDir
-    }
 }
 
 public struct CapabilityExecutionResult: Sendable {
@@ -800,34 +724,14 @@ public struct HandoffCommitRequest: Encodable, Sendable {
     public let livePolicy: PolicySnapshot
     public let title: String
     public let content: String
-
-    public init(
-        dataDir: String,
-        proposalId: UUID,
-        expectedProposalHash: String,
-        approver: AgentPrincipal,
-        proposer: AgentPrincipal,
-        livePolicy: PolicySnapshot,
-        title: String,
-        content: String
-    ) {
-        self.dataDir = dataDir
-        self.proposalId = proposalId
-        self.expectedProposalHash = expectedProposalHash
-        self.approver = approver
-        self.proposer = proposer
-        self.livePolicy = livePolicy
-        self.title = title
-        self.content = content
-    }
 }
 
 public enum PersonalAgentHomeClient {
+    private struct ProjectReq: Encodable, Sendable { let dataDir: String; let projectId: UUID }
+    private struct JobReq: Encodable, Sendable { let dataDir: String; let jobId: UUID }
+
     public static func observePolicy(dataDir: String, dimensions: PolicyDimensions) async throws -> PolicySnapshot {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let dimensions: PolicyDimensions
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let dimensions: PolicyDimensions }
         return try await CloakFFI.invokeDetached("agent_home.policy_snapshot", params: Req(dataDir: dataDir, dimensions: dimensions))
     }
 
@@ -835,38 +739,19 @@ public enum PersonalAgentHomeClient {
         try await CloakFFI.invokeDetached("agent_home.pack_list", params: CloakFFIDataDirParams(dataDir: dataDir))
     }
 
-    public static func getPack(dataDir: String, projectId: UUID) async throws -> ProjectContextPack {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let projectId: UUID
-        }
-        return try await CloakFFI.invokeDetached("agent_home.pack_get", params: Req(dataDir: dataDir, projectId: projectId))
-    }
-
     public static func upsertPack(dataDir: String, pack: ProjectContextPack) async throws -> ProjectContextPack {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let pack: ProjectContextPack
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let pack: ProjectContextPack }
         return try await CloakFFI.invokeDetached("agent_home.pack_upsert", params: Req(dataDir: dataDir, pack: pack))
     }
 
     public static func deletePack(dataDir: String, projectId: UUID) async throws -> Bool {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let projectId: UUID
-        }
         struct Resp: Decodable, Sendable { let deleted: Bool }
-        let resp: Resp = try await CloakFFI.invokeDetached("agent_home.pack_delete", params: Req(dataDir: dataDir, projectId: projectId))
+        let resp: Resp = try await CloakFFI.invokeDetached("agent_home.pack_delete", params: ProjectReq(dataDir: dataDir, projectId: projectId))
         return resp.deleted
     }
 
     public static func readVerifiedHandoff(dataDir: String, projectId: UUID, artifactId: UUID) async throws -> VerifiedHandoffReadResult {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let projectId: UUID
-            let artifactId: UUID
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let projectId: UUID; let artifactId: UUID }
         return try await CloakFFI.invokeDetached("agent_home.handoff_read_verified", params: Req(dataDir: dataDir, projectId: projectId, artifactId: artifactId))
     }
 
@@ -875,10 +760,7 @@ public enum PersonalAgentHomeClient {
     }
 
     public static func inspectStagedHandoff(dataDir: String, proposalId: UUID) async throws -> StagedHandoffPreview {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let proposalId: UUID
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID }
         return try await CloakFFI.invokeDetached("agent_home.proposal_draft", params: Req(dataDir: dataDir, proposalId: proposalId))
     }
 
@@ -887,12 +769,7 @@ public enum PersonalAgentHomeClient {
     }
 
     public static func denyProposal(dataDir: String, proposalId: UUID, approver: AgentPrincipal, reason: String? = nil) async throws -> WorkProposal {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let proposalId: UUID
-            let approver: AgentPrincipal
-            let reason: String?
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID; let approver: AgentPrincipal; let reason: String? }
         return try await CloakFFI.invokeDetached("agent_home.proposal_deny", params: Req(dataDir: dataDir, proposalId: proposalId, approver: approver, reason: reason))
     }
 
@@ -905,34 +782,20 @@ public enum PersonalAgentHomeClient {
     }
 
     public static func upsertJob(dataDir: String, job: DurableJob) async throws -> DurableJob {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let job: DurableJob
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let job: DurableJob }
         return try await CloakFFI.invokeDetached("agent_home.job_upsert", params: Req(dataDir: dataDir, job: job))
     }
 
     public static func requestStopJob(dataDir: String, jobId: UUID) async throws -> DurableJob {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let jobId: UUID
-        }
-        return try await CloakFFI.invokeDetached("agent_home.job_request_stop", params: Req(dataDir: dataDir, jobId: jobId))
+        try await CloakFFI.invokeDetached("agent_home.job_request_stop", params: JobReq(dataDir: dataDir, jobId: jobId))
     }
 
     public static func confirmStopJob(dataDir: String, jobId: UUID) async throws -> DurableJob {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let jobId: UUID
-        }
-        return try await CloakFFI.invokeDetached("agent_home.job_confirm_stop", params: Req(dataDir: dataDir, jobId: jobId))
+        try await CloakFFI.invokeDetached("agent_home.job_confirm_stop", params: JobReq(dataDir: dataDir, jobId: jobId))
     }
 
     public static func listReceipts(dataDir: String, limit: Int = 50) async throws -> [VerifiedReceiptEntry] {
-        struct Req: Encodable, Sendable {
-            let dataDir: String
-            let limit: Int
-        }
+        struct Req: Encodable, Sendable { let dataDir: String; let limit: Int }
         return try await CloakFFI.invokeDetached("agent_home.receipt_list", params: Req(dataDir: dataDir, limit: limit))
     }
 }

@@ -33,9 +33,6 @@ public struct ArcTransferReceipt: Sendable, Equatable, Decodable {
 
 public struct CircleCCTPBurnReceipt: Sendable, Equatable, Decodable {
     public let burnTxHash: String, sourceDomain: UInt32, destinationDomain: UInt32, recipient: String, amount: Amount, confirmed: Bool?
-    public init(burnTxHash: String, sourceDomain: UInt32, destinationDomain: UInt32, recipient: String, amount: Amount, confirmed: Bool? = true) {
-        self.burnTxHash = burnTxHash; self.sourceDomain = sourceDomain; self.destinationDomain = destinationDomain; self.recipient = recipient; self.amount = amount; self.confirmed = confirmed
-    }
 }
 
 public struct CircleCCTPAttestation: Sendable, Equatable, Decodable {
@@ -53,7 +50,6 @@ public struct CircleCCTPAttestation: Sendable, Equatable, Decodable {
 
 public struct CircleCCTPMintReceipt: Sendable, Equatable, Decodable {
     public let mintTxHash: String, destinationDomain: UInt32, alreadyMinted: Bool?
-    public init(mintTxHash: String, destinationDomain: UInt32, alreadyMinted: Bool? = nil) { self.mintTxHash = mintTxHash; self.destinationDomain = destinationDomain; self.alreadyMinted = alreadyMinted }
 }
 
 public struct CircleGatewayDepositReceipt: Sendable, Equatable, Decodable { public let depositTxHash: String, sourceDomain: UInt32, amount: Amount }
@@ -65,9 +61,6 @@ public struct CircleGatewayTransferReceipt: Sendable, Equatable, Decodable {
 
 public struct CircleGatewayEstimate: Sendable, Equatable, Decodable {
     public let baseFeeUSDC: String, forwardingFeeUSDC: String?, totalFeeUSDC: String, totalFeeMicros: Amount, maxBlockHeight: String
-    public init(baseFeeUSDC: String, forwardingFeeUSDC: String?, totalFeeUSDC: String, totalFeeMicros: Amount, maxBlockHeight: String) {
-        self.baseFeeUSDC = baseFeeUSDC; self.forwardingFeeUSDC = forwardingFeeUSDC; self.totalFeeUSDC = totalFeeUSDC; self.totalFeeMicros = totalFeeMicros; self.maxBlockHeight = maxBlockHeight
-    }
     public static let hardMaxFeeCeilingMicros: UInt64 = 50_000_000
     public var recommendedMaxFee: ArcUSDC {
         let (tripled, overflow) = totalFeeMicros.units.multipliedReportingOverflow(by: 3)

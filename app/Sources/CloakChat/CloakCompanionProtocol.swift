@@ -14,15 +14,12 @@ public enum CloakDesktopPlatform: String, Codable, CaseIterable, Sendable {
 }
 
 public struct CloakBonjourMetadata: Equatable, Sendable {
-    public let version: Int, proto: String, deviceName: String, fingerprint: String, tailscaleOrigin: String?, capabilities: [String], platform: CloakDesktopPlatform
-
-    public init(
-        version: Int = CloakBonjourConstants.protocolVersion, proto: String = "cloak-handoff", deviceName: String,
-        fingerprint: String, tailscaleOrigin: String? = nil, capabilities: [String] = CloakBonjourConstants.capabilities.split(separator: ",").map(String.init),
-        platform: CloakDesktopPlatform = .macos
-    ) {
-        self.version = version; self.proto = proto; self.deviceName = deviceName; self.fingerprint = fingerprint; self.tailscaleOrigin = tailscaleOrigin; self.capabilities = capabilities; self.platform = platform
-    }
+    public var version: Int = CloakBonjourConstants.protocolVersion
+    public var proto: String = "cloak-handoff"
+    public let deviceName, fingerprint: String
+    public var tailscaleOrigin: String?
+    public var capabilities: [String] = CloakBonjourConstants.capabilities.split(separator: ",").map(String.init)
+    public var platform: CloakDesktopPlatform = .macos
 
     public func txtRecordDictionary() -> [String: Data] {
         var dict: [String: Data] = [
@@ -32,8 +29,10 @@ public struct CloakBonjourMetadata: Equatable, Sendable {
         if let ts = tailscaleOrigin, CloakPairingPayload.isValidTailscaleOrigin(ts) { dict["ts"] = Data(ts.utf8) }
         return dict
     }
+}
 
-    public init?(txtRecord: [String: Data]) {
+public extension CloakBonjourMetadata {
+    init?(txtRecord: [String: Data]) {
         func str(_ k: String) -> String? { txtRecord[k].flatMap { String(data: $0, encoding: .utf8) } }
         guard let v = str("v").flatMap(Int.init), let proto = str("proto"), proto == "cloak-handoff",
               let device = str("device"), !device.isEmpty, let fp = str("fp"), CloakPairingPayload.isValidFingerprint(fp) else { return nil }
@@ -296,6 +295,13 @@ public enum CloakCompanionRedactor {
         return forbiddenSubstrings.contains(where: lower.contains) || lower.contains("~/") || text.contains(/0x[0-9a-fA-F]{64}/)
     }
 
+    private static func validatedEncodedData<T: Encodable>(_ value: T, allowTxHash: Bool = false) throws(RedactionError) -> Data {
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? enc.encode(value), let text = String(data: data, encoding: .utf8),
+              !(allowTxHash ? containsForbiddenLeakAllowingTxHash(text) : containsForbiddenLeak(text)) else { throw .forbiddenSecretOrPathDetected }
+        return data
+    }
+
     public static func validatedSummaryData(_ summary: CloakCompanionWalletsSummary) throws(RedactionError) -> Data {
         for (rail, addr) in [("boundless", summary.boundless.depositAddress), ("surplus", summary.surplus.depositAddress), ("venice", summary.venice.depositAddress), ("arc", summary.arc.depositAddress)] {
             if let addr, !isValidEVMAddress(addr) { throw .invalidDepositAddress(rail) }
@@ -307,9 +313,7 @@ public enum CloakCompanionRedactor {
                 || summary.arc.status != .disabled || summary.arc.depositAddress != nil || summary.arc.totalMicroUSD != 0
             if leaked { throw .securityProfileViolation }
         }
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? enc.encode(summary), let text = String(data: data, encoding: .utf8), !containsForbiddenLeak(text) else { throw .forbiddenSecretOrPathDetected }
-        return data
+        return try validatedEncodedData(summary)
     }
 
     public static func containsForbiddenLeakAllowingTxHash(_ text: String) -> Bool {
@@ -318,15 +322,11 @@ public enum CloakCompanionRedactor {
     }
 
     public static func validatedControlStatusData(_ status: CloakCompanionControlStatus) throws(RedactionError) -> Data {
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? enc.encode(status), let text = String(data: data, encoding: .utf8), !containsForbiddenLeakAllowingTxHash(text) else { throw .forbiddenSecretOrPathDetected }
-        return data
+        try validatedEncodedData(status, allowTxHash: true)
     }
 
     public static func validatedTaskmarketTasksData(_ page: CloakTaskmarketTasksPage) throws(RedactionError) -> Data {
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? enc.encode(page), let text = String(data: data, encoding: .utf8), !containsForbiddenLeakAllowingTxHash(text) else { throw .forbiddenSecretOrPathDetected }
-        return data
+        try validatedEncodedData(page, allowTxHash: true)
     }
 }
 
@@ -356,31 +356,12 @@ public struct CloakApprovalPrivacyMetadata: Codable, Equatable, Sendable {
     public let torRouted: Bool?
     public let spendGuardrailCap: String?
     public let formalModelRef: String?
-
-    public init(
-        protocolBadge: String? = nil, aspStatus: String? = nil, aspRoot: String? = nil,
-        proofCommitment: String? = nil, relayerFeeFormatted: String? = nil, pqScheme: String? = nil,
-        frameNonce: UInt64? = nil, torRouted: Bool? = nil, spendGuardrailCap: String? = nil,
-        formalModelRef: String? = nil
-    ) {
-        self.protocolBadge = protocolBadge; self.aspStatus = aspStatus; self.aspRoot = aspRoot
-        self.proofCommitment = proofCommitment; self.relayerFeeFormatted = relayerFeeFormatted
-        self.pqScheme = pqScheme; self.frameNonce = frameNonce; self.torRouted = torRouted
-        self.spendGuardrailCap = spendGuardrailCap; self.formalModelRef = formalModelRef
-    }
 }
 
 public struct CloakRemoteApprovalCreateInput: Codable, Equatable, Sendable {
     public let id: UUID, kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64
     public let formattedAmount: String, sourceRail: String, destinationRail: String, destinationAddress: String?, reason: String, ttlSeconds: Int
     public let privacyMetadata: CloakApprovalPrivacyMetadata?
-    public init(id: UUID = UUID(), kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64, formattedAmount: String,
-                sourceRail: String, destinationRail: String, destinationAddress: String? = nil, reason: String, ttlSeconds: Int = 300,
-                privacyMetadata: CloakApprovalPrivacyMetadata? = nil) {
-        self.id = id; self.kind = kind; self.title = title; self.summary = summary; self.amountMicroUSD = amountMicroUSD; self.formattedAmount = formattedAmount
-        self.sourceRail = sourceRail; self.destinationRail = destinationRail; self.destinationAddress = destinationAddress; self.reason = reason; self.ttlSeconds = ttlSeconds
-        self.privacyMetadata = privacyMetadata
-    }
 }
 
 public struct CloakRemoteApprovalRequest: Codable, Identifiable, Equatable, Sendable {
@@ -419,13 +400,9 @@ public struct CloakRemoteApprovalPolicy: Equatable, Sendable {
 }
 
 public struct CloakGuardianBundle: Codable, Equatable, Sendable {
-    public let schemaVersion: Int, bundleID: UUID, deviceName: String, createdAt: String
+    public var schemaVersion: Int = 1, bundleID: UUID = UUID()
+    public let deviceName, createdAt: String
     public let walletKinds: [WalletRecoveryVault.WalletKind], walletAddresses: [String: String], envelopeSHA256: String, envelope: WalletRecoveryVault.Envelope
-    public init(schemaVersion: Int = 1, bundleID: UUID = UUID(), deviceName: String, createdAt: String, walletKinds: [WalletRecoveryVault.WalletKind],
-                walletAddresses: [String: String], envelopeSHA256: String, envelope: WalletRecoveryVault.Envelope) {
-        self.schemaVersion = schemaVersion; self.bundleID = bundleID; self.deviceName = deviceName; self.createdAt = createdAt
-        self.walletKinds = walletKinds; self.walletAddresses = walletAddresses; self.envelopeSHA256 = envelopeSHA256; self.envelope = envelope
-    }
 }
 
 public enum CloakGuardianBuilder {
@@ -479,7 +456,6 @@ public enum CloakGuardianBuilder {
 
 public struct CloakRemoteChatHistoryMessage: Codable, Equatable, Sendable {
     public let role: String, text: String
-    public init(role: String, text: String) { self.role = role; self.text = text }
 }
 
 public struct CloakRemoteChatTurnRequest: Codable, Equatable, Sendable {

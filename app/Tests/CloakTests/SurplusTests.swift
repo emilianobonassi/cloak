@@ -1,5 +1,5 @@
-import CloakChat
-import CloakDoor
+@testable import CloakChat
+@testable import CloakDoor
 import Foundation
 import Synchronization
 import Testing

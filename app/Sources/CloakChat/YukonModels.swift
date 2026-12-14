@@ -2,19 +2,11 @@ import Foundation
 
 public struct YukonObjective: Codable, Equatable, Sendable {
     public let name, direction: String
-    public init(name: String, direction: String) {
-        self.name = name
-        self.direction = direction
-    }
 }
 
 public struct YukonDetailLine: Codable, Equatable, Sendable {
     public let text: String
     public let mono: Bool
-    public init(text: String, mono: Bool) {
-        self.text = text
-        self.mono = mono
-    }
 }
 
 /// Thin Codable DTOs decoded from `cloak-core::yukon` FFI replies and owner-only caches.
@@ -96,13 +88,6 @@ public struct YukonPinnedReceipt: Codable, Equatable, Sendable {
     public let savedAt: Date
     public var lastSeenAt: Date
     public var missingSince: Date?
-
-    public init(receipt: YukonReceipt, savedAt: Date, lastSeenAt: Date, missingSince: Date? = nil) {
-        self.receipt = receipt
-        self.savedAt = savedAt
-        self.lastSeenAt = lastSeenAt
-        self.missingSince = missingSince
-    }
 }
 
 public struct YukonFrontierPoint: Codable, Identifiable, Equatable, Sendable {
@@ -185,22 +170,12 @@ public struct YukonPreflightFinding: Codable, Identifiable, Equatable, Sendable 
     public var id: String { "\(path):\(line):\(kind)" }
     public let path, kind: String
     public let line: Int
-    public init(path: String, line: Int, kind: String) {
-        self.path = path
-        self.line = line
-        self.kind = kind
-    }
 }
 
 public struct YukonPreflightReply: Codable, Equatable, Sendable {
-    public let findings: [YukonPreflightFinding]
-    public let scrubbedNotes: String?
-    public let scrubbedCount: Int
-    public init(findings: [YukonPreflightFinding] = [], scrubbedNotes: String? = nil, scrubbedCount: Int = 0) {
-        self.findings = findings
-        self.scrubbedNotes = scrubbedNotes
-        self.scrubbedCount = scrubbedCount
-    }
+    public var findings: [YukonPreflightFinding] = []
+    public var scrubbedNotes: String?
+    public var scrubbedCount: Int = 0
 }
 
 /// First-class local research hypothesis & 5-trial telemetry card persisted per track.
@@ -266,25 +241,15 @@ public struct YukonCampaignPlan: Codable, Equatable, Sendable {
         case zcash = "Zcash Orchard", stealthPayout = "ERC-5564 Stealth"
     }
 
-    public var budgetCapUSD: String
-    public var stealthPrivateCloudOnly, localHybridTriage: Bool
-    public var fundingRail: FundingRail
-    public var syncKeyfleet, logTechtree, usePatchbayFixes, requireHumanApproval: Bool
-
-    public init(
-        budgetCapUSD: String = "10.00", stealthPrivateCloudOnly: Bool = true, localHybridTriage: Bool = true,
-        fundingRail: FundingRail = .tempoX402, syncKeyfleet: Bool = false, logTechtree: Bool = true,
-        usePatchbayFixes: Bool = true, requireHumanApproval: Bool = true
-    ) {
-        self.budgetCapUSD = budgetCapUSD
-        self.stealthPrivateCloudOnly = stealthPrivateCloudOnly
-        self.localHybridTriage = localHybridTriage
-        self.fundingRail = fundingRail
-        self.syncKeyfleet = syncKeyfleet
-        self.logTechtree = logTechtree
-        self.usePatchbayFixes = usePatchbayFixes
-        self.requireHumanApproval = requireHumanApproval
-    }
+    public var budgetCapUSD = "10.00"
+    public var stealthPrivateCloudOnly = true
+    public var localHybridTriage = true
+    public var fundingRail: FundingRail = .tempoX402
+    public var syncKeyfleet = false
+    public var logTechtree = true
+    public var usePatchbayFixes = true
+    public var requireHumanApproval = true
+    public init() {}
 }
 
 /// Honest session attribution distilled from live `Door.requests` for the configured agent.

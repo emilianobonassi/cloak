@@ -31,9 +31,6 @@ public final class Supervisor {
 
     public struct LoadedLocalModel: Sendable, Equatable {
         public let name, label: String; public let pid: Int32; public let estimatedMemoryBytes: UInt64
-        public init(name: String, label: String, pid: Int32, estimatedMemoryBytes: UInt64) {
-            self.name = name; self.label = label; self.pid = pid; self.estimatedMemoryBytes = estimatedMemoryBytes
-        }
     }
 
     public private(set) var phase: Phase = .paused; public private(set) var startStep: StartStep?; public private(set) var cover: Bool?

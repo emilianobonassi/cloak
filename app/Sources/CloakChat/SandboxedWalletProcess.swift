@@ -1,3 +1,4 @@
+import CloakControl
 import Darwin
 import Foundation
 
@@ -47,29 +48,5 @@ public enum SandboxedWalletProcess {
         return Spawned(process: process, stdin: requests.fileHandleForWriting, stdout: answers.fileHandleForReading)
     }
 
-    public static func reserveLoopbackPort() -> UInt16? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        var reuse: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        guard ok else { return nil }
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &bound) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len) == 0
-            }
-        }
-        return named ? UInt16(bigEndian: bound.sin_port) : nil
-    }
+    public static func reserveLoopbackPort() -> UInt16? { VerifiedScriptEnvelope.reserveLoopbackPort() }
 }

@@ -4,17 +4,12 @@ import Network
 import Observation
 
 public struct CoverEntry: Codable, Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let timestamp: Date
+    public var id: UUID = UUID()
+    public var timestamp: Date = .now
     public let url: String
     public let status: Int?
     public let bytes, durationMs: Int
-    public let error: String?
-
-    public init(id: UUID = UUID(), timestamp: Date = .now, url: String, status: Int?, bytes: Int, durationMs: Int, error: String? = nil) {
-        self.id = id; self.timestamp = timestamp; self.url = url; self.status = status
-        self.bytes = bytes; self.durationMs = durationMs; self.error = error
-    }
+    public var error: String?
 
     public var formattedLine: String {
         let time = timestamp.formatted(.dateTime.hour().minute().second())

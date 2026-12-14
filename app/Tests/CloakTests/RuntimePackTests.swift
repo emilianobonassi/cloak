@@ -1,4 +1,4 @@
-import CloakControl
+@testable import CloakControl
 @testable import CloakSupervisor
 import CryptoKit
 import Foundation

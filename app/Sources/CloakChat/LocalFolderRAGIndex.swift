@@ -10,10 +10,7 @@ import Synchronization
 
 /// Extracted Obsidian / Markdown PKM metadata backed by `cloak-core::rag`.
 public struct MarkdownNoteMetadata: Equatable, Sendable {
-    public let title: String?, tags: [String], aliases: [String], wikilinks: [String]
-    public init(title: String? = nil, tags: [String] = [], aliases: [String] = [], wikilinks: [String] = []) {
-        self.title = title; self.tags = tags; self.aliases = aliases; self.wikilinks = wikilinks
-    }
+    public var title: String?, tags: [String] = [], aliases: [String] = [], wikilinks: [String] = []
 
     private struct ParseReq: Encodable { let markdown: String }
     private struct ParseRes: Decodable { let title: String?; let tags: [String]; let aliases: [String]; let wikilinks: [String] }
@@ -96,9 +93,6 @@ public struct LocalLibraryDocument: Sendable {
 public struct LocalFolderRAGStats: Equatable, Sendable {
     public let fileCount: Int, chunkCount: Int, databaseBytes: Int64, lastIndexedAt: Date?
     public static let empty = LocalFolderRAGStats(fileCount: 0, chunkCount: 0, databaseBytes: 0, lastIndexedAt: nil)
-    public init(fileCount: Int, chunkCount: Int, databaseBytes: Int64, lastIndexedAt: Date?) {
-        self.fileCount = fileCount; self.chunkCount = chunkCount; self.databaseBytes = databaseBytes; self.lastIndexedAt = lastIndexedAt
-    }
 }
 
 public enum LocalFolderAccessStatus: Equatable, Sendable { case readable, missing, notDirectory, permissionDenied(String) }

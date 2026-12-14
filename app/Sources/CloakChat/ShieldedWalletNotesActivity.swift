@@ -69,11 +69,6 @@ extension NoteLockReason: Codable {
 public struct ShieldedNoteRecord: Codable, Hashable, Sendable, Identifiable {
     public let id, tokenSymbol, amountDecimal: String; public let chainId: UInt64
     public let lockReason: NoteLockReason; public let receivedAtUnix: Int64; public let commitmentPrefix: String
-
-    public init(id: String, tokenSymbol: String, amountDecimal: String, chainId: UInt64, lockReason: NoteLockReason, receivedAtUnix: Int64, commitmentPrefix: String) {
-        self.id = id; self.tokenSymbol = tokenSymbol; self.amountDecimal = amountDecimal; self.chainId = chainId
-        self.lockReason = lockReason; self.receivedAtUnix = receivedAtUnix; self.commitmentPrefix = commitmentPrefix
-    }
     public var formattedAmount: String { "\(ShieldedDecimalParser.formattedDisplay(amountDecimal)) \(tokenSymbol)" }
 }
 
@@ -128,11 +123,6 @@ public enum ShieldedBroadcastMode: String, Codable, Hashable, Sendable {
 public struct ShieldedActivityEntry: Codable, Hashable, Sendable, Identifiable {
     public let id: String; public let kind: ShieldedActionKind; public let tokenSymbol, amountDecimal, feeDecimal: String
     public let status: ShieldedActivityStatus; public let timestampUnix: Int64; public let txHash, counterpartyLabel: String; public let broadcastMode: ShieldedBroadcastMode
-
-    public init(id: String, kind: ShieldedActionKind, tokenSymbol: String, amountDecimal: String, feeDecimal: String, status: ShieldedActivityStatus, timestampUnix: Int64, txHash: String, counterpartyLabel: String, broadcastMode: ShieldedBroadcastMode) {
-        self.id = id; self.kind = kind; self.tokenSymbol = tokenSymbol; self.amountDecimal = amountDecimal; self.feeDecimal = feeDecimal
-        self.status = status; self.timestampUnix = timestampUnix; self.txHash = txHash; self.counterpartyLabel = counterpartyLabel; self.broadcastMode = broadcastMode
-    }
     public var formattedSignedAmount: String { "\(kind.directionPrefix)\(ShieldedDecimalParser.formattedDisplay(amountDecimal)) \(tokenSymbol)" }
 }
 

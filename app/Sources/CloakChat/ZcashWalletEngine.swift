@@ -140,9 +140,8 @@ public actor SandboxedZcashTransport: ZcashEngineTransport {
         let exp = expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard exp.count == 64, exp.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw .pinVerificationFailed("missing or invalid SHA-256 pin") }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), attrs[.type] as? FileAttributeType == .typeRegular else { throw .pinVerificationFailed("binary missing or not a regular file") }
-        guard let fh = try? FileHandle(forReadingFrom: url) else { throw .pinVerificationFailed("unreadable binary") }; defer { try? fh.close() }
-        var hasher = SHA256(); while let chunk = try? fh.read(upToCount: 4 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
-        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined(), a = Array(actual.utf8), e = Array(exp.utf8); var diff: UInt8 = 0
+        guard let actual = PostQuantumReleaseSignature.sha256Hex(ofFileAt: url) else { throw .pinVerificationFailed("unreadable binary") }
+        let a = Array(actual.utf8), e = Array(exp.utf8); var diff: UInt8 = 0
         for i in 0..<min(a.count, e.count) { diff |= a[i] ^ e[i] }
         guard a.count == e.count && diff == 0 else { throw .pinVerificationFailed("SHA-256 mismatch (got \(actual.prefix(12)), expected \(exp.prefix(12)))") }
     }

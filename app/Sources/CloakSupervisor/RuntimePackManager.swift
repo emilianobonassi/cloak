@@ -123,6 +123,7 @@ public final class RuntimePackManager {
         if let protocolClasses {
             cfg.protocolClasses = protocolClasses
         }
+        var relay: LoopbackUnixRelay?
         switch transport {
         case .offline:
             throw Failure(.partMissing, "Local only blocks runtime pack downloads. Saved data remains available offline.")
@@ -130,20 +131,19 @@ public final class RuntimePackManager {
             throw Failure(.partMissing, reason)
         case .torSocks5, .torHTTPConnectProxy:
             cfg.connectionProxyDictionary = proxyDictionary(for: transport)
-            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            return (s, { s.finishTasksAndInvalidate() })
         case .torUnixSocket(let path):
-            let relay = try LoopbackUnixRelay(unixSocketPath: path)
-            cfg.connectionProxyDictionary = proxyDictionary(for: .torSocks5(host: "127.0.0.1", port: relay.port))
-            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            return (s, {
-                s.finishTasksAndInvalidate()
-                relay.stop()
-            })
+            let r = try LoopbackUnixRelay(unixSocketPath: path)
+            relay = r
+            cfg.connectionProxyDictionary = proxyDictionary(for: .torSocks5(host: "127.0.0.1", port: r.port))
         case .direct:
-            let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            return (s, { s.finishTasksAndInvalidate() })
+            break
         }
+        let s = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let activeRelay = relay
+        return (s, {
+            s.finishTasksAndInvalidate()
+            activeRelay?.stop()
+        })
     }
 
     public nonisolated static func makeSessionAsync(

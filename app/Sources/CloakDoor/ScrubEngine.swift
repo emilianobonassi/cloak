@@ -6,7 +6,6 @@ public struct ScrubSecretHit: Codable, Equatable, Sendable {
     public let file: String
     public let line: Int
     public let kinds: [String]
-    public init(file: String, line: Int, kinds: [String]) { self.file = file; self.line = line; self.kinds = kinds }
 }
 
 /// Result of installing or checking the reversible `cloak scrub --staged` Git pre-commit hook.
@@ -14,9 +13,6 @@ public struct GitHookInstallResult: Codable, Equatable, Sendable {
     public let hookPath: String
     public let alreadyInstalled: Bool
     public let appendedToExisting: Bool
-    public init(hookPath: String, alreadyInstalled: Bool, appendedToExisting: Bool) {
-        self.hookPath = hookPath; self.alreadyInstalled = alreadyInstalled; self.appendedToExisting = appendedToExisting
-    }
 }
 
 /// Zero-network secret/PII scanner, staged diff scanner, and Git pre-commit hook helper backed by `cloak-core`.

@@ -1,6 +1,6 @@
-import CloakChat
-import CloakDoor
-import CloakSupervisor
+@testable import CloakChat
+@testable import CloakDoor
+@testable import CloakSupervisor
 import CryptoKit
 import Foundation
 import Testing

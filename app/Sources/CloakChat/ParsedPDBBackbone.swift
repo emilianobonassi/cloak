@@ -55,12 +55,6 @@ public struct UnifiedDiffLine: Identifiable, Sendable, Equatable {
     public let id: Int
     public let kind: Kind
     public let text: String
-
-    public init(id: Int, kind: Kind, text: String) {
-        self.id = id
-        self.kind = kind
-        self.text = text
-    }
 }
 
 /// Bounded LCS unified line diff for inline agent notebook cell review.
@@ -195,24 +189,6 @@ public struct ParsedPDBBackbone: Sendable, Equatable {
     public var isTrajectory: Bool { frames.count > 1 }
     public var coords: [SIMD3<Float>] { frames.first ?? [] }
     public var secondaryKind: [UInt8] { secondaryKinds.first ?? [] }
-
-    public init(
-        fileName: String,
-        sourcePath: String? = nil,
-        frames: [[SIMD3<Float>]],
-        secondaryKinds: [[UInt8]],
-        rmsdSeriesAngstrom: [Double],
-        radiusOfGyrationAngstrom: [Double],
-        truncatedFrames: Bool = false
-    ) {
-        self.fileName = fileName
-        self.sourcePath = sourcePath
-        self.frames = frames
-        self.secondaryKinds = secondaryKinds
-        self.rmsdSeriesAngstrom = rmsdSeriesAngstrom
-        self.radiusOfGyrationAngstrom = radiusOfGyrationAngstrom
-        self.truncatedFrames = truncatedFrames
-    }
 
     public func frameIndex(forProgress progress: Double) -> Int {
         guard frames.count > 1 else { return 0 }

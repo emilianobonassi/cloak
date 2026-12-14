@@ -37,26 +37,15 @@ public enum AntseedResumeBlockReason: String, Codable, Equatable, Hashable, Send
 }
 
 public struct AntseedHostConditions: Codable, Equatable, Sendable {
-    public let onBattery, pauseOnBattery, lowPowerMode: Bool
-    public let thermalSeriousOrCritical, pauseOnHighThermal, inQuietHours: Bool
-    public let ramHeadroomSufficient, darkbloomServingActive, localInferenceOrTrainingActive: Bool
-
-    public init(
-        onBattery: Bool = false, pauseOnBattery: Bool = true, lowPowerMode: Bool = false,
-        thermalSeriousOrCritical: Bool = false, pauseOnHighThermal: Bool = true,
-        inQuietHours: Bool = false, ramHeadroomSufficient: Bool = true,
-        darkbloomServingActive: Bool = false, localInferenceOrTrainingActive: Bool = false
-    ) {
-        self.onBattery = onBattery
-        self.pauseOnBattery = pauseOnBattery
-        self.lowPowerMode = lowPowerMode
-        self.thermalSeriousOrCritical = thermalSeriousOrCritical
-        self.pauseOnHighThermal = pauseOnHighThermal
-        self.inQuietHours = inQuietHours
-        self.ramHeadroomSufficient = ramHeadroomSufficient
-        self.darkbloomServingActive = darkbloomServingActive
-        self.localInferenceOrTrainingActive = localInferenceOrTrainingActive
-    }
+    public var onBattery: Bool = false
+    public var pauseOnBattery: Bool = true
+    public var lowPowerMode: Bool = false
+    public var thermalSeriousOrCritical: Bool = false
+    public var pauseOnHighThermal: Bool = true
+    public var inQuietHours: Bool = false
+    public var ramHeadroomSufficient: Bool = true
+    public var darkbloomServingActive: Bool = false
+    public var localInferenceOrTrainingActive: Bool = false
 
     public func blockingReasons() -> [AntseedResumeBlockReason] {
         var reasons: [AntseedResumeBlockReason] = []
@@ -73,62 +62,26 @@ public struct AntseedHostConditions: Codable, Equatable, Sendable {
 
 public struct AntseedPreYieldSnapshot: Codable, Equatable, Sendable {
     public let servingKind: AntseedServingTargetKind
-    public let originalGrantID: UUID?
-    public let originalGrantDigest: String?
+    public var originalGrantID: UUID?
+    public var originalGrantDigest: String?
     public let targetConfigDigest: String
-    public let workerIdentityDigest: String?
+    public var workerIdentityDigest: String?
     public let preYieldPostureHash: String
-    public let wasRunningByOwner: Bool
-
-    public init(
-        servingKind: AntseedServingTargetKind, originalGrantID: UUID? = nil,
-        originalGrantDigest: String? = nil, targetConfigDigest: String,
-        workerIdentityDigest: String? = nil, preYieldPostureHash: String,
-        wasRunningByOwner: Bool = true
-    ) {
-        self.servingKind = servingKind
-        self.originalGrantID = originalGrantID
-        self.originalGrantDigest = originalGrantDigest
-        self.targetConfigDigest = targetConfigDigest
-        self.workerIdentityDigest = workerIdentityDigest
-        self.preYieldPostureHash = preYieldPostureHash
-        self.wasRunningByOwner = wasRunningByOwner
-    }
+    public var wasRunningByOwner: Bool = true
 }
 
 public struct AntseedResumeEvaluationInput: Sendable {
-    public let explicitRelease: Bool
-    public let otherActiveReservationsCount: Int
-    public let grantStillActive: Bool
-    public let currentGrantDigest: String?
-    public let agentPausedOrRevoked: Bool
+    public var explicitRelease: Bool = true
+    public var otherActiveReservationsCount: Int = 0
+    public var grantStillActive: Bool = true
+    public var currentGrantDigest: String?
+    public var agentPausedOrRevoked: Bool = false
     public let posture: PolicySnapshot
-    public let hostConditions: AntseedHostConditions
+    public var hostConditions: AntseedHostConditions = AntseedHostConditions()
     public let currentTargetConfigDigest: String
-    public let currentWorkerIdentityDigest: String?
-    public let servingRoleCurrentlyClear: Bool
-    public let hasVerifiedTorWrapper: Bool
-
-    public init(
-        explicitRelease: Bool = true, otherActiveReservationsCount: Int = 0,
-        grantStillActive: Bool = true, currentGrantDigest: String? = nil,
-        agentPausedOrRevoked: Bool = false, posture: PolicySnapshot,
-        hostConditions: AntseedHostConditions = AntseedHostConditions(),
-        currentTargetConfigDigest: String, currentWorkerIdentityDigest: String? = nil,
-        servingRoleCurrentlyClear: Bool = true, hasVerifiedTorWrapper: Bool = false
-    ) {
-        self.explicitRelease = explicitRelease
-        self.otherActiveReservationsCount = otherActiveReservationsCount
-        self.grantStillActive = grantStillActive
-        self.currentGrantDigest = currentGrantDigest
-        self.agentPausedOrRevoked = agentPausedOrRevoked
-        self.posture = posture
-        self.hostConditions = hostConditions
-        self.currentTargetConfigDigest = currentTargetConfigDigest
-        self.currentWorkerIdentityDigest = currentWorkerIdentityDigest
-        self.servingRoleCurrentlyClear = servingRoleCurrentlyClear
-        self.hasVerifiedTorWrapper = hasVerifiedTorWrapper
-    }
+    public var currentWorkerIdentityDigest: String?
+    public var servingRoleCurrentlyClear: Bool = true
+    public var hasVerifiedTorWrapper: Bool = false
 }
 
 /// Durable serving yield lease coordinating pause, sleep/restart safety, TTL timeout,
@@ -277,22 +230,9 @@ public struct AntseedBatchItem: Codable, Equatable, Sendable, Identifiable {
     public let sourcePath: String
     public let promptDigest: String
     public let estimatedMaxMicroUSD: UInt64
-    public var status: Status
+    public var status: Status = .pending
     public var outputText: String?
     public var recipientUsed: AntseedRecipient?
-
-    public init(
-        index: Int, sourcePath: String, promptDigest: String, estimatedMaxMicroUSD: UInt64,
-        status: Status = .pending, outputText: String? = nil, recipientUsed: AntseedRecipient? = nil
-    ) {
-        self.index = index
-        self.sourcePath = sourcePath
-        self.promptDigest = promptDigest
-        self.estimatedMaxMicroUSD = estimatedMaxMicroUSD
-        self.status = status
-        self.outputText = outputText
-        self.recipientUsed = recipientUsed
-    }
 }
 
 /// Durable checkpoint for the Stage 5 flagship demo, using canonical `CloakControl.JobState`,
@@ -470,12 +410,22 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
         }
     }
 
-    public mutating func handleMacWillSleep() {
-        let openIndices = Set(costTracker.attempts.filter { $0.outcome == .reserved }.map(\.itemIndex))
-        costTracker.markAllOpenAmbiguous(reason: "Interrupted by macOS sleep; outcome unknown.")
-        for idx in items.indices where openIndices.contains(items[idx].index) && items[idx].status == .pending {
+    private mutating func markOpenItemsAmbiguous(reason: String, includeExistingAmbiguous: Bool = false) {
+        let openIndices: Set<Int>
+        if includeExistingAmbiguous {
+            costTracker.markAllOpenAmbiguous(reason: reason)
+            openIndices = Set(costTracker.attempts.filter { $0.outcome == .ambiguous }.map(\.itemIndex))
+        } else {
+            openIndices = Set(costTracker.attempts.filter { $0.outcome == .reserved }.map(\.itemIndex))
+            costTracker.markAllOpenAmbiguous(reason: reason)
+        }
+        for idx in items.indices where items[idx].status == .pending && openIndices.contains(items[idx].index) {
             items[idx].status = .ambiguous
         }
+    }
+
+    public mutating func handleMacWillSleep() {
+        markOpenItemsAmbiguous(reason: "Interrupted by macOS sleep; outcome unknown.")
         yieldLease?.recordMacWillSleep()
         if state == .running { state = .suspendedOnSleep }
     }
@@ -507,11 +457,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     }
 
     public mutating func handleGracefulQuit() {
-        let openIndices = Set(costTracker.attempts.filter { $0.outcome == .reserved }.map(\.itemIndex))
-        costTracker.markAllOpenAmbiguous(reason: "Interrupted by Cloak quit; outcome unknown.")
-        for idx in items.indices where openIndices.contains(items[idx].index) && items[idx].status == .pending {
-            items[idx].status = .ambiguous
-        }
+        markOpenItemsAmbiguous(reason: "Interrupted by Cloak quit; outcome unknown.")
         yieldLease?.recordGracefulQuit()
         if state == .running || state == .suspendedOnSleep {
             state = completedItemCount > 0 ? .partialCompleted : .stopped
@@ -519,11 +465,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     }
 
     public mutating func reconcileAfterAppRestart() {
-        costTracker.markAllOpenAmbiguous(reason: "Interrupted by unexpected Cloak restart; outcome unknown.")
-        let ambiguousIndices = Set(costTracker.attempts.filter { $0.outcome == .ambiguous }.map(\.itemIndex))
-        for idx in items.indices where items[idx].status == .pending && ambiguousIndices.contains(items[idx].index) {
-            items[idx].status = .ambiguous
-        }
+        markOpenItemsAmbiguous(reason: "Interrupted by unexpected Cloak restart; outcome unknown.", includeExistingAmbiguous: true)
         yieldLease?.reconcileAfterAppRestart()
         if [.running, .rehearsing, .suspendedOnSleep, .stopRequested].contains(state) {
             state = .reconciling

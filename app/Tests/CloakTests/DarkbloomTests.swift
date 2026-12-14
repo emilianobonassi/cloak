@@ -1,4 +1,4 @@
-import CloakDarkbloom
+@testable import CloakDarkbloom
 import Foundation
 import Testing
 @Suite

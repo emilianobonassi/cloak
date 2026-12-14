@@ -470,19 +470,15 @@ public enum PearlFormatting {
         return "\(Decimal(i).formatted(usdRateFormat)) in · \(Decimal(o).formatted(usdRateFormat)) out / 1M"
     }
 
-    public static func formatContextWindow(_ tokens: UInt64?) -> String? {
+    private static func formatTokenCount(_ tokens: UInt64?, suffix: String) -> String? {
         guard let tokens, tokens > 0 else { return nil }
-        if tokens >= 1_000_000 { return "\((Decimal(tokens) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M ctx" }
-        if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K ctx" }
-        return "\(tokens.formatted(.number)) ctx"
+        if tokens >= 1_000_000 { return "\((Decimal(tokens) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M \(suffix)" }
+        if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K \(suffix)" }
+        return "\(tokens.formatted(.number)) \(suffix)"
     }
 
-    public static func formatMaxOutputTokens(_ tokens: UInt64?) -> String? {
-        guard let tokens, tokens > 0 else { return nil }
-        if tokens >= 1_000_000 { return "\((Decimal(tokens) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M out" }
-        if tokens >= 1_000 { return "\((tokens / 1_000).formatted(.number))K out" }
-        return "\(tokens.formatted(.number)) out"
-    }
+    public static func formatContextWindow(_ tokens: UInt64?) -> String? { formatTokenCount(tokens, suffix: "ctx") }
+    public static func formatMaxOutputTokens(_ tokens: UInt64?) -> String? { formatTokenCount(tokens, suffix: "out") }
 
     public static func validateRequestCapabilities(
         model: PearlModelRecordDTO,

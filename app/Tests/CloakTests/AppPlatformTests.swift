@@ -1,5 +1,5 @@
-import CloakChat
-import CloakControl
+@testable import CloakChat
+@testable import CloakControl
 @testable import CloakDoor
 import CoreGraphics
 import Foundation

@@ -1,7 +1,7 @@
-import CloakChat
-import CloakControl
+@testable import CloakChat
+@testable import CloakControl
 import CloakFFI
-import CloakSupervisor
+@testable import CloakSupervisor
 import Darwin
 import Foundation
 import Testing

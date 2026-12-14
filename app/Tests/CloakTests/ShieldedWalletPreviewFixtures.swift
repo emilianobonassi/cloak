@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 
 /// Test-only preview data sources for Phase 2 & Phase 3 Shielded Wallet unit tests

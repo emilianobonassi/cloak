@@ -10,47 +10,27 @@ public enum InputModality: String, Codable, Equatable, Hashable, Sendable { case
 public enum RequirementMode: String, Codable, Equatable, Hashable, Sendable { case none, optional, required }
 
 public struct ExecutionRequirements: Codable, Equatable, Sendable {
-    public var operation: String
-    public var requiredInputModalities: [InputModality]
-    public var toolMode, structuredOutputMode: RequirementMode
+    public var operation: String = "/v1/chat/completions"
+    public var requiredInputModalities: [InputModality] = [.text]
+    public var toolMode: RequirementMode = .none
+    public var structuredOutputMode: RequirementMode = .none
     public var requestedContextBudget: UInt32?
     public var minimumEvidence: EvidenceSource?
-    public var strictCapabilityMatching: Bool
-    public init(
-        operation: String = "/v1/chat/completions", requiredInputModalities: [InputModality] = [.text],
-        toolMode: RequirementMode = .none, structuredOutputMode: RequirementMode = .none,
-        requestedContextBudget: UInt32? = nil, minimumEvidence: EvidenceSource? = nil, strictCapabilityMatching: Bool = true
-    ) {
-        self.operation = operation; self.requiredInputModalities = requiredInputModalities
-        self.toolMode = toolMode; self.structuredOutputMode = structuredOutputMode
-        self.requestedContextBudget = requestedContextBudget; self.minimumEvidence = minimumEvidence
-        self.strictCapabilityMatching = strictCapabilityMatching
-    }
+    public var strictCapabilityMatching: Bool = true
 }
 
 public struct TargetEvidence: Codable, Equatable, Hashable, Sendable {
     public let providerId, endpointId: String
-    public let runtimeInstanceId: String?
+    public var runtimeInstanceId: String?
     public let exactModelId: String
-    public let revisionOrArtifactId: String?
-    public let advertisedCapabilities, qualifiedCapabilities: [String]
-    public let servingContextLimit: UInt32?
-    public let observedAtUnix: UInt64
-    public let expiresAtUnix: UInt64?
+    public var revisionOrArtifactId: String?
+    public let advertisedCapabilities: [String]
+    public var qualifiedCapabilities: [String] = []
+    public var servingContextLimit: UInt32?
+    public var observedAtUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
+    public var expiresAtUnix: UInt64?
     public let source: EvidenceSource
-    public let explicitManualLegacy: Bool
-    public init(
-        providerId: String, endpointId: String, runtimeInstanceId: String? = nil, exactModelId: String,
-        revisionOrArtifactId: String? = nil, advertisedCapabilities: [String], qualifiedCapabilities: [String] = [],
-        servingContextLimit: UInt32? = nil, observedAtUnix: UInt64 = UInt64(Date().timeIntervalSince1970),
-        expiresAtUnix: UInt64? = nil, source: EvidenceSource, explicitManualLegacy: Bool = false
-    ) {
-        self.providerId = providerId; self.endpointId = endpointId; self.runtimeInstanceId = runtimeInstanceId
-        self.exactModelId = exactModelId; self.revisionOrArtifactId = revisionOrArtifactId
-        self.advertisedCapabilities = advertisedCapabilities; self.qualifiedCapabilities = qualifiedCapabilities
-        self.servingContextLimit = servingContextLimit; self.observedAtUnix = observedAtUnix
-        self.expiresAtUnix = expiresAtUnix; self.source = source; self.explicitManualLegacy = explicitManualLegacy
-    }
+    public var explicitManualLegacy: Bool = false
 }
 
 public struct TargetRejection: Codable, Equatable, Sendable { public let endpointId, exactModelId, reason: String }

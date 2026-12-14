@@ -30,17 +30,6 @@ public struct ReleaseVerification: Equatable, Sendable {
     public let binarySHA256: String?; public let cdHash: String?; public let teamID: String?
     public let signaturePosture: SignaturePosture; public let pqPublicKeyFingerprint: String?
 
-    public init(
-        releaseVersion: String, buildNumber: String, appPath: String, binaryPath: String,
-        hasEmbeddedCLI: Bool, binarySHA256: String?, cdHash: String?, teamID: String?,
-        signaturePosture: SignaturePosture, pqPublicKeyFingerprint: String?
-    ) {
-        self.releaseVersion = releaseVersion; self.buildNumber = buildNumber; self.appPath = appPath
-        self.binaryPath = binaryPath; self.hasEmbeddedCLI = hasEmbeddedCLI; self.binarySHA256 = binarySHA256
-        self.cdHash = cdHash; self.teamID = teamID; self.signaturePosture = signaturePosture
-        self.pqPublicKeyFingerprint = pqPublicKeyFingerprint
-    }
-
     public var releaseTag: String { "\(releaseVersion)-\(buildNumber)" }
     public var quotedAppPath: String { "\"\(appPath)\"" }
     public var quotedBinaryPath: String { "\"\(binaryPath)\"" }

@@ -22,24 +22,6 @@ public struct SwarmQuantOption: Identifiable, Equatable, Hashable, Sendable {
     public let expectedShardCount: Int
     public let isComplete: Bool
     public let includePatterns: [String]
-
-    public init(
-        id: String,
-        displayName: String,
-        totalBytes: UInt64,
-        shardCount: Int,
-        expectedShardCount: Int,
-        isComplete: Bool,
-        includePatterns: [String]
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.totalBytes = totalBytes
-        self.shardCount = shardCount
-        self.expectedShardCount = expectedShardCount
-        self.isComplete = isComplete
-        self.includePatterns = includePatterns
-    }
 }
 
 /// Parsed split GGUF shard identity (`<prefix>-NNNNN-of-MMMMM.gguf`).
@@ -48,13 +30,6 @@ public struct SwarmGGUFShardInfo: Equatable, Sendable {
     public let displayPrefix: String
     public let index: Int
     public let total: Int
-
-    public init(familyKey: String, displayPrefix: String, index: Int, total: Int) {
-        self.familyKey = familyKey
-        self.displayPrefix = displayPrefix
-        self.index = index
-        self.total = total
-    }
 }
 
 /// Complete filter/source tuple identifying a Swarm catalog browse query.

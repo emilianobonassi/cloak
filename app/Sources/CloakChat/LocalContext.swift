@@ -177,19 +177,10 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     public static let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aiff", "aif", "caf", "flac", "aac", "ogg", "opus"]
     public static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
 
-    public let id: UUID, name: String, kind: Kind, text: String, truncated: Bool
-    public let pageCount: Int?, tableCount: Int, durationSeconds: Double?
-    public let imageData: Data?, imageMIMEType: String?, imageDimensions: String?
-
-    public init(
-        id: UUID = UUID(), name: String, kind: Kind, text: String, truncated: Bool = false,
-        pageCount: Int? = nil, tableCount: Int = 0, durationSeconds: Double? = nil,
-        imageData: Data? = nil, imageMIMEType: String? = nil, imageDimensions: String? = nil
-    ) {
-        self.id = id; self.name = name; self.kind = kind; self.text = text; self.truncated = truncated
-        self.pageCount = pageCount; self.tableCount = tableCount; self.durationSeconds = durationSeconds
-        self.imageData = imageData; self.imageMIMEType = imageMIMEType; self.imageDimensions = imageDimensions
-    }
+    public var id: UUID = UUID()
+    public let name: String, kind: Kind, text: String
+    public var truncated: Bool = false, pageCount: Int? = nil, tableCount: Int = 0, durationSeconds: Double? = nil
+    public var imageData: Data? = nil, imageMIMEType: String? = nil, imageDimensions: String? = nil
 
     public var hasExtractedText: Bool { !text.trimmed.isEmpty }
     public var hasImagePayload: Bool { kind == .image && !(imageData?.isEmpty ?? true) }

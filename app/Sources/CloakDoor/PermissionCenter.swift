@@ -148,12 +148,8 @@ public struct PermissionAuditEvent: Identifiable, Codable, Equatable, Sendable {
         }
         public var isAllowed: Bool { self == .allowedByGrant || self == .allowedByPrompt }
     }
-    public let id: UUID; public let timestamp: Date; public let appID: UUID; public let appName, endpoint: String
+    public var id: UUID = UUID(); public var timestamp: Date = .now; public let appID: UUID; public let appName, endpoint: String
     public let scope: AgentPermissionScope; public let purpose: String?; public let verdict: Verdict; public let detail: String
-    public init(id: UUID = UUID(), timestamp: Date = .now, appID: UUID, appName: String, endpoint: String, scope: AgentPermissionScope, purpose: String?, verdict: Verdict, detail: String) {
-        self.id = id; self.timestamp = timestamp; self.appID = appID; self.appName = appName; self.endpoint = endpoint
-        self.scope = scope; self.purpose = purpose; self.verdict = verdict; self.detail = detail
-    }
 }
 
 public enum PermissionCheckResult: Equatable, Sendable { case allowed(PermissionGrant), denied(code: String, message: String) }

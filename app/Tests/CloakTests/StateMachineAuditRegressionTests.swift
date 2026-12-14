@@ -1,7 +1,7 @@
 @testable import CloakChat
-import CloakControl
-import CloakDarkbloom
-import CloakDoor
+@testable import CloakControl
+@testable import CloakDarkbloom
+@testable import CloakDoor
 @testable import CloakSupervisor
 import CryptoKit
 import Foundation

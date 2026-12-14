@@ -1,4 +1,4 @@
-import CloakControl
+@testable import CloakControl
 import Foundation
 import Testing
 

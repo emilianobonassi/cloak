@@ -210,16 +210,6 @@ public struct CloudCostEstimate: Codable, Sendable, Equatable {
     public let estimatedInputMicroUSD: UInt64?, estimatedReplyLowMicroUSD: UInt64?, estimatedReplyHighMicroUSD: UInt64?
     public let protocolMaxHoldMicroUSD: UInt64?, fundingKind: SpendFundingKind, availableCapacityNote: String?, isCapacityWarning: Bool
 
-    public init(
-        estimatedInputTokens: Int, inputPerMillionUSD: Decimal? = nil, outputPerMillionUSD: Decimal? = nil,
-        estimatedInputMicroUSD: UInt64? = nil, estimatedReplyLowMicroUSD: UInt64? = nil, estimatedReplyHighMicroUSD: UInt64? = nil,
-        protocolMaxHoldMicroUSD: UInt64? = nil, fundingKind: SpendFundingKind, availableCapacityNote: String? = nil, isCapacityWarning: Bool = false
-    ) {
-        self.estimatedInputTokens = estimatedInputTokens; self.inputPerMillionUSD = inputPerMillionUSD; self.outputPerMillionUSD = outputPerMillionUSD
-        self.estimatedInputMicroUSD = estimatedInputMicroUSD; self.estimatedReplyLowMicroUSD = estimatedReplyLowMicroUSD; self.estimatedReplyHighMicroUSD = estimatedReplyHighMicroUSD
-        self.protocolMaxHoldMicroUSD = protocolMaxHoldMicroUSD; self.fundingKind = fundingKind; self.availableCapacityNote = availableCapacityNote; self.isCapacityWarning = isCapacityWarning
-    }
-
     public static func approximateTokenCount(for wireMessages: [CloudWireMessage]) -> Int {
         wireMessages.isEmpty ? 0 : max(1, wireMessages.reduce(0) { $0 + ($1.content.isEmpty ? 0 : max(1, ($1.content.count + 3) / 4)) + 4 })
     }

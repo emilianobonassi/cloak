@@ -1,6 +1,6 @@
 import AppKit
-import CloakChat
-import CloakControl
+@testable import CloakChat
+@testable import CloakControl
 import Foundation
 import PDFKit
 import Testing

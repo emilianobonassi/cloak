@@ -7,10 +7,6 @@ public struct ExpiryReminder: Equatable, Sendable {
     public let fireAt: Date
     public let title: String
     public let body: String
-
-    public init(id: String, daysBefore: Int, fireAt: Date, title: String, body: String) {
-        self.id = id; self.daysBefore = daysBefore; self.fireAt = fireAt; self.title = title; self.body = body
-    }
 }
 
 @MainActor

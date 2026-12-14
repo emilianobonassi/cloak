@@ -94,12 +94,8 @@ public struct NearResponseSignature: Codable, Sendable, Equatable {
     public enum Status: String, Codable, Sendable, Equatable { case verified, unavailable }
     public enum Kind: String, Codable, Sendable, Equatable { case providerTee = "provider_tee", gateway = "gateway" }
 
-    public let status: Status, kind: Kind?, chatId: String?, signingAlgo: String?, signingAddress: String?, requestHash: String?, responseHash: String?, detail: String?
-
-    public init(status: Status, kind: Kind? = nil, chatId: String? = nil, signingAlgo: String? = nil, signingAddress: String? = nil, requestHash: String? = nil, responseHash: String? = nil, detail: String? = nil) {
-        self.status = status; self.kind = kind; self.chatId = chatId; self.signingAlgo = signingAlgo
-        self.signingAddress = signingAddress; self.requestHash = requestHash; self.responseHash = responseHash; self.detail = detail
-    }
+    public let status: Status
+    public var kind: Kind?, chatId, signingAlgo, signingAddress, requestHash, responseHash, detail: String?
 
     public var isVerified: Bool { status == .verified && kind != nil }
     public var badgeLabel: String { copy.0 }
@@ -115,9 +111,6 @@ public struct NearResponseSignature: Codable, Sendable, Equatable {
 
 public struct NearProof: Sendable, Equatable, Decodable {
     public let passedAt: Date, modelServers: Int, gpus: Int, tlsProtocol: String?, tlsCipherSuite: String?, tlsKeyExchange: String?
-    public init(passedAt: Date, modelServers: Int, gpus: Int, tlsProtocol: String? = nil, tlsCipherSuite: String? = nil, tlsKeyExchange: String? = nil) {
-        self.passedAt = passedAt; self.modelServers = modelServers; self.gpus = gpus; self.tlsProtocol = tlsProtocol; self.tlsCipherSuite = tlsCipherSuite; self.tlsKeyExchange = tlsKeyExchange
-    }
     public var isHybridPostQuantumTLS: Bool { tlsKeyExchange?.uppercased().contains("MLKEM") ?? false }
     public var tlsSummary: String? { switch (tlsProtocol, tlsKeyExchange) { case let (p?, k?): "\(p) · \(k)"; case let (nil, k?): k; case let (p?, nil): p; case (nil, nil): nil } }
 }

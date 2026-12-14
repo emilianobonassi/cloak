@@ -12,10 +12,9 @@ public struct UnifiedBalanceSummary: Sendable, Equatable {
     }
 
     public struct ChainRow: Identifiable, Sendable, Equatable {
-        public let id: ChainID, name: String, assetLabel: String, amountText: String, detailText: String?, hasBalance: Bool
-        public init(id: ChainID, name: String, assetLabel: String, amountText: String, detailText: String? = nil, hasBalance: Bool) {
-            self.id = id; self.name = name; self.assetLabel = assetLabel; self.amountText = amountText; self.detailText = detailText; self.hasBalance = hasBalance
-        }
+        public let id: ChainID, name: String, assetLabel: String, amountText: String
+        public var detailText: String? = nil
+        public let hasBalance: Bool
     }
 
     public enum ProviderID: String, CaseIterable, Identifiable, Sendable {
@@ -36,9 +35,6 @@ public struct UnifiedBalanceSummary: Sendable, Equatable {
 
     public struct ProviderRow: Identifiable, Sendable, Equatable {
         public let id: ProviderID, name: String, privacyTag: String, statusText: String, isReady: Bool
-        public init(id: ProviderID, name: String, privacyTag: String, statusText: String, isReady: Bool) {
-            self.id = id; self.name = name; self.privacyTag = privacyTag; self.statusText = statusText; self.isReady = isReady
-        }
     }
 
     public struct Inputs: Sendable, Equatable {

@@ -14,9 +14,6 @@ public final class NetworkTrafficMonitor {
     public struct ExternalSocket: Sendable, Equatable, Identifiable {
         public let pid: pid_t; public let processName, remoteAddress: String; public let remotePort: UInt16; public let isTor: Bool
         public var id: String { "\(pid):\(remoteAddress):\(remotePort)" }
-        public init(pid: pid_t, processName: String, remoteAddress: String, remotePort: UInt16, isTor: Bool) {
-            self.pid = pid; self.processName = processName; self.remoteAddress = remoteAddress; self.remotePort = remotePort; self.isTor = isTor
-        }
     }
     public struct ProcessSample: Sendable, Equatable, Identifiable {
         public let pid: pid_t; public let name: String; public let isTor: Bool
@@ -79,13 +76,6 @@ public final class NetworkTrafficMonitor {
         public let pid: pid_t
         public let bytesIn: UInt64
         public let bytesOut: UInt64
-
-        public init(name: String, pid: pid_t, bytesIn: UInt64, bytesOut: UInt64) {
-            self.name = name
-            self.pid = pid
-            self.bytesIn = bytesIn
-            self.bytesOut = bytesOut
-        }
     }
 
     public private(set) var snapshot: Snapshot = .idle

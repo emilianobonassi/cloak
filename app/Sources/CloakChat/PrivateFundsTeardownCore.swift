@@ -222,10 +222,7 @@ public final class PrivateFundsTeardownCoordinator {
             profileChanged: @escaping @MainActor (PrivateFundsTeardownReason) -> Void,
             stopForQuit: @escaping @MainActor () -> Void
         ) {
-            self.id = id
-            self.deactivate = deactivate
-            self.profileChanged = profileChanged
-            self.stopForQuit = stopForQuit
+            self.id = id; self.deactivate = deactivate; self.profileChanged = profileChanged; self.stopForQuit = stopForQuit
         }
     }
 

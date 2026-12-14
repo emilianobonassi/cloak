@@ -48,11 +48,6 @@ public struct NormalizedRoutingOutcome: Codable, Equatable, Sendable {
     public let cooldownSecs: UInt64
     public let modelScopedCooldown, allowsFallback, penalizesProviderHealth, requiresReconciliation: Bool
     public let vendorDetail: String?
-    public init(kind: NormalizedRoutingOutcomeKind, cooldownSecs: UInt64, modelScopedCooldown: Bool, allowsFallback: Bool, penalizesProviderHealth: Bool, requiresReconciliation: Bool, vendorDetail: String? = nil) {
-        self.kind = kind; self.cooldownSecs = cooldownSecs; self.modelScopedCooldown = modelScopedCooldown
-        self.allowsFallback = allowsFallback; self.penalizesProviderHealth = penalizesProviderHealth
-        self.requiresReconciliation = requiresReconciliation; self.vendorDetail = vendorDetail
-    }
     public var failureKind: SmartRouterFailureKind? {
         switch kind {
         case .temporarilyBusy: .rateLimited
@@ -122,19 +117,13 @@ public final class SmartRouterHealthTracker: @unchecked Sendable {
 
 public struct SmartPrivatePlan: Equatable, Sendable {
     public let preset: SmartPrivatePreset; public let profile: SecurityProfile
-    public let orderedRails: [PrivateCloudRail]; public let degradedReasons: [PrivateCloudRail: String]
+    public let orderedRails: [PrivateCloudRail]; public var degradedReasons: [PrivateCloudRail: String] = [:]
     public var primary: PrivateCloudRail? { orderedRails.first }
     public var fallbacks: [PrivateCloudRail] { Array(orderedRails.dropFirst()) }
-    public init(preset: SmartPrivatePreset, profile: SecurityProfile, orderedRails: [PrivateCloudRail], degradedReasons: [PrivateCloudRail: String] = [:]) {
-        self.preset = preset; self.profile = profile; self.orderedRails = orderedRails; self.degradedReasons = degradedReasons
-    }
 }
 
 public struct SmartPrivateDecision: Equatable, Sendable {
-    public let preset: SmartPrivatePreset; public let rail: PrivateCloudRail; public let ready: Bool; public let summary: String; public let fallbacks: [PrivateCloudRail]
-    public init(preset: SmartPrivatePreset, rail: PrivateCloudRail, ready: Bool, summary: String, fallbacks: [PrivateCloudRail] = []) {
-        self.preset = preset; self.rail = rail; self.ready = ready; self.summary = summary; self.fallbacks = fallbacks
-    }
+    public let preset: SmartPrivatePreset; public let rail: PrivateCloudRail; public let ready: Bool; public let summary: String; public var fallbacks: [PrivateCloudRail] = []
 }
 
 public struct SmartAutoRouteDecision: Codable, Equatable, Sendable {

@@ -26,13 +26,14 @@ public extension PolicySnapshot {
         securityProfile == "anonCloud" || dimensions.requireTorForWork
     }
 
+    private var antseedBasePostureBlock: AntseedPostureBlock? {
+        if offlineSessionEnforced { return .offlineSessionEnforced }
+        return (securityProfile == "anonCloud" || securityProfile == "privateCloud") ? nil : .localOnlyProfile
+    }
+
     /// Evaluates whether Cloak may perform an Antscan marketplace HTTPS lookup under live `PolicySnapshot`.
     func evaluateAntseedAntscanAccess(requireTorOverride: Bool = false) -> Result<AntseedTransportMode, AntseedPostureBlock> {
-        if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
-        if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
-        guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
-            return .failure(.localOnlyProfile)
-        }
+        if let block = antseedBasePostureBlock { return .failure(block) }
         if antseedRequiresTor || requireTorOverride {
             return torRunning ? .success(.torSocks5) : .failure(.torRequiredNotRunning)
         }
@@ -46,11 +47,7 @@ public extension PolicySnapshot {
         hasVerifiedTorWrapper: Bool = false,
         requireTorOverride: Bool = false
     ) -> Result<AntseedTransportMode, AntseedPostureBlock> {
-        if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
-        if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
-        guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
-            return .failure(.localOnlyProfile)
-        }
+        if let block = antseedBasePostureBlock { return .failure(block) }
         if antseedRequiresTor || requireTorOverride {
             guard hasVerifiedTorWrapper else { return .failure(.torUnsupportedForExternalAntseedCLI) }
             return torRunning ? .success(.verifiedTorWrappedSubprocess) : .failure(.torRequiredNotRunning)
@@ -214,20 +211,6 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
         }
     }
 
-    public static func fromOffering(_ offering: AntseedMarket.Offering) -> Self {
-        let trimmed = offering.sellerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shown = trimmed.isEmpty ? offering.sellerAddress : trimmed
-        return Self(
-            kind: .directPeer, service: offering.service, peerID: offering.peerId,
-            sellerAddress: offering.sellerAddress, displayName: shown, region: offering.region,
-            confidentiality: .plaintextWorker,
-            metadataObservers: [
-                "Serving worker (\(shown)) decrypts and reads plaintext prompt",
-                "Antseed P2P discovery & Base L2 settlement channel observers",
-            ]
-        )
-    }
-
     public static func fromColonyPool(poolURL: String, service: String, displayName: String) -> Self {
         let normalized = ColonyPlan.normalizedPoolURL(poolURL)
         return Self(
@@ -244,21 +227,9 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
 /// Human-approved recipient boundary. Failover is strictly restricted to `permittedFailover`.
 public struct PermittedRecipientSet: Codable, Equatable, Sendable {
     public let primary: [AntseedRecipient]
-    public let permittedFailover: [AntseedRecipient]
-    public let allowPoolWorkerRotation: Bool
-    public let requireNoWashFlag: Bool
-
-    public init(
-        primary: [AntseedRecipient],
-        permittedFailover: [AntseedRecipient] = [],
-        allowPoolWorkerRotation: Bool = false,
-        requireNoWashFlag: Bool = true
-    ) {
-        self.primary = primary
-        self.permittedFailover = permittedFailover
-        self.allowPoolWorkerRotation = allowPoolWorkerRotation
-        self.requireNoWashFlag = requireNoWashFlag
-    }
+    public var permittedFailover: [AntseedRecipient] = []
+    public var allowPoolWorkerRotation: Bool = false
+    public var requireNoWashFlag: Bool = true
 
     public var orderedCandidates: [AntseedRecipient] {
         var seen = Set<String>()

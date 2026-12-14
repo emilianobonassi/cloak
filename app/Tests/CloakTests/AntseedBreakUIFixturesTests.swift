@@ -1,4 +1,4 @@
-import CloakAntseed
+@testable import CloakAntseed
 import Foundation
 import Testing
 

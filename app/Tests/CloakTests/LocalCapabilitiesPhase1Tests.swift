@@ -1,5 +1,5 @@
 import AppKit
-import CloakChat
+@testable import CloakChat
 @testable import CloakSupervisor
 import CoreGraphics
 import Foundation

@@ -122,32 +122,6 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         public var gpuCount: Int?
         public var gpuModel: GPU?
 
-        public init(
-            id: Int,
-            reference: String = "",
-            total: Int? = nil,
-            detail: String = "",
-            expiryDate: Date? = nil,
-            reason: String? = nil,
-            rateCents: Int? = nil,
-            feeCents: Int? = nil,
-            termHours: Int? = nil,
-            gpuCount: Int? = nil,
-            gpuModel: GPU? = nil
-        ) {
-            self.id = id
-            self.reference = reference
-            self.total = total
-            self.detail = detail
-            self.expiryDate = expiryDate
-            self.reason = reason
-            self.rateCents = rateCents
-            self.feeCents = feeCents
-            self.termHours = termHours
-            self.gpuCount = gpuCount
-            self.gpuModel = gpuModel
-        }
-
         public var baseCents: Int? {
             guard let total, let feeCents else { return nil }
             return max(0, total - feeCents)

@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import CloakHost
 import Foundation
 import Testing

@@ -81,30 +81,6 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
             "Covers only interfaces and requests routed through Cloak; unconfined OS processes are outside observation scope."
         public static let defaultRetentionCaveat =
             "Client trace_capture=off settings and provider ZDR flags do not cryptographically prove upstream non-retention."
-
-        public init(
-            requestedModel: String,
-            providerReportedModel: String? = nil,
-            verifiedExecutionScope: String? = nil,
-            usageProvenance: UsageProvenance = .providerReported,
-            scrubbingDetectorVersion: String = "privacy-shield-v2",
-            scrubbingLimitationsNote: String = Self.defaultScrubbingLimitations,
-            observedInterfaces: [String] = ["cloak-chat"],
-            confinedExecution: Bool = false,
-            coverageCaveat: String = Self.defaultCoverageCaveat,
-            retentionCaveat: String = Self.defaultRetentionCaveat
-        ) {
-            self.requestedModel = requestedModel
-            self.providerReportedModel = providerReportedModel
-            self.verifiedExecutionScope = verifiedExecutionScope
-            self.usageProvenance = usageProvenance
-            self.scrubbingDetectorVersion = scrubbingDetectorVersion
-            self.scrubbingLimitationsNote = scrubbingLimitationsNote
-            self.observedInterfaces = observedInterfaces
-            self.confinedExecution = confinedExecution
-            self.coverageCaveat = coverageCaveat
-            self.retentionCaveat = retentionCaveat
-        }
     }
 
     public struct Entry: Codable, Equatable, Identifiable, Sendable {
@@ -146,7 +122,13 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
                 requestedModel: receipt.modelName,
                 providerReportedModel: nil,
                 verifiedExecutionScope: execScope,
-                usageProvenance: prov
+                usageProvenance: prov,
+                scrubbingDetectorVersion: "privacy-shield-v2",
+                scrubbingLimitationsNote: ObservationBounds.defaultScrubbingLimitations,
+                observedInterfaces: ["cloak-chat"],
+                confinedExecution: false,
+                coverageCaveat: ObservationBounds.defaultCoverageCaveat,
+                retentionCaveat: ObservationBounds.defaultRetentionCaveat
             )
         }
     }

@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 import Testing
 @Suite("Shielded Wallet Phase 2A — Pool Anonymity, Hints, Notes & Activity")

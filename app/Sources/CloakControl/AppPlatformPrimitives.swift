@@ -134,22 +134,6 @@ public struct PendingProposalsSnapshotDTO: Decodable, Equatable, Sendable {
     public let countsByDomain: [String: Int]
     public let items: [PendingProposalItemDTO]
 
-    public init(
-        policyEpoch: UInt64,
-        postureHash: String,
-        pendingCount: Int,
-        staleCount: Int,
-        countsByDomain: [String: Int],
-        items: [PendingProposalItemDTO]
-    ) {
-        self.policyEpoch = policyEpoch
-        self.postureHash = postureHash
-        self.pendingCount = pendingCount
-        self.staleCount = staleCount
-        self.countsByDomain = countsByDomain
-        self.items = items
-    }
-
     public static let empty = PendingProposalsSnapshotDTO(
         policyEpoch: 0, postureHash: "", pendingCount: 0, staleCount: 0, countsByDomain: [:], items: []
     )

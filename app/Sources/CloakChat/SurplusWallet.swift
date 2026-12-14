@@ -3,30 +3,16 @@ import Foundation
 
 public struct SurplusX402Terms: Sendable, Equatable {
     public let scheme, network, asset: String; public let amount: Amount; public let payTo: String; public let maxTimeoutSeconds: Int
-    public let tokenName, tokenVersion: String; public let facilitatorAddress: String?
-    let acceptedJSON: Data, resourceJSON: Data?; public var signedNonce: String?
-
-    public init(scheme: String, network: String, asset: String, amount: Amount, payTo: String, maxTimeoutSeconds: Int,
-                tokenName: String = "USD Coin", tokenVersion: String = "2", facilitatorAddress: String? = nil,
-                acceptedJSON: Data = Data(), resourceJSON: Data? = nil, signedNonce: String? = nil) {
-        self.scheme = scheme; self.network = network; self.asset = asset; self.amount = amount; self.payTo = payTo; self.maxTimeoutSeconds = maxTimeoutSeconds
-        self.tokenName = tokenName; self.tokenVersion = tokenVersion; self.facilitatorAddress = facilitatorAddress
-        self.acceptedJSON = acceptedJSON; self.resourceJSON = resourceJSON; self.signedNonce = signedNonce
-    }
+    public var tokenName: String = "USD Coin"; public var tokenVersion: String = "2"; public var facilitatorAddress: String?
+    var acceptedJSON: Data = Data(), resourceJSON: Data?; public var signedNonce: String?
 }
 
 public struct SurplusPaymentResponse: Codable, Sendable, Equatable {
     public let success: Bool; public let transaction, network, payer, amount: String?
-    public init(success: Bool, transaction: String?, network: String?, payer: String?, amount: String? = nil) {
-        self.success = success; self.transaction = transaction; self.network = network; self.payer = payer; self.amount = amount
-    }
 }
 
 public struct SurplusPermit2Status: Codable, Sendable, Equatable {
     public let usdcBalance, permit2Allowance: Amount; public let ethBalanceWei: String; public let hasMinimumGas: Bool
-    public init(usdcBalance: Amount, permit2Allowance: Amount, ethBalanceWei: String, hasMinimumGas: Bool) {
-        self.usdcBalance = usdcBalance; self.permit2Allowance = permit2Allowance; self.ethBalanceWei = ethBalanceWei; self.hasMinimumGas = hasMinimumGas
-    }
     private enum CodingKeys: String, CodingKey { case usdcBalance, permit2Allowance, ethBalanceWei, hasMinimumGas }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -41,16 +27,12 @@ public struct SurplusPermit2Status: Codable, Sendable, Equatable {
 
 public struct SurplusPermit2ApprovalResult: Codable, Sendable, Equatable {
     public let txHash: String; public let approvedAmount: Amount
-    public init(txHash: String, approvedAmount: Amount) { self.txHash = txHash; self.approvedAmount = approvedAmount }
 }
 
 public struct SurplusPermit2Transfer: Sendable, Equatable {
-    public let from, token: String; public let amount: Amount; public let spender, nonce: String; public let deadline: Int; public let to, facilitator: String; public let validAfter: Int
-    public init(from: String, token: String = SurplusWallet.usdcAsset, amount: Amount, spender: String = SurplusWallet.uptoPermit2Proxy,
-                nonce: String, deadline: Int, to: String, facilitator: String, validAfter: Int = 0) {
-        self.from = from; self.token = token; self.amount = amount; self.spender = spender; self.nonce = nonce
-        self.deadline = deadline; self.to = to; self.facilitator = facilitator; self.validAfter = validAfter
-    }
+    public let from: String; public var token: String = SurplusWallet.usdcAsset; public let amount: Amount
+    public var spender: String = SurplusWallet.uptoPermit2Proxy; public let nonce: String; public let deadline: Int
+    public let to, facilitator: String; public var validAfter: Int = 0
 }
 
 public struct SurplusPaymentGuard: Codable, Equatable, Sendable {

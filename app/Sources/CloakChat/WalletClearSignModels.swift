@@ -99,23 +99,7 @@ public struct ClearSignReviewBinding: ShieldedRPCModel, Equatable, Sendable {
     public let txFieldsDigestHex: String
     public let localClearSigningDigestHex: String
     public let humanIntent: ClearSignHumanIntent
-    public let requiresExplicitRiskAck: Bool?
-
-    public init(
-        chainId: UInt64,
-        txSigningHashHex: String,
-        txFieldsDigestHex: String,
-        localClearSigningDigestHex: String,
-        humanIntent: ClearSignHumanIntent,
-        requiresExplicitRiskAck: Bool? = nil
-    ) {
-        self.chainId = chainId
-        self.txSigningHashHex = txSigningHashHex
-        self.txFieldsDigestHex = txFieldsDigestHex
-        self.localClearSigningDigestHex = localClearSigningDigestHex
-        self.humanIntent = humanIntent
-        self.requiresExplicitRiskAck = requiresExplicitRiskAck
-    }
+    public var requiresExplicitRiskAck: Bool?
 }
 
 public struct ClearSignSimulationReport: ShieldedRPCModel, Equatable, Sendable {
@@ -131,21 +115,9 @@ public struct ClearSignSimulationReport: ShieldedRPCModel, Equatable, Sendable {
 
 public struct ClearSignPreviewRequest: ShieldedRPCModel, Equatable, Sendable {
     public let tx: ClearSignUnsignedTx
-    public let simulate: Bool
-    public let ownerBalanceRaw: String?
-    public let securityProfile: String?
-
-    public init(
-        tx: ClearSignUnsignedTx,
-        simulate: Bool = false,
-        ownerBalanceRaw: String? = nil,
-        securityProfile: String? = nil
-    ) {
-        self.tx = tx
-        self.simulate = simulate
-        self.ownerBalanceRaw = ownerBalanceRaw
-        self.securityProfile = securityProfile
-    }
+    public var simulate: Bool = false
+    public var ownerBalanceRaw: String?
+    public var securityProfile: String?
 }
 
 public struct ClearSignPreviewResponse: ShieldedRPCModel, Equatable, Sendable {
@@ -160,12 +132,6 @@ public struct WalletAllowanceTargetSpec: ShieldedRPCModel, Equatable, Sendable {
     public let token: String
     public let spender: String
     public let spenderLabel: String?
-
-    public init(token: String, spender: String, spenderLabel: String? = nil) {
-        self.token = token
-        self.spender = spender
-        self.spenderLabel = spenderLabel
-    }
 }
 
 public struct WalletAllowanceScanRequest: ShieldedRPCModel, Equatable, Sendable {
@@ -296,53 +262,20 @@ public struct SafeTxInputModel: ShieldedRPCModel, Equatable, Sendable {
     public let chainId: UInt64
     public let safeAddress: String
     public let to: String
-    public let valueWei: String
-    public let dataHex: String
-    public let operation: UInt8
-    public let safeTxGas: String
-    public let baseGas: String
-    public let gasPrice: String
-    public let gasToken: String
-    public let refundReceiver: String
-    public let nonce: UInt64
-
-    public init(
-        chainId: UInt64,
-        safeAddress: String,
-        to: String,
-        valueWei: String = "0",
-        dataHex: String = "0x",
-        operation: UInt8 = 0,
-        safeTxGas: String = "0",
-        baseGas: String = "0",
-        gasPrice: String = "0",
-        gasToken: String = "0x0000000000000000000000000000000000000000",
-        refundReceiver: String = "0x0000000000000000000000000000000000000000",
-        nonce: UInt64 = 0
-    ) {
-        self.chainId = chainId
-        self.safeAddress = safeAddress
-        self.to = to
-        self.valueWei = valueWei
-        self.dataHex = dataHex
-        self.operation = operation
-        self.safeTxGas = safeTxGas
-        self.baseGas = baseGas
-        self.gasPrice = gasPrice
-        self.gasToken = gasToken
-        self.refundReceiver = refundReceiver
-        self.nonce = nonce
-    }
+    public var valueWei: String = "0"
+    public var dataHex: String = "0x"
+    public var operation: UInt8 = 0
+    public var safeTxGas: String = "0"
+    public var baseGas: String = "0"
+    public var gasPrice: String = "0"
+    public var gasToken: String = "0x0000000000000000000000000000000000000000"
+    public var refundReceiver: String = "0x0000000000000000000000000000000000000000"
+    public var nonce: UInt64 = 0
 }
 
 public struct SafeAllowedTargetSelector: ShieldedRPCModel, Equatable, Sendable {
     public let target: String
     public let selectorHex: String
-
-    public init(target: String, selectorHex: String) {
-        self.target = target
-        self.selectorHex = selectorHex
-    }
 }
 
 public struct ZodiacDailyCapPolicyModel: ShieldedRPCModel, Equatable, Sendable {
@@ -352,34 +285,12 @@ public struct ZodiacDailyCapPolicyModel: ShieldedRPCModel, Equatable, Sendable {
     public let allowedTargets: [SafeAllowedTargetSelector]
     public let forbidDelegatecall: Bool
     public let forbidUnlimitedApproval: Bool
-
-    public init(
-        token: String,
-        dailyLimitRaw: String,
-        spentTodayRaw: String,
-        allowedTargets: [SafeAllowedTargetSelector] = [],
-        forbidDelegatecall: Bool = true,
-        forbidUnlimitedApproval: Bool = true
-    ) {
-        self.token = token
-        self.dailyLimitRaw = dailyLimitRaw
-        self.spentTodayRaw = spentTodayRaw
-        self.allowedTargets = allowedTargets
-        self.forbidDelegatecall = forbidDelegatecall
-        self.forbidUnlimitedApproval = forbidUnlimitedApproval
-    }
 }
 
 public struct SafeSocialRecoveryModel: ShieldedRPCModel, Equatable, Sendable {
     public let guardians: [String]
     public let threshold: UInt32
     public let delaySeconds: UInt64
-
-    public init(guardians: [String], threshold: UInt32, delaySeconds: UInt64) {
-        self.guardians = guardians
-        self.threshold = threshold
-        self.delaySeconds = delaySeconds
-    }
 }
 
 public struct SafePolicyDecisionModel: ShieldedRPCModel, Equatable, Sendable {
@@ -392,18 +303,8 @@ public struct SafePolicyDecisionModel: ShieldedRPCModel, Equatable, Sendable {
 
 public struct SafeTxPreviewRequest: ShieldedRPCModel, Equatable, Sendable {
     public let safeTx: SafeTxInputModel
-    public let policy: ZodiacDailyCapPolicyModel?
-    public let recovery: SafeSocialRecoveryModel?
-
-    public init(
-        safeTx: SafeTxInputModel,
-        policy: ZodiacDailyCapPolicyModel? = nil,
-        recovery: SafeSocialRecoveryModel? = nil
-    ) {
-        self.safeTx = safeTx
-        self.policy = policy
-        self.recovery = recovery
-    }
+    public var policy: ZodiacDailyCapPolicyModel?
+    public var recovery: SafeSocialRecoveryModel?
 }
 
 public struct SafeTxPreviewResponse: ShieldedRPCModel, Equatable, Sendable {
@@ -478,18 +379,6 @@ public struct SafeSignatureInputModel: ShieldedRPCModel, Equatable, Sendable {
 
     public static var localWallet: Self {
         Self(kind: "local_wallet", signer: nil, signatureHex: nil, signatureDataHex: nil)
-    }
-
-    public init(
-        kind: String,
-        signer: String? = nil,
-        signatureHex: String? = nil,
-        signatureDataHex: String? = nil
-    ) {
-        self.kind = kind
-        self.signer = signer
-        self.signatureHex = signatureHex
-        self.signatureDataHex = signatureDataHex
     }
 }
 
