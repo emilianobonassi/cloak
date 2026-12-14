@@ -35,19 +35,15 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Production-only ceiling for the Cycle 4 integration train (owner-authorized
-# 2026-12-14 after shipping all 17 Section 3 waves in 0.11.0-1188 + Human-First
-# Notebook UX `c335802c` at 298,306 prod LOC). Provides ~2.5% working headroom
-# (~7.7k LOC, still -5.6% / -18,016 LOC below the 324,016 baseline) for
-# Watchdog-audited Cycle 4 feature tracks (Track 1 dev-gated SEAL Private Rail
-# and Track 2 Native Desktop Wallet-Signer Upgrade: ERC-7730 Clear-Signing,
-# USB hardware tx signing, Safe/MultiSendCallOnly, Zodiac Roles, native
-# Allowance Revoker) formatted cleanly with `cargo fmt` and idiomatic multi-line
-# Swift — zero LOC gaming / line compression is enforced, and the ceiling will
-# be ratcheted back down after the next simplification wave. Tests, formal
-# specs, and Dev harnesses remain uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS
-# remain strict.
-MAX_PROD_LOC = 306_000
+# Production-only ceiling for the Stable 0.11.0 bug-fix release train
+# (owner-authorized 2026-12-14, aligned with Cycle 4B `beta` `8e2bf383`).
+# Covers Tier A/B production security & truthfulness fixes, Stable Audit Waves
+# #1-#9, Cloud Audit B1-B8 / M1-M8, and reconciled Cloud /break-ui fixes while
+# remaining -2.8% (-9,016 LOC) below the 324,016 baseline until the next
+# simplification wave ratchets the ceiling back down. Zero LOC gaming / line
+# compression is enforced; tests, formal specs, and Dev harnesses remain
+# uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict.
+MAX_PROD_LOC = 315_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
