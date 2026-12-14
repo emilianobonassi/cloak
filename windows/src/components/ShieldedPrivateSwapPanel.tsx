@@ -58,16 +58,17 @@ function useQuoteFlow<Q extends { expiresAtUnix: number }, R>(
 function QuoteResults<Q extends { expiresAtUnix: number }, R>({ flow, onlineAllowed, sidecarVerified, previewOnly = false, unavailableFallback, review, receipt }: {
   flow: ReturnType<typeof useQuoteFlow<Q, R>>; onlineAllowed: boolean; sidecarVerified: boolean; previewOnly?: boolean; unavailableFallback: string;
   review: (q: Q, v: NonNullable<QuoteEnv<Q>["verification"]>) => { ariaLabel: string; titles: { expired: string; approved: string; blocked: string }; approvedDetail: ReactNode; confirmLabel: ReactNode; busyLabel: string; actionLabel: string; body: ReactNode };
-  receipt: (r: R) => { title: string; detail: string };
+  receipt: (r: R) => { title: string; detail: string; status: string };
 }) {
   const rev = flow.quote && flow.verification ? review(flow.quote, flow.verification) : null, rec = flow.receipt ? receipt(flow.receipt) : null;
+  const recTone = rec ? (rec.status === "confirmed" ? "ok" : rec.status === "failed" ? "err" : "warn") : "warn";
   return <>
     <TechnicalErrorBanner error={flow.error} />
     {flow.quoteResp?.status === "unavailable" && <section role="status" className="cloak-card p-4 flex items-start gap-2.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><p>{flow.quoteResp.reason ?? unavailableFallback}</p></section>}
     {rev && flow.verification && (
       <ShieldedQuoteReviewCard ariaLabel={rev.ariaLabel} approved={flow.verification.approved} expired={flow.expired} secondsLeft={flow.secondsLeft} titles={rev.titles} approvedDetail={rev.approvedDetail} reasons={flow.verification.reasons} confirmLabel={rev.confirmLabel} confirmed={previewOnly ? false : flow.confirmed} onConfirmedChange={flow.setConfirmed} canCheck={!previewOnly && flow.canCheck} canConfirm={Boolean(!previewOnly && flow.canCheck && flow.confirmed && onlineAllowed && sidecarVerified && !flow.execAct.busy)} executing={flow.execAct.busy} busyLabel={rev.busyLabel} actionLabel={previewOnly ? "Preview Only (Mainnet Gated)" : rev.actionLabel} onExecute={() => { if (!previewOnly) void flow.execAct.run(); }}>{rev.body}</ShieldedQuoteReviewCard>
     )}
-    {rec && <AlertBanner tone="ok" role="status" title={rec.title}><p className="font-mono-cloak text-[11.5px] text-sec">{rec.detail}</p></AlertBanner>}
+    {rec && <AlertBanner tone={recTone} role="status" title={rec.title}><p className="font-mono-cloak text-[11.5px] text-sec">{rec.detail}</p></AlertBanner>}
   </>;
 }
 
@@ -124,7 +125,7 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
         </form>
       </SectionCard>
       <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="Private swap quoting is unavailable in this version of Cloak."
-        receipt={(r) => ({ title: `Private swap submitted (${r.status})`, detail: `Tx: ${shortShieldedAddress(r.txHash)}` })}
+        receipt={(r) => ({ title: `Private swap submitted (${r.status})`, detail: `Tx: ${shortShieldedAddress(r.txHash)}`, status: r.status })}
         review={(q, v) => ({
           ariaLabel: "Verified swap quote review", titles: { expired: "Quote expired — request a fresh quote", approved: "Independently verified on this PC", blocked: "Quote blocked by safety checks" },
           approvedDetail: v.oracleDeviationBps != null ? `Price spread ${formatBpsPercent(v.oracleDeviationBps)} · Verified locally` : "Verified locally on this PC",
@@ -179,7 +180,7 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
         </form>
       </SectionCard>
       <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="1-click Private AI funding is unavailable in this version of Cloak."
-        receipt={(r) => ({ title: `Private AI funding submitted (${r.status})`, detail: `One-time address: ${shortShieldedAddress(r.freshEphemeralAddress)} · Tx: ${shortShieldedAddress(r.txHash)}` })}
+        receipt={(r) => ({ title: `Private AI funding submitted (${r.status})`, detail: `One-time address: ${shortShieldedAddress(r.freshEphemeralAddress)} · Tx: ${shortShieldedAddress(r.txHash)}`, status: r.status })}
         review={(q) => ({
           ariaLabel: "1-click Private AI funding review", titles: { expired: "Funding quote expired — request a fresh quote", approved: "One-time address & quote verified on this PC", blocked: "Quote blocked by safety checks" },
           approvedDetail: transportMode === "tor" && q.isolatedTorCircuitId ? "Isolated Tor circuit · Verified locally" : "Tor off (not isolated)",

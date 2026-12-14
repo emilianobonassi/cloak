@@ -356,3 +356,61 @@ test("Tier A-6 & Tier B-1: PROD builds hide unsweepable ERC-5564 stealth URI and
   assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*case \.allowances:\n\s*WalletAllowanceView\(wallet: \.shared\)\n\s*#endif/);
   assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*let allowBtn = Button \{ activeSheet = \.allowances \}[\s\S]*?\n\s*#endif/);
 });
+
+test("Audit §3: post-auth policy re-checks, strict offline enforcement, and honest broadcast recovery", () => {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+
+  // 1. Windows/Linux strict offline & post-auth stability checks
+  const winShielded = readFileSync(resolve(repoRoot, "windows/src-tauri/src/shielded_wallet.rs"), "utf8");
+  assert.match(winShielded, /fn effective_wallet_profile\(cfg: &cloak_core::CloakConfig\)/);
+  assert.match(winShielded, /compute_transport_status[\s\S]*?effective_wallet_profile\(&cfg\)/);
+  assert.match(winShielded, /spawn_engine_for_network[\s\S]*?effective_wallet_profile\(&cfg\)/);
+  assert.match(winShielded, /"send"\s*=>\s*\{[\s\S]*?w\.require_owner_stable\(/);
+  assert.match(winShielded, /"revealPhrase"\s*=>\s*\{[\s\S]*?w\.require_owner_stable\(/);
+  assert.match(winShielded, /"exportViewingKey"\s*=>\s*\{[\s\S]*?w\.require_owner_stable\(/);
+
+  const winZcash = readFileSync(resolve(repoRoot, "windows/src-tauri/src/zcash_wallet.rs"), "utf8");
+  assert.match(winZcash, /effective_wallet_profile/);
+  assert.match(winZcash, /"authorizeAndSend"\s*=>\s*\{[\s\S]*?require_owner\([\s\S]*?require_terms\(\)\?/);
+
+  // 2. Windows/Linux UI: no misleading green tone on non-confirmed Phase 3 receipts + stale chain reset
+  const winSwapPanel = readFileSync(resolve(repoRoot, "windows/src/components/ShieldedPrivateSwapPanel.tsx"), "utf8");
+  assert.doesNotMatch(winSwapPanel, /AlertBanner tone="ok" role="status" title=\{rec\.title\}/);
+  assert.match(winSwapPanel, /rec\.status === "confirmed" \? "ok" : rec\.status === "failed" \? "err" : "warn"/);
+
+  const winSignerPanel = readFileSync(resolve(repoRoot, "windows/src/components/WalletSignerToolsPanel.tsx"), "utf8");
+  assert.match(winSignerPanel, /useEffect\(\(\)\s*=>\s*\{[\s\S]*?setReview\(null\);[\s\S]*?setOutcome\(null\);[\s\S]*?\}, \[activeChainId, publicAddress\]\)/);
+
+  // 3. macOS post-auth re-verification & recovery parity
+  const macBridge = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/CrossRailBridgeSheet.swift"), "utf8");
+  assert.match(macBridge, /\["submitting", "submitted_unconfirmed"/);
+  assert.match(macBridge, /authenticateForSigning[\s\S]*?validateExecutionPosture\(quote: quote, params: params\)/);
+  assert.match(macBridge, /saveRecordForPreBroadcast\(quote: quote, params: params, status: "submitting"\)/);
+  assert.match(macBridge, /successNoticeTone = isSettled \? \.ready : \.attention/);
+
+  const macShieldedModel = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWallet.swift"), "utf8");
+  assert.match(macShieldedModel, /authenticateOwner\(reason: reason\)[\s\S]*?guard online else \{ throw ShieldedWalletProblem\.offline \}/);
+  assert.match(macShieldedModel, /refreshedEip1559Request\(req\)/);
+
+  const macWallet = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/Wallet.swift"), "utf8");
+  assert.match(macWallet, /authenticateForSigning[\s\S]*?guard canConnect, mutation == nil, let liveDeposits = deposits else \{ return \}/);
+
+  const macSurplus = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/SurplusMode.swift"), "utf8");
+  assert.match(macSurplus, /authenticateForSigning\(reason: authReason\)[\s\S]*?guard running, !approvingPermit2, !paymentUncertain/);
+
+  const macArc = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ArcMode.swift"), "utf8");
+  assert.match(macArc, /authenticateForSigning\(reason: authReason\)[\s\S]*?checkSpendNetworks\(networks\)/);
+
+  const macVenice = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/VeniceMode.swift"), "utf8");
+  assert.match(macVenice, /authenticateForSigning[\s\S]*?let postPolicy = AppSettings\.spendPolicy/);
+
+  const macPhase3 = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWalletPhase3View.swift"), "utf8");
+  assert.doesNotMatch(macPhase3, /ShieldedWalletPill\(words: submitted\.status\.title, color: \.green\)/);
+  assert.doesNotMatch(macPhase3, /ShieldedWalletPill\(words: f\.status\.title, color: \.green\)/);
+
+  // 4. Shared wallet engine single-use clear-sign / Safe consumption & unknown-outcome recording
+  const engineSession = readFileSync(resolve(repoRoot, "wallet/engine/src/session.rs"), "utf8");
+  assert.match(engineSession, /reserve_clear_sign_binding\("eip1559"/);
+  assert.match(engineSession, /reserve_clear_sign_binding\("safe"/);
+  assert.match(engineSession, /clear_sign broadcast_outcome_unknown/);
+});

@@ -167,7 +167,7 @@ struct ShieldedPrivateSwapView: View {
             }
             if let submitted = submittedResponse {
                 Section("Submitted") {
-                    LabeledContent("Status") { ShieldedWalletPill(words: submitted.status.title, color: .green) }
+                    LabeledContent("Status") { ShieldedWalletPill(words: submitted.status.title, color: Self.pillColor(for: submitted.status)) }
                     LabeledContent("Transaction") { ShieldedWalletAddress(address: submitted.txHash) }
                 }
             }
@@ -207,6 +207,14 @@ struct ShieldedPrivateSwapView: View {
                 canRefresh: !isLoadingQuote && securityProfile.allowsAnyCloud,
                 onRefresh: fetchQuote
             ) { confirmSwap(quote: quote, request: request) }
+        }
+    }
+
+    private static func pillColor(for status: ShieldedActivityStatus) -> Color {
+        switch status {
+        case .confirmed: .green
+        case .failed: .red
+        case .pending, .poiStandby: .orange
         }
     }
 
@@ -355,7 +363,7 @@ struct ShieldedFundPrivateAIView: View {
                 Section("Funding submitted") {
                     LabeledContent("Status") {
                         HStack(spacing: 6) {
-                            ShieldedWalletPill(words: f.status.title, color: .green)
+                            ShieldedWalletPill(words: f.status.title, color: Self.pillColor(for: f.status))
                             ShieldedWalletPill(words: f.isActivated ? "2-Hop Activated" : "Funded (Ephemeral)", color: f.isActivated ? .green : .blue)
                         }
                     }
@@ -424,6 +432,14 @@ struct ShieldedFundPrivateAIView: View {
                 }
             }
         }.padding(.vertical, 2)
+    }
+
+    private static func pillColor(for status: ShieldedActivityStatus) -> Color {
+        switch status {
+        case .confirmed: .green
+        case .failed: .red
+        case .pending, .poiStandby: .orange
+        }
     }
 
     private func invalidateQuote() { quoteSeq += 1; activeQuote = nil; activeRequest = nil; errorMessage = nil }

@@ -90,23 +90,27 @@ final class Wallet: EVMWalletMode {
     }
 
     func close() async {
-        guard mutation == nil, let deposits else { return }
+        guard canConnect, mutation == nil, deposits != nil else { return }
         do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to close your Boundless Tempo deposit channel.") }
         catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
+        guard canConnect, mutation == nil, let liveDeposits = deposits else { return }
         mutation = .closing; defer { mutation = nil }; stop = nil
-        stop = await run { [exchange, model] () async throws(RemoteStop) in
-            try await Remote.close(model: model, key: { try WalletKeychain.key() }, deposits: deposits, exchange: exchange)
+        let liveExchange = exchange
+        stop = await run { [liveExchange, model] () async throws(RemoteStop) in
+            try await Remote.close(model: model, key: { try WalletKeychain.key() }, deposits: liveDeposits, exchange: liveExchange)
         }
         await refresh()
     }
 
     func withdraw() async {
-        guard mutation == nil, let deposits else { return }
+        guard canConnect, mutation == nil, deposits != nil else { return }
         do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to withdraw your Boundless Tempo deposit.") }
         catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
+        guard canConnect, mutation == nil, let liveDeposits = deposits else { return }
         mutation = .withdrawing; defer { mutation = nil }; stop = nil
-        let failed = await run { [exchange] () async throws(RemoteStop) in
-            try await Remote.withdraw(key: { try WalletKeychain.key() }, deposits: deposits, exchange: exchange)
+        let liveExchange = exchange
+        let failed = await run { [liveExchange] () async throws(RemoteStop) in
+            try await Remote.withdraw(key: { try WalletKeychain.key() }, deposits: liveDeposits, exchange: liveExchange)
         }
         stop = failed
         await refresh()

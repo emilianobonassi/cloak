@@ -508,10 +508,22 @@ final class ShieldedWallet {
     }
 
     private func runAuthorizedOnlineAction<T>(reason: String, _ work: (Int) async throws -> T) async throws -> T {
+        guard Places.isWalletPreview || AppSettings.standard.anonFundsTermsAccepted else {
+            throw ShieldedWalletProblem(message: "Review and sign Cloak Private Funds Beta Terms locally first.")
+        }
         guard online else { throw ShieldedWalletProblem.offline }
         let gen = sessionGeneration
+        let preNetwork = network
+        let preProfile = securityProfile
+        let preTransport = transportDecision
         try await authenticateOwner(reason: reason)
-        guard showing, sessionGeneration == gen else { throw CancellationError() }
+        guard Places.isWalletPreview || AppSettings.standard.anonFundsTermsAccepted else {
+            throw ShieldedWalletProblem(message: "Cloak Private Funds terms are no longer accepted. Review terms and retry.")
+        }
+        guard online else { throw ShieldedWalletProblem.offline }
+        guard showing, sessionGeneration == gen, network == preNetwork,
+              securityProfile == preProfile, transportDecision == preTransport
+        else { throw CancellationError() }
         return try await work(gen)
     }
 
@@ -745,13 +757,26 @@ final class ShieldedWallet {
         return try await runStateless { try await $0.allowanceRevokeBuild(req) }
     }
 
+    private func refreshedEip1559Request(_ req: Eip1559SignAndBroadcastRequest) -> Eip1559SignAndBroadcastRequest {
+        Eip1559SignAndBroadcastRequest(
+            tx: req.tx,
+            binding: req.binding,
+            allowMainnet: req.allowMainnet,
+            riskAcknowledged: req.riskAcknowledged,
+            hardwareSignatureHex: req.hardwareSignatureHex,
+            hardwareSignerAddress: req.hardwareSignerAddress,
+            securityProfile: securityProfile.rawValue
+        )
+    }
+
     func broadcastAllowanceRevoke(
         _ req: Eip1559SignAndBroadcastRequest
     ) async throws -> Eip1559SignAndBroadcastResponse {
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
         return try await runAuthorizedOnlineAction(reason: "sign and broadcast token allowance revoke") { _ in
             guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-            return try await engine().allowanceRevokeBroadcast(req)
+            guard req.tx.chainId == network.chainId else { throw CancellationError() }
+            return try await engine().allowanceRevokeBroadcast(refreshedEip1559Request(req))
         }
     }
 
@@ -761,7 +786,8 @@ final class ShieldedWallet {
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
         return try await runAuthorizedOnlineAction(reason: "sign and broadcast clear-signed transaction") { _ in
             guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-            return try await engine().eip1559SignAndBroadcast(req)
+            guard req.tx.chainId == network.chainId else { throw CancellationError() }
+            return try await engine().eip1559SignAndBroadcast(refreshedEip1559Request(req))
         }
     }
 
@@ -781,7 +807,17 @@ final class ShieldedWallet {
         guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
         return try await runAuthorizedOnlineAction(reason: "sign and execute Gnosis Safe transaction") { _ in
             guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
-            return try await engine().safeTxExecute(req)
+            guard req.safeTx.chainId == network.chainId else { throw CancellationError() }
+            let refreshed = SafeTxExecuteRequest(
+                safeTx: req.safeTx,
+                binding: req.binding,
+                signatures: req.signatures,
+                policy: req.policy,
+                allowMainnet: req.allowMainnet,
+                riskAcknowledged: req.riskAcknowledged,
+                securityProfile: securityProfile.rawValue
+            )
+            return try await engine().safeTxExecute(refreshed)
         }
     }
 
@@ -826,8 +862,12 @@ final class ShieldedWallet {
 
     private func readSecretAfterAuth(reason: String, load: () async throws -> String) async -> String? {
         problem = nil
+        let gen = sessionGeneration
+        let preProfile = securityProfile
         do {
             try await authenticateOwner(reason: reason)
+            if case .locked = phase { return nil }
+            guard showing, sessionGeneration == gen, securityProfile == preProfile else { return nil }
             return try await load()
         } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
             return nil

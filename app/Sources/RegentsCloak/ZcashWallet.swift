@@ -294,9 +294,12 @@ final class ZcashWallet {
         pendingReview = p; reviewSessionGen = sessionGen; reviewRouteEpoch = routeEpoch; return p
     }
     func authorizeAndSend(reviewId: String) async throws -> ZcashBroadcastResult {
+        guard Places.isWalletPreview || AppSettings.standard.anonFundsTermsAccepted else { pendingReview = nil; throw ZcashWalletError.staleReview }
         guard online else { throw ZcashWalletError.offline }
         guard let r = pendingReview, r.reviewId == reviewId, reviewSessionGen == sessionGen, reviewRouteEpoch == routeEpoch else { pendingReview = nil; throw ZcashWalletError.staleReview }
         try await authenticateOwner(reason: "authorize Zcash shielded send of \(ZcashZatoshis.format(r.amountZatoshis)) (fee \(ZcashZatoshis.format(r.feeZatoshis)))")
+        guard Places.isWalletPreview || AppSettings.standard.anonFundsTermsAccepted else { pendingReview = nil; throw ZcashWalletError.staleReview }
+        guard online else { pendingReview = nil; throw ZcashWalletError.offline }
         guard pendingReview?.reviewId == reviewId, reviewSessionGen == sessionGen, reviewRouteEpoch == routeEpoch else { throw ZcashWalletError.staleReview }
         let eng = try await startEngine(online: true)
         let gen = sessionGen

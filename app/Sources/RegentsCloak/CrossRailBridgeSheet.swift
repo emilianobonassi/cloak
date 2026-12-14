@@ -15,7 +15,7 @@ struct CrossRailBridgeSheet: View {
     @State private var quoteExpiresAtUnix: Int64?
     @State private var quoteTask: Task<Void, Never>?
     @State private var checkingIDs: Set<String> = []; @State private var pollTasks: [String: Task<Void, Never>] = [:]
-    @State private var errorMessage: String?; @State private var successNotice: String?
+    @State private var errorMessage: String?; @State private var successNotice: String?; @State private var successNoticeTone: Tone = .attention
     @State private var records: [CrossRailBridgeJournal.Record] = []; @State private var journalCorruption: CorruptLedgerState?
     @State private var transfersLimit = 6
 
@@ -92,7 +92,7 @@ struct CrossRailBridgeSheet: View {
                     routeSection
                     if let active = quoteState.activeQuote { quoteReviewSection(active.quote, boundParams: active.params) }
                     if let errorMessage { Section { InlineNoticeBanner(errorMessage, tone: .attention, onDismiss: { self.errorMessage = nil }) } }
-                    if let successNotice { Section { InlineNoticeBanner(successNotice, tone: .ready) } }
+                    if let successNotice { Section { InlineNoticeBanner(successNotice, tone: successNoticeTone) } }
                     if !records.isEmpty { recentTransfersSection }
                 }.formStyle(.grouped).scrollContentBackground(.hidden)
             }
@@ -287,7 +287,7 @@ struct CrossRailBridgeSheet: View {
         case "failure", "failed": return StatusPill("Failed", .blocked)
         case "refund", "refunded": return StatusPill("Refunded", .attention)
         case "awaiting_eth_confirm": return StatusPill("To confirm", .attention)
-        case "submitted_unconfirmed": return StatusPill("Unconfirmed", .attention)
+        case "submitting", "submitted_unconfirmed": return StatusPill("Unconfirmed", .attention)
         default: return StatusPill(cleaned.replacingOccurrences(of: "_", with: " ").capitalized, .working)
         }
     }
@@ -314,7 +314,7 @@ struct CrossRailBridgeSheet: View {
     private func resumePollingForPendingRecords() {
         for r in records.prefix(6) {
             let st = r.status.lowercased()
-            if ["submitted_unconfirmed", "awaiting_eth_confirm", "submitted", "pending", "waiting"].contains(st) {
+            if ["submitting", "submitted_unconfirmed", "awaiting_eth_confirm", "submitted", "pending", "waiting"].contains(st) {
                 if (r.origin == .ethereumETH || r.destination == .ethereumETH) && (!settings.tokenTor || supervisor.phase != .running) { continue }
                 scheduleBoundedStatusPolling(for: r.requestId)
             }
@@ -349,12 +349,31 @@ struct CrossRailBridgeSheet: View {
         }
     }
 
-    private func validateBridgeSubmission(params: CrossRailQuoteParams, quote: RelayBridgeQuote) -> String? {
+    private func validateExecutionPosture(quote: RelayBridgeQuote, params: CrossRailQuoteParams) -> String? {
+        guard journalCorruption == nil else {
+            return "Bridge history is quarantined. Reset the corrupt journal before starting a new bridge."
+        }
+        guard settings.walletTermsAccepted else {
+            return "Accept wallet terms before submitting a bridge transfer."
+        }
         let needsZkTor = involvesZkAPI(origin: params.origin, destination: params.destination)
-        if needsZkTor && !settings.tokenTor { return "Bridging to or from Anon Inference (zkAPI ETH) requires Tor to stay enabled." }
-        if (settings.tokenTor || needsZkTor) && supervisor.phase != .running { return "Start Cloak (Tor) before submitting this bridge." }
-        if case .failure(let v) = CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.effectiveSecurityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
+        if needsZkTor && !settings.tokenTor {
+            return "Bridging to or from Anon Inference (zkAPI ETH) requires Tor to stay enabled."
+        }
+        if (settings.tokenTor || needsZkTor) && supervisor.phase != .running {
+            return "Start Cloak (Tor) before submitting this bridge."
+        }
+        if case .failure(let v) = CrossRailBridgePolicy.validate(
+            quote: quote,
+            origin: params.origin,
+            destination: params.destination,
+            profile: settings.effectiveSecurityProfile,
+            spendPolicy: AppSettings.spendPolicy(in: .standard)
+        ) {
             return v.message
+        }
+        guard address(for: params.origin) != nil else {
+            return "Create your \(params.origin.shortLabel) wallet first."
         }
         return nil
     }
@@ -367,7 +386,14 @@ struct CrossRailBridgeSheet: View {
         case .failure(let reason): errorMessage = reason.message; return
         }
         let params = bound.params, quote = bound.quote
-        if let err = validateBridgeSubmission(params: params, quote: quote) { quoteState = .idle; errorMessage = err; return }
+        if records.contains(where: { $0.requestId == quote.requestId && !["failed", "failure"].contains($0.status.lowercased()) }) {
+            quoteState = .idle
+            errorMessage = "This bridge request (\(quote.requestId)) was already submitted. Check status below before requesting a new quote."
+            return
+        }
+        if let blocked = validateExecutionPosture(quote: quote, params: params) {
+            quoteState = .idle; errorMessage = blocked; return
+        }
         do {
             try await OwnerAuth.authenticateForSigning(reason: "Authenticate to sign and submit your \(params.origin.shortLabel) → \(params.destination.shortLabel) bridge transfer.")
         } catch {
@@ -375,8 +401,12 @@ struct CrossRailBridgeSheet: View {
             if error != .cancelled { errorMessage = error.localizedDescription }
             return
         }
-        guard currentParams == params else { quoteState = .idle; errorMessage = CrossRailQuoteState.ExecutionRejection.inputsChanged.message; return }
-        if let err = validateBridgeSubmission(params: params, quote: quote) { quoteState = .idle; errorMessage = err; return }
+        guard currentParams == params else {
+            quoteState = .idle; errorMessage = CrossRailQuoteState.ExecutionRejection.inputsChanged.message; return
+        }
+        if let blocked = validateExecutionPosture(quote: quote, params: params) {
+            quoteState = .idle; errorMessage = blocked; return
+        }
         if let exp = quoteExpiresAtUnix, Int64(Date().timeIntervalSince1970) >= exp {
             quoteState = .idle; quoteExpiresAtUnix = nil; errorMessage = CrossRailQuoteState.ExecutionRejection.expired.message; return
         }
@@ -394,7 +424,8 @@ struct CrossRailBridgeSheet: View {
                 guard let dep = quote.depositAddress, let micros = params.origin.parseStablecoinMicros(params.amountText) else {
                     errorMessage = params.origin == .arcUSDC ? "Missing Arc deposit target or invalid USDC amount." : "Missing Tempo deposit target or invalid USDC.e amount."; return
                 }
-                saveRecord(quote: quote, params: params, status: "submitting", originTxHash: nil); journaled = true
+                guard saveRecordForPreBroadcast(quote: quote, params: params, status: "submitting") else { return }
+                journaled = true
                 if params.origin == .arcUSDC {
                     originTxHash = try await CrossRailBridgeClient.executeArcDeposit(to: dep, amountMicros: micros, key: { try ArcWalletKeychain.key() }, exchange: ex).txHash
                     await arcMode.refresh()
@@ -404,7 +435,8 @@ struct CrossRailBridgeSheet: View {
                 }
             case .baseUSDC:
                 guard let permit = quote.basePermit, let micros = params.origin.parseStablecoinMicros(params.amountText) else { errorMessage = "Missing Base EIP-3009 permit payload or invalid USDC amount."; return }
-                saveRecord(quote: quote, params: params, status: "submitting", originTxHash: nil); journaled = true
+                guard saveRecordForPreBroadcast(quote: quote, params: params, status: "submitting") else { return }
+                journaled = true
                 initialStatus = try await CrossRailBridgeClient.executeBasePermit(requestId: quote.requestId, permit: permit, amountMicros: micros, key: { try VeniceWalletKeychain.key() }, exchange: ex).status
                 await veniceMode.refresh()
             case .ethereumETH:
@@ -415,6 +447,7 @@ struct CrossRailBridgeSheet: View {
                     errorMessage = msg ?? payer.transferBlock?.words ?? "Could not prepare an Anon Inference ETH transfer quote over Tor."; return
                 }
                 saveRecord(quote: quote, params: params, status: "awaiting_eth_confirm", originTxHash: nil)
+                successNoticeTone = .attention
                 successNotice = "Prepared an Anon Inference ETH transfer over Tor to Relay deposit \(dep.prefix(10))…. Confirm the quote in Funds → Anon Inference to complete; Cloak will poll Relay status automatically."
                 quoteState = .idle
                 scheduleBoundedStatusPolling(for: quote.requestId)
@@ -422,7 +455,11 @@ struct CrossRailBridgeSheet: View {
             }
             saveRecord(quote: quote, params: params, status: initialStatus, originTxHash: originTxHash)
             quoteState = .idle
-            successNotice = "Bridge submitted (\(quote.amountInFormatted) \(quote.amountInSymbol) → ~\(quote.amountOutFormatted) \(quote.amountOutSymbol), \(quote.formattedETA)). Check status below or refresh balances shortly."
+            let isSettled = initialStatus.lowercased() == "success"
+            successNoticeTone = isSettled ? .ready : .attention
+            successNotice = isSettled
+                ? "Bridge settled (\(quote.amountInFormatted) \(quote.amountInSymbol) → \(quote.amountOutFormatted) \(quote.amountOutSymbol))."
+                : "Bridge submitted — awaiting settlement (\(quote.amountInFormatted) \(quote.amountInSymbol) → ~\(quote.amountOutFormatted) \(quote.amountOutSymbol), \(quote.formattedETA)). Check status below before retrying."
             scheduleBoundedStatusPolling(for: quote.requestId)
         } catch {
             if journaled {
@@ -453,6 +490,24 @@ struct CrossRailBridgeSheet: View {
         guard journalCorruption == nil else { return }
         do { try journal.saveChecked(records) }
         catch { errorMessage = "Couldn't save bridge history on disk: \(error.localizedDescription)" }
+    }
+
+    private func saveRecordForPreBroadcast(quote: RelayBridgeQuote, params: CrossRailQuoteParams, status: String) -> Bool {
+        guard journalCorruption == nil else { return false }
+        let r = CrossRailBridgeJournal.Record(
+            requestId: quote.requestId, origin: params.origin, destination: params.destination, recipient: params.recipient,
+            amountInDisplay: "\(quote.amountInFormatted) \(quote.amountInSymbol)", amountOutDisplay: "\(quote.amountOutFormatted) \(quote.amountOutSymbol)",
+            feeUSD: quote.formattedTotalFeeUSD, status: status, originTxHash: nil)
+        let previous = records
+        records.removeAll { $0.requestId == r.requestId }; records.insert(r, at: 0)
+        do {
+            try journal.saveChecked(records)
+            return true
+        } catch {
+            records = previous
+            errorMessage = "Couldn't save pre-broadcast bridge recovery record on disk, so nothing was sent: \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func saveRecord(quote: RelayBridgeQuote, params: CrossRailQuoteParams, status: String, originTxHash: String?) {
