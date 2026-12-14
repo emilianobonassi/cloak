@@ -137,6 +137,11 @@ ManualResolve ==
   /\ phase' \in {"checking", "cancelled"}
   /\ UNCHANGED <<liveHash, approvedHash, liveEpoch, approvedEpoch, posture, traceOff, dispatchCount, dispatchedTampered, dispatchedUnsafePosture>>
 
+PromoteAccepted ==
+  /\ phase = "accepted"
+  /\ phase' = "promoted"
+  /\ UNCHANGED <<liveHash, approvedHash, liveEpoch, approvedEpoch, posture, traceOff, dispatchCount, dispatchedTampered, dispatchedUnsafePosture>>
+
 Withdraw ==
   /\ phase \in {"staged", "pendingReview", "approved"}
   /\ dispatchCount = 0
@@ -160,6 +165,7 @@ Next ==
   \/ ReconcileFound
   \/ ReconcileAmbiguous
   \/ ManualResolve
+  \/ PromoteAccepted
   \/ Withdraw
   \/ Done
 

@@ -188,6 +188,9 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(((try JSONSerialization.jsonObject(with: yukonProposeDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let yukonLedgerWriteDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": ["name": "cloak_yukon_ledger", "arguments": ["action": "add_hypothesis", "trackId": UUID().uuidString, "hypothesis": "Test"]]]))
         #expect(((try JSONSerialization.jsonObject(with: yukonLedgerWriteDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
+        // cloak_yukon_stage_candidate requires BOTH .readLibraryFiles AND .writeDrafts (must deny when .writeDrafts is absent).
+        let yukonStageDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": ["name": "cloak_yukon_stage_candidate", "arguments": ["rootDir": "/tmp", "trackId": UUID().uuidString, "trackName": "bench"]]]))
+        #expect(((try JSONSerialization.jsonObject(with: yukonStageDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))

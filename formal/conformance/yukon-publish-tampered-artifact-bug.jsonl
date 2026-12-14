@@ -1,0 +1,5 @@
+{"state":{"phase":"staged","liveHash":1,"approvedHash":0,"liveEpoch":1,"approvedEpoch":0,"posture":"privateCloud","traceOff":true,"dispatchCount":0,"dispatchedTampered":false,"dispatchedUnsafePosture":false}}
+{"action":"Propose","state":{"phase":"pendingReview"}}
+{"action":"Approve","state":{"phase":"approved","approvedHash":1,"approvedEpoch":1}}
+{"action":"EditCandidate","state":{"liveHash":2}}
+{"action":"Dispatch","state":{"phase":"dispatched","dispatchCount":1,"dispatchedTampered":true}}

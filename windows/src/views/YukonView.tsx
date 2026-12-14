@@ -103,7 +103,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const [draft, setDraft] = useState({ hyp: "", target: "", base: "" }), [trialDrafts, setTrialDrafts] = useState<Record<string, string>>({});
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({});
   const [activity, setActivity] = useState<ActivityEntryDto[]>([]), [stagedOps, setStagedOps] = useState<YukonSubmissionOp[]>([]);
-  const [opDrafts, setOpDrafts] = useState<Record<string, { model: string; harness: string; note: string }>>({});
+  const [opDrafts, setOpDrafts] = useState<Record<string, { model: string; harness: string; note: string; remoteId: string; resolutionNote: string }>>({});
   const activeReqId = useRef<string | null>(null), opToken = useRef(0);
   const { copy } = useCopyText(onAnnounce);
 
@@ -436,11 +436,12 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                 <div className="space-y-2">
                   <h3 className="text-[12.5px] font-semibold">Staged candidates & frozen review</h3>
                   {stagedOps.filter((o) => o.phase !== "withdrawn").slice(0, 10).map((op) => {
-                    const draft = opDrafts[op.opId] ?? { model: "", harness: "", note: "" };
-                    const setDraft = (field: "model" | "harness" | "note", value: string) =>
+                    const emptyDraft = { model: "", harness: "", note: "", remoteId: "", resolutionNote: "" };
+                    const draft = opDrafts[op.opId] ?? emptyDraft;
+                    const setDraft = (field: keyof typeof emptyDraft, value: string) =>
                       setOpDrafts((prev) => ({
                         ...prev,
-                        [op.opId]: { ...(prev[op.opId] ?? { model: "", harness: "", note: "" }), [field]: value },
+                        [op.opId]: { ...(prev[op.opId] ?? emptyDraft), [field]: value },
                       }));
                     const clearDraft = () =>
                       setOpDrafts((prev) => {
@@ -448,6 +449,8 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                         delete next[op.opId];
                         return next;
                       });
+                    const trimmedRemoteId = draft.remoteId.trim();
+                    const validRemoteUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedRemoteId);
                     return (
                     <SubtlePanel key={op.opId} className="space-y-2 text-[12px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -482,7 +485,18 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                           <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
                         </div>
                       )}
-                      {(op.phase === "dispatched" || op.phase === "checkingSubmission" || op.phase === "needsAttention") && (
+                      {op.phase === "needsAttention" && (
+                        <div className="space-y-1.5">
+                          <input value={draft.remoteId} onChange={(e) => setDraft("remoteId", e.target.value.slice(0, 64))} placeholder="Remote submission UUID (if found on Yukon)" aria-label="Remote submission UUID" className="cloak-input w-full font-mono-cloak text-[11.5px]" />
+                          <input value={draft.resolutionNote} onChange={(e) => setDraft("resolutionNote", e.target.value.slice(0, 240))} placeholder="Manual resolution note (optional)" aria-label="Manual resolution note" className="cloak-input w-full text-[11.5px]" />
+                          <div className="flex flex-wrap gap-1.5">
+                            <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void runOpsAction("reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
+                            <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={!validRemoteUuid} onClick={() => void runOpsAction("resolve", { opId: op.opId, remoteSubmissionId: trimmedRemoteId, resolutionNote: draft.resolutionNote }, "Linked remote submission ID; refresh history to reconcile.").then((ok) => { if (ok) clearDraft(); })}>Link remote ID</button>
+                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" onClick={() => void runOpsAction("resolve", { opId: op.opId, resolutionNote: draft.resolutionNote }, "Resolved manually as not submitted.").then((ok) => { if (ok) clearDraft(); })}>Mark not submitted</button>
+                          </div>
+                        </div>
+                      )}
+                      {(op.phase === "dispatched" || op.phase === "checkingSubmission") && (
                         <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void runOpsAction("reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
                       )}
                     </SubtlePanel>

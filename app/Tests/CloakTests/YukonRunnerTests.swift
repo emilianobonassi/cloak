@@ -80,5 +80,17 @@ struct YukonRunnerTests {
         } catch {
             Issue.record("Unexpected error: \(error)")
         }
+
+        let httpsURL = YukonRunnerConfig.skillURL
+        for (profile, offline) in [(SecurityProfile.localOnly, false), (.anonCloud, false), (.privateCloud, true)] {
+            do {
+                _ = try await YukonRunner.installSkill(from: httpsURL, securityProfile: profile, offlineSessionEnforced: offline)
+                Issue.record("Expected installSkill to fail closed for \(profile) / offline=\(offline)")
+            } catch YukonSkillError.downloadFailed(let msg) {
+                #expect(msg.contains("All modes") || msg.contains("Offline Session"))
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
     }
 }

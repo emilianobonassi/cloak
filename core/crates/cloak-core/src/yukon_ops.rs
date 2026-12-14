@@ -422,6 +422,31 @@ pub fn stage_candidate(
         .map_err(|e| YukonError::new("yukon_ops_storage", e.to_string()))
 }
 
+fn mutate_op(
+    data_dir: &Path,
+    op_id: Uuid,
+    not_found_msg: &str,
+    f: impl FnOnce(&mut YukonSubmissionOp) -> Result<(), YukonError>,
+) -> Result<YukonSubmissionOp, YukonError> {
+    let mut out_err: Option<YukonError> = None;
+    let res = ops_journal(data_dir).mutate(|j| {
+        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
+            out_err = Some(YukonError::new("yukon_op_not_found", not_found_msg));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+        };
+        if let Err(e) = f(op) {
+            out_err = Some(e);
+            return Err(std::io::Error::other("op error"));
+        }
+        Ok(op.clone())
+    });
+    match (res, out_err) {
+        (Ok(op), _) => Ok(op),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
+    }
+}
+
 pub fn propose_submission(
     data_dir: &Path,
     req: YukonProposeSubmissionInput,
@@ -473,15 +498,9 @@ pub fn propose_submission(
     let reused: Vec<Uuid> = req.reused_submission_ids.into_iter().take(16).collect();
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == req.op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Staged candidate not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, req.op_id, "Staged candidate not found.", |op| {
         if !matches!(op.phase, YukonOpPhase::Staged | YukonOpPhase::PendingOwnerApproval) {
-            out_err = Some(YukonError::new("yukon_invalid_phase", "Only staged or pending proposals can be edited."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+            return Err(YukonError::new("yukon_invalid_phase", "Only staged or pending proposals can be edited."));
         }
         op.model = Some(model);
         op.harness = Some(harness);
@@ -497,20 +516,9 @@ pub fn propose_submission(
         op.phase = YukonOpPhase::PendingOwnerApproval;
         op.updated_at = now_iso;
         op.status_note = Some("Awaiting explicit owner review and Touch ID / local approval.".into());
-        match op.compute_candidate_sha256() {
-            Ok(hash) => op.candidate_sha256 = hash,
-            Err(e) => {
-                out_err = Some(e);
-                return Err(std::io::Error::other("hash failed"));
-            }
-        }
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        op.candidate_sha256 = op.compute_candidate_sha256()?;
+        Ok(())
+    })
 }
 
 pub fn approve_proposal(
@@ -536,31 +544,16 @@ pub fn approve_proposal(
     let expires_at = (now + Duration::seconds(clamped_ttl)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if op.phase != YukonOpPhase::PendingOwnerApproval {
-            out_err = Some(YukonError::new("yukon_invalid_phase", "Proposal must be in PendingOwnerApproval before approving."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+            return Err(YukonError::new("yukon_invalid_phase", "Proposal must be in PendingOwnerApproval before approving."));
         }
-        if let Err(e) = check_deadline_open(op.closes_at.as_deref(), now) {
-            out_err = Some(e);
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "closed"));
-        }
+        check_deadline_open(op.closes_at.as_deref(), now)?;
         if op.model.as_deref().unwrap_or("").is_empty() || op.harness.as_deref().unwrap_or("").is_empty() {
-            out_err = Some(YukonError::new("invalid_params", "Model and harness attribution are required before approval."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing attribution"));
+            return Err(YukonError::new("invalid_params", "Model and harness attribution are required before approval."));
         }
-        let recomputed = match op.compute_candidate_sha256() {
-            Ok(h) => h,
-            Err(e) => { out_err = Some(e); return Err(std::io::Error::other("hash failed")); }
-        };
-        if recomputed != op.candidate_sha256 {
-            out_err = Some(YukonError::new("artifact_digest_mismatch", "Frozen candidate digest drifted; re-stage before approving."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "digest drift"));
+        if op.compute_candidate_sha256()? != op.candidate_sha256 {
+            return Err(YukonError::new("artifact_digest_mismatch", "Frozen candidate digest drifted; re-stage before approving."));
         }
         let binding = ApprovalBindingV3 {
             schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
@@ -571,30 +564,22 @@ pub fn approve_proposal(
             artifact_or_args_sha256: op.candidate_sha256.clone(),
             max_cost_micro_usd: 0,
             currency: "USD".into(),
-            expires_at_rfc3339: expires_at.clone(),
+            expires_at_rfc3339: expires_at,
             policy_epoch: policy.policy_epoch,
             posture_hash: policy.posture_hash.clone(),
             challenge_nonce: Uuid::new_v4().to_string(),
             approving_principal_id,
-            approving_device_id: device.clone(),
+            approving_device_id: device,
         };
-        let digest = match binding.canonical_sha256() {
-            Ok(d) => d,
-            Err(e) => { out_err = Some(YukonError::new("yukon_hash_failed", e.to_string())); return Err(std::io::Error::other("jcs")); }
-        };
+        let digest = binding.canonical_sha256().map_err(|e| YukonError::new("yukon_hash_failed", e.to_string()))?;
         op.approval = Some(binding);
         op.approval_digest = Some(digest);
         op.phase = YukonOpPhase::Approved;
-        op.updated_at = now_iso.clone();
+        op.updated_at = now_iso;
         op.native_cli_submit_enabled = false;
         op.status_note = Some("Frozen review approved locally (ApprovalBindingV3 minted). Native CLI submit stays disabled until trace-off CLI contract is verified.".into());
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        Ok(())
+    })
 }
 
 /// Persists the at-most-once `Dispatched` lock BEFORE any external submission send.
@@ -614,27 +599,16 @@ pub fn begin_single_dispatch(
         return Err(YukonError::new("yukon_trace_unverified", "Dispatch blocked: Yukon CLI trace-capture must be verified off."));
     }
     let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if op.dispatch_count > 0 || op.phase.is_dispatched_or_later() {
-            out_err = Some(YukonError::new("yukon_duplicate_dispatch", "Submission already dispatched. Never auto-retry; reconcile the existing attempt."));
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "already dispatched"));
+            return Err(YukonError::new("yukon_duplicate_dispatch", "Submission already dispatched. Never auto-retry; reconcile the existing attempt."));
         }
         if op.phase != YukonOpPhase::Approved {
-            out_err = Some(YukonError::new("approval_required", "Explicit owner approval is required before dispatch."));
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not approved"));
+            return Err(YukonError::new("approval_required", "Explicit owner approval is required before dispatch."));
         }
-        if let Err(e) = check_deadline_open(op.closes_at.as_deref(), now) {
-            out_err = Some(e);
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "closed"));
-        }
+        check_deadline_open(op.closes_at.as_deref(), now)?;
         let Some(binding) = op.approval.as_ref() else {
-            out_err = Some(YukonError::new("approval_required", "Missing ApprovalBindingV3."));
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing approval"));
+            return Err(YukonError::new("approval_required", "Missing ApprovalBindingV3."));
         };
         let dest = yukon_submit_destination(op.track_id);
         let input = ExecutionRevalidationInput {
@@ -647,21 +621,13 @@ pub fn begin_single_dispatch(
             expected_currency: "USD",
             now,
         };
-        if let Err(e) = verify_approval_binding_for_execution(binding, &input) {
-            out_err = Some(YukonError::new(e.code(), e.to_string()));
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revalidation failed"));
-        }
+        verify_approval_binding_for_execution(binding, &input).map_err(|e| YukonError::new(e.code(), e.to_string()))?;
         op.dispatch_count = 1;
         op.phase = YukonOpPhase::Dispatched;
-        op.updated_at = now_iso.clone();
+        op.updated_at = now_iso;
         op.status_note = Some("Single-dispatch lock persisted. Never auto-retrying.".into());
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        Ok(())
+    })
 }
 
 pub fn record_dispatch_outcome(
@@ -671,15 +637,9 @@ pub fn record_dispatch_outcome(
     ambiguous_reason: Option<String>,
 ) -> Result<YukonSubmissionOp, YukonError> {
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if op.phase != YukonOpPhase::Dispatched {
-            out_err = Some(YukonError::new("yukon_invalid_phase", "Outcome can only be recorded for a Dispatched attempt."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+            return Err(YukonError::new("yukon_invalid_phase", "Outcome can only be recorded for a Dispatched attempt."));
         }
         if let Some(rid) = remote_submission_id {
             op.remote_submission_id = Some(rid);
@@ -693,14 +653,9 @@ pub fn record_dispatch_outcome(
             );
         }
         op.phase = YukonOpPhase::CheckingSubmission;
-        op.updated_at = now_iso.clone();
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        op.updated_at = now_iso;
+        Ok(())
+    })
 }
 
 pub fn reconcile_submission(
@@ -710,21 +665,15 @@ pub fn reconcile_submission(
     solver_account_id: Option<Uuid>,
 ) -> Result<YukonSubmissionOp, YukonError> {
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if !matches!(
             op.phase,
             YukonOpPhase::Dispatched | YukonOpPhase::CheckingSubmission | YukonOpPhase::NeedsAttention | YukonOpPhase::Accepted | YukonOpPhase::Rejected
         ) {
-            out_err = Some(YukonError::new("yukon_invalid_phase", "Only dispatched or pending-reconciliation attempts can be reconciled."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+            return Err(YukonError::new("yukon_invalid_phase", "Only dispatched or pending-reconciliation attempts can be reconciled."));
         }
         if op.phase == YukonOpPhase::Rejected {
-            return Ok(op.clone());
+            return Ok(());
         }
         let matches: Vec<&YukonReceipt> = if let Some(rid) = op.remote_submission_id {
             receipts.iter().filter(|r| r.benchmark_id == op.track_id && r.id == rid).collect()
@@ -745,16 +694,14 @@ pub fn reconcile_submission(
                 let row = matches[0];
                 if row.promotion_status.as_deref().unwrap_or("").eq_ignore_ascii_case("promoted") {
                     op.remote_submission_id = Some(row.id);
-                    if row.score.is_some() {
-                        op.official_score = row.score.clone();
-                    }
+                    if row.score.is_some() { op.official_score = row.score.clone(); }
                     op.promotion_status = row.promotion_status.clone();
                     op.phase = YukonOpPhase::Promoted;
                     op.status_note = Some(format!("Reconciled against Yukon receipt {}.", row.id));
-                    op.updated_at = now_iso.clone();
+                    op.updated_at = now_iso;
                 }
             }
-            return Ok(op.clone());
+            return Ok(());
         }
         if matches.len() == 1 {
             let row = matches[0];
@@ -784,14 +731,9 @@ pub fn reconcile_submission(
                 format!("Matched {} ambiguous receipts. Resolve manually using the exact remote submission ID.", matches.len())
             });
         }
-        op.updated_at = now_iso.clone();
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        op.updated_at = now_iso;
+        Ok(())
+    })
 }
 
 pub fn resolve_needs_attention(
@@ -802,58 +744,36 @@ pub fn resolve_needs_attention(
 ) -> Result<YukonSubmissionOp, YukonError> {
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let note = clean_short(resolution_note, 240);
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if op.phase != YukonOpPhase::NeedsAttention {
-            out_err = Some(YukonError::new("yukon_invalid_phase", "Only NeedsAttention attempts can be resolved manually."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid phase"));
+            return Err(YukonError::new("yukon_invalid_phase", "Only NeedsAttention attempts can be resolved manually."));
         }
         if let Some(rid) = remote_submission_id {
             op.remote_submission_id = Some(rid);
             op.phase = YukonOpPhase::CheckingSubmission;
-            op.status_note = Some(if note.is_empty() { format!("Linked remote ID {rid}; refresh history to reconcile.") } else { note.clone() });
+            op.status_note = Some(if note.is_empty() { format!("Linked remote ID {rid}; refresh history to reconcile.") } else { note });
         } else {
             op.phase = YukonOpPhase::Cancelled;
-            op.status_note = Some(if note.is_empty() { "Resolved manually by owner as not submitted.".into() } else { note.clone() });
+            op.status_note = Some(if note.is_empty() { "Resolved manually by owner as not submitted.".into() } else { note });
         }
-        op.updated_at = now_iso.clone();
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        op.updated_at = now_iso;
+        Ok(())
+    })
 }
 
 pub fn withdraw_proposal(data_dir: &Path, op_id: Uuid) -> Result<YukonSubmissionOp, YukonError> {
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut out_err: Option<YukonError> = None;
-    let res = ops_journal(data_dir).mutate(|j| {
-        let Some(op) = j.ops.iter_mut().find(|o| o.op_id == op_id) else {
-            out_err = Some(YukonError::new("yukon_op_not_found", "Proposal not found."));
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
-        };
+    mutate_op(data_dir, op_id, "Proposal not found.", |op| {
         if op.dispatch_count > 0 || op.phase.is_dispatched_or_later() {
-            out_err = Some(YukonError::new("yukon_already_dispatched", "A local withdraw cannot cancel an already-dispatched submission."));
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "already dispatched"));
+            return Err(YukonError::new("yukon_already_dispatched", "A local withdraw cannot cancel an already-dispatched submission."));
         }
         op.phase = YukonOpPhase::Withdrawn;
         op.approval = None;
         op.approval_digest = None;
-        op.updated_at = now_iso.clone();
+        op.updated_at = now_iso;
         op.status_note = Some("Withdrawn locally before dispatch.".into());
-        Ok(op.clone())
-    });
-    match (res, out_err) {
-        (Ok(op), _) => Ok(op),
-        (Err(_), Some(err)) => Err(err),
-        (Err(e), None) => Err(YukonError::new("yukon_ops_storage", e.to_string())),
-    }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------

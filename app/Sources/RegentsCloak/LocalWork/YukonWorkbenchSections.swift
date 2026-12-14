@@ -411,6 +411,8 @@ struct YukonProposalsSection: View {
     @State private var modelDrafts: [UUID: String] = [:]
     @State private var harnessDrafts: [UUID: String] = [:]
     @State private var noteDrafts: [UUID: String] = [:]
+    @State private var remoteIdDrafts: [UUID: String] = [:]
+    @State private var resolutionNoteDrafts: [UUID: String] = [:]
 
     private func draftBinding(_ map: Binding<[UUID: String]>, id: UUID, max: Int) -> Binding<String> {
         Binding(get: { map.wrappedValue[id] ?? "" }, set: { map.wrappedValue[id] = String($0.prefix(max)) })
@@ -469,7 +471,33 @@ struct YukonProposalsSection: View {
                         } else if op.phase == "approved" {
                             if let d = op.approvalDigest { Text(verbatim: "ApprovalBindingV3 · \(d)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
                             Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
-                        } else if ["dispatched", "checkingSubmission", "needsAttention"].contains(op.phase) {
+                        } else if op.phase == "needsAttention" {
+                            let parsedRemote = UUID(uuidString: (remoteIdDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                            TextField("Remote submission UUID (if found on Yukon)", text: draftBinding($remoteIdDrafts, id: op.opId, max: 64)).textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
+                            TextField("Manual resolution note (optional)", text: draftBinding($resolutionNoteDrafts, id: op.opId, max: 240)).textFieldStyle(.roundedBorder).font(.caption)
+                            TMFlowLayout(spacing: 8) {
+                                Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small)
+                                Button("Link remote ID") {
+                                    guard let rid = parsedRemote else { return }
+                                    let note = resolutionNoteDrafts[op.opId] ?? ""
+                                    Task { @MainActor in
+                                        if await store.resolveNeedsAttention(opId: op.opId, remoteSubmissionId: rid, resolutionNote: note) != nil {
+                                            remoteIdDrafts.removeValue(forKey: op.opId)
+                                            resolutionNoteDrafts.removeValue(forKey: op.opId)
+                                        }
+                                    }
+                                }.controlSize(.small).disabled(parsedRemote == nil)
+                                Button("Mark not submitted", role: .destructive) {
+                                    let note = resolutionNoteDrafts[op.opId] ?? ""
+                                    Task { @MainActor in
+                                        if await store.resolveNeedsAttention(opId: op.opId, remoteSubmissionId: nil, resolutionNote: note) != nil {
+                                            remoteIdDrafts.removeValue(forKey: op.opId)
+                                            resolutionNoteDrafts.removeValue(forKey: op.opId)
+                                        }
+                                    }
+                                }.controlSize(.small)
+                            }
+                        } else if ["dispatched", "checkingSubmission"].contains(op.phase) {
                             Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small)
                         }
                     }.padding(.vertical, 3)
