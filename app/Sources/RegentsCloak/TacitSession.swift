@@ -662,7 +662,7 @@ final class TacitPreviewSession {
             let loaded: Result<String, TacitBinaryError> = await Task.detached(
                 priority: .userInitiated
             ) {
-                do {
+                do throws(TacitBinaryError) {
                     return .success(try TacitSafeFileIO.readArchiveFile(at: url))
                 } catch {
                     return .failure(error)
@@ -921,7 +921,7 @@ final class TacitPreviewSession {
             let outcome: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
                 priority: .userInitiated
             ) {
-                do {
+                do throws(TacitBinaryError) {
                     return .success(try verify(url))
                 } catch {
                     return .failure(error)
@@ -1116,7 +1116,7 @@ final class TacitPreviewSession {
             let recheck: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
                 priority: .userInitiated
             ) {
-                do {
+                do throws(TacitBinaryError) {
                     return .success(
                         try TacitBinaryVerifier.verifyDirectBinary(
                             at: URL(filePath: binary.executablePath),

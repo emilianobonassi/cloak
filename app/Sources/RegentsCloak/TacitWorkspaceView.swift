@@ -833,7 +833,7 @@ struct TacitWorkspaceView: View {
         case .exited(let kind, let code):
             Text("\(kind.displayTitle) exited with status \(code).")
                 .font(.caption)
-                .foregroundStyle(code == 0 ? .secondary : .orange)
+                .foregroundStyle(code == 0 ? Color.secondary : Color.orange)
         case .failed(let message):
             ShieldedWalletProblemText(message: message)
         }
