@@ -14,19 +14,13 @@ struct VoiceNotesView: View {
     @State private var voice = LocalVoice(); @State private var notes: [VoiceNote] = []
     @State private var searchQuery = ""; @State private var liveTranscript = ""
     @State private var recordingStartedAt: Date?; @State private var isImportingAudio = false
+    @State private var importTask: Task<Void, Never>?; @State private var summarizeTask: Task<Void, Never>?
     @State private var summarizingNoteID: UUID?; @State private var expandedTranscriptIDs: Set<UUID> = []
     @State private var statusMessage: String?; @State private var errorMessage: String?
     @State private var transcriptSource: VoiceTranscriptSource?
     @State private var deletingNote: VoiceNote?
 
-    private var filteredNotes: [VoiceNote] {
-        let terms = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty else { return notes }
-        return notes.filter { note in
-            let hay = ([note.title, note.transcript, note.summary ?? ""] + note.suggestions.filter { $0.state != .dismissed }.map(\.text)).joined(separator: "\n").lowercased()
-            return terms.allSatisfy(hay.contains)
-        }
-    }
+    private var filteredNotes: [VoiceNote] { notes.filter { $0.matches(query: searchQuery) } }
 
     private var readyLocalModel: Manifest.Model? {
         let installed = downloads.filter { !$0.rewords && $0.state == .installed }
@@ -40,10 +34,18 @@ struct VoiceNotesView: View {
             suggestionsSection(.saved)
             librarySection
         }
-        .onAppear { notes = VoiceNotesStore.shared.loadAll() }
-        .onDisappear { if voice.isListening { stopAndSaveRecording() } }
-        .onChange(of: isPaneActive) { _, active in
-            if !active && voice.isListening { stopAndSaveRecording() }
+        .textSelection(.enabled)
+        .onAppear {
+            let checked = VoiceNotesStore.shared.loadChecked()
+            notes = checked.notes; if let corruption = checked.corruption { errorMessage = corruption.message }
+        }
+        .onDisappear {
+            if voice.isListening { stopAndSaveRecording() }
+            importTask?.cancel(); importTask = nil; summarizeTask?.cancel(); summarizeTask = nil
+        }
+        .onChange(of: isPaneActive) { _, active in if !active && voice.isListening { stopAndSaveRecording() } }
+        .onChange(of: voice.isListening) { was, now in
+            if VoiceSessionPolicy.shouldAutoSaveInterrupted(wasListening: was, isListening: now, hadRecordingStart: recordingStartedAt != nil) { stopAndSaveRecording(interrupted: true) }
         }
         .sheet(item: $transcriptSource) { VoiceTranscriptView(source: $0) }
         .confirmationDialog("Delete “\(deletingNote?.title ?? "voice note")”?", isPresented: Binding(get: { deletingNote != nil }, set: { if !$0 { deletingNote = nil } }), presenting: deletingNote) { note in
@@ -106,21 +108,11 @@ struct VoiceNotesView: View {
                     }
                 }
                 if isImportingAudio {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Transcribing on this Mac…").font(.caption).foregroundStyle(.secondary) }
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Transcribing on this Mac…").font(.caption).foregroundStyle(.secondary); Button("Cancel") { importTask?.cancel(); importTask = nil; isImportingAudio = false }.controlSize(.mini) }
                 }
-                if let voiceErr = voice.errorInfo {
-                    HStack(spacing: 8) {
-                        Text(voiceErr.message).font(.caption).foregroundStyle(.orange)
-                        if let pane = voiceErr.settingsPane { Button(pane.buttonTitle) { voice.openSettings(pane) }.controlSize(.mini) }
-                    }
-                }
-                if readyLocalModel == nil, !notes.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("Summaries need a model for Local.").font(.caption).foregroundStyle(.secondary)
-                        Button("Open Models", action: openModels).controlSize(.mini)
-                    }
-                }
-                if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.orange) }
+                VoiceErrorBanner(voice: voice)
+                if readyLocalModel == nil, !notes.isEmpty { InlineNoticeBanner(text: "Summaries need a model for Local.", tone: .off, symbol: "cpu") { Button("Open Models", action: openModels).controlSize(.mini) } }
+                if let errorMessage { InlineNoticeBanner(errorMessage, tone: .attention) { self.errorMessage = nil } }
                 if let statusMessage { Text(statusMessage).font(.caption).foregroundStyle(.secondary) }
             }.padding(.vertical, 4)
         } header: { Text("Voice Notes") } footer: {
@@ -163,7 +155,7 @@ struct VoiceNotesView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: note.source == .liveMic ? "mic.circle.fill" : "waveform.circle.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(note.title).font(.callout.weight(.semibold))
+                    Text(note.title).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.middle).help(note.title)
                     HStack(spacing: 6) {
                         Text(note.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                         Text("·"); Text(note.source.label)
@@ -172,8 +164,8 @@ struct VoiceNotesView: View {
                 }
                 Spacer(minLength: 8)
                 Button(isSummarizing ? "Summarizing…" : (note.summary == nil ? "Summarize" : "Summarize Again")) { summarizeNote(note) }
-                    .controlSize(.small).disabled(isSummarizing || readyLocalModel == nil)
-                    .tip(readyLocalModel == nil ? "Download a model for Local in Settings to summarize." : "Writes a summary and action items on this Mac.")
+                    .controlSize(.small).disabled(summarizingNoteID != nil || readyLocalModel == nil)
+                    .tip(readyLocalModel == nil ? "Download a model in Local Models to summarize." : "Writes a summary and action items on this Mac.")
                 Button("Open in Chat") { openInChat("Here is my offline voice note transcript (\"\(note.title)\"):\n\n\(note.transcript)\n\n") }.controlSize(.small)
                 CopyButton("Copy summary and transcript", side: 22, text: formattedNoteText(note))
                 Button(role: .destructive) { deletingNote = note } label: { Label("Delete", systemImage: "trash").labelStyle(.iconOnly) }.buttonStyle(.borderless).tip("Delete voice note permanently")
@@ -196,6 +188,7 @@ struct VoiceNotesView: View {
                 } label: {
                     Label(isExpanded ? "Hide Transcript" : "Show Transcript", systemImage: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
                 }.buttonStyle(.plain)
                 if isExpanded {
                     Text(note.transcript).font(.caption).foregroundStyle(.primary).textSelection(.enabled)
@@ -211,14 +204,13 @@ struct VoiceNotesView: View {
         voice.startDictation(currentDraft: { liveTranscript }, onUpdate: { liveTranscript = $0 })
     }
 
-    private func stopAndSaveRecording() {
+    private func stopAndSaveRecording(interrupted: Bool = false) {
         let elapsed = recordingStartedAt.map { Date.now.timeIntervalSince($0) } ?? 0
-        voice.stopDictation(); recordingStartedAt = nil
+        recordingStartedAt = nil; if voice.isListening { voice.stopDictation() }
         let text = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines); liveTranscript = ""
-        guard !text.isEmpty else { statusMessage = "No speech heard, so nothing was saved."; return }
-        let f = DateFormatter(); f.dateFormat = "MMM d, HH:mm"
-        let note = VoiceNote(title: "Voice Note — \(f.string(from: .now))", durationSeconds: elapsed, source: .liveMic, transcript: text)
-        do { notes = try VoiceNotesStore.shared.save(note); expandedTranscriptIDs.insert(note.id); statusMessage = "Voice note saved." }
+        guard !text.isEmpty else { if !interrupted { statusMessage = "No speech heard, so nothing was saved." }; return }
+        let note = VoiceNote(title: "Voice Note — \(Date.now.formatted(date: .abbreviated, time: .shortened))", durationSeconds: elapsed, source: .liveMic, transcript: text)
+        do { notes = try VoiceNotesStore.shared.save(note); expandedTranscriptIDs.insert(note.id); statusMessage = interrupted ? "Recording interrupted — partial transcript saved." : "Voice note saved." }
         catch { errorMessage = "Couldn't save voice note: \(error.localizedDescription)" }
     }
 
@@ -229,30 +221,35 @@ struct VoiceNotesView: View {
         panel.allowedContentTypes = [.audio, .movie, .mpeg4Audio, .mp3, .wav, .aiff]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         errorMessage = nil; statusMessage = nil; isImportingAudio = true
-        Task {
-            defer { isImportingAudio = false }
+        importTask = Task {
+            defer { isImportingAudio = false; importTask = nil }
             do {
-                let attachment = try await LocalAttachment.fromAsync(url: url)
+                let attachment = try await LocalAttachment.fromAsync(url: url, allowSpeechAssetDownload: LocalVoice.allowsSpeechAssetDownloads)
+                try Task.checkCancellation()
                 let note = VoiceNote(title: url.deletingPathExtension().lastPathComponent, durationSeconds: attachment.durationSeconds ?? 0, source: .importedAudio, transcript: attachment.text)
                 notes = try VoiceNotesStore.shared.save(note); expandedTranscriptIDs.insert(note.id)
                 statusMessage = "Transcribed \"\(note.title)\" on this Mac."
-            } catch { errorMessage = error.localizedDescription }
+            } catch is CancellationError { statusMessage = "Transcription cancelled." }
+            catch { errorMessage = error.localizedDescription }
         }
     }
 
     private func summarizeNote(_ note: VoiceNote) {
-        guard let model = readyLocalModel else { errorMessage = "Download a model for Local first to summarize."; return }
+        guard summarizingNoteID == nil else { return }
+        guard let model = readyLocalModel else { errorMessage = "Download a model in Local Models first to summarize."; return }
         summarizingNoteID = note.id; errorMessage = nil; statusMessage = nil
         let prompt = VoiceNoteSummarizer.prompt(for: note.transcript, title: note.title)
-        Task {
-            defer { summarizingNoteID = nil }
+        summarizeTask = Task {
+            defer { if summarizingNoteID == note.id { summarizingNoteID = nil }; summarizeTask = nil }
             do {
                 let answer = try await supervisor.answer([.user(prompt)], with: model, reasoningEffort: .fast)
+                try Task.checkCancellation()
                 let parsed = VoiceNoteSummarizer.parse(response: answer.text)
                 let modelLabel = LocalModelCatalog.builtInRecord(for: model.name)?.name ?? model.name
                 notes = try VoiceNotesStore.shared.updateSummary(id: note.id, summary: parsed.summary, actionItems: parsed.actionItems, modelUsed: modelLabel, sources: parsed.sources)
                 statusMessage = "Summarized on this Mac with \(modelLabel)."
-            } catch { errorMessage = "Summary failed: \(error.localizedDescription)" }
+            } catch is CancellationError {}
+            catch { errorMessage = "Summary failed: \(error.localizedDescription)" }
         }
     }
 

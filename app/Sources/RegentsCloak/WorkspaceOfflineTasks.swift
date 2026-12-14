@@ -44,6 +44,7 @@ enum WorkspaceOfflineTasks {
         let (locale, transcriber) = try await englishTranscriber()
         _ = try await AssetInventory.reserve(locale: locale)
         if let installer = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            guard await MainActor.run(body: { LocalVoice.allowsSpeechAssetDownloads }) else { throw RecipeError(VoiceSessionPolicy.offlineAssetBlockedMessage) }
             try await installer.downloadAndInstall()
         }
         guard await AssetInventory.status(forModules: [transcriber]) == .installed else {

@@ -127,13 +127,7 @@ struct Compose: View {
                     }
                 }
             }
-            if let error = chat.localAttachmentError {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).accessibilityHidden(true)
-                    Text(error).foregroundStyle(.secondary); Spacer(minLength: 0)
-                    Button { chat.localAttachmentError = nil } label: { Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly).font(.caption2).frame(width: 18, height: 18) }.buttonStyle(.tactile(Circle(), pressScale: 0.90)).tip("Dismiss")
-                }.font(.caption)
-            }
+            if let error = chat.localAttachmentError { InlineNoticeBanner(error, tone: .attention, symbol: "exclamationmark.circle") { chat.localAttachmentError = nil } }
         }
     }
 
@@ -146,14 +140,7 @@ struct Compose: View {
                 Button("Stop") { chat.voice.stopDictation() }.controlSize(.mini)
             }.padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Color.red.opacity(0.08), in: Capsule()).overlay(Capsule().strokeBorder(Color.red.opacity(0.22), lineWidth: 0.75))
-        } else if let voiceError = chat.voice.errorInfo {
-            HStack(spacing: 6) {
-                Image(systemName: "mic.slash").foregroundStyle(.orange).accessibilityHidden(true)
-                Text(voiceError.message).foregroundStyle(.secondary); Spacer(minLength: 0)
-                if let pane = voiceError.settingsPane { Button(pane.buttonTitle) { chat.voice.openSettings(pane) }.controlSize(.mini) }
-                Button { chat.voice.dismissError() } label: { Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly).font(.caption2).frame(width: 18, height: 18) }.buttonStyle(.tactile(Circle(), pressScale: 0.90)).tip("Dismiss")
-            }.font(.caption)
-        }
+        } else if chat.voice.errorInfo != nil { VoiceErrorBanner(voice: chat.voice) }
     }
 
     private func inputBubble(mode: Chat.Kind, label: String, llama: Bool, agent: Bool, sends: Bool, running: Bool, answering: Bool, conversation: Conversation?) -> some View {

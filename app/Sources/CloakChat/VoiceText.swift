@@ -29,3 +29,15 @@ public enum VoiceText {
         return (prefix.last?.isWhitespace == true || prefix.last?.isNewline == true) ? prefix + cleaned : prefix + " " + cleaned
     }
 }
+
+public enum VoiceSessionPolicy {
+    public enum MicrophoneAccess: Equatable, Sendable { case authorized, notDetermined, denied, restricted }
+    public static let offlineAssetBlockedMessage = "Apple's speech language model isn't downloaded yet. Exit Local only or Offline Session briefly to download it, then switch back offline."
+    public static let audioDeviceChangedMessage = "Microphone changed mid-recording. Recording stopped — start again to continue."
+    public static func microphoneDenialMessage(for access: MicrophoneAccess) -> (message: String, openSettings: Bool)? {
+        access == .denied ? ("Allow Microphone access for Cloak in System Settings to use Local Voice.", true)
+            : access == .restricted ? ("Microphone access is restricted by device policy or Screen Time on this Mac.", false) : nil
+    }
+    public static func canDownloadSpeechAssets(securityProfileRaw: String, offlineSessionEnforced: Bool) -> Bool { !offlineSessionEnforced && securityProfileRaw != "localOnly" }
+    public static func shouldAutoSaveInterrupted(wasListening: Bool, isListening: Bool, hadRecordingStart: Bool) -> Bool { wasListening && !isListening && hadRecordingStart }
+}

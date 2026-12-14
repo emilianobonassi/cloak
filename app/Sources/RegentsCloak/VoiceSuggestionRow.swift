@@ -13,7 +13,8 @@ struct VoiceSuggestionRow: View {
                     .accessibilityLabel("Edit suggested task")
             } else { Text(suggestion.text).textSelection(.enabled) }
             HStack {
-                Button(title, action: openTranscript).buttonStyle(.link).accessibilityLabel("Open transcript for \(title)")
+                Button(title, action: openTranscript).buttonStyle(.link)
+                    .lineLimit(1).truncationMode(.middle).help(title).accessibilityLabel("Open transcript for \(title)")
                 Spacer()
                 if suggestion.state == .pending {
                     Button(edit == nil ? "Edit" : "Cancel edit") { edit = edit == nil ? suggestion.text : nil }

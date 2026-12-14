@@ -129,7 +129,7 @@ struct GeneralPane: View {
                                 }.controlSize(.small)
                             }
                         }
-                        else if download.isUnderWay { Button("Pause") { download.pause() }.controlSize(.small) }
+                        else if download.isUnderWay { HStack(spacing: 6) { Button("Pause") { download.pause() }.controlSize(.small); Button("Cancel") { download.cancel() }.controlSize(.small) } }
                         else {
                             Button("\(download.hasPartials ? "Continue Download" : "Download") (\(DownloadSection.text(download.total)))") {
                                 if settings.effectiveSecurityProfile.allowsDirectModelDownloads {

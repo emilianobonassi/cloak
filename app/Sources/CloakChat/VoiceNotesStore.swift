@@ -48,9 +48,17 @@ public struct VoiceNote: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var formattedDuration: String {
-        let total = max(0, Int(durationSeconds.rounded()))
+        let total = durationSeconds.isFinite ? max(0, Int(durationSeconds.rounded())) : 0
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    public func matches(query: String) -> Bool {
+        let terms = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return true }
+        let haystack = ([title, transcript, summary ?? ""] + suggestions.filter { $0.state != .dismissed }.map(\.text))
+            .joined(separator: "\n").lowercased()
+        return terms.allSatisfy(haystack.contains)
     }
 }
 
@@ -106,16 +114,7 @@ public final class VoiceNotesStore: @unchecked Sendable {
     @discardableResult
     public func delete(id: UUID) throws -> [VoiceNote] { try mutate { $0.removeAll { $0.id == id }; return true } }
 
-    public func search(_ query: String) -> [VoiceNote] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines), all = loadAll()
-        guard !trimmed.isEmpty else { return all }
-        let terms = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        return all.filter { note in
-            let haystack = ([note.title, note.transcript, note.summary ?? ""] + note.suggestions.filter { $0.state != .dismissed }.map(\.text))
-                .joined(separator: "\n").lowercased()
-            return terms.allSatisfy(haystack.contains)
-        }
-    }
+    public func search(_ query: String) -> [VoiceNote] { loadAll().filter { $0.matches(query: query) } }
 
     private func mutate(_ edit: (inout [VoiceNote]) throws -> Bool) throws -> [VoiceNote] {
         try lock.withLock {

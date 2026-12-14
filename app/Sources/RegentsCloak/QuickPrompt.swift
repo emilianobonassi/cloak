@@ -178,7 +178,7 @@ final class QuickPrompt {
 
     func dismiss() {
         answerGeneration &+= 1; answerTask?.cancel(); answerTask = nil; resizeTask?.cancel(); resizeTask = nil
-        if voice.isListening { voice.stopDictation() }
+        voice.stopAll()
         madePanel?.orderOut(nil); state.reset()
     }
 
@@ -508,7 +508,7 @@ private struct QuickBarView: View {
                     .font(.caption2).foregroundStyle(.orange).lineLimit(2).padding(.horizontal, 16)
             }
             if let notice = state.notice { Label(notice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16) }
-            if let voiceErr = voice.errorInfo { Text(voiceErr.message).font(.caption).foregroundStyle(.orange).padding(.horizontal, 16) }
+            if voice.errorInfo != nil { VoiceErrorBanner(voice: voice).padding(.horizontal, 16) }
             if let err = state.errorText { Text(err).font(.caption).foregroundStyle(.orange).padding(.horizontal, 16) }
 
             if state.isAnswering || !state.answerText.isEmpty {

@@ -26,12 +26,13 @@ extension Chat {
             return LocalAttachment.audioExtensions.contains(ext) || LocalAttachment.videoExtensions.contains(ext)
         }) { attachingMediaFiles = true }
         let generation = attachGeneration, targetConversation = selection, taskID = UUID()
+        let allowSpeechDownload = LocalVoice.allowsSpeechAssetDownloads
         attachTasks[taskID] = Task { [weak self] in
             let outcome: ([LocalAttachment], [String]) = await Task.detached(priority: .userInitiated) {
                 var items: [LocalAttachment] = [], errors: [String] = []
                 for url in urls {
                     guard !Task.isCancelled else { break }
-                    do { items.append(try await LocalAttachment.fromAsync(url: url)) }
+                    do { items.append(try await LocalAttachment.fromAsync(url: url, allowSpeechAssetDownload: allowSpeechDownload)) }
                     catch is CancellationError { break }
                     catch { errors.append(error.localizedDescription) }
                 }

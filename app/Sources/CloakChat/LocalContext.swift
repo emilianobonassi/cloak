@@ -210,11 +210,11 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         return try fromPlainText(url: resolved, name: name)
     }
 
-    public static func fromAsync(url: URL) async throws -> LocalAttachment {
+    public static func fromAsync(url: URL, allowSpeechAssetDownload: Bool = true) async throws -> LocalAttachment {
         let accessed = url.startAccessingSecurityScopedResource(); defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let (resolved, name, ext) = try resolveAndValidateFile(url: url, allowLargeMedia: true)
-        if audioExtensions.contains(ext) { return try await fromMediaAudioTrack(url: resolved, name: name, kind: .audio) }
-        if videoExtensions.contains(ext) { return try await fromMediaAudioTrack(url: resolved, name: name, kind: .video) }
+        if audioExtensions.contains(ext) { return try await fromMediaAudioTrack(url: resolved, name: name, kind: .audio, allowSpeechAssetDownload: allowSpeechAssetDownload) }
+        if videoExtensions.contains(ext) { return try await fromMediaAudioTrack(url: resolved, name: name, kind: .video, allowSpeechAssetDownload: allowSpeechAssetDownload) }
         if ext == "pdf" { return try await fromPDFAsync(url: resolved, name: name) }
         if imageExtensions.contains(ext) { return try await fromImageAsync(url: resolved, name: name) }
         if richDocumentExtensions.contains(ext) { return try fromRichDocument(url: resolved, name: name) }
@@ -405,16 +405,20 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
         return res.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
 
-    private static func fromMediaAudioTrack(url: URL, name: String, kind: Kind) async throws -> LocalAttachment {
+    private static func fromMediaAudioTrack(url: URL, name: String, kind: Kind, allowSpeechAssetDownload: Bool = true) async throws -> LocalAttachment {
         guard SpeechTranscriber.isAvailable else { throw ReadError.speechUnavailable("On-device Apple SpeechAnalyzer is unavailable on this Mac.") }
         let asset = AVURLAsset(url: url), durationSec = (try? await asset.load(.duration)).map(CMTimeGetSeconds) ?? 0
-        if durationSec.isFinite, durationSec > maxMediaDurationSeconds { throw ReadError.unreadable("\(name) (exceeds 4-hour local transcription limit)") }
+        let validDuration = (durationSec.isFinite && durationSec > 0) ? durationSec : nil
+        if let validDuration, validDuration > maxMediaDurationSeconds { throw ReadError.unreadable("\(name) (exceeds 4-hour local transcription limit)") }
         let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) ?? Locale(identifier: "en-US")
         if !(await AssetInventory.reservedLocales).contains(where: { $0.identifier == locale.identifier }) { _ = try? await AssetInventory.reserve(locale: locale) }
         let transcriber = SpeechTranscriber(locale: locale, preset: .timeIndexedTranscriptionWithAlternatives)
-        if let installer = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await installer.downloadAndInstall() }
+        if let installer = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            guard allowSpeechAssetDownload else { throw ReadError.speechUnavailable(VoiceSessionPolicy.offlineAssetBlockedMessage) }
+            try await installer.downloadAndInstall()
+        }
         try Task.checkCancellation()
-        let analyzer = SpeechAnalyzer(modules: [transcriber]), showHours = durationSec >= 3600
+        let analyzer = SpeechAnalyzer(modules: [transcriber]), showHours = (validDuration ?? 0) >= 3600
         let collectTask = Task<[String], Error> {
             var lines: [String] = []
             for try await r in transcriber.results {
@@ -452,11 +456,11 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
             }
         } catch { collectTask.cancel(); await analyzer.cancelAndFinishNow(); throw error }
         let transcriptLines = try await collectTask.value; guard !transcriptLines.isEmpty else { throw ReadError.empty(name) }
-        let durText = durationSec > 0 ? Self.formatDuration(durationSec) : "local recording"
+        let durText = validDuration.map(Self.formatDuration) ?? "local recording"
         let prefix = kind == .video ? "Video audio-track transcript: \(name) (\(durText), \(locale.identifier), Apple SpeechAnalyzer — audio track transcription only; no translation or speaker labels)"
             : "Audio transcript: \(name) (\(durText), \(locale.identifier), Apple SpeechAnalyzer — transcription only; no translation or speaker labels)"
         let body = prefix + "\n\n" + transcriptLines.joined(separator: "\n"), truncated = body.count > maxTranscriptCharacters
-        return LocalAttachment(name: name, kind: kind, text: truncated ? String(body.prefix(maxTranscriptCharacters)) : body, truncated: truncated, durationSeconds: durationSec > 0 ? durationSec : nil)
+        return LocalAttachment(name: name, kind: kind, text: truncated ? String(body.prefix(maxTranscriptCharacters)) : body, truncated: truncated, durationSeconds: validDuration)
     }
 
     private static func pcmBuffer(from sb: CMSampleBuffer, format: AVAudioFormat, channels: Int, interleaved: Bool) -> AVAudioPCMBuffer? {
@@ -472,12 +476,12 @@ public struct LocalAttachment: Identifiable, Equatable, Sendable {
     }
 
     public static func formatDuration(_ seconds: Double) -> String {
-        let t = max(0, Int(seconds.rounded())), h = t / 3600, m = (t % 3600) / 60, s = t % 60
+        let t = seconds.isFinite ? max(0, Int(seconds.rounded())) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         return h > 0 ? "\(h)h \(m)m" : (m > 0 ? "\(m)m \(s)s" : "\(s)s")
     }
 
     public static func formatTimestamp(_ seconds: Double, includeHours: Bool) -> String {
-        let t = max(0, Int(seconds.rounded(.down))), h = t / 3600, m = (t % 3600) / 60, s = t % 60
+        let t = seconds.isFinite ? max(0, Int(seconds.rounded(.down))) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         return (includeHours || h > 0) ? String(format: "%02d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }
