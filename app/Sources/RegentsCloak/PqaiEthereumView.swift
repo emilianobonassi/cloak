@@ -565,6 +565,15 @@ struct PqaiEthereumView: View {
                 actionLabel: "Open Tacit",
                 action: { onSelectRail(.tacit) }
             )
+            let sealLink = PqaiCrossLinkDescriptor.sealSepolia
+            matrixRow(
+                title: sealLink.title,
+                badge: sealLink.badge,
+                color: .indigo,
+                detail: sealLink.detail,
+                actionLabel: sealLink.actionLabel,
+                action: { onSelectRail(.seal) }
+            )
             #endif
         }
 

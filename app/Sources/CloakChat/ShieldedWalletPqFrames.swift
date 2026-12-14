@@ -213,3 +213,21 @@ public enum PqFramesClientPolicy {
         return ok.isEmpty ? .allFailed(revertedIndices: rev, skippedIndices: skip) : .partialRevert(succeededIndices: ok, revertedIndices: rev, skippedIndices: skip)
     }
 }
+
+#if CLOAK_DEV_PRIVATE_FUNDS
+public struct PqaiCrossLinkDescriptor: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let badge: String
+    public let detail: String
+    public let actionLabel: String
+
+    public static let sealSepolia = Self(
+        id: "seal",
+        title: "SEAL (Sepolia) — Hash-Based SNARK Private Pool",
+        badge: "Hash-Based SNARK · Sepolia",
+        detail: "Post-quantum hash-based SNARK private pool on Sepolia (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes over Tor.",
+        actionLabel: "Open SEAL (Sepolia)"
+    )
+}
+#endif
