@@ -198,7 +198,11 @@ struct AgentsView: View {
                     .buttonStyle(.borderless).padding(.horizontal, 6).padding(.vertical, 3).arrivalPulse(.connectedAppsPrimary, cornerRadius: 6)
             }
             AdaptiveSplitRow {
-                HStack(spacing: 8) { Text("Apps"); StatusPill(state.text, state.tone) }
+                HStack(spacing: 8) {
+                    Text("Connected Apps")
+                    StatusPill(state.text, state.tone)
+                    Text("Cloak Incognito · :\(settings.doorPort)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                }
             } trailing: {
                 actions.fixedSize(horizontal: true, vertical: false)
             }

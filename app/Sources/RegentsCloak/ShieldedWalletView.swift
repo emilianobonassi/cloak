@@ -87,8 +87,9 @@ struct ShieldedWalletView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 44)
                     .background(.bar)
                     Divider()
                     privateRailContent
@@ -138,6 +139,7 @@ struct ShieldedWalletView: View {
             } label: {
                 Image(systemName: "sidebar.left")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
                     .padding(5)
             }
             .buttonStyle(.tactile(cornerRadius: 6))
@@ -166,16 +168,20 @@ struct ShieldedWalletView: View {
                 }
                 .buttonStyle(.tactile(cornerRadius: 6))
                 .help("Return to Private Funds Overview (⌘[)")
+                Text(rail.rawValue)
+                    .font(.headline)
+                    .lineLimit(1)
             } else {
                 Text("Private Funds Overview")
-                    .font(.callout.weight(.medium))
+                    .font(.headline)
+                    .lineLimit(1)
             }
             Spacer(minLength: 8)
             RegentsAgentsButton()
             NetworkTrafficSigil()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .frame(minHeight: 44)
         .background(.bar)
     }
     #else

@@ -253,7 +253,7 @@ struct SettingsView: View {
                 if !trimmedQuery.isEmpty { settingsSearchResults(query: trimmedQuery).settingsPaneStyle() }
                 else { AppKitPaneDeck(selection: selection.generalTab) { AnyView(generalTabContent($0)) } }
             }
-            .cloakThemeSurface(settings).textSelection(.enabled).navigationTitle(trimmedQuery.isEmpty ? selection.generalTab.title : "Search Settings")
+            .cloakThemeSurface(settings).textSelection(.enabled).disclosureGroupStyle(CloakDisclosureGroupStyle()).navigationTitle(trimmedQuery.isEmpty ? selection.generalTab.title : "Search Settings")
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     HStack(spacing: 0) {
@@ -378,10 +378,12 @@ struct CloudProviderTopBar: View {
             HStack(spacing: 5) {
                 Image(systemName: onOverview ? "cloud" : selection.symbol)
                 Text(onOverview ? "Providers" : selection.title).lineLimit(1).truncationMode(.tail)
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(onOverview ? Color.secondary : Color.accentColor)
             }
-            .font(.callout.weight(onOverview ? .medium : .semibold)).padding(.horizontal, 12).padding(.vertical, 5)
-            .background(onOverview ? Color.primary.opacity(0.08) : Color.accentColor, in: Capsule()).foregroundStyle(onOverview ? Color.primary : Color.white)
+            .font(.callout.weight(onOverview ? .medium : .semibold)).padding(.horizontal, 11).frame(height: 28)
+            .background(onOverview ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.15), in: Capsule())
+            .overlay(Capsule().strokeBorder(onOverview ? Color.primary.opacity(0.10) : Color.accentColor.opacity(0.40), lineWidth: 0.75))
+            .foregroundStyle(onOverview ? Color.primary : Color.accentColor)
         }.menuStyle(.button).buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: !onOverview)).menuIndicator(.hidden)
             .accessibilityLabel(onOverview ? "Providers" : "Provider: \(selection.title)").accessibilityIdentifier("cloak.cloud.providerMenu")
 
@@ -390,7 +392,10 @@ struct CloudProviderTopBar: View {
                 HStack(spacing: 8) {
                     Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
                         Label("Overview", systemImage: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
-                            .padding(.horizontal, 12).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
+                            .padding(.horizontal, 11).frame(height: 28)
+                            .background(onOverview ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(onOverview ? Color.accentColor.opacity(0.40) : Color.primary.opacity(0.10), lineWidth: 0.75))
+                            .foregroundStyle(onOverview ? Color.accentColor : Color.primary)
                     }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize(horizontal: true, vertical: false).accessibilityIdentifier("cloak.cloud.overviewTab")
                     providerMenu.fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 12); RegentsAgentsButton(); NetworkTrafficSigil()
@@ -398,12 +403,15 @@ struct CloudProviderTopBar: View {
                 HStack(spacing: 6) {
                     Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
                         Image(systemName: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
-                            .padding(.horizontal, 9).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
+                            .padding(.horizontal, 9).frame(height: 28)
+                            .background(onOverview ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(onOverview ? Color.accentColor.opacity(0.40) : Color.primary.opacity(0.10), lineWidth: 0.75))
+                            .foregroundStyle(onOverview ? Color.accentColor : Color.primary)
                     }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize().accessibilityLabel("Overview").accessibilityIdentifier("cloak.cloud.overviewTab")
                     providerMenu.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     RegentsAgentsButton(); NetworkTrafficSigil()
                 }
-            }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
+            }.padding(.horizontal, 14).frame(minHeight: 44).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()
         }
     }
@@ -427,7 +435,7 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
-            }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
+            }.padding(.horizontal, 14).frame(minHeight: 44).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()
         }
     }

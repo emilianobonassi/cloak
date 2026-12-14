@@ -12,10 +12,14 @@ struct RegentsAgentsButton: View {
         let label = prominent ? "Pair agent" : "Agents"
         Button { AppDelegate.current?.mainSelection.activeSheet = .agents(agentID) } label: {
             ViewThatFits(in: .horizontal) {
-                Label(label, systemImage: "person.crop.circle.badge.plus").fixedSize()
-                Image(systemName: "person.crop.circle.badge.plus")
+                Label(label, systemImage: "person.crop.circle.badge.plus").font(.caption.weight(.medium)).fixedSize()
+                Image(systemName: "person.crop.circle.badge.plus").font(.caption.weight(.medium))
             }
-        }.buttonStyle(CloakPushButtonStyle(prominent: prominent)).controlSize(.small)
+            .padding(.horizontal, 9).frame(height: 26)
+            .background(prominent ? Color.accentColor : Color.primary.opacity(0.06), in: Capsule())
+            .overlay(Capsule().strokeBorder(prominent ? Color.clear : Color.primary.opacity(0.10), lineWidth: 0.75))
+            .foregroundStyle(prominent ? Color.white : Color.primary)
+        }.buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08, suppressHover: prominent))
             .accessibilityLabel(label).accessibilityIdentifier("cloak.agents.open").tip("Pair a Regents agent or check permissions")
     }
 }
@@ -36,7 +40,7 @@ struct RegentsAgentsPanel: View {
     private var torNeeded: Bool { settings.regentsTorNeeded }
 
     var body: some View {
-        ActionSheetChrome(title: "Agents", subtitle: "Pairing links an agent to your Regents account. Set app permissions separately in Cloak Incognito.", symbol: "person.2", height: 460, onDismissRequest: close) {
+        ActionSheetChrome(title: "Agents", subtitle: "Pairing links an agent to your Regents account. Manage local app access and permissions in Connected Apps.", symbol: "person.2", height: 460, onDismissRequest: close) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let agents {
@@ -59,7 +63,7 @@ struct RegentsAgentsPanel: View {
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading).disabled(busy)
             }
         } footer: {
-            Button("Open Cloak Incognito") {
+            Button("Open Connected Apps") {
                 close()
                 let origin = selection.sphere
                 selection.connectedAppsTab = .apps

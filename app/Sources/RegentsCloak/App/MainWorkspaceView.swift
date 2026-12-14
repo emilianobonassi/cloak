@@ -290,6 +290,7 @@ struct MainWorkspaceView: View {
         }
         .cloakThemeSurface(settings)
         .textSelection(.enabled)
+        .disclosureGroupStyle(CloakDisclosureGroupStyle())
         .onChange(of: settings.hiddenSpheres) { _, _ in
             if !settings.isSphereVisible(.privateFunds) {
                 PrivateFundsLifecycle.shared.deactivateAll(reason: .sphereHidden) { selection.privateRail = .defaultRail }
@@ -306,6 +307,7 @@ struct MainWorkspaceView: View {
                 }
             }
             .textSelection(.enabled)
+            .disclosureGroupStyle(CloakDisclosureGroupStyle())
         }
         .bugReportCornerButton()
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -369,7 +371,7 @@ private struct CompactAppRail: View {
         let visibleSpheres = CloakSphere.allCases.filter { settings.isSphereVisible($0) }
         let pendingProposals = proposals.totalNeedingAttention
         VStack(spacing: compact ? 3 : 4) {
-            Spacer().frame(height: 36)
+            Spacer().frame(height: 44)
             ForEach(visibleSpheres) { sphere in
                 let appsBadgeCount = pendingProposals > 0 ? pendingProposals : (settings.doorPaused ? 0 : door.liveActiveGrants.count)
                 let appsBadgeColor: Color = pendingProposals > 0 ? .orange : .green
@@ -478,7 +480,7 @@ struct ConnectedAppsWorkspaceView: View {
     @Bindable var selection: MainWindowSelection; @Bindable var settingsSelection: SettingsView.Selection
     var body: some View {
         VStack(spacing: 0) {
-            SettingsSubTabBar(tabs: ConnectedAppsTab.allCases, selection: $selection.connectedAppsTab, title: \.rawValue, emphasizePairing: true)
+            SettingsSubTabBar(tabs: ConnectedAppsTab.allCases, selection: $selection.connectedAppsTab, title: \.rawValue)
             AppKitPaneDeck(selection: selection.connectedAppsTab) { AnyView(content(for: $0)) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

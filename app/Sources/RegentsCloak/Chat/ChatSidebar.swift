@@ -31,10 +31,11 @@ struct Sidebar: View {
                         .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 9).padding(.vertical, 6)
+            .padding(.horizontal, 9).padding(.vertical, 5)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
-            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 6)
+            .padding(.horizontal, 10).frame(maxWidth: .infinity).frame(height: 44).background(.bar)
+            Divider()
 
             Button { chat.newConversation(choosingModel: true) } label: {
                 HStack(spacing: 7) {
@@ -49,7 +50,7 @@ struct Sidebar: View {
             }
             .buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.98, hoverOpacity: 0.05)).textSelection(.disabled).disabled(!chat.isOpen).onHover { hoveringNewChat = $0 }
             .tip("Start a new chat (⌘N)").accessibilityLabel("New Chat").accessibilityAddTraits(isNewChatActive ? .isSelected : [])
-            .padding(.horizontal, 10).padding(.bottom, 6)
+            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 6)
 
             ProjectSwitcherRow(chat: chat).padding(.horizontal, 10).padding(.bottom, 6)
 
@@ -194,11 +195,11 @@ private struct ProjectSwitcherRow: View {
                 Image(systemName: "folder.badge.gearshape").font(.caption.weight(.medium)).foregroundStyle(active != nil ? Color.accentColor : Color.secondary).accessibilityHidden(true)
                 Text(active?.name ?? "No Project").font(.caption.weight(active != nil ? .semibold : .medium)).foregroundStyle(active != nil ? Color.primary : Color.secondary).lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                Image(systemName: "chevron.down").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
             }
             .padding(.horizontal, 10).padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(active != nil ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03)))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active != nil ? Color.accentColor.opacity(0.28) : Color.primary.opacity(0.07), lineWidth: 0.75))
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(active != nil ? 0.055 : 0.03)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(active != nil ? 0.11 : 0.07), lineWidth: 0.75))
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).hover(RoundedRectangle(cornerRadius: 7, style: .continuous))

@@ -58,7 +58,7 @@ struct ActionSheetChrome<HeaderTrailing: View, Content: View, Footer: View>: Vie
             HStack(spacing: 10) { footer() }.padding(.horizontal, 18).padding(.vertical, 12)
         }
         .frame(minWidth: minWidth ?? min(width, 320), idealWidth: width, maxWidth: width, minHeight: minHeight ?? height.map { min($0, 440) }, idealHeight: height)
-        .frame(maxHeight: maxHeight).textSelection(.enabled).buttonStyle(.cloakPush).dismissOnSheetRequest(onDismissRequest)
+        .frame(maxHeight: maxHeight).textSelection(.enabled).disclosureGroupStyle(CloakDisclosureGroupStyle()).buttonStyle(.cloakPush).dismissOnSheetRequest(onDismissRequest)
     }
 }
 
@@ -308,6 +308,45 @@ struct CodeSnippetBox: View {
             Text(code).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator))
             if let caption { Text(caption).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+}
+
+/// Makes the entire disclosure header row (chevron + label + container) clickable on macOS.
+struct CloakDisclosureGroupStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        DisclosureBody(configuration: configuration)
+    }
+
+    private struct DisclosureBody: View {
+        let configuration: Configuration
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(reduceMotion ? nil : Motion.quick) { configuration.isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                        configuration.label
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.995, hoverOpacity: 0.06, outset: 3))
+                .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
+                if configuration.isExpanded {
+                    configuration.content
+                        .padding(.leading, 18)
+                }
+            }
         }
     }
 }

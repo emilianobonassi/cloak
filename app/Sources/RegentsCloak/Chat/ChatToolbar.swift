@@ -213,13 +213,17 @@ struct TitlebarModePill: View {
             HStack(spacing: 5) {
                 if let logo = CloudProviderLogo.forChat(kind: kind, providerName: primaryPlaceLabel) { CloudProviderLogo(provider: logo, size: 14) }
                 else { Image(systemName: kind.symbol).imageScale(.small).foregroundStyle(kind.tint).accessibilityHidden(true) }
-                Text(primaryPlaceLabel).fontWeight(.medium).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                Text(primaryPlaceLabel).font(.callout.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
-                Text(modelLabel).foregroundStyle(contrast == .increased ? Color.primary : Color.secondary).lineLimit(1).truncationMode(.tail).frame(minWidth: 0)
-                Image(systemName: "chevron.down").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
-            }.fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8).padding(.vertical, 4)
+                Text(modelLabel).font(.callout).foregroundStyle(contrast == .increased ? Color.primary : Color.secondary).lineLimit(1).truncationMode(.tail).frame(minWidth: 0)
+                Image(systemName: "chevron.down").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10).frame(height: 28)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
         }
-        .buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.97, hoverOpacity: 0.08))
+        .buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.98, hoverOpacity: 0.06))
         .arrivalPulse(kind == .llama ? .localChatComposer : .cloudChatComposer, cornerRadius: 8)
         .popover(isPresented: $chat.showingModelPicker, arrowEdge: .bottom) {
             HStack(alignment: .top, spacing: 0) {
@@ -248,7 +252,7 @@ struct TitlebarModePill: View {
                         if chat.settings.effectiveSecurityProfile == .privateCloud { Divider(); suggestionsSection }
                         Divider()
                         HStack(spacing: 12) {
-                            Button("Local Models…") { chat.showingModelPicker = false; showLlamaSettings() }.buttonStyle(.link)
+                            Button("Download More Models…") { chat.showingModelPicker = false; showLlamaSettings() }.buttonStyle(.link)
                             if chat.settings.effectiveSecurityProfile.allowsAnyCloud {
                                 Button("Cloud AI…") { chat.showingModelPicker = false; AppDelegate.current?.showCloudAndFunds() }.buttonStyle(.link)
                             }
@@ -289,26 +293,32 @@ struct TitlebarModePill: View {
         return bytes.formatted(.byteCount(style: .file))
     }
 
+    /// Shows installed and in-progress local models here; the full hardware-ranked catalog lives in Local → Models.
     private var pickerDownloads: [ModelDownload] {
-        let chatDls = chat.downloads.filter { !$0.rewords && $0.fits }, hw = MacHardwareProfile.current
+        let chatDls = chat.downloads.filter { !$0.rewords && $0.fits }
+        let ready = chatDls.filter { $0.state == .installed || $0.hasTransfer }
+        if !ready.isEmpty { return ready }
+        let hw = MacHardwareProfile.current
         let tier: LocalChipTier = switch hw.tier { case .base: .base; case .pro: .pro; case .max: .max; case .ultra: .ultra }
-        let activeName = chat.answerDownload?.model.name
-        var ordered: [ModelDownload] = [], seen: Set<String> = []
-        for role in [LocalModelRole.everyday, .fastSmall, .codingTools] {
-            if let id = LocalModelCatalog.recommended(for: role, memoryGiB: hw.memoryGiB, chipTier: tier, chipGeneration: hw.generation)?.builtInModelName,
-               let dl = chatDls.first(where: { $0.model.name == id }), seen.insert(id).inserted { ordered.append(dl) }
+        if let recID = LocalModelCatalog.recommended(for: .everyday, memoryGiB: hw.memoryGiB, chipTier: tier, chipGeneration: hw.generation)?.builtInModelName,
+           let rec = chatDls.first(where: { $0.model.name == recID }) {
+            return [rec]
         }
-        for dl in chatDls where (dl.state == .installed || dl.hasTransfer || dl.model.name == activeName) && seen.insert(dl.model.name).inserted { ordered.append(dl) }
-        return ordered.isEmpty ? chatDls : ordered
+        return chatDls.first.map { [$0] } ?? []
     }
 
     private var localSection: some View {
         let pinnedSet = Set(chat.settings.pinnedLocalModels)
         let availableDls = pickerDownloads
+        let hasInstalled = availableDls.contains { $0.state == .installed }
         let pinnedDls = availableDls.filter { pinnedSet.contains($0.model.name) }
         let otherDls = availableDls.filter { !pinnedSet.contains($0.model.name) }
         return VStack(alignment: .leading, spacing: 4) {
-            Text(Chat.Kind.llama.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 6)
+            HStack {
+                Text(hasInstalled ? "Installed Local Models" : "Local · Starter Model").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Browse All…") { chat.showingModelPicker = false; showLlamaSettings() }.buttonStyle(.link).font(.caption2)
+            }.padding(.horizontal, 6)
             ForEach(pinnedDls, id: \.model.name) { localRow(for: $0, pinned: true) }
             if !pinnedDls.isEmpty && !otherDls.isEmpty { Divider().opacity(0.45).padding(.vertical, 2) }
             ForEach(otherDls, id: \.model.name) { localRow(for: $0, pinned: false) }

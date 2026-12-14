@@ -86,15 +86,24 @@ struct RegentsWorkspaceView: View {
             HStack(spacing: 0) {
                 if geo.size.width >= 940 { sidebar.frame(width: 192).background(.bar); Divider() }
                 VStack(spacing: 0) {
-                    if geo.size.width < 940 {
-                        Picker(selection: $session.slug) {
-                            ForEach(session.catalog, id: \.kind) { entry in
-                                Text(entry.title).tag(entry.kind).accessibilityIdentifier("cloak.regents.product.\(entry.kind)")
-                            }
-                        } label: { HStack(spacing: 7) { RegentsMarkGlyph(width: 15); Text("Regents") }.foregroundStyle(.secondary) }
-                        .pickerStyle(.menu).padding(12)
-                        Divider()
+                    HStack(spacing: 10) {
+                        if geo.size.width < 940 {
+                            Picker(selection: $session.slug) {
+                                ForEach(session.catalog, id: \.kind) { entry in
+                                    Text(entry.title).tag(entry.kind).accessibilityIdentifier("cloak.regents.product.\(entry.kind)")
+                                }
+                            } label: { HStack(spacing: 7) { RegentsMarkGlyph(width: 15); Text("Regents") }.foregroundStyle(.secondary) }
+                            .pickerStyle(.menu).fixedSize()
+                        } else {
+                            let activeTitle = session.catalog.first(where: { $0.kind == slug })?.title ?? "Regents"
+                            HStack(spacing: 7) { RegentsMarkGlyph(width: 14); Text(activeTitle).font(.headline).lineLimit(1) }
+                        }
+                        Spacer(minLength: 8)
+                        RegentsAgentsButton(agentID: slug == "siwa" ? chosen?.input : nil)
+                        NetworkTrafficSigil()
                     }
+                    .padding(.horizontal, 14).frame(minHeight: 44).background(.bar)
+                    Divider()
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
                             if let product = session.catalog.first(where: { $0.kind == slug }) { content(product) }
@@ -173,7 +182,6 @@ struct RegentsWorkspaceView: View {
             Text(product.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             TMFlowLayout(spacing: 8) {
-                RegentsAgentsButton(prominent: slug == "today" || slug == "siwa", agentID: slug == "siwa" ? chosen?.input : nil)
                 web(product.url, ["defend": "Open CLI guide", "mobile": "Open mobile guide", "cloak": "Open Cloak guide", "siwa": "Manage on Regents"][slug] ?? "Open \(product.title)")
             }
         }

@@ -10,17 +10,21 @@ private struct EmptyChatHeader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             if let providerLogo { CloudProviderLogo(provider: providerLogo, size: 28) }
             else { Image(systemName: mode.symbol).font(.title).foregroundStyle(mode.tint).accessibilityHidden(true) }
-            Text(mode.name).font(.title3.weight(.semibold))
-            HStack(spacing: 2) {
-                Text(servedByAnotherApp ? "\(model) · served by another app" : model)
-                if servedByAnotherApp { InfoButton("Another app", note: "Cloak can't check what that app sends out.") }
-            }.font(.callout).foregroundStyle(.secondary)
-            if tone != .ready || landed {
+            Text(mode == .llama ? "Ask anything privately" : mode.name).font(.title3.weight(.semibold))
+            if servedByAnotherApp {
+                HStack(spacing: 2) {
+                    Text("\(model) · served by another app")
+                    InfoButton("Another app", note: "Cloak can't check what that app sends out.")
+                }.font(.callout).foregroundStyle(.secondary)
+            } else if mode != .llama {
+                Text(model).font(.callout).foregroundStyle(.secondary)
+            }
+            if (tone != .ready && status != "Installed") || landed {
                 HStack(spacing: 6) {
-                    if tone != .ready { StatusPill(status, tone) }
+                    if tone != .ready && status != "Installed" { StatusPill(status, tone) }
                     if landed { DoneTick() }
                 }
             }

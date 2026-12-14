@@ -53,19 +53,20 @@ struct LocalWorkspaceView: View {
             })
             let tabs = activePillar.subPages
             if tabs.count > 1 {
-                HStack(spacing: 6) {
-                    ForEach(tabs) { tab in
-                        let selected = activePage == tab
-                        Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection.page = tab } } label: {
-                            Text(tab.rawValue).font(.caption.weight(selected ? .semibold : .medium)).padding(.horizontal, 10).padding(.vertical, 4)
-                                .background {
-                                    if selected { Capsule().fill(Color.accentColor.opacity(0.16)).overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.75)).matchedGeometryEffect(id: "localSubPageActive", in: subPageNS) }
-                                    else { Capsule().fill(Color.primary.opacity(0.045)) }
-                                }.foregroundStyle(selected ? Color.accentColor : .secondary)
-                        }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: selected)).accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                    Spacer()
-                }.padding(.horizontal, 16).padding(.vertical, 7)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(tabs) { tab in
+                            let selected = activePage == tab
+                            Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection.page = tab } } label: {
+                                Text(tab.rawValue).font(.caption.weight(selected ? .semibold : .medium)).lineLimit(1).fixedSize().padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background {
+                                        if selected { Capsule().fill(Color.accentColor.opacity(0.16)).overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.75)).matchedGeometryEffect(id: "localSubPageActive", in: subPageNS) }
+                                        else { Capsule().fill(Color.primary.opacity(0.045)) }
+                                    }.foregroundStyle(selected ? Color.accentColor : .secondary)
+                            }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: selected)).accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }.padding(.horizontal, 14).padding(.vertical, 7)
+                }
                 Divider()
             }
             AppKitPaneDeck(selection: activePage) { AnyView(pageContent(for: $0)) }.frame(maxWidth: .infinity, maxHeight: .infinity)

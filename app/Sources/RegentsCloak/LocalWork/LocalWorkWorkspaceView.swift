@@ -391,6 +391,7 @@ private struct LocalWorkHeaderBar: View {
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.callout)
+                        .foregroundStyle(.secondary)
                         .padding(5)
                 }
                 .buttonStyle(.tactile(cornerRadius: 6))
@@ -425,7 +426,7 @@ private struct LocalWorkHeaderBar: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                TMFlowLayout(spacing: 8) {
+                HStack(spacing: 8) {
                     if let stopDarkbloom {
                         Button(role: .destructive, action: stopDarkbloom) { Label("Stop Darkbloom", systemImage: "stop.circle.fill") }
                             .controlSize(.small).fixedSize().tip("Immediately stop Darkbloom compute serving.")
@@ -437,8 +438,8 @@ private struct LocalWorkHeaderBar: View {
                     RegentsAgentsButton(); NetworkTrafficSigil()
                 }.layoutPriority(1)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
             .frame(maxWidth: .infinity)
             .background(.bar)
             Divider()
