@@ -29,6 +29,7 @@ pub mod agent_task;
 pub mod agents;
 pub mod ai_profile;
 pub mod app_platform;
+pub mod approval_contract;
 pub mod arkhai;
 pub mod attachments;
 pub mod benchmarks;
@@ -115,6 +116,10 @@ pub use agent_home::{
 pub use agent_task::{
     AgentStep, PiEvent, RUNNER_MAX_FRAME_BYTES, RunnerExit, RunnerRequest, RunnerStop, TaskEnd,
     TaskLines, run_task,
+};
+pub use approval_contract::{
+    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError, ApprovalStage,
+    ExecutionRevalidationInput, verify_approval_binding_for_execution,
 };
 pub use agents::{
     AgentAutoWirer, AgentError, ContextMcpWireOutcome, DetectedCodingTool, HarnessLaunchMode,

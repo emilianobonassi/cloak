@@ -40,6 +40,13 @@ var (
 	sha256HexRegex          = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	defaultMeshCapabilities = []string{"chat", "stream", "models", "embeddings", "decisions"}
 	allowedDeviceKinds      = map[string]bool{"phone": true, "desktop": true}
+	allowedApprovalStages = map[string]bool{
+		"claimOrFund": true, "finalPublish": true, "execute": true, "configure": true,
+	}
+	allowedDeviceGrantScopes = map[string]bool{
+		"approvals:sign": true, "control:lockdown": true, "work:monitor": true,
+		"chat:mesh": true, "guardian:backup": true,
+	}
 	allowedCapabilities     = map[string]bool{
 		"chat": true, "stream": true, "models": true, "embeddings": true, "decisions": true,
 		"wallets": true, "approvals": true, "control": true, "screenshots": true, "transfers": true,
@@ -342,7 +349,36 @@ func validDevicePublicKey(raw string) bool {
 	return err == nil
 }
 
-func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, decision string) bool {
+// approvalBindingV3 mirrors Rust `approval_contract::ApprovalBindingV3` with fields
+// ordered strictly by RFC 8785 UTF-16 key order for deterministic canonical JCS serialization.
+type approvalBindingV3 struct {
+	ApprovalID           string `json:"approvalId"`
+	ApprovingDeviceID    string `json:"approvingDeviceId"`
+	ApprovingPrincipalID string `json:"approvingPrincipalId"`
+	ArtifactOrArgsSha256 string `json:"artifactOrArgsSha256"`
+	ChallengeNonce       string `json:"challengeNonce"`
+	Currency             string `json:"currency"`
+	Destination          string `json:"destination"`
+	ExpiresAtRfc3339     string `json:"expiresAtRfc3339"`
+	MaxCostMicroUsd      uint64 `json:"maxCostMicroUsd"`
+	OperationKind        string `json:"operationKind"`
+	PolicyEpoch          uint64 `json:"policyEpoch"`
+	PostureHash          string `json:"postureHash"`
+	SchemaVersion        uint32 `json:"schemaVersion"`
+	Stage                string `json:"stage"`
+}
+
+func canonicalApprovalBindingV3Bytes(b approvalBindingV3) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(b); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+func verifyPayloadWithPublicKey(pubKeyStr, sigStr string, payloads [][]byte) bool {
 	pub, err := parseDevicePublicKey(pubKeyStr)
 	if err != nil {
 		return false
@@ -350,11 +386,6 @@ func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, deci
 	sig, err := decodeKeyOrSigBytes(sigStr)
 	if err != nil {
 		return false
-	}
-	idLower := strings.ToLower(approvalID)
-	payloads := [][]byte{
-		[]byte(idLower + "|" + challengeNonce + "|" + decision),
-		[]byte(idLower + challengeNonce + decision),
 	}
 	switch k := pub.(type) {
 	case ed25519.PublicKey:
@@ -384,6 +415,25 @@ func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, deci
 	default:
 		return false
 	}
+}
+
+func verifyApprovalBindingV3Signature(pubKeyStr, sigStr string, binding approvalBindingV3, decision string) bool {
+	canon, err := canonicalApprovalBindingV3Bytes(binding)
+	if err != nil {
+		return false
+	}
+	// Accept either decision-prefixed canonical bytes ("v3|<decision>|<jcs>") or raw canonical JCS bytes.
+	prefixed := append([]byte("v3|"+strings.ToLower(strings.TrimSpace(decision))+"|"), canon...)
+	return verifyPayloadWithPublicKey(pubKeyStr, sigStr, [][]byte{prefixed, canon})
+}
+
+func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, decision string) bool {
+	idLower := strings.ToLower(approvalID)
+	payloads := [][]byte{
+		[]byte(idLower + "|" + challengeNonce + "|" + decision),
+		[]byte(idLower + challengeNonce + decision),
+	}
+	return verifyPayloadWithPublicKey(pubKeyStr, sigStr, payloads)
 }
 
 var (
@@ -656,51 +706,68 @@ func validateOptionalPrivacyMetadata(kind string, meta *approvalPrivacyMetadata)
 }
 
 type approvalCreateInput struct {
-	ID                 string                   `json:"id"`
-	Kind               string                   `json:"kind"`
-	Title              string                   `json:"title"`
-	Summary            string                   `json:"summary"`
-	AmountMicroUSD     uint64                   `json:"amountMicroUSD"`
-	FormattedAmount    string                   `json:"formattedAmount"`
-	SourceRail         string                   `json:"sourceRail"`
-	DestinationRail    string                   `json:"destinationRail"`
-	DestinationAddress *string                  `json:"destinationAddress,omitempty"`
-	Reason             string                   `json:"reason"`
-	TTLSeconds         int                      `json:"ttlSeconds,omitempty"`
-	PrivacyMetadata    *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
+	ID                   string                   `json:"id"`
+	Kind                 string                   `json:"kind"`
+	Title                string                   `json:"title"`
+	Summary              string                   `json:"summary"`
+	AmountMicroUSD       uint64                   `json:"amountMicroUSD"`
+	FormattedAmount      string                   `json:"formattedAmount"`
+	SourceRail           string                   `json:"sourceRail"`
+	DestinationRail      string                   `json:"destinationRail"`
+	DestinationAddress   *string                  `json:"destinationAddress,omitempty"`
+	Reason               string                   `json:"reason"`
+	TTLSeconds           int                      `json:"ttlSeconds,omitempty"`
+	PrivacyMetadata      *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
+	SchemaVersion        uint32                   `json:"schemaVersion,omitempty"`
+	Stage                string                   `json:"stage,omitempty"`
+	ArtifactOrArgsSha256 string                   `json:"artifactOrArgsSha256,omitempty"`
+	Currency             string                   `json:"currency,omitempty"`
+	PolicyEpoch          uint64                   `json:"policyEpoch,omitempty"`
+	PostureHash          string                   `json:"postureHash,omitempty"`
+	ApprovingPrincipalID string                   `json:"approvingPrincipalId,omitempty"`
 }
 
 type approvalRecord struct {
-	ID                 string                   `json:"id"`
-	Kind               string                   `json:"kind"`
-	Title              string                   `json:"title"`
-	Summary            string                   `json:"summary"`
-	AmountMicroUSD     uint64                   `json:"amountMicroUSD"`
-	FormattedAmount    string                   `json:"formattedAmount"`
-	SourceRail         string                   `json:"sourceRail"`
-	DestinationRail    string                   `json:"destinationRail"`
-	DestinationAddress *string                  `json:"destinationAddress"`
-	Reason             string                   `json:"reason"`
-	DeviceName         string                   `json:"deviceName"`
-	Status             string                   `json:"status"`
-	CreatedAt          string                   `json:"createdAt"`
-	ExpiresAt          string                   `json:"expiresAt"`
-	ChallengeNonce     string                   `json:"challengeNonce"`
-	PrivacyMetadata    *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
-	DecidedAt          *string                  `json:"decidedAt,omitempty"`
-	DecidedByDevice    *string                  `json:"decidedByDevice,omitempty"`
-	BiometricVerified  bool                     `json:"biometricVerified,omitempty"`
-	Signature          *string                  `json:"signature,omitempty"`
-	Note               *string                  `json:"note,omitempty"`
+	ID                   string                   `json:"id"`
+	Kind                 string                   `json:"kind"`
+	Title                string                   `json:"title"`
+	Summary              string                   `json:"summary"`
+	AmountMicroUSD       uint64                   `json:"amountMicroUSD"`
+	FormattedAmount      string                   `json:"formattedAmount"`
+	SourceRail           string                   `json:"sourceRail"`
+	DestinationRail      string                   `json:"destinationRail"`
+	DestinationAddress   *string                  `json:"destinationAddress"`
+	Reason               string                   `json:"reason"`
+	DeviceName           string                   `json:"deviceName"`
+	Status               string                   `json:"status"`
+	CreatedAt            string                   `json:"createdAt"`
+	ExpiresAt            string                   `json:"expiresAt"`
+	ChallengeNonce       string                   `json:"challengeNonce"`
+	PrivacyMetadata      *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
+	SchemaVersion        uint32                   `json:"schemaVersion,omitempty"`
+	Stage                string                   `json:"stage,omitempty"`
+	ArtifactOrArgsSha256 string                   `json:"artifactOrArgsSha256,omitempty"`
+	Currency             string                   `json:"currency,omitempty"`
+	PolicyEpoch          uint64                   `json:"policyEpoch,omitempty"`
+	PostureHash          string                   `json:"postureHash,omitempty"`
+	ApprovingPrincipalID string                   `json:"approvingPrincipalId,omitempty"`
+	DecidedAt            *string                  `json:"decidedAt,omitempty"`
+	DecidedByDevice      *string                  `json:"decidedByDevice,omitempty"`
+	BiometricVerified    bool                     `json:"biometricVerified,omitempty"`
+	Signature            *string                  `json:"signature,omitempty"`
+	Note                 *string                  `json:"note,omitempty"`
 }
 
 type approvalDecisionRequest struct {
-	Decision          string  `json:"decision"`
-	ChallengeNonce    string  `json:"challengeNonce"`
-	BiometricVerified bool    `json:"biometricVerified"`
-	DecidedByDevice   string  `json:"decidedByDevice"`
-	Signature         *string `json:"signature,omitempty"`
-	Note              *string `json:"note,omitempty"`
+	Decision                string  `json:"decision"`
+	ChallengeNonce          string  `json:"challengeNonce"`
+	BiometricVerified       bool    `json:"biometricVerified"`
+	DecidedByDevice         string  `json:"decidedByDevice"`
+	Signature               *string `json:"signature,omitempty"`
+	SignaturePayloadVersion int     `json:"signaturePayloadVersion,omitempty"`
+	ApprovingDeviceID       string  `json:"approvingDeviceId,omitempty"`
+	ExpectedPolicyEpoch     *uint64 `json:"expectedPolicyEpoch,omitempty"`
+	Note                    *string `json:"note,omitempty"`
 }
 
 type approvalDecisionResponse struct {
@@ -708,6 +775,8 @@ type approvalDecisionResponse struct {
 	Status            string `json:"status"`
 	DecidedAt         string `json:"decidedAt"`
 	BiometricVerified bool   `json:"biometricVerified"`
+	DeliveryState     string `json:"deliveryState"`
+	PolicyEpoch       uint64 `json:"policyEpoch,omitempty"`
 }
 
 func (s *server) nowTime() time.Time {
@@ -814,6 +883,17 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 	if findApproval(approvals, idLower) >= 0 {
 		return nil, errors.New("approval ID already exists")
 	}
+	if in.SchemaVersion == 3 {
+		if !allowedApprovalStages[in.Stage] {
+			return nil, errors.New("ApprovalBindingV3 requires valid stage (claimOrFund, finalPublish, execute, configure)")
+		}
+		if !strings.HasPrefix(in.ArtifactOrArgsSha256, "sha256:") || len(in.ArtifactOrArgsSha256) != 71 {
+			return nil, errors.New("ApprovalBindingV3 requires valid sha256 artifactOrArgsSha256")
+		}
+		if !strings.HasPrefix(in.PostureHash, "sha256:") || len(in.PostureHash) != 71 {
+			return nil, errors.New("ApprovalBindingV3 requires valid Rust JCS postureHash")
+		}
+	}
 	rec := approvalRecord{
 		ID: idLower, Kind: in.Kind, Title: strings.TrimSpace(in.Title), Summary: strings.TrimSpace(in.Summary),
 		AmountMicroUSD: in.AmountMicroUSD, FormattedAmount: strings.TrimSpace(in.FormattedAmount),
@@ -821,7 +901,9 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 		DestinationAddress: in.DestinationAddress, Reason: strings.TrimSpace(in.Reason),
 		DeviceName: s.desktop, Status: "pending", CreatedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339), ChallengeNonce: token(),
-		PrivacyMetadata: in.PrivacyMetadata,
+		PrivacyMetadata: in.PrivacyMetadata, SchemaVersion: in.SchemaVersion, Stage: in.Stage,
+		ArtifactOrArgsSha256: in.ArtifactOrArgsSha256, Currency: strings.TrimSpace(in.Currency),
+		PolicyEpoch: in.PolicyEpoch, PostureHash: in.PostureHash, ApprovingPrincipalID: strings.TrimSpace(in.ApprovingPrincipalID),
 	}
 	if _, err := marshalRedacted(rec, "approval failed redaction check"); err != nil {
 		return nil, err
@@ -868,6 +950,27 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 			}
 		}
 		reply(w, 200, map[string]any{"approvals": pendingList})
+		return
+	}
+
+	if r.Method == "GET" && uuid.MatchString(subpath) {
+		deviceHash, ok := s.requirePairedLocked(w, r)
+		if !ok {
+			return
+		}
+		defer s.mu.Unlock()
+		_ = s.sweepAndSaveApprovalsLocked(s.nowTime())
+		idx := findApproval(s.store.data.Approvals, subpath)
+		if idx < 0 {
+			http.Error(w, "approval not found", 404)
+			return
+		}
+		raw, err := json.Marshal(s.store.data.Approvals[idx])
+		if err != nil {
+			http.Error(w, "could not encode approval", 500)
+			return
+		}
+		writeSignedJSON(w, 200, deviceHash, raw)
 		return
 	}
 
@@ -926,10 +1029,44 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 		denyCode, denyMsg = 409, "approval already finalized"
 	case subtle.ConstantTimeCompare([]byte(req.ChallengeNonce), []byte(target.ChallengeNonce)) != 1:
 		denyCode, denyMsg = 403, "challenge nonce mismatch"
+	case req.ExpectedPolicyEpoch != nil && target.PolicyEpoch > 0 && *req.ExpectedPolicyEpoch != target.PolicyEpoch:
+		denyCode, denyMsg = 409, "policy_epoch_drift"
 	case strings.TrimSpace(dev.PublicKey) == "":
 		denyCode, denyMsg = 403, "device public key required for approval decisions"
 	case req.Signature == nil || strings.TrimSpace(*req.Signature) == "":
 		denyCode, denyMsg = 403, "approval signature required"
+	case target.SchemaVersion == 3:
+		dest := target.DestinationRail
+		if target.DestinationAddress != nil && strings.TrimSpace(*target.DestinationAddress) != "" {
+			dest = dest + ":" + strings.TrimSpace(*target.DestinationAddress)
+		}
+		devID := strings.TrimSpace(req.ApprovingDeviceID)
+		if devID == "" {
+			devID = dev.Name
+		}
+		currency := target.Currency
+		if currency == "" {
+			currency = "USD"
+		}
+		binding := approvalBindingV3{
+			ApprovalID:           target.ID,
+			ApprovingDeviceID:    devID,
+			ApprovingPrincipalID: target.ApprovingPrincipalID,
+			ArtifactOrArgsSha256: target.ArtifactOrArgsSha256,
+			ChallengeNonce:       target.ChallengeNonce,
+			Currency:             currency,
+			Destination:          dest,
+			ExpiresAtRfc3339:     target.ExpiresAt,
+			MaxCostMicroUsd:      target.AmountMicroUSD,
+			OperationKind:        target.Kind,
+			PolicyEpoch:          target.PolicyEpoch,
+			PostureHash:          target.PostureHash,
+			SchemaVersion:        3,
+			Stage:                target.Stage,
+		}
+		if !verifyApprovalBindingV3Signature(dev.PublicKey, *req.Signature, binding, req.Decision) {
+			denyCode, denyMsg = 403, "invalid ApprovalBindingV3 signature"
+		}
 	case !verifyApprovalSignature(dev.PublicKey, *req.Signature, target.ID, target.ChallengeNonce, req.Decision):
 		denyCode, denyMsg = 403, "invalid approval signature"
 	}
@@ -948,7 +1085,14 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 		return
 	}
 	wakeDesktop()
-	reply(w, 200, approvalDecisionResponse{ID: target.ID, Status: target.Status, DecidedAt: decidedAt, BiometricVerified: target.BiometricVerified})
+	reply(w, 200, approvalDecisionResponse{
+		ID:                target.ID,
+		Status:            target.Status,
+		DecidedAt:         decidedAt,
+		BiometricVerified: target.BiometricVerified,
+		DeliveryState:     "acknowledged",
+		PolicyEpoch:       target.PolicyEpoch,
+	})
 }
 
 // --- .cloakvault Guardian Protocol ---

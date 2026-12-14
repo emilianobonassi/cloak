@@ -45,6 +45,23 @@ public enum WorkControlSocketPath {
 
 // MARK: - Verified External Work Binary Resolver (Malibu / Antseed / Darkbloom / Yukon)
 
+/// Artifact-specific verification boundary so native signed binaries (e.g. Malibu, Darkbloom)
+/// and managed package-manager CLIs (e.g. Antseed npm symlinked scripts) share verification
+/// infrastructure without misapplying native-only rules to interpreted packages.
+public enum WorkBinaryTrustPolicy: Equatable, Sendable {
+    /// Strict native Mach-O binary (`O_NOFOLLOW`, zero symlinks/hardlinks, Apple Developer ID team + identifier).
+    case nativeSigned(DeveloperIDTrustPolicy)
+    /// Managed package-manager CLI (resolves symlink to real package entry, validates package name & runtime boundary).
+    case packageManager(expectedPackageName: String, allowManagedSymlink: Bool, minRuntimeMajor: Int)
+
+    public var allowsSymlinkResolution: Bool {
+        switch self {
+        case .nativeSigned: false
+        case .packageManager(_, let allowManagedSymlink, _): allowManagedSymlink
+        }
+    }
+}
+
 /// Candidate install path for a Work host CLI binary.
 public struct WorkBinaryCandidate: Equatable, Sendable {
     public enum Location: Equatable, Sendable {

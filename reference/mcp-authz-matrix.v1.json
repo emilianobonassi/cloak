@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "policyNote": "Independently reviewed MCP authorization matrix. Adding a tool to app_platform or LocalContextAPI MUST NOT automatically expose it to Remote MCP Bridge leases; default remoteAllowed is false.",
+  "hardBlockedScopes": [
+    "readFinancialInfo",
+    "externalPublication",
+    "modifySecurityPosture"
+  ],
+  "domains": [
+    {
+      "domainId": "core_context",
+      "prefixes": ["cloak_get_", "cloak_search_", "cloak_write_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [
+        "cloak_get_profile",
+        "cloak_search_library",
+        "cloak_get_memory",
+        "cloak_get_projects",
+        "cloak_write_draft"
+      ],
+      "requiresProposalForMutations": false,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "taskmarket",
+      "prefixes": ["cloak_tm_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [
+        "cloak_tm_status",
+        "cloak_tm_list_tasks",
+        "cloak_tm_get_task",
+        "cloak_tm_list_submissions",
+        "cloak_tm_inspect_submission",
+        "cloak_tm_abstract_task",
+        "cloak_tm_draft_task_request",
+        "cloak_tm_register_holdout_suite",
+        "cloak_tm_deabstract_submission",
+        "cloak_tm_stage_and_check",
+        "cloak_tm_propose_action",
+        "cloak_tm_list_ops",
+        "cloak_tm_get_op",
+        "cloak_tm_action_queue",
+        "cloak_tm_poll_events",
+        "cloak_tm_reconcile_op",
+        "cloak_tm_search_playbooks",
+        "cloak_tm_record_dead_end",
+        "cloak_tm_notify_match"
+      ],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "science_bio_mol",
+      "prefixes": ["cloak_bio_", "cloak_mol_", "cloak_science_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "notebooks",
+      "prefixes": ["cloak_notebook_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "local_ai",
+      "prefixes": [
+        "cloak_models_",
+        "cloak_sessions_",
+        "cloak_kv_cache_",
+        "cloak_lora_",
+        "cloak_speculative_",
+        "cloak_routines_"
+      ],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "agent_home_packs",
+      "prefixes": ["cloak_pack_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "imd",
+      "prefixes": ["cloak_imd_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "arkhai",
+      "prefixes": ["cloak_arkhai_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "pearl",
+      "prefixes": ["cloak_pearl_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "regents_work",
+      "prefixes": ["cloak_regents_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    },
+    {
+      "domainId": "malibu",
+      "prefixes": ["cloak_malibu_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "consolidation-wp2"
+    }
+  ]
+}

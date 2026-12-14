@@ -1,0 +1,344 @@
+//! Exact-effect approval contract (`ApprovalBindingV3`) shared across Rust policy authority,
+//! macOS/Windows/Linux desktop shells, Go `handoff/` bridge, and Regents Mobile (iOS/Android).
+//!
+//! # Invariants
+//! 1. **Authentication != Authorization:** Biometric/owner presence does not authorize an arbitrary
+//!    action; every consequential execution must bind to an exact `ApprovalBindingV3` digest.
+//! 2. **Execution-Time Revalidation:** Immediately before signing, network dispatch, secret release,
+//!    process launch, or publication (including after restarts or queued delays), the executor must
+//!    revalidate `policy_epoch`, `posture_hash`, `artifact_or_args_sha256`, `destination`,
+//!    `max_cost_micro_usd`, `stage`, and `expires_at_rfc3339` against live state.
+//! 3. **Two-Stage Claim vs. Publish Separation:** A `ClaimOrFund` approval can never authorize
+//!    `FinalPublish` when the final artifact did not exist at claim time.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::agent_home::PolicySnapshot;
+use crate::jcs::{canonical_jcs_bytes, sha256_prefixed_jcs};
+
+pub const APPROVAL_BINDING_SCHEMA_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalStage {
+    ClaimOrFund,
+    FinalPublish,
+    Execute,
+    Configure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalBindingV3 {
+    pub schema_version: u32,
+    pub approval_id: Uuid,
+    pub operation_kind: String,
+    pub stage: ApprovalStage,
+    pub destination: String,
+    pub artifact_or_args_sha256: String,
+    pub max_cost_micro_usd: u64,
+    pub currency: String,
+    pub expires_at_rfc3339: String,
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    pub challenge_nonce: String,
+    pub approving_principal_id: Uuid,
+    pub approving_device_id: String,
+}
+
+impl ApprovalBindingV3 {
+    /// RFC 8785 JCS canonical UTF-8 bytes signed by desktop or mobile hardware keys.
+    pub fn canonical_jcs_bytes(&self) -> Result<Vec<u8>, crate::jcs::JcsError> {
+        canonical_jcs_bytes(self)
+    }
+
+    /// Deterministic `"sha256:<hex>"` digest over RFC 8785 JCS bytes.
+    pub fn canonical_sha256(&self) -> Result<String, crate::jcs::JcsError> {
+        sha256_prefixed_jcs(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRevalidationInput<'a> {
+    pub live_policy: &'a PolicySnapshot,
+    pub expected_operation_kind: &'a str,
+    pub expected_stage: ApprovalStage,
+    pub expected_destination: &'a str,
+    pub live_artifact_or_args_sha256: &'a str,
+    pub actual_cost_micro_usd: u64,
+    pub expected_currency: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApprovalRevalidationError {
+    #[error("unsupported approval schema version {0} (expected 3)")]
+    UnsupportedSchema(u32),
+    #[error("approval expired at {expires_at}")]
+    Expired { expires_at: String },
+    #[error("policy epoch drifted (approved={approved}, live={live})")]
+    PolicyEpochDrift { approved: u64, live: u64 },
+    #[error("policy posture hash drifted")]
+    PostureHashDrift,
+    #[error("operation kind mismatch (approved={approved}, expected={expected})")]
+    OperationMismatch { approved: String, expected: String },
+    #[error("approval stage mismatch (approved={approved:?}, expected={expected:?}); claim/funding cannot authorize final publication")]
+    StageMismatch { approved: ApprovalStage, expected: ApprovalStage },
+    #[error("destination mismatch")]
+    DestinationMismatch,
+    #[error("artifact or arguments SHA-256 digest mismatch")]
+    ArtifactDigestMismatch,
+    #[error("cost {actual} micro-USD exceeds approved ceiling {approved_max} micro-USD")]
+    CostLimitExceeded { approved_max: u64, actual: u64 },
+    #[error("currency mismatch (approved={approved}, expected={expected})")]
+    CurrencyMismatch { approved: String, expected: String },
+    #[error("invalid binding field: {0}")]
+    InvalidField(&'static str),
+}
+
+impl ApprovalRevalidationError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedSchema(_) => "approval_schema_unsupported",
+            Self::Expired { .. } => "approval_expired",
+            Self::PolicyEpochDrift { .. } => "policy_epoch_drift",
+            Self::PostureHashDrift => "posture_hash_drift",
+            Self::OperationMismatch { .. } => "approval_operation_mismatch",
+            Self::StageMismatch { .. } => "approval_stage_mismatch",
+            Self::DestinationMismatch => "approval_destination_mismatch",
+            Self::ArtifactDigestMismatch => "artifact_digest_mismatch",
+            Self::CostLimitExceeded { .. } => "approval_cost_exceeded",
+            Self::CurrencyMismatch { .. } => "approval_currency_mismatch",
+            Self::InvalidField(_) => "approval_invalid_field",
+        }
+    }
+}
+
+fn is_valid_sha256_prefixed(raw: &str) -> bool {
+    let Some(hex_part) = raw.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fail-closed execution-time revalidation gate. Must run immediately prior to executing
+/// any consequential effect, including after app restarts or queued approvals.
+pub fn verify_approval_binding_for_execution(
+    binding: &ApprovalBindingV3,
+    input: &ExecutionRevalidationInput<'_>,
+) -> Result<(), ApprovalRevalidationError> {
+    if binding.schema_version != APPROVAL_BINDING_SCHEMA_VERSION {
+        return Err(ApprovalRevalidationError::UnsupportedSchema(binding.schema_version));
+    }
+    if binding.challenge_nonce.trim().is_empty() {
+        return Err(ApprovalRevalidationError::InvalidField("challenge_nonce"));
+    }
+    if binding.approving_device_id.trim().is_empty() {
+        return Err(ApprovalRevalidationError::InvalidField("approving_device_id"));
+    }
+    if !is_valid_sha256_prefixed(&binding.artifact_or_args_sha256)
+        || !is_valid_sha256_prefixed(input.live_artifact_or_args_sha256)
+    {
+        return Err(ApprovalRevalidationError::InvalidField("artifact_or_args_sha256"));
+    }
+    if !is_valid_sha256_prefixed(&binding.posture_hash) {
+        return Err(ApprovalRevalidationError::InvalidField("posture_hash"));
+    }
+    let expires_at = DateTime::parse_from_rfc3339(&binding.expires_at_rfc3339)
+        .map_err(|_| ApprovalRevalidationError::InvalidField("expires_at_rfc3339"))?
+        .with_timezone(&Utc);
+    if input.now >= expires_at {
+        return Err(ApprovalRevalidationError::Expired {
+            expires_at: binding.expires_at_rfc3339.clone(),
+        });
+    }
+    if binding.policy_epoch != input.live_policy.policy_epoch {
+        return Err(ApprovalRevalidationError::PolicyEpochDrift {
+            approved: binding.policy_epoch,
+            live: input.live_policy.policy_epoch,
+        });
+    }
+    let live_posture_hash = input
+        .live_policy
+        .dimensions
+        .canonical_hash()
+        .map_err(|_| ApprovalRevalidationError::InvalidField("live_policy.dimensions"))?;
+    if binding.posture_hash != input.live_policy.posture_hash
+        || binding.posture_hash != live_posture_hash
+    {
+        return Err(ApprovalRevalidationError::PostureHashDrift);
+    }
+    if binding.operation_kind != input.expected_operation_kind {
+        return Err(ApprovalRevalidationError::OperationMismatch {
+            approved: binding.operation_kind.clone(),
+            expected: input.expected_operation_kind.into(),
+        });
+    }
+    if binding.stage != input.expected_stage {
+        return Err(ApprovalRevalidationError::StageMismatch {
+            approved: binding.stage,
+            expected: input.expected_stage,
+        });
+    }
+    if binding.destination != input.expected_destination {
+        return Err(ApprovalRevalidationError::DestinationMismatch);
+    }
+    if binding.artifact_or_args_sha256 != input.live_artifact_or_args_sha256 {
+        return Err(ApprovalRevalidationError::ArtifactDigestMismatch);
+    }
+    if !binding.currency.eq_ignore_ascii_case(input.expected_currency) {
+        return Err(ApprovalRevalidationError::CurrencyMismatch {
+            approved: binding.currency.clone(),
+            expected: input.expected_currency.into(),
+        });
+    }
+    if input.actual_cost_micro_usd > binding.max_cost_micro_usd {
+        return Err(ApprovalRevalidationError::CostLimitExceeded {
+            approved_max: binding.max_cost_micro_usd,
+            actual: input.actual_cost_micro_usd,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_home::PolicyDimensions;
+    use chrono::Duration;
+    use serde_json::Value;
+
+    const SHARED_JCS_VECTORS: &str =
+        include_str!("../../../../reference/fixtures/jcs-policy-vectors.v1.json");
+
+    fn sample_policy(epoch: u64) -> PolicySnapshot {
+        let dims = PolicyDimensions::default();
+        let hash = dims.canonical_hash().unwrap();
+        PolicySnapshot {
+            policy_epoch: epoch,
+            posture_hash: hash,
+            dimensions: dims,
+            hard_blocked_scopes: crate::agent_home::CapabilityScope::HARD_BLOCKED.to_vec(),
+            captured_at: Utc::now(),
+        }
+    }
+
+    fn sample_binding(policy: &PolicySnapshot, now: DateTime<Utc>) -> ApprovalBindingV3 {
+        ApprovalBindingV3 {
+            schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
+            approval_id: Uuid::nil(),
+            operation_kind: "tm.claim".into(),
+            stage: ApprovalStage::ClaimOrFund,
+            destination: "base:0x1111111111111111111111111111111111111111".into(),
+            artifact_or_args_sha256:
+                "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            max_cost_micro_usd: 2_500_000,
+            currency: "USDC".into(),
+            expires_at_rfc3339: (now + Duration::minutes(5)).to_rfc3339(),
+            policy_epoch: policy.policy_epoch,
+            posture_hash: policy.posture_hash.clone(),
+            challenge_nonce: "nonce-test-1".into(),
+            approving_principal_id: Uuid::nil(),
+            approving_device_id: "mac-local-touchid".into(),
+        }
+    }
+
+    #[test]
+    fn shared_cross_language_jcs_vectors_match_rust_jcs_exactly() {
+        let doc: Value = serde_json::from_str(SHARED_JCS_VECTORS).expect("valid vectors json");
+        let vectors = doc["vectors"].as_array().expect("vectors array");
+        assert!(vectors.len() >= 6);
+        for v in vectors {
+            let name = v["name"].as_str().unwrap();
+            let expected_canon = v["canonicalJson"].as_str().unwrap();
+            let expected_hash = v["sha256"].as_str().unwrap();
+            let actual_canon = crate::jcs::canonical_jcs_string(&v["payload"]).unwrap();
+            let actual_hash = sha256_prefixed_jcs(&v["payload"]).unwrap();
+            assert_eq!(actual_canon, expected_canon, "canonical mismatch on {name}");
+            assert_eq!(actual_hash, expected_hash, "sha256 mismatch on {name}");
+        }
+        // Verify default PolicyDimensions matches the vector directly.
+        let default_vec = vectors
+            .iter()
+            .find(|v| v["name"].as_str() == Some("default_policy_dimensions"))
+            .unwrap();
+        assert_eq!(
+            PolicyDimensions::default().canonical_hash().unwrap(),
+            default_vec["sha256"].as_str().unwrap()
+        );
+        // Verify ApprovalBindingV3 struct round-trip matches the shared vector directly.
+        let binding_vec = vectors
+            .iter()
+            .find(|v| v["name"].as_str() == Some("approval_binding_v3_claim_and_fund"))
+            .unwrap();
+        let binding: ApprovalBindingV3 =
+            serde_json::from_value(binding_vec["payload"].clone()).unwrap();
+        assert_eq!(
+            binding.canonical_sha256().unwrap(),
+            binding_vec["sha256"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn execution_revalidation_enforces_stage_epoch_digest_cost_and_expiry() {
+        let now = Utc::now();
+        let policy = sample_policy(7);
+        let binding = sample_binding(&policy, now);
+        let base_in = ExecutionRevalidationInput {
+            live_policy: &policy,
+            expected_operation_kind: "tm.claim",
+            expected_stage: ApprovalStage::ClaimOrFund,
+            expected_destination: "base:0x1111111111111111111111111111111111111111",
+            live_artifact_or_args_sha256: &binding.artifact_or_args_sha256,
+            actual_cost_micro_usd: 2_500_000,
+            expected_currency: "USDC",
+            now,
+        };
+        assert!(verify_approval_binding_for_execution(&binding, &base_in).is_ok());
+
+        // ClaimOrFund can NEVER authorize FinalPublish.
+        let mut publish_in = base_in.clone();
+        publish_in.expected_stage = ApprovalStage::FinalPublish;
+        assert_eq!(
+            verify_approval_binding_for_execution(&binding, &publish_in).unwrap_err().code(),
+            "approval_stage_mismatch"
+        );
+
+        // Policy epoch drift rejects cleanly.
+        let bumped_policy = sample_policy(8);
+        let mut drift_in = base_in.clone();
+        drift_in.live_policy = &bumped_policy;
+        assert_eq!(
+            verify_approval_binding_for_execution(&binding, &drift_in).unwrap_err().code(),
+            "policy_epoch_drift"
+        );
+
+        // Artifact digest drift rejects cleanly.
+        let mut digest_in = base_in.clone();
+        digest_in.live_artifact_or_args_sha256 =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(
+            verify_approval_binding_for_execution(&binding, &digest_in).unwrap_err().code(),
+            "artifact_digest_mismatch"
+        );
+
+        // Cost above max rejects cleanly.
+        let mut cost_in = base_in.clone();
+        cost_in.actual_cost_micro_usd = 2_500_001;
+        assert_eq!(
+            verify_approval_binding_for_execution(&binding, &cost_in).unwrap_err().code(),
+            "approval_cost_exceeded"
+        );
+
+        // Expired binding rejects cleanly.
+        let mut exp_in = base_in.clone();
+        exp_in.now = now + Duration::minutes(6);
+        assert_eq!(
+            verify_approval_binding_for_execution(&binding, &exp_in).unwrap_err().code(),
+            "approval_expired"
+        );
+    }
+}

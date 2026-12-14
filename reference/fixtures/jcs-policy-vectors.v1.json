@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "spec": "RFC 8785 JCS",
+  "vectors": [
+    {
+      "name": "absent_vs_null_absent",
+      "payload": {
+        "schemaVersion": 3,
+        "currency": "USDC",
+        "maxCostMicroUsd": 5000000
+      },
+      "canonicalJson": "{\"currency\":\"USDC\",\"maxCostMicroUsd\":5000000,\"schemaVersion\":3}",
+      "sha256": "sha256:bbb62e783aa49f91b5a94029ab4a06e6ca478f8b5d547ad49a4d2dee28d1a334"
+    },
+    {
+      "name": "absent_vs_null_explicit_null",
+      "payload": {
+        "schemaVersion": 3,
+        "currency": "USDC",
+        "maxCostMicroUsd": 5000000,
+        "note": null
+      },
+      "canonicalJson": "{\"currency\":\"USDC\",\"maxCostMicroUsd\":5000000,\"note\":null,\"schemaVersion\":3}",
+      "sha256": "sha256:2162e07d2ef8721a280ad6ee570e8311e45f9dd33d0b1428a6ed694761c05c2f"
+    },
+    {
+      "name": "integer_safe_boundaries",
+      "payload": {
+        "zero": 0,
+        "jsMaxSafeInt": 9007199254740991,
+        "negativeSafe": -9007199254740991
+      },
+      "canonicalJson": "{\"jsMaxSafeInt\":9007199254740991,\"negativeSafe\":-9007199254740991,\"zero\":0}",
+      "sha256": "sha256:c3043e75fa3405e465bc053b76e3c72a0b6a4b8dd7f5a776a6eee1380642ca09"
+    },
+    {
+      "name": "escaping_slashes_unicode_controls",
+      "payload": {
+        "path": "https://api.malibu.tech/v1/chat",
+        "quote": "a\"b\\c\n\t",
+        "unicode": "café 🔒"
+      },
+      "canonicalJson": "{\"path\":\"https://api.malibu.tech/v1/chat\",\"quote\":\"a\\\"b\\\\c\\n\\t\",\"unicode\":\"café 🔒\"}",
+      "sha256": "sha256:30011dc1544c3bcc46e954f5cdc6be1d6fec9bf3f3e1c1c3e1d41289dcc790ab"
+    },
+    {
+      "name": "default_policy_dimensions",
+      "payload": {
+        "activeDeviceReservations": [],
+        "allowHttpsProvisioning": false,
+        "allowP2pDownload": false,
+        "allowP2pSeeding": false,
+        "appsPaused": false,
+        "coverTrafficEnabled": false,
+        "firewallLevel": "standard",
+        "globalPrivateTermsDigest": "",
+        "localRewriterRequired": false,
+        "neuralPiiFailClosed": true,
+        "offlineSessionEnforced": false,
+        "requireTorForCloud": true,
+        "requireTorForWork": true,
+        "securityProfile": "localOnly",
+        "servingEnabled": false,
+        "spendDailyRemainingMicroUsd": null,
+        "torRunning": false
+      },
+      "canonicalJson": "{\"activeDeviceReservations\":[],\"allowHttpsProvisioning\":false,\"allowP2pDownload\":false,\"allowP2pSeeding\":false,\"appsPaused\":false,\"coverTrafficEnabled\":false,\"firewallLevel\":\"standard\",\"globalPrivateTermsDigest\":\"\",\"localRewriterRequired\":false,\"neuralPiiFailClosed\":true,\"offlineSessionEnforced\":false,\"requireTorForCloud\":true,\"requireTorForWork\":true,\"securityProfile\":\"localOnly\",\"servingEnabled\":false,\"spendDailyRemainingMicroUsd\":null,\"torRunning\":false}",
+      "sha256": "sha256:997d3d57b2dae21bcfdec8c665b137b39322ca4893320a215b430d955e3b2dcc"
+    },
+    {
+      "name": "approval_binding_v3_claim_and_fund",
+      "payload": {
+        "approvalId": "00000000-0000-4000-8000-000000000001",
+        "approvingDeviceId": "iphone-se-01",
+        "approvingPrincipalId": "00000000-0000-4000-8000-0000000000aa",
+        "artifactOrArgsSha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "challengeNonce": "nonce-fixed-01",
+        "currency": "USDC",
+        "destination": "base:0x1111111111111111111111111111111111111111",
+        "expiresAtRfc3339": "2026-12-14T12:00:00Z",
+        "maxCostMicroUsd": 2500000,
+        "operationKind": "tm.claim",
+        "policyEpoch": 7,
+        "postureHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "schemaVersion": 3,
+        "stage": "claimOrFund"
+      },
+      "canonicalJson": "{\"approvalId\":\"00000000-0000-4000-8000-000000000001\",\"approvingDeviceId\":\"iphone-se-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000aa\",\"artifactOrArgsSha256\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"challengeNonce\":\"nonce-fixed-01\",\"currency\":\"USDC\",\"destination\":\"base:0x1111111111111111111111111111111111111111\",\"expiresAtRfc3339\":\"2026-12-14T12:00:00Z\",\"maxCostMicroUsd\":2500000,\"operationKind\":\"tm.claim\",\"policyEpoch\":7,\"postureHash\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"schemaVersion\":3,\"stage\":\"claimOrFund\"}",
+      "sha256": "sha256:4edd8703876f50b83b65d36c347744eadb615c9fb54486a8558c36e889b4ad8c"
+    }
+  ]
+}

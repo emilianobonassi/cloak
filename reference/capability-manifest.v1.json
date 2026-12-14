@@ -95,7 +95,7 @@
         "core/crates/cloak-core/src/jcs.rs",
         "reference/fixtures/jcs-policy-vectors.v1.json"
       ],
-      "statusTier": "implemented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative authorization hashes; Swift consumes Rust hashes rather than relying on JSONEncoder(.sortedKeys) for authorization."
     },
     {
@@ -111,7 +111,7 @@
         "handoff/companion_test.go",
         "formal/models/PhoneCompanionBrokerAndLock.tla"
       ],
-      "statusTier": "documented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Binds operation, stage (ClaimOrFund vs FinalPublish), destination, canonical digest, max cost, expiry, policyEpoch, postureHash, and approving device; revalidated at execution time."
     },
     {

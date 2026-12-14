@@ -135,6 +135,13 @@ enum Commands {
         #[command(subcommand)]
         action: HomeAction,
     },
+    /// Report machine-readable CLI, platform, sandbox, and route capabilities for coding agents.
+    Capabilities {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -575,7 +582,57 @@ fn main() -> ExitCode {
         Commands::Pearl { data_dir: d, json, action } => run_cli(|| run_pearl(d, json, action)),
         Commands::Bench { data_dir: d, action } => run_cli(|| run_bench(d, action)),
         Commands::Home { data_dir: d, json, action } => run_cli(|| run_home(d, action, json)),
+        Commands::Capabilities { config, json } => run_cli(|| run_capabilities(config, json)),
     }
+}
+
+fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> Result<(), String> {
+    let cfg = config_path
+        .as_deref()
+        .map(CloakConfig::load_from)
+        .unwrap_or_else(|| Ok(CloakConfig::default()))
+        .unwrap_or_default();
+    let payload = json!({
+        "schemaVersion": 1,
+        "cliVersion": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "securityProfile": cfg.security_profile,
+        "approvalBindingVersion": cloak_core::APPROVAL_BINDING_SCHEMA_VERSION,
+        "doorRoutes": DoorRoute::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+        "supportedCommands": [
+            "status", "start", "pause", "resume", "stop", "verify", "doctor",
+            "serve", "scrub", "mcp-proxy", "mcp-bridge", "agents", "rag", "vault",
+            "models", "mesh", "bridge", "tor", "hyperv", "trust", "posture",
+            "verify-release", "service", "quickbar", "wheel", "profile", "inbox",
+            "permissions", "demo", "taskmarket", "siwa", "record", "pearl", "bench",
+            "home", "capabilities"
+        ],
+        "platformCapabilities": {
+            "macosNativeApp": cfg!(target_os = "macos"),
+            "windowsHyperV": cfg!(target_os = "windows"),
+            "linuxSandbox": cfg!(target_os = "linux"),
+            "workerSandboxPosture": worker_sandbox_posture_summary(),
+        },
+        "honestyNote": "Capability discovery reports locally supported CLI contracts; runtime network/egress remains gated by active SecurityProfile and owner approvals."
+    });
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "cloak {} ({}/{}) · profile={:?} · routes={} · approvalBinding=v{}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cfg.security_profile,
+            DoorRoute::ALL.len(),
+            cloak_core::APPROVAL_BINDING_SCHEMA_VERSION
+        );
+    }
+    Ok(())
 }
 
 const OPEN_LIMIT: Duration = Duration::from_secs(30);

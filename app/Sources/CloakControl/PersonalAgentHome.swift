@@ -104,26 +104,137 @@ public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
         self.servingEnabled = servingEnabled
         self.requireTorForWork = requireTorForWork
     }
+}
 
-    /// Deterministic SHA-256 digest over all 17 `PolicyDimensions` fields (`.sortedKeys` JSON).
-    /// Note: authoritative Rust-verified snapshots for FFI commit gates come from `PersonalAgentHomeClient.observePolicy(...)`.
-    public func canonicalJSONHash() -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let encoded = (try? encoder.encode(self)) ?? Data()
-        let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
-        return "sha256:\(digest)"
+/// Authoritative RFC 8785 JCS posture digest produced strictly by Rust (`PolicyDimensions::canonical_hash`).
+/// Swift consumes this type from Rust FFI responses and never forges an authorization hash locally.
+public struct AuthoritativePolicyHash: Codable, Equatable, Hashable, Sendable {
+    public let rawValue: String
+
+    public init(fromRustWire rawValue: String) throws {
+        guard rawValue.hasPrefix("sha256:"), rawValue.count == 71 else {
+            throw PersonalAgentHomeError.invalidAuthoritativeHash(rawValue)
+        }
+        self.rawValue = rawValue
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        let raw = try single.decode(String.self)
+        try self.init(fromRustWire: raw)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(rawValue)
     }
 }
 
-/// Object 2: 6-dimension PolicySnapshot + monotonic `policyEpoch` & JCS `postureHash`.
+/// Non-authoritative local UI preview digest (distinct from `AuthoritativePolicyHash`).
+public struct LocalPreviewDigest: Equatable, Hashable, Sendable {
+    public let rawValue: String
+}
+
+public enum PersonalAgentHomeError: Error, Equatable, Sendable {
+    case encodingFailed(String)
+    case invalidAuthoritativeHash(String)
+}
+
+/// Two-stage approval separation: `claimOrFund` can never authorize `finalPublish`.
+public enum ApprovalStage: String, CaseIterable, Codable, Hashable, Sendable {
+    case claimOrFund, finalPublish, execute, configure
+}
+
+/// Exact-effect approval contract matching Rust `approval_contract::ApprovalBindingV3` 1:1.
+public struct ApprovalBindingV3: Codable, Equatable, Hashable, Sendable {
+    public let schemaVersion: UInt32
+    public let approvalId: UUID
+    public let operationKind: String
+    public let stage: ApprovalStage
+    public let destination: String
+    public let artifactOrArgsSha256: String
+    public let maxCostMicroUsd: UInt64
+    public let currency: String
+    public let expiresAtRfc3339: String
+    public let policyEpoch: UInt64
+    public let postureHash: String
+    public let challengeNonce: String
+    public let approvingPrincipalId: UUID
+    public let approvingDeviceId: String
+
+    public init(
+        schemaVersion: UInt32 = 3,
+        approvalId: UUID,
+        operationKind: String,
+        stage: ApprovalStage,
+        destination: String,
+        artifactOrArgsSha256: String,
+        maxCostMicroUsd: UInt64,
+        currency: String,
+        expiresAtRfc3339: String,
+        policyEpoch: UInt64,
+        postureHash: String,
+        challengeNonce: String,
+        approvingPrincipalId: UUID,
+        approvingDeviceId: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.approvalId = approvalId
+        self.operationKind = operationKind
+        self.stage = stage
+        self.destination = destination
+        self.artifactOrArgsSha256 = artifactOrArgsSha256
+        self.maxCostMicroUsd = maxCostMicroUsd
+        self.currency = currency
+        self.expiresAtRfc3339 = expiresAtRfc3339
+        self.policyEpoch = policyEpoch
+        self.postureHash = postureHash
+        self.challengeNonce = challengeNonce
+        self.approvingPrincipalId = approvingPrincipalId
+        self.approvingDeviceId = approvingDeviceId
+    }
+}
+
+extension PolicyDimensions {
+    /// Non-authoritative local UI preview digest over `PolicyDimensions`.
+    /// Throws explicitly on JSON encoding failure instead of hashing empty `Data()`.
+    /// Authoritative authorization hashes MUST come from Rust `PersonalAgentHomeClient.observePolicy(...)`.
+    public func localPreviewDigest() throws -> LocalPreviewDigest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoded: Data
+        do {
+            encoded = try encoder.encode(self)
+        } catch {
+            throw PersonalAgentHomeError.encodingFailed(error.localizedDescription)
+        }
+        let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+        return LocalPreviewDigest(rawValue: "preview-sha256:\(digest)")
+    }
+
+    @available(*, deprecated, message: "Non-authoritative preview only; use Rust PolicySnapshot.authoritativeHash for authorization or localPreviewDigest() for UI previews.")
+    public func canonicalJSONHash() -> String {
+        guard let preview = try? localPreviewDigest().rawValue else {
+            preconditionFailure("PolicyDimensions JSON encoding failed; refusing to hash empty Data")
+        }
+        return preview
+    }
+}
+
+/// Object 2: 6-dimension PolicySnapshot + monotonic `policyEpoch` & Rust JCS `postureHash`.
 /// Flattens `dimensions` on the wire to match Rust `#[serde(flatten)]` 1:1.
 public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
     public let policyEpoch: UInt64
     public let postureHash: String
+    public let isAuthoritativeHash: Bool
     public let dimensions: PolicyDimensions
     public let hardBlockedScopes: [CapabilityScope]
     public let capturedAt: Date
+
+    public var authoritativeHash: AuthoritativePolicyHash? {
+        guard isAuthoritativeHash else { return nil }
+        return try? AuthoritativePolicyHash(fromRustWire: postureHash)
+    }
 
     public var securityProfile: String { dimensions.securityProfile }
     public var appsPaused: Bool { dimensions.appsPaused }
@@ -144,7 +255,15 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
     ) {
         self.policyEpoch = policyEpoch
         self.dimensions = dimensions
-        self.postureHash = postureHash.isEmpty ? dimensions.canonicalJSONHash() : postureHash
+        if postureHash.isEmpty {
+            let preview = (try? dimensions.localPreviewDigest().rawValue) ?? ""
+            precondition(!preview.isEmpty, "PolicyDimensions preview digest must not silently hash empty data")
+            self.postureHash = preview
+            self.isAuthoritativeHash = false
+        } else {
+            self.postureHash = postureHash
+            self.isAuthoritativeHash = postureHash.hasPrefix("sha256:") && postureHash.count == 71
+        }
         self.hardBlockedScopes = hardBlockedScopes
         self.capturedAt = capturedAt
     }
@@ -152,7 +271,9 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         policyEpoch = try c.decode(UInt64.self, forKey: .policyEpoch)
-        postureHash = try c.decode(String.self, forKey: .postureHash)
+        let rawHash = try c.decode(String.self, forKey: .postureHash)
+        postureHash = rawHash
+        isAuthoritativeHash = rawHash.hasPrefix("sha256:") && rawHash.count == 71
         dimensions = try PolicyDimensions(from: decoder)
         hardBlockedScopes = try c.decodeIfPresent([CapabilityScope].self, forKey: .hardBlockedScopes) ?? CapabilityScope.hardBlockedScopes
         capturedAt = try c.decode(Date.self, forKey: .capturedAt)
