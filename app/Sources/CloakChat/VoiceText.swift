@@ -13,13 +13,15 @@ public enum VoiceText {
     ]
 
     public static func spoken(from markdown: String) -> String {
-        var text = markdown
+        var text = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
         for (pattern, template) in rules {
             if let regex = try? NSRegularExpression(pattern: pattern) {
                 text = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
             }
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned == "." ? "" : cleaned
     }
 
     public static func merge(prefix: String, transcript: String) -> String {

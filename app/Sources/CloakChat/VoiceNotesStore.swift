@@ -153,13 +153,13 @@ public enum VoiceNoteSummarizer {
             let line = rawLine.trimmingCharacters(in: .whitespaces), lower = line.lowercased()
             if lower.hasPrefix("action items:") || ["## action items", "**action items:**", "**action items**"].contains(lower) {
                 inActions = true
-                let trailing = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+                let trailing = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "*")))
                 if !trailing.isEmpty, trailing.lowercased() != "none", trailing != "-" { actionItems.append(cleanBullet(trailing)) }
                 continue
             }
             if lower.hasPrefix("summary:") || ["## summary", "**summary:**", "**summary**"].contains(lower) {
                 inActions = false
-                let trailing = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+                let trailing = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "*")))
                 if !trailing.isEmpty { summaryLines.append(trailing) }
                 continue
             }
