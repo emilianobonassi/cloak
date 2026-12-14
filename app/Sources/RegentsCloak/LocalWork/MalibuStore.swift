@@ -7,17 +7,24 @@ import Observation
 @Observable
 final class MalibuStore {
     struct LocalHostProbe: Equatable, Sendable {
-        let cliPath: String?
+        let binaryProbe: WorkBinaryProbeResult
         let launchAgentInstalled: Bool
         let configInstalled: Bool
         let installDirPresent: Bool
+        let installManifestPresent: Bool
+        let controlSocketPresent: Bool
         let checkedAt: Date
 
+        var cliPath: String? { binaryProbe.verifiedURL?.path }
+        var codesignStatus: WorkBinaryCodesignStatus { binaryProbe.codesignStatus }
+
         static let empty = LocalHostProbe(
-            cliPath: nil,
+            binaryProbe: .notFound,
             launchAgentInstalled: false,
             configInstalled: false,
             installDirPresent: false,
+            installManifestPresent: false,
+            controlSocketPresent: false,
             checkedAt: .distantPast
         )
     }
@@ -47,6 +54,7 @@ final class MalibuStore {
     private(set) var isExecutingScript = false
     private(set) var stagedScript: MalibuStagedScript?
     private(set) var installerMessage: String?
+    private(set) var lastInstallClassification: WorkInstallExitClassification?
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
@@ -114,23 +122,22 @@ final class MalibuStore {
     }
 
     private nonisolated static func probeLocalHostFilesSync() -> LocalHostProbe {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        let home = homeURL.path
         let fm = FileManager.default
-        let candidates = [
-            "\(home)/.local/bin/malibu-cli",
-            "\(home)/.local/bin/macprovider-cli",
-            "/opt/homebrew/bin/malibu-cli",
-            "/usr/local/bin/malibu-cli",
-        ]
-        let cliPath = candidates.first { fm.isExecutableFile(atPath: $0) }
+        let binaryProbe = MalibuHostResolver.resolve(homeDirectory: homeURL)
         let plist = "\(home)/Library/LaunchAgents/live.malibu.provider.plist"
         let cfg = "\(home)/.config/macprovider/config.yaml"
         let dir = "\(home)/macprovider"
+        let manifest = "\(home)/Library/Application Support/macprovider/install_manifest.json"
+        let sockURL = MalibuHostResolver.controlSocketURL()
         return LocalHostProbe(
-            cliPath: cliPath,
+            binaryProbe: binaryProbe,
             launchAgentInstalled: fm.fileExists(atPath: plist),
             configInstalled: fm.fileExists(atPath: cfg),
             installDirPresent: fm.fileExists(atPath: dir),
+            installManifestPresent: fm.fileExists(atPath: manifest),
+            controlSocketPresent: WorkControlSocketPath.isVerifiedOwnerSocket(at: sockURL),
             checkedAt: .now
         )
     }
@@ -206,7 +213,11 @@ final class MalibuStore {
         guard let executable = localProbe.cliPath else {
             lastCLIAction = action
             lastCLIExitCode = nil
-            lastCLIOutput = "malibu-cli / macprovider-cli not found in ~/.local/bin or Homebrew paths."
+            if case .rejected(let path, let reason) = localProbe.codesignStatus {
+                lastCLIOutput = "Refused unverified Malibu binary at \(path): \(reason)."
+            } else {
+                lastCLIOutput = "Verified macprovider-cli / malibu-cli not found in ~/macprovider, ~/.local/bin, Malibu.app, or Homebrew paths."
+            }
             return
         }
         if !action.isOfflineSafe && !canUseNetwork(settings: settings) {
@@ -279,6 +290,7 @@ final class MalibuStore {
                 executablePath: "/bin/bash",
                 arguments: ["-n", "-s"],
                 extraEnvironment: [:],
+                useCleanInstallerEnv: true,
                 stdinData: fetched.data,
                 timeoutSeconds: 10
             )
@@ -333,6 +345,7 @@ final class MalibuStore {
             executablePath: "/bin/bash",
             arguments: ["-s", "--"] + script.kind.dryRunArguments,
             extraEnvironment: script.kind.dryRunEnvironment,
+            useCleanInstallerEnv: true,
             stdinData: verifiedBytes,
             timeoutSeconds: 20
         )
@@ -355,7 +368,9 @@ final class MalibuStore {
     }
 
     /// Stage 4 (Explicit Human-Approved Execution): Re-reads & verifies exact staged bytes via `O_NOFOLLOW`,
-    /// then pipes verified in-memory bytes directly to `/bin/bash -s` (eliminates path-swap TOCTOU).
+    /// pipes verified in-memory bytes directly to `/bin/bash -s` under a stripped non-inherited environment,
+    /// and when installing with a Keychain invite key, hands it off via an ephemeral `0600` `MACPROVIDER_REFERRAL_CODE_FILE`
+    /// that is zeroized and unlinked immediately on exit.
     func executeVerifiedStagedScript(settings: AppSettings) async {
         guard let script = stagedScript, script.canExecuteVerified else {
             installerMessage = "Fetch and verify the script first."
@@ -378,22 +393,55 @@ final class MalibuStore {
 
         isExecutingScript = true
         installerMessage = nil
+        lastInstallClassification = nil
         defer { isExecutingScript = false }
 
-        let env = script.kind == .uninstall ? ["MACPROVIDER_NO_PROMPT": "1"] : [:]
+        let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
+        var referralFile: EphemeralSecretFile?
+        if script.kind == .install && hasInviteKey {
+            do {
+                referralFile = try await Task.detached(priority: .userInitiated) {
+                    let key = try ProviderKeychain.malibuInvite.key()
+                    return try EphemeralSecretFile.create(
+                        secret: key,
+                        inDirectory: stagingDir,
+                        prefix: "malibu-referral"
+                    )
+                }.value
+            } catch {
+                installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
+                return
+            }
+        }
+        defer {
+            referralFile?.zeroizeAndRemove()
+        }
+
+        var env: [String: String] = ["MACPROVIDER_NO_PROMPT": "1"]
+        if let referralFile {
+            env["MACPROVIDER_REFERRAL_CODE_FILE"] = referralFile.url.path
+        }
+
         let result = await Self.runProcess(
             executablePath: "/bin/bash",
             arguments: ["-s"],
             extraEnvironment: env,
+            useCleanInstallerEnv: true,
             stdinData: verifiedBytes,
             timeoutSeconds: 120
         )
         lastCLIAction = nil
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput
-        installerMessage = result.exitCode == 0
-            ? "\(script.kind.title) finished (exit 0)."
-            : "\(script.kind.title) exited with status \(result.exitCode)."
+        if script.kind == .install {
+            let classified = MalibuInstallExitClassifier.classify(exitCode: result.exitCode)
+            lastInstallClassification = classified
+            installerMessage = classified?.userMessage ?? "\(script.kind.title) finished (exit 0)."
+        } else {
+            installerMessage = result.exitCode == 0
+                ? "\(script.kind.title) finished (exit 0)."
+                : "\(script.kind.title) exited with status \(result.exitCode)."
+        }
         await refreshLocalHostProbe()
     }
 
@@ -403,6 +451,7 @@ final class MalibuStore {
         }
         stagedScript = nil
         installerMessage = nil
+        lastInstallClassification = nil
     }
 
     func clearForPostureChange() {
@@ -447,6 +496,7 @@ final class MalibuStore {
         executablePath: String,
         arguments: [String],
         extraEnvironment: [String: String],
+        useCleanInstallerEnv: Bool = false,
         stdinData: Data?,
         timeoutSeconds: TimeInterval
     ) async -> ProcessOutput {
@@ -456,6 +506,7 @@ final class MalibuStore {
                     executablePath: executablePath,
                     arguments: arguments,
                     extraEnvironment: extraEnvironment,
+                    useCleanInstallerEnv: useCleanInstallerEnv,
                     stdinData: stdinData,
                     timeoutSeconds: timeoutSeconds
                 )
@@ -472,6 +523,7 @@ final class MalibuStore {
         executablePath: String,
         arguments: [String],
         extraEnvironment: [String: String],
+        useCleanInstallerEnv: Bool,
         stdinData: Data?,
         timeoutSeconds: TimeInterval
     ) -> ProcessOutput {
@@ -479,14 +531,22 @@ final class MalibuStore {
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
 
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var env: [String: String] = [
-            "HOME": home,
-            "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-        ]
-        for (k, v) in extraEnvironment { env[k] = v }
-        process.environment = env
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        let home = homeURL.path
+        if useCleanInstallerEnv {
+            process.environment = VerifiedScriptEnvelope.cleanInstallerEnvironment(
+                homeDirectory: homeURL,
+                extra: extraEnvironment
+            )
+        } else {
+            var env: [String: String] = [
+                "HOME": home,
+                "PATH": "\(home)/macprovider:\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                "LANG": "en_US.UTF-8",
+            ]
+            for (k, v) in extraEnvironment { env[k] = v }
+            process.environment = env
+        }
 
         let outPipe = Pipe()
         process.standardOutput = outPipe

@@ -2,6 +2,7 @@ import CloakChat
 import CloakControl
 @testable import CloakDoor
 import CloakFFI
+import Darwin
 import Foundation
 import Testing
 
@@ -125,7 +126,146 @@ struct MalibuTests {
         #expect(disclosures.weightHashStatus.contains("Weight hashes verified"))
         #expect(disclosures.computeIntegrityStatus.contains("do not prove honest compute"))
         #expect(disclosures.relayBlindStatus.contains("plaintext"))
-        #expect(disclosures.creditsNotice.contains("USDC payouts are not live"))
+        #expect(disclosures.usdcEarningsNotice.contains("Base Mainnet"))
+        #expect(disclosures.malibuPointsNotice.contains("no withdrawals yet"))
+        #expect(disclosures.attestationBoundaryNote.contains("Malibu.app"))
+    }
+
+    @Test("VerifiedBinaryResolver resolves ~/macprovider/macprovider-cli first and rejects symlinks, hardlinks, writable dirs, and unsigned binaries")
+    func verifiedBinaryResolverEnforcesCanonicalPathAndSecurity() throws {
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-work-home-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: fakeHome,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        let primaryDir = fakeHome.appendingPathComponent("macprovider", isDirectory: true)
+        let localBinDir = fakeHome.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: primaryDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: localBinDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let primaryCLI = primaryDir.appendingPathComponent("macprovider-cli")
+        let fallbackCLI = localBinDir.appendingPathComponent("macprovider-cli")
+        try Data("#!/bin/sh\necho primary\n".utf8).write(to: primaryCLI)
+        try Data("#!/bin/sh\necho fallback\n".utf8).write(to: fallbackCLI)
+        chmod(primaryCLI.path, 0o700)
+        chmod(fallbackCLI.path, 0o700)
+
+        // 1. Canonical ~/macprovider/macprovider-cli wins over ~/.local/bin when Developer ID check passes.
+        let resolved = MalibuHostResolver.resolve(
+            homeDirectory: fakeHome,
+            codesignValidator: { _, policy in
+                policy == MalibuHostResolver.developerIDPolicy
+            }
+        )
+        #expect(resolved.verifiedURL == primaryCLI.standardizedFileURL)
+        #expect(resolved.codesignStatus == .verified(teamID: "YF7XNRJUG4", signingIdentifier: "live.malibu.provider.cli"))
+
+        // 2. Unsigned/foreign-signed binary is rejected fail-closed instead of silently executing.
+        let unsigned = MalibuHostResolver.resolve(
+            homeDirectory: fakeHome,
+            codesignValidator: { _, _ in false }
+        )
+        #expect(unsigned.verifiedURL == nil)
+        if case .rejected(let path, _) = unsigned.codesignStatus {
+            #expect(path == primaryCLI.standardizedFileURL.path)
+        } else {
+            Issue.record("Expected rejected codesign status for unsigned binary")
+        }
+
+        // 3. Symlink at primary path is rejected; clean fallback is chosen when validator approves.
+        try FileManager.default.removeItem(at: primaryCLI)
+        try FileManager.default.createSymbolicLink(at: primaryCLI, withDestinationURL: fallbackCLI)
+        let afterSymlink = MalibuHostResolver.resolve(
+            homeDirectory: fakeHome,
+            codesignValidator: { _, _ in true }
+        )
+        #expect(afterSymlink.verifiedURL == fallbackCLI.standardizedFileURL)
+        #expect(!afterSymlink.rejectedCandidates.isEmpty)
+
+        // 4. Hardlink alias is rejected fail-closed (nlink > 1).
+        let hardlink = primaryDir.appendingPathComponent("hardlink-cli")
+        try FileManager.default.linkItem(at: fallbackCLI, to: hardlink)
+        let hardlinkRes = VerifiedBinaryResolver.resolve(
+            candidates: [.relativeToHome("macprovider/hardlink-cli")],
+            codesign: .none,
+            homeDirectory: fakeHome
+        )
+        #expect(hardlinkRes.verifiedURL == nil)
+
+        // 5. Generic `.none` policy works cleanly for OSS/npm Work CLIs (e.g. Antseed/Darkbloom).
+        let genericCLI = localBinDir.appendingPathComponent("antseed")
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: genericCLI)
+        chmod(genericCLI.path, 0o700)
+        let genericRes = VerifiedBinaryResolver.resolve(
+            candidates: [.relativeToHome(".local/bin/antseed")],
+            codesign: .none,
+            homeDirectory: fakeHome
+        )
+        #expect(genericRes.verifiedURL == genericCLI.standardizedFileURL)
+        #expect(genericRes.codesignStatus == .notRequired)
+
+        // 6. DeveloperIDTrustPolicy rejects requirement-syntax injection characters.
+        #expect(!DeveloperIDTrustPolicy.isSafePolicyIdentifier("YF7XNRJUG4\" or true"))
+        #expect(DeveloperIDTrustPolicy.isSafePolicyIdentifier("live.malibu.provider.cli"))
+    }
+
+    @Test("EphemeralSecretFile stages 0600 O_NOFOLLOW secret, strips dangerous env keys, and zeroizes on removal")
+    func ephemeralSecretFileAndCleanInstallerEnv() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-secret-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let syntheticInvite = "MAL1-S-k1-example-TEST0000000000000000000000"
+        let secretFile = try EphemeralSecretFile.create(
+            secret: syntheticInvite,
+            inDirectory: dir,
+            prefix: "malibu-referral"
+        )
+        #expect(String(describing: secretFile) == "[EPHEMERAL_SECRET_FILE]")
+        #expect(!secretFile.debugDescription.contains(syntheticInvite))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: secretFile.url.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #expect(try String(contentsOf: secretFile.url, encoding: .utf8) == syntheticInvite)
+
+        secretFile.zeroizeAndRemove()
+        #expect(!FileManager.default.fileExists(atPath: secretFile.url.path))
+
+        // Control characters in secret are rejected fail-closed.
+        #expect(throws: Error.self) {
+            _ = try EphemeralSecretFile.create(secret: "\(syntheticInvite)\nnewline", inDirectory: dir)
+        }
+
+        // Stripped installer environment drops DYLD_*, LD_*, and shell injection hooks.
+        let cleanEnv = VerifiedScriptEnvelope.cleanInstallerEnvironment(extra: [
+            "MACPROVIDER_NO_PROMPT": "1",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+            "BASH_ENV": "/tmp/evil.sh",
+            "LD_PRELOAD": "/tmp/evil.so",
+        ])
+        #expect(cleanEnv["MACPROVIDER_NO_PROMPT"] == "1")
+        #expect(cleanEnv["DYLD_INSERT_LIBRARIES"] == nil)
+        #expect(cleanEnv["BASH_ENV"] == nil)
+        #expect(cleanEnv["LD_PRELOAD"] == nil)
+        #expect(cleanEnv["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin")
+    }
+
+    @Test("MalibuInstallExitClassifier maps CLIInstallRunner exit codes 8, 20-28, and 30 accurately")
+    func installExitClassifierMapsMalibuCodes() {
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 0) == nil)
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 8)?.category == "developer_tools_required")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 20)?.category == "referral_required")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 20, repairExistingInstall: true)?.category == "repair_evidence_missing")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 28, repairExistingInstall: true)?.category == "repair_evidence_missing")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 21)?.category == "referral_invalid")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 22)?.retryable == false)
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 24)?.category == "referral_exhausted")
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 26)?.retryable == true)
+        #expect(MalibuInstallExitClassifier.classify(exitCode: 30)?.category == "no_paid_model_available")
     }
 
     @Test("Verified installer enforces pinned origin, atomic 0600 write, O_NOFOLLOW verified bytes, and symlink rejection")

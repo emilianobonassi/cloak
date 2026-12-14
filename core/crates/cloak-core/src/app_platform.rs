@@ -856,9 +856,12 @@ fn dispatch_malibu_mcp_tool(
                 "apiBase": "https://api.malibu.tech/v1",
                 "defaultModel": "glm-5.3-flash-uncensored",
                 "disclosures": {
-                    "creditsNotice": "Pre-beta credits only; USDC payouts are not live. No ROI or projected-earnings claims.",
-                    "plaintextBoundary": "Serving Apple Silicon hosts see request plaintext; relay-blind encryption is currently unavailable.",
-                    "verificationBoundary": "Weight hashes are verified (all_verified), which is NOT cryptographic compute-integrity proof or hardware TEE attestation."
+                    "creditsNotice": "USDC earnings are recorded per served work on Base Mainnet (chain 8453) with payouts gated by coordinator beta flag; MALIBU beta points have no withdrawals yet and no ROI claims.",
+                    "usdcEarningsNotice": "USDC earnings are recorded per served work on Base Mainnet (chain 8453); payouts remain gated by coordinator beta flag (payoutsEnabled).",
+                    "malibuPointsNotice": "MALIBU beta points track Provisional/Trusted tier progress; held points are not released and have no withdrawals yet. No ROI or $/time claims.",
+                    "plaintextBoundary": "Serving Apple Silicon hosts see request plaintext; Cloak Privacy Shield scrubs PII/secrets before prompts leave your Mac.",
+                    "verificationBoundary": "Weight hashes are verified (all_verified), which is NOT cryptographic compute-integrity proof or hardware TEE attestation.",
+                    "appAttestBoundary": "macOS 27+ Apple App Attest binds to Malibu.app's bundle ID; Cloak never forges another app's attestation."
                 },
                 "noteChecked": note_verdict.is_some(),
             }))
@@ -869,13 +872,17 @@ fn dispatch_malibu_mcp_tool(
                 .load_read_only()
                 .map_err(|e| (500, "malibu_journal_error", e.to_string()))?;
             let cli_candidates = [
-                home_dir.join(".local/bin/malibu-cli"),
+                home_dir.join("macprovider/macprovider-cli"),
                 home_dir.join(".local/bin/macprovider-cli"),
+                home_dir.join(".local/bin/malibu-cli"),
+                PathBuf::from("/Applications/Malibu.app/Contents/MacOS/macprovider-cli"),
                 PathBuf::from("/opt/homebrew/bin/malibu-cli"),
                 PathBuf::from("/usr/local/bin/malibu-cli"),
             ];
             let plist_path = home_dir.join("Library/LaunchAgents/live.malibu.provider.plist");
             let config_path = home_dir.join(".config/macprovider/config.yaml");
+            let manifest_path =
+                home_dir.join("Library/Application Support/macprovider/install_manifest.json");
             let safe_exists = |p: &Path| {
                 reject_symlink_path(p).is_ok()
                     && fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
@@ -894,6 +901,7 @@ fn dispatch_malibu_mcp_tool(
                     "cliBinaryPresent": cli_present,
                     "launchAgentPresent": safe_exists(&plist_path),
                     "configPresent": safe_exists(&config_path),
+                    "installManifestPresent": safe_exists(&manifest_path),
                     "lastCliVersion": journal.last_cli_version,
                     "lastPoolStatus": journal.last_pool_status,
                     "lastObservedAt": journal.last_observed_at,

@@ -235,21 +235,55 @@ public struct MalibuModelsResponse: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Honest Integrity & Economics Disclosures (Primitive S4)
+// MARK: - Honest Integrity & Dual-Axis Economics Disclosures (Uses WorkHostDisclosureContract)
 
 public struct MalibuDisclosureSummary: Equatable, Sendable {
-    public let weightHashStatus: String
-    public let computeIntegrityStatus: String
-    public let relayBlindStatus: String
-    public let isTEEVerified: Bool
-    public let creditsNotice: String
+    public let contract: WorkHostDisclosureContract
+
+    public var weightHashStatus: String { contract.trustBoundary.weightIntegrityStatus }
+    public var computeIntegrityStatus: String { contract.trustBoundary.computeIntegrityStatus }
+    public var relayBlindStatus: String { contract.trustBoundary.plaintextBoundaryStatus }
+    public var attestationBoundaryNote: String {
+        contract.trustBoundary.attestationBoundaryNote ?? Self.defaultAppAttestNote
+    }
+    public var isTEEVerified: Bool { contract.trustBoundary.isHardwareTEEVerified }
+    public var usdcEarningsNotice: String { contract.economics.currencyAxisNotice }
+    public var malibuPointsNotice: String {
+        contract.economics.pointsAxisNotice ?? Self.defaultMalibuPointsNotice
+    }
+    /// Combined economics summary retained for compact single-line views.
+    public var creditsNotice: String {
+        "\(usdcEarningsNotice) \(malibuPointsNotice)"
+    }
+
+    public static let defaultUSDCEarningsNotice =
+        "USDC earnings are recorded per served work on Base Mainnet (chain 8453); payouts remain gated by coordinator beta flag (payoutsEnabled)."
+    public static let defaultMalibuPointsNotice =
+        "MALIBU beta points track Provisional/Trusted tier progress; held points are not released and have no withdrawals yet. No ROI or $/time claims."
+    public static let defaultAppAttestNote =
+        "macOS 27+ Apple App Attest binds to Malibu.app's bundle ID; Cloak never forges another app's attestation."
+
+    public init(contract: WorkHostDisclosureContract) {
+        self.contract = contract
+    }
 
     public static let defaultOffline = MalibuDisclosureSummary(
-        weightHashStatus: "Unknown (offline)",
-        computeIntegrityStatus: "Unavailable (no cryptographic compute proof)",
-        relayBlindStatus: "Unavailable (serving hosts see request plaintext)",
-        isTEEVerified: false,
-        creditsNotice: "Pre-beta credits only; USDC payouts are not live. Do not expect guaranteed yield or cashout."
+        contract: WorkHostDisclosureContract(
+            networkId: "malibu",
+            trustBoundary: WorkTrustBoundaryDisclosure(
+                weightIntegrityStatus: "Unknown (offline)",
+                computeIntegrityStatus: "Unavailable (no cryptographic compute proof)",
+                plaintextBoundaryStatus: "Unavailable (serving hosts see request plaintext)",
+                attestationBoundaryNote: defaultAppAttestNote,
+                isHardwareTEEVerified: false
+            ),
+            economics: WorkDualAxisEconomics(
+                currencyAxisLabel: "USDC Earnings (Base)",
+                currencyAxisNotice: defaultUSDCEarningsNotice,
+                pointsAxisLabel: "MALIBU (Beta Points)",
+                pointsAxisNotice: defaultMalibuPointsNotice
+            )
+        )
     )
 
     public static func evaluate(from models: MalibuModelsResponse?) -> Self {
@@ -271,16 +305,27 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
             ? "Unavailable (weight hashes do not prove honest compute)"
             : "Compute integrity: \(computeRaw) (unverified by Cloak)"
         let relayLabel = relayRaw.contains("unavailable")
-            ? "Relay-blind unavailable (serving hosts see plaintext)"
-            : "Relay-blind: \(relayRaw) (serving hosts still read plaintext)"
+            ? "Relay-blind unavailable on direct API (serving hosts see plaintext; Cloak Privacy Shield scrubs prompts before egress)"
+            : "Relay-blind: \(relayRaw) (serving hosts still see plaintext; Cloak Privacy Shield scrubs prompts before egress)"
 
         return MalibuDisclosureSummary(
-            weightHashStatus: weightLabel,
-            computeIntegrityStatus: computeLabel,
-            relayBlindStatus: relayLabel,
-            // Cloak NEVER sets TEE-verified without local cryptographic hardware attestation verification.
-            isTEEVerified: false,
-            creditsNotice: "Pre-beta credits only; USDC payouts are not live. No ROI or projected-earnings claims."
+            contract: WorkHostDisclosureContract(
+                networkId: "malibu",
+                trustBoundary: WorkTrustBoundaryDisclosure(
+                    weightIntegrityStatus: weightLabel,
+                    computeIntegrityStatus: computeLabel,
+                    plaintextBoundaryStatus: relayLabel,
+                    attestationBoundaryNote: defaultAppAttestNote,
+                    // Cloak NEVER sets TEE-verified without local cryptographic hardware attestation verification.
+                    isHardwareTEEVerified: false
+                ),
+                economics: WorkDualAxisEconomics(
+                    currencyAxisLabel: "USDC Earnings (Base)",
+                    currencyAxisNotice: defaultUSDCEarningsNotice,
+                    pointsAxisLabel: "MALIBU (Beta Points)",
+                    pointsAxisNotice: defaultMalibuPointsNotice
+                )
+            )
         )
     }
 }
@@ -479,103 +524,197 @@ public struct MalibuStagedScript: Equatable, Sendable {
     }
 }
 
+// MARK: - Canonical Malibu Binary Resolver & Exit-Code Classifier (Uses WorkHostPrimitives)
+
+/// Resolves Malibu's `macprovider-cli` using canonical `MalibuAI/malibu-apple` precedence
+/// (`~/macprovider/macprovider-cli` first) and strict Apple Developer ID + Hardened Runtime verification.
+public enum MalibuHostResolver {
+    public static let developerIDPolicy = DeveloperIDTrustPolicy(
+        teamIdentifier: "YF7XNRJUG4",
+        signingIdentifier: "live.malibu.provider.cli",
+        requireHardenedRuntime: true
+    )
+
+    public static let candidates: [WorkBinaryCandidate] = [
+        .relativeToHome("macprovider/macprovider-cli", requireOwnerPrivateChainUnderHome: true),
+        .relativeToHome(".local/bin/macprovider-cli", requireOwnerPrivateChainUnderHome: true),
+        .relativeToHome(".local/bin/malibu-cli", requireOwnerPrivateChainUnderHome: true),
+        .absolutePath("/Applications/Malibu.app/Contents/MacOS/macprovider-cli"),
+        .absolutePath("/opt/homebrew/bin/malibu-cli"),
+        .absolutePath("/usr/local/bin/malibu-cli"),
+    ]
+
+    public static func controlSocketURL(
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) -> URL {
+        temporaryDirectory
+            .appendingPathComponent("macprovider-cli", isDirectory: true)
+            .appendingPathComponent("ctl.sock")
+    }
+
+    public static func resolve(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        expectedUID: uid_t = geteuid(),
+        codesignValidator: VerifiedBinaryResolver.CodesignValidator = { url, policy in
+            policy.validateBinary(at: url)
+        }
+    ) -> WorkBinaryProbeResult {
+        VerifiedBinaryResolver.resolve(
+            candidates: candidates,
+            codesign: .developerID(developerIDPolicy),
+            homeDirectory: homeDirectory,
+            expectedUID: expectedUID,
+            codesignValidator: codesignValidator
+        )
+    }
+}
+
+/// Maps `install.sh` exit codes to structured recovery guidance matching `MalibuAI/malibu-apple` `CLIInstallRunner`.
+public enum MalibuInstallExitClassifier {
+    public static func classify(
+        exitCode: Int32,
+        repairExistingInstall: Bool = false
+    ) -> WorkInstallExitClassification? {
+        guard exitCode != 0 else { return nil }
+        if exitCode == 8 {
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "developer_tools_required",
+                retryable: true,
+                userMessage: "This Mac needs a working python3 or Apple Command Line Developer Tools to finish Malibu setup.",
+                nextAction: "Check network connectivity or install Apple Command Line Tools (`xcode-select --install`), then retry."
+            )
+        }
+        if repairExistingInstall && (exitCode == 20 || exitCode == 28) {
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "repair_evidence_missing",
+                retryable: true,
+                userMessage: "Existing Malibu install could not be verified for repair. Your provider identity was not changed.",
+                nextAction: "Inspect existing provider diagnostics before attempting repair again."
+            )
+        }
+        if exitCode == 30 {
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "no_paid_model_available",
+                retryable: true,
+                userMessage: "Couldn't confirm a paid MLX model on this Mac after several tries — nothing was changed.",
+                nextAction: "Retry after freeing memory, or run as a donor node via Malibu's host portal."
+            )
+        }
+        switch exitCode {
+        case 20:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_required",
+                retryable: true,
+                userMessage: "A Malibu provider invite key (MAL1-…) is required to join right now.",
+                nextAction: "Save your invite key in macOS Keychain above and re-run the verified installer."
+            )
+        case 21:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_invalid",
+                retryable: true,
+                userMessage: "The supplied Malibu invite key was rejected as invalid.",
+                nextAction: "Re-paste a valid malibu.tech/j#/MAL1-… invite link into Keychain and retry."
+            )
+        case 22:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_expired",
+                retryable: false,
+                userMessage: "This Malibu invite key has expired.",
+                nextAction: "Request a fresh invite key from the sender."
+            )
+        case 23:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_revoked",
+                retryable: false,
+                userMessage: "This Malibu invite key was revoked.",
+                nextAction: "Request a different invite key from the sender."
+            )
+        case 24:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_exhausted",
+                retryable: false,
+                userMessage: "This Malibu invite key has no redemptions remaining.",
+                nextAction: "Request a new single-use invite key."
+            )
+        case 25:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_conflict",
+                retryable: false,
+                userMessage: "This provider identity is already bound to a different referral attempt.",
+                nextAction: "Retry with the original invite key or contact Malibu support."
+            )
+        case 26:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_rate_limited",
+                retryable: true,
+                userMessage: "Too many referral attempts were submitted.",
+                nextAction: "Wait before retrying."
+            )
+        case 27:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "referral_unavailable",
+                retryable: true,
+                userMessage: "Invite setup is temporarily unavailable on the Malibu coordinator. Your provider identity is preserved.",
+                nextAction: "Retry later."
+            )
+        default:
+            return WorkInstallExitClassification(
+                exitCode: exitCode,
+                category: "non_zero_exit",
+                retryable: true,
+                userMessage: "Provider installer exited with status \(exitCode). Your existing identity was not changed.",
+                nextAction: "Review the command output below for details."
+            )
+        }
+    }
+}
+
 public enum MalibuVerifiedInstaller {
-    public static let maxScriptBytes = 512 * 1024
+    public static let maxScriptBytes = VerifiedScriptEnvelope.defaultMaxBytes
+    public static let originPolicy = VerifiedScriptOriginPolicy(
+        allowedHosts: ["get.malibu.tech"],
+        allowedPaths: ["/install.sh", "/uninstall.sh"],
+        maxBytes: maxScriptBytes
+    )
 
     public static func validateSourceURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.host()?.lowercased() == "get.malibu.tech"
-        else { return false }
-        return url.path == "/install.sh" || url.path == "/uninstall.sh"
+        originPolicy.validate(url)
     }
 
     public static func sha256Hex(of data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        VerifiedScriptEnvelope.sha256Hex(of: data)
     }
 
     /// Atomically stages verified script bytes with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
     /// inside an owner-only `0700` non-symlink directory, avoiding any `0644 -> 0600` window.
     public static func writeOwnerOnlyAtomic(data: Data, toDirectory dirURL: URL, filename: String) throws -> URL {
-        guard !data.isEmpty, data.count <= maxScriptBytes else {
-            throw NSError(domain: "MalibuVerifiedInstaller", code: 1, userInfo: [NSLocalizedDescriptionKey: "Script byte size out of bounds."])
-        }
-        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else {
-            throw NSError(domain: "MalibuVerifiedInstaller", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid staged filename."])
-        }
-        var dirStat = stat()
-        if lstat(dirURL.path, &dirStat) == 0 {
-            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-                throw NSError(domain: "MalibuVerifiedInstaller", code: 3, userInfo: [NSLocalizedDescriptionKey: "Refused non-directory or symlink staging directory."])
-            }
-            chmod(dirURL.path, 0o700)
-        } else {
-            try FileManager.default.createDirectory(
-                at: dirURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            guard lstat(dirURL.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-                throw NSError(domain: "MalibuVerifiedInstaller", code: 3, userInfo: [NSLocalizedDescriptionKey: "Staging directory failed safety check."])
-            }
-        }
-
-        let tmpURL = dirURL.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
-        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
-        }
-        var closed = false
-        defer {
-            if !closed { close(fd) }
-        }
-        do {
-            try data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var written = 0
-                while written < rawBuf.count {
-                    let n = write(fd, base.advanced(by: written), rawBuf.count - written)
-                    if n <= 0 {
-                        if errno == EINTR { continue }
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                    written += n
-                }
-            }
-            _ = fsync(fd)
-            close(fd)
-            closed = true
-
-            let targetURL = dirURL.appendingPathComponent(filename)
-            if rename(tmpURL.path, targetURL.path) != 0 {
-                let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                unlink(tmpURL.path)
-                throw err
-            }
-            return targetURL
-        } catch {
-            if !closed { close(fd); closed = true }
-            unlink(tmpURL.path)
-            throw error
-        }
+        try VerifiedScriptEnvelope.writeOwnerOnlyAtomic(
+            data: data,
+            toDirectory: dirURL,
+            filename: filename,
+            maxBytes: maxScriptBytes
+        )
     }
 
     /// Reads and verifies exact staged bytes into memory via `O_NOFOLLOW` + `fstat` so callers
     /// can pipe verified bytes directly to `bash -s` on `standardInput` without verify->close->exec path TOCTOU.
     public static func readVerifiedStagedBytes(path: String, expectedSHA256Hex: String) -> Data? {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0,
-              st.st_size <= maxScriptBytes
-        else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try? handle.read(upToCount: maxScriptBytes),
-              data.count == Int(st.st_size)
-        else { return nil }
-        return sha256Hex(of: data) == expectedSHA256Hex ? data : nil
+        VerifiedScriptEnvelope.readVerifiedStagedBytes(
+            path: path,
+            expectedSHA256Hex: expectedSHA256Hex,
+            maxBytes: maxScriptBytes
+        )
     }
 
     /// Re-verifies exact staged bytes right before owner-approved execution to prevent TOCTOU tampering.
@@ -584,13 +723,7 @@ public enum MalibuVerifiedInstaller {
     }
 
     public static func boundedPreview(of data: Data, maxLines: Int = 40, maxChars: Int = 4000) -> String {
-        let text = String(decoding: data, as: UTF8.self)
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(maxLines)
-        let joined = lines.joined(separator: "\n")
-        if joined.count > maxChars {
-            return String(joined.prefix(maxChars)) + "\n… (truncated preview)"
-        }
-        return joined
+        VerifiedScriptEnvelope.boundedPreview(of: data, maxLines: maxLines, maxChars: maxChars)
     }
 }
 

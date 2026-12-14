@@ -135,7 +135,24 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
     )
     .unwrap();
     assert_eq!(status["localHost"]["cliBinaryPresent"], json!(false));
+    assert_eq!(status["localHost"]["installManifestPresent"], json!(false));
     assert!(!data_dir.join("malibu").join("journal.json").exists());
+
+    // Canonical MalibuAI/malibu-apple install path (~/macprovider/macprovider-cli) is detected when regular file.
+    let canonical_dir = home_dir.join("macprovider");
+    std::fs::create_dir_all(&canonical_dir).unwrap();
+    let canonical_cli = canonical_dir.join("macprovider-cli");
+    std::fs::write(&canonical_cli, b"#!/bin/sh\n").unwrap();
+    let status_with_cli = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_host_status",
+        &json!({}),
+        &anon_ctx,
+    )
+    .unwrap();
+    assert_eq!(status_with_cli["localHost"]["cliBinaryPresent"], json!(true));
+    std::fs::remove_file(&canonical_cli).unwrap();
 
     // Verified installer proposal stored via OwnerOnlyJournal flows into collect_pending_proposals
     // and marks Stale whenever posture is not PrivateCloud or offline is enforced.

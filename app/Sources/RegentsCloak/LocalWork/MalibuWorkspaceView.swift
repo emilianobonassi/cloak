@@ -79,7 +79,10 @@ struct MalibuWorkspaceView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             if let script = store.stagedScript {
-                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s.")
+                let inviteNote = (script.kind == .install && store.hasInviteKey)
+                    ? " Your saved Keychain invite will be passed via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroized immediately on exit."
+                    : ""
+                Text(verbatim: "Cloak will re-verify SHA-256 \(String(script.sha256Hex.prefix(16)))… via O_NOFOLLOW and pipe those exact verified bytes to /bin/bash -s under a stripped environment.\(inviteNote)")
             }
         }
     }
@@ -164,7 +167,9 @@ struct MalibuWorkspaceView: View {
             disclosureRow(label: "Weight Hashes", value: store.disclosures.weightHashStatus, tone: .secondary)
             disclosureRow(label: "Compute Integrity", value: store.disclosures.computeIntegrityStatus, tone: .orange)
             disclosureRow(label: "Plaintext Boundary", value: store.disclosures.relayBlindStatus, tone: .orange)
-            disclosureRow(label: "Host Credits", value: store.disclosures.creditsNotice, tone: .secondary)
+            disclosureRow(label: "App Attest", value: store.disclosures.attestationBoundaryNote, tone: .secondary)
+            disclosureRow(label: "USDC (Base)", value: store.disclosures.usdcEarningsNotice, tone: .secondary)
+            disclosureRow(label: "MALIBU Points", value: store.disclosures.malibuPointsNotice, tone: .secondary)
         }
         .padding(14)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -294,10 +299,18 @@ struct MalibuWorkspaceView: View {
             }
 
             TMFlowLayout(spacing: 10) {
-                metricChip(title: "CLI Binary", value: store.localProbe.cliPath != nil ? "Installed" : "Not found")
+                metricChip(title: "CLI Binary", value: store.localProbe.codesignStatus.shortLabel)
+                metricChip(title: "Control Socket", value: store.localProbe.controlSocketPresent ? "Owner 0600 Ready" : "Inactive")
                 metricChip(title: "LaunchAgent", value: store.localProbe.launchAgentInstalled ? "Present" : "Not installed")
                 metricChip(title: "Config YAML", value: store.localProbe.configInstalled ? "Present" : "Not configured")
                 metricChip(title: "Provider Invite", value: store.hasInviteKey ? "Saved in Keychain" : "Not saved")
+            }
+
+            if case .rejected(let candidatePath, let reason) = store.localProbe.codesignStatus {
+                Text(verbatim: "Refused unverified binary at \(candidatePath): \(reason). Cloak requires Apple Developer ID + Hardened Runtime signing for macprovider-cli.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             // Keychain-only invite key storage — never echoes stored key!
@@ -337,6 +350,11 @@ struct MalibuWorkspaceView: View {
                     Text(verbatim: inviteFeedback)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if store.hasInviteKey {
+                    Text("Saved in macOS Keychain. When you run the verified installer below, Cloak hands it off via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroizes it immediately on exit.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -415,7 +433,27 @@ struct MalibuWorkspaceView: View {
                 }
             }
 
-            if let msg = store.installerMessage {
+            if let classification = store.lastInstallClassification {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        StatusPill("exit \(classification.exitCode) · \(classification.category)", .attention)
+                        if classification.retryable {
+                            StatusPill("Retryable", .ready)
+                        }
+                    }
+                    Text(verbatim: classification.userMessage)
+                        .font(.caption.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let next = classification.nextAction {
+                        Text(verbatim: next)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(10)
+                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let msg = store.installerMessage {
                 Text(verbatim: msg)
                     .font(.caption)
                     .foregroundStyle(.secondary)
