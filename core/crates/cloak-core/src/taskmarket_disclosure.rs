@@ -239,7 +239,7 @@ pub async fn run_local_disclosure_review(base_url: &str, model_id: &str, draft_t
             { "role": "user", "content": format!("USER DISCLOSURE RULE:\n{}\n\nOUTBOUND DRAFT:\n{}", rule.chars().take(1_500).collect::<String>(), draft.chars().take(12_000).collect::<String>()) }
         ]
     });
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(25)).build().map_err(|e| TaskmarketError::Http(e.to_string()))?;
+    let client = crate::build_strict_loopback_client(None, Duration::from_secs(25)).map_err(|e| TaskmarketError::Http(e.to_string()))?;
     let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| TaskmarketError::Http(format!("Local model review failed ({endpoint}): {e}")))?;
     if !resp.status().is_success() { return Err(TaskmarketError::Http(format!("Local model returned HTTP {} for disclosure review.", resp.status().as_u16()))); }
     let v: Value = resp.json().await.map_err(|e| TaskmarketError::Http(format!("Invalid local review JSON: {e}")))?;

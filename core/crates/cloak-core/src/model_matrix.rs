@@ -242,7 +242,7 @@ pub struct ModelMatrixRefreshResult { pub status: String, pub matrix_revision: S
 pub async fn refresh_model_matrix_ota(store: &ModelMatrixStore, profile: SecurityProfile, offline_session: bool, query: &MachineSpecQuery, known_model_ids: &[String], base_url: Option<&str>) -> ModelMatrixRefreshResult {
     let offline = !matches!(profile, SecurityProfile::PrivateCloud) || offline_session;
     let mut status = if offline { "offline" } else { "unavailable" };
-    if !offline && let Ok(client) = reqwest::Client::builder().connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(6)).user_agent("regents-cloak/0.10").build() {
+    if !offline && let Ok(client) = crate::build_https_download_client(Duration::from_secs(4), Some(Duration::from_secs(6)), Some("regents-cloak/0.10"), None) {
         let base = base_url.unwrap_or(DEFAULT_MODEL_MATRIX_BASE_URL).trim_end_matches('/');
         let fetch = |name: &str| { let c = client.clone(); let u = format!("{base}/{name}"); async move {
             let r = c.get(&u).send().await.ok()?; if !r.status().is_success() { return None; }

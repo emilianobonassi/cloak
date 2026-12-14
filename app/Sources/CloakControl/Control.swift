@@ -85,6 +85,21 @@ public final class CloakNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Se
     ) { completionHandler(nil) }
 }
 
+/// Strict `URLSessionTaskDelegate` that allows HTTP redirects only when the target URL uses HTTPS.
+public final class CloakHTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public static let shared = CloakHTTPSOnlyRedirectDelegate()
+    public static func shouldFollowRedirect(_ request: URLRequest) -> Bool {
+        request.url?.scheme?.lowercased() == "https"
+    }
+    public func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.shouldFollowRedirect(request) ? request : nil)
+    }
+}
+
 public extension URLSession {
     /// Ephemeral, cookie-less, cache-less `URLSession` that strictly blocks HTTP redirects.
     static func cloakEphemeralNoRedirect(

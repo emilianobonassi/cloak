@@ -124,3 +124,175 @@ pub(crate) async fn read_bounded_bytes(response: &mut reqwest::Response, limit: 
     }
     Ok(bytes)
 }
+
+/// Builds a loopback-only HTTP client that bypasses system proxies and refuses all HTTP redirects.
+pub fn build_strict_loopback_client(
+    connect_timeout: Option<Duration>,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if let Some(ct) = connect_timeout {
+        builder = builder.connect_timeout(ct);
+    }
+    builder.build()
+}
+
+/// Builds a clearnet download/metadata HTTP client that bypasses system proxies and
+/// refuses any HTTP redirect targeting a non-HTTPS scheme (blocking HTTPS->HTTP downgrades).
+pub fn build_https_download_client(
+    connect_timeout: Duration,
+    timeout: Option<Duration>,
+    user_agent: Option<&str>,
+    pool_max_idle_per_host: Option<usize>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() == "https" {
+            attempt.follow()
+        } else {
+            attempt.error("refused non-HTTPS redirect")
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(policy)
+        .connect_timeout(connect_timeout);
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    if let Some(max_idle) = pool_max_idle_per_host {
+        builder = builder.pool_max_idle_per_host(max_idle);
+    }
+    builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use axum::{
+        Router,
+        http::{StatusCode, header::LOCATION},
+        routing::{get, post},
+    };
+
+    #[tokio::test]
+    async fn strict_loopback_client_refuses_307_and_308_redirects_and_disclosure_review_blocks() {
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let hits_post = Arc::clone(&followed_hits);
+        let hits_get = Arc::clone(&followed_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_url = format!("http://{addr}/followed");
+        let loc_307 = target_url.clone();
+        let loc_308 = target_url.clone();
+        let loc_disc = target_url.clone();
+
+        let app = Router::new()
+            .route(
+                "/r307",
+                post(move || {
+                    let loc = loc_307.clone();
+                    async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/r308",
+                post(move || {
+                    let loc = loc_308.clone();
+                    async move { (StatusCode::PERMANENT_REDIRECT, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let loc = loc_disc.clone();
+                    async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/followed",
+                post(move || {
+                    let hits = Arc::clone(&hits_post);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                })
+                .get(move || {
+                    let hits = Arc::clone(&hits_get);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = build_strict_loopback_client(Some(Duration::from_millis(500)), Duration::from_secs(5)).unwrap();
+        let r307 = client.post(format!("http://{addr}/r307")).send().await.unwrap();
+        assert_eq!(r307.status().as_u16(), 307);
+        let r308 = client.post(format!("http://{addr}/r308")).send().await.unwrap();
+        assert_eq!(r308.status().as_u16(), 308);
+
+        let disc_err = crate::run_local_disclosure_review(
+            &format!("http://{addr}"),
+            "local-model",
+            "Draft text to audit",
+            "No secrets",
+        )
+        .await
+        .unwrap_err();
+        assert!(disc_err.to_string().contains("307"), "expected HTTP 307 refusal, got: {disc_err}");
+        assert_eq!(followed_hits.load(Ordering::SeqCst), 0, "loopback redirect MUST NOT be followed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn https_download_client_refuses_downgrade_redirect_to_http() {
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&followed_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let downgrade_target = format!("http://{addr}/downgraded");
+
+        let app = Router::new()
+            .route(
+                "/download",
+                get(move || {
+                    let loc = downgrade_target.clone();
+                    async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/downgraded",
+                get(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = build_https_download_client(
+            Duration::from_secs(2),
+            Some(Duration::from_secs(5)),
+            Some("cloak-test"),
+            Some(1),
+        )
+        .unwrap();
+        let res = client.get(format!("http://{addr}/download")).send().await;
+        assert!(res.is_err(), "expected non-HTTPS redirect to be refused");
+        assert_eq!(followed_hits.load(Ordering::SeqCst), 0, "downgraded HTTP redirect MUST NOT be followed");
+        server.abort();
+    }
+}

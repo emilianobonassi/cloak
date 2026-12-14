@@ -301,6 +301,8 @@ extension AppDelegate {
                     supervisor.stopDirectSender()
                     supervisor.runtimePacks.cancelAll()
                     OfflineDataManager.ifInitialized?.cancelAll()
+                    NeuralPIIManager.shared.cancelDownload()
+                    LoraTrainer.shared.stopActive()
                     self.madeChat?.arcMode.clearSensitiveState()
                 } else if AppSettings.standard.walletTermsAccepted {
                     Task { await self.madeChat?.arcMode.refresh() }

@@ -33,17 +33,17 @@ struct RegentsCloakApp: App {
                     Divider()
                     Button(Chat.Kind.llama.name) { app.openNewChat(mode: .llama) }.keyboardShortcut("1")
                     Button(Chat.Kind.near.name) { app.openNewChat(mode: .near) }.keyboardShortcut("2")
-                        .disabled(!AppSettings.standard.securityProfile.allowsNear)
+                        .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsNear)
                     Button(Chat.Kind.token.name) { app.openNewChat(mode: .token) }.keyboardShortcut("3")
-                        .disabled(!AppSettings.standard.securityProfile.allowsTokenInference)
+                        .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsTokenInference)
                     Button(Chat.Kind.v.name) { app.openNewChat(mode: .v) }.keyboardShortcut("4")
-                        .disabled(!AppSettings.standard.securityProfile.allowsZkAPI)
+                        .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsZkAPI)
                 }
                 CommandMenu("Navigate") {
                     Button("Chat") { app.showChat() }.keyboardShortcut("1", modifiers: [.command, .option])
                     Button("Local") { app.showLocalWorkspace() }.keyboardShortcut("2", modifiers: [.command, .option])
                     Button("Cloud AI") { app.showCloudAndFunds() }.keyboardShortcut("3", modifiers: [.command, .option])
-                        .disabled(!AppSettings.standard.securityProfile.allowsAnyCloud)
+                        .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud)
                     Button("Connected Apps") { app.showAgents() }.keyboardShortcut("4", modifiers: [.command, .option])
                     if ShieldedWalletView.isAvailable {
                         Button("Private Funds Wallet") { app.showShieldedWallet() }.keyboardShortcut("5", modifiers: [.command, .option])
@@ -78,9 +78,9 @@ struct RegentsCloakApp: App {
                         app.handleWidgetCommand(app.supervisor.phase == .running ? .pause : .start)
                     }
                     .keyboardShortcut("s")
-                    .disabled(!AppSettings.standard.securityProfile.allowsAnyCloud && app.supervisor.phase != .running)
+                    .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud && app.supervisor.phase != .running)
                     Button("Toggle Cover Traffic") { app.handleWidgetCommand(.toggleCover) }
-                        .disabled(!AppSettings.standard.securityProfile.allowsAnyCloud || AppSettings.standard.securityProfile.enforcesTorAndCover)
+                        .disabled(!AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud || AppSettings.standard.effectiveSecurityProfile.enforcesTorAndCover)
                     Divider()
                     Button("Floating Quick Bar") { app.toggleQuickBar() }
                     Button("Welcome…") { app.showTour() }.keyboardShortcut("/")

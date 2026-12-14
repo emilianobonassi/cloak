@@ -104,7 +104,7 @@ private struct LocalOnboardingCard: View {
             if download.fits { downloadRows } else {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("This Mac can't run a local model.").font(.callout).foregroundStyle(.secondary)
-                    if chat.settings.securityProfile.allowsNear { Button("Use \(Chat.Kind.near.name)") { chat.selectMode(.near) }.buttonStyle(.cloakProminent) }
+                    if chat.settings.effectiveSecurityProfile.allowsNear { Button("Use \(Chat.Kind.near.name)") { chat.selectMode(.near) }.buttonStyle(.cloakProminent) }
                 }
             }
         }

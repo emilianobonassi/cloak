@@ -99,6 +99,7 @@ pub mod tor_relay;
 pub mod trust_bundle;
 pub mod vault;
 pub(crate) mod work_http;
+pub use work_http::{build_https_download_client, build_strict_loopback_client};
 pub mod yukon;
 
 pub use agent_home::{

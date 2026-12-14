@@ -343,9 +343,10 @@ impl ManagedLlamaRuntime {
         let port = allocate_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
         let health_url = format!("{base_url}/health");
-        let client = reqwest::Client::builder()
-            .no_proxy().connect_timeout(Duration::from_millis(500)).timeout(Duration::from_secs(2))
-            .build().map_err(|e| LlamaRuntimeError::SpawnFailed(e.to_string()))?;
+        let client = cloak_core::build_strict_loopback_client(
+            Some(Duration::from_millis(500)),
+            Duration::from_secs(2),
+        ).map_err(|e| LlamaRuntimeError::SpawnFailed(e.to_string()))?;
         {
             let mut s = self.lock_inner();
             if s.generation != generation { return Err(LlamaRuntimeError::Cancelled); }

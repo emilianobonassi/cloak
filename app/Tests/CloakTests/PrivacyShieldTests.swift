@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 @testable import CloakDoor
 import CloakFFI
 import CloakSupervisor
@@ -148,7 +149,7 @@ struct PrivacyShieldTests {
     func liveNewmeanPIIDownloadVerificationAndInference() async throws {
         guard ProcessInfo.processInfo.environment["CLOAK_TEST_LIVE_NEURAL_PII"] == "1" else { return }
         let dir = URL(filePath: "/tmp/cloak-live-pii-audit"); defer { try? FileManager.default.removeItem(at: dir) }
-        let manager = NeuralPIIManager(directory: dir, size: .medium); manager.downloadAndLoad()
+        let manager = NeuralPIIManager(directory: dir, size: .medium); manager.downloadAndLoad(allowsClearnetDownload: true)
         let deadline = ContinuousClock.now + .seconds(90)
         while ContinuousClock.now < deadline {
             if manager.status == .ready { break }
@@ -482,6 +483,71 @@ struct PrivacyShieldTests {
         #expect(settingsSrc.contains("func doorPrivacyPolicy(includeActiveProject: Bool) -> PrivacyShieldPolicy"))
         #expect(settingsSrc.contains("includeActiveProject ? activeProjectProfile(in: defaults) : nil"))
         #expect(chatCloudSrc.contains("settings.doorPrivacyPolicy(includeActiveProject: !isolated)"))
+    }
+
+    @Test func watchdogSecuritySweepLoraPolicyNeuralPIIFailClosedAndRedirectGuards() throws {
+        // P1-1: LoRA base model gating + mandatory HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE injection.
+        let hubModel = "mlx-community/Qwen3.5-4B-MLX-4bit"
+        for restricted in [SecurityProfile.localOnly, .anonCloud] {
+            let blocked = LocalLoraLaunchPolicy.prepare(modelRef: hubModel, effectiveProfile: restricted, baseEnvironment: [:])
+            #expect(blocked == .failure(.hubDownloadBlocked(restricted)))
+        }
+        let allowedHub = try LocalLoraLaunchPolicy.prepare(modelRef: hubModel, effectiveProfile: .privateCloud, baseEnvironment: [:]).get()
+        #expect(!allowedHub.isLocalPath && allowedHub.modelArgument == hubModel)
+        #expect(allowedHub.environment["HF_HUB_OFFLINE"] == nil)
+
+        let localDir = Self.tempDir("cloak-lora-local-model")
+        defer { try? FileManager.default.removeItem(at: localDir) }
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        for profile in SecurityProfile.allCases {
+            let plan = try LocalLoraLaunchPolicy.prepare(modelRef: localDir.path, effectiveProfile: profile, baseEnvironment: [:]).get()
+            #expect(plan.isLocalPath && plan.modelArgument == localDir.path)
+            #expect(plan.environment["HF_HUB_OFFLINE"] == "1")
+            #expect(plan.environment["TRANSFORMERS_OFFLINE"] == "1")
+        }
+        let symlinkDir = Self.tempDir("cloak-lora-symlink")
+        defer { try? FileManager.default.removeItem(at: symlinkDir) }
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: localDir)
+        #expect(LocalLoraLaunchPolicy.prepare(modelRef: symlinkDir.path, effectiveProfile: .localOnly, baseEnvironment: [:]) == .failure(.hubDownloadBlocked(.localOnly)))
+
+        // P1-3: NeuralPIIManager defaults fail-closed, cancels in-flight downloads, and blocks non-HTTPS redirects.
+        let piiDir = Self.tempDir("cloak-neural-failclosed")
+        defer { try? FileManager.default.removeItem(at: piiDir) }
+        let manager = NeuralPIIManager(directory: piiDir, size: .medium)
+        manager.downloadAndLoad()
+        if case .failed(let msg) = manager.status { #expect(msg.contains("All modes")) }
+        else { Issue.record("Expected default downloadAndLoad() to fail closed, got \(manager.status)") }
+
+        manager.downloadAndLoad(allowsClearnetDownload: true)
+        #expect(manager.status == .downloading)
+        manager.cancelDownload()
+        #expect(manager.status == .notDownloaded)
+
+        #expect(CloakHTTPSOnlyRedirectDelegate.shouldFollowRedirect(URLRequest(url: URL(string: "https://huggingface.co/file.onnx")!)))
+        #expect(!CloakHTTPSOnlyRedirectDelegate.shouldFollowRedirect(URLRequest(url: URL(string: "http://huggingface.co/file.onnx")!)))
+        #expect(!CloakHTTPSOnlyRedirectDelegate.shouldFollowRedirect(URLRequest(url: URL(string: "http://127.0.0.1:8080/leak")!)))
+        #expect(!CloakHTTPSOnlyRedirectDelegate.shouldFollowRedirect(URLRequest(url: URL(string: "file:///etc/passwd")!)))
+
+        // Source-wiring regression checks across RegentsCloak executable target (P1-1, P1-2 Aztec, P1-3, P2-1).
+        let appRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let launchSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/App/AppDelegate+Launch.swift"), encoding: .utf8)
+        #expect(launchSrc.contains("NeuralPIIManager.shared.cancelDownload()"))
+        #expect(launchSrc.contains("LoraTrainer.shared.stopActive()"))
+
+        let aztecSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/AztecWallet.swift"), encoding: .utf8)
+        #expect(aztecSrc.contains("URLSession.cloakEphemeralNoRedirect("))
+        #expect(aztecSrc.contains("bypassProxies: true"))
+
+        for rel in [
+            "Sources/RegentsCloak/App/RegentsCloakApp.swift",
+            "Sources/RegentsCloak/Chat/ChatToolbar.swift",
+            "Sources/RegentsCloak/Chat/ChatCards.swift",
+            "Sources/RegentsCloak/Chat/ChatEmptyState.swift",
+            "Sources/RegentsCloak/Settings/LocalPowerToolsSheet.swift",
+        ] {
+            let src = try String(contentsOf: appRoot.appending(path: rel), encoding: .utf8)
+            #expect(!src.contains(".securityProfile"), "Expected effectiveSecurityProfile instead of raw .securityProfile in \(rel)")
+        }
     }
 
     private static func tempDir(_ prefix: String) -> URL { FileManager.default.temporaryDirectory.appending(path: "\(prefix)-\(UUID().uuidString.prefix(8))") }

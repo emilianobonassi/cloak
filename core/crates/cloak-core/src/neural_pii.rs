@@ -342,7 +342,7 @@ fn build_redactor(model_dir: &Path, size: Size, variant: Variant) -> Result<Reda
 }
 
 async fn download_pinned_files(model_dir: &Path, files: &[ModelFile; 2], override_base_url: Option<&str>) -> Result<(), String> {
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(Duration::from_secs(120)).build()
+    let client = crate::build_https_download_client(Duration::from_secs(30), Some(Duration::from_secs(120)), None, None)
         .map_err(|e| format!("Could not build HTTP client: {e}"))?;
     for file in files {
         let dest = model_dir.join(file.path);

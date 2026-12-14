@@ -98,3 +98,54 @@ public enum ChatGuaranteePosture {
         return TokenAccount(state: "None", detail: "Paid per prompt from a dedicated wallet on this Mac, with no provider account or credit card.", usesProviderAccount: false)
     }
 }
+
+/// Enforces security-profile and offline-environment boundaries before spawning `mlx_lm.lora`.
+public enum LocalLoraLaunchPolicy {
+    public struct LaunchPlan: Equatable, Sendable {
+        public let modelArgument: String
+        public let isLocalPath: Bool
+        public let environment: [String: String]
+    }
+
+    public enum Refusal: Error, LocalizedError, Equatable, Sendable {
+        case hubDownloadBlocked(SecurityProfile)
+        public var errorDescription: String? {
+            switch self {
+            case .hubDownloadBlocked(let profile):
+                "Downloading a Hugging Face base model for MLX LoRA uses direct HTTPS and is blocked under \(profile.title). Select a local model folder on this Mac, or switch Connections to All modes (with Strict Offline Session off)."
+            }
+        }
+    }
+
+    public static func isLocalModelDirectory(_ modelRef: String, fileManager: FileManager = .default) -> Bool {
+        let trimmed = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else { return false }
+        var expanded = (trimmed as NSString).expandingTildeInPath
+        while expanded.count > 1 && expanded.hasSuffix("/") { expanded.removeLast() }
+        if ((try? fileManager.attributesOfItem(atPath: expanded))?[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return false
+        }
+        var isDir: ObjCBool = false
+        return fileManager.fileExists(atPath: expanded, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    public static func prepare(
+        modelRef: String,
+        effectiveProfile: SecurityProfile,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> Result<LaunchPlan, Refusal> {
+        let trimmed = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let local = isLocalModelDirectory(trimmed, fileManager: fileManager)
+        if !local && effectiveProfile != .privateCloud {
+            return .failure(.hubDownloadBlocked(effectiveProfile))
+        }
+        var env = baseEnvironment
+        if effectiveProfile != .privateCloud || local {
+            env["HF_HUB_OFFLINE"] = "1"
+            env["TRANSFORMERS_OFFLINE"] = "1"
+        }
+        let resolvedModel = local ? (trimmed as NSString).expandingTildeInPath : trimmed
+        return .success(LaunchPlan(modelArgument: resolvedModel, isLocalPath: local, environment: env))
+    }
+}

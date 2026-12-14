@@ -6,7 +6,7 @@ import CloakSupervisor
 import SwiftUI
 
 // A dismissed sheet may still be waiting for its trainer to exit.
-@MainActor @Observable private final class LoraTrainer {
+@MainActor @Observable final class LoraTrainer {
     static let shared = LoraTrainer()
     private(set) var run: (owner: UUID, process: Process)?
     private(set) var stopping = false
@@ -20,6 +20,13 @@ import SwiftUI
 
     func stop(_ owner: UUID) {
         if let run, run.owner == owner, !stopping, run.process.isRunning {
+            stopping = true
+            run.process.terminate()
+        }
+    }
+
+    func stopActive() {
+        if let run, !stopping, run.process.isRunning {
             stopping = true
             run.process.terminate()
         }
@@ -379,10 +386,18 @@ struct LocalPowerToolsSheet: View {
 
     private func startLoraRun() {
         guard let (base, dataPath) = validatedLoraInputs() else { return }
+        let launchPlan: LocalLoraLaunchPolicy.LaunchPlan
+        switch LocalLoraLaunchPolicy.prepare(modelRef: base, effectiveProfile: settings.effectiveSecurityProfile) {
+        case .success(let plan): launchPlan = plan
+        case .failure(let refusal):
+            loraMetrics = []; statusText = nil; errorText = refusal.localizedDescription
+            return
+        }
         let iters = max(1, min(loraIters, 10_000))
         let outDir = URL(fileURLWithPath: dataDir).appending(path: "adapters/\(UUID().uuidString.prefix(8))").path
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", base, "--train", "--data", dataPath, "--adapter-path", outDir, "--iters", "\(iters)", "--grad-checkpoint"]
+        p.environment = launchPlan.environment
+        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", launchPlan.modelArgument, "--train", "--data", dataPath, "--adapter-path", outDir, "--iters", "\(iters)", "--grad-checkpoint"]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         let (exits, exit) = AsyncStream.makeStream(of: Int32.self)
         p.terminationHandler = { exit.yield($0.terminationStatus); exit.finish() }
@@ -446,7 +461,7 @@ struct LocalPowerToolsSheet: View {
         }
         let d = dataDir
         let h = homeDir
-        let profile = settings.securityProfile.rawValue
+        let profile = settings.effectiveSecurityProfile.rawValue
         return await Task.detached(priority: .userInitiated) {
             Result {
                 try CloakFFI.localAIMcpDispatch(

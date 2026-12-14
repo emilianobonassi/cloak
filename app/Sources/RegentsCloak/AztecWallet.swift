@@ -322,11 +322,11 @@ final class AztecWallet {
             let session: URLSession
             let cleanup: @Sendable () -> Void
             if network == .sandbox && url.scheme?.lowercased() == "http" && url.host?.lowercased() == "127.0.0.1" {
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.httpShouldSetCookies = false
-                cfg.urlCache = nil
-                cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                let localSession = URLSession(configuration: cfg)
+                let localSession = URLSession.cloakEphemeralNoRedirect(
+                    requestTimeout: 30,
+                    resourceTimeout: 60,
+                    bypassProxies: true
+                )
                 session = localSession
                 cleanup = { localSession.invalidateAndCancel() }
             } else {

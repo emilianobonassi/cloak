@@ -259,7 +259,7 @@ fn model_download_lock(target_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     reuse_roots: &[PathBuf], parallel_threshold: u64, cancel: Option<Arc<AtomicBool>>, mut progress_cb: F,) -> Result<(), ModelError> {
     if !is_safe_model_id(id) { return Err(ModelError::UnsafePath(id.into())); } let target_dir = models_dir.join(id); make_owner_only_dir(&target_dir)?;
     let _download_guard = model_download_lock(&target_dir).lock_owned().await;
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).no_proxy().user_agent("curl/8.7.1").build()
+    let client = crate::build_https_download_client(Duration::from_secs(30), None, Some("curl/8.7.1"), None)
         .map_err(|e| ModelError::Download { path: id.into(), detail: e.to_string() })?; let total_files = files.len();
     let overall_total_bytes: u64 = files.iter().map(|f| f.size).sum(); let mut completed_bytes: u64 = 0; for (idx, file) in files.iter().enumerate() {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(ModelError::Cancelled); } validate_relative_model_path(&file.path)?;
@@ -325,8 +325,8 @@ fn load_or_init_checkpoint(part_path: &Path, ckpt_path: &Path, file: &ModelFileS
     for (i, seg) in ckpt.segments.iter().enumerate() { if seg.completed > seg.end - seg.start { continue; } let (url_s, part_p, fp, total, req_start, seg_end) = (
             url.to_string(), part_path.to_path_buf(), file.path.clone(), file.size, seg.start + seg.completed, seg.end,);
         let (sa, ga, cf) = (Arc::clone(&seg_progress[i]), Arc::clone(&total_counter), cancel.clone()); handles.push(tokio::spawn(async move {
-            let dl_err = |d: String| ModelError::Download { path: fp.clone(), detail: d }; let client = reqwest::Client::builder().pool_max_idle_per_host(1).no_proxy()
-                .connect_timeout(Duration::from_secs(30)).user_agent("curl/8.7.1").build().map_err(|e| dl_err(e.to_string()))?;
+            let dl_err = |d: String| ModelError::Download { path: fp.clone(), detail: d }; let client = crate::build_https_download_client(Duration::from_secs(30), None, Some("curl/8.7.1"), Some(1))
+                .map_err(|e| dl_err(e.to_string()))?;
             let mut resp = client.get(&url_s).header(reqwest::header::RANGE, format!("bytes={req_start}-{seg_end}")).send().await.map_err(|e| dl_err(e.to_string()))?;
             if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT { return Err(dl_err(format!("expected HTTP 206 for {req_start}-{seg_end}, got {}", resp.status()))); }
             if resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range) != Some((req_start, seg_end, total)) {
@@ -454,8 +454,8 @@ pub fn delete_model_preserving_shared_sidecars(models_dir: &Path, model_id: &str
     pub model_id: String, pub repo: String, pub file_path: String, pub installed_sha256: String, pub upstream_sha256: String, pub update_available: bool, pub delta_bytes: u64, }
 pub async fn check_model_updates(profile: SecurityProfile, installed: &[InstalledModelStatus], base_url: &str,) -> Result<Vec<ModelUpdateInfo>, ModelError> {
     if !matches!(profile, SecurityProfile::PrivateCloud) { return Err(ModelError::ProfileBlocked(format!("{profile:?} profile forbids clearnet HF model update checks."))); }
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(30))
-        .user_agent("regents-cloak/0.10").build().map_err(|e| ModelError::Download { path: "updates".into(), detail: e.to_string() })?;
+    let client = crate::build_https_download_client(Duration::from_secs(15), Some(Duration::from_secs(30)), Some("regents-cloak/0.10"), None)
+        .map_err(|e| ModelError::Download { path: "updates".into(), detail: e.to_string() })?;
     #[derive(Deserialize)] struct HfResp { #[serde(default)] sha: Option<String>, #[serde(default)] siblings: Vec<HfSib> }
     #[derive(Deserialize)] struct HfSib { rfilename: String, #[serde(default)] size: Option<u64>, #[serde(default)] lfs: Option<HfLfs> }
     #[derive(Deserialize)] struct HfLfs { sha256: Option<String>, #[serde(default)] size: Option<u64> }

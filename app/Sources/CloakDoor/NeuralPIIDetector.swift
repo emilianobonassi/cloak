@@ -84,7 +84,15 @@ public final class NeuralPIIManager {
 
     public func unloadModel() { guard status != .downloading else { return }; clearTaskAndRedactor(); status = isInstalledOnDisk ? .installed : .notDownloaded }
 
-    public func downloadAndLoad(allowsClearnetDownload: Bool = true) {
+    public func cancelDownload() {
+        guard status == .downloading else { return }
+        loadGeneration &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        status = isInstalledOnDisk ? .installed : .notDownloaded
+    }
+
+    public func downloadAndLoad(allowsClearnetDownload: Bool = false) {
         guard status != .downloading else { return }
         guard allowsClearnetDownload else {
             status = .failed("Model downloads use direct HTTPS and are paused outside All modes.")
@@ -92,8 +100,17 @@ public final class NeuralPIIManager {
         }
         let store = self.store, size = self.size, variant = self.variant
         runLoadTask(initialStatus: .downloading, errorPrefix: "", logSuccess: true) {
-            let cfg = URLSessionConfiguration.ephemeral; cfg.httpCookieStorage = nil; cfg.urlCache = nil; cfg.timeoutIntervalForRequest = 30; cfg.timeoutIntervalForResource = 120
-            let session = URLSession(configuration: cfg); defer { session.invalidateAndCancel() }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = nil
+            cfg.httpShouldSetCookies = false
+            cfg.urlCache = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.connectionProxyDictionary = [:]
+            cfg.waitsForConnectivity = false
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 120
+            let session = URLSession(configuration: cfg, delegate: CloakHTTPSOnlyRedirectDelegate.shared, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
             return try await store.download(size, variant: variant, session: session)
         }
     }
@@ -128,6 +145,7 @@ public final class NeuralPIIManager {
         status = initialStatus; let size = self.size, variant = self.variant
         activeTask = Task { [weak self] in
             do {
+                try Task.checkCancellation()
                 let dir = try await resolveDir(); try Task.checkCancellation()
                 let loaded = try await PIIRedactor(size: size, variant: variant, sensitivity: 0, labels: Self.trackedLabels, regex: false, keepEmoji: false, wholeWords: true, strictShortNames: false, allow: Self.developerAllowList, listsId: "cloak-dev-v1", modelDirectory: dir)
                 try Task.checkCancellation(); guard let self, self.loadGeneration == gen else { return }

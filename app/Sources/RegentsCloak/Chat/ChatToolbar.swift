@@ -225,7 +225,7 @@ struct TitlebarModePill: View {
             HStack(alignment: .top, spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        if chat.settings.securityProfile.allowsAnyCloud {
+                        if chat.settings.effectiveSecurityProfile.allowsAnyCloud {
                             HStack(spacing: 8) {
                                 Text("Models & Providers").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                                 Spacer(minLength: 4)
@@ -245,11 +245,11 @@ struct TitlebarModePill: View {
                         localSection
                         Divider()
                         cloudSection
-                        if chat.settings.securityProfile == .privateCloud { Divider(); suggestionsSection }
+                        if chat.settings.effectiveSecurityProfile == .privateCloud { Divider(); suggestionsSection }
                         Divider()
                         HStack(spacing: 12) {
                             Button("Local Models…") { chat.showingModelPicker = false; showLlamaSettings() }.buttonStyle(.link)
-                            if chat.settings.securityProfile.allowsAnyCloud {
+                            if chat.settings.effectiveSecurityProfile.allowsAnyCloud {
                                 Button("Cloud AI…") { chat.showingModelPicker = false; AppDelegate.current?.showCloudAndFunds() }.buttonStyle(.link)
                             }
                             Spacer()
@@ -258,7 +258,7 @@ struct TitlebarModePill: View {
                     }.padding(12)
                 }
                 .frame(width: 392)
-                if let inspected = inspectedCloud, chat.settings.securityProfile.allowsAnyCloud {
+                if let inspected = inspectedCloud, chat.settings.effectiveSecurityProfile.allowsAnyCloud {
                     Divider()
                     cloudModelSublist(for: inspected).frame(width: 316)
                 }
@@ -345,7 +345,7 @@ struct TitlebarModePill: View {
     }
 
     private var cloudSection: some View {
-        let profile = chat.settings.securityProfile
+        let profile = chat.settings.effectiveSecurityProfile
         let allAllowed = (CloudPickerProvider.privateGroup + CloudPickerProvider.otherGroup).filter { $0.isAllowed(in: profile) }
         let ready = allAllowed.filter { providerState(for: $0).isReady || activeCloudProvider == $0 }
         let unconfigured = allAllowed.filter { !providerState(for: $0).isReady && activeCloudProvider != $0 }
@@ -354,7 +354,7 @@ struct TitlebarModePill: View {
             if !profile.allowsAnyCloud {
                 HStack(spacing: 6) {
                     Image(systemName: "lock.laptopcomputer").foregroundStyle(.secondary)
-                    Text("Cloud routes are off with the Local only profile.").font(.caption).foregroundStyle(.secondary)
+                    Text(chat.settings.offlineSessionEnforced ? "Cloud routes are off during Strict Offline Session." : "Cloud routes are off with the Local only profile.").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 6).padding(.vertical, 4)
             } else {
                 if !ready.isEmpty {
@@ -404,17 +404,20 @@ struct TitlebarModePill: View {
     }
 
     private func refreshCloudCreditsIfNeeded() async {
-        guard chat.settings.securityProfile.allowsAnyCloud else { return }
+        let profile = chat.settings.effectiveSecurityProfile
+        guard profile.allowsAnyCloud else { return }
         chat.refreshCompatKeyStatuses()
-        if let orbio = AppDelegate.current?.orbioMode, orbio.isConnected, orbio.status?.connection.keyInfo == nil {
-            orbio.refreshBalance()
-        }
-        if let og = AppDelegate.current?.openGradientMode {
-            if og.walletAddress == nil && og.presence == .looking { await og.findWallet(); og.refreshStatus() }
-            if og.walletAddress != nil && og.opgWallet == nil { og.refreshOpgWalletStatus() }
+        if profile == .privateCloud {
+            if let orbio = AppDelegate.current?.orbioMode, orbio.isConnected, orbio.status?.connection.keyInfo == nil {
+                orbio.refreshBalance()
+            }
+            if let og = AppDelegate.current?.openGradientMode {
+                if og.walletAddress == nil && og.presence == .looking { await og.findWallet(); og.refreshStatus() }
+                if og.walletAddress != nil && og.opgWallet == nil { og.refreshOpgWalletStatus() }
+            }
         }
         let torAvailable = !chat.settings.tokenTor || chat.supervisor.phase == .running
-        guard chat.settings.securityProfile.allowsTokenInference && torAvailable else { return }
+        guard profile.allowsTokenInference && torAvailable else { return }
         let walletReady = chat.settings.walletTermsAccepted
         await withTaskGroup(of: Void.self) { group in
             if walletReady && chat.wallet.look == nil { group.addTask { await chat.wallet.refresh() } }
