@@ -12,6 +12,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case aztec = "Aztec (Dev)"
     #endif
     case tacit = "Tacit & STARFISH"
+    case seal = "SEAL (Sepolia)"
     static let defaultRail: Self = .overview
     #else
     case evm = "EVM Shielded"
@@ -34,6 +35,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         #if CLOAK_DEV_PRIVATE_FUNDS
         case .overview: nil
         case .tacit: "tacit"
+        case .seal: "seal"
         #endif
         }
     }

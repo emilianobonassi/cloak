@@ -735,6 +735,56 @@ final class BreakUIStore {
         return data.flatMap { try? JSONDecoder().decode([String: TacitBreakUIFixture].self, from: $0) } ?? [:]
     }()
     var tacitFixture: TacitBreakUIFixture? { mode == .off ? nil : Self.tacitFixtures[mode.rawValue] }
+    var sealFixture: SealBreakUIFixture? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : 2))
+        let idle: [[String: Any]] = (0..<n).map { i in [
+            "positionId": "0x\(String(format: "%064x", i))",
+            "token": "0x0000000000000000000000000000000000000000",
+            "symbol": isW ? "ETH·LONG·\(i)" : (i == 0 ? "ETH" : "USDC"),
+            "mode": "idle",
+            "shares": isW ? "999999999999999999999999999" : "100000000000000000",
+            "assets": isW ? "999999999999999999999999999" : "100000000000000000",
+            "decimals": 18,
+        ] }
+        let aave: [[String: Any]] = mode == .empty ? [] : [[
+            "positionId": "0x00000000000000000000000194a9d9ac8a22534e3faca9f4e7f2e2cf85d5e4c8",
+            "token": "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8",
+            "symbol": "USDC", "mode": "aave",
+            "shares": isW ? "888888888888888888" : "50000000",
+            "assets": isW ? "912345678901234567" : "50250000",
+            "decimals": 6,
+        ]]
+        let payments: [[String: Any]] = isW ? [[
+            "direction": "outgoing", "status": "pending",
+            "commitment": "0x" + String(repeating: "ff", count: 32),
+            "position": "USDC:aave", "shares": "999999999", "source": "sent",
+        ]] : []
+        let snapObj: [String: Any] = [
+            "block": isW ? "999999999999" : "12315600",
+            "blockHash": "0x" + String(repeating: "ab", count: 32),
+            "idleBalances": idle, "aaveEarnBalances": aave,
+            "noteCount": isW ? 4096 : n, "reservedNoteCount": isW ? 128 : 0, "payments": payments,
+        ]
+        let memObj: [String: Any] = [
+            "requiredHeadroomBytes": 786_432_000, "usableBudgetBytes": 8_589_934_592,
+            "activeGovernorBytes": isW ? 8_200_000_000 : 1_000_000_000,
+            "availableHeadroomBytes": isW ? 389_934_592 : 7_589_934_592,
+            "sufficient": !isW, "recommendUnloadLocalModels": isW,
+        ]
+        let snap: SealBalanceSnapshotDTO? = mode == .empty ? nil : Self.decode(Self.enc(snapObj))
+        let mem: SealProverMemoryDTO? = Self.decode(Self.enc(memObj))
+        let worstAddr = "SEAL_" + String(repeating: "AaBbCcDdEe", count: 175) + "XYZ"
+        return SealBreakUIFixture(
+            balances: snap,
+            backupState: isW ? .staleAfterActivity(reason: "unbacked RFQ leg & peer memo · نور الهدى") : (mode == .demo ? .verified(path: "/Users/demo/seal-backup.json", sha256Prefix: "a1b2c3d4e5f6", exportedAt: .now) : .requiredBeforeDeposits),
+            networkPosture: isW ? .blockedOffline : (mode == .empty ? .needsTor : .ready(torProxy: "socks5h://127.0.0.1:9050")),
+            errorMessage: isW ? "Prover headroom below 750 MiB and Strict Offline Session active · <script>alert(1)</script>" : nil,
+            recipientAddress: isW ? worstAddr : "",
+            proverMemory: mem
+        )
+    }
     #endif
 
     var pearlSnapshot: PearlBreakUISnapshot? {
@@ -775,6 +825,14 @@ struct TacitBreakUIFixture: Decodable {
     let payAmount: String?
     let payMemo: String?
     let moveRepeat: Int?
+}
+struct SealBreakUIFixture {
+    let balances: SealBalanceSnapshotDTO?
+    let backupState: SealBackupState
+    let networkPosture: SealNetworkPosture
+    let errorMessage: String?
+    let recipientAddress: String
+    let proverMemory: SealProverMemoryDTO?
 }
 #endif
 

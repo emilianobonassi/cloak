@@ -124,6 +124,8 @@ struct ShieldedWalletView: View {
             )
         case .tacit:
             TacitWorkspaceView()
+        case .seal:
+            SealWorkspaceView()
         #endif
         }
     }
@@ -215,6 +217,7 @@ private struct PrivateFundsSidebar: View {
                 sidebarButton(.aztec, symbol: "eye.slash.circle")
                 #endif
                 sidebarButton(.tacit, symbol: "sparkles.rectangle.stack")
+                sidebarButton(.seal, symbol: "seal.fill")
             }
             .padding(10)
         }
@@ -289,6 +292,14 @@ private struct PrivateFundsOverviewView: View {
                 badgeColor: .orange,
                 subtitle: "Tacit V2 STARFISH dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
                 websiteURL: URL(string: "https://tacit.finance/starfish/")
+            ),
+            PrivateRailCatalogItem(
+                rail: .seal,
+                symbol: "seal.fill",
+                badge: "Sepolia Preview · Tor",
+                badgeColor: .indigo,
+                subtitle: "Post-quantum hash-based SNARK pool (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes.",
+                websiteURL: URL(string: "https://sealpool.app")
             ),
         ]
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
