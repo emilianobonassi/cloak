@@ -573,6 +573,31 @@ enum LocalContextAPI {
         return (try? probed.get().text) ?? ""
     }
 
+    #if CLOAK_DEV_PRIVATE_FUNDS
+    /// Concatenates top-level `rationale`, `batchLabel`, and up to 16 `payments[].rationale`
+    /// strings (each fairly bounded to match `cloak_zama_propose_payment` limits) for
+    /// `privateCorpus` screening so batch items cannot bypass PII disclosure checks.
+    static func zamaPaymentCorpusProbeText(from args: [String: Any]) -> String {
+        var parts: [String] = []
+        if let top = (args["rationale"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty {
+            parts.append(String(top.prefix(1_024)))
+        }
+        if let label = (args["batchLabel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            parts.append(String(label.prefix(128)))
+        }
+        if let payments = args["payments"] as? [Any] {
+            for entry in payments.prefix(16) {
+                if let item = entry as? [String: Any],
+                   let r = (item["rationale"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !r.isEmpty {
+                    parts.append(String(r.prefix(1_024)))
+                }
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+    #endif
+
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
         let rag = snapshot.ragIndex, mem = snapshot.memory, proj = snapshot.scopedProject, folders = snapshot.approvedFolders
         return await Task.detached(priority: .utility) {
@@ -632,8 +657,8 @@ enum LocalContextAPI {
                 }
                 #if CLOAK_DEV_PRIVATE_FUNDS
                 if name == "cloak_zama_propose_payment" {
-                    let probe = (args["rationale"] as? String) ?? ""
-                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    let probe = zamaPaymentCorpusProbeText(from: args)
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(18_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
                 #endif

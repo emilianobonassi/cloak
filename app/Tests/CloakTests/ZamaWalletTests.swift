@@ -1,6 +1,7 @@
 #if CLOAK_DEV_PRIVATE_FUNDS
 import CloakChat
 import CloakControl
+@testable import CloakDoor
 import CryptoKit
 import Foundation
 import os
@@ -116,6 +117,42 @@ struct ZamaWalletTests {
         #expect(clean["Cookie"] == nil)
         #expect(ZamaNetwork.sepolia.chainId == 11_155_111)
         #expect(ZamaNetwork.ethereumMainnet.chainId == 1)
+    }
+
+    @Test
+    func zamaPaymentCorpusProbeScreensSingleBatchLabelAndAllSixteenPayments() {
+        let single = LocalContextAPI.zamaPaymentCorpusProbeText(from: [
+            "rationale": "  Pay Alice 40 cUSDC  ",
+        ])
+        #expect(single == "Pay Alice 40 cUSDC")
+
+        var payments: [[String: Any]] = []
+        for idx in 1...18 {
+            let filler = String(repeating: "x", count: 1_200)
+            payments.append([
+                "recipient": "0x3333333333333333333333333333333333333333",
+                "amountAtomic": "1000000",
+                "rationale": "item_\(idx)_marker \(filler)",
+            ])
+        }
+        let batchProbe = LocalContextAPI.zamaPaymentCorpusProbeText(from: [
+            "rationale": "top_fallback_marker",
+            "batchLabel": "April_Payroll_Batch_Secret",
+            "payments": payments,
+        ])
+        #expect(batchProbe.contains("top_fallback_marker"))
+        #expect(batchProbe.contains("April_Payroll_Batch_Secret"))
+        #expect(batchProbe.contains("item_1_marker"))
+        #expect(batchProbe.contains("item_16_marker"))
+        #expect(!batchProbe.contains("item_17_marker"))
+        #expect(batchProbe.count <= 18_000)
+
+        let emptyProbe = LocalContextAPI.zamaPaymentCorpusProbeText(from: [
+            "rationale": "   ",
+            "batchLabel": "",
+            "payments": [["recipient": "0x3333333333333333333333333333333333333333", "amountAtomic": "1"]],
+        ])
+        #expect(emptyProbe.isEmpty)
     }
 
     @Test
