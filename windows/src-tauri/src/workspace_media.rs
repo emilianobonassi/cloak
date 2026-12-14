@@ -85,7 +85,7 @@ pub async fn search_windows_media(runtime: State<'_, Arc<CloakRuntime>>, folder_
     if query.trim().is_empty() || query.len() > 2048 { return Err("Enter a search phrase under 2 KB.".into()); }
     #[cfg(not(windows))] { let _ = (runtime, folder_id); Err("Media search needs Windows.".into()) }
     #[cfg(windows)] {
-        let (root, pack, mut revoked) = (collection(&runtime, &folder_id)?, runtime.data_dir.join("qvac-media-v1"), runtime.workspace_runs.subscribe()?);
+        let (root, pack, revoked) = (collection(&runtime, &folder_id)?, runtime.data_dir.join("qvac-media-v1"), runtime.workspace_runs.subscribe()?);
         let (valid, source_root, source_pack) = (revoked.clone(), root.clone(), pack.clone());
         let (scratch, sources, skipped) = tokio::task::spawn_blocking(move || -> Result<_> {
             verify_pack(&source_pack)?;
@@ -106,22 +106,47 @@ pub async fn search_windows_media(runtime: State<'_, Arc<CloakRuntime>>, folder_
             Ok((scratch, sources, skipped))
         }).await.map_err(noted("media", INTERRUPTED))??;
         ensure_same_collection(&runtime, &folder_id, &root, &revoked)?;
-        let mut child = tokio::process::Command::new(super::platform_io::system_powershell()?);
-        child.env_clear();
-        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)", "COMSPEC", "SystemDrive"] {
-            if let Some(v) = std::env::var_os(key) { child.env(key, v); }
-        }
-        super::platform_io::configure_hidden_tokio(&mut child);
-        child.env("CLOAK_MEDIA_PACK", pack).env("CLOAK_MEDIA_SCRATCH", scratch.path())
-            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("media-appcontainer.ps1")])
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        let mut spawned = child.spawn().map_err(|_| "Windows couldn't start media search. Try again.")?;
-        let _job = spawned.id().and_then(|pid| cloak_core::ProcessJobObject::attach_pid(pid).ok());
-        let status = tokio::select! { _ = revoked.changed() => return Err("The selected collection changed.".into()), s = spawned.wait() => s.map_err(|_| "Windows couldn't finish the media search. Try again.")? };
-        if !status.success() {
-            return Err(match status.code() {
-                Some(36) => "Offline media search stopped on this Windows Server. Open the collection in Cloak on Windows 11, or use Library here to search indexed text.",
-                _ => { super::session_log::note("media", format!("media search stopped: {status}")); "Windows couldn't finish the media search. Try again." }
+        let (pack_run, scratch_dir, cancel_watch) = (pack, scratch.path().to_path_buf(), revoked.clone());
+        let exit_code = tokio::task::spawn_blocking(move || -> Result<u32> {
+            use cloak_win_sandbox::{
+                AppContainerProfileId, AppContainerSpawnSpec, NetworkCapabilityPolicy, StdioPolicy,
+                spawn_in_appcontainer,
+            };
+            let mut child = spawn_in_appcontainer(&AppContainerSpawnSpec {
+                profile: AppContainerProfileId::OfflineMedia,
+                network: NetworkCapabilityPolicy::ZeroNetwork,
+                stdio: StdioPolicy::AllNull,
+                executable: pack_run.join(r"node_modules\bare-runtime-win32-x64\bin\bare.exe"),
+                args: vec![pack_run.join("search.cjs").into_os_string(), pack_run.as_os_str().to_os_string(), scratch_dir.as_os_str().to_os_string()],
+                working_dir: scratch_dir.clone(),
+                env: Vec::new(),
+                readonly_dirs: vec![pack_run],
+                readwrite_dirs: vec![scratch_dir],
+                max_active_processes: None,
+                max_job_memory_bytes: None,
+                allow_dynamic_code: true,
+            })
+            .map_err(|e| { super::session_log::note("media", format!("media AppContainer spawn failed: {e}")); "Windows couldn't start media search. Try again.".to_string() })?;
+            match child.wait_cancellable(std::time::Duration::from_secs(900), || *cancel_watch.borrow()) {
+                Ok(Some(code)) => Ok(code),
+                Ok(None) => Err("The selected collection changed.".into()),
+                Err(cloak_win_sandbox::SandboxError::OsError { code: 258, .. }) => Err("Media search exceeded its time limit.".into()),
+                Err(e) => { super::session_log::note("media", format!("media AppContainer wait failed: {e}")); Err("Windows couldn't finish the media search. Try again.".into()) }
+            }
+        }).await.map_err(noted("media", INTERRUPTED))??;
+        if exit_code != 0 {
+            const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+            let is_server = super::platform_io::win_registry::read_text(
+                super::platform_io::win_registry::Hive::LocalMachine,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "InstallationType",
+            )
+            .is_some_and(|v| v.starts_with("Server"));
+            return Err(if exit_code == STATUS_STACK_BUFFER_OVERRUN && is_server {
+                "Offline media search stopped on this Windows Server. Open the collection in Cloak on Windows 11, or use Library here to search indexed text."
+            } else {
+                super::session_log::note("media", format!("media search stopped: exit 0x{exit_code:08x}"));
+                "Windows couldn't finish the media search. Try again."
             }.into());
         }
         ensure_same_collection(&runtime, &folder_id, &root, &revoked)?;

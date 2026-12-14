@@ -118,14 +118,13 @@ pub fn probe_worker_sandbox_posture() -> WorkerSandboxPosture {
     }
     #[cfg(target_os = "windows")]
     {
-        // Per PRD §2.4 & §5.2: a Job Object alone is NOT filesystem confinement.
-        // Fail closed unconditionally until AppContainer launch is implemented in worker_ipc.
+        let probe = cloak_win_sandbox::probe_appcontainer_support();
         WorkerSandboxPosture {
             platform: "windows".into(),
-            sandbox_mode: "job-only-unconfined".into(),
-            sandbox_enforced: false,
+            sandbox_mode: if probe.supported { "windows-appcontainer".into() } else { "unavailable".into() },
+            sandbox_enforced: probe.supported,
             parent_death_wired: true,
-            detail: "Windows Job Object alone is not filesystem confinement; AppContainer launch required before enabling P2P (fail-closed)".into(),
+            detail: probe.detail,
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -138,6 +137,18 @@ pub fn probe_worker_sandbox_posture() -> WorkerSandboxPosture {
             detail: "Unsupported OS confinement — P2P disabled fail-closed".into(),
         }
     }
+}
+
+/// Verifies from the Windows kernel token (never env vars) that `cloak-share-worker.exe` is
+/// running inside an AppContainer with the exact capability set for download vs. seed mode.
+#[cfg(windows)]
+pub fn lock_windows_worker_before_threads(seed_mode: bool) -> Result<(), String> {
+    let expected = if seed_mode {
+        cloak_win_sandbox::NetworkCapabilityPolicy::P2pClientAndServer
+    } else {
+        cloak_win_sandbox::NetworkCapabilityPolicy::P2pOutboundOnly
+    };
+    cloak_win_sandbox::assert_current_process_in_appcontainer(expected).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

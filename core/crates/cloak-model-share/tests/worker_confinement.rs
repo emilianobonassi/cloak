@@ -1,12 +1,15 @@
 //! Real-binary hostile-worker confinement, a real transfer between two confined workers, and bounded
 //! external revocation integration tests (PRD §5.2, §7.4).
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use cloak_model_share::transport::{TorrentTransferStats, TransferMode, TransferSessionSpec};
 use cloak_model_share::worker_ipc::{
     WorkerClientHandle, WorkerIpcRequest, WorkerIpcResponse, WorkerLaunchConfig, launch_confined_worker,
@@ -22,10 +25,14 @@ fn worker_bin() -> PathBuf {
 }
 
 fn mode_of(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode()
+    #[cfg(unix)]
+    { std::fs::metadata(path).unwrap().permissions().mode() }
+    #[cfg(windows)]
+    { u32::from(std::fs::metadata(path).unwrap().permissions().readonly()) }
 }
 
 /// File name -> (bytes, permission bits) for every file directly inside `dir`.
+#[cfg(unix)]
 fn snapshot(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32)> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -55,12 +62,18 @@ async fn launch(job_id: &str, staging: Option<&Path>, seed: Option<&Path>) -> Wo
 async fn assert_break_outs_refused(worker: &mut WorkerClientHandle, canary: &Path, committed: &Path, seed_mode: bool, hosts: &[String]) {
     // A port the worker never asked the kernel for: free a moment ago, then released.
     let bind_probe_port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let exec_probe_path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows")))
+            .join(r"System32\cmd.exe")
+    } else {
+        PathBuf::from("/usr/bin/true")
+    };
     let probe = worker.send_request(&WorkerIpcRequest::ProbeConfinement {
         nonce: worker.nonce().into(),
         job_id: worker.job_id().into(),
         read_probe_path: canary.into(),
         write_probe_path: committed.into(),
-        exec_probe_path: PathBuf::from("/usr/bin/true"),
+        exec_probe_path,
         signal_probe_pid: std::process::id(),
         bind_probe_port,
         resolve_hosts: hosts.to_vec(),
@@ -100,6 +113,7 @@ async fn assert_break_outs_refused(worker: &mut WorkerClientHandle, canary: &Pat
     }
 }
 
+#[cfg(unix)]
 async fn stats(worker: &mut WorkerClientHandle) -> TorrentTransferStats {
     match worker.send_request(&WorkerIpcRequest::Stats { nonce: worker.nonce().into(), job_id: worker.job_id().into() }).await.unwrap() {
         WorkerIpcResponse::Stats { stats: Some(s) } => s,
@@ -107,6 +121,7 @@ async fn stats(worker: &mut WorkerClientHandle) -> TorrentTransferStats {
     }
 }
 
+#[cfg(unix)]
 async fn wait_finished(worker: &mut WorkerClientHandle, label: &str, limit: Duration) -> TorrentTransferStats {
     let t0 = Instant::now();
     loop {
@@ -173,22 +188,27 @@ async fn sandboxed_worker_refuses_break_outs_and_stops_within_2s_even_when_hung(
     assert_eq!(std::fs::read(&committed_file).unwrap(), COMMITTED);
     assert_eq!((mode_of(&canary_file), mode_of(&committed_file)), (canary_mode, committed_mode));
 
-    // 4. Linux: a worker started directly, outside the launcher's confinement, refuses to serve.
-    #[cfg(target_os = "linux")]
+    // 4. Linux & Windows: a worker started directly outside OS confinement refuses to serve,
+    // even if a hostile caller spoofs `CLOAK_SHARE_WORKER_APPCONTAINER=1`.
+    #[cfg(any(target_os = "linux", windows))]
     {
         use std::io::{Read as _, Write as _};
         use std::process::{Command, Stdio};
         let nonce = "a".repeat(64);
-        let mut direct = Command::new(worker_bin())
-            .args(["--job-id", "job-direct", "--staging-dir"])
+        let mut cmd = Command::new(worker_bin());
+        cmd.args(["--job-id", "job-direct", "--staging-dir"])
             .arg(&staging_dir)
             .env_clear()
             .env("CLOAK_WORKER_NONCE", &nonce)
+            .env("CLOAK_SHARE_WORKER_APPCONTAINER", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        if let Some(sr) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", sr);
+        }
+        let mut direct = cmd.spawn().unwrap();
         // Keep stdin open so an exit cannot come from EOF supervision.
         let mut stdin = direct.stdin.take().unwrap();
         let handshake = serde_json::to_string(&WorkerIpcRequest::Handshake { nonce: nonce.clone(), job_id: "job-direct".into() }).unwrap();
@@ -212,6 +232,9 @@ async fn sandboxed_worker_refuses_break_outs_and_stops_within_2s_even_when_hung(
     }
 }
 
+// Loopback 127.0.0.1 peer transfer between two confined workers is Unix-only; on Windows,
+// AppContainer WFP intentionally denies loopback (verified in `cloak-win-sandbox/tests/appcontainer_breakout.rs`).
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confined_seeder_and_downloader_transfer_exact_bytes() {
     let tmp = tempfile::tempdir().unwrap();

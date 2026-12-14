@@ -4,7 +4,7 @@
 //! Mirrors `wallet/engine/src/privacy_pools.rs` (`SandboxedPrivacyPoolsWorker`):
 //! - macOS: `/usr/bin/sandbox-exec` with `(deny network*)(deny file-write*)`
 //! - Linux: `bwrap --unshare-net --die-with-parent --new-session --ro-bind / / ...`
-//! - Windows: cleared environment + `ProcessJobObject` termination guard
+//! - Windows: `cloak-win-sandbox` zero-network AppContainer (`CapabilityCount = 0`) + Job Object
 //! - Zero OAuth tokens are ever passed via environment, CLI args, or JSON params; all HTTP
 //!   goes through `broker_http` -> [`crate::orbio::broker::OrbioNetworkBroker`].
 
@@ -12,13 +12,14 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+#[cfg(not(target_os = "windows"))]
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -29,8 +30,6 @@ use super::{
 };
 use crate::security_profile::SecurityProfile;
 
-#[cfg(not(target_os = "windows"))]
-use std::process::{Command, Stdio};
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const WORKER_IPC_READ_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(target_os = "macos")]
@@ -38,10 +37,20 @@ const MACOS_SEATBELT_PROFILE: &str =
     "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
 pub struct SandboxedOrbioWorker {
+    #[cfg(not(target_os = "windows"))]
     child: Child,
+    #[cfg(not(target_os = "windows"))]
     stdin: Option<ChildStdin>,
+    #[cfg(not(target_os = "windows"))]
     stdout: Option<BufReader<ChildStdout>>,
+    #[cfg(target_os = "windows")]
+    child: cloak_win_sandbox::ConfinedWinChild,
+    #[cfg(target_os = "windows")]
+    stdin: Option<fs::File>,
+    #[cfg(target_os = "windows")]
+    stdout: Option<BufReader<fs::File>>,
     next_cmd_id: u64,
+    #[cfg(not(target_os = "windows"))]
     stderr_log: PathBuf,
 }
 
@@ -66,11 +75,18 @@ impl SandboxedOrbioWorker {
 
         #[cfg(target_os = "windows")]
         {
-            let _ = (node_bin, worker_script, stderr_log);
-            Err(OrbioError::WorkerUnavailable(
-                "Orbio Incognito zero-network worker requires Windows AppContainer isolation (pending). Use Orbio Gateway on Windows or macOS/Linux for Incognito."
-                    .into(),
-            ))
+            let _ = stderr_log;
+            let mut child = cloak_win_sandbox::spawn_zero_network_node_worker(
+                cloak_win_sandbox::AppContainerProfileId::OrbioIncognito,
+                node_bin,
+                worker_script,
+            )
+            .map_err(|e| OrbioError::WorkerUnavailable(format!("failed to spawn Orbio AppContainer worker: {e}")))?;
+            let stdin = child.take_stdin();
+            let stdout = child
+                .take_stdout()
+                .ok_or_else(|| OrbioError::WorkerUnavailable("worker stdout unavailable".into()))?;
+            Ok(Self { child, stdin, stdout: Some(BufReader::new(stdout)), next_cmd_id: 1 })
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -135,7 +151,14 @@ impl SandboxedOrbioWorker {
     }
 
     pub fn stderr_contents(&self) -> String {
-        fs::read_to_string(&self.stderr_log).unwrap_or_default()
+        #[cfg(target_os = "windows")]
+        {
+            self.child.stderr_tail()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::read_to_string(&self.stderr_log).unwrap_or_default()
+        }
     }
 
     fn write_json_line(&mut self, value: &Value) -> Result<(), OrbioError> {
@@ -259,9 +282,16 @@ impl SandboxedOrbioWorker {
             self.stdout = Some(stdout);
 
             if read_res? == 0 {
+                #[cfg(target_os = "windows")]
+                let exit_detail = match self.child.wait_timeout(Duration::from_millis(200)) {
+                    Ok(Some(code)) => format!(" (exit 0x{code:08x})"),
+                    _ => String::new(),
+                };
+                #[cfg(not(target_os = "windows"))]
+                let exit_detail = "";
                 let err_tail = self.stderr_contents();
                 return Err(OrbioError::WorkerUnavailable(format!(
-                    "Orbio Incognito worker exited unexpectedly. {}",
+                    "Orbio Incognito worker exited unexpectedly.{exit_detail} {}",
                     err_tail.trim()
                 )));
             }
@@ -312,8 +342,15 @@ impl SandboxedOrbioWorker {
 
     pub fn terminate(&mut self) {
         drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

@@ -6,9 +6,10 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(windows))]
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -1286,9 +1287,18 @@ pub(crate) fn nullifiers_spent_params(
 // MARK: - Sandboxed Node Worker Process Harness (macOS `sandbox-exec (deny network*)`)
 
 pub struct SandboxedPrivacyPoolsWorker {
+    #[cfg(not(windows))]
     child: Child,
+    #[cfg(not(windows))]
     stdin: Option<ChildStdin>,
+    #[cfg(not(windows))]
     stdout: Option<BufReader<ChildStdout>>,
+    #[cfg(windows)]
+    child: cloak_win_sandbox::ConfinedWinChild,
+    #[cfg(windows)]
+    stdin: Option<fs::File>,
+    #[cfg(windows)]
+    stdout: Option<BufReader<fs::File>>,
     next_cmd_id: u64,
     stderr_log: PathBuf,
 }
@@ -1327,11 +1337,23 @@ impl SandboxedPrivacyPoolsWorker {
                 .arg(worker_script);
             c
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            let mut child = cloak_win_sandbox::spawn_zero_network_node_worker(
+                cloak_win_sandbox::AppContainerProfileId::PrivacyPoolsV2,
+                node_bin,
+                worker_script,
+            )
+            .map_err(|e| Failure::rejected(format!("Privacy Pools v2 AppContainer spawn failed: {e}"), "pp worker appcontainer_spawn"))?;
+            let stdin = child.take_stdin();
+            let stdout = BufReader::new(child.take_stdout().ok_or_else(|| Failure::internal("pp worker stdout"))?);
+            Ok(Self { child, stdin, stdout: Some(stdout), next_cmd_id: 1, stderr_log })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = (node_bin, worker_script, stderr_log);
             return Err(Failure::rejected(
-                "Privacy Pools v2 local worker sandboxing on Windows requires AppContainer isolation (pending); RAILGUN Kohaku, Private Swaps, Fund Private AI, and Pool Explorer remain available.",
+                "Privacy Pools v2 local worker sandboxing is not supported on this platform.",
                 "pp worker sandbox_unsupported",
             ));
         }
@@ -1370,7 +1392,10 @@ impl SandboxedPrivacyPoolsWorker {
     }
 
     pub fn child_id(&self) -> u32 {
-        self.child.id()
+        #[cfg(windows)]
+        { self.child.pid() }
+        #[cfg(not(windows))]
+        { self.child.id() }
     }
 
     fn write_json_line(&mut self, value: &Value, place: &'static str) -> Result<(), Failure> {
@@ -1470,13 +1495,27 @@ impl SandboxedPrivacyPoolsWorker {
 
     fn terminate(&mut self) {
         drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(windows)]
+        {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     pub fn shutdown(mut self) {
         drop(self.stdin.take());
-        let _ = self.child.wait();
+        #[cfg(windows)]
+        {
+            let _ = self.child.wait_timeout(Duration::from_secs(5));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.wait();
+        }
     }
 }
 

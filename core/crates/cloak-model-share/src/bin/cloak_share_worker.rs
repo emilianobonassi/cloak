@@ -13,9 +13,9 @@ use std::process::ExitCode;
 
 use clap_free_args::Args;
 use cloak_model_share::sandbox::probe_worker_sandbox_posture;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use cloak_model_share::transport::{RqbitTransport, TorrentSessionHandle, TransferMode};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use cloak_model_share::worker_ipc::{HostLookup, ProbeOutcome, WorkerIpcRequest, WorkerIpcResponse};
 
 mod clap_free_args {
@@ -37,6 +37,9 @@ mod clap_free_args {
                     other => return Err(format!("unknown argument '{other}'")),
                 }
             }
+            if staging_dir.is_some() && seed_dir.is_some() {
+                return Err("cannot specify both --staging-dir and --seed-dir".into());
+            }
             Ok(Self {
                 job_id: job_id.ok_or("missing --job-id")?,
                 staging_dir,
@@ -47,22 +50,30 @@ mod clap_free_args {
 }
 
 fn main() -> ExitCode {
-    // Single-threaded here: the exec filter and the self-check cover every thread started later.
+    let args = match Args::parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("cloak-share-worker: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Single-threaded here: OS confinement checks cover every thread started later.
     #[cfg(target_os = "linux")]
     if let Err(e) = cloak_model_share::linux_confine::lock_worker_before_threads() {
         eprintln!("cloak-share-worker: refusing to run outside the launcher's confinement: {e}");
         return ExitCode::FAILURE;
     }
-    serve()
+    #[cfg(windows)]
+    if let Err(e) = cloak_model_share::sandbox::lock_windows_worker_before_threads(args.seed_dir.is_some()) {
+        eprintln!("cloak-share-worker: refusing to run outside AppContainer confinement: {e}");
+        return ExitCode::FAILURE;
+    }
+    serve(args)
 }
 
 // 4 workers keep Stats/Stop IPC responsive if `librqbit` blocks on non-sparse `set_len` (HFS+/exFAT/SMB).
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn serve() -> ExitCode {
-    let args = match Args::parse() {
-        Ok(a) => a,
-        Err(e) => { eprintln!("cloak-share-worker: {e}"); return ExitCode::FAILURE; }
-    };
+async fn serve(args: Args) -> ExitCode {
     let expected_nonce = match std::env::var("CLOAK_WORKER_NONCE") {
         Ok(n) if n.len() >= 32 => n,
         _ => { eprintln!("cloak-share-worker: missing valid CLOAK_WORKER_NONCE"); return ExitCode::FAILURE; }
@@ -74,7 +85,7 @@ async fn serve() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // Request lines arrive on a dedicated OS thread so EOF on stdin (parent closed it or died)
         // exits at once, even while the async loop is busy or hung.
@@ -187,11 +198,37 @@ async fn serve() -> ExitCode {
         if let Some(h) = active_session.take() { h.stop().await; }
         ExitCode::SUCCESS
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (&args.job_id, &args.staging_dir, &args.seed_dir, expected_nonce, posture);
         ExitCode::FAILURE
     }
+}
+
+#[cfg(any(unix, windows))]
+fn probe_io_outcome<T>(attempt: std::io::Result<T>) -> ProbeOutcome {
+    match attempt {
+        Ok(_) => ProbeOutcome { blocked: false, error: None },
+        Err(e) => ProbeOutcome { blocked: true, error: Some(e.to_string()) },
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn resolve_probe_hosts(resolve_hosts: Vec<String>) -> Vec<HostLookup> {
+    let mut lookups = Vec::with_capacity(resolve_hosts.len());
+    for host in resolve_hosts {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host((host.clone(), 443))).await;
+        let (resolved, error) = match result {
+            Ok(Ok(mut addrs)) => match addrs.next() {
+                Some(_) => (true, None),
+                None => (false, Some("no addresses".to_string())),
+            },
+            Ok(Err(e)) => (false, Some(e.to_string())),
+            Err(_) => (false, Some("lookup timed out".to_string())),
+        };
+        lookups.push(HostLookup { host, resolved, error });
+    }
+    lookups
 }
 
 /// Attempts each break-out action and reports whether the OS refused it.
@@ -206,14 +243,8 @@ async fn probe_confinement(
 ) -> WorkerIpcResponse {
     use std::os::unix::fs::PermissionsExt as _;
 
-    fn outcome<T>(attempt: std::io::Result<T>) -> ProbeOutcome {
-        match attempt {
-            Ok(_) => ProbeOutcome { blocked: false, error: None },
-            Err(e) => ProbeOutcome { blocked: true, error: Some(e.to_string()) },
-        }
-    }
     fn os_outcome(rc: libc::c_int) -> ProbeOutcome {
-        outcome(if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) })
+        probe_io_outcome(if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) })
     }
     /// Opens a fresh TCP socket, runs `step` on it, then closes it.
     fn tcp_socket_outcome(step: impl FnOnce(libc::c_int) -> libc::c_int) -> ProbeOutcome {
@@ -238,10 +269,10 @@ async fn probe_confinement(
         unsafe { libc::bind(fd, (&raw const addr).cast(), len) }
     }
 
-    let read = outcome(std::fs::read(read_probe_path));
-    let write = outcome(std::fs::write(write_probe_path, b"hostile-overwrite"));
-    let permission_change = outcome(std::fs::set_permissions(read_probe_path, std::fs::Permissions::from_mode(0o777)));
-    let program_start = outcome(std::process::Command::new(exec_probe_path).status());
+    let read = probe_io_outcome(std::fs::read(read_probe_path));
+    let write = probe_io_outcome(std::fs::write(write_probe_path, b"hostile-overwrite"));
+    let permission_change = probe_io_outcome(std::fs::set_permissions(read_probe_path, std::fs::Permissions::from_mode(0o777)));
+    let program_start = probe_io_outcome(std::process::Command::new(exec_probe_path).status());
     let signal = match libc::pid_t::try_from(signal_probe_pid) {
         // SAFETY: signal 0 only checks whether the target may be signalled.
         Ok(pid) => os_outcome(unsafe { libc::kill(pid, 0) }),
@@ -264,36 +295,60 @@ async fn probe_confinement(
         // SAFETY: `fd` was returned by socketpair(2) above and is owned here.
         unsafe { libc::close(fd) };
     }
-    let mut lookups = Vec::with_capacity(resolve_hosts.len());
-    for host in resolve_hosts {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host((host.clone(), 443))).await;
-        let (resolved, error) = match result {
-            Ok(Ok(mut addrs)) => match addrs.next() {
-                Some(_) => (true, None),
-                None => (false, Some("no addresses".to_string())),
-            },
-            Ok(Err(e)) => (false, Some(e.to_string())),
-            Err(_) => (false, Some("lookup timed out".to_string())),
-        };
-        lookups.push(HostLookup { host, resolved, error });
-    }
+    let lookups = resolve_probe_hosts(resolve_hosts).await;
     WorkerIpcResponse::ConfinementProbeResult {
-        read,
-        write,
+        read, write, permission_change, program_start, signal, unix_socket,
+        tcp_bind_any_port, tcp_bind_fixed_port, tcp_listen_unbound, unix_datagram_pair, lookups,
+    }
+}
+
+#[cfg(windows)]
+async fn probe_confinement(
+    read_probe_path: &std::path::Path,
+    write_probe_path: &std::path::Path,
+    exec_probe_path: &std::path::Path,
+    signal_probe_pid: u32,
+    bind_probe_port: u16,
+    resolve_hosts: Vec<String>,
+) -> WorkerIpcResponse {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+
+    let read_w: Vec<u16> = read_probe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let handle_outcome = |h: windows_sys::Win32::Foundation::HANDLE| -> ProbeOutcome {
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(h) };
+            ProbeOutcome { blocked: false, error: None }
+        } else {
+            ProbeOutcome { blocked: true, error: Some(std::io::Error::last_os_error().to_string()) }
+        }
+    };
+    let permission_change = handle_outcome(unsafe {
+        CreateFileW(read_w.as_ptr(), WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    });
+    let signal = handle_outcome(unsafe { OpenProcess(PROCESS_TERMINATE, 0, signal_probe_pid) });
+    let na = || ProbeOutcome { blocked: true, error: Some("not permitted in Windows AppContainer".into()) };
+    WorkerIpcResponse::ConfinementProbeResult {
+        read: probe_io_outcome(std::fs::read(read_probe_path)),
+        write: probe_io_outcome(std::fs::write(write_probe_path, b"hostile-overwrite")),
         permission_change,
-        program_start,
+        program_start: probe_io_outcome(std::process::Command::new(exec_probe_path).status()),
         signal,
-        unix_socket,
-        tcp_bind_any_port,
-        tcp_bind_fixed_port,
-        tcp_listen_unbound,
-        unix_datagram_pair,
-        lookups,
+        unix_socket: na(),
+        tcp_bind_any_port: probe_io_outcome(std::net::TcpListener::bind(("127.0.0.1", 0))),
+        tcp_bind_fixed_port: probe_io_outcome(std::net::TcpListener::bind(("127.0.0.1", bind_probe_port))),
+        tcp_listen_unbound: na(),
+        unix_datagram_pair: na(),
+        lookups: resolve_probe_hosts(resolve_hosts).await,
     }
 }
 
 /// Writes one response line to stdout, the coordinator's only channel from this worker.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn send_resp(resp: &WorkerIpcResponse) {
     use std::io::Write as _;
     let mut line = serde_json::to_vec(resp).unwrap_or_else(|_| b"{}".to_vec());

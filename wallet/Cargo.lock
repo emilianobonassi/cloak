@@ -1814,6 +1814,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "cloak-lean-interop",
+ "cloak-win-sandbox",
  "hex",
  "hmac",
  "http",
@@ -1845,6 +1846,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cloak-win-sandbox"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
