@@ -41,6 +41,7 @@ struct ZamaDeploymentDTO: Codable, Equatable, Sendable {
     let chainId: UInt64
     let registrySource: String
     let wrapperRegistryAddress: String?
+    let aclContractAddress: String?
     let defaultChainRpcUrl: String
     let defaultFheRpcUrl: String
     let defaultRelayerUrl: String
@@ -187,6 +188,8 @@ struct ZamaOperationDTO: Codable, Equatable, Identifiable, Sendable {
 
 struct ZamaAgentProposalDTO: Codable, Equatable, Identifiable, Sendable {
     let proposalId: String
+    let batchId: String?
+    let batchLabel: String?
     let network: String
     let assetSymbol: String
     let wrapperAddress: String
@@ -414,11 +417,17 @@ final class ZamaWallet {
     }
 
     func activeDecryptionGrants() -> [ZamaDecryptionGrantDTO] {
-        (status?.journal.decryptionGrants ?? []).filter { $0.status == "active" }
+        let nowUnix = Int64(Date().timeIntervalSince1970)
+        return (status?.journal.decryptionGrants ?? []).filter {
+            $0.status == "active" && ($0.expiresAtUnix ?? Int64.max) > nowUnix
+        }
     }
 
     func activeOperatorGrants() -> [ZamaOperatorGrantDTO] {
-        (status?.journal.operatorGrants ?? []).filter { $0.status == "active" }
+        let nowUnix = Int64(Date().timeIntervalSince1970)
+        return (status?.journal.operatorGrants ?? []).filter {
+            $0.status == "active" && $0.validUntilUnix > nowUnix
+        }
     }
 
     func activeAgentBalanceGrants() -> [ZamaAgentBalanceGrantDTO] {
@@ -764,6 +773,33 @@ final class ZamaWallet {
         let wrapperVerificationStatus: String
     }
 
+    private struct ZamaIntentPayload: Encodable, Sendable {
+        let network: String
+        let kind: String
+        let stage: String
+        let wrapperAddress: String
+        let recipientOrTarget: String
+        let plaintextAmountAtomic: String
+        let maxFeeWei: String
+        let maxCostMicroUsd: UInt64
+        let currency: String
+        let preparedTxDigest: String
+    }
+
+    private struct ZamaGrantParams: Encodable, Sendable {
+        let dataDir: String
+        let action: String
+        let network: String
+        let targetAddress: String?
+        let wrapperAddress: String?
+        let label: String?
+        let grantId: String?
+        let expiresAtUnix: Int64?
+        let broadcastTxHash: String?
+    }
+
+    private struct ZamaEmptyReply: Decodable, Sendable {}
+
     private func mintReviewBinding(
         kind: String,
         stage: String,
@@ -775,18 +811,6 @@ final class ZamaWallet {
         preparedTxDigest: String,
         sourceProposalId: String?
     ) async throws -> ZamaApprovalBindingDTO {
-        struct IntentP: Encodable, Sendable {
-            let network: String
-            let kind: String
-            let stage: String
-            let wrapperAddress: String
-            let recipientOrTarget: String
-            let plaintextAmountAtomic: String
-            let maxFeeWei: String
-            let maxCostMicroUsd: UInt64
-            let currency: String
-            let preparedTxDigest: String
-        }
         struct PrepP: Encodable, Sendable {
             let dataDir: String
             let securityProfile: String
@@ -794,7 +818,7 @@ final class ZamaWallet {
             let preferTor: Bool
             let torSocksProxy: String?
             let hasUserRelayerApiKey: Bool
-            let intent: IntentP
+            let intent: ZamaIntentPayload
             let sourceProposalId: String?
             let approvingPrincipalId: String
             let approvingDeviceId: String
@@ -809,7 +833,7 @@ final class ZamaWallet {
                 preferTor: preferTor,
                 torSocksProxy: preferTor ? liveTorSocketPath : nil,
                 hasUserRelayerApiKey: hasRelayerApiKey,
-                intent: IntentP(
+                intent: ZamaIntentPayload(
                     network: network.rawValue,
                     kind: kind,
                     stage: stage,
@@ -1041,13 +1065,60 @@ final class ZamaWallet {
         validUntilUnix: Int64,
         grantId: String? = nil
     ) async {
+        await preparePermissionChange(
+            isViewer: false,
+            wrapperAddress: wrapperAddress,
+            targetAddress: operatorAddress,
+            label: label,
+            expiresAtUnix: validUntilUnix,
+            revoke: validUntilUnix == 0,
+            grantId: grantId
+        )
+    }
+
+    func prepareViewerChange(
+        wrapperAddress: String,
+        delegateAddress: String,
+        label: String,
+        expiresAtUnix: Int64,
+        revoke: Bool,
+        grantId: String? = nil
+    ) async {
+        await preparePermissionChange(
+            isViewer: true,
+            wrapperAddress: wrapperAddress,
+            targetAddress: delegateAddress,
+            label: label,
+            expiresAtUnix: revoke ? 0 : expiresAtUnix,
+            revoke: revoke,
+            grantId: grantId
+        )
+    }
+
+    private func preparePermissionChange(
+        isViewer: Bool,
+        wrapperAddress: String,
+        targetAddress: String,
+        label: String,
+        expiresAtUnix: Int64,
+        revoke: Bool,
+        grantId: String?
+    ) async {
         struct SetOpP: Encodable, Sendable {
             let network: String
             let wrapperAddress: String
             let operatorAddress: String
             let validUntilUnix: Int64
         }
-        struct SetOpR: Decodable, Sendable {
+        struct ViewerP: Encodable, Sendable {
+            let network: String
+            let wrapperAddress: String
+            let delegateAddress: String
+            let expirationDateUnix: Int64
+            let revoke: Bool
+            let aclContractAddress: String?
+        }
+        struct PermR: Decodable, Sendable {
             let kind: String
             let transaction: ZamaPreparedTxDTO
             let preparedTxDigest: String
@@ -1059,37 +1130,53 @@ final class ZamaWallet {
                     && $0.wrapperAddress.caseInsensitiveCompare(wrapperAddress) == .orderedSame
                     && $0.verificationStatus == "verifiedValid"
             }) else {
-                throw ZamaWalletError.policyBlocked("Check this token wrapper in Assets first before changing spenders.")
+                let roleWord = isViewer ? "viewers" : "spenders"
+                throw ZamaWalletError.policyBlocked("Check this token wrapper in Assets first before changing \(roleWord).")
             }
-            let eng = try await startEngine()
-            let reply: SetOpR = try await eng.call(
-                "prepare_set_operator",
-                params: SetOpP(
-                    network: network.rawValue,
-                    wrapperAddress: verified.wrapperAddress,
-                    operatorAddress: operatorAddress,
-                    validUntilUnix: validUntilUnix
-                )
-            )
-            let isRevoke = validUntilUnix == 0
             let asset = status?.deployment.curatedAssets.first {
                 $0.underlyingAddress.caseInsensitiveCompare(verified.underlyingAddress) == .orderedSame
             }
+            let eng = try await startEngine()
+            let reply: PermR
+            if isViewer {
+                reply = try await eng.call(
+                    "prepare_delegated_decryption",
+                    params: ViewerP(
+                        network: network.rawValue,
+                        wrapperAddress: verified.wrapperAddress,
+                        delegateAddress: targetAddress,
+                        expirationDateUnix: expiresAtUnix,
+                        revoke: revoke,
+                        aclContractAddress: status?.deployment.aclContractAddress
+                    )
+                )
+            } else {
+                reply = try await eng.call(
+                    "prepare_set_operator",
+                    params: SetOpP(
+                        network: network.rawValue,
+                        wrapperAddress: verified.wrapperAddress,
+                        operatorAddress: targetAddress,
+                        validUntilUnix: expiresAtUnix
+                    )
+                )
+            }
+            let roleTitle = isViewer ? "viewer" : "spender"
             try await openPreparedReview(
                 opID: opID,
-                title: isRevoke ? "Revoke spender (\(label))" : "Allow spender (\(label))",
+                title: revoke ? "Revoke \(roleTitle) (\(label))" : "Allow \(roleTitle) (\(label))",
                 kind: reply.kind,
                 stage: "execute",
                 assetSymbol: asset?.confidentialSymbol ?? "cTOKEN",
                 decimals: asset?.decimals ?? 6,
                 wrapperAddress: verified.wrapperAddress,
                 underlyingToken: verified.underlyingAddress,
-                recipient: operatorAddress,
+                recipient: targetAddress,
                 amountAtomic: "0",
                 preparedTxDigest: reply.preparedTxDigest,
                 preparedTxs: [reply.transaction],
                 operatorLabel: label,
-                operatorValidUntilUnix: validUntilUnix,
+                operatorValidUntilUnix: expiresAtUnix,
                 operatorGrantId: grantId,
                 observer: verified.observerPolicy,
                 publicTransition: false
@@ -1118,18 +1205,6 @@ final class ZamaWallet {
     /// Authenticates with Touch ID, then signs & broadcasts on Sepolia through Cloak's host custody
     /// boundary + pinned broker when a Cloak Keychain signer is active (or stays honestly watch-only).
     func approvePendingReview() async {
-        struct IntentP: Encodable, Sendable {
-            let network: String
-            let kind: String
-            let stage: String
-            let wrapperAddress: String
-            let recipientOrTarget: String
-            let plaintextAmountAtomic: String
-            let maxFeeWei: String
-            let maxCostMicroUsd: UInt64
-            let currency: String
-            let preparedTxDigest: String
-        }
         struct SignP: Encodable, Sendable {
             let dataDir: String
             let securityProfile: String
@@ -1138,7 +1213,7 @@ final class ZamaWallet {
             let torSocksProxy: String?
             let hasUserRelayerApiKey: Bool
             let binding: ZamaApprovalBindingDTO
-            let intent: IntentP
+            let intent: ZamaIntentPayload
             let sourceProposalId: String?
             let privateKeyHex: String
             let to: String
@@ -1166,7 +1241,7 @@ final class ZamaWallet {
             let torSocksProxy: String?
             let hasUserRelayerApiKey: Bool
             let binding: ZamaApprovalBindingDTO
-            let intent: IntentP
+            let intent: ZamaIntentPayload
             let assetSymbol: String
             let underlyingToken: String?
             let unwrapRequestId: String?
@@ -1177,18 +1252,6 @@ final class ZamaWallet {
             let actualCostMicroUsd: UInt64
         }
         struct ExecR: Decodable, Sendable { let approvalBindingDigest: String }
-        struct GrantP: Encodable, Sendable {
-            let dataDir: String
-            let action: String
-            let network: String
-            let targetAddress: String?
-            let wrapperAddress: String?
-            let label: String?
-            let grantId: String?
-            let expiresAtUnix: Int64?
-            let broadcastTxHash: String
-        }
-        struct EmptyR: Decodable, Sendable {}
 
         guard liveAllowed, !busy, !signing, let review = pendingReview else { return }
         let gen = sessionGen
@@ -1232,7 +1295,7 @@ final class ZamaWallet {
                 throw ZamaWalletError.policyBlocked("Invalid approved maxFeeWei ceiling.")
             }
 
-            let intentPayload = IntentP(
+            let intentPayload = ZamaIntentPayload(
                 network: network.rawValue,
                 kind: review.kind,
                 stage: review.stage,
@@ -1260,9 +1323,11 @@ final class ZamaWallet {
                    ) {
                     continue
                 }
-                let defaultGas: UInt64 = (tx.step == "approve_exact_erc20" || tx.step == "set_operator" || tx.step == "revoke_operator")
-                    ? 150_000
-                    : 650_000
+                let lightSteps: Set<String> = [
+                    "approve_exact_erc20", "set_operator", "revoke_operator",
+                    "grant_decryption", "revoke_decryption",
+                ]
+                let defaultGas: UInt64 = lightSteps.contains(tx.step) ? 150_000 : 650_000
                 let gasLimit = await estimateGasLimit(
                     from: holder,
                     to: tx.to,
@@ -1343,12 +1408,19 @@ final class ZamaWallet {
                     actualCostMicroUsd: 0
                 )
             )
-            if review.kind == "setOperator" || review.kind == "revokeOperator" {
-                let _: EmptyR = try await CloakFFI.invokeDetached(
+            let grantAction: String? = switch review.kind {
+            case "setOperator": "grant_operator"
+            case "revokeOperator": "revoke_operator"
+            case "grantDecryption": "grant_decryption"
+            case "revokeDecryption": "revoke_decryption"
+            default: nil
+            }
+            if let grantAction {
+                let _: ZamaEmptyReply = try await CloakFFI.invokeDetached(
                     "zama.manage_access_grant",
-                    params: GrantP(
+                    params: ZamaGrantParams(
                         dataDir: Launch.layout.support.path,
-                        action: review.kind == "revokeOperator" ? "revoke_operator" : "grant_operator",
+                        action: grantAction,
                         network: network.rawValue,
                         targetAddress: review.recipient,
                         wrapperAddress: review.wrapperAddress,
@@ -1491,6 +1563,22 @@ final class ZamaWallet {
         }
     }
 
+    func dismissProposalBatch(_ batchId: String) async {
+        struct DismissP: Encodable, Sendable {
+            let dataDir: String
+            let batchId: String
+        }
+        struct DismissR: Decodable, Sendable { let dismissedCount: Int }
+        await runBusy { _ in
+            let res: DismissR = try await CloakFFI.invokeDetached(
+                "zama.dismiss_proposal_batch",
+                params: DismissP(dataDir: Launch.layout.support.path, batchId: batchId)
+            )
+            await refreshStatus()
+            lastAttentionNotice = "Dismissed \(res.dismissedCount) pending batch payment proposal(s)."
+        }
+    }
+
     func reconcileInterruptedOperations() async {
         struct MarkP: Encodable, Sendable { let dataDir: String }
         struct MarkR: Decodable, Sendable { let markedCount: Int }
@@ -1550,32 +1638,24 @@ final class ZamaWallet {
         grantId: String? = nil,
         expiresAtUnix: Int64? = nil
     ) async {
-        struct GrantP: Encodable, Sendable {
-            let dataDir: String
-            let action: String
-            let network: String
-            let wrapperAddress: String?
-            let label: String?
-            let grantId: String?
-            let expiresAtUnix: Int64?
-        }
-        struct EmptyR: Decodable, Sendable {}
         await runBusy { opID in
             try await OwnerAuth.authenticateForSigning(
                 reason: "update local Zama agent balance disclosure grant",
                 bypassGrace: true
             )
             guard activeOpID == opID else { return }
-            let _: EmptyR = try await CloakFFI.invokeDetached(
+            let _: ZamaEmptyReply = try await CloakFFI.invokeDetached(
                 "zama.manage_access_grant",
-                params: GrantP(
+                params: ZamaGrantParams(
                     dataDir: Launch.layout.support.path,
                     action: action,
                     network: network.rawValue,
+                    targetAddress: nil,
                     wrapperAddress: wrapperAddress,
                     label: label,
                     grantId: grantId,
-                    expiresAtUnix: expiresAtUnix
+                    expiresAtUnix: expiresAtUnix,
+                    broadcastTxHash: nil
                 )
             )
             await refreshStatus()

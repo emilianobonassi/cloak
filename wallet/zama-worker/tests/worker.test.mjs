@@ -6,10 +6,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  REVIEWED_REGISTRIES,
   SELECTORS,
   createBrokerFetch,
   encodeDynamicBytes,
   prepareConfidentialTransfer,
+  prepareDelegatedDecryption,
   prepareUnwrap,
   sanitizeOutboundHeaders,
 } from "../src/worker.mjs";
@@ -327,4 +329,65 @@ test("createBrokerFetch bridges @zama-fhe/sdk through brokerHttp, pins origins, 
     (err) => err?.code === "disallowed_sdk_fetch_origin"
   );
   assert.equal(seen.length, 2);
+});
+
+test("prepareDelegatedDecryption encodes Zama ACL grant/revoke ABI and rejects invalid bounds", async (t) => {
+  const w = startWorker();
+  t.after(() => w.close());
+
+  const wrapper = "0x1111111111111111111111111111111111111111";
+  const delegate = "0x5555555555555555555555555555555555555555";
+  const futureExp = Math.floor(Date.now() / 1000) + 7 * 86400;
+
+  // 1. Grant targets reviewed Sepolia ACL_HOST with exact 100-byte calldata.
+  const grant = await w.call("prepare_delegated_decryption", {
+    network: "sepolia",
+    wrapperAddress: wrapper,
+    delegateAddress: delegate,
+    expirationDateUnix: futureExp,
+    revoke: false,
+  });
+  assert.equal(grant.kind, "grantDecryption");
+  assert.equal(grant.transaction.to, REVIEWED_REGISTRIES.sepolia.aclContract);
+  assert.equal(grant.transaction.data.slice(0, 10), SELECTORS.delegateForUserDecryption);
+  assert.equal(grant.transaction.data.length, 2 + 200); // 100 bytes
+  assert.equal(grant.transaction.data.slice(10 + 24, 10 + 64), delegate.slice(2).toLowerCase());
+  assert.equal(grant.transaction.data.slice(10 + 64 + 24, 10 + 128), wrapper.slice(2).toLowerCase());
+  assert.equal(BigInt(`0x${grant.transaction.data.slice(10 + 128)}`), BigInt(futureExp));
+
+  // 2. Revoke targets reviewed Sepolia ACL_HOST with exact 68-byte calldata.
+  const revoke = await w.call("prepare_delegated_decryption", {
+    network: "sepolia",
+    wrapperAddress: wrapper,
+    delegateAddress: delegate,
+    revoke: true,
+  });
+  assert.equal(revoke.kind, "revokeDecryption");
+  assert.equal(revoke.transaction.to, REVIEWED_REGISTRIES.sepolia.aclContract);
+  assert.equal(revoke.transaction.data.slice(0, 10), SELECTORS.revokeDelegationForUserDecryption);
+  assert.equal(revoke.transaction.data.length, 2 + 136); // 68 bytes
+
+  // 3. Past expiry and delegate == wrapper fail closed!
+  assert.throws(
+    () =>
+      prepareDelegatedDecryption({
+        network: "sepolia",
+        wrapperAddress: wrapper,
+        delegateAddress: delegate,
+        expirationDateUnix: 1000,
+        revoke: false,
+      }),
+    /strictly in the future/
+  );
+  assert.throws(
+    () =>
+      prepareDelegatedDecryption({
+        network: "sepolia",
+        wrapperAddress: wrapper,
+        delegateAddress: wrapper,
+        expirationDateUnix: futureExp,
+        revoke: false,
+      }),
+    /cannot equal/
+  );
 });

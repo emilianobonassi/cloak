@@ -2833,11 +2833,12 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
         ZamaAccessGrantRequest, ZamaApprovalIntent, ZamaExecuteRequest, ZamaJournal, ZamaNetwork,
         ZamaProposalStatus, ZamaSignEip1559Request, ZamaTokenObserverPolicy,
         ZamaUserDecryptSignRequest, advance_unwrap_to_ready_to_finish,
-        complete_unwrap_finalization, default_zama_journal_path, dispatch_zama_mcp_tool,
-        evaluate_zama_egress, execute_verified_zama_action, load_zama_journal_read_only,
-        manage_zama_access_grant, mark_interrupted_ops_for_reconcile, persist_verified_wrapper,
-        prepare_zama_approval_review, reconcile_zama_operation_receipt, reviewed_zama_deployment,
-        sign_zama_eip1559_tx, sign_zama_user_decrypt_eip712, update_zama_proposal_status,
+        complete_unwrap_finalization, default_zama_journal_path, dismiss_zama_proposal_batch,
+        dispatch_zama_mcp_tool, evaluate_zama_egress, execute_verified_zama_action,
+        load_zama_journal_read_only, manage_zama_access_grant, mark_interrupted_ops_for_reconcile,
+        persist_verified_wrapper, prepare_zama_approval_review, reconcile_zama_operation_receipt,
+        reviewed_zama_deployment, sign_zama_eip1559_tx, sign_zama_user_decrypt_eip712,
+        update_zama_proposal_status,
     };
 
     let resolve_dir = |dir: Option<PathBuf>| {
@@ -3153,6 +3154,15 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
             );
             let dir = resolve_dir(p.data_dir);
             val(update_zama_proposal_status(&dir, &p.proposal_id, p.status).map_err(map_err)?)
+        }
+        "zama.dismiss_proposal_batch" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                batch_id: String,
+            );
+            let dir = resolve_dir(p.data_dir);
+            let dismissed = dismiss_zama_proposal_batch(&dir, &p.batch_id).map_err(map_err)?;
+            Ok(json!({ "dismissedCount": dismissed }))
         }
         "zama.manage_access_grant" => {
             let p = ffi_params!(params;

@@ -11,17 +11,18 @@ use cloak_core::app_platform::{
 use cloak_core::approval_contract::ApprovalStage;
 use cloak_core::zama::journal::ZamaVerifiedWrapperCache;
 use cloak_core::zama::{
-    SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS, ZAMA_MAINNET_AUDITED,
-    ZamaAccessGrantRequest, ZamaAgentBalanceGrant, ZamaApprovalIntent, ZamaEndpointRole,
-    ZamaExecuteRequest, ZamaJournal, ZamaNetwork, ZamaOperationKind, ZamaOperationPhase,
-    ZamaOperationRecord, ZamaProposalStatus, ZamaSignEip1559Request, ZamaTokenObserverPolicy,
-    ZamaUserDecryptSignRequest, ZamaWrapperVerificationStatus, advance_unwrap_to_ready_to_finish,
-    build_zama_disclosure_summary, complete_unwrap_finalization, evaluate_zama_egress,
-    execute_verified_zama_action, is_blocked_zama_telemetry_header, load_zama_journal_read_only,
-    manage_zama_access_grant, mark_interrupted_ops_for_reconcile, persist_verified_wrapper,
-    prepare_zama_approval_review, reconcile_zama_operation_receipt, record_zama_operation,
-    reviewed_zama_deployment, sign_zama_eip1559_tx, sign_zama_user_decrypt_eip712,
-    validate_zama_broker_url_for_role, validate_zama_endpoint_url, verify_wrapper_registry_lookup,
+    SEPOLIA_ACL_CONTRACT_ADDRESS, SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS,
+    ZAMA_MAINNET_AUDITED, ZamaAccessGrantRequest, ZamaAgentBalanceGrant, ZamaApprovalIntent,
+    ZamaEndpointRole, ZamaExecuteRequest, ZamaJournal, ZamaNetwork, ZamaOperationKind,
+    ZamaOperationPhase, ZamaOperationRecord, ZamaProposalStatus, ZamaSignEip1559Request,
+    ZamaTokenObserverPolicy, ZamaUserDecryptSignRequest, ZamaWrapperVerificationStatus,
+    advance_unwrap_to_ready_to_finish, build_zama_disclosure_summary, complete_unwrap_finalization,
+    dismiss_zama_proposal_batch, evaluate_zama_egress, execute_verified_zama_action,
+    is_blocked_zama_telemetry_header, load_zama_journal_read_only, manage_zama_access_grant,
+    mark_interrupted_ops_for_reconcile, persist_verified_wrapper, prepare_zama_approval_review,
+    reconcile_zama_operation_receipt, record_zama_operation, reviewed_zama_deployment,
+    sign_zama_eip1559_tx, sign_zama_user_decrypt_eip712, validate_zama_broker_url_for_role,
+    validate_zama_endpoint_url, verify_wrapper_registry_lookup,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -1065,4 +1066,297 @@ fn zama_host_signer_enforces_approval_binding_fee_cap_target_eip712_and_receipt_
     )
     .unwrap();
     assert_eq!(stale_ready_true.phase, ZamaOperationPhase::ReadyToFinish);
+}
+
+#[test]
+fn zama_phase3_acl_signer_and_batch_proposals_enforce_invariants() {
+    let dir = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let now = Utc::now();
+    let wrapper = "0x2222222222222222222222222222222222222222";
+    let delegate = "0x6666666666666666666666666666666666666666";
+    let tor = Some("socks5h://127.0.0.1:9050");
+    let principal = Uuid::new_v4();
+    let test_pk = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let dep = reviewed_zama_deployment(ZamaNetwork::Sepolia);
+    assert_eq!(
+        dep.acl_contract_address.as_deref(),
+        Some(SEPOLIA_ACL_CONTRACT_ADDRESS)
+    );
+
+    let _epoch = sync_live_policy(dir.path(), false);
+    persist_verified_wrapper(
+        dir.path(),
+        ZamaNetwork::Sepolia,
+        SEPOLIA_USDC_ADDRESS,
+        true,
+        Some(wrapper),
+        None,
+        now,
+    )
+    .unwrap();
+
+    // 1. GrantDecryption targets SEPOLIA_ACL_CONTRACT_ADDRESS with exact 100-byte calldata.
+    let grant_intent = ZamaApprovalIntent {
+        network: ZamaNetwork::Sepolia,
+        kind: ZamaOperationKind::GrantDecryption,
+        stage: ApprovalStage::Execute,
+        wrapper_address: wrapper.into(),
+        recipient_or_target: delegate.into(),
+        plaintext_amount_atomic: "0".into(),
+        max_fee_wei: "5000000000000000".into(),
+        max_cost_micro_usd: 0,
+        currency: "CUSDC".into(),
+        prepared_tx_digest:
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+    };
+    let grant_binding = prepare_zama_approval_review(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        &grant_intent,
+        None,
+        principal,
+        "mac-touchid",
+        300,
+        now,
+    )
+    .unwrap();
+    let future_exp = (now + Duration::days(7)).timestamp() as u64;
+    let valid_acl_grant = format!(
+        "0x04f61a95{:0>64}{:0>64}{:064x}",
+        &delegate[2..],
+        &wrapper[2..],
+        future_exp
+    );
+    let signed_acl = sign_zama_eip1559_tx(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        ZamaSignEip1559Request {
+            binding: grant_binding.clone(),
+            intent: grant_intent.clone(),
+            source_proposal_id: None,
+            private_key_hex: Zeroizing::new(test_pk.into()),
+            to: SEPOLIA_ACL_CONTRACT_ADDRESS.into(),
+            data_hex: valid_acl_grant.clone(),
+            value_wei: "0".into(),
+            nonce: 10,
+            gas_limit: 120_000,
+            max_priority_fee_per_gas_wei: "1000000000".into(),
+            max_fee_per_gas_wei: "20000000000".into(),
+            prior_step_max_fee_wei: "0".into(),
+            allowed_approve_token: None,
+            actual_cost_micro_usd: 0,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(signed_acl.signed_raw_tx_hex.starts_with("0x02"));
+
+    // 1b. Non-ACL target or past expiry fails closed!
+    let wrong_target = sign_zama_eip1559_tx(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        ZamaSignEip1559Request {
+            binding: grant_binding.clone(),
+            intent: grant_intent.clone(),
+            source_proposal_id: None,
+            private_key_hex: Zeroizing::new(test_pk.into()),
+            to: wrapper.into(),
+            data_hex: valid_acl_grant,
+            value_wei: "0".into(),
+            nonce: 10,
+            gas_limit: 120_000,
+            max_priority_fee_per_gas_wei: "1000000000".into(),
+            max_fee_per_gas_wei: "20000000000".into(),
+            prior_step_max_fee_wei: "0".into(),
+            allowed_approve_token: None,
+            actual_cost_micro_usd: 0,
+        },
+        now,
+    )
+    .unwrap_err();
+    assert!(wrong_target.to_string().contains("tx_target_mismatch"));
+
+    let past_acl_grant = format!(
+        "0x04f61a95{:0>64}{:0>64}{:064x}",
+        &delegate[2..],
+        &wrapper[2..],
+        1_000u64
+    );
+    let past_err = sign_zama_eip1559_tx(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        ZamaSignEip1559Request {
+            binding: grant_binding,
+            intent: grant_intent,
+            source_proposal_id: None,
+            private_key_hex: Zeroizing::new(test_pk.into()),
+            to: SEPOLIA_ACL_CONTRACT_ADDRESS.into(),
+            data_hex: past_acl_grant,
+            value_wei: "0".into(),
+            nonce: 10,
+            gas_limit: 120_000,
+            max_priority_fee_per_gas_wei: "1000000000".into(),
+            max_fee_per_gas_wei: "20000000000".into(),
+            prior_step_max_fee_wei: "0".into(),
+            allowed_approve_token: None,
+            actual_cost_micro_usd: 0,
+        },
+        now,
+    )
+    .unwrap_err();
+    assert!(past_err.to_string().contains("expiration_in_the_past"));
+
+    // 1c. RevokeOperator refuses substituted selector or nonzero expiry!
+    let revoke_op_intent = ZamaApprovalIntent {
+        network: ZamaNetwork::Sepolia,
+        kind: ZamaOperationKind::RevokeOperator,
+        stage: ApprovalStage::Execute,
+        wrapper_address: wrapper.into(),
+        recipient_or_target: delegate.into(),
+        plaintext_amount_atomic: "0".into(),
+        max_fee_wei: "5000000000000000".into(),
+        max_cost_micro_usd: 0,
+        currency: "CUSDC".into(),
+        prepared_tx_digest:
+            "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+    };
+    let revoke_op_binding = prepare_zama_approval_review(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        &revoke_op_intent,
+        None,
+        principal,
+        "mac-touchid",
+        300,
+        now,
+    )
+    .unwrap();
+    let bad_revoke_data = format!("0xd4febb96{:0>64}{:064x}", &delegate[2..], future_exp);
+    let revoke_err = sign_zama_eip1559_tx(
+        dir.path(),
+        SecurityProfile::PrivateCloud,
+        false,
+        true,
+        tor,
+        false,
+        ZamaSignEip1559Request {
+            binding: revoke_op_binding,
+            intent: revoke_op_intent,
+            source_proposal_id: None,
+            private_key_hex: Zeroizing::new(test_pk.into()),
+            to: wrapper.into(),
+            data_hex: bad_revoke_data,
+            value_wei: "0".into(),
+            nonce: 11,
+            gas_limit: 100_000,
+            max_priority_fee_per_gas_wei: "1000000000".into(),
+            max_fee_per_gas_wei: "20000000000".into(),
+            prior_step_max_fee_wei: "0".into(),
+            allowed_approve_token: None,
+            actual_cost_micro_usd: 0,
+        },
+        now,
+    )
+    .unwrap_err();
+    assert!(
+        revoke_err
+            .to_string()
+            .contains("revoke_operator_nonzero_expiry")
+    );
+
+    // 2. Batch contractor payment proposals via cloak_zama_propose_payment + atomic batch dismiss.
+    let local_ctx = DomainMcpCallContext {
+        caller_label: Some("Payroll Agent".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: false,
+        tor_socks_port: Some(9050),
+        tor_socks_unix_path: None,
+        private_corpus: Vec::new(),
+    };
+    let batch_res = dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        home.path(),
+        "cloak_zama_propose_payment",
+        &json!({
+            "assetSymbol": "cUSDC",
+            "wrapperAddress": wrapper,
+            "maxFeeWei": "5000000000000000",
+            "batchLabel": "April Contractor Payouts",
+            "payments": [
+                { "recipient": "0x3333333333333333333333333333333333333333", "amountAtomic": "40000000", "rationale": "Alice invoice #1" },
+                { "recipient": "0x4444444444444444444444444444444444444444", "amountAtomic": "25000000", "rationale": "Bob invoice #2" }
+            ]
+        }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(batch_res["count"], 2);
+    assert_eq!(batch_res["signedOrBroadcast"], false);
+    assert_eq!(batch_res["individualSigningRequired"], true);
+    let batch_id = batch_res["batchId"].as_str().unwrap();
+    assert!(batch_id.starts_with("zbatch_"));
+
+    let activity = dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        home.path(),
+        "cloak_zama_list_activity",
+        &json!({}),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(activity["pendingProposals"].as_array().unwrap().len(), 2);
+    assert_eq!(activity["pendingProposals"][0]["batchId"], batch_id);
+
+    // Mixed single + batch fails closed!
+    assert_eq!(
+        dispatch_domain_mcp_tool_sync(
+            dir.path(),
+            home.path(),
+            "cloak_zama_propose_payment",
+            &json!({
+                "assetSymbol": "cUSDC",
+                "wrapperAddress": wrapper,
+                "recipient": delegate,
+                "amountAtomic": "100",
+                "maxFeeWei": "5000000000000000",
+                "payments": [{ "recipient": delegate, "amountAtomic": "100" }]
+            }),
+            &local_ctx,
+        )
+        .unwrap_err()
+        .1,
+        "invalid_params"
+    );
+
+    assert_eq!(
+        dismiss_zama_proposal_batch(dir.path(), batch_id).unwrap(),
+        2
+    );
+    assert_eq!(
+        dismiss_zama_proposal_batch(dir.path(), batch_id).unwrap(),
+        0
+    );
 }

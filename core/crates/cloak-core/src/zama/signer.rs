@@ -28,8 +28,12 @@ use crate::zama::policy::{
     ZamaError, ZamaNetwork, evaluate_zama_egress, validate_evm_address,
     validate_positive_atomic_u128,
 };
+use crate::zama::registry::reviewed_zama_deployment;
 
 const ERC20_APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+const SET_OPERATOR_SELECTOR: [u8; 4] = [0xd4, 0xfe, 0xbb, 0x96];
+const ACL_DELEGATE_USER_DECRYPT_SELECTOR: [u8; 4] = [0x04, 0xf6, 0x1a, 0x95];
+const ACL_REVOKE_USER_DECRYPT_SELECTOR: [u8; 4] = [0x66, 0x9e, 0x63, 0x16];
 const MAX_CALLDATA_BYTES: usize = 128 * 1024;
 const MIN_GAS_LIMIT: u64 = 21_000;
 const MAX_GAS_LIMIT: u64 = 15_000_000;
@@ -173,6 +177,106 @@ fn verify_exact_erc20_approve_calldata(
     Ok(())
 }
 
+fn verify_acl_delegation_calldata(
+    kind: ZamaOperationKind,
+    calldata: &[u8],
+    delegate: &str,
+    wrapper: &str,
+    now_unix: u64,
+) -> Result<(), ZamaError> {
+    if delegate.eq_ignore_ascii_case(wrapper) {
+        return Err(signing_err(
+            "delegate_cannot_be_contract",
+            "Delegated viewer address cannot equal the confidential token wrapper contract.",
+        ));
+    }
+    let delegate_word = addr_word_32(delegate)?;
+    let wrapper_word = addr_word_32(wrapper)?;
+    match kind {
+        ZamaOperationKind::GrantDecryption => {
+            if calldata.len() != 100 || calldata[..4] != ACL_DELEGATE_USER_DECRYPT_SELECTOR {
+                return Err(signing_err(
+                    "invalid_acl_calldata",
+                    "GrantDecryption calldata must be 100-byte ACL delegateForUserDecryption(address,address,uint64).",
+                ));
+            }
+            if calldata[4..36] != delegate_word || calldata[36..68] != wrapper_word {
+                return Err(signing_err(
+                    "acl_args_mismatch",
+                    "ACL delegation arguments do not match the reviewed viewer and wrapper.",
+                ));
+            }
+            if calldata[68..92] != [0u8; 24] {
+                return Err(signing_err(
+                    "invalid_acl_expiry",
+                    "ACL expirationDate must fit in uint64.",
+                ));
+            }
+            let exp = u64::from_be_bytes(calldata[92..100].try_into().unwrap_or([0u8; 8]));
+            if exp <= now_unix {
+                return Err(signing_err(
+                    "expiration_in_the_past",
+                    "ACL delegated decryption expirationDate must be strictly in the future.",
+                ));
+            }
+            Ok(())
+        }
+        ZamaOperationKind::RevokeDecryption => {
+            if calldata.len() != 68 || calldata[..4] != ACL_REVOKE_USER_DECRYPT_SELECTOR {
+                return Err(signing_err(
+                    "invalid_acl_calldata",
+                    "RevokeDecryption calldata must be 68-byte ACL revokeDelegationForUserDecryption(address,address).",
+                ));
+            }
+            if calldata[4..36] != delegate_word || calldata[36..68] != wrapper_word {
+                return Err(signing_err(
+                    "acl_args_mismatch",
+                    "ACL revocation arguments do not match the reviewed viewer and wrapper.",
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn verify_set_operator_calldata(
+    kind: ZamaOperationKind,
+    calldata: &[u8],
+    operator: &str,
+    now_unix: u64,
+) -> Result<(), ZamaError> {
+    if calldata.len() != 68 || calldata[..4] != SET_OPERATOR_SELECTOR {
+        return Err(signing_err(
+            "invalid_operator_calldata",
+            "Operator calldata must be 68-byte ERC-7984 setOperator(address,uint48).",
+        ));
+    }
+    let operator_word = addr_word_32(operator)?;
+    if calldata[4..36] != operator_word || calldata[36..62] != [0u8; 26] {
+        return Err(signing_err(
+            "operator_args_mismatch",
+            "ERC-7984 setOperator arguments do not match the reviewed spender or uint48 expiry.",
+        ));
+    }
+    let mut ts_bytes = [0u8; 8];
+    ts_bytes[2..8].copy_from_slice(&calldata[62..68]);
+    let until = u64::from_be_bytes(ts_bytes);
+    if kind == ZamaOperationKind::RevokeOperator && until != 0 {
+        return Err(signing_err(
+            "revoke_operator_nonzero_expiry",
+            "RevokeOperator must set validUntil == 0.",
+        ));
+    }
+    if kind == ZamaOperationKind::SetOperator && until <= now_unix {
+        return Err(signing_err(
+            "operator_expiry_in_past",
+            "SetOperator validUntil must be strictly in the future.",
+        ));
+    }
+    Ok(())
+}
+
 /// Signs a Zama EIP-1559 (Type-2) transaction inside Cloak's host custody boundary ONLY after
 /// live posture, `VerifiedValid` wrapper, live `PolicyEpochStore` `ApprovalBindingV3`, target
 /// contract binding, and `gas_limit * max_fee_per_gas <= intent.max_fee_wei` checks all pass.
@@ -253,8 +357,34 @@ pub fn sign_zama_eip1559_tx(
         ));
     }
 
-    // Cryptographically bind tx target to verified wrapper (or exact ERC-20 approve during MakeConfidential).
-    if !to.eq_ignore_ascii_case(&req.intent.wrapper_address) {
+    // Cryptographically bind tx target and permission calldata to reviewed contracts.
+    let now_unix = now.timestamp().max(0) as u64;
+    if matches!(
+        req.intent.kind,
+        ZamaOperationKind::GrantDecryption | ZamaOperationKind::RevokeDecryption
+    ) {
+        let acl = reviewed_zama_deployment(req.intent.network)
+            .acl_contract_address
+            .ok_or_else(|| {
+                signing_err(
+                    "acl_contract_unavailable",
+                    "No reviewed Zama ACL contract is configured for this network.",
+                )
+            })?;
+        if !to.eq_ignore_ascii_case(&acl) {
+            return Err(signing_err(
+                "tx_target_mismatch",
+                "Delegated decryption transaction target must match the reviewed Zama ACL contract.",
+            ));
+        }
+        verify_acl_delegation_calldata(
+            req.intent.kind,
+            &calldata,
+            &req.intent.recipient_or_target,
+            &req.intent.wrapper_address,
+            now_unix,
+        )?;
+    } else if !to.eq_ignore_ascii_case(&req.intent.wrapper_address) {
         let allowed_token = req
             .allowed_approve_token
             .as_deref()
@@ -276,11 +406,31 @@ pub fn sign_zama_eip1559_tx(
                 "Transaction target does not match the verified Zama wrapper contract.",
             ));
         }
+    } else if matches!(
+        req.intent.kind,
+        ZamaOperationKind::SetOperator | ZamaOperationKind::RevokeOperator
+    ) {
+        verify_set_operator_calldata(
+            req.intent.kind,
+            &calldata,
+            &req.intent.recipient_or_target,
+            now_unix,
+        )?;
     }
 
     let mut pk = req.private_key_hex;
     let signer = EvmSecp256k1Signer::from_private_key_hex(std::mem::take(&mut *pk))
         .map_err(|e| signing_err("signing_key_invalid", e.to_string()))?;
+    if req.intent.kind == ZamaOperationKind::GrantDecryption
+        && signer
+            .payer_address()
+            .eq_ignore_ascii_case(&req.intent.recipient_or_target)
+    {
+        return Err(signing_err(
+            "sender_cannot_be_delegate",
+            "You cannot delegate user decryption to your own signing address.",
+        ));
+    }
     let signed_bytes = encode_signed_eip1559_tx(
         &signer,
         req.intent.network.chain_id(),

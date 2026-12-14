@@ -145,6 +145,10 @@ pub enum ZamaProposalStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ZamaAgentProposal {
     pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_label: Option<String>,
     pub network: ZamaNetwork,
     pub asset_symbol: String,
     pub wrapper_address: String,
@@ -584,7 +588,8 @@ fn validate_pending_proposal_for_intent(
             message: "Security policy epoch changed since proposal preparation.".into(),
         });
     }
-    if prop.network != intent.network
+    if intent.kind != ZamaOperationKind::ConfidentialTransfer
+        || prop.network != intent.network
         || !prop
             .wrapper_address
             .eq_ignore_ascii_case(&intent.wrapper_address)
@@ -951,6 +956,8 @@ pub fn build_zama_agent_proposal(
     let ttl = ttl_seconds.clamp(60, 3_600);
     Ok(ZamaAgentProposal {
         proposal_id: format!("zama_prop_{}", Uuid::new_v4().simple()),
+        batch_id: None,
+        batch_label: None,
         network,
         asset_symbol: asset_symbol.trim().to_string(),
         wrapper_address: wrapper,
@@ -1042,6 +1049,31 @@ pub fn update_zama_proposal_status(
             };
             prop.status = status;
             Ok(prop.clone())
+        })
+        .map_err(|e| ZamaError::JournalIo(e.to_string()))
+}
+
+pub fn dismiss_zama_proposal_batch(data_dir: &Path, batch_id: &str) -> Result<usize, ZamaError> {
+    let trimmed = batch_id.trim();
+    if trimmed.is_empty() {
+        return Err(ZamaError::ApprovalRevalidationFailed {
+            code: "invalid_batch_id".into(),
+            message: "batchId must be non-empty".into(),
+        });
+    }
+    let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
+    journal
+        .mutate(|j| {
+            let mut count = 0usize;
+            for prop in &mut j.proposals {
+                if prop.batch_id.as_deref() == Some(trimmed)
+                    && prop.status == ZamaProposalStatus::PendingOwnerApproval
+                {
+                    prop.status = ZamaProposalStatus::Dismissed;
+                    count += 1;
+                }
+            }
+            Ok(count)
         })
         .map_err(|e| ZamaError::JournalIo(e.to_string()))
 }

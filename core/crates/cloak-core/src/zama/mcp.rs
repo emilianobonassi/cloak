@@ -14,6 +14,7 @@ use std::path::Path;
 
 use chrono::Utc;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::agent_home::PolicyEpochStore;
 use crate::app_platform::{
@@ -62,21 +63,38 @@ pub fn zama_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cloak_zama_propose_payment",
-            "description": "Prepare a confidential Zama token payment proposal for native owner Touch ID review in Cloak (propose-only; NEVER signs, broadcasts, or modifies permissions).",
+            "description": "Prepare a single or batch confidential Zama token payment proposal (contractor/recurring payouts) for native owner Touch ID review in Cloak (propose-only; NEVER signs, broadcasts, or modifies permissions).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "network": { "type": "string", "description": "Target network (default sepolia)." },
                     "assetSymbol": { "type": "string", "description": "Confidential asset symbol (e.g. cUSDC)." },
                     "wrapperAddress": { "type": "string", "description": "Verified ERC-7984 confidential wrapper contract address (0x...)." },
-                    "recipient": { "type": "string", "description": "Recipient EVM address (0x...)." },
-                    "amountAtomic": { "type": "string", "description": "Positive integer token amount in atomic units." },
-                    "maxFeeWei": { "type": "string", "description": "Positive integer max network fee ceiling in wei." },
+                    "recipient": { "type": "string", "description": "Recipient EVM address (0x...) for a single payment." },
+                    "amountAtomic": { "type": "string", "description": "Positive integer token amount in atomic units for a single payment." },
+                    "maxFeeWei": { "type": "string", "description": "Positive integer max network fee ceiling in wei per transaction." },
                     "maxCostMicroUsd": { "type": "integer", "minimum": 0, "description": "Optional max cost ceiling in micro-USD for ApprovalBindingV3." },
                     "rationale": { "type": "string", "description": "Short human-readable purpose shown in the native Cloak review." },
+                    "batchLabel": { "type": "string", "description": "Optional batch title (e.g. 'April Contractor Payouts') when submitting multiple payments." },
+                    "payments": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "description": "Optional batch list of recipient payments (each requires individual owner Touch ID signing).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "recipient": { "type": "string" },
+                                "amountAtomic": { "type": "string" },
+                                "rationale": { "type": "string" }
+                            },
+                            "required": ["recipient", "amountAtomic"],
+                            "additionalProperties": false
+                        }
+                    },
                     "ttlSeconds": { "type": "integer", "minimum": 60, "maximum": 3600, "description": "Proposal expiry window in seconds (default 600)." }
                 },
-                "required": ["assetSymbol", "wrapperAddress", "recipient", "amountAtomic", "maxFeeWei"],
+                "required": ["assetSymbol", "wrapperAddress", "maxFeeWei"],
                 "additionalProperties": false
             }
         }),
@@ -215,6 +233,8 @@ pub fn dispatch_zama_mcp_tool(
                 .map(|p| {
                     json!({
                         "proposalId": p.proposal_id,
+                        "batchId": p.batch_id,
+                        "batchLabel": p.batch_label,
                         "network": p.network,
                         "assetSymbol": p.asset_symbol,
                         "wrapperAddress": p.wrapper_address,
@@ -299,14 +319,6 @@ pub fn dispatch_zama_mcp_tool(
                 .get("wrapperAddress")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (400, "invalid_params", "missing wrapperAddress".into()))?;
-            let recipient_raw = args
-                .get("recipient")
-                .and_then(Value::as_str)
-                .ok_or_else(|| (400, "invalid_params", "missing recipient".into()))?;
-            let amount_atomic = args
-                .get("amountAtomic")
-                .and_then(Value::as_str)
-                .ok_or_else(|| (400, "invalid_params", "missing amountAtomic".into()))?;
             let max_fee_wei = args
                 .get("maxFeeWei")
                 .and_then(Value::as_str)
@@ -319,26 +331,30 @@ pub fn dispatch_zama_mcp_tool(
                 .get("ttlSeconds")
                 .and_then(Value::as_i64)
                 .unwrap_or(600);
-            let raw_rationale = args
+            let default_rationale = args
                 .get("rationale")
                 .and_then(Value::as_str)
                 .unwrap_or("Confidential token transfer prepared by agent");
 
-            let guard = guard_untrusted_text(
-                raw_rationale,
-                DEFAULT_GUARD_MAX_BYTES.min(1024),
-                &[],
-                &ctx.private_corpus,
-            );
-            if !guard.allowed {
-                return Err((
-                    400,
-                    "disclosure_guard_blocked",
-                    guard.findings.first().cloned().unwrap_or_else(|| {
-                        "Proposal rationale blocked by Cloak disclosure/injection guard.".into()
-                    }),
-                ));
-            }
+            let scrub =
+                |raw: &str, max_len: usize| -> Result<String, (u16, &'static str, String)> {
+                    let g = guard_untrusted_text(
+                        raw,
+                        DEFAULT_GUARD_MAX_BYTES.min(max_len),
+                        &[],
+                        &ctx.private_corpus,
+                    );
+                    if !g.allowed {
+                        return Err((
+                        400,
+                        "disclosure_guard_blocked",
+                        g.findings.first().cloned().unwrap_or_else(|| {
+                            "Proposal rationale blocked by Cloak disclosure/injection guard.".into()
+                        }),
+                    ));
+                    }
+                    Ok(g.scrubbed_text)
+                };
 
             let wrapper = validate_evm_address(wrapper_raw, "wrapperAddress")
                 .map_err(|e| (400, e.code(), e.to_string()))?;
@@ -362,7 +378,10 @@ pub fn dispatch_zama_mcp_tool(
             let active_viewers = existing_journal
                 .decryption_grants
                 .iter()
-                .filter(|g| g.status == crate::zama::registry::ZamaGrantStatus::Active)
+                .filter(|g| {
+                    g.status == crate::zama::registry::ZamaGrantStatus::Active
+                        && g.expires_at_unix.is_none_or(|exp| exp > now.timestamp())
+                })
                 .count();
             let disclosure = build_zama_disclosure_summary(active_viewers, &observer_policy, false);
             let policy_epoch = PolicyEpochStore::open(data_dir)
@@ -372,41 +391,147 @@ pub fn dispatch_zama_mcp_tool(
                 .map(|s| s.policy_epoch)
                 .unwrap_or(1);
             let caller = ctx.caller_label.as_deref().unwrap_or("Connected Agent");
-            let proposal = build_zama_agent_proposal(
-                network,
-                asset_symbol,
-                &wrapper,
-                recipient_raw,
-                amount_atomic,
-                max_fee_wei,
-                max_cost_micro_usd,
-                caller,
-                &guard.scrubbed_text,
-                eff_profile,
-                ctx.offline_session_enforced,
-                policy_epoch,
-                disclosure,
-                ttl_seconds,
-                now,
-            )
-            .map_err(|e| (400, e.code(), e.to_string()))?;
+
+            let batch_label = match args.get("batchLabel").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => Some(scrub(raw, 128)?),
+                _ => None,
+            };
+            let (is_batch, items): (bool, Vec<(String, String, String)>) =
+                if let Some(payments_val) = args.get("payments") {
+                    let Some(arr) = payments_val.as_array() else {
+                        return Err((400, "invalid_params", "payments must be an array".into()));
+                    };
+                    if args.get("recipient").is_some() || args.get("amountAtomic").is_some() {
+                        return Err((
+                            400,
+                            "invalid_params",
+                            "Provide either payments[] or single recipient/amountAtomic, not both."
+                                .into(),
+                        ));
+                    }
+                    if arr.is_empty() || arr.len() > 16 {
+                        return Err((
+                            400,
+                            "invalid_params",
+                            "payments batch must contain 1..=16 items".into(),
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let rec =
+                            item.get("recipient")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    (400, "invalid_params", "batch item missing recipient".into())
+                                })?;
+                        let amt = item
+                            .get("amountAtomic")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                (
+                                    400,
+                                    "invalid_params",
+                                    "batch item missing amountAtomic".into(),
+                                )
+                            })?;
+                        let rat = scrub(
+                            item.get("rationale")
+                                .and_then(Value::as_str)
+                                .unwrap_or(default_rationale),
+                            1024,
+                        )?;
+                        parsed.push((rec.to_string(), amt.to_string(), rat));
+                    }
+                    (true, parsed)
+                } else {
+                    let rec = args
+                        .get("recipient")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (400, "invalid_params", "missing recipient".into()))?;
+                    let amt = args
+                        .get("amountAtomic")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (400, "invalid_params", "missing amountAtomic".into()))?;
+                    (
+                        false,
+                        vec![(
+                            rec.to_string(),
+                            amt.to_string(),
+                            scrub(default_rationale, 1024)?,
+                        )],
+                    )
+                };
+
+            let batch_id = if is_batch {
+                Some(format!("zbatch_{}", Uuid::new_v4().simple()))
+            } else {
+                None
+            };
+            let resolved_batch_label = if is_batch {
+                Some(
+                    batch_label
+                        .unwrap_or_else(|| format!("Contractor batch ({} payments)", items.len())),
+                )
+            } else {
+                None
+            };
+            let mut built = Vec::with_capacity(items.len());
+            for (rec, amt, rat) in &items {
+                let mut prop = build_zama_agent_proposal(
+                    network,
+                    asset_symbol,
+                    &wrapper,
+                    rec,
+                    amt,
+                    max_fee_wei,
+                    max_cost_micro_usd,
+                    caller,
+                    rat,
+                    eff_profile,
+                    ctx.offline_session_enforced,
+                    policy_epoch,
+                    disclosure.clone(),
+                    ttl_seconds,
+                    now,
+                )
+                .map_err(|e| (400, e.code(), e.to_string()))?;
+                prop.batch_id = batch_id.clone();
+                prop.batch_label = resolved_batch_label.clone();
+                built.push(prop);
+            }
 
             let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
             let saved = journal
                 .mutate(|j| {
-                    j.proposals.insert(0, proposal.clone());
+                    for prop in built.iter().rev() {
+                        j.proposals.insert(0, prop.clone());
+                    }
                     j.proposals.truncate(ZAMA_MAX_PROPOSALS);
-                    Ok(proposal)
+                    Ok(built)
                 })
                 .map_err(|e| (500, "zama_journal_error", e.to_string()))?;
 
-            Ok(json!({
-                "domain": "zama",
-                "status": "pendingOwnerApproval",
-                "ownerApprovalRequired": true,
-                "signedOrBroadcast": false,
-                "proposal": saved
-            }))
+            if is_batch {
+                Ok(json!({
+                    "domain": "zama",
+                    "status": "pendingOwnerApproval",
+                    "ownerApprovalRequired": true,
+                    "individualSigningRequired": true,
+                    "signedOrBroadcast": false,
+                    "batchId": batch_id,
+                    "batchLabel": resolved_batch_label,
+                    "count": saved.len(),
+                    "proposals": saved
+                }))
+            } else {
+                Ok(json!({
+                    "domain": "zama",
+                    "status": "pendingOwnerApproval",
+                    "ownerApprovalRequired": true,
+                    "signedOrBroadcast": false,
+                    "proposal": saved[0]
+                }))
+            }
         }
         _ => Err((
             404,

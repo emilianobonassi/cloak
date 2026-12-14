@@ -36,16 +36,19 @@ export const REVIEWED_REGISTRIES = Object.freeze({
   sepolia: {
     chainId: 11155111,
     wrapperRegistry: "0x2f0750Bbb0A246059d80e94c454586a7F27a128e",
+    aclContract: "0xf0Ffdc93b7E186bC2f8CB3dAA75D86d1930A433D",
     defaultRelayerUrl: "https://relayer.testnet.zama.org",
   },
   ethereumMainnet: {
     chainId: 1,
     wrapperRegistry: "0xeb5015fF021DB115aCe010f23F55C2591059bBA0",
+    aclContract: "0xcA2E8f1F656CD25C01F05d0b243Ab1ecd4a8ffb6",
     defaultRelayerUrl: "https://relayer.mainnet.zama.org",
   },
   polygonMainnet: {
     chainId: 137,
     wrapperRegistry: null,
+    aclContract: null,
     defaultRelayerUrl: "https://relayer.mainnet.zama.org",
   },
 });
@@ -72,6 +75,10 @@ export const SELECTORS = Object.freeze({
   unwrap: "0x5bf4ef06",
   // finalizeUnwrap(bytes32,uint64,bytes)
   finalizeUnwrap: "0x5bb67a05",
+  // ACL delegateForUserDecryption(address,address,uint64)
+  delegateForUserDecryption: "0x04f61a95",
+  // ACL revokeDelegationForUserDecryption(address,address)
+  revokeDelegationForUserDecryption: "0x669e6316",
 });
 
 export class VolatileMemoryStorage {
@@ -665,6 +672,51 @@ export function prepareSetOperator({ network = "sepolia", wrapperAddress, operat
   };
 }
 
+export function prepareDelegatedDecryption({
+  network = "sepolia",
+  wrapperAddress,
+  delegateAddress,
+  expirationDateUnix = 0,
+  revoke = false,
+  aclContractAddress = null,
+}) {
+  const net = requireNetwork(network);
+  const acl = assertValidAddress(aclContractAddress || net.aclContract, "aclContractAddress");
+  const wrapper = assertValidAddress(wrapperAddress, "wrapperAddress");
+  const delegate = assertValidAddress(delegateAddress, "delegateAddress");
+  if (delegate.toLowerCase() === wrapper.toLowerCase()) {
+    throw new Error("Delegate address cannot equal the confidential token wrapper contract");
+  }
+  let data;
+  let exp = 0n;
+  if (revoke) {
+    data = `${SELECTORS.revokeDelegationForUserDecryption}${padAddress32(delegate)}${padAddress32(wrapper)}`;
+  } else {
+    exp = assertPositiveUint(expirationDateUnix, "expirationDateUnix", UINT64_MAX);
+    const nowUnix = BigInt(Math.floor(Date.now() / 1000));
+    if (exp <= nowUnix) throw new Error("expirationDateUnix must be strictly in the future");
+    data = `${SELECTORS.delegateForUserDecryption}${padAddress32(delegate)}${padAddress32(wrapper)}${padUint256(exp)}`;
+  }
+  const tx = {
+    to: acl,
+    data,
+    value: "0",
+    chainId: net.chainId,
+    step: revoke ? "revoke_decryption" : "grant_decryption",
+  };
+  return {
+    kind: revoke ? "revokeDecryption" : "grantDecryption",
+    network,
+    chainId: net.chainId,
+    aclContractAddress: acl,
+    wrapperAddress: wrapper,
+    delegateAddress: delegate,
+    expirationDateUnix: revoke ? 0 : Number(exp),
+    transaction: tx,
+    preparedTxDigest: sha256Prefixed({ tx }),
+  };
+}
+
 function startStdioLoop() {
   const volatileStorage = new VolatileMemoryStorage();
   const pendingBroker = new Map();
@@ -747,6 +799,9 @@ function startStdioLoop() {
           break;
         case "prepare_set_operator":
           ok = prepareSetOperator(params);
+          break;
+        case "prepare_delegated_decryption":
+          ok = prepareDelegatedDecryption(params);
           break;
         default: {
           const err = new Error(`Unsupported Zama worker op '${frame.op}'`);

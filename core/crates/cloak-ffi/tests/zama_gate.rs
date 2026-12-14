@@ -90,6 +90,7 @@ fn zama_dispatch_strictly_matches_dev_private_funds_feature() {
             "zama.sign_eip1559_tx",
             "zama.sign_user_decrypt_eip712",
             "zama.reconcile_operation_receipt",
+            "zama.dismiss_proposal_batch",
             "zama.manage_access_grant",
             "zama.mcp_call",
         ] {
