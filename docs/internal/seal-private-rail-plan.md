@@ -154,3 +154,35 @@ Baseline on `origin/main @ 9393eabc`: `297,739 / 299,000` prod LOC (`+1,261` hea
 | `PrivateFundsLifecycle.swift` + `ShieldedWalletView.swift` + `SettingsChrome.swift` | ~23 | Prod (dev-gated) |
 | **Estimated Net Prod LOC Delta** | **~574 (<= 600)** | **Within budget** |
 | `docs/internal/seal-private-rail-plan.md`, `scripts/*`, Rust tests, `app/Tests/*`, `app/Sources/RegentsCloak/Dev/*` | Uncapped | `0` prod LOC |
+
+---
+
+## 6. Phase 2 Architecture — Deep Rust Confined Executor, Unmodified `seal-cli` Tor RPC Bridge & Full Wallet Lifecycle
+
+### Source-Verified Upstream Findings Driving Phase 2
+Direct inspection of `Polylog-Labs/seal-mono-repo` (`seal-cli/Cargo.toml`, `seal-cli/src/cli.rs`, `seal-cli/src/rpc.rs`, `seal-cli/src/ops.rs`, `seal-cli/src/chain.rs`) uncovered four critical requirements that Phase 2 resolves cleanly:
+
+1. **Upstream `seal-cli` ignores SOCKS5 & system proxy env vars:** `seal-cli/Cargo.toml` compiles `reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }` (neither `socks` nor `system-proxy` is enabled). Passing `HTTPS_PROXY=socks5h://...` is silently ignored by an unmodified upstream `seal` binary, and `rpc.rs:181` strictly accepts `http` or `https` for `--rpc-url`.
+   - **Phase 2 Fix:** Move execution into a deep Rust module (`core/crates/cloak-core/src/seal_exec.rs`, strictly `#[cfg(feature = "dev-private-funds")]`) that starts a **per-run authenticated loopback JSON-RPC reverse proxy (`http://127.0.0.1:<ephemeralPort>/<64-hex-token>`)**.
+   - Seatbelt confines `seal` strictly to `(deny network*)(allow network-outbound (remote tcp "localhost:<ephemeralPort>"))` + `(deny file-write*)(allow file-write* (literal "/dev/null"))(allow file-write* (subpath "<canonWorkDir>"))`.
+   - Cloak's Rust host validates the constant-time 256-bit path bearer token, strictly allowlists only the 9 Ethereum JSON-RPC methods `seal-cli` uses (`eth_chainId`, `eth_getBlockByNumber`, `eth_getLogs`, `eth_call`, `eth_estimateGas`, `eth_getTransactionCount`, `eth_gasPrice`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`), caps request (`1 MiB`) and response (`4 MiB`) payloads, and forwards exclusively over Cloak's `TorSocksResolver` isolated Tor circuit (`redirect::Policy::none()`, pinned Sepolia HTTPS allowlist, `LocalOnly` / `Offline` fail-closed).
+   - **Result:** An **unmodified** upstream `Polylog-Labs/seal-mono-repo` `seal` binary runs 100% over Cloak's isolated Tor with zero DNS leaks and zero clearnet fallback.
+2. **Upstream `seal account export` calls `eth_chainId` (`cli.rs:513`):** Running `seal account export` with `deny network*` fails `o.chain.check_chain().await?`.
+   - **Phase 2 Fix:** For `AccountExport`, Cloak's loopback RPC bridge enters **`OfflineChainIdOnly` mode**: it answers ONLY `eth_chainId` with `"0xaa36a7"` (Sepolia `11155111`) locally in memory and rejects every other RPC method with HTTP `403`, achieving **100% zero-network offline backup exports** even when `LocalOnly` or `Strict Offline Session` is active!
+3. **TOCTOU binary swap & missing `testnet-config.json` / ephemeral keyfile lifecycle:**
+   - Phase 2 re-verifies the pinned `seal` binary's SHA-256 via `O_RDONLY | O_NOFOLLOW` + `fstat` (regular, executable, non-world-writable, `<= 256 MiB`) right before EVERY execution.
+   - Materializes the canonical pinned Sepolia `testnet-config.json` (21 pinned `codeHashes`, 9 positions, checkpoint `12315535`, `chainId 11155111`) atomically (`0600` + `O_NOFOLLOW`) inside `0700` `workDir`.
+   - Provisions a dedicated device-only macOS Keychain secp256k1 signer (`SealWalletKeychain`, `sh.regents.cloak.seal-sepolia-wallet`) and materializes its hex key into `<workDir>/.cloak-seal-ephem-<uuid>` (`0600` + `O_NOFOLLOW`) guarded by a Rust RAII `Drop` handle that overwrites the file with zeros (`sync_all`) and unlinks it on normal exit, error, or timeout.
+4. **Upstream two-step minimums & unique payment output paths (`ops.rs:44`, `ops.rs:552`):**
+   - `deposit`, `withdraw`, and `convert` require `--min-shares` / `--min-assets` when `--execute` is set (`seal_min_required` enforced fail-closed in `build_cli_invocation`).
+   - `payment send` refuses an existing `--output` path; Cloak generates unique per-send output filenames (`payment-<uuid>.json`) inside `workDir`.
+
+### Phase 2 FFI Ops (All `#[cfg(feature = "dev-private-funds")]`, Zero Prod Leaks)
+- Existing 6 ops preserved: `seal.registry`, `seal.validate_address`, `seal.validate_config`, `seal.plan_command`, `seal.parse_envelope`, `seal.write_backup`.
+- New 3 ops added under `dispatch_seal` (and audited in `seal_gate.rs` + `SealPrivateRailTests.swift`):
+  - `seal.verify_binary`: `O_NOFOLLOW` SHA-256 + mode/size verification returning `SealVerifiedBinary`.
+  - `seal.verify_backup`: `O_NOFOLLOW` read + 4-key `seal-account` AES-256-GCM validation returning `SealBackupReceipt`.
+  - `seal.execute`: full confined execution (binary re-verify, `0700` `workDir`, pinned `testnet-config.json`, RAII `0600` ephemeral keyfile, loopback Tor/offline JSON-RPC bridge, macOS `/usr/bin/sandbox-exec`, bounded 1 MiB stdout drain + SIGKILL timeout, envelope parse + secret redaction, atomic `0600` backup save for `AccountExport`, one-time `words_out` zeroize-and-read for `AccountNew`).
+
+### Phase 2 Net Production LOC Plan (`<= 0` Net Delta on `origin/main @ 54e698d4`)
+Consolidating `SealTorLoopbackBridge` (`-99` LOC), `SealSandboxedRunner` (`-272` LOC), and duplicated `SealSession` FFI wrappers (`~-150` LOC) out of Swift into the single deep Rust `seal_exec.rs` module keeps Phase 2 at **`<= 0` net prod LOC** (strictly within `<= 306,000` with `rustfmt --edition 2024` and idiomatic multi-line Swift).
