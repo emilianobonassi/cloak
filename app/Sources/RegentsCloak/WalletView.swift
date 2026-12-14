@@ -706,7 +706,7 @@ struct VeniceFundsSections: View {
                 HStack(spacing: 8) {
                     ExportPrivateKeyButton(title: "Venice Wallet", address: address, loadKey: { try VeniceWalletKeychain.key() })
                     Spacer(minLength: 0)
-                    if CardOnRamp.isConfigured {
+                    if CardOnRamp.canOffer(for: settings) {
                         Button { onRampTarget = .baseUSDC(address: address) } label: { Label("Add Funds", systemImage: "creditcard") }.buttonStyle(.cloakProminent)
                     }
                 }
@@ -1004,7 +1004,7 @@ private struct Account: View {
             HStack(spacing: 8) {
                 ExportPrivateKeyButton(title: "Boundless Wallet", address: address, loadKey: { try WalletKeychain.key() })
                 Spacer(minLength: 0)
-                if CardOnRamp.isConfigured { Button { onRampTarget = .tempoUSDCe(address: address) } label: { Label("Add Funds", systemImage: "creditcard") }.buttonStyle(.cloakProminent) }
+                if CardOnRamp.canOffer(for: wallet.settings) { Button { onRampTarget = .tempoUSDCe(address: address) } label: { Label("Add Funds", systemImage: "creditcard") }.buttonStyle(.cloakProminent) }
             }
         } header: { Text("Wallet") } footer: {
             Text("Beta: keep working balances small. Private-key backup recovers wallet USDC.e only — close or withdraw any active channel before wiping or switching Macs (keys never sync to iCloud). [Wallet security & recovery](https://regents.sh/docs/cloak/wallets).").foregroundStyle(.secondary)

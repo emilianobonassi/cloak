@@ -135,10 +135,12 @@ public final class CoverTraffic {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpCookieAcceptPolicy = .never; cfg.httpShouldSetCookies = false; cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 35
-        let proxy = ProxyConfiguration(socksv5Proxy: .unix(path: torSocket))
+        var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: torSocket))
+        proxy.allowFailover = false
         proxy.applyCredential(username: "cover-\(UUID().uuidString.prefix(12))", password: "x")
         cfg.proxyConfigurations = [proxy]
-        let session = URLSession(configuration: cfg); defer { session.finishTasksAndInvalidate() }
+        let session = URLSession(configuration: cfg, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: url); req.httpMethod = "GET"; req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         func elapsedMs() -> Int {
             let e = ContinuousClock.now - started

@@ -144,19 +144,21 @@ struct TorControlButton: View {
     var overrideRunning: Bool? = nil
     var overrideLocalOnly: Bool? = nil
     var body: some View {
-        let localOnly = overrideLocalOnly ?? (settings.securityProfile == .localOnly)
+        let offline = overrideLocalOnly == nil && settings.offlineSessionEnforced
+        let localOnly = overrideLocalOnly ?? (settings.effectiveSecurityProfile == .localOnly)
         let preparing = overrideRunning == nil && supervisor.phase.state == .preparing
         let running = overrideRunning ?? (supervisor.phase.state == .running || supervisor.torSocket != nil)
+        let disabledTip = offline ? "Strict Offline Session is active — Tor is paused." : "Tor is disabled in Local-only mode."
         if preparing {
             Button { _ = supervisor.send(.pause) } label: { HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Stop Tor") } }
-                .controlSize(.small).fixedSize().disabled(localOnly).tip("Tor is starting… Click to stop.")
+                .controlSize(.small).fixedSize().disabled(localOnly).tip(localOnly ? disabledTip : "Tor is starting… Click to stop.")
         } else if running {
             Button("Stop Tor") { _ = supervisor.send(.pause) }
-                .controlSize(.small).fixedSize().disabled(localOnly).tip("Stop Cloak's managed Tor proxy.")
+                .controlSize(.small).fixedSize().disabled(localOnly).tip(localOnly ? disabledTip : "Stop Cloak's managed Tor proxy.")
         } else {
             Button("Start Tor") { _ = supervisor.send(.start) }
                 .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(localOnly)
-                .tip(localOnly ? "Tor is disabled in Local-only mode." : "Start Cloak's managed Tor proxy.")
+                .tip(localOnly ? disabledTip : "Start Cloak's managed Tor proxy.")
         }
     }
 }
