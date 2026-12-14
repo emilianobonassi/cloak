@@ -295,7 +295,7 @@ public enum CloakCompanionRedactor {
         return forbiddenSubstrings.contains(where: lower.contains) || lower.contains("~/") || text.contains(/0x[0-9a-fA-F]{64}/)
     }
 
-    private static func validatedEncodedData<T: Encodable>(_ value: T, allowTxHash: Bool = false) throws(RedactionError) -> Data {
+    fileprivate static func validatedEncodedData<T: Encodable>(_ value: T, allowTxHash: Bool = false) throws(RedactionError) -> Data {
         let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? enc.encode(value), let text = String(data: data, encoding: .utf8),
               !(allowTxHash ? containsForbiddenLeakAllowingTxHash(text) : containsForbiddenLeak(text)) else { throw .forbiddenSecretOrPathDetected }
@@ -317,8 +317,7 @@ public enum CloakCompanionRedactor {
     }
 
     public static func containsForbiddenLeakAllowingTxHash(_ text: String) -> Bool {
-        let scrubbed = text.replacing(/"txHash"\s*:\s*"0x[0-9a-fA-F]{64}"/, with: "\"txHash\":\"<tx>\"")
-        return containsForbiddenLeak(scrubbed)
+        containsForbiddenLeak(text.replacing(/"txHash"\s*:\s*"0x[0-9a-fA-F]{64}"/, with: "\"txHash\":\"<tx>\""))
     }
 
     public static func validatedControlStatusData(_ status: CloakCompanionControlStatus) throws(RedactionError) -> Data {
@@ -362,6 +361,16 @@ public struct CloakRemoteApprovalCreateInput: Codable, Equatable, Sendable {
     public let id: UUID, kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64
     public let formattedAmount: String, sourceRail: String, destinationRail: String, destinationAddress: String?, reason: String, ttlSeconds: Int
     public let privacyMetadata: CloakApprovalPrivacyMetadata?
+    public let schemaVersion: UInt32?, stage: String?, artifactOrArgsSha256: String?, currency: String?, policyEpoch: UInt64?, postureHash: String?, approvingPrincipalId: String?
+    public init(id: UUID = UUID(), kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64, formattedAmount: String,
+                sourceRail: String, destinationRail: String, destinationAddress: String? = nil, reason: String, ttlSeconds: Int = 300,
+                privacyMetadata: CloakApprovalPrivacyMetadata? = nil, schemaVersion: UInt32? = nil, stage: String? = nil, artifactOrArgsSha256: String? = nil,
+                currency: String? = nil, policyEpoch: UInt64? = nil, postureHash: String? = nil, approvingPrincipalId: String? = nil) {
+        self.id = id; self.kind = kind; self.title = title; self.summary = summary; self.amountMicroUSD = amountMicroUSD; self.formattedAmount = formattedAmount
+        self.sourceRail = sourceRail; self.destinationRail = destinationRail; self.destinationAddress = destinationAddress; self.reason = reason; self.ttlSeconds = ttlSeconds
+        self.privacyMetadata = privacyMetadata; self.schemaVersion = schemaVersion; self.stage = stage; self.artifactOrArgsSha256 = artifactOrArgsSha256
+        self.currency = currency; self.policyEpoch = policyEpoch; self.postureHash = postureHash; self.approvingPrincipalId = approvingPrincipalId
+    }
 }
 
 public struct CloakRemoteApprovalRequest: Codable, Identifiable, Equatable, Sendable {
@@ -369,7 +378,70 @@ public struct CloakRemoteApprovalRequest: Codable, Identifiable, Equatable, Send
     public let formattedAmount: String, sourceRail: String, destinationRail: String, destinationAddress: String?
     public let reason: String, deviceName: String, status: CloakRemoteApprovalStatus, createdAt: String, expiresAt: String, challengeNonce: String
     public let privacyMetadata: CloakApprovalPrivacyMetadata?
+    public let schemaVersion: UInt32?, stage: String?, artifactOrArgsSha256: String?, currency: String?, policyEpoch: UInt64?, postureHash: String?, approvingPrincipalId: String?
     public let decidedAt: String?, decidedByDevice: String?, biometricVerified: Bool?, signature: String?, note: String?
+
+    public enum UXResolution: Equatable, Sendable {
+        case pending(remainingSeconds: Int)
+        case stalePolicyDrift
+        case expired
+        case approved
+        case rejected(reason: String?)
+        case cancelled
+    }
+
+    public func uxResolution(now: Date = .now, livePolicyEpoch: UInt64? = nil) -> UXResolution {
+        if note?.localizedCaseInsensitiveContains("policy_epoch_drift") == true {
+            return .stalePolicyDrift
+        }
+        switch status {
+        case .approved:
+            return .approved
+        case .expired:
+            return .expired
+        case .cancelled:
+            return .cancelled
+        case .rejected:
+            let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .rejected(reason: trimmed.isEmpty ? nil : trimmed)
+        case .pending:
+            if let live = livePolicyEpoch, let bound = policyEpoch, live > 0, bound > 0, live != bound {
+                return .stalePolicyDrift
+            }
+            guard let exp = CloakCompanionUX.parseRFC3339(expiresAt), exp > now else {
+                return .expired
+            }
+            return .pending(remainingSeconds: max(1, Int(ceil(exp.timeIntervalSince(now)))))
+        }
+    }
+}
+
+public enum CloakCompanionUX {
+    public static func parseRFC3339(_ raw: String) -> Date? {
+        (try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(raw, strategy: .iso8601))
+    }
+
+    public static func deviceLabel(_ raw: String?, maxLength: Int = 64) -> String {
+        let limit = max(1, maxLength)
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            return "Mobile device"
+        }
+        if trimmed.count > limit {
+            return String(trimmed.prefix(limit - 1)) + "…"
+        }
+        return trimmed
+    }
+
+    public static func remainingText(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        return clamped >= 60 ? "\(clamped / 60)m \(clamped % 60)s left" : "\(clamped)s left"
+    }
+
+    public static func stalePolicyExplanation(title: String) -> String {
+        "Blocked “\(deviceLabel(title, maxLength: 48))” because security settings on this Mac tightened. Start the action again if you still want to approve it."
+    }
 }
 
 public struct CloakRemoteApprovalPolicy: Equatable, Sendable {
@@ -449,8 +521,7 @@ public enum CloakGuardianBuilder {
         guard bundle.envelopeSHA256 == envelopeSHA256(for: env) else { throw .checksumMismatch }
         guard !bundle.walletKinds.isEmpty, bundle.walletAddresses.count == bundle.walletKinds.count,
               bundle.walletKinds.allSatisfy({ bundle.walletAddresses[$0.rawValue].map(CloakCompanionRedactor.isValidEVMAddress) ?? false }) else { throw .invalidWalletMetadata }
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let encoded = try? enc.encode(bundle), let text = String(data: encoded, encoding: .utf8), !CloakCompanionRedactor.containsForbiddenLeak(text) else { throw .forbiddenPlaintextDetected }
+        guard (try? CloakCompanionRedactor.validatedEncodedData(bundle)) != nil else { throw .forbiddenPlaintextDetected }
     }
 }
 

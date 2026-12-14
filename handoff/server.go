@@ -32,6 +32,7 @@ type server struct {
 	tlsSPKIPin                string
 	doorURL                   string
 	meshLocked                bool
+	livePolicyEpoch           uint64
 	activeStreams             map[uint64]activeStream
 	nextStreamID              uint64
 	ChatStreamCallback        ChatStreamCallback
@@ -302,6 +303,7 @@ type command struct {
 	WalletSummary     *walletSummary       `json:"walletSummary,omitempty"`
 	Approval          *approvalCreateInput `json:"approval,omitempty"`
 	GuardianBundle    *guardianBundle      `json:"guardianBundle,omitempty"`
+	PolicyEpoch       uint64               `json:"policyEpoch,omitempty"`
 }
 
 type pairedDeviceSummary struct {
@@ -421,6 +423,9 @@ func (s *server) control(c command) (any, error) {
 		}
 		return res, nil
 	case "status":
+		if c.PolicyEpoch > 0 {
+			s.livePolicyEpoch = c.PolicyEpoch
+		}
 		_ = s.sweepAndSaveApprovalsLocked(now)
 		db = s.store.data
 		st := status{
@@ -457,6 +462,10 @@ func (s *server) control(c command) (any, error) {
 		s.pending = nil
 		return struct{}{}, nil
 	case "revoke":
+		if c.ID == "pending" {
+			s.pending, s.inviteHash = nil, ""
+			return struct{}{}, nil
+		}
 		if c.ID != "" {
 			if !db.removeDevice(c.ID) {
 				return nil, errors.New("paired device not found")
@@ -477,11 +486,14 @@ func (s *server) control(c command) (any, error) {
 		}
 		db.TailscaleOrigin = trimSlash(c.Server)
 	case "mesh-lock":
-		s.meshLocked = true
+		s.meshLocked, s.inviteHash, s.pending = true, "", nil
 		s.cancelActiveStreamsLocked()
 		return struct{}{}, nil
 	case "mesh-unlock":
 		s.meshLocked = false
+		return struct{}{}, nil
+	case "policy-epoch-set":
+		s.livePolicyEpoch = c.PolicyEpoch
 		return struct{}{}, nil
 	case "share-folder":
 		return s.shareFolder(c)
