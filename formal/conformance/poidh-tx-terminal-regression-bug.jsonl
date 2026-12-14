@@ -1,0 +1,6 @@
+{"state":{"opStatus":"none","humanApproved":false,"intentTampered":false,"quoteExpired":false,"selectorAllowed":true,"broadcastCount":0,"laggingReplyPending":false,"mcpCalled":false,"unboundSignViol":false,"doubleDispatchViol":false,"terminalRegressViol":false,"mcpAutoSignViol":false}}
+{"action":"PrepareValidTx","state":{"opStatus":"prepared"}}
+{"action":"HumanBiometricApprove","state":{"humanApproved":true}}
+{"action":"ExecuteTx","state":{"opStatus":"dispatching","broadcastCount":1,"laggingReplyPending":true}}
+{"action":"ReconcileConfirmed","state":{"opStatus":"confirmed"}}
+{"action":"LaggingRpcWriteAfterTerminal","state":{"opStatus":"submitted","laggingReplyPending":false,"terminalRegressViol":true}}

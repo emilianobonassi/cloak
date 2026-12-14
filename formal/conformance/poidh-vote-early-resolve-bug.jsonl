@@ -1,0 +1,6 @@
+{"state":{"bountyState":"none","isOpenPool":false,"externalPresent":false,"everExternalContrib":false,"votingActive":false,"clockPhase":"idle","hasVoted":false,"voteYes":false,"pendingWithdrawal":false,"ethPaidOut":false,"directAcceptViol":false,"earlyResolveViol":false,"doubleVoteViol":false,"pushPayoutViol":false}}
+{"action":"CreateOpenBounty","state":{"bountyState":"open","isOpenPool":true}}
+{"action":"ExternalContributorJoins","state":{"externalPresent":true,"everExternalContrib":true}}
+{"action":"StartVoteRound","state":{"votingActive":true,"clockPhase":"beforeDeadline"}}
+{"action":"CastVoteYes","state":{"hasVoted":true,"voteYes":true}}
+{"action":"ResolveVotePass","state":{"bountyState":"accepted","votingActive":false,"clockPhase":"idle","hasVoted":false,"voteYes":false,"pendingWithdrawal":true,"earlyResolveViol":true}}
