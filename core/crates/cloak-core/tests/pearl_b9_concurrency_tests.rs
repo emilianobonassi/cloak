@@ -1,0 +1,361 @@
+//! Deterministic regression tests for Pearl B9 durable daily spend accounting,
+//! B11 field-specific catalog commit & stale-generation rejection, and §3 concurrency,
+//! missing-usage conservative reconciliation, and exactly-once receipt settlement.
+
+use chrono::{Duration, TimeZone, Utc};
+use cloak_core::{
+    PEARL_MAX_RECEIPTS, PearlCatalogSnapshot, PearlConnectionProfile, PearlError,
+    PearlMcpDispatchContext, PearlModelRecord, PearlPersistedState, PearlReceiptInput,
+    PearlReservationGuard, PearlResidency, PearlUsageReceipt, SecurityProfile,
+    clear_pearl_receipts_preserving_spend, commit_pearl_catalog_if_matching,
+    dispatch_pearl_mcp_tool, load_pearl_state, mutate_pearl_state, pearl_active_spend_summary,
+    pearl_reserve_turn, pearl_settle_turn, pearl_utc_day, record_pearl_receipt_durable,
+    save_pearl_state,
+};
+use serde_json::json;
+
+fn sample_receipt(
+    profile: &PearlConnectionProfile,
+    cost: Option<u64>,
+    status: &str,
+) -> PearlUsageReceipt {
+    PearlUsageReceipt::new_redacted(
+        profile,
+        PearlReceiptInput {
+            endpoint_host: "inference.pearlresearch.ai",
+            model_id: "pearl/test-model",
+            upstream_request_id: Some("req_001"),
+            usage: None,
+            estimated_micro_usd: cost,
+            status,
+            partial_stream: status == "partial_stream",
+            client_stopped: status == "client_stopped",
+            raw_summary: "Completed turn",
+        },
+    )
+}
+
+fn sample_catalog(
+    residency: PearlResidency,
+    origin: &str,
+    key_fp: &str,
+    model_id: &str,
+) -> PearlCatalogSnapshot {
+    PearlCatalogSnapshot {
+        residency,
+        endpoint_origin: origin.into(),
+        key_fingerprint_prefix: key_fp.into(),
+        fetched_at: Utc::now(),
+        models: vec![PearlModelRecord {
+            id: model_id.into(),
+            owned_by: Some("pearl".into()),
+            context_window: Some(128_000),
+            max_output_tokens: Some(8_192),
+            quantization: None,
+            input_usd_per_mtok: Some(1.0),
+            output_usd_per_mtok: Some(2.0),
+            capabilities: vec![],
+            supported_parameters: vec![],
+        }],
+    }
+}
+
+#[test]
+fn b9_clearing_and_truncating_receipts_never_resets_daily_spend_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut initial = PearlPersistedState::default();
+    initial.profile.daily_spend_cap_micro_usd = 1_000_000;
+    initial.profile.per_request_cap_micro_usd = 600_000;
+    save_pearl_state(dir.path(), &initial).unwrap();
+
+    // Record 2 billable turns totalling 800_000 micro-USD.
+    let r1 = sample_receipt(&initial.profile, Some(500_000), "completed");
+    let r2 = sample_receipt(&initial.profile, Some(300_000), "completed");
+    record_pearl_receipt_durable(dir.path(), r1, 0, now).unwrap();
+    record_pearl_receipt_durable(dir.path(), r2, 0, now).unwrap();
+
+    // Clear all presentation receipts; durable daily spend MUST remain 800_000 across reload!
+    let (removed, after_clear) = clear_pearl_receipts_preserving_spend(dir.path(), now).unwrap();
+    assert_eq!(removed, 2);
+    assert!(after_clear.recent_receipts.is_empty());
+    assert_eq!(after_clear.settled_today_micro_usd(now), 800_000);
+
+    // Reloading fresh from disk (simulated restart) preserves durable spend and enforces cap!
+    let reloaded = load_pearl_state(dir.path());
+    assert!(reloaded.recent_receipts.is_empty());
+    assert_eq!(reloaded.settled_today_micro_usd(now), 800_000);
+
+    let cap_err = pearl_reserve_turn(dir.path(), 300_000, now).unwrap_err();
+    assert!(matches!(cap_err, PearlError::SpendCapExceeded(_)));
+
+    // MCP audit_receipts and propose_run also honor durable spend after clear!
+    let mcp_ctx = PearlMcpDispatchContext {
+        data_dir: dir.path(),
+        security_profile: SecurityProfile::PrivateCloud,
+        has_api_key: true,
+        is_remote_lease: false,
+        offline_session_enforced: false,
+    };
+    let audit =
+        dispatch_pearl_mcp_tool(&mcp_ctx, "cloak_pearl_audit_receipts", &json!({})).unwrap();
+    assert_eq!(audit["spentTodayMicroUsd"], 800_000);
+    assert_eq!(audit["count"], 0);
+
+    // Truncating past PEARL_MAX_RECEIPTS also preserves cumulative daily spend.
+    let mut bulk_state = load_pearl_state(dir.path());
+    bulk_state.profile.daily_spend_cap_micro_usd = 0;
+    save_pearl_state(dir.path(), &bulk_state).unwrap();
+    for _ in 0..(PEARL_MAX_RECEIPTS + 5) {
+        let mut st = load_pearl_state(dir.path());
+        st.recent_receipts
+            .insert(0, sample_receipt(&st.profile, Some(1_000), "completed"));
+        st.daily_spend.settled_micro_usd += 1_000;
+        save_pearl_state(dir.path(), &st).unwrap();
+    }
+    let truncated = load_pearl_state(dir.path());
+    assert_eq!(truncated.recent_receipts.len(), PEARL_MAX_RECEIPTS);
+    assert_eq!(
+        truncated.settled_today_micro_usd(now),
+        800_000 + ((PEARL_MAX_RECEIPTS as u64 + 5) * 1_000)
+    );
+}
+
+#[test]
+fn b9_utc_day_boundary_rolls_over_and_legacy_state_migrates_before_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let day1 = Utc.with_ymd_and_hms(2026, 12, 14, 23, 55, 0).unwrap();
+    let day2 = day1 + Duration::minutes(10); // 2026-12-15 00:05 UTC
+
+    // Legacy state file without `dailySpend` populated (`utc_day` empty).
+    let mut legacy = PearlPersistedState::default();
+    let mut r = sample_receipt(&legacy.profile, Some(450_000), "completed");
+    r.timestamp = day1;
+    legacy.recent_receipts.push(r);
+    save_pearl_state(dir.path(), &legacy).unwrap();
+
+    // Clearing receipts on day1 migrates legacy receipt spend into durable daily_spend first!
+    let (removed, cleared) = clear_pearl_receipts_preserving_spend(dir.path(), day1).unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(cleared.daily_spend.utc_day, pearl_utc_day(day1));
+    assert_eq!(cleared.settled_today_micro_usd(day1), 450_000);
+
+    // Crossing UTC midnight rolls over cleanly to 0 for day2.
+    assert_eq!(cleared.settled_today_micro_usd(day2), 0);
+    let summary_day2 = pearl_active_spend_summary(dir.path(), day2);
+    assert_eq!(summary_day2.utc_day, pearl_utc_day(day2));
+    assert_eq!(summary_day2.settled_today_micro_usd, 0);
+}
+
+#[test]
+fn concurrency_inflight_reservations_missing_usage_and_exactly_once_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut st = PearlPersistedState::default();
+    st.profile.daily_spend_cap_micro_usd = 500_000;
+    st.profile.per_request_cap_micro_usd = 300_000;
+    st.profile.max_concurrency = 2;
+    save_pearl_state(dir.path(), &st).unwrap();
+
+    // Two concurrent turns each reserve 250_000 -> total 500_000 hits exact daily cap.
+    let res1 = pearl_reserve_turn(dir.path(), 250_000, now).unwrap();
+    let res2 = pearl_reserve_turn(dir.path(), 250_000, now).unwrap();
+    let summary = pearl_active_spend_summary(dir.path(), now);
+    assert_eq!(summary.active_turns, 2);
+    assert_eq!(summary.in_flight_reserved_micro_usd, 500_000);
+    assert_eq!(summary.effective_today_micro_usd, 500_000);
+
+    // A 3rd concurrent turn is rejected by concurrency limit (2) before touching upstream.
+    let conc_err = pearl_reserve_turn(dir.path(), 10_000, now).unwrap_err();
+    assert!(matches!(conc_err, PearlError::ConcurrencyLimit { max: 2 }));
+
+    // Turn 1 fails pre-charge (401/402/404) -> releases reservation with $0 charged.
+    let settle1 = pearl_settle_turn(dir.path(), res1.reservation_id, None, false, now).unwrap();
+    assert!(!settle1.already_settled);
+    assert_eq!(settle1.charged_micro_usd, 0);
+    assert_eq!(settle1.settled_today_micro_usd, 0);
+    assert_eq!(settle1.in_flight_reserved_micro_usd, 250_000);
+
+    // Turn 3 reserves 200_000 (allowed: 250k in-flight + 200k = 450k <= 500k),
+    // then Turn 4 trying 100_000 fails daily spend cap while Turn 2 & Turn 3 are in-flight!
+    let res3 = pearl_reserve_turn(dir.path(), 200_000, now).unwrap();
+    let mut bump_conc = load_pearl_state(dir.path());
+    bump_conc.profile.max_concurrency = 4;
+    save_pearl_state(dir.path(), &bump_conc).unwrap();
+    let cap_err = pearl_reserve_turn(dir.path(), 100_000, now).unwrap_err();
+    assert!(matches!(cap_err, PearlError::SpendCapExceeded(_)));
+
+    // Turn 2 finishes as partial stream with MISSING usage (estimated_micro_usd = None):
+    // MUST conservatively settle full reserved 250_000 micro-USD!
+    let partial_no_usage = sample_receipt(&st.profile, None, "partial_stream");
+    let settle2 = pearl_settle_turn(
+        dir.path(),
+        res2.reservation_id,
+        Some(partial_no_usage),
+        true,
+        now,
+    )
+    .unwrap();
+    assert!(!settle2.already_settled);
+    assert!(settle2.used_conservative_fallback);
+    assert_eq!(settle2.charged_micro_usd, 250_000);
+    assert_eq!(settle2.settled_today_micro_usd, 250_000);
+    assert_eq!(settle2.daily_spend.conservative_fallback_turns, 1);
+
+    // Re-settling Turn 2 a second time is idempotent (exactly-once: zero duplicate charge/receipt!).
+    let dup = pearl_settle_turn(
+        dir.path(),
+        res2.reservation_id,
+        Some(sample_receipt(&st.profile, Some(250_000), "completed")),
+        true,
+        now,
+    )
+    .unwrap();
+    assert!(dup.already_settled);
+    assert_eq!(dup.charged_micro_usd, 0);
+    assert_eq!(dup.settled_today_micro_usd, 250_000);
+    assert_eq!(dup.receipt_count, 1);
+
+    // Turn 3 completes with actual usage 120_000 (< 200_000 reserved) -> settles actual 120_000!
+    let settle3 = pearl_settle_turn(
+        dir.path(),
+        res3.reservation_id,
+        Some(sample_receipt(&st.profile, Some(120_000), "completed")),
+        true,
+        now,
+    )
+    .unwrap();
+    assert!(!settle3.used_conservative_fallback);
+    assert_eq!(settle3.charged_micro_usd, 120_000);
+    assert_eq!(settle3.settled_today_micro_usd, 370_000);
+    assert_eq!(settle3.in_flight_reserved_micro_usd, 0);
+    assert_eq!(settle3.receipt_count, 2);
+
+    // RAII guard dropped after mark_sent() conservatively settles without leaking in-flight reservation!
+    {
+        let mut guard = PearlReservationGuard::reserve(dir.path(), 80_000).unwrap();
+        guard.mark_sent();
+    }
+    let after_drop = pearl_active_spend_summary(dir.path(), now);
+    assert_eq!(after_drop.active_turns, 0);
+    assert_eq!(after_drop.in_flight_reserved_micro_usd, 0);
+    assert_eq!(after_drop.settled_today_micro_usd, 450_000);
+}
+
+#[test]
+fn b11_delayed_catalog_commit_preserves_newer_mutations_and_rejects_obsolete_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut st = PearlPersistedState::default();
+    st.profile.residency = PearlResidency::Global;
+    st.profile.daily_spend_cap_micro_usd = 25_000_000;
+    save_pearl_state(dir.path(), &st).unwrap();
+
+    // Simulate refresh_models starting on Global + key "aaaa1111bbbb".
+    // While network is in flight, another task updates spend caps and records a receipt.
+    mutate_pearl_state(dir.path(), |cur| {
+        cur.profile.daily_spend_cap_micro_usd = 7_500_000;
+        Ok(())
+    })
+    .unwrap();
+    record_pearl_receipt_durable(
+        dir.path(),
+        sample_receipt(&st.profile, Some(90_000), "completed"),
+        0,
+        now,
+    )
+    .unwrap();
+
+    // Delayed catalog finishes for the SAME (Global, key) generation -> commits ONLY cached_catalog
+    // without overwriting the newer daily cap or receipt!
+    let snap = sample_catalog(
+        PearlResidency::Global,
+        "inference.pearlresearch.ai",
+        "aaaa1111bbbb",
+        "pearl/global-v1",
+    );
+    let res = commit_pearl_catalog_if_matching(
+        dir.path(),
+        PearlResidency::Global,
+        None,
+        "aaaa1111bbbb",
+        Some("aaaa1111bbbb"),
+        snap,
+    )
+    .unwrap();
+    assert!(res.committed && !res.stale);
+    let after = load_pearl_state(dir.path());
+    assert_eq!(after.profile.daily_spend_cap_micro_usd, 7_500_000);
+    assert_eq!(after.recent_receipts.len(), 1);
+    assert_eq!(after.settled_today_micro_usd(now), 90_000);
+    assert_eq!(
+        after.cached_catalog.as_ref().unwrap().models[0].id,
+        "pearl/global-v1"
+    );
+
+    // Stale refresh after key rotation MUST be rejected!
+    let stale_key = commit_pearl_catalog_if_matching(
+        dir.path(),
+        PearlResidency::Global,
+        None,
+        "aaaa1111bbbb",
+        Some("cccc2222dddd"),
+        sample_catalog(
+            PearlResidency::Global,
+            "inference.pearlresearch.ai",
+            "aaaa1111bbbb",
+            "pearl/stale-key-model",
+        ),
+    )
+    .unwrap();
+    assert!(!stale_key.committed && stale_key.stale);
+
+    // Switch residency to EnterpriseEu; late Global refresh MUST be rejected and cached_catalog cleared!
+    mutate_pearl_state(dir.path(), |cur| {
+        cur.profile.residency = PearlResidency::EnterpriseEu;
+        cur.cached_catalog = None;
+        Ok(())
+    })
+    .unwrap();
+    let stale_res = commit_pearl_catalog_if_matching(
+        dir.path(),
+        PearlResidency::Global,
+        None,
+        "cccc2222dddd",
+        Some("cccc2222dddd"),
+        sample_catalog(
+            PearlResidency::Global,
+            "inference.pearlresearch.ai",
+            "cccc2222dddd",
+            "pearl/wrong-residency",
+        ),
+    )
+    .unwrap();
+    assert!(!stale_res.committed && stale_res.stale);
+    assert!(load_pearl_state(dir.path()).cached_catalog.is_none());
+
+    // EnterpriseCustom URL change also rejects stale endpoint response.
+    mutate_pearl_state(dir.path(), |cur| {
+        cur.profile.residency = PearlResidency::EnterpriseCustom;
+        cur.profile.custom_base_url = Some("https://eu-new.example.com/v1".into());
+        cur.cached_catalog = None;
+        Ok(())
+    })
+    .unwrap();
+    let stale_url = commit_pearl_catalog_if_matching(
+        dir.path(),
+        PearlResidency::EnterpriseCustom,
+        Some("https://eu-old.example.com/v1"),
+        "cccc2222dddd",
+        Some("cccc2222dddd"),
+        sample_catalog(
+            PearlResidency::EnterpriseCustom,
+            "eu-old.example.com",
+            "cccc2222dddd",
+            "pearl/old-custom",
+        ),
+    )
+    .unwrap();
+    assert!(!stale_url.committed && stale_url.stale);
+    assert!(load_pearl_state(dir.path()).cached_catalog.is_none());
+}

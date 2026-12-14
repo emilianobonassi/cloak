@@ -2273,15 +2273,22 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 None => ctx.not_sent(&if route == DoorRoute::OrbioGateway { "Connect your Orbio account in Private Cloud → Orbio.".into() } else { format!("Add your {} API key in Private Cloud.", route.display_name()) }, g, &format!("No {} key", route.display_name())),
                 Some(_) if via_tor && rt.vm_sender().is_none() => ctx.not_sent(START_CLOAK_WORDS, g, "Cloak isn't running"),
                 Some(key) => {
-                    if route == DoorRoute::Pearl
-                        && let Err(reason) = crate::pearl::precheck_pearl_chat_turn(&rt.data_dir, model, ctx.body.len())
-                    {
-                        return Ok(ctx.not_sent(&reason, g, "Pearl spend cap reached"));
-                    }
+                    let mut pearl_guard = if route == DoorRoute::Pearl {
+                        match crate::pearl::reserve_pearl_chat_turn(&rt.data_dir, model, ctx.body.len()) {
+                            Ok(guard) => Some(guard),
+                            Err(reason) => return Ok(ctx.not_sent(&reason, g, "Pearl spend cap reached")),
+                        }
+                    } else {
+                        None
+                    };
                     match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
-                        Err(_) => ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name())),
+                        Err(_) => {
+                            crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
+                            ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name()))
+                        }
                         Ok(tr) => {
                             let settings = CloudRouteSettings::from_config(cfg);
+                            if let Some(ref mut guard) = pearl_guard { guard.mark_sent(); }
                             match unless_stopped(ctx.stopped, async {
                                 ctx.announce();
                                 let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
@@ -2305,7 +2312,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                                         }
                                         cloak_door::StreamEvent::Failed { code, message } => {
                                             if route == DoorRoute::Pearl && !text.is_empty() {
-                                                crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "partial_stream", true, false, &format!("Partial stream via Pearl: {message}"));
+                                                crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "partial_stream", true, false, &format!("Partial stream via Pearl: {message}"));
                                             }
                                             return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "provider_stream_failed", format!("{code}: {message}")));
                                         }
@@ -2316,13 +2323,13 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                             }).await {
                                 None => {
                                     if route == DoorRoute::Pearl {
-                                        crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, None, None, None, "client_stopped", false, true, "Client stream stopped via Pearl");
+                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, None, None, None, "client_stopped", false, true, "Client stream stopped via Pearl");
                                     }
                                     ctx.stopped(route.display_name(), g)
                                 }
                                 Some(Ok((ans, tokens, served_host, request_id, norm_usage))) => {
                                     if route == DoorRoute::Pearl {
-                                        crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "completed", false, false, &format!("Completed via Pearl {}", cfg.pearl_residency.label()));
+                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "completed", false, false, &format!("Completed via Pearl {}", cfg.pearl_residency.label()));
                                     }
                                     CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) }
                                 }
@@ -2330,6 +2337,13 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                                     note_failure(pid, &err);
                                     let pre_charge = matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
                                         || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code));
+                                    if route == DoorRoute::Pearl {
+                                        if pre_charge {
+                                            crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
+                                        } else {
+                                            crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, None, None, None, "failed", false, false, &format!("Ambiguous Pearl failure: {}", err.message));
+                                        }
+                                    }
                                     let f = if pre_charge { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
                                     CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
                                 }

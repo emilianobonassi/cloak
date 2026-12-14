@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use chrono::Utc;
 use cloak_core::{
-    AgentAutoWirer, DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PEARL_MAX_RECEIPTS,
-    PearlConnectionProfile, PearlPersistedState, PearlReceiptInput, PearlResidency,
-    PearlSpendCapDecision, PearlUsageReceipt, canonicalize_and_gate_tool_call,
-    check_pearl_spend_cap, enforce_pearl_profile, key_fingerprint_prefix, load_pearl_state,
-    parse_models_response, save_pearl_state, validate_custom_base_url,
-    validate_json_against_schema,
+    AgentAutoWirer, DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PearlConnectionProfile,
+    PearlPersistedState, PearlReceiptInput, PearlReservationGuard, PearlResidency,
+    PearlUsageReceipt, canonicalize_and_gate_tool_call, clear_pearl_receipts_preserving_spend,
+    commit_pearl_catalog_if_matching, enforce_pearl_profile, key_fingerprint_prefix,
+    load_pearl_state, mutate_pearl_state, parse_models_response, pearl_active_spend_summary,
+    validate_custom_base_url, validate_json_against_schema,
 };
 use cloak_door::CloudRouteSettings;
 use serde_json::{Value, json};
@@ -51,15 +51,6 @@ fn https_host_of(raw: &str) -> String {
         .to_string()
 }
 
-fn spent_today_micro_usd(receipts: &[PearlUsageReceipt]) -> u64 {
-    let today = Utc::now().date_naive();
-    receipts
-        .iter()
-        .filter(|r| r.timestamp.date_naive() == today)
-        .filter_map(|r| r.estimated_micro_usd)
-        .fold(0u64, u64::saturating_add)
-}
-
 fn is_tor_running(rt: &CloakRuntime) -> bool {
     rt.tor_manager.socks_addr().is_some() || rt.tor_manager.status().unix_socks_path.is_some()
 }
@@ -75,6 +66,7 @@ pub(crate) fn is_pearl_pre_charge_code(code: &str) -> bool {
             | "pearl_model_not_found"
             | "pearl_bad_request"
             | "pearl_spend_cap_exceeded"
+            | "pearl_concurrency_limit"
             | "pearl_tor_required"
             | "pearl_redirect_refused"
             | "pearl_schema_invalid"
@@ -113,23 +105,20 @@ fn estimate_turn_micro_usd(
     }
 }
 
-pub(crate) fn precheck_pearl_chat_turn(
+pub(crate) fn reserve_pearl_chat_turn(
     data_dir: &std::path::Path,
     model_id: &str,
     body_bytes: usize,
-) -> Result<(), String> {
+) -> Result<PearlReservationGuard, String> {
     let state = load_pearl_state(data_dir);
     let est_prompt = ((body_bytes / 4).max(1)) as u64;
     let estimated = estimate_turn_micro_usd(&state, model_id, est_prompt, 1_024).unwrap_or(50_000);
-    let spent_today = spent_today_micro_usd(&state.recent_receipts);
-    match check_pearl_spend_cap(&state.profile, spent_today, estimated) {
-        PearlSpendCapDecision::Blocked { reason } => Err(reason),
-        PearlSpendCapDecision::Allowed { .. } | PearlSpendCapDecision::NearCap { .. } => Ok(()),
-    }
+    PearlReservationGuard::reserve(data_dir, estimated).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_pearl_chat_receipt(
+pub(crate) fn settle_pearl_chat_turn(
+    guard: &mut Option<PearlReservationGuard>,
     data_dir: &std::path::Path,
     model_id: &str,
     served_host: Option<&str>,
@@ -140,7 +129,10 @@ pub(crate) fn record_pearl_chat_receipt(
     client_stopped: bool,
     raw_summary: &str,
 ) {
-    let mut state = load_pearl_state(data_dir);
+    let Some(mut active) = guard.take() else {
+        return;
+    };
+    let state = load_pearl_state(data_dir);
     let fallback_host = state
         .profile
         .resolved_base_url()
@@ -172,21 +164,24 @@ pub(crate) fn record_pearl_chat_receipt(
             raw_summary,
         },
     );
-    state.recent_receipts.insert(0, receipt);
-    state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
-    let _ = save_pearl_state(data_dir, &state);
+    let _ = active.settle_with_receipt(receipt);
+}
+
+pub(crate) fn release_pearl_chat_turn_pre_charge(guard: &mut Option<PearlReservationGuard>) {
+    if let Some(mut active) = guard.take() {
+        let _ = active.release_pre_charge();
+    }
 }
 
 pub(crate) fn sync_pearl_tor_setting(
     data_dir: &std::path::Path,
     via_tor: bool,
 ) -> Result<(), AppError> {
-    let mut state = load_pearl_state(data_dir);
-    if state.profile.via_tor != via_tor {
+    mutate_pearl_state(data_dir, |state| {
         state.profile.via_tor = via_tor;
-        save_pearl_state(data_dir, &state).map_err(|e| AppError::Storage(e.to_string()))?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|e| AppError::Storage(e.to_string()))
 }
 
 fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
@@ -199,7 +194,7 @@ fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
     let allowed =
         !cfg.offline_session_enforced && enforce_pearl_profile(cfg.security_profile()).is_ok();
     let tor_running = is_tor_running(rt);
-    let spent_today = spent_today_micro_usd(&state.recent_receipts);
+    let spend = pearl_active_spend_summary(&rt.data_dir, Utc::now());
     Ok(json!({
         "state": state,
         "hasApiKey": has_api_key,
@@ -209,7 +204,9 @@ fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
         "torRunning": tor_running,
         "doorAddress": format!("http://127.0.0.1:{}/v1", rt.door_port()),
         "dashboardUrl": PEARL_DASHBOARD_URL,
-        "spentTodayMicroUsd": spent_today,
+        "spentTodayMicroUsd": spend.effective_today_micro_usd,
+        "settledTodayMicroUsd": spend.settled_today_micro_usd,
+        "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
         "wiredAgents": wired_pearl_agents(rt),
     }))
 }
@@ -242,14 +239,17 @@ pub async fn pearl_action(
                 profile.custom_base_url = Some(normalized);
             }
             profile.max_concurrency = profile.effective_concurrency();
-            let mut state = load_pearl_state(&rt.data_dir);
-            if state.profile.residency != profile.residency
-                || state.profile.custom_base_url != profile.custom_base_url
-            {
-                state.cached_catalog = None;
-            }
-            state.profile = profile.clone();
-            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
+            let saved_profile = profile.clone();
+            mutate_pearl_state(&rt.data_dir, |state| {
+                if state.profile.residency != saved_profile.residency
+                    || state.profile.custom_base_url != saved_profile.custom_base_url
+                {
+                    state.cached_catalog = None;
+                }
+                state.profile = saved_profile;
+                Ok(())
+            })
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
 
             let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
                 cfg.pearl_residency = profile.residency;
@@ -276,8 +276,10 @@ pub async fn pearl_action(
             }
             enforce_pearl_profile(cfg.security_profile())
                 .map_err(|e| AppError::SecurityProfileBlocked(e.to_string()))?;
-            let mut state = load_pearl_state(&rt.data_dir);
-            let resolved_url = state
+            let state_snapshot = load_pearl_state(&rt.data_dir);
+            let req_residency = state_snapshot.profile.residency;
+            let req_custom_url = state_snapshot.profile.custom_base_url.clone();
+            let resolved_url = state_snapshot
                 .profile
                 .resolved_base_url()
                 .map_err(|e| AppError::InvalidInput(e.to_string()))?;
@@ -287,8 +289,9 @@ pub async fn pearl_action(
                 .ok_or_else(|| {
                     AppError::InvalidInput("Save a Pearl API key before refreshing models.".into())
                 })?;
+            let req_key_fp = key_fingerprint_prefix(&api_key);
             let via_tor = crate::platform_io::resolve_via_tor(
-                state.profile.via_tor || cfg.pearl_tor,
+                state_snapshot.profile.via_tor || cfg.pearl_tor,
                 &p,
                 "Pearl Tor routing is enabled; refusing to downgrade to Direct HTTPS.",
             )?;
@@ -301,8 +304,8 @@ pub async fn pearl_action(
             let tr =
                 crate::compat_transport(&rt, via_tor, cloak_door::fresh_64_hex_identity()).await?;
             let mut route_settings = CloudRouteSettings::from_config(&cfg);
-            route_settings.pearl_residency = state.profile.residency;
-            route_settings.pearl_custom_base_url = state.profile.custom_base_url.clone();
+            route_settings.pearl_residency = req_residency;
+            route_settings.pearl_custom_base_url = req_custom_url.clone();
             route_settings.pearl_tor = via_tor;
             let raw = cloak_door::compat_list_models(
                 DoorRoute::Pearl,
@@ -313,20 +316,29 @@ pub async fn pearl_action(
             .await
             .map_err(|e| AppError::Runtime(e.message))?;
             let origin = https_host_of(&resolved_url);
-            let snap = parse_models_response(
-                &raw,
-                state.profile.residency,
-                origin,
-                key_fingerprint_prefix(&api_key),
-                Utc::now(),
+            let snap =
+                parse_models_response(&raw, req_residency, origin, req_key_fp.clone(), Utc::now())
+                    .map_err(|e| AppError::Runtime(e.to_string()))?;
+            let latency_ms = started.elapsed().as_millis().max(1) as u64;
+            let current_key_fp = lock_state(&rt.credentials)?
+                .provider_api_key("pearl")
+                .map(key_fingerprint_prefix);
+            let commit = commit_pearl_catalog_if_matching(
+                &rt.data_dir,
+                req_residency,
+                req_custom_url.as_deref(),
+                &req_key_fp,
+                current_key_fp.as_deref(),
+                snap,
             )
             .map_err(|e| AppError::Runtime(e.to_string()))?;
-            let latency_ms = started.elapsed().as_millis().max(1) as u64;
-            state.cached_catalog = Some(snap);
-            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
             let mut out = pearl_snapshot_json(&rt)?;
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("latencyMs".into(), json!(latency_ms));
+                obj.insert("stale".into(), json!(commit.stale));
+                if let Some(reason) = commit.reason {
+                    obj.insert("staleReason".into(), json!(reason));
+                }
             }
             Ok(out)
         }
@@ -371,10 +383,8 @@ pub async fn pearl_action(
             }
         }
         "clear_receipts" => {
-            let mut state = load_pearl_state(&rt.data_dir);
-            let removed = state.recent_receipts.len();
-            state.recent_receipts.clear();
-            save_pearl_state(&rt.data_dir, &state).map_err(|e| AppError::Runtime(e.to_string()))?;
+            let (removed, _) = clear_pearl_receipts_preserving_spend(&rt.data_dir, Utc::now())
+                .map_err(|e| AppError::Runtime(e.to_string()))?;
             let mut out = pearl_snapshot_json(&rt)?;
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("removedCount".into(), json!(removed));
@@ -441,7 +451,7 @@ pub async fn pearl_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloak_core::SecurityProfile;
+    use cloak_core::{SecurityProfile, save_pearl_state};
 
     #[test]
     fn pearl_snapshot_reports_honest_posture_and_validates_custom_urls() {
@@ -480,14 +490,28 @@ mod tests {
         let mut capped = load_pearl_state(&rt.data_dir);
         capped.profile.per_request_cap_micro_usd = 10_000;
         save_pearl_state(&rt.data_dir, &capped).unwrap();
-        assert!(precheck_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_err());
+        assert!(reserve_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_err());
 
         capped.profile.per_request_cap_micro_usd = 2_000_000;
-        capped.profile.daily_spend_cap_micro_usd = 25_000_000;
+        capped.profile.daily_spend_cap_micro_usd = 120_000;
+        capped.profile.max_concurrency = 2;
         save_pearl_state(&rt.data_dir, &capped).unwrap();
-        assert!(precheck_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_ok());
 
-        record_pearl_chat_receipt(
+        // B9 + §3: Concurrent in-flight reservations count against daily cap and reconcile exactly once.
+        let mut g1 = Some(reserve_pearl_chat_turn(&rt.data_dir, "demo-model", 256).unwrap());
+        let mut g2 = Some(reserve_pearl_chat_turn(&rt.data_dir, "demo-model", 256).unwrap());
+        assert!(reserve_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_err());
+
+        // Turn 2 fails pre-charge -> releases reservation with $0 charged.
+        release_pearl_chat_turn_pre_charge(&mut g2);
+        assert_eq!(
+            pearl_active_spend_summary(&rt.data_dir, Utc::now()).in_flight_reserved_micro_usd,
+            50_000
+        );
+
+        // Turn 1 settles without pricing/usage -> conservative fallback bills 50_000 once and redacts key.
+        settle_pearl_chat_turn(
+            &mut g1,
             &rt.data_dir,
             "demo-model",
             Some("inference-eu.pearlresearch.ai"),
@@ -502,12 +526,67 @@ mod tests {
             false,
             "Completed with leaked sk-prl-infapi-secret1234567890",
         );
+        // Duplicate call is a no-op (exactly once).
+        settle_pearl_chat_turn(
+            &mut g1,
+            &rt.data_dir,
+            "demo-model",
+            Some("inference-eu.pearlresearch.ai"),
+            Some("req_123"),
+            None,
+            "completed",
+            false,
+            false,
+            "Duplicate",
+        );
         let after = load_pearl_state(&rt.data_dir);
         assert_eq!(after.recent_receipts.len(), 1);
+        assert_eq!(after.settled_today_micro_usd(Utc::now()), 50_000);
         assert!(
             !after.recent_receipts[0]
                 .redacted_summary
                 .contains("sk-prl-infapi-")
         );
+
+        // B9: Clearing receipts preserves durable daily spend!
+        let (removed, cleared) =
+            clear_pearl_receipts_preserving_spend(&rt.data_dir, Utc::now()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(cleared.recent_receipts.is_empty());
+        assert_eq!(cleared.settled_today_micro_usd(Utc::now()), 50_000);
+
+        // B11: Delayed catalog commit preserves newer profile/spend and rejects obsolete residency/key.
+        let snap_ok = parse_models_response(
+            br#"{"data":[{"id":"pearl/eu-live"}]}"#,
+            PearlResidency::EnterpriseEu,
+            "inference-eu.pearlresearch.ai".into(),
+            "fp1111222233".into(),
+            Utc::now(),
+        )
+        .unwrap();
+        let committed = commit_pearl_catalog_if_matching(
+            &rt.data_dir,
+            PearlResidency::EnterpriseEu,
+            None,
+            "fp1111222233",
+            Some("fp1111222233"),
+            snap_ok.clone(),
+        )
+        .unwrap();
+        assert!(committed.committed && !committed.stale);
+        assert_eq!(
+            load_pearl_state(&rt.data_dir).settled_today_micro_usd(Utc::now()),
+            50_000
+        );
+        let stale = commit_pearl_catalog_if_matching(
+            &rt.data_dir,
+            PearlResidency::Global,
+            None,
+            "fp1111222233",
+            Some("fp1111222233"),
+            snap_ok,
+        )
+        .unwrap();
+        assert!(!stale.committed && stale.stale);
     }
 }

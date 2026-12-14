@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Download, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { cloakIpc } from "../lib/ipc";
 import { errText, formatDateTime } from "../lib/format";
@@ -64,8 +64,12 @@ interface PearlSnapshotDto {
   doorAddress: string;
   dashboardUrl: string;
   spentTodayMicroUsd: number;
+  settledTodayMicroUsd?: number;
+  inFlightReservedMicroUsd?: number;
   wiredAgents: string[];
   latencyMs?: number;
+  stale?: boolean;
+  staleReason?: string;
 }
 
 interface PearlValidationResult {
@@ -129,7 +133,10 @@ export function PearlView({
 }) {
   const [snap, setSnap] = useState<PearlSnapshotDto | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
+  const [residencyDraft, setResidencyDraft] = useState<PearlResidency>("global");
   const [customUrlDraft, setCustomUrlDraft] = useState("");
+  const refreshGenRef = useRef(0);
+  const editingCustomRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [capFilter, setCapFilter] = useState<PearlCapability | null>(null);
   const [modelLimit, setModelLimit] = useState(50);
@@ -149,9 +156,13 @@ export function PearlView({
   const [agentsOpen, setAgentsOpen] = useState(true);
   const [confirmClearReceipts, setConfirmClearReceipts] = useState(false);
 
-  const applySnapshot = useCallback((next: PearlSnapshotDto) => {
+  const applySnapshot = useCallback((next: PearlSnapshotDto, syncResidencyDraft = true) => {
     setSnap(next);
-    setCustomUrlDraft(next.state.profile.customBaseUrl ?? "");
+    if (syncResidencyDraft || !editingCustomRef.current) {
+      setResidencyDraft(next.state.profile.residency);
+      setCustomUrlDraft(next.state.profile.customBaseUrl ?? "");
+      editingCustomRef.current = false;
+    }
     setDailyCapDraft((next.state.profile.dailySpendCapMicroUsd / 1_000_000).toFixed(2));
     setPerReqCapDraft((next.state.profile.perRequestCapMicroUsd / 1_000_000).toFixed(2));
     setConcurrencyDraft(Math.max(1, Math.min(16, next.state.profile.maxConcurrency || 4)));
@@ -159,7 +170,7 @@ export function PearlView({
 
   const loadAct = useAsyncAction(async () => {
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("load_state");
-    applySnapshot(res);
+    applySnapshot(res, false);
   });
 
   useEffect(() => { void loadAct.run(); }, [state.securityProfile, state.offlineSessionEnforced, state.pearlTor, phase3Status?.torState]);
@@ -172,10 +183,11 @@ export function PearlView({
 
   const saveKeyAct = useAsyncAction(async (nextKey: string | null) => {
     setError(null); setNotice(null);
+    refreshGenRef.current += 1;
     await cloakIpc.setProviderApiKey("pearl", nextKey);
     setKeyDraft("");
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("load_state");
-    applySnapshot(res);
+    applySnapshot(res, false);
     const msg = nextKey ? "Saved Pearl API key in encrypted credential vault." : "Removed Pearl API key.";
     setNotice(msg); onAnnounce(msg);
   });
@@ -183,16 +195,50 @@ export function PearlView({
   const saveProfileAct = useAsyncAction(async (patch: Partial<PearlProfileDto>) => {
     if (!profile) return;
     setError(null); setNotice(null);
+    if (patch.residency !== undefined || patch.customBaseUrl !== undefined) {
+      refreshGenRef.current += 1;
+    }
     const merged: PearlProfileDto = { ...profile, ...patch };
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("save_profile", { profile: merged });
-    applySnapshot(res);
+    applySnapshot(res, true);
     setNotice(`Saved Pearl policy (${RESIDENCY_META[res.state.profile.residency].label}).`);
   });
 
+  const handleResidencyChange = (next: PearlResidency) => {
+    setError(null); setNotice(null);
+    setResidencyDraft(next);
+    if (next === "enterpriseCustom") {
+      editingCustomRef.current = true;
+      return;
+    }
+    editingCustomRef.current = false;
+    void saveProfileAct.run({ residency: next }).catch((e) => setError(errText(e)));
+  };
+
+  const applyCustomResidency = () => {
+    const trimmed = customUrlDraft.trim();
+    if (!trimmed) {
+      setError("Enter an explicit HTTPS base URL before saving Enterprise Custom residency.");
+      return;
+    }
+    void saveProfileAct.run({ residency: "enterpriseCustom", customBaseUrl: trimmed }).catch((e) => setError(errText(e)));
+  };
+
+  const cancelCustomResidencyDraft = () => {
+    editingCustomRef.current = false;
+    setResidencyDraft(profile?.residency ?? "global");
+    setCustomUrlDraft(profile?.customBaseUrl ?? "");
+    setError(null);
+  };
+
   const refreshModelsAct = useAsyncAction(async () => {
     setError(null); setNotice(null);
+    const myGen = ++refreshGenRef.current;
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("refresh_models");
-    applySnapshot(res);
+    if (myGen !== refreshGenRef.current || res.stale) {
+      return;
+    }
+    applySnapshot(res, false);
     const count = res.state.cachedCatalog?.models.length ?? 0;
     const ms = res.latencyMs ? ` in ${res.latencyMs} ms` : "";
     const msg = `Loaded ${count} live Pearl ${count === 1 ? "model" : "models"}${ms}.`;
@@ -238,7 +284,7 @@ export function PearlView({
   const wireAct = useAsyncAction(async (toolId: string, wired: boolean) => {
     setError(null); setNotice(null);
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>(wired ? "unwire_agent" : "wire_agent", { toolId });
-    applySnapshot(res);
+    applySnapshot(res, false);
     const name = CODING_AGENTS.find((a) => a.id === toolId)?.name ?? toolId;
     setNotice(wired ? `Disconnected ${name} from Cloak localhost gateway.` : `Wired ${name} to ${res.doorAddress} with an isolated cloak-… pass.`);
   });
@@ -247,8 +293,8 @@ export function PearlView({
     setError(null);
     const res = await cloakIpc.pearlAction<PearlSnapshotDto & { removedCount?: number }>("clear_receipts");
     setConfirmClearReceipts(false);
-    applySnapshot(res);
-    setNotice(`Cleared ${res.removedCount ?? 0} receipts.`);
+    applySnapshot(res, false);
+    setNotice(`Cleared ${res.removedCount ?? 0} receipts (today's spend total preserved).`);
   });
 
   const saveLimits = () => {
@@ -289,6 +335,7 @@ export function PearlView({
     : RESIDENCY_META[activeResidency].endpoint;
   const activePosture = profile?.storePrompts ?? "unknownUserDeclared";
   const spent = snap?.spentTodayMicroUsd ?? 0;
+  const inFlightReserved = snap?.inFlightReservedMicroUsd ?? 0;
   const cap = profile?.dailySpendCapMicroUsd ?? 25_000_000;
   const progressPct = cap > 0 ? Math.min(100, Math.round((spent / cap) * 100)) : 0;
   const activeErr = error || loadAct.error || saveKeyAct.error || saveProfileAct.error || refreshModelsAct.error || validateAct.error || gateAct.error || approveToolAct.error || wireAct.error || clearReceiptsAct.error;
@@ -373,8 +420,8 @@ export function PearlView({
                 <span className="block font-medium text-sec">Residency Endpoint</span>
                 <select
                   aria-label="Residency Endpoint"
-                  value={activeResidency}
-                  onChange={(e) => void saveProfileAct.run({ residency: e.target.value as PearlResidency })}
+                  value={residencyDraft}
+                  onChange={(e) => handleResidencyChange(e.target.value as PearlResidency)}
                   className="cloak-input w-full text-[12px]"
                 >
                   {(Object.keys(RESIDENCY_META) as PearlResidency[]).map((k) => (
@@ -396,17 +443,25 @@ export function PearlView({
                 </select>
               </label>
             </div>
-            {activeResidency === "enterpriseCustom" && (
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="url"
-                  aria-label="Enterprise Custom HTTPS Base URL"
-                  value={customUrlDraft}
-                  onChange={(e) => setCustomUrlDraft(e.target.value)}
-                  placeholder="https://inference.example.com/v1"
-                  className="cloak-input min-w-[200px] flex-1 font-mono-cloak text-[12px]"
-                />
-                <button type="button" disabled={saveProfileAct.busy} onClick={() => void saveProfileAct.run({ customBaseUrl: customUrlDraft.trim() })} className="cloak-btn-secondary">Apply URL</button>
+            {residencyDraft === "enterpriseCustom" && (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="url"
+                    aria-label="Enterprise Custom HTTPS Base URL"
+                    value={customUrlDraft}
+                    onChange={(e) => { editingCustomRef.current = true; setCustomUrlDraft(e.target.value); }}
+                    placeholder="https://inference.example.com/v1"
+                    className="cloak-input min-w-[200px] flex-1 font-mono-cloak text-[12px]"
+                  />
+                  <button type="button" disabled={saveProfileAct.busy} onClick={applyCustomResidency} className="cloak-btn-primary">Save Custom URL</button>
+                  {(activeResidency !== "enterpriseCustom" || customUrlDraft.trim() !== (profile?.customBaseUrl ?? "")) && (
+                    <button type="button" disabled={saveProfileAct.busy} onClick={cancelCustomResidencyDraft} className="cloak-btn-secondary">Cancel</button>
+                  )}
+                </div>
+                {activeResidency !== "enterpriseCustom" && (
+                  <p className="text-[11px] text-muted">Active endpoint remains {RESIDENCY_META[activeResidency].label} until a valid HTTPS URL is saved.</p>
+                )}
               </div>
             )}
             <ToggleRow
@@ -575,7 +630,10 @@ export function PearlView({
         <div className="space-y-2">
           <div className="flex items-center justify-between text-[12.5px]">
             <span className="font-medium">Estimated Today</span>
-            <span className="font-mono-cloak tabular-nums">{formatMicroUsd(spent)} / {formatMicroUsd(cap)}</span>
+            <span className="font-mono-cloak tabular-nums">
+              {formatMicroUsd(spent)} / {formatMicroUsd(cap)}
+              {inFlightReserved > 0 ? ` (incl. ${formatMicroUsd(inFlightReserved)} in-flight)` : ""}
+            </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-subtle" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100} aria-label="Estimated daily Pearl spend">
             <div className={`h-full transition-all ${progressPct >= 80 ? "bg-warn" : "bg-[var(--accent)]"}`} style={{ width: `${progressPct}%` }} />

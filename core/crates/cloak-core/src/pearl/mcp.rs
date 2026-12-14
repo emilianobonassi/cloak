@@ -10,9 +10,9 @@ use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 
 use super::{
-    PEARL_DASHBOARD_URL, PearlError, PearlSpendCapDecision, PearlUsageReceipt,
-    canonicalize_and_gate_tool_call, check_pearl_spend_cap, enforce_pearl_profile,
-    load_pearl_state, resolve_model_strict, validate_json_against_schema,
+    PEARL_DASHBOARD_URL, PearlError, PearlSpendCapDecision, canonicalize_and_gate_tool_call,
+    check_pearl_spend_cap, enforce_pearl_profile, load_pearl_state, pearl_active_spend_summary,
+    resolve_model_strict, validate_json_against_schema,
 };
 
 pub const PEARL_MCP_READ_TOOLS: &[&str] = &[
@@ -51,15 +51,6 @@ fn tool_def(name: &str, desc: &str, required: &[&str], props: Value) -> Value {
             "additionalProperties": false
         }
     })
-}
-
-fn spent_today_micro_usd(receipts: &[PearlUsageReceipt]) -> u64 {
-    let today = Utc::now().date_naive();
-    receipts
-        .iter()
-        .filter(|r| r.timestamp.date_naive() == today)
-        .filter_map(|r| r.estimated_micro_usd)
-        .fold(0u64, u64::saturating_add)
 }
 
 pub fn pearl_mcp_tool_definitions() -> Vec<Value> {
@@ -122,6 +113,8 @@ pub fn dispatch_pearl_mcp_tool(
             "viaTor": profile.via_tor,
             "selectedModelId": profile.selected_model_id,
             "cachedModelCount": state.cached_catalog.as_ref().map_or(0, |c| c.models.len()),
+            "spentTodayMicroUsd": pearl_active_spend_summary(ctx.data_dir, Utc::now()).settled_today_micro_usd,
+            "inFlightReservedMicroUsd": pearl_active_spend_summary(ctx.data_dir, Utc::now()).in_flight_reserved_micro_usd,
             "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd,
             "perRequestCapMicroUsd": profile.per_request_cap_micro_usd,
             "maxConcurrency": profile.effective_concurrency(),
@@ -176,7 +169,8 @@ pub fn dispatch_pearl_mcp_tool(
             let snap = state.cached_catalog.as_ref().ok_or_else(|| PearlError::ModelNotFound(model.into()))?;
             let rec = resolve_model_strict(snap, model)?;
             let est = args.get("estimated_micro_usd").and_then(Value::as_u64).unwrap_or(50_000);
-            let cap_decision = check_pearl_spend_cap(profile, spent_today_micro_usd(&state.recent_receipts), est);
+            let spend = pearl_active_spend_summary(ctx.data_dir, Utc::now());
+            let cap_decision = check_pearl_spend_cap(profile, spend.effective_today_micro_usd, est);
             if let PearlSpendCapDecision::Blocked { reason } = cap_decision {
                 return Err(PearlError::SpendCapExceeded(reason));
             }
@@ -193,10 +187,12 @@ pub fn dispatch_pearl_mcp_tool(
         }
         "cloak_pearl_audit_receipts" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
-            let spent_today = spent_today_micro_usd(&state.recent_receipts);
+            let spend = pearl_active_spend_summary(ctx.data_dir, Utc::now());
             let items: Vec<_> = state.recent_receipts.into_iter().take(limit).collect();
             Ok(json!({
-                "spentTodayMicroUsd": spent_today,
+                "spentTodayMicroUsd": spend.settled_today_micro_usd,
+                "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
+                "effectiveTodayMicroUsd": spend.effective_today_micro_usd,
                 "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd,
                 "count": items.len(),
                 "receipts": items,

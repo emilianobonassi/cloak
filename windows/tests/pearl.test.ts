@@ -65,9 +65,21 @@ test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, T
   assert.match(pearlRs, /window\.label\(\)\s*!=\s*"main"/);
   assert.match(pearlRs, /unix_socks_path\.is_some\(\)/);
   assert.match(libRs, /crate::pearl::sync_pearl_tor_setting/);
-  assert.match(libRs, /crate::pearl::precheck_pearl_chat_turn/);
-  assert.match(libRs, /crate::pearl::record_pearl_chat_receipt/);
+  assert.match(libRs, /crate::pearl::reserve_pearl_chat_turn/);
+  assert.match(libRs, /crate::pearl::settle_pearl_chat_turn/);
+  assert.match(libRs, /crate::pearl::release_pearl_chat_turn_pre_charge/);
   assert.match(libRs, /crate::pearl::is_pearl_pre_charge_code/);
+  assert.match(pearlRs, /clear_pearl_receipts_preserving_spend/);
+  assert.match(pearlRs, /commit_pearl_catalog_if_matching/);
+  assert.match(pearlRs, /mutate_pearl_state/);
+  assert.match(pearlRs, /pearl_active_spend_summary/);
   assert.match(pearlView, /disabled=\{!allowed \|\| refreshModelsAct\.busy \|\| \(Boolean\(profile\?\.viaTor\) && !torRunning\)\}[^\n]*>Test \/models</);
   assert.match(pearlView, /Confirm Clear/);
+  // B10: residency & custom URL stay in local draft state and save atomically without clobbering active config.
+  assert.match(pearlView, /residencyDraft === "enterpriseCustom"/);
+  assert.match(pearlView, /saveProfileAct\.run\(\{\s*residency:\s*"enterpriseCustom",\s*customBaseUrl:\s*trimmed\s*\}\)/);
+  assert.match(pearlView, /cancelCustomResidencyDraft/);
+  // B11: UI ignores obsolete refresh_models generations and stale server responses.
+  assert.match(pearlView, /refreshGenRef\.current/);
+  assert.match(pearlView, /res\.stale/);
 });
