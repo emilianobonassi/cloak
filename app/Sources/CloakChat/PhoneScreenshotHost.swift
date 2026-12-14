@@ -223,10 +223,12 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
             guard let data = await meshModelsProvider?(), !CloakCompanionRedactor.containsForbiddenLeak(String(decoding: data, as: UTF8.self)) else { return CompanionResponsePayload(code: 503) }
             return CompanionResponsePayload(code: 200, body: data)
         case "mesh-embeddings":
-            return await runMeshBridge(rawPayload, meshEmbeddingsHandler, "Embeddings unavailable.")
+            guard let handler = meshEmbeddingsHandler, let body = rawPayload else { return CompanionResponsePayload(code: 503) }
+            return await runMeshBridge("Embeddings unavailable.") { try await handler(body) }
         case "mesh-decisions", "mesh-systemone":
+            guard let handler = meshDecisionsHandler, let body = rawPayload else { return CompanionResponsePayload(code: 503) }
             let isSys1 = request.operation == "mesh-systemone"
-            return await runMeshBridge(rawPayload, meshDecisionsHandler.map { h in { @MainActor (data: Data) async throws -> Data in try await h(data, isSys1) } }, "Decision engine unavailable.")
+            return await runMeshBridge("Decision engine unavailable.") { try await handler(body, isSys1) }
         case "control-status":
             return encodeRedacted(controlStatusProvider?(), encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-apps":
@@ -252,11 +254,10 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
         }
     }
 
-    private func runMeshBridge(_ body: Data?, _ handler: (@MainActor (Data) async throws -> Data)?, _ errorMessage: String) async -> CompanionResponsePayload {
-        guard let body, let handler else { return CompanionResponsePayload(code: 503) }
+    private func runMeshBridge(_ errorMessage: String, work: () async throws -> Data) async -> CompanionResponsePayload {
         onMeshDarkbloomYield?(true); defer { onMeshDarkbloomYield?(false) }
         do {
-            let out = try await handler(body)
+            let out = try await work()
             return CloakCompanionRedactor.containsForbiddenLeak(String(decoding: out, as: UTF8.self)) ? CompanionResponsePayload(code: 500) : CompanionResponsePayload(code: 200, body: out)
         } catch {
             return CompanionResponsePayload(code: 503, body: try? JSONSerialization.data(withJSONObject: ["error": errorMessage]))
