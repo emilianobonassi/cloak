@@ -674,9 +674,28 @@ final class ShieldedWallet {
         try await runStateless { try await $0.hardwareDevices(accountIndex: accountIndex) }
     }
 
+    var hasOpenedSession: Bool {
+        if case .ready = phase {
+            return true
+        }
+        return false
+    }
+
+    var openedPublicAddress: String? {
+        if case .ready(let opened) = phase {
+            return opened.publicAddress
+        }
+        return nil
+    }
+
+    var canRunTorAllowanceRPC: Bool {
+        !isTransportOffline && (network == .testChain || phase2TransportPosture.viaTor)
+    }
+
     func previewClearSign(_ req: ClearSignPreviewRequest) async throws -> ClearSignPreviewResponse {
         if req.simulate {
             guard online else { throw ShieldedWalletProblem.offline }
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
             return try await engine().clearSignPreview(req)
         }
         return try await runStateless { try await $0.clearSignPreview(req) }
@@ -687,6 +706,7 @@ final class ShieldedWallet {
         targets: [WalletAllowanceTargetSpec] = []
     ) async throws -> WalletAllowanceScanResponse {
         guard online else { throw ShieldedWalletProblem.offline }
+        guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
         let request = WalletAllowanceScanRequest(
             owner: owner,
             targets: targets,
@@ -711,6 +731,7 @@ final class ShieldedWallet {
         )
         if simulate {
             guard online else { throw ShieldedWalletProblem.offline }
+            guard canRunTorAllowanceRPC else { throw ShieldedWalletProblem.torUnavailable }
             return try await engine().allowanceRevokeBuild(req)
         }
         return try await runStateless { try await $0.allowanceRevokeBuild(req) }

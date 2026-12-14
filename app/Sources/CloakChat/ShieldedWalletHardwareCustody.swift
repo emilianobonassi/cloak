@@ -216,13 +216,41 @@ public enum LedgerHIDFramer {
     }
 
     public static func unframeHIDPackets(_ packets: [Data]) -> Data? {
-        guard let first = packets.first, first.count == packetSize, first[0] == UInt8((channel >> 8) & 0xFF), first[1] == UInt8(channel & 0xFF),
-              first[2] == tagAPDU, first[3] == 0, first[4] == 0 else { return nil }
-        let total = (Int(first[5]) << 8) | Int(first[6]); var out = Data(); out.reserveCapacity(total)
-        for (i, pkt) in packets.enumerated() {
-            guard pkt.count == packetSize, ((Int(pkt[3]) << 8) | Int(pkt[4])) == i else { return nil }
-            let start = i == 0 ? 7 : 5, take = min(packetSize - start, total - out.count)
-            if take > 0 { out.append(pkt[start..<(start + take)]) }; if out.count == total { break }
+        let channelHi = UInt8((channel >> 8) & 0xFF)
+        let channelLo = UInt8(channel & 0xFF)
+        guard let first = packets.first,
+              first.count == packetSize,
+              first[0] == channelHi,
+              first[1] == channelLo,
+              first[2] == tagAPDU,
+              first[3] == 0,
+              first[4] == 0
+        else {
+            return nil
+        }
+
+        let total = (Int(first[5]) << 8) | Int(first[6])
+        var out = Data()
+        out.reserveCapacity(total)
+
+        for (index, pkt) in packets.enumerated() {
+            let seq = (Int(pkt[3]) << 8) | Int(pkt[4])
+            guard pkt.count == packetSize,
+                  pkt[0] == channelHi,
+                  pkt[1] == channelLo,
+                  pkt[2] == tagAPDU,
+                  seq == index
+            else {
+                return nil
+            }
+            let start = index == 0 ? 7 : 5
+            let take = min(packetSize - start, total - out.count)
+            if take > 0 {
+                out.append(pkt[start..<(start + take)])
+            }
+            if out.count == total {
+                break
+            }
         }
         return out.count == total ? out : nil
     }

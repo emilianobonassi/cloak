@@ -566,37 +566,44 @@ public struct WalletDeFiModuleDescriptor: Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let summary: String
+    public let statusLabel: String
     public let isActive: Bool
 
     public static let catalog: [Self] = [
         .init(
             id: "allowance-revoker",
             title: "Token Allowances",
-            summary: "Inspect and revoke active ERC-20 spending approvals over Tor.",
+            summary:
+                "Inspect active ERC-20 spending approvals over Tor and verify clear-signed revoke plans (on-chain broadcast not yet enabled).",
+            statusLabel: "Live scan · preview revoke",
             isActive: true
         ),
         .init(
             id: "morpho",
             title: "Morpho Earn & Borrow",
             summary: "Atomic exact-amount approve + vault supply via Safe MultiSendCallOnly.",
+            statusLabel: "Planned",
             isActive: false
         ),
         .init(
             id: "stake-eth",
             title: "Stake ETH",
             summary: "Direct native staking with Clear-Signing review and pre-sign simulation.",
+            statusLabel: "Planned",
             isActive: false
         ),
         .init(
             id: "cow-orders",
             title: "CoW Standing Orders",
             summary: "TWAP, daily DCA, and stop-loss orders with ComposableCoW Clear-Signing.",
+            statusLabel: "Planned",
             isActive: false
         ),
         .init(
             id: "ens-manager",
             title: "ENS Manager",
             summary: "Tor-routed ENS resolution and reverse primary name updates.",
+            statusLabel: "Planned",
             isActive: false
         ),
     ]
@@ -604,7 +611,9 @@ public struct WalletDeFiModuleDescriptor: Identifiable, Equatable, Sendable {
 
 public enum WalletClearSignGuard {
     public static func txFieldsDigestHex(for tx: ClearSignUnsignedTx) -> String? {
-        guard case .valid = ShieldedEIP55.validate(tx.to),
+        guard tx.chainId > 0,
+              tx.gasLimit >= 21_000,
+              case .valid = ShieldedEIP55.validate(tx.to),
               let toBytes = decodeHex(tx.to),
               toBytes.count == 20,
               let dataBytes = decodeHex(tx.dataHex),

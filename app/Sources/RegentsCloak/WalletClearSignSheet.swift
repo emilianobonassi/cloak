@@ -7,7 +7,8 @@ struct WalletClearSignSheet: View {
     let tx: ClearSignUnsignedTx
     let preview: ClearSignPreviewResponse
     let isOffline: Bool
-    var onConfirm: (WalletSignerMethod) async throws -> Void
+    var isPreviewOnly: Bool = false
+    var onConfirm: (WalletSignerMethod, HardwareDeviceInfo?) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var signer: WalletSignerMethod = .eoaTouchID
@@ -21,16 +22,37 @@ struct WalletClearSignSheet: View {
         WalletClearSignGuard.isMutated(tx: tx, against: preview.binding)
     }
 
+    private var allowedUSBDevice: HardwareDeviceInfo? {
+        usbDevices.first(where: { $0.versionAllowed })
+    }
+
     private var disabledReason: String? {
         if working {
             return "Waiting for confirmation…"
         }
-        return WalletClearSignGuard.approveDisabledReason(
+        if let baseReason = WalletClearSignGuard.approveDisabledReason(
             preview: preview,
             tx: tx,
             isOffline: isOffline,
             riskAcknowledged: riskAcknowledged
-        )
+        ) {
+            return baseReason
+        }
+        if signer == .usbHardware && allowedUSBDevice == nil {
+            return "Connect an allowed USB Ledger or Trezor device first."
+        }
+        if isPreviewOnly && signer == .safeSecureEnclave {
+            return
+                "Safe Vault on-chain execution is not wired yet — choose Touch ID preview or USB Hardware."
+        }
+        return nil
+    }
+
+    private var primaryButtonTitle: String {
+        if signer == .usbHardware {
+            return isPreviewOnly ? "Prepare USB Packets" : "Prepare USB Signature"
+        }
+        return isPreviewOnly ? "Verify Revoke Plan" : "Confirm with Touch ID"
     }
 
     private var destinationLabel: String {
@@ -51,7 +73,7 @@ struct WalletClearSignSheet: View {
             symbolTint: isMutated || preview.requiresExplicitRiskAck ? .red : .accentColor,
             width: 520,
             minWidth: 340,
-            height: 520,
+            height: 540,
             onDismissRequest: {
                 if !working {
                     dismiss()
@@ -67,6 +89,16 @@ struct WalletClearSignSheet: View {
                             "The transaction details changed after this preview was generated. Close and start again before confirming.",
                             title: "Changed after review",
                             tone: .blocked
+                        )
+                    }
+                }
+
+                if isPreviewOnly {
+                    Section {
+                        InlineNoticeBanner(
+                            "Verifies the clear-signed revoke payload locally without broadcasting on-chain. Your on-chain allowance stays active until signed broadcast is sent.",
+                            title: "Local preview only",
+                            tone: .attention
                         )
                     }
                 }
@@ -111,7 +143,9 @@ struct WalletClearSignSheet: View {
                         let succeeded = simulation.status == "ok"
                         let label =
                             succeeded
-                            ? (simulation.routedViaTor ? "Checked over Tor" : "Expected to succeed")
+                            ? (simulation.routedViaTor
+                                ? "Checked over Tor"
+                                : "Simulated on local test chain")
                             : (simulation.revertReason ?? "Simulation reverted")
                         LabeledContent("Simulation") {
                             Label(
@@ -175,6 +209,13 @@ struct WalletClearSignSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                        } else if isPreviewOnly && signer == .safeSecureEnclave {
+                            Text(
+                                "Safe Vault on-chain execution is not wired yet. Switch to Touch ID or USB Hardware to verify this revoke plan."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
 
                         LabeledContent("Review lock") {
@@ -229,14 +270,14 @@ struct WalletClearSignSheet: View {
                 .keyboardShortcut(.cancelAction)
                 .disabled(working)
                 .fixedSize()
-            Button(signer == .usbHardware ? "Prepare USB Signature" : "Confirm with Touch ID") {
+            Button(primaryButtonTitle) {
                 confirm()
             }
             .buttonStyle(.cloakProminent)
             .keyboardShortcut(.defaultAction)
             .disabled(disabledReason != nil)
             .fixedSize()
-            .help(disabledReason ?? "Review and confirm this transaction.")
+            .help(disabledReason ?? "Review and verify this clear-signed plan.")
         }
         .textSelection(.enabled)
         .onChange(of: signer) { _, next in
@@ -252,10 +293,11 @@ struct WalletClearSignSheet: View {
         }
         working = true
         errorMessage = nil
+        let selectedDevice = signer == .usbHardware ? allowedUSBDevice : nil
         Task {
             defer { working = false }
             do {
-                try await onConfirm(signer)
+                try await onConfirm(signer, selectedDevice)
                 dismiss()
             } catch {
                 errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription

@@ -110,6 +110,14 @@ struct WalletSignerUpgradeTests {
         #expect(txApdus[1].prefix(4) == Data([0xE0, 0x04, 0x80, 0x00]))
         let hid = LedgerHIDFramer.frameHIDPackets(apdu: txApdus[0])
         #expect(LedgerHIDFramer.unframeHIDPackets(hid) == txApdus[0])
+        // Continuation packet channel and tag MUST be validated (P1-2)
+        #expect(hid.count >= 2)
+        var badChannel = hid
+        badChannel[1][0] = 0x02
+        #expect(LedgerHIDFramer.unframeHIDPackets(badChannel) == nil)
+        var badTag = hid
+        badTag[1][2] = 0x06
+        #expect(LedgerHIDFramer.unframeHIDPackets(badTag) == nil)
 
         // Single-APDU 0x0C EIP-712 (rejects bad hash lengths)
         #expect(LedgerHIDFramer.signEIP712APDU(accountIndex: 0, domainHash: Data([1, 2]), messageHash: Data(repeating: 2, count: 32)) == nil)
@@ -144,8 +152,14 @@ struct WalletSignerUpgradeTests {
             gasLimit: 8_000_000, to: Self.usdc, valueWei: "115792089237316195423570985008687907853269984665640564039457584007913129639935",
             dataHex: "0x", ensName: longEns
         )
-        // uint256.max value hashes cleanly without overflow!
+        // uint256.max value hashes cleanly without overflow; zero chainId or gasLimit < 21,000 fail closed (P1-4)
         #expect(WalletClearSignGuard.txFieldsDigestHex(for: hugeTx)?.hasPrefix("0x") == true)
+        var zeroChainTx = hugeTx
+        zeroChainTx.chainId = 0
+        #expect(WalletClearSignGuard.txFieldsDigestHex(for: zeroChainTx) == nil)
+        var lowGasTx = hugeTx
+        lowGasTx.gasLimit = 20_999
+        #expect(WalletClearSignGuard.txFieldsDigestHex(for: lowGasTx) == nil)
         let failedSim = ClearSignSimulationReport(
             status: "reverted", routedViaTor: true, recipientIsContract: true, ensResolvedAddress: Self.otherAddr,
             revertReason: "ERC20: insufficient allowance", outflowSummary: "Revert test"
@@ -163,7 +177,11 @@ struct WalletSignerUpgradeTests {
             allowanceFormatted: "UNLIMITED (uint256.max) USDC", isUnlimited: true
         )
         #expect(entry.isUnlimited && entry.id.contains(Self.usdc.lowercased()))
-        #expect(WalletDeFiModuleDescriptor.catalog.contains(where: { $0.id == "allowance-revoker" && $0.isActive }))
+        #expect(
+            WalletDeFiModuleDescriptor.catalog.contains(where: {
+                $0.id == "allowance-revoker" && $0.isActive && $0.statusLabel == "Live scan · preview revoke"
+            })
+        )
         #expect(WalletDeFiModuleDescriptor.catalog.contains(where: { $0.id == "morpho" && !$0.isActive }))
     }
 
@@ -178,9 +196,16 @@ struct WalletSignerUpgradeTests {
             return
         }
 
-        func rpc(_ jsonLine: String) throws -> [String: Any] {
+        func rpc(_ jsonLine: String, envOverrides: [String: String] = [:]) throws -> [String: Any] {
             let proc = Process()
             proc.executableURL = binary
+            if !envOverrides.isEmpty {
+                var env = ProcessInfo.processInfo.environment
+                for (k, v) in envOverrides {
+                    env[k] = v
+                }
+                proc.environment = env
+            }
             let inPipe = Pipe()
             let outPipe = Pipe()
             proc.standardInput = inPipe
@@ -258,5 +283,16 @@ struct WalletSignerUpgradeTests {
         let bleJSON = String(decoding: try bleReq.encodeRPC(), as: UTF8.self)
         let bleObj = try rpc("{\"op\":\"hardwareSignTx\"," + String(bleJSON.dropFirst()))
         #expect((bleObj["error"] as? [String: Any])?["code"] as? String == "rejected")
+
+        // 6. P1-4 Tor honesty: HTTPS_PROXY with CLOAK_WALLET_TOR_ACTIVE=0 (direct-clearnet tunnel) MUST NOT pass Tor gate
+        let directSimJSON = String(
+            decoding: try ClearSignPreviewRequest(tx: tx, simulate: true, securityProfile: "privateCloud").encodeRPC(),
+            as: UTF8.self
+        )
+        let directSimObj = try rpc(
+            "{\"op\":\"clearSignPreview\"," + String(directSimJSON.dropFirst()),
+            envOverrides: ["HTTPS_PROXY": "http://127.0.0.1:9999", "CLOAK_WALLET_TOR_ACTIVE": "0"]
+        )
+        #expect((directSimObj["error"] as? [String: Any])?["code"] as? String == "rejected")
     }
 }

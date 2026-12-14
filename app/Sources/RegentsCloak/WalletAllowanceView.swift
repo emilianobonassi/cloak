@@ -2,7 +2,7 @@ import CloakChat
 import CloakControl
 import SwiftUI
 
-/// Native macOS Token Allowance Inspector & 1-Click Revoker routed through Clear-Signing,
+/// Native macOS Token Allowance Inspector & Clear-Signing Revoke Previewer,
 /// plus Safe Vault guardrails and native local DeFi module catalog (zero webview, zero mkcert).
 struct WalletAllowanceView: View {
     let wallet: ShieldedWallet
@@ -13,13 +13,45 @@ struct WalletAllowanceView: View {
     @State private var scannedOnce = false
     @State private var buildingRevokeId: String?
     @State private var pendingRevoke: WalletAllowanceRevokeBuildResponse?
-    @State private var statusMessage: String?
+    @State private var previewNotice: String?
     @State private var errorMessage: String?
+
+    private var canRunNetworkChecks: Bool {
+        wallet.hasOpenedSession && wallet.canRunTorAllowanceRPC
+    }
+
+    private var unavailableReason: (title: String, message: String)? {
+        if !wallet.hasOpenedSession {
+            return (
+                "Wallet not opened",
+                "Open your Private Funds wallet first to scan active token approvals over Tor."
+            )
+        }
+        if !wallet.online {
+            return (
+                "Offline mode",
+                "Local only pauses network allowance checks. Switch to Anon Cloud or Private Cloud with Tor to scan."
+            )
+        }
+        if wallet.isTransportOffline {
+            return (
+                "Tor required",
+                "Tor is not connected yet. Wait for Tor to finish connecting to scan token allowances."
+            )
+        }
+        if !wallet.canRunTorAllowanceRPC {
+            return (
+                "Tor required",
+                "Allowance scans and pre-sign simulation require Tor routing. Enable Tor routing in Security Profile settings to scan."
+            )
+        }
+        return nil
+    }
 
     var body: some View {
         ActionSheetChrome(
             title: "Token Allowances & Signer",
-            subtitle: "Review and revoke token spending approvals privately over Tor.",
+            subtitle: "Inspect active token approvals over Tor and preview clear-signed revokes.",
             symbol: "hand.raised.shield.fill",
             width: 600,
             minWidth: 360,
@@ -34,21 +66,20 @@ struct WalletAllowanceView: View {
                     Task { await scan() }
                 }
                 .controlSize(.small)
-                .disabled(!wallet.online || scanning)
+                .disabled(!canRunNetworkChecks || scanning)
                 .fixedSize()
                 .help(
-                    wallet.online
-                        ? "Check active ERC-20 spending approvals over Tor."
-                        : "Offline mode is active — connect to scan token allowances."
+                    unavailableReason?.message
+                        ?? "Check active ERC-20 spending approvals over Tor."
                 )
             }
         } content: {
             Form {
-                if !wallet.online {
+                if let unavailable = unavailableReason {
                     Section {
                         InlineNoticeBanner(
-                            "Local only pauses network allowance checks. Switch to Anon Cloud or Private Cloud to scan.",
-                            title: "Offline mode",
+                            unavailable.message,
+                            title: unavailable.title,
                             tone: .off
                         )
                     }
@@ -85,13 +116,15 @@ struct WalletAllowanceView: View {
                                 }
                             } trailing: {
                                 Button(
-                                    buildingRevokeId == entry.id ? "Preparing…" : "Revoke Access"
+                                    buildingRevokeId == entry.id
+                                        ? "Preparing…"
+                                        : "Preview Revoke…"
                                 ) {
                                     Task { await prepareRevoke(entry) }
                                 }
                                 .controlSize(.small)
                                 .buttonStyle(.cloakProminent)
-                                .disabled(!wallet.online || buildingRevokeId != nil)
+                                .disabled(!canRunNetworkChecks || buildingRevokeId != nil)
                                 .fixedSize()
                             }
                         }
@@ -108,17 +141,21 @@ struct WalletAllowanceView: View {
 
                     ForEach(WalletDeFiModuleDescriptor.catalog) { module in
                         LabeledContent(module.title) {
-                            Text(module.isActive ? "Ready" : "Planned")
+                            Text(module.statusLabel)
                                 .font(.caption)
-                                .foregroundStyle(module.isActive ? .green : .secondary)
+                                .foregroundStyle(module.isActive ? .orange : .secondary)
                         }
                         .help(module.summary)
                     }
                 }
 
-                if let statusMessage {
+                if let previewNotice {
                     Section {
-                        InlineNoticeBanner(statusMessage, tone: .ready)
+                        InlineNoticeBanner(
+                            previewNotice,
+                            title: "Preview only — not broadcast on-chain",
+                            tone: .attention
+                        )
                     }
                 }
 
@@ -146,15 +183,59 @@ struct WalletAllowanceView: View {
             WalletClearSignSheet(
                 tx: item.payload.tx,
                 preview: item.payload.preview,
-                isOffline: !wallet.online
-            ) { signer in
-                try await OwnerAuth.authenticateForSigning(
-                    reason: "confirm revoking token spending approval",
-                    bypassGrace: true
-                )
+                isOffline: wallet.isTransportOffline,
+                isPreviewOnly: true
+            ) { signer, usbDevice in
                 let lockPrefix = item.payload.preview.binding.localClearSigningDigestHex.prefix(14)
-                statusMessage =
-                    "Revoke intent verified (\(signer.title)) and bound to review lock \(lockPrefix)…."
+                switch signer {
+                case .eoaTouchID:
+                    try await OwnerAuth.authenticateForSigning(
+                        reason: "verify local revoke preview (not yet broadcast on-chain)",
+                        bypassGrace: true
+                    )
+                    previewNotice =
+                        "Revoke preview verified locally with Touch ID and bound to review lock \(lockPrefix)… — NOT broadcast on-chain yet. Your on-chain allowance is still active."
+                case .usbHardware:
+                    guard let device = usbDevice, device.versionAllowed else {
+                        throw WalletAllowancePreviewError.noAllowedHardwareDevice
+                    }
+                    guard let publicAddress = wallet.openedPublicAddress else {
+                        throw WalletAllowancePreviewError.missingPublicAddress
+                    }
+                    let hwRequest = HardwareSignTxRequest(
+                        vendor: device.vendor,
+                        model: device.model,
+                        transport: device.transport,
+                        firmwareVersion: device.firmwareVersion,
+                        appVersion: device.appVersion,
+                        accountIndex: 0,
+                        deviceAddress: publicAddress,
+                        binding: item.payload.preview.binding,
+                        tx: item.payload.tx
+                    )
+                    let hwResponse = try await wallet.hardwareSignTx(hwRequest)
+                    previewNotice =
+                        "Prepared \(hwResponse.hidPacketsHex.count) USB HID signing packet(s) for \(device.vendor.capitalized) \(device.model) bound to review lock \(lockPrefix)… — NOT signed on physical hardware or broadcast on-chain yet. Your on-chain allowance is still active."
+                case .safeSecureEnclave:
+                    throw WalletAllowancePreviewError.safeExecutionNotWired
+                }
+            }
+        }
+    }
+
+    private enum WalletAllowancePreviewError: LocalizedError {
+        case noAllowedHardwareDevice
+        case missingPublicAddress
+        case safeExecutionNotWired
+
+        var errorDescription: String? {
+            switch self {
+            case .noAllowedHardwareDevice:
+                "Connect an allowed USB Ledger or Trezor device to prepare USB signing packets."
+            case .missingPublicAddress:
+                "Open a spend-capable wallet with an Ethereum address to prepare USB signing packets."
+            case .safeExecutionNotWired:
+                "Safe Vault on-chain execution is not wired yet."
             }
         }
     }
@@ -186,7 +267,7 @@ struct WalletAllowanceView: View {
             pendingRevoke = try await wallet.buildAllowanceRevoke(
                 token: entry.token,
                 spender: entry.spender,
-                simulate: wallet.online
+                simulate: wallet.canRunTorAllowanceRPC
             )
         } catch {
             errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription

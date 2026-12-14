@@ -26,7 +26,7 @@ use cloak_lean_interop::{
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_MULTISEND_DEPTH: usize = 3;
+pub const MAX_MULTISEND_DEPTH: usize = 3;
 const UNLIMITED_FLOOR: U256 = U256::from_limbs([0, 0, 0, 1u64 << 63]);
 
 sol! {
@@ -321,6 +321,16 @@ pub fn parse_u256_dec(raw: &str, place: &'static str) -> Result<U256, Failure> {
         .ok_or_else(|| Failure::invalid_request("Expected base-10 uint256.", place))
 }
 pub fn to_alloy_eip1559(tx: &UnsignedEip1559Tx) -> Result<(TxEip1559, Address, Bytes), Failure> {
+    Failure::reject_if(
+        tx.chain_id == 0,
+        "Chain ID must be greater than zero.",
+        "clear_sign chain_id",
+    )?;
+    Failure::reject_if(
+        tx.gas_limit < 21_000,
+        "Gas limit must be at least 21,000.",
+        "clear_sign gas_limit",
+    )?;
     let (to, value, data) = (
         req_addr(
             &tx.to,
@@ -666,7 +676,7 @@ fn decode_depth(
                         )
                     })
             }
-            Abi::multiSendCall::SELECTOR => {
+            Abi::multiSendCall::SELECTOR if to == SAFE_MULTISEND_CALL_ONLY_V141 => {
                 Failure::reject_if(
                     depth >= MAX_MULTISEND_DEPTH,
                     "Nested MultiSend depth exceeds safety limit.",
@@ -1083,7 +1093,15 @@ pub fn enforce_rpc_privacy_gate(
             "clear_sign local_only_blocked",
         )?;
     }
-    let via_tor = http::has_active_proxy();
+    let tor_env_active = std::env::var("CLOAK_WALLET_TOR_ACTIVE")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    let via_tor = http::has_active_proxy() && tor_env_active;
     Failure::reject_if(
         chain_id != 31_337 && !via_tor,
         "Live RPC simulation and allowance checks require an active Tor proxy.",

@@ -393,6 +393,76 @@ fn is_pinned_multisend(op: u8, to: Address, data: &[u8]) -> Option<Bytes> {
         })
         .flatten()
 }
+fn flatten_multisend_calls(
+    calls: Vec<MultiSendCall>,
+    depth: usize,
+    out: &mut Vec<MultiSendCall>,
+) -> Result<(), Failure> {
+    Failure::reject_if(
+        depth > crate::clear_sign::MAX_MULTISEND_DEPTH,
+        "Nested MultiSend depth exceeds safety limit.",
+        "safe multisend_depth",
+    )?;
+    for c in calls {
+        if c.to == SAFE_MULTISEND_CALL_ONLY_V141
+            && c.data.len() >= 4
+            && c.data[..4] == IClearSignAbi::multiSendCall::SELECTOR
+        {
+            Failure::reject_if(
+                !c.value.is_zero(),
+                "Nested MultiSendCallOnly container cannot carry ETH value.",
+                "safe nested_multisend_value",
+            )?;
+            let nested =
+                IClearSignAbi::multiSendCall::abi_decode_validate(&c.data).map_err(|_| {
+                    Failure::rejected(
+                        "Malformed nested MultiSendCallOnly payload.",
+                        "safe multisend_dec",
+                    )
+                })?;
+            let inner = decode_multi_send_call_only(&nested.transactions)?;
+            flatten_multisend_calls(inner, depth + 1, out)?;
+        } else {
+            Failure::reject_if(
+                out.len() >= MAX_MULTISEND_CALLS,
+                "Flattened MultiSendCallOnly batch exceeds 32 subcalls.",
+                "safe multisend_count",
+            )?;
+            out.push(c);
+        }
+    }
+    Ok(())
+}
+
+fn decode_erc20_spend_amount(data: &[u8]) -> Option<U256> {
+    if let Ok(a) = Erc20::approveCall::abi_decode_validate(data) {
+        return Some(a.value);
+    }
+    if let Ok(t) = Erc20::transferCall::abi_decode_validate(data) {
+        return Some(t.value);
+    }
+    if let Ok(ia) = IClearSignAbi::increaseAllowanceCall::abi_decode_validate(data) {
+        return Some(ia.addedValue);
+    }
+    if let Ok(p) = IClearSignAbi::permitCall::abi_decode_validate(data) {
+        return Some(p.value);
+    }
+    None
+}
+
+fn decode_vault_deposit_amount(data: &[u8]) -> Option<U256> {
+    if let Ok(d) = IClearSignAbi::deposit_1Call::abi_decode_validate(data) {
+        return Some(d.assets);
+    }
+    if let Ok(s) = IClearSignAbi::supply_0Call::abi_decode_validate(data) {
+        return Some(s.assets);
+    }
+    if let Ok(s) = IClearSignAbi::supply_1Call::abi_decode_validate(data) {
+        return Some(s.amount);
+    }
+    None
+}
+
 pub struct SafePolicyGuard;
 impl SafePolicyGuard {
     pub fn evaluate(
@@ -423,7 +493,12 @@ impl SafePolicyGuard {
         };
         let ms = is_pinned_multisend(op, h.to, &h.data);
         if op != 0 && ms.is_none() {
-            return deny(true, "blocked_delegatecall", "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted.".into());
+            return deny(
+                true,
+                "blocked_delegatecall",
+                "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted."
+                    .into(),
+            );
         }
         if policy.forbid_unlimited_approval && risks.iter().any(|r| r.code == "unlimited_approval")
         {
@@ -433,14 +508,43 @@ impl SafePolicyGuard {
                 "Unlimited ERC-20 approvals are blocked by Zodiac Roles policy.".into(),
             );
         }
-        if decoded.blind_calldata_warning {
+        if risks
+            .iter()
+            .any(|r| r.code == "dangerous_admin_or_proxy_call")
+        {
+            return deny(
+                true,
+                "blocked_admin_or_proxy_call",
+                "Privileged proxy, ownership, or operator-approval calls are blocked from Touch ID daily-cap execution."
+                    .into(),
+            );
+        }
+        if decoded.blind_calldata_warning || risks.iter().any(|r| r.severity >= RiskSeverity::High)
+        {
             return deny(
                 false,
                 "owner_quorum_required",
-                "Unverified calldata requires full Safe owner quorum.".into(),
+                "High-risk or unverified calldata requires full Safe owner quorum.".into(),
             );
         }
-        let calls = match ms {
+        if policy.allowed_targets.is_empty() {
+            return deny(
+                false,
+                "owner_quorum_required",
+                "Zodiac Roles daily cap requires an explicit target and selector allowlist; full Safe owner quorum required."
+                    .into(),
+            );
+        }
+        if ms.is_some() && !h.value.is_zero() {
+            return deny(
+                false,
+                "owner_quorum_required",
+                "Non-zero ETH value on MultiSendCallOnly container requires full Safe owner quorum."
+                    .into(),
+            );
+        }
+        let initial_depth = usize::from(ms.is_some());
+        let initial_calls = match ms {
             Some(packed) => decode_multi_send_call_only(&packed)?,
             None => vec![MultiSendCall {
                 to: h.to,
@@ -448,15 +552,20 @@ impl SafePolicyGuard {
                 data: h.data.clone(),
             }],
         };
-        let mut tx_spend = U256::ZERO;
-        for c in &calls {
-            let sel = format!("0x{}", hex::encode(&c.data[..c.data.len().min(4)]));
-            if !policy.allowed_targets.is_empty()
-                && !policy.allowed_targets.iter().any(|a| {
-                    hex_address(&a.target) == Some(c.to)
-                        && a.selector_hex.eq_ignore_ascii_case(&sel)
-                })
-            {
+        let mut flat_calls = Vec::new();
+        flatten_multisend_calls(initial_calls, initial_depth, &mut flat_calls)?;
+
+        let mut token_spend = U256::ZERO;
+        let mut vault_spend = U256::ZERO;
+        for c in &flat_calls {
+            let sel = if c.data.len() >= 4 {
+                format!("0x{}", hex::encode(&c.data[..4]))
+            } else {
+                "0x".to_owned()
+            };
+            if !policy.allowed_targets.iter().any(|a| {
+                hex_address(&a.target) == Some(c.to) && a.selector_hex.eq_ignore_ascii_case(&sel)
+            }) {
                 return deny(
                     false,
                     "owner_quorum_required",
@@ -467,15 +576,55 @@ impl SafePolicyGuard {
                 );
             }
             if policy_tok == Address::ZERO {
-                tx_spend = tx_spend.saturating_add(c.value);
-            } else if c.to == policy_tok && c.data.len() == 68 {
-                if let Ok(a) = Erc20::approveCall::abi_decode_validate(&c.data) {
-                    tx_spend = tx_spend.saturating_add(a.value);
-                } else if let Ok(t) = Erc20::transferCall::abi_decode_validate(&c.data) {
-                    tx_spend = tx_spend.saturating_add(t.value);
+                if decode_erc20_spend_amount(&c.data).is_some() {
+                    return deny(
+                        false,
+                        "owner_quorum_required",
+                        "ERC-20 token spend is outside an ETH-only Zodiac Roles daily cap.".into(),
+                    );
+                }
+                token_spend = token_spend.saturating_add(c.value);
+            } else {
+                if !c.value.is_zero() {
+                    return deny(
+                        false,
+                        "owner_quorum_required",
+                        "Non-zero native ETH value is outside an ERC-20 Zodiac Roles daily cap."
+                            .into(),
+                    );
+                }
+                if c.to == policy_tok {
+                    let Some(amt) = decode_erc20_spend_amount(&c.data) else {
+                        return deny(
+                            false,
+                            "owner_quorum_required",
+                            "Unaccounted call on policy token requires full Safe owner quorum."
+                                .into(),
+                        );
+                    };
+                    token_spend = token_spend.saturating_add(amt);
+                } else if decode_erc20_spend_amount(&c.data).is_some() {
+                    return deny(
+                        false,
+                        "owner_quorum_required",
+                        "ERC-20 spend on a different token is outside this Zodiac Roles daily cap."
+                            .into(),
+                    );
+                } else if let Some(amt) = decode_vault_deposit_amount(&c.data) {
+                    vault_spend = vault_spend.saturating_add(amt);
+                } else {
+                    return deny(
+                        false,
+                        "owner_quorum_required",
+                        format!(
+                            "Unaccounted contract call to {} ({sel}) requires full Safe owner quorum.",
+                            c.to.to_checksum(None)
+                        ),
+                    );
                 }
             }
         }
+        let tx_spend = token_spend.max(vault_spend);
         let projected = spent_today.checked_add(tx_spend).unwrap_or(U256::MAX);
         if projected > daily_limit {
             return deny(

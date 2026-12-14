@@ -695,6 +695,11 @@ pub fn ledger_unframe_hid_packets(packets: &[[u8; HID_PACKET_SIZE]]) -> Result<V
     let mut out = Vec::with_capacity(total_len);
     for (idx, pkt) in packets.iter().enumerate() {
         Failure::reject_if(
+            pkt[0..2] != LEDGER_HID_CHANNEL.to_be_bytes() || pkt[2] != LEDGER_HID_TAG_APDU,
+            "Invalid Ledger USB HID continuation framing header.",
+            "ledger hid hdr",
+        )?;
+        Failure::reject_if(
             u16::from_be_bytes([pkt[3], pkt[4]]) as usize != idx,
             "Out-of-order Ledger USB HID packet sequence.",
             "ledger hid seq",
@@ -865,6 +870,11 @@ pub fn trezor_build_sign_eip1559_packets(
     tx: &crate::clear_sign::UnsignedEip1559Tx,
 ) -> Result<Vec<[u8; HID_PACKET_SIZE]>, Failure> {
     let (b, to, data) = crate::clear_sign::to_alloy_eip1559(tx)?;
+    Failure::reject_if(
+        data.len() > 1024,
+        "Trezor EIP-1559 calldata exceeds 1,024-byte single-frame limit; chunked EthereumTxAck streaming is not yet implemented.",
+        "trezor tx calldata_too_large",
+    )?;
     let mut pb = Vec::new();
     pb_eth_path(&mut pb, account_index);
     for (f, bytes) in [
@@ -874,7 +884,7 @@ pub fn trezor_build_sign_eip1559_packets(
         (5, trim_be(&b.gas_limit.to_be_bytes())),
         (6, to.to_checksum(None).as_bytes()),
         (7, trim_be(&b.value.to_be_bytes::<32>())),
-        (8, &data[..data.len().min(1024)]),
+        (8, data.as_ref()),
     ] {
         pb_bytes(&mut pb, f, bytes);
     }
@@ -908,13 +918,30 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
     )?;
     let expected_addr = crate::clear_sign::req_addr(
         &req.device_address,
-        false,
-        "Invalid hardware device address.",
+        true,
+        "Valid non-zero hardware device address required.",
         "hw tx addr",
     )?;
     let (signing_kind, signing_hash, packets) = match (&req.tx, &req.safe_tx) {
         (Some(tx), None) => {
+            let expected = crate::clear_sign::preview_clear_sign_offline(
+                &crate::clear_sign::ClearSignPreviewRequest {
+                    tx: tx.clone(),
+                    simulate: false,
+                    owner_balance_raw: None,
+                    security_profile: None,
+                },
+            )?;
             let h = req.binding.verify_unmutated(tx)?;
+            Failure::reject_if(
+                req.binding.human_intent != expected.binding.human_intent
+                    || !req
+                        .binding
+                        .local_clear_signing_digest_hex
+                        .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+                "Hardware signing review binding does not match decoded transaction intent.",
+                "clear_sign review_intent_mismatch",
+            )?;
             let pkts = if vendor == "ledger" {
                 ledger_build_sign_tx_apdus(
                     req.account_index,
@@ -929,9 +956,24 @@ pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxRes
             ("eip1559_tx", h, pkts)
         }
         (None, Some(stx)) => {
+            let expected =
+                crate::safe_vault::preview_safe_tx(&crate::safe_vault::SafeTxPreviewRequest {
+                    safe_tx: stx.clone(),
+                    policy: None,
+                    recovery: None,
+                })?;
             let h = crate::safe_vault::compute_safe_tx_hashes(stx)?;
             req.binding
                 .verify_digest_unmutated(stx.chain_id, h.safe_tx_hash, h.struct_hash)?;
+            Failure::reject_if(
+                req.binding.human_intent != expected.binding.human_intent
+                    || !req
+                        .binding
+                        .local_clear_signing_digest_hex
+                        .eq_ignore_ascii_case(&expected.binding.local_clear_signing_digest_hex),
+                "Hardware signing review binding does not match decoded Safe transaction intent.",
+                "clear_sign review_intent_mismatch",
+            )?;
             let pkts = if vendor == "ledger" {
                 ledger_frame_hid_packets(&ledger_build_sign_eip712_apdu(
                     req.account_index,

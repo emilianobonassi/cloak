@@ -43,7 +43,14 @@ final class ShieldedWalletEngine {
             if let v = ProcessInfo.processInfo.environment[key], !v.isEmpty { env[key] = v }
         }
         #endif
-        if let tunnel { env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)" }
+        if let tunnel {
+            env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)"
+            if case .tor = tunnel.transport {
+                env["CLOAK_WALLET_TOR_ACTIVE"] = "1"
+            } else {
+                env["CLOAK_WALLET_TOR_ACTIVE"] = "0"
+            }
+        }
         var bypass = loopbackPorts
         if let artifactPort {
             env["CLOAK_WALLET_ARTIFACT_PORT"] = String(artifactPort)

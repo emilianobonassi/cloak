@@ -1,8 +1,8 @@
 # Regents Cloak — Native Desktop Wallet-Signer Upgrade Architecture Plan
 
-**Status:** Phase 0 Architecture Spec (macOS-first; zero Windows/Linux changes in this wave)  
-**Branch:** `feat/wallet-signer-upgrade` (base `origin/main @ 9393eabc`, Cloak `0.11.0-1188`)  
-**Scope:** Native Rust (`wallet/engine` + `wallet/lean-interop` reuse) + macOS SwiftUI (`app/Sources/CloakChat` + `app/Sources/RegentsCloak`)  
+**Status:** Phase 0 Architecture Spec (macOS-first; zero Windows/Linux changes in this wave)
+**Branch:** `feat/wallet-signer-upgrade` (base `origin/main @ 9393eabc`, Cloak `0.11.0-1188`)
+**Scope:** Native Rust (`wallet/engine` + `wallet/lean-interop` reuse) + macOS SwiftUI (`app/Sources/CloakChat` + `app/Sources/RegentsCloak`)
 **Prod LOC Budget:** `<= 600` net production LOC (tests, `docs/`, `formal/`, and `Dev/` are uncapped per `scripts/check_budgets.py`)
 
 ---

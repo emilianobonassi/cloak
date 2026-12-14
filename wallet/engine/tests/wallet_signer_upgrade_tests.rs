@@ -9,9 +9,9 @@ use cloak_wallet::{
     chain::Erc20,
     chains,
     clear_sign::{
-        AllowanceRevokeBuildRequest, ClearSignPreviewRequest, IClearSignAbi, RiskSeverity,
-        UnsignedEip1559Tx, build_allowance_revoke, decode_calldata, decode_revert_reason,
-        enforce_rpc_privacy_gate, preview_clear_sign_offline,
+        AllowanceRevokeBuildRequest, ClearSignPreviewRequest, ClearSignReviewBinding,
+        IClearSignAbi, RiskSeverity, UnsignedEip1559Tx, build_allowance_revoke, decode_calldata,
+        decode_revert_reason, enforce_rpc_privacy_gate, preview_clear_sign_offline,
     },
     hardware::{
         HARDWARE_TX_SIGNING_DISCLOSURE, HardwareSignTxRequest, LEDGER_CLA_ETH,
@@ -760,4 +760,392 @@ async fn local_only_and_non_tor_rpc_gates_and_session_json_rpc_ops() {
         .expect("localOnly must reject");
     assert!(matches!(err.code, Code::Rejected));
     assert_eq!(err.place, "clear_sign local_only_blocked");
+}
+
+#[test]
+fn watchdog_p1_regressions_safe_zodiac_multisend_hardware_and_gas_chain_guards() {
+    let usdc = chains::BASE_USDC;
+    let other_tok = chains::ETHEREUM_WETH;
+    let vault = address!("0x1111111111111111111111111111111111111111");
+    let evil = address!("0xdead00000000000000000000000000000000beef");
+    let safe_addr = address!("0x2222222222222222222222222222222222222222");
+
+    // P1-1a: Unpinned multiSend(bytes) on non-MultiSendCallOnly target MUST fall through to blind Critical risk
+    let valid_batch = encode_multi_send_call_only(&[MultiSendCall {
+        to: usdc,
+        value: U256::ZERO,
+        data: Bytes::from(
+            Erc20::transferCall {
+                to: vault,
+                value: U256::from(10_000_000u64),
+            }
+            .abi_encode(),
+        ),
+    }])
+    .unwrap();
+    let (evil_dec, evil_risks) = decode_calldata(1, evil, U256::ZERO, &valid_batch, None).unwrap();
+    assert!(!evil_dec.verified_descriptor);
+    assert!(evil_dec.blind_calldata_warning);
+    assert_ne!(evil_dec.protocol, "Safe MultiSendCallOnly");
+    assert!(
+        evil_risks
+            .iter()
+            .any(|r| r.code == "unverified_blind_calldata" && r.severity == RiskSeverity::Critical)
+    );
+
+    // P1-1b: Privileged admin/proxy calls MUST NEVER pass Zodiac Roles daily cap (even with empty allowed_targets)
+    let empty_allowlist_policy = ZodiacDailyCapPolicy {
+        token: usdc.to_checksum(None),
+        daily_limit_raw: "100000000".into(),
+        spent_today_raw: "40000000".into(),
+        allowed_targets: vec![],
+        forbid_delegatecall: true,
+        forbid_unlimited_approval: true,
+    };
+    for admin_call in [
+        IClearSignAbi::upgradeToCall {
+            newImplementation: evil,
+        }
+        .abi_encode(),
+        IClearSignAbi::transferOwnershipCall { newOwner: evil }.abi_encode(),
+        IClearSignAbi::setApprovalForAllCall {
+            operator: evil,
+            approved: true,
+        }
+        .abi_encode(),
+    ] {
+        let stx = SafeTxInput {
+            chain_id: 8_453,
+            safe_address: safe_addr.to_checksum(None),
+            to: vault.to_checksum(None),
+            value_wei: "0".into(),
+            data_hex: format!("0x{}", hex::encode(&admin_call)),
+            operation: 0,
+            safe_tx_gas: "0".into(),
+            base_gas: "0".into(),
+            gas_price: "0".into(),
+            gas_token: Address::ZERO.to_checksum(None),
+            refund_receiver: Address::ZERO.to_checksum(None),
+            nonce: 1,
+        };
+        let dec = preview_safe_tx(&SafeTxPreviewRequest {
+            safe_tx: stx,
+            policy: Some(empty_allowlist_policy.clone()),
+            recovery: None,
+        })
+        .unwrap()
+        .policy_decision
+        .unwrap();
+        assert!(!dec.allowed_within_daily_cap && dec.blocked);
+        assert_eq!(dec.signer_tier, "blocked_admin_or_proxy_call");
+    }
+
+    // P1-1c: Empty allowed_targets fails closed to owner_quorum_required even for tiny ERC-20 transfer
+    let small_transfer = Erc20::transferCall {
+        to: vault,
+        value: U256::from(1_000_000u64),
+    }
+    .abi_encode();
+    let transfer_stx = SafeTxInput {
+        chain_id: 8_453,
+        safe_address: safe_addr.to_checksum(None),
+        to: usdc.to_checksum(None),
+        value_wei: "0".into(),
+        data_hex: format!("0x{}", hex::encode(&small_transfer)),
+        operation: 0,
+        safe_tx_gas: "0".into(),
+        base_gas: "0".into(),
+        gas_price: "0".into(),
+        gas_token: Address::ZERO.to_checksum(None),
+        refund_receiver: Address::ZERO.to_checksum(None),
+        nonce: 2,
+    };
+    let empty_dec = preview_safe_tx(&SafeTxPreviewRequest {
+        safe_tx: transfer_stx,
+        policy: Some(empty_allowlist_policy),
+        recovery: None,
+    })
+    .unwrap()
+    .policy_decision
+    .unwrap();
+    assert!(!empty_dec.allowed_within_daily_cap && empty_dec.requires_owner_quorum);
+    assert_eq!(empty_dec.signer_tier, "owner_quorum_required");
+
+    // P1-1d: Nested MultiSendCallOnly (depth 2) spend MUST be recursively summed against daily cap
+    let inner_batch = encode_multi_send_call_only(&[MultiSendCall {
+        to: usdc,
+        value: U256::ZERO,
+        data: Bytes::from(
+            Erc20::transferCall {
+                to: vault,
+                value: U256::from(70_000_000u64), // 40 + 70 = 110 > 100
+            }
+            .abi_encode(),
+        ),
+    }])
+    .unwrap();
+    let outer_batch = encode_multi_send_call_only(&[MultiSendCall {
+        to: SAFE_MULTISEND_CALL_ONLY_V141,
+        value: U256::ZERO,
+        data: inner_batch,
+    }])
+    .unwrap();
+    let strict_policy = ZodiacDailyCapPolicy {
+        token: usdc.to_checksum(None),
+        daily_limit_raw: "100000000".into(),
+        spent_today_raw: "40000000".into(),
+        allowed_targets: vec![
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(Erc20::transferCall::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!(
+                    "0x{}",
+                    hex::encode(IClearSignAbi::increaseAllowanceCall::SELECTOR)
+                ),
+            },
+            AllowedTargetSelector {
+                target: usdc.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(IClearSignAbi::permitCall::SELECTOR)),
+            },
+            AllowedTargetSelector {
+                target: other_tok.to_checksum(None),
+                selector_hex: format!("0x{}", hex::encode(Erc20::approveCall::SELECTOR)),
+            },
+        ],
+        forbid_delegatecall: true,
+        forbid_unlimited_approval: true,
+    };
+    let nested_stx = SafeTxInput {
+        chain_id: 8_453,
+        safe_address: safe_addr.to_checksum(None),
+        to: SAFE_MULTISEND_CALL_ONLY_V141.to_checksum(None),
+        value_wei: "0".into(),
+        data_hex: format!("0x{}", hex::encode(&outer_batch)),
+        operation: 1,
+        safe_tx_gas: "0".into(),
+        base_gas: "0".into(),
+        gas_price: "0".into(),
+        gas_token: Address::ZERO.to_checksum(None),
+        refund_receiver: Address::ZERO.to_checksum(None),
+        nonce: 3,
+    };
+    let nested_dec = preview_safe_tx(&SafeTxPreviewRequest {
+        safe_tx: nested_stx,
+        policy: Some(strict_policy.clone()),
+        recovery: None,
+    })
+    .unwrap()
+    .policy_decision
+    .unwrap();
+    assert!(!nested_dec.allowed_within_daily_cap && nested_dec.requires_owner_quorum);
+    assert_eq!(nested_dec.signer_tier, "owner_quorum_required");
+
+    // P1-1e: increaseAllowance, permit, non-zero ETH value under ERC-20 policy, and foreign ERC-20 all escalate
+    let inc_data = IClearSignAbi::increaseAllowanceCall {
+        spender: vault,
+        addedValue: U256::from(70_000_000u64),
+    }
+    .abi_encode();
+    let permit_data = IClearSignAbi::permitCall {
+        owner: safe_addr,
+        spender: vault,
+        value: U256::from(70_000_000u64),
+        deadline: U256::from(1_900_000_000u64),
+        v: 27,
+        r: B256::repeat_byte(0x11),
+        s: B256::repeat_byte(0x22),
+    }
+    .abi_encode();
+    let foreign_approve = Erc20::approveCall {
+        spender: vault,
+        value: U256::from(10u64),
+    }
+    .abi_encode();
+    for (target, value_wei, data) in [
+        (usdc, "0", inc_data),
+        (usdc, "0", permit_data),
+        (usdc, "1", small_transfer),
+        (other_tok, "0", foreign_approve),
+    ] {
+        let stx = SafeTxInput {
+            chain_id: 8_453,
+            safe_address: safe_addr.to_checksum(None),
+            to: target.to_checksum(None),
+            value_wei: value_wei.into(),
+            data_hex: format!("0x{}", hex::encode(&data)),
+            operation: 0,
+            safe_tx_gas: "0".into(),
+            base_gas: "0".into(),
+            gas_price: "0".into(),
+            gas_token: Address::ZERO.to_checksum(None),
+            refund_receiver: Address::ZERO.to_checksum(None),
+            nonce: 4,
+        };
+        let dec = preview_safe_tx(&SafeTxPreviewRequest {
+            safe_tx: stx,
+            policy: Some(strict_policy.clone()),
+            recovery: None,
+        })
+        .unwrap()
+        .policy_decision
+        .unwrap();
+        assert!(!dec.allowed_within_daily_cap && dec.requires_owner_quorum);
+        assert_eq!(dec.signer_tier, "owner_quorum_required");
+    }
+
+    // P1-2a: hardware_sign_tx MUST reject Safe DELEGATECALL (operation == 1 to non-MultiSend target)
+    let signer = PrivateKeySigner::random();
+    let device_addr = signer.address().to_checksum(None);
+    let evil_safe_tx = SafeTxInput {
+        chain_id: 1,
+        safe_address: safe_addr.to_checksum(None),
+        to: evil.to_checksum(None),
+        value_wei: "0".into(),
+        data_hex: "0x".into(),
+        operation: 1,
+        safe_tx_gas: "0".into(),
+        base_gas: "0".into(),
+        gas_price: "0".into(),
+        gas_token: Address::ZERO.to_checksum(None),
+        refund_receiver: Address::ZERO.to_checksum(None),
+        nonce: 0,
+    };
+    let evil_hashes = compute_safe_tx_hashes(&evil_safe_tx).unwrap();
+    let (evil_decoded, _) = decode_calldata(1, evil, U256::ZERO, &[], None).unwrap();
+    let evil_binding = ClearSignReviewBinding::bind_digest(
+        1,
+        evil_hashes.safe_tx_hash,
+        evil_hashes.struct_hash,
+        &evil_decoded,
+        "0".into(),
+        "cloak-safe-v1.4.1/v1",
+    );
+    assert_eq!(
+        hardware_sign_tx(&HardwareSignTxRequest {
+            vendor: "ledger".into(),
+            model: "nano_x".into(),
+            transport: "usb_hid".into(),
+            firmware_version: "2.2.4".into(),
+            app_version: Some("1.12.0".into()),
+            account_index: 0,
+            device_address: device_addr.clone(),
+            binding: evil_binding,
+            tx: None,
+            safe_tx: Some(evil_safe_tx),
+            signature_hex: None,
+        })
+        .unwrap_err()
+        .place,
+        "safe delegatecall_forbidden"
+    );
+
+    // P1-2b: hardware_sign_tx MUST reject forged human_intent (even if local digest was recomputed over forged intent)
+    let real_tx = sample_tx(1, chains::ETHEREUM_USDC, U256::from(100u64), vec![]);
+    let real_preview = preview_clear_sign_offline(&ClearSignPreviewRequest {
+        tx: real_tx.clone(),
+        simulate: false,
+        owner_balance_raw: None,
+        security_profile: None,
+    })
+    .unwrap();
+    let (_, signing_hash) = cloak_wallet::clear_sign::encode_eip1559_for_signing(&real_tx).unwrap();
+    let mut forged_binding = real_preview.binding.clone();
+    forged_binding.human_intent.action_summary = "Revoke approval".into();
+    let forged_local = cloak_lean_interop::clear_sign::compute_local_clear_signing_digest(
+        &forged_binding.human_intent,
+        signing_hash.as_ref(),
+    );
+    forged_binding.local_clear_signing_digest_hex = format!("0x{}", hex::encode(forged_local));
+    assert_eq!(
+        hardware_sign_tx(&HardwareSignTxRequest {
+            vendor: "ledger".into(),
+            model: "nano_x".into(),
+            transport: "usb_hid".into(),
+            firmware_version: "2.2.4".into(),
+            app_version: Some("1.12.0".into()),
+            account_index: 0,
+            device_address: device_addr.clone(),
+            binding: forged_binding,
+            tx: Some(real_tx.clone()),
+            safe_tx: None,
+            signature_hex: None,
+        })
+        .unwrap_err()
+        .place,
+        "clear_sign review_intent_mismatch"
+    );
+
+    // P1-2c: Zero device_address and Trezor > 1024B calldata MUST fail closed
+    assert_eq!(
+        hardware_sign_tx(&HardwareSignTxRequest {
+            vendor: "ledger".into(),
+            model: "nano_x".into(),
+            transport: "usb_hid".into(),
+            firmware_version: "2.2.4".into(),
+            app_version: Some("1.12.0".into()),
+            account_index: 0,
+            device_address: Address::ZERO.to_checksum(None),
+            binding: real_preview.binding,
+            tx: Some(real_tx),
+            safe_tx: None,
+            signature_hex: None,
+        })
+        .unwrap_err()
+        .place,
+        "hw tx addr"
+    );
+    let oversized_tx = sample_tx(1, chains::ETHEREUM_USDC, U256::ZERO, vec![0xab; 1025]);
+    assert_eq!(
+        trezor_build_sign_eip1559_packets(0, &oversized_tx)
+            .unwrap_err()
+            .place,
+        "trezor tx calldata_too_large"
+    );
+
+    // P1-2d: ledger_unframe_hid_packets MUST reject tampered channel or tag on continuation packets (idx >= 1)
+    let long_apdu = vec![0x42u8; 100];
+    let mut bad_chan = ledger_frame_hid_packets(&long_apdu);
+    assert!(bad_chan.len() >= 2);
+    bad_chan[1][0] = 0x02;
+    assert_eq!(
+        ledger_unframe_hid_packets(&bad_chan).unwrap_err().place,
+        "ledger hid hdr"
+    );
+    let mut bad_tag = ledger_frame_hid_packets(&long_apdu);
+    bad_tag[1][2] = 0x06;
+    assert_eq!(
+        ledger_unframe_hid_packets(&bad_tag).unwrap_err().place,
+        "ledger hid hdr"
+    );
+
+    // P1-4: Zero chain_id and gas_limit < 21_000 MUST fail closed
+    let mut zero_chain_tx = sample_tx(1, chains::ETHEREUM_USDC, U256::ZERO, vec![]);
+    zero_chain_tx.chain_id = 0;
+    assert_eq!(
+        preview_clear_sign_offline(&ClearSignPreviewRequest {
+            tx: zero_chain_tx,
+            simulate: false,
+            owner_balance_raw: None,
+            security_profile: None,
+        })
+        .unwrap_err()
+        .place,
+        "clear_sign chain_id"
+    );
+    let mut low_gas_tx = sample_tx(1, chains::ETHEREUM_USDC, U256::ZERO, vec![]);
+    low_gas_tx.gas_limit = 20_999;
+    assert_eq!(
+        preview_clear_sign_offline(&ClearSignPreviewRequest {
+            tx: low_gas_tx,
+            simulate: false,
+            owner_balance_raw: None,
+            security_profile: None,
+        })
+        .unwrap_err()
+        .place,
+        "clear_sign gas_limit"
+    );
 }
