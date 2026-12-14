@@ -1,0 +1,409 @@
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+use axum::{Router, extract::Json, http::{StatusCode, header::LOCATION}, routing::post};
+use cloak_core::poidh::{
+    OnChainBountyStage, PoidhCanonicalId, PoidhError, PoidhExpectedSnapshot, PoidhMcpContext,
+    PoidhNetwork, PoidhRpcPolicy, PoidhVerificationStatus, REMOTE_MCP_POIDH_READ_TOOLS,
+    decode_bounty_tuple, decode_uint256_word, decode_voting_tracker, dispatch_poidh_mcp_tool,
+    encode_address_call, encode_empty_call, encode_uint256_call, format_wei_exact,
+    function_selector, poidh_v3_contract_registry, preflight_proof_bytes, preflight_proof_file,
+    query_pending_withdrawals, validate_proof_url, verify_bounty_on_chain,
+};
+use cloak_core::{
+    SecurityProfile, all_domain_mcp_tool_definitions, domain_mcp_registry, is_remote_mcp_safe_tool,
+};
+use serde_json::{Value, json};
+
+fn pad_u64(v: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..32].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+fn pad_address(addr: &str) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    let raw = hex::decode(addr.trim_start_matches("0x")).unwrap();
+    w[12..32].copy_from_slice(&raw);
+    w
+}
+
+fn encode_abi_string_tail(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let padded_len = bytes.len().div_ceil(32) * 32;
+    let mut out = Vec::with_capacity(32 + padded_len);
+    out.extend_from_slice(&pad_u64(bytes.len() as u64));
+    out.extend_from_slice(bytes);
+    out.resize(32 + padded_len, 0);
+    out
+}
+
+fn encode_bounty_tuple(
+    id: u64,
+    issuer: &str,
+    name: &str,
+    desc: &str,
+    amount_u64: u64,
+    claimer: &str,
+    created_at: u64,
+    claim_id: u64,
+) -> Vec<u8> {
+    let name_tail = encode_abi_string_tail(name);
+    let desc_tail = encode_abi_string_tail(desc);
+    let name_offset = 8u64 * 32;
+    let desc_offset = name_offset + name_tail.len() as u64;
+    let mut out = Vec::new();
+    out.extend_from_slice(&pad_u64(id));
+    out.extend_from_slice(&pad_address(issuer));
+    out.extend_from_slice(&pad_u64(name_offset));
+    out.extend_from_slice(&pad_u64(desc_offset));
+    out.extend_from_slice(&pad_u64(amount_u64));
+    out.extend_from_slice(&pad_address(claimer));
+    out.extend_from_slice(&pad_u64(created_at));
+    out.extend_from_slice(&pad_u64(claim_id));
+    out.extend_from_slice(&name_tail);
+    out.extend_from_slice(&desc_tail);
+    out
+}
+
+fn png_with_exif_and_text() -> Vec<u8> {
+    fn chunk(ctype: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&chunk(b"IHDR", &[0u8; 13]));
+    png.extend_from_slice(&chunk(b"eXIf", b"GPSLatitude=37.7749"));
+    png.extend_from_slice(&chunk(b"tEXt", b"Author\0Alice"));
+    png.extend_from_slice(&chunk(b"IEND", &[]));
+    png
+}
+
+#[test]
+fn canonical_id_and_contract_registry_enforce_v3_boundaries() {
+    let reg = poidh_v3_contract_registry();
+    assert_eq!(reg.len(), 3);
+    assert_eq!(PoidhNetwork::Ethereum.v3_core_contract(), "0xE731dFadBFf20542E10D09D26Fc71445C70d4232");
+    assert_eq!(PoidhNetwork::Base.v3_core_contract(), "0x5555Fa783936C260f77385b4E153B9725feF1719");
+    assert_eq!(PoidhNetwork::Arbitrum.v3_core_contract(), "0x5555Fa783936C260f77385b4E153B9725feF1719");
+
+    let base = PoidhCanonicalId::parse_link("https://poidh.xyz/base/bounty/1271/").unwrap();
+    assert_eq!(base.network, PoidhNetwork::Base);
+    assert_eq!(base.chain_id, 8453);
+    assert_eq!(base.contract_id, 285);
+
+    assert!(matches!(PoidhCanonicalId::parse_link("https://poidh.xyz/degen/bounty/999"), Err(PoidhError::RetiredNetwork)));
+    assert!(matches!(PoidhCanonicalId::parse_link("https://poidh.xyz/base/bounty/986"), Err(PoidhError::LegacyV2)));
+    assert!(matches!(PoidhCanonicalId::parse_link("https://poidh.xyz/arbitrum/bounty/180"), Err(PoidhError::LegacyV2)));
+    assert!(matches!(PoidhCanonicalId::parse_link("https://poidh.xyz/optimism/bounty/10"), Err(PoidhError::UnsupportedNetwork)));
+    assert!(matches!(PoidhCanonicalId::parse_link("http://poidh.xyz/base/bounty/1271"), Err(PoidhError::InvalidLink)));
+}
+
+#[test]
+fn abi_encoding_decoding_and_lossless_wei_formatting() {
+    let sel_pw = function_selector("pendingWithdrawals(address)");
+    let call_pw = encode_address_call("pendingWithdrawals(address)", "0x1111111111111111111111111111111111111111").unwrap();
+    assert!(call_pw.starts_with(&format!("0x{}", hex::encode(sel_pw))));
+    assert_eq!(call_pw.len(), 2 + 72);
+    assert!(encode_address_call("pendingWithdrawals(address)", "not-an-address").is_err());
+
+    let call_b = encode_uint256_call("bounties(uint256)", 285);
+    assert_eq!(call_b.len(), 2 + 72);
+    assert_eq!(encode_empty_call("MIN_BOUNTY_AMOUNT()").len(), 2 + 8);
+
+    let tuple = encode_bounty_tuple(
+        285,
+        "0x1111111111111111111111111111111111111111",
+        "Trailhead sign",
+        "Clear daylight photo",
+        1_500_000_000_000_000_000,
+        "0x0000000000000000000000000000000000000000",
+        1_760_000_000,
+        0,
+    );
+    let decoded = decode_bounty_tuple(&tuple).unwrap();
+    assert_eq!(decoded.id, 285);
+    assert_eq!(decoded.issuer, "0x1111111111111111111111111111111111111111");
+    assert_eq!(decoded.name, "Trailhead sign");
+    assert_eq!(decoded.description, "Clear daylight photo");
+    assert_eq!(decoded.amount_wei, "1500000000000000000");
+    assert_eq!(format_wei_exact(&decoded.amount_wei), "1.5 ETH");
+    assert_eq!(format_wei_exact("1"), "0.000000000000000001 ETH");
+    assert_eq!(format_wei_exact("12345678912345678901234567"), "12,345,678.912345678901234567 ETH");
+
+    // Truncated ABI payload must fail cleanly.
+    assert!(decode_bounty_tuple(&tuple[..64]).is_err());
+
+    let mut vt = Vec::new();
+    vt.extend_from_slice(&pad_u64(100));
+    vt.extend_from_slice(&pad_u64(25));
+    vt.extend_from_slice(&pad_u64(1_797_180_000));
+    let tracker = decode_voting_tracker(&vt).unwrap();
+    assert_eq!(tracker.yes_wei, "100");
+    assert_eq!(tracker.no_wei, "25");
+    assert_eq!(tracker.deadline_unix, 1_797_180_000);
+    assert_eq!(decode_uint256_word(&pad_u64(42)).unwrap(), "42");
+}
+
+#[test]
+fn proof_url_and_local_exif_disclosure_preflight() {
+    assert!(validate_proof_url("https://example.org/proof.png").unwrap().allowed);
+    assert!(validate_proof_url("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi").unwrap().allowed);
+    assert!(validate_proof_url("javascript:alert(1)").is_err());
+    assert!(validate_proof_url("http://example.org/proof.png").is_err());
+    assert!(validate_proof_url("https://127.0.0.1/internal").is_err());
+    assert!(validate_proof_url("https://user:pass@example.org/proof.png").is_err());
+
+    let raw_png = png_with_exif_and_text();
+    let (scrubbed, report) = preflight_proof_bytes(&raw_png, "image/png", "photo.png", &[], &[]).unwrap();
+    assert!(report.ready);
+    assert!(report.metadata_report.scrubbed);
+    assert!(report.metadata_report.removed_fields.contains(&"eXIf".to_string()));
+    assert!(report.metadata_report.removed_fields.contains(&"tEXt".to_string()));
+    assert_ne!(report.original_sha256, report.scrubbed_sha256);
+    assert!(scrubbed.len() < raw_png.len());
+
+    // Text proof containing private term + email must be blocked.
+    let leaky = b"Submit for Project Aurora contact alice@northwind.example.com";
+    let (_, leaky_report) = preflight_proof_bytes(
+        leaky,
+        "text/plain",
+        "notes.txt",
+        &["Project Aurora".to_string()],
+        &[],
+    )
+    .unwrap();
+    assert!(!leaky_report.ready);
+    assert!(!leaky_report.blockers.is_empty());
+
+    // Secret files (.env) and symlinks must be refused by preflight_proof_file.
+    let tmp = tempfile::tempdir().unwrap();
+    let env_file = tmp.path().join(".env");
+    std::fs::write(&env_file, b"SECRET=1").unwrap();
+    assert!(matches!(preflight_proof_file(&env_file, &[], &[], None), Err(PoidhError::UnsafePath(_))));
+
+    let src_png = tmp.path().join("cleanme.png");
+    let out_png = tmp.path().join("scrubbed.png");
+    std::fs::write(&src_png, &raw_png).unwrap();
+    let saved = preflight_proof_file(&src_png, &[], &[], Some(&out_png)).unwrap();
+    assert!(saved.ready);
+    assert!(saved.exported_path.is_some());
+    assert!(out_png.exists());
+}
+
+#[tokio::test]
+async fn live_mock_rpc_verifies_bounty_detects_mismatches_blocks_spoofs_and_reads_withdrawals() {
+    let issuer = "0x1111111111111111111111111111111111111111";
+    let tuple_hex = format!(
+        "0x{}",
+        hex::encode(encode_bounty_tuple(
+            285,
+            issuer,
+            "Trailhead",
+            "Take photo",
+            1_000_000_000_000_000_000,
+            "0x0000000000000000000000000000000000000000",
+            1_760_000_000,
+            0,
+        ))
+    );
+    let zero_word = format!("0x{}", hex::encode(pad_u64(0)));
+    let min_bounty = format!("0x{}", hex::encode(pad_u64(1_000_000_000_000_000)));
+    let min_contrib = format!("0x{}", hex::encode(pad_u64(10_000_000_000_000)));
+    let pending_eth = format!("0x{}", hex::encode(pad_u64(250_000_000_000_000_000)));
+    let tracker_hex = format!("0x{}{}{}", hex::encode(pad_u64(0)), hex::encode(pad_u64(0)), hex::encode(pad_u64(0)));
+
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_clone = Arc::clone(&redirect_hits);
+
+    let t_hex = tuple_hex.clone();
+    let z_word = zero_word.clone();
+    let mb = min_bounty.clone();
+    let mc = min_contrib.clone();
+    let pw = pending_eth.clone();
+    let tr = tracker_hex.clone();
+
+    let app = Router::new()
+        .route(
+            "/rpc",
+            post(move |Json(reqs): Json<Vec<Value>>| {
+                let (t_hex, z_word, mb, mc, pw, tr) = (
+                    t_hex.clone(),
+                    z_word.clone(),
+                    mb.clone(),
+                    mc.clone(),
+                    pw.clone(),
+                    tr.clone(),
+                );
+                async move {
+                    let mut out = Vec::new();
+                    for req in reqs {
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = if method == "eth_chainId" {
+                            "0x2105".to_string()
+                        } else {
+                            let data = req["params"][0]["data"].as_str().unwrap_or("");
+                            if data.starts_with(&encode_empty_call("MIN_BOUNTY_AMOUNT()")) {
+                                mb.clone()
+                            } else if data.starts_with(&encode_empty_call("MIN_CONTRIBUTION()")) {
+                                mc.clone()
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("pendingWithdrawals(address)")))) {
+                                pw.clone()
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("bountyCurrentVotingClaim(uint256)")))) {
+                                z_word.clone()
+                            } else if data.starts_with(&format!("0x{}", hex::encode(function_selector("bountyVotingTracker(uint256)")))) {
+                                tr.clone()
+                            } else {
+                                t_hex.clone()
+                            }
+                        };
+                        out.push(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                    }
+                    Json(out)
+                }
+            }),
+        )
+        .route(
+            "/wrong-chain",
+            post(|| async { Json(vec![json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"})]) }),
+        )
+        .route(
+            "/redirect",
+            post(|| async { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, "/followed")]) }),
+        )
+        .route(
+            "/followed",
+            post(move || {
+                let hits = Arc::clone(&redirect_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let id = PoidhCanonicalId::parse_link("https://poidh.xyz/base/bounty/1271").unwrap();
+    let policy = PoidhRpcPolicy {
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        rpc_url_override: Some(format!("http://{addr}/rpc")),
+        allow_loopback_rpc_for_test: true,
+    };
+
+    // Exact match -> Verified
+    let expected = PoidhExpectedSnapshot {
+        issuer: Some(issuer.to_string()),
+        amount_wei: Some("1000000000000000000".to_string()),
+        stage: Some("Open".to_string()),
+    };
+    let ok = verify_bounty_on_chain(&id, Some(&expected), &policy).await.unwrap();
+    assert_eq!(ok.status, PoidhVerificationStatus::Verified);
+    assert_eq!(ok.on_chain_stage, Some(OnChainBountyStage::Open));
+    assert_eq!(ok.on_chain_amount_eth.as_deref(), Some("1 ETH"));
+    assert_eq!(ok.min_bounty_wei.as_deref(), Some("1000000000000000"));
+    assert!(ok.mismatches.is_empty());
+
+    // Tampered indexed amount + issuer -> Mismatch
+    let tampered = PoidhExpectedSnapshot {
+        issuer: Some("0x2222222222222222222222222222222222222222".to_string()),
+        amount_wei: Some("999000000000000000000".to_string()),
+        stage: Some("Open".to_string()),
+    };
+    let bad = verify_bounty_on_chain(&id, Some(&tampered), &policy).await.unwrap();
+    assert_eq!(bad.status, PoidhVerificationStatus::Mismatch);
+    assert_eq!(bad.mismatches.len(), 2);
+
+    // Pending withdrawal lookup
+    let w = query_pending_withdrawals(PoidhNetwork::Base, issuer, &policy).await.unwrap();
+    assert!(w.has_withdrawable);
+    assert_eq!(w.amount_eth, "0.25 ETH");
+
+    // Wrong chainId spoof must fail closed
+    let mut wrong_chain_policy = policy.clone();
+    wrong_chain_policy.rpc_url_override = Some(format!("http://{addr}/wrong-chain"));
+    assert!(matches!(verify_bounty_on_chain(&id, None, &wrong_chain_policy).await, Err(PoidhError::RpcDecode(_))));
+
+    // HTTP 307 redirect must be refused without following
+    let mut redir_policy = policy.clone();
+    redir_policy.rpc_url_override = Some(format!("http://{addr}/redirect"));
+    assert!(matches!(verify_bounty_on_chain(&id, None, &redir_policy).await, Err(PoidhError::RpcUnavailable(_))));
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+    // Production SSRF check refuses loopback RPC when allow_loopback_rpc_for_test is false
+    let mut ssrf_policy = policy.clone();
+    ssrf_policy.allow_loopback_rpc_for_test = false;
+    assert!(matches!(verify_bounty_on_chain(&id, None, &ssrf_policy).await, Err(PoidhError::Blocked(_))));
+
+    // LocalOnly & Offline block RPC fail-closed
+    let mut offline_policy = policy.clone();
+    offline_policy.offline = true;
+    assert!(matches!(verify_bounty_on_chain(&id, None, &offline_policy).await, Err(PoidhError::Blocked(_))));
+
+    let mut local_policy = policy;
+    local_policy.profile = SecurityProfile::LocalOnly;
+    assert!(matches!(verify_bounty_on_chain(&id, None, &local_policy).await, Err(PoidhError::Blocked(_))));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn poidh_mcp_tools_are_registered_read_only_and_block_remote_host_file_reads() {
+    let desc = domain_mcp_registry()
+        .iter()
+        .find(|d| d.domain_id == "poidh")
+        .expect("poidh registered in DOMAIN_REGISTRY");
+    assert!(desc.propose_tools.is_empty());
+    assert!(desc.remote_safe && !desc.remote_propose_safe);
+
+    let defs = all_domain_mcp_tool_definitions();
+    for tool in REMOTE_MCP_POIDH_READ_TOOLS {
+        assert!(defs.iter().any(|d| d["name"] == *tool), "missing MCP def {tool}");
+        assert!(is_remote_mcp_safe_tool(tool), "expected remote-safe read tool {tool}");
+    }
+
+    let ctx = PoidhMcpContext {
+        is_remote: true,
+        security_profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: true,
+        tor_socks_proxy: None,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    let status = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &ctx).await.unwrap();
+    assert_eq!(status["readOnly"], json!(true));
+    assert_eq!(status["canSign"], json!(false));
+    assert_eq!(status["contracts"].as_array().unwrap().len(), 3);
+
+    // Remote caller must be denied host filePath reads on cloak_poidh_preflight_proof
+    let err = dispatch_poidh_mcp_tool(
+        "cloak_poidh_preflight_proof",
+        &json!({"filePath": "/tmp/proof.png"}),
+        &ctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, 403);
+    assert_eq!(err.1, "remote_host_path_forbidden");
+
+    // Remote caller MAY validate a proof URL without touching host disk
+    let url_res = dispatch_poidh_mcp_tool(
+        "cloak_poidh_preflight_proof",
+        &json!({"proofUrl": "https://example.org/proof.png"}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(url_res["uploaded"], json!(false));
+    assert_eq!(url_res["urlReport"]["allowed"], json!(true));
+}

@@ -8,9 +8,9 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use cloak_core::{
     AiProfileCategory, AiProfileEntry, ContextPermissionScope, DomainMcpCallContext, ImdMcpContext,
-    PermissionCheckOutcome, PermissionDuration, PrivacyShield, ProjectProfile, SecurityProfile,
-    all_domain_mcp_tool_definitions, dispatch_domain_mcp_tool_sync, dispatch_imd_mcp_tool,
-    domain_needs_private_corpus, storage,
+    PermissionCheckOutcome, PermissionDuration, PoidhMcpContext, PrivacyShield, ProjectProfile,
+    SecurityProfile, all_domain_mcp_tool_definitions, dispatch_domain_mcp_tool_sync,
+    dispatch_imd_mcp_tool, dispatch_poidh_mcp_tool, domain_needs_private_corpus, storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -454,7 +454,49 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         }
                     }
                 }
-                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl")) => {
+                n if n.starts_with("cloak_poidh_") => {
+                    let is_remote = allowed_tools.is_some();
+                    let offline = backend.offline_session_enforced();
+                    let (profile, tor_port, tor_unix) = backend
+                        .taskmarket_runtime_context()
+                        .unwrap_or((SecurityProfile::LocalOnly, None, None));
+                    let eff_profile = if offline { SecurityProfile::LocalOnly } else { profile };
+                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, Some(eff_profile), offline) {
+                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
+                    } else {
+                        let required_scope = if n == "cloak_poidh_preflight_proof"
+                            && args.get("filePath").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                        {
+                            ContextPermissionScope::ReadLibraryFiles
+                        } else {
+                            ContextPermissionScope::ReadProjects
+                        };
+                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                            Ok(_) => {
+                                let private_corpus = if domain_needs_private_corpus(n) {
+                                    collect_private_corpus(backend)
+                                } else {
+                                    Vec::new()
+                                };
+                                let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
+                                let ctx = PoidhMcpContext {
+                                    is_remote,
+                                    security_profile: eff_profile,
+                                    offline,
+                                    prefer_tor: true,
+                                    tor_socks_proxy: tor_proxy.as_deref(),
+                                    private_terms: &[],
+                                    private_corpus: &private_corpus,
+                                };
+                                dispatch_poidh_mcp_tool(n, &args, &ctx)
+                                    .await
+                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh")) => {
                     let is_remote = allowed_tools.is_some();
                     let action = args.get("action").and_then(Value::as_str);
                     let required_scope: Option<ContextPermissionScope> = match n {

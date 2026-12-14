@@ -356,6 +356,8 @@ enum LocalContextAPI {
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let imd where imd.hasPrefix("cloak_imd_"):
                 outcome = await domainToolData(op: "imd.mcp_call", name: imd, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let poidh where poidh.hasPrefix("cloak_poidh_"):
+                outcome = await domainToolData(op: "poidh.mcp_call", name: poidh, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pearl where pearl.hasPrefix("cloak_pearl_"):
                 outcome = await pearlToolData(name: pearl, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case "cloak_regents_describe", "cloak_regents_prepare",
@@ -566,6 +568,7 @@ enum LocalContextAPI {
         let scope: AgentPermissionScope = switch name {
         case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_notebook_attach_file": .readLibraryFiles
+        case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): .readLibraryFiles
         case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal": .writeDrafts
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
@@ -594,6 +597,10 @@ enum LocalContextAPI {
                     let probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                } else if name == "cloak_poidh_preflight_proof" {
+                    let probe = "\((args["proofUrl"] as? String) ?? "") \((args["filePath"] as? String) ?? "")"
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
             }
             guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
@@ -617,7 +624,7 @@ enum LocalContextAPI {
                     "secret_detected", "handoff_secret_detected", "handoff_tampered_or_stale",
                     "handoff_unreadable_or_symlink", "handoff_not_regular_file", "security_profile_blocked",
                     "offline_session_blocked", "tor_only_clearnet_blocked", "remote_mcp_tool_forbidden",
-                    "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
+                    "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift", "imd_blocked", "poidh_blocked",
                 ].contains(err.code)
                 return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
             }

@@ -1,9 +1,11 @@
+import AppKit
 import CloakChat
 import SwiftUI
 
 struct PoidhWorkspaceView: View {
     let store: PoidhStore
     let connection: WorkReadConnection
+    let policy: PoidhPolicyContext
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
@@ -18,6 +20,7 @@ struct PoidhWorkspaceView: View {
         PoidhBrowser(
             store: store,
             connection: connection,
+            policy: policy,
             networkNotice: networkNotice,
             chatAvailable: chatAvailable,
             onExternalURL: onExternalURL,
@@ -34,10 +37,13 @@ struct PoidhWorkspaceView: View {
 struct PoidhBrowser: View {
     @Bindable var store: PoidhStore
     let connection: WorkReadConnection
+    let policy: PoidhPolicyContext
     let networkNotice: String?
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
+    @State private var withdrawalAddress = ""
+    @State private var withdrawalNetwork: PoidhID.Network = .base
     private var busy: Bool { store.request != nil }
 
     private func scheduleDates(review: [PoidhBounty]) -> [Date] {
@@ -234,14 +240,20 @@ struct PoidhBrowser: View {
                             ForEach(results) { bounty in listing(bounty, compact: compact, now: now) }
                         }
                     }
+                    Section { withdrawalDisclosure(compact: compact) }
                 }
                 .formStyle(.grouped).scrollContentBackground(.hidden)
             } else {
-                ContentUnavailableView("POIDH", systemImage: "photo.on.rectangle.angled",
-                    description: Text(verbatim: store.search.isEmpty
-                        ? "Browse proof bounties on Ethereum, Base and Arbitrum. Pin one to compare two side by side."
-                        : "Load bounties first to search loaded titles and requirements, or paste a canonical https://poidh.xyz/… link."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    ContentUnavailableView("POIDH", systemImage: "photo.on.rectangle.angled",
+                        description: Text(verbatim: store.search.isEmpty
+                            ? "Browse proof bounties on Ethereum, Base and Arbitrum. Pin one to compare two side by side."
+                            : "Load bounties first to search loaded titles and requirements, or paste a canonical https://poidh.xyz/… link."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
+                    withdrawalDisclosure(compact: compact)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                }
             }
         }
     }
@@ -314,7 +326,19 @@ struct PoidhBrowser: View {
                     Button(bounty.claimCount == nil && !bounty.detailUnavailable ? "Load details" : "Refresh details") {
                         store.start(.detail(bounty.id))
                     }.controlSize(.small).disabled(busy).fixedSize().accessibilityLabel("Read details for \(bounty.id.label) from POIDH")
+                    Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") {
+                        Task { await store.verifyOnChain(bounty, policy: policy) }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || store.verifyingIDs.contains(bounty.id))
+                    .fixedSize()
+                    .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
                 }
+            }
+            if let verification = store.verifications[bounty.id] {
+                chainVerificationBanner(verification)
+            } else if let err = store.verificationErrors[bounty.id] {
+                Text(verbatim: "Chain check failed: \(err)").font(.caption).foregroundStyle(.secondary)
             }
             TMFlowLayout(spacing: 8, lineSpacing: 4) {
                 Text(bounty.reward).fontWeight(.semibold).monospacedDigit().textSelection(.enabled)
@@ -368,11 +392,16 @@ struct PoidhBrowser: View {
             if bounty.detailUnavailable {
                 Text("Details unavailable. Refresh details before drafting.").foregroundStyle(.secondary)
             } else if let brief = bounty.brief {
-                Button("Open unsent brief in Chat") { openChat(bounty.id, brief) }
-                    .help("Opens these requirements in a fresh isolated local Chat draft. Review before sending.")
-                    .buttonStyle(.cloakProminent).disabled(busy)
-                    .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
-                    .accessibilityLabel("Open unsent \(bounty.id.label) proof brief in local Chat")
+                TMFlowLayout(spacing: 8) {
+                    Button("Open unsent brief in Chat") { openChat(bounty.id, brief) }
+                        .help("Opens these requirements in a fresh isolated local Chat draft. Review before sending.")
+                        .buttonStyle(.cloakProminent).disabled(busy)
+                        .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
+                        .accessibilityLabel("Open unsent \(bounty.id.label) proof brief in local Chat")
+                    Button(store.checkingProof ? "Checking…" : "Check Proof File…") { pickProofFile(for: bounty.id) }
+                        .disabled(store.checkingProof)
+                        .help("Runs local EXIF/metadata scrubbing and secret/PII disclosure checks. Nothing is uploaded.")
+                }
                 if !chatAvailable {
                     TMFlowLayout(spacing: 8) {
                         Button("Open Chat") { openChat(bounty.id, nil) }.buttonStyle(.link).disabled(busy).fixedSize()
@@ -385,8 +414,101 @@ struct PoidhBrowser: View {
                 Text(bounty.stage == .open ? "No proof description listed." : "Closed to new submissions.")
                     .foregroundStyle(.secondary)
             }
+            if store.proofBountyID == bounty.id {
+                if let report = store.proofPreflight {
+                    proofPreflightBanner(report, bountyID: bounty.id)
+                } else if let err = store.proofError {
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func chainVerificationBanner(_ v: PoidhChainVerificationDTO) -> some View {
+        let tone: Tone = v.status == "verified" ? .ready : v.status == "mismatch" ? .blocked : .attention
+        let label = v.status == "verified" ? "Chain-verified" : v.status == "mismatch" ? "Chain mismatch" : "Not on chain"
+        VStack(alignment: .leading, spacing: 4) {
+            TMFlowLayout(spacing: 6) {
+                StatusPill(label, tone, symbol: v.status == "verified" ? "checkmark.shield" : "exclamationmark.triangle").fixedSize()
+                Text(verbatim: "\(v.verifiedViaTor ? "Tor" : "Direct HTTPS") · v3 \(v.contractAddress.prefix(10))…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let stage = v.onChainStage, let eth = v.onChainAmountEth {
+                Text(verbatim: "On-chain: \(stage) · \(eth)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            ForEach(v.mismatches, id: \.self) { msg in
+                Text(verbatim: msg).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func withdrawalDisclosure(compact: Bool) -> some View {
+        DisclosureGroup("Check withdrawable ETH (v3 pull-payment)") {
+            VStack(alignment: .leading, spacing: 8) {
+                rowLayout(compact) {
+                    TextField("0x EVM address", text: $withdrawalAddress).textFieldStyle(.roundedBorder)
+                    Picker("Chain", selection: $withdrawalNetwork) {
+                        ForEach(PoidhID.Network.allCases) { net in Text(net.name).tag(net) }
+                    }.labelsHidden().fixedSize()
+                    Button(store.checkingWithdrawal ? "Checking…" : "Check") {
+                        Task { await store.checkPendingWithdrawals(network: withdrawalNetwork, address: withdrawalAddress, policy: policy) }
+                    }
+                    .disabled(store.checkingWithdrawal || networkNotice != nil || withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize()
+                }
+                if let check = store.withdrawalCheck {
+                    Text(verbatim: "\(check.network.capitalized) pendingWithdrawals: \(check.amountEth) (\(check.verifiedViaTor ? "Tor" : "Direct HTTPS"))")
+                        .font(.caption).monospacedDigit()
+                } else if let err = store.withdrawalError {
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func proofPreflightBanner(_ report: PoidhProofFileReportDTO, bountyID: PoidhID) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TMFlowLayout(spacing: 6) {
+                StatusPill(report.ready ? "Proof clean" : "Disclosure blocked", report.ready ? .ready : .blocked).fixedSize()
+                Text(verbatim: "\(report.fileName) (\(report.format)) · SHA-256 \(report.scrubbedSha256.prefix(12))…")
+                    .font(.caption).foregroundStyle(.secondary)
+                if report.ready, let src = store.proofSourcePath {
+                    Button("Save Scrubbed Copy…") { saveScrubbedProofCopy(for: bountyID, sourcePath: src, suggestedName: report.fileName) }
+                        .controlSize(.small).fixedSize()
+                }
+            }
+            if !report.metadataReport.removedFields.isEmpty {
+                Text(verbatim: "Stripped metadata: \(report.metadataReport.removedFields.joined(separator: ", "))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let exported = report.exportedPath {
+                Text(verbatim: "Saved scrubbed copy: \(exported)").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(report.blockers, id: \.self) { blocker in
+                Text(verbatim: blocker).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func pickProofFile(for bountyID: PoidhID) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await store.preflightProofFile(for: bountyID, sourcePath: url.path, privateTerms: policy.privateTerms) }
+        }
+    }
+
+    private func saveScrubbedProofCopy(for bountyID: PoidhID, sourcePath: String, suggestedName: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "scrubbed-\(suggestedName)"
+        if panel.runModal() == .OK, let dest = panel.url {
+            Task { await store.preflightProofFile(for: bountyID, sourcePath: sourcePath, exportPath: dest.path, privateTerms: policy.privateTerms) }
+        }
     }
 }
 

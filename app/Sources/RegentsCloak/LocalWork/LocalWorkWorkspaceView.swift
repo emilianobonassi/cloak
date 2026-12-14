@@ -185,9 +185,22 @@ struct LocalWorkWorkspaceView: View {
         case .poidh:
             let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                 allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
+            let poidhTerms = ProjectProfileResolver
+                .mergedPrivateTermsRaw(active: settings.activeProjectProfile, globalTermsRaw: settings.doorPrivateTerms)
+                .split { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 }
+            let poidhPolicy = PoidhPolicyContext(
+                securityProfile: settings.effectiveSecurityProfile,
+                offlineSessionEnforced: settings.offlineSessionEnforced,
+                preferTor: settings.tokenTor,
+                torSocksProxy: supervisor.torSocket,
+                privateTerms: poidhTerms
+            )
             PoidhWorkspaceView(
                 store: poidh,
                 connection: poidhRoute,
+                policy: poidhPolicy,
                 chatAvailable: chatAvailable,
                 onExternalURL: { confirmExternalURL = $0 }
             ) { id, brief in

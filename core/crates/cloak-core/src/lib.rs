@@ -75,6 +75,7 @@ pub mod privacy_shield;
 pub mod privacy_watcher;
 pub mod private_inbox;
 pub mod projects;
+pub mod poidh;
 pub mod provider_catalog;
 pub mod provider_registry;
 pub mod rag;
@@ -665,6 +666,15 @@ pub use pearl::{
     save_pearl_state, validate_custom_base_url, validate_json_against_schema,
     validate_pearl_endpoint_for_residency, validate_pearl_request_capabilities,
     validate_vision_image_data_uri,
+};
+pub use poidh::{
+    OnChainBounty, OnChainBountyStage, OnChainVoteTracker, PoidhCanonicalId,
+    PoidhChainVerification, PoidhContractDescriptor, PoidhError, PoidhExpectedSnapshot,
+    PoidhMcpContext, PoidhNetwork, PoidhPendingWithdrawal, PoidhProofPreflightReport,
+    PoidhProofUrlReport, PoidhRpcPolicy, PoidhVerificationStatus, REMOTE_MCP_POIDH_READ_TOOLS,
+    dispatch_poidh_mcp_tool, poidh_mcp_tool_definitions, poidh_v3_contract_registry,
+    preflight_proof_bytes, preflight_proof_file, query_pending_withdrawals, validate_proof_url,
+    verify_bounty_on_chain,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,

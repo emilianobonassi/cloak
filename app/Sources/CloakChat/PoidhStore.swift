@@ -1,4 +1,5 @@
 import CloakControl
+import CloakFFI
 import Foundation
 import Observation
 
@@ -117,6 +118,20 @@ public final class PoidhStore {
     public private(set) var removedPin: PoidhID?
     public var pin: PoidhID? { didSet { removedPin = nil } }
     public var focus: PoidhID? { didSet { if focus != nil { removedPin = nil } } }
+    public private(set) var verifications: [PoidhID: PoidhChainVerificationDTO] = [:]
+    public private(set) var verifyingIDs: Set<PoidhID> = []
+    public var verificationErrors: [PoidhID: String] = [:]
+    public private(set) var withdrawalCheck: PoidhPendingWithdrawalDTO?
+    public private(set) var checkingWithdrawal = false
+    public var withdrawalError: String?
+    public private(set) var proofPreflight: PoidhProofFileReportDTO?
+    public private(set) var proofBountyID: PoidhID?
+    public private(set) var proofSourcePath: String?
+    public private(set) var checkingProof = false
+    public var proofError: String?
+    private var verifyTokens: [PoidhID: UUID] = [:]
+    private var withdrawalToken: UUID?
+    private var proofToken: UUID?
 
     public init() {}
 
@@ -131,6 +146,12 @@ public final class PoidhStore {
         guard connection != next else { return }
         connection = next
         pending = nil
+        if !next.canRead {
+            verifyTokens.removeAll()
+            verifyingIDs.removeAll()
+            withdrawalToken = nil
+            checkingWithdrawal = false
+        }
         activeSession?.invalidateAndCancel()
         activeSession = next.session(.ephemeral)
     }
@@ -179,6 +200,10 @@ public final class PoidhStore {
                 if let current = focus, !recent.rows.contains(where: { $0.id == current }) { focus = nil }
             case .detail(let bounty):
                 details[bounty.id] = .success(bounty)
+                verifyTokens[bounty.id] = nil
+                verifyingIDs.remove(bounty.id)
+                verifications[bounty.id] = nil
+                verificationErrors[bounty.id] = nil
                 if page == nil { page = PoidhPage() }
                 if let index = page?.rows.firstIndex(where: { $0.id == bounty.id }) {
                     page?.rows[index] = bounty
@@ -216,5 +241,106 @@ public final class PoidhStore {
             }
         }
         if pending == item { pending = nil }
+    }
+
+    public func verifyOnChain(_ bounty: PoidhBounty, policy: PoidhPolicyContext) async {
+        guard connection.canRead else { return }
+        let token = UUID()
+        verifyTokens[bounty.id] = token
+        verifyingIDs.insert(bounty.id)
+        verificationErrors[bounty.id] = nil
+        struct VerifyParams: Encodable, Sendable {
+            let url, securityProfile, expectedIssuer, expectedAmountWei, expectedStage: String
+            let offlineSessionEnforced, preferTor: Bool
+            let torSocksProxy: String?
+        }
+        let params = VerifyParams(
+            url: bounty.id.url.absoluteString,
+            securityProfile: policy.securityProfile.rawValue,
+            expectedIssuer: bounty.issuer,
+            expectedAmountWei: bounty.amountWei,
+            expectedStage: bounty.stage.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            torSocksProxy: policy.torSocksProxy
+        )
+        do {
+            let result: PoidhChainVerificationDTO = try await CloakFFI.invokeDetached("poidh.verify_bounty", params: params)
+            guard verifyTokens[bounty.id] == token else { return }
+            verifications[bounty.id] = result
+        } catch let err as CloakFFIError {
+            guard verifyTokens[bounty.id] == token else { return }
+            verifications[bounty.id] = nil
+            verificationErrors[bounty.id] = err.message
+        } catch {
+            guard verifyTokens[bounty.id] == token else { return }
+            verifications[bounty.id] = nil
+            verificationErrors[bounty.id] = error.localizedDescription
+        }
+        if verifyTokens[bounty.id] == token { verifyingIDs.remove(bounty.id) }
+    }
+
+    public func checkPendingWithdrawals(network: PoidhID.Network, address: String, policy: PoidhPolicyContext) async {
+        guard connection.canRead else { return }
+        let token = UUID()
+        withdrawalToken = token
+        checkingWithdrawal = true
+        withdrawalError = nil
+        struct Params: Encodable, Sendable {
+            let network, address, securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let torSocksProxy: String?
+        }
+        let params = Params(
+            network: network.slug,
+            address: address.trimmingCharacters(in: .whitespacesAndNewlines),
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            torSocksProxy: policy.torSocksProxy
+        )
+        do {
+            let result: PoidhPendingWithdrawalDTO = try await CloakFFI.invokeDetached("poidh.pending_withdrawals", params: params)
+            guard withdrawalToken == token else { return }
+            withdrawalCheck = result
+        } catch let err as CloakFFIError {
+            guard withdrawalToken == token else { return }
+            withdrawalCheck = nil
+            withdrawalError = err.message
+        } catch {
+            guard withdrawalToken == token else { return }
+            withdrawalCheck = nil
+            withdrawalError = error.localizedDescription
+        }
+        if withdrawalToken == token { checkingWithdrawal = false }
+    }
+
+    public func preflightProofFile(for bountyID: PoidhID? = nil, sourcePath: String, exportPath: String? = nil, privateTerms: [String] = []) async {
+        let token = UUID()
+        proofToken = token
+        proofBountyID = bountyID
+        checkingProof = true
+        proofError = nil
+        struct Params: Encodable, Sendable {
+            let filePath: String
+            let exportPath: String?
+            let privateTerms: [String]
+        }
+        let params = Params(filePath: sourcePath, exportPath: exportPath, privateTerms: privateTerms)
+        do {
+            let resp: PoidhProofPreflightResponseDTO = try await CloakFFI.invokeDetached("poidh.preflight_proof", params: params)
+            guard proofToken == token else { return }
+            proofSourcePath = sourcePath
+            proofPreflight = resp.fileReport
+        } catch let err as CloakFFIError {
+            guard proofToken == token else { return }
+            proofPreflight = nil
+            proofError = err.message
+        } catch {
+            guard proofToken == token else { return }
+            proofPreflight = nil
+            proofError = error.localizedDescription
+        }
+        if proofToken == token { checkingProof = false }
     }
 }

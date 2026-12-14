@@ -69,6 +69,7 @@ public struct PoidhBounty: Identifiable, Sendable {
     }
 
     public let id: PoidhID
+    public let issuer, amountWei: String
     public let title, requirements, reward: String
     public let stage: Stage
     public let multiplayer, contributors, hasClaims: Bool
@@ -117,6 +118,8 @@ public struct PoidhBounty: Identifiable, Sendable {
 
         voteDeadline = row.deadline.flatMap { $0 > 1_577_836_800 && $0 < 4_102_444_800 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
         id = key
+        issuer = row.issuer
+        amountWei = row.amount
         title = cleanTitle
         requirements = row.description.trimmingCharacters(in: .whitespacesAndNewlines)
         reward = "\(Self.groupedETH(eth)) ETH"
@@ -186,4 +189,84 @@ public struct PoidhBounty: Identifiable, Sendable {
         \(String(decoding: data, as: UTF8.self))
         """
     }
+}
+
+public struct PoidhPolicyContext: Equatable, Sendable {
+    public let securityProfile: SecurityProfile
+    public let offlineSessionEnforced: Bool
+    public let preferTor: Bool
+    public let torSocksProxy: String?
+    public let privateTerms: [String]
+
+    public init(
+        securityProfile: SecurityProfile = .localOnly,
+        offlineSessionEnforced: Bool = false,
+        preferTor: Bool = true,
+        torSocksProxy: String? = nil,
+        privateTerms: [String] = []
+    ) {
+        self.securityProfile = securityProfile
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.preferTor = preferTor
+        self.torSocksProxy = torSocksProxy
+        self.privateTerms = privateTerms
+    }
+}
+
+public struct PoidhVoteTrackerDTO: Codable, Equatable, Sendable {
+    public let yesWei, noWei: String
+    public let deadlineUnix: UInt64
+}
+
+public struct PoidhChainVerificationDTO: Codable, Equatable, Sendable {
+    public let status, network, contractAddress, rpcEndpoint, checkedAtUtc: String
+    public let chainId, number, contractId: UInt64
+    public let verifiedViaTor: Bool
+    public let onChainStage, onChainIssuer, onChainAmountWei, onChainAmountEth, onChainClaimer: String?
+    public let onChainClaimId, votingClaimId: UInt64?
+    public let voteTracker: PoidhVoteTrackerDTO?
+    public let minBountyWei, minContributionWei: String?
+    public let mismatches: [String]
+}
+
+public struct PoidhPendingWithdrawalDTO: Codable, Equatable, Sendable {
+    public let network, contractAddress, address, amountWei, amountEth, rpcEndpoint, checkedAtUtc: String
+    public let chainId: UInt64
+    public let hasWithdrawable, verifiedViaTor: Bool
+}
+
+public struct PoidhProofMetadataReportDTO: Codable, Equatable, Sendable {
+    public let scrubbed: Bool
+    public let format: String
+    public let removedFields: [String]
+    public let warning: String?
+}
+
+public struct PoidhProofLeakScanDTO: Codable, Equatable, Sendable {
+    public let passed: Bool
+    public let secretCount, piiCount: Int
+    public let binaryUnscanned: Bool
+    public let findings: [String]
+}
+
+public struct PoidhProofFileReportDTO: Codable, Equatable, Sendable {
+    public let ready: Bool
+    public let fileName, format, originalSha256, scrubbedSha256: String
+    public let originalSizeBytes, scrubbedSizeBytes: Int
+    public let metadataReport: PoidhProofMetadataReportDTO
+    public let leakScan: PoidhProofLeakScanDTO
+    public let exportedPath: String?
+    public let blockers: [String]
+}
+
+public struct PoidhProofUrlReportDTO: Codable, Equatable, Sendable {
+    public let allowed: Bool
+    public let scheme, normalizedUrl: String
+    public let warnings: [String]
+}
+
+public struct PoidhProofPreflightResponseDTO: Codable, Equatable, Sendable {
+    public let urlReport: PoidhProofUrlReportDTO?
+    public let fileReport: PoidhProofFileReportDTO?
+    public let uploaded: Bool
 }

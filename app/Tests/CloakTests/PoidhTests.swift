@@ -352,4 +352,82 @@ struct PoidhTests {
         #expect(store.pending == nil)
         #expect(store.page?.rows.count == 1)
     }
+
+    @Test("POIDH M2 FFI DTOs decode Rust camelCase payloads and PoidhBounty preserves issuer and raw wei")
+    func m2FfiDtosAndBountyRawFields() throws {
+        let id = try PoidhID(link: "https://poidh.xyz/base/bounty/1271")
+        let rec = try JSONDecoder().decode(
+            PoidhBounty.Record.self,
+            from: encodeJSON(poidhItemJSON(amount: "1500000000000000000", detail: true))
+        )
+        let bounty = try PoidhBounty(rec, expected: id)
+        #expect(bounty.issuer == "0x1111111111111111111111111111111111111111")
+        #expect(bounty.amountWei == "1500000000000000000")
+
+        let verifyJSON = #"""
+        {
+          "status": "verified",
+          "network": "base",
+          "chainId": 8453,
+          "number": 1271,
+          "contractId": 285,
+          "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": true,
+          "checkedAtUtc": "2026-12-14T00:00:00Z",
+          "onChainStage": "open",
+          "onChainIssuer": "0x1111111111111111111111111111111111111111",
+          "onChainAmountWei": "1500000000000000000",
+          "onChainAmountEth": "1.5 ETH",
+          "onChainClaimer": "0x0000000000000000000000000000000000000000",
+          "onChainClaimId": 0,
+          "votingClaimId": 0,
+          "voteTracker": { "yesWei": "0", "noWei": "0", "deadlineUnix": 0 },
+          "minBountyWei": "1000000000000000",
+          "minContributionWei": "10000000000000",
+          "mismatches": []
+        }
+        """#.data(using: .utf8)!
+        let decodedVerify = try JSONDecoder().decode(PoidhChainVerificationDTO.self, from: verifyJSON)
+        #expect(decodedVerify.status == "verified" && decodedVerify.verifiedViaTor && decodedVerify.onChainAmountEth == "1.5 ETH")
+
+        let withdrawJSON = #"""
+        {
+          "network": "base",
+          "chainId": 8453,
+          "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+          "address": "0x1111111111111111111111111111111111111111",
+          "amountWei": "250000000000000000",
+          "amountEth": "0.25 ETH",
+          "hasWithdrawable": true,
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": true,
+          "checkedAtUtc": "2026-12-14T00:00:00Z"
+        }
+        """#.data(using: .utf8)!
+        let decodedWithdraw = try JSONDecoder().decode(PoidhPendingWithdrawalDTO.self, from: withdrawJSON)
+        #expect(decodedWithdraw.hasWithdrawable && decodedWithdraw.amountEth == "0.25 ETH")
+
+        let preflightJSON = #"""
+        {
+          "urlReport": { "allowed": true, "scheme": "https", "normalizedUrl": "https://example.org/p.png", "warnings": [] },
+          "fileReport": {
+            "ready": true,
+            "fileName": "proof.png",
+            "format": "png",
+            "originalSizeBytes": 120,
+            "scrubbedSizeBytes": 80,
+            "originalSha256": "aaaa",
+            "scrubbedSha256": "bbbb",
+            "metadataReport": { "scrubbed": true, "format": "png", "removedFields": ["eXIf"], "warning": null },
+            "leakScan": { "passed": false, "secretCount": 0, "piiCount": 0, "binaryUnscanned": true, "findings": [] },
+            "exportedPath": null,
+            "blockers": []
+          },
+          "uploaded": false
+        }
+        """#.data(using: .utf8)!
+        let decodedPreflight = try JSONDecoder().decode(PoidhProofPreflightResponseDTO.self, from: preflightJSON)
+        #expect(decodedPreflight.fileReport?.ready == true && decodedPreflight.fileReport?.metadataReport.removedFields == ["eXIf"] && !decodedPreflight.uploaded)
+    }
 }

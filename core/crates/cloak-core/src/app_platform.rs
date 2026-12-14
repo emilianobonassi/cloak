@@ -34,6 +34,7 @@ use crate::notebooks::{
     notebook_mcp_tool_definitions,
 };
 use crate::pearl::{PEARL_MCP_READ_TOOLS, pearl_mcp_tool_definitions};
+use crate::poidh::{REMOTE_MCP_POIDH_READ_TOOLS, poidh_mcp_tool_definitions};
 use crate::regents_work::validate_tor_socks_proxy;
 use crate::remote_mcp::{
     REMOTE_MCP_ARKHAI_PROPOSE_TOOLS, REMOTE_MCP_ARKHAI_READ_TOOLS, REMOTE_MCP_CONTEXT_TOOLS,
@@ -732,6 +733,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "poidh",
+        display_name: "POIDH",
+        sphere: "localWork",
+        tab_id: "poidh",
+        posture_support: "torSupported",
+        prefixes: &["cloak_poidh_"],
+        read_tools: REMOTE_MCP_POIDH_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &["cloak_poidh_preflight_proof"],
+        remote_safe: true,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -772,6 +787,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(pearl_mcp_tool_definitions());
     out.extend(malibu_mcp_tool_definitions());
     out.extend(crate::yukon::yukon_mcp_tool_definitions());
+    out.extend(poidh_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }
