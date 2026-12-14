@@ -75,6 +75,18 @@ class GeminiWatchdogTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
             self.assertEqual(gw.main(), 1)
 
+    def test_gemini_request_uses_header_not_query_param_and_scrubs_errors(self) -> None:
+        secret = "AIzaSySyntheticTestKeyOnly987654321"
+        req = gw.build_gemini_request(secret, "gemini-2.5-pro", "diff")
+        self.assertNotIn("key=", req.full_url)
+        self.assertNotIn(secret, req.full_url)
+        self.assertEqual(req.get_header("X-goog-api-key"), secret)
+
+        dirty = f"HTTP Error 403 at https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key={secret} (x-goog-api-key: {secret})"
+        scrubbed = gw.scrub_secrets(dirty, secret)
+        self.assertNotIn(secret, scrubbed)
+        self.assertIn("[REDACTED]", scrubbed)
+
 
 if __name__ == "__main__":
     unittest.main()

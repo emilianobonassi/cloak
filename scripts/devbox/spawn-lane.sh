@@ -28,11 +28,27 @@ fi
 
 mkdir -p "${WORKTREE_ROOT}" "${CACHE_ROOT}/sccache" "${CACHE_ROOT}/cargo-registry" "${CACHE_ROOT}/cargo-git"
 
+: "${GH_TOKEN:?set GH_TOKEN}"
+
+ASKPASS_SCRIPT="$(mktemp)"
+chmod 700 "${ASKPASS_SCRIPT}"
+trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
+cat > "${ASKPASS_SCRIPT}" <<'EOF'
+#!/usr/bin/env sh
+case "$1" in
+  *Username*) printf '%s\n' "x-access-token" ;;
+  *Password*) printf '%s\n' "${GH_TOKEN:-}" ;;
+  *) printf '\n' ;;
+esac
+EOF
+
 if [ ! -d "${BASE_REPO}/.git" ]; then
-  git clone "https://x-access-token:${GH_TOKEN:?set GH_TOKEN}@github.com/regents-ai/cloak.git" "${BASE_REPO}"
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+    git clone "https://github.com/regents-ai/cloak.git" "${BASE_REPO}"
 fi
 
-git -C "${BASE_REPO}" fetch origin main
+GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS_SCRIPT}" \
+  git -C "${BASE_REPO}" fetch origin main
 if [ ! -d "${WT_DIR}" ]; then
   git -C "${BASE_REPO}" worktree add -B "${BRANCH}" "${WT_DIR}" origin/main
 fi
@@ -47,11 +63,12 @@ DOCKER_ARGS=(
   -v "${CACHE_ROOT}/sccache:/cache/sccache"
   -v "${CACHE_ROOT}/cargo-registry:/usr/local/cargo/registry"
   -v "${CACHE_ROOT}/cargo-git:/usr/local/cargo/git"
-  -e "GEMINI_API_KEY=${GEMINI_API_KEY:-}"
+  -e GEMINI_API_KEY
   -e "GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-}"
   -e "GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}"
   -e "GOOGLE_GENAI_USE_VERTEXAI=${GOOGLE_GENAI_USE_VERTEXAI:-false}"
-  -e "GH_TOKEN=${GH_TOKEN:?set GH_TOKEN}"
+  -e GH_TOKEN
+  -e "GIT_TERMINAL_PROMPT=0"
   -e "GIT_AUTHOR_NAME=Cloak Cloud Agent (${LANE})"
   -e "GIT_COMMITTER_NAME=Cloak Cloud Agent (${LANE})"
 )

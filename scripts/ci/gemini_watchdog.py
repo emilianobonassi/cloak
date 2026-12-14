@@ -122,10 +122,23 @@ def evaluate_verdict(pre_findings: list[dict], model_result: dict) -> dict:
     }
 
 
-def call_gemini(api_key: str, model: str, user_payload: str) -> dict:
+_URL_KEY_RE = re.compile(r"([?&]key=)[^&\s\"'>]+", re.IGNORECASE)
+_HEADER_KEY_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*)[^\s\"',}]+", re.IGNORECASE)
+
+
+def scrub_secrets(text: str, api_key: str = "") -> str:
+    """Scrub API keys from URL query strings, headers, and error messages before logging."""
+    cleaned = _URL_KEY_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _HEADER_KEY_RE.sub(r"\1[REDACTED]", cleaned)
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    return cleaned
+
+
+def build_gemini_request(api_key: str, model: str, user_payload: str) -> urllib.request.Request:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:generateContent?key={api_key}"
+        f"{model}:generateContent"
     )
     body = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -136,12 +149,19 @@ def call_gemini(api_key: str, model: str, user_payload: str) -> dict:
             "responseSchema": RESPONSE_SCHEMA,
         },
     }
-    req = urllib.request.Request(
+    return urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
+
+
+def call_gemini(api_key: str, model: str, user_payload: str) -> dict:
+    req = build_gemini_request(api_key, model, user_payload)
     with urllib.request.urlopen(req, timeout=180) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     text = raw["candidates"][0]["content"]["parts"][0]["text"]
@@ -232,7 +252,7 @@ def main() -> int:
     try:
         model_result = call_gemini(api_key, model, payload)
     except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:
-        print(f"Gemini Watchdog API error: {exc}", file=sys.stderr)
+        print(f"Gemini Watchdog API error: {scrub_secrets(str(exc), api_key)}", file=sys.stderr)
         return 1
 
     result = evaluate_verdict(pre_findings, model_result)
