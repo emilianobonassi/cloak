@@ -188,8 +188,13 @@ pub enum ApprovalRevalidationError {
     PostureHashDrift,
     #[error("operation kind mismatch (approved={approved}, expected={expected})")]
     OperationMismatch { approved: String, expected: String },
-    #[error("approval stage mismatch (approved={approved:?}, expected={expected:?}); claim/funding cannot authorize final publication")]
-    StageMismatch { approved: ApprovalStage, expected: ApprovalStage },
+    #[error(
+        "approval stage mismatch (approved={approved:?}, expected={expected:?}); claim/funding cannot authorize final publication"
+    )]
+    StageMismatch {
+        approved: ApprovalStage,
+        expected: ApprovalStage,
+    },
     #[error("destination mismatch")]
     DestinationMismatch,
     #[error("artifact or arguments SHA-256 digest mismatch")]
@@ -224,7 +229,10 @@ fn is_valid_sha256_prefixed(raw: &str) -> bool {
     let Some(hex_part) = raw.strip_prefix("sha256:") else {
         return false;
     };
-    hex_part.len() == 64 && hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Fail-closed execution-time revalidation gate. Must run immediately prior to executing
@@ -234,18 +242,24 @@ pub fn verify_approval_binding_for_execution(
     input: &ExecutionRevalidationInput<'_>,
 ) -> Result<(), ApprovalRevalidationError> {
     if binding.schema_version != APPROVAL_BINDING_SCHEMA_VERSION {
-        return Err(ApprovalRevalidationError::UnsupportedSchema(binding.schema_version));
+        return Err(ApprovalRevalidationError::UnsupportedSchema(
+            binding.schema_version,
+        ));
     }
     if binding.challenge_nonce.trim().is_empty() {
         return Err(ApprovalRevalidationError::InvalidField("challenge_nonce"));
     }
     if binding.approving_device_id.trim().is_empty() {
-        return Err(ApprovalRevalidationError::InvalidField("approving_device_id"));
+        return Err(ApprovalRevalidationError::InvalidField(
+            "approving_device_id",
+        ));
     }
     if !is_valid_sha256_prefixed(&binding.artifact_or_args_sha256)
         || !is_valid_sha256_prefixed(input.live_artifact_or_args_sha256)
     {
-        return Err(ApprovalRevalidationError::InvalidField("artifact_or_args_sha256"));
+        return Err(ApprovalRevalidationError::InvalidField(
+            "artifact_or_args_sha256",
+        ));
     }
     if !is_valid_sha256_prefixed(&binding.posture_hash) {
         return Err(ApprovalRevalidationError::InvalidField("posture_hash"));
@@ -292,7 +306,10 @@ pub fn verify_approval_binding_for_execution(
     if binding.artifact_or_args_sha256 != input.live_artifact_or_args_sha256 {
         return Err(ApprovalRevalidationError::ArtifactDigestMismatch);
     }
-    if !binding.currency.eq_ignore_ascii_case(input.expected_currency) {
+    if !binding
+        .currency
+        .eq_ignore_ascii_case(input.expected_currency)
+    {
         return Err(ApprovalRevalidationError::CurrencyMismatch {
             approved: binding.currency.clone(),
             expected: input.expected_currency.into(),
@@ -427,7 +444,9 @@ mod tests {
         let mut publish_in = base_in.clone();
         publish_in.expected_stage = ApprovalStage::FinalPublish;
         assert_eq!(
-            verify_approval_binding_for_execution(&binding, &publish_in).unwrap_err().code(),
+            verify_approval_binding_for_execution(&binding, &publish_in)
+                .unwrap_err()
+                .code(),
             "approval_stage_mismatch"
         );
 
@@ -436,7 +455,9 @@ mod tests {
         let mut drift_in = base_in.clone();
         drift_in.live_policy = &bumped_policy;
         assert_eq!(
-            verify_approval_binding_for_execution(&binding, &drift_in).unwrap_err().code(),
+            verify_approval_binding_for_execution(&binding, &drift_in)
+                .unwrap_err()
+                .code(),
             "policy_epoch_drift"
         );
 
@@ -445,7 +466,9 @@ mod tests {
         digest_in.live_artifact_or_args_sha256 =
             "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         assert_eq!(
-            verify_approval_binding_for_execution(&binding, &digest_in).unwrap_err().code(),
+            verify_approval_binding_for_execution(&binding, &digest_in)
+                .unwrap_err()
+                .code(),
             "artifact_digest_mismatch"
         );
 
@@ -453,7 +476,9 @@ mod tests {
         let mut cost_in = base_in.clone();
         cost_in.actual_cost_micro_usd = 2_500_001;
         assert_eq!(
-            verify_approval_binding_for_execution(&binding, &cost_in).unwrap_err().code(),
+            verify_approval_binding_for_execution(&binding, &cost_in)
+                .unwrap_err()
+                .code(),
             "approval_cost_exceeded"
         );
 
@@ -461,7 +486,9 @@ mod tests {
         let mut exp_in = base_in.clone();
         exp_in.now = now + Duration::minutes(6);
         assert_eq!(
-            verify_approval_binding_for_execution(&binding, &exp_in).unwrap_err().code(),
+            verify_approval_binding_for_execution(&binding, &exp_in)
+                .unwrap_err()
+                .code(),
             "approval_expired"
         );
     }

@@ -204,7 +204,7 @@ def build_manifest() -> dict[str, object]:
                 "app/Sources/CloakSupervisor/Supervisor.swift",
             ],
             "statusTier": "enforced" if gov_work_hosts_enforced else ("implemented" if gov_unified_admission else "documented"),
-            "releaseDeltaNote": "MemoryGovernor enforces auxiliary and heavy reacquire-resize admission over FFI and coordinates single active background GPU-serving Work leases + foreground preemption across macOS Darkbloom, Antseed Colony, and Malibu via Supervisor.",
+            "releaseDeltaNote": "MemoryGovernor enforces auxiliary and heavy reacquire-resize admission over FFI and coordinates single active background GPU-serving Work leases on macOS via Supervisor: Darkbloom and Antseed Colony register checkpointable leases preempted by foreground local AI, while Malibu registers an honest nonPreemptible lease (mutual exclusion + budget accounting, with manual-stop advisory until Malibu CLI exposes automated pause/stop).",
         },
         {
             "id": "property_matched_route_failover",

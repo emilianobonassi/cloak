@@ -113,6 +113,13 @@ public final class DarkbloomMode {
     @ObservationIgnored private var lastSetupReadAt: Date?; @ObservationIgnored private var lastCloakActionAt: Date?; @ObservationIgnored private var lastEarningsAt: Date?
     @ObservationIgnored private var startGeneration: UInt64 = 0; @ObservationIgnored private var followGeneration: UInt64 = 0
     @ObservationIgnored private var earningsGeneration: UInt64 = 0
+    @ObservationIgnored private var holdsWorkLease = false
+
+    private func releaseWorkLeaseIfHeld() {
+        guard holdsWorkLease else { return }
+        holdsWorkLease = false
+        parts.releaseWorkLease()
+    }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     public func applyBreakUIFixture(
@@ -335,9 +342,12 @@ public final class DarkbloomMode {
     public func start() {
         guard startBlock == nil, let found, let model = recommended else { return }
         let estimatedBytes = UInt64(max(1.0, Self.need(model) ?? 4.0) * 1_073_741_824)
-        if let denial = parts.acquireWorkLease(estimatedBytes) {
-            failure = DarkbloomFailure("Cannot start Darkbloom right now", detail: denial)
-            return
+        if !holdsWorkLease {
+            if let denial = parts.acquireWorkLease(estimatedBytes) {
+                failure = DarkbloomFailure("Cannot start Darkbloom right now", detail: denial)
+                return
+            }
+            holdsWorkLease = true
         }
         startTask?.cancel(); startGeneration &+= 1; let gen = startGeneration
         failure = nil; lastCloakActionAt = .now; lastChangeFromCLI = false; starting = true
@@ -350,14 +360,21 @@ public final class DarkbloomMode {
         startTask = Task {
             do throws(DarkbloomFailure) {
                 try await parts.run(found.binary, args, "Couldn't start")
-                guard self.startGeneration == gen, !Task.isCancelled else { return }
+                guard self.startGeneration == gen, !Task.isCancelled else {
+                    if self.startGeneration == gen { self.releaseWorkLeaseIfHeld() }
+                    return
+                }
                 let refreshed = await parts.readSetup(snapshot?.endpoint != nil)
-                guard self.startGeneration == gen, !Task.isCancelled else { return }
+                guard self.startGeneration == gen, !Task.isCancelled else {
+                    if self.startGeneration == gen { self.releaseWorkLeaseIfHeld() }
+                    return
+                }
                 self.setup = refreshed; self.lastSetupReadAt = .now
+                if refreshed.job?.running == false { self.releaseWorkLeaseIfHeld() }
             } catch {
-                if self.startGeneration == gen && !Task.isCancelled {
-                    parts.releaseWorkLease()
-                    failure = error
+                if self.startGeneration == gen {
+                    self.releaseWorkLeaseIfHeld()
+                    if !Task.isCancelled { failure = error }
                 }
             }
             if self.startGeneration == gen { starting = false }
@@ -368,7 +385,7 @@ public final class DarkbloomMode {
     public func stop() {
         appliedLaunchSignature = nil
         resetStartState()
-        parts.releaseWorkLease()
+        releaseWorkLeaseIfHeld()
         ask(.stop, failing: "Couldn't stop")
     }
 
@@ -377,7 +394,7 @@ public final class DarkbloomMode {
         var servingNet = alsoServe || setup.job?.mode == .both || setup.job?.mode == .network
         if !servingNet, setup.job == nil, parts.isDaemonAlive() { let s = await parts.readSetup(false); servingNet = s.job?.mode == .both || s.job?.mode == .network }
         guard servingNet, let ctrl = found?.control ?? (try? parts.discoverControl()) else { return }
-        appliedLaunchSignature = nil; resetStartState(); parts.releaseWorkLease()
+        appliedLaunchSignature = nil; resetStartState(); releaseWorkLeaseIfHeld()
         await withTaskGroup(of: Void.self) { g in g.addTask { _ = try? await ctrl.act(.stop) }; g.addTask { try? await Task.sleep(for: .seconds(3)) }; _ = await g.next(); g.cancelAll() }
     }
     public func downloadModel(_ id: String? = nil) { guard let target = id ?? recommended?.id else { return }; selectModel(target); ask(.download(model: target), failing: "Download failed") }
@@ -460,6 +477,7 @@ public final class DarkbloomMode {
                 guard let self else { return }
                 let s = await self.parts.readSetup(false)
                 if s.job?.mode == .both || s.job?.mode == .network, let ctrl = self.found?.control ?? (try? self.parts.discoverControl()) {
+                    self.releaseWorkLeaseIfHeld()
                     _ = try? await ctrl.act(.stop)
                 }
             }
@@ -558,6 +576,7 @@ public final class DarkbloomMode {
         let active = ["starting", "running", "draining"].contains(snapshot.state) || setup.job?.running == true
         let live = networkServingAllowed && active && (setup.job?.mode == .both || setup.job?.mode == .network)
         if alsoServe != live { alsoServe = live }
+        if !active && !starting { releaseWorkLeaseIfHeld() }
         return active
     }
 
@@ -584,7 +603,11 @@ public final class DarkbloomMode {
 
     private func stopForQoS() async -> Bool {
         resetStartState(); guard let control = found?.control else { return false }; failure = nil
-        do throws(DarkbloomError) { asked[try await control.act(.stop).id] = "Couldn't stop"; return true }
+        do throws(DarkbloomError) {
+            asked[try await control.act(.stop).id] = "Couldn't stop"
+            releaseWorkLeaseIfHeld()
+            return true
+        }
         catch { failure = DarkbloomFailure("Couldn't stop", detail: error.reason); return false }
     }
 
@@ -691,6 +714,9 @@ public final class DarkbloomMode {
         if !starting, !linkInFlight, !linkJustSucceeded, !pausedByQoS, !localBurstYielded {
             let active = syncAlsoServe(snapshot: snapshot, setup: setup)
             if active && !wasActive && failure != nil { failure = nil }
+        } else if !starting {
+            let active = ["starting", "running", "draining"].contains(snapshot.state) || setup.job?.running == true
+            if !active { releaseWorkLeaseIfHeld() }
         }
         evaluateQoS()
         for (opID, failingWords) in asked {
