@@ -1,13 +1,8 @@
+import CloakControl
+import CryptoKit
 import Foundation
 
-/// Mirrors Cloak's global `SecurityProfile` without pulling `RegentsCloak` into `CloakAntseed`.
-public enum AntseedSecurityProfile: String, Codable, Equatable, Hashable, Sendable {
-    case localOnly = "local_only"
-    case anonCloud = "anon_cloud"
-    case privateCloud = "private_cloud"
-}
-
-/// Machine-readable reason why Cloak's human-only posture blocked an Antseed operation.
+/// Machine-readable reason why Cloak's human-only `PolicySnapshot` blocked an Antseed operation.
 public enum AntseedPostureBlock: String, Error, Codable, Equatable, Hashable, Sendable {
     case offlineSessionEnforced = "offline_session_enforced"
     case localOnlyProfile = "local_only_profile"
@@ -25,65 +20,39 @@ public enum AntseedTransportMode: String, Codable, Equatable, Hashable, Sendable
     case verifiedTorWrappedSubprocess = "verified_tor_wrapped_subprocess"
 }
 
-/// Frozen, human-only security posture snapshot (1:1 mirror of `PolicySnapshot`).
-/// Programmatic agents may read this posture but can never mutate any dimension.
-public struct AntseedPostureSnapshot: Codable, Equatable, Hashable, Sendable {
-    public let policyEpoch: UInt64
-    public let postureHash: String
-    public let securityProfile: AntseedSecurityProfile
-    public let offlineSessionEnforced: Bool
-    public let tokenTor: Bool
-    public let torSocket: String?
-
-    public init(
-        policyEpoch: UInt64 = 1,
-        postureHash: String = "",
-        securityProfile: AntseedSecurityProfile,
-        offlineSessionEnforced: Bool = false,
-        tokenTor: Bool = false,
-        torSocket: String? = nil
-    ) {
-        self.policyEpoch = policyEpoch
-        self.securityProfile = securityProfile
-        self.offlineSessionEnforced = offlineSessionEnforced
-        self.tokenTor = tokenTor
-        let trimmed = torSocket?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.torSocket = (trimmed?.isEmpty == false) ? trimmed : nil
-        self.postureHash = postureHash.isEmpty
-            ? "\(policyEpoch):\(securityProfile.rawValue):offline=\(offlineSessionEnforced):tor=\(tokenTor):sock=\(self.torSocket != nil)"
-            : postureHash
+public extension PolicySnapshot {
+    /// True when Antseed work network traffic must route through Tor (`anonCloud` or `requireTorForWork`).
+    var antseedRequiresTor: Bool {
+        securityProfile == "anonCloud" || dimensions.requireTorForWork
     }
 
-    public var effectiveProfile: AntseedSecurityProfile {
-        offlineSessionEnforced ? .localOnly : securityProfile
-    }
-
-    public var requiresTor: Bool {
-        effectiveProfile == .anonCloud || tokenTor
-    }
-
-    /// Evaluates whether Cloak may perform an Antscan marketplace HTTPS lookup.
-    public func evaluateAntscanAccess() -> Result<AntseedTransportMode, AntseedPostureBlock> {
+    /// Evaluates whether Cloak may perform an Antscan marketplace HTTPS lookup under live `PolicySnapshot`.
+    func evaluateAntseedAntscanAccess() -> Result<AntseedTransportMode, AntseedPostureBlock> {
         if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
-        if effectiveProfile == .localOnly { return .failure(.localOnlyProfile) }
-        if requiresTor {
-            return torSocket != nil ? .success(.torSocks5) : .failure(.torRequiredNotRunning)
+        if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
+        guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
+            return .failure(.localOnlyProfile)
+        }
+        if antseedRequiresTor {
+            return torRunning ? .success(.torSocks5) : .failure(.torRequiredNotRunning)
         }
         return .success(.directPooledHTTPS)
     }
 
     /// Evaluates whether external Node.js `@antseed/cli` or `@antseed/provider-colony-pool`
-    /// subprocesses may perform P2P or `wss://` network traffic.
-    /// Fails closed under `LocalOnly`, `offlineSessionEnforced`, `AnonCloud`, or `tokenTor == true`
-    /// with zero per-service clearnet bypass.
-    public func evaluateExternalSubprocessAccess(
+    /// subprocesses may perform P2P or `wss://` traffic. Fails closed under `localOnly`,
+    /// `offlineSessionEnforced`, `anonCloud`, or `requireTorForWork == true` with zero clearnet bypass.
+    func evaluateAntseedSubprocessAccess(
         hasVerifiedTorWrapper: Bool = false
     ) -> Result<AntseedTransportMode, AntseedPostureBlock> {
         if offlineSessionEnforced { return .failure(.offlineSessionEnforced) }
-        if effectiveProfile == .localOnly { return .failure(.localOnlyProfile) }
-        if requiresTor {
+        if securityProfile == "localOnly" { return .failure(.localOnlyProfile) }
+        guard securityProfile == "anonCloud" || securityProfile == "privateCloud" else {
+            return .failure(.localOnlyProfile)
+        }
+        if antseedRequiresTor {
             guard hasVerifiedTorWrapper else { return .failure(.torUnsupportedForExternalAntseedCLI) }
-            return torSocket != nil ? .success(.verifiedTorWrappedSubprocess) : .failure(.torRequiredNotRunning)
+            return torRunning ? .success(.verifiedTorWrappedSubprocess) : .failure(.torRequiredNotRunning)
         }
         return .success(.directClearnetExternalCLI)
     }
@@ -91,7 +60,7 @@ public struct AntseedPostureSnapshot: Codable, Equatable, Hashable, Sendable {
 
 /// Plane A — Non-financial operational health (`remoteSafe: true`).
 /// Structurally omits owner wallet addresses, balances, deposits, stakes, earnings,
-/// owner-backed allowance checks, and owner ETH gas status (`PermissionCenter` hard block).
+/// owner-backed allowance checks, and owner ETH gas status (`CapabilityScope.readFinancialInfo` hard block).
 public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
     public let toolInstalled: Bool
     public let toolVersion: String?
@@ -104,15 +73,14 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
     public let servingYieldState: AntseedServingYieldState
     public let activeDeviceReservation: Bool
 
-    /// Non-eager projection from an optional `AntseedMode` (`madeAntseedMode`).
     @MainActor
     public static func project(
         mode: AntseedMode?,
         yieldState: AntseedServingYieldState = .inactive,
         activeDeviceReservation: Bool = false
-    ) -> AntseedOperationalHealthDTO {
+    ) -> Self {
         guard let mode else {
-            return AntseedOperationalHealthDTO(
+            return Self(
                 toolInstalled: false, toolVersion: nil, colonyWorkerInstalled: false,
                 buyerState: "uninitialized", sellerState: "uninitialized", colonyPhase: "idle",
                 peerCount: nil, availableModelIDs: [],
@@ -120,13 +88,13 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
             )
         }
         let version: String? = if case .ready(let tool) = mode.setup { tool.version } else { nil }
-        return AntseedOperationalHealthDTO(
+        return Self(
             toolInstalled: version != nil,
             toolVersion: version,
             colonyWorkerInstalled: mode.colony.installed,
-            buyerState: Self.runLabel(mode.buyer),
-            sellerState: Self.runLabel(mode.seller),
-            colonyPhase: Self.colonyLabel(mode.colony.phase),
+            buyerState: runLabel(mode.buyer),
+            sellerState: runLabel(mode.seller),
+            colonyPhase: colonyLabel(mode.colony.phase),
             peerCount: mode.buyerStatus?.peerCount,
             availableModelIDs: mode.models.map(\.id),
             servingYieldState: yieldState,
@@ -161,12 +129,11 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
     }
 }
 
-/// Plane B — Caller-scoped task allowance status.
-/// Derived strictly from the caller's delegated `Grant` allowance; invariant to owner wallet balances.
+/// Plane B — Caller-scoped task allowance status derived strictly from the delegated `AgentGrant`.
+/// Invariant to owner wallet balances and gas status.
 public struct TaskAllowanceStatusDTO: Codable, Equatable, Sendable {
     public enum AllowanceCheck: String, Codable, Equatable, Sendable {
-        case sufficient
-        case insufficient
+        case sufficient, insufficient
     }
 
     public let grantID: UUID
@@ -181,15 +148,10 @@ public struct TaskAllowanceStatusDTO: Codable, Equatable, Sendable {
     public let itemsRemaining: Int
 
     public init(
-        grantID: UUID,
-        jobID: UUID,
-        authorizedAllowanceMicroUSD: UInt64,
-        reservedMicroUSD: UInt64,
-        observedSpentMicroUSD: UInt64,
-        ambiguousHeldMicroUSD: UInt64,
-        nextQuoteMicroUSD: UInt64,
-        itemsCompleted: Int,
-        itemsRemaining: Int
+        grantID: UUID, jobID: UUID, authorizedAllowanceMicroUSD: UInt64,
+        reservedMicroUSD: UInt64, observedSpentMicroUSD: UInt64,
+        ambiguousHeldMicroUSD: UInt64, nextQuoteMicroUSD: UInt64,
+        itemsCompleted: Int, itemsRemaining: Int
     ) {
         self.grantID = grantID
         self.jobID = jobID
@@ -211,13 +173,11 @@ public struct TaskAllowanceStatusDTO: Codable, Equatable, Sendable {
 /// Explicit recipient & prompt-confidentiality disclosure for an Antseed peer or Colony pool.
 public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
-        case directPeer = "direct_peer"
-        case colonyPool = "colony_pool"
+        case directPeer = "direct_peer", colonyPool = "colony_pool"
     }
 
     public enum ConfidentialityClass: String, Codable, Equatable, Hashable, Sendable {
-        case plaintextWorker = "plaintext_worker"
-        case verifiedTEE = "verified_tee"
+        case plaintextWorker = "plaintext_worker", verifiedTEE = "verified_tee"
     }
 
     public let kind: Kind
@@ -231,15 +191,9 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
     public let metadataObservers: [String]
 
     public init(
-        kind: Kind,
-        service: String,
-        peerID: String? = nil,
-        sellerAddress: String? = nil,
-        poolURL: String? = nil,
-        displayName: String,
-        region: String? = nil,
-        confidentiality: ConfidentialityClass = .plaintextWorker,
-        metadataObservers: [String]
+        kind: Kind, service: String, peerID: String? = nil, sellerAddress: String? = nil,
+        poolURL: String? = nil, displayName: String, region: String? = nil,
+        confidentiality: ConfidentialityClass = .plaintextWorker, metadataObservers: [String]
     ) {
         self.kind = kind
         self.service = service.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -259,21 +213,12 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
         }
     }
 
-    public var routeString: String {
-        guard kind == .directPeer, let peerID, !peerID.isEmpty else { return service }
-        return "\(peerID)@\(service)"
-    }
-
-    public static func fromOffering(_ offering: AntseedMarket.Offering) -> AntseedRecipient {
+    public static func fromOffering(_ offering: AntseedMarket.Offering) -> Self {
         let trimmed = offering.sellerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let shown = trimmed.isEmpty ? offering.sellerAddress : trimmed
-        return AntseedRecipient(
-            kind: .directPeer,
-            service: offering.service,
-            peerID: offering.peerId,
-            sellerAddress: offering.sellerAddress,
-            displayName: shown,
-            region: offering.region,
+        return Self(
+            kind: .directPeer, service: offering.service, peerID: offering.peerId,
+            sellerAddress: offering.sellerAddress, displayName: shown, region: offering.region,
             confidentiality: .plaintextWorker,
             metadataObservers: [
                 "Serving worker (\(shown)) decrypts and reads plaintext prompt",
@@ -282,13 +227,10 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
         )
     }
 
-    public static func fromColonyPool(poolURL: String, service: String, displayName: String) -> AntseedRecipient {
+    public static func fromColonyPool(poolURL: String, service: String, displayName: String) -> Self {
         let normalized = ColonyPlan.normalizedPoolURL(poolURL)
-        return AntseedRecipient(
-            kind: .colonyPool,
-            service: service,
-            poolURL: normalized,
-            displayName: displayName,
+        return Self(
+            kind: .colonyPool, service: service, poolURL: normalized, displayName: displayName,
             confidentiality: .plaintextWorker,
             metadataObservers: [
                 "Colony pool operator (\(normalized)) observes routing, timing, and usage accounting metadata",
@@ -298,8 +240,7 @@ public struct AntseedRecipient: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Human-approved recipient boundary. Failover is strictly restricted to `permittedFailover`
-/// so Cloak never silently sends a prompt to an unapproved reader.
+/// Human-approved recipient boundary. Failover is strictly restricted to `permittedFailover`.
 public struct PermittedRecipientSet: Codable, Equatable, Sendable {
     public let primary: [AntseedRecipient]
     public let permittedFailover: [AntseedRecipient]
@@ -334,8 +275,6 @@ public struct PermittedRecipientSet: Codable, Equatable, Sendable {
         return orderedCandidates.contains { $0.canonicalKey == recipient.canonicalKey }
     }
 
-    /// Selects the next eligible recipient strictly within `primary + permittedFailover`.
-    /// Rejects wash-flagged sellers and peers whose pinned `sellerAddress` drifted.
     public func nextPermittedCandidate(
         excluding attemptedKeys: Set<String>,
         washFlaggedAddresses: Set<String> = [],
@@ -361,23 +300,9 @@ public struct PermittedRecipientSet: Codable, Equatable, Sendable {
     }
 }
 
-/// Non-eager static operation metadata mirroring `CloakControl.OperationDescriptor`.
-public struct AntseedOperationSpec: Codable, Equatable, Sendable {
-    public enum EffectClass: String, Codable, Equatable, Sendable {
-        case observe, draft, operate, propose
-    }
-
-    public enum NetworkRequirement: String, Codable, Equatable, Sendable {
-        case none, outboundHTTPS, externalSubprocess, valueMovingProposalOnly
-    }
-
-    public let opID: String
-    public let domain: String
-    public let effectClass: EffectClass
-    public let networkRequirement: NetworkRequirement
-    public let remoteSafe: Bool
-    public let ownerAuthRequired: Bool
-    public let disclosureScanRequired: Bool
+/// Canonical `CloakCapabilityProvider` descriptor registry for Antseed (zero shadow DTOs).
+public struct AntseedCapabilityProvider: CloakCapabilityProvider {
+    public let domain = "antseed"
 
     public static let forbiddenPostureOpPrefixes = [
         "set_security_profile",
@@ -392,12 +317,125 @@ public struct AntseedOperationSpec: Codable, Equatable, Sendable {
         return forbiddenPostureOpPrefixes.contains { lower.contains($0) }
     }
 
-    public static let staticDescriptors: [AntseedOperationSpec] = [
-        .init(opID: "antseed.health", domain: "antseed", effectClass: .observe, networkRequirement: .none, remoteSafe: true, ownerAuthRequired: false, disclosureScanRequired: false),
-        .init(opID: "antseed.market_search", domain: "antseed", effectClass: .observe, networkRequirement: .outboundHTTPS, remoteSafe: true, ownerAuthRequired: false, disclosureScanRequired: false),
-        .init(opID: "antseed.job_status", domain: "antseed", effectClass: .observe, networkRequirement: .none, remoteSafe: true, ownerAuthRequired: false, disclosureScanRequired: false),
-        .init(opID: "antseed.reserve_and_prepare_batch", domain: "antseed", effectClass: .operate, networkRequirement: .externalSubprocess, remoteSafe: false, ownerAuthRequired: false, disclosureScanRequired: true),
-        .init(opID: "antseed.release_reservation", domain: "antseed", effectClass: .operate, networkRequirement: .none, remoteSafe: false, ownerAuthRequired: false, disclosureScanRequired: false),
-        .init(opID: "antseed.propose_action", domain: "antseed", effectClass: .propose, networkRequirement: .valueMovingProposalOnly, remoteSafe: true, ownerAuthRequired: true, disclosureScanRequired: false),
+    public static let staticDescriptors: [OperationDescriptor] = [
+        OperationDescriptor(
+            opId: "antseed.health", domain: "antseed", title: "Antseed Operational Health",
+            requiredScopes: [.readProjects], networkRequirement: .none,
+            reversibility: .readOnly, riskTier: .tier0Read, remoteSafe: true
+        ),
+        OperationDescriptor(
+            opId: "antseed.market_search", domain: "antseed", title: "Antscan Market Search",
+            requiredScopes: [.readProjects], networkRequirement: .torRequired,
+            reversibility: .readOnly, riskTier: .tier0Read, remoteSafe: true
+        ),
+        OperationDescriptor(
+            opId: "antseed.job_status", domain: "antseed", title: "Antseed Batch Job Status",
+            requiredScopes: [.readProjects], networkRequirement: .none,
+            reversibility: .readOnly, riskTier: .tier0Read, remoteSafe: true
+        ),
+        OperationDescriptor(
+            opId: "antseed.reserve_and_prepare_batch", domain: "antseed", title: "Reserve Mac & Prepare Antseed Batch",
+            requiredScopes: [.operateWorkService, .reserveDevice], networkRequirement: .externalAllowed,
+            reversibility: .compensatable, riskTier: .tier2ExternalOrSpend,
+            disclosureScanRequired: true, remoteSafe: false, ownerAuthRequired: false
+        ),
+        OperationDescriptor(
+            opId: "antseed.release_reservation", domain: "antseed", title: "Release Antseed Build Reservation",
+            requiredScopes: [.reserveDevice], networkRequirement: .none,
+            reversibility: .locallyReversible, riskTier: .tier1LocalWrite, remoteSafe: false
+        ),
+        OperationDescriptor(
+            opId: "antseed.propose_action", domain: "antseed", title: "Propose Antseed Action",
+            requiredScopes: [.operateWorkService], networkRequirement: .externalAllowed,
+            reversibility: .irreversible, riskTier: .tier3CustodyOrIrreversible,
+            remoteSafe: true, ownerAuthRequired: true
+        ),
     ]
+
+    public init() {}
+
+    private func validateDispatch(opId: String, context: CapabilityContext, now: Date = .now) throws -> OperationDescriptor {
+        guard !Self.isForbiddenPostureMutation(opId) else { throw AntseedPostureBlock.postureMutationForbidden }
+        guard let desc = Self.staticDescriptors.first(where: { $0.opId == opId }) else {
+            throw AntseedFailure("Unknown Antseed operation", detail: opId)
+        }
+        if context.principal.kind == .remoteMcpLease && !desc.remoteSafe {
+            throw AntseedFailure("Operation not permitted over Remote MCP", detail: opId)
+        }
+        if context.principal.kind != .owner {
+            guard let grant = context.grant else {
+                throw AntseedFailure("Explicit AgentGrant required", detail: opId)
+            }
+            guard grant.principalId == context.principal.principalId else {
+                throw AntseedFailure("Grant principal mismatch", detail: opId)
+            }
+            guard grant.revokedAt == nil, grant.expiresAt.map({ now < $0 }) ?? true else {
+                throw AntseedFailure("Grant revoked or expired", detail: opId)
+            }
+            let missing = desc.requiredScopes.filter { $0.isHardBlocked || !grant.scopes.contains($0) }
+            guard missing.isEmpty else {
+                throw AntseedFailure("Missing required scope", detail: missing.map(\.rawValue).joined(separator: ", "))
+            }
+        }
+        switch desc.networkRequirement {
+        case .none, .loopbackOnly:
+            break
+        case .torRequired:
+            if case .failure(let block) = context.policy.evaluateAntseedAntscanAccess() { throw block }
+        case .externalAllowed:
+            if case .failure(let block) = context.policy.evaluateAntseedSubprocessAccess() { throw block }
+        }
+        return desc
+    }
+
+    public func rehearse(opId: String, argumentsJSON: Data, context: CapabilityContext) async throws -> WorkProposal {
+        let desc = try validateDispatch(opId: opId, context: context)
+        var hashInput = Data("\(context.policy.policyEpoch):\(context.policy.postureHash):\(opId):".utf8)
+        hashInput.append(argumentsJSON)
+        let digest = SHA256.hash(data: hashInput).map { String(format: "%02x", $0) }.joined()
+        return WorkProposal(
+            principalId: context.principal.principalId,
+            projectId: context.projectPack?.projectId,
+            opId: opId,
+            policyEpoch: context.policy.policyEpoch,
+            postureHash: context.policy.postureHash,
+            stateSnapshotHash: context.projectPack?.packSha256 ?? "antseed-state",
+            proposalHash: "sha256:\(digest)",
+            plainEnglishSummary: "Rehearsed \(desc.title) (plaintext serving worker; no silent failover).",
+            exactEffect: "Execute bounded Antseed operation \(opId) strictly under approved recipient & spend limits.",
+            reversibility: desc.reversibility,
+            destinationLabel: desc.networkRequirement == .none ? "Local Cloak state only" : "Antseed permitted recipient set",
+            costCeilingMicroUsd: context.grant?.budgetMicroUsd ?? 0,
+            expiresAt: Date().addingTimeInterval(600)
+        )
+    }
+
+    public func execute(job: DurableJob, proposal: WorkProposal?, argumentsJSON: Data, context: CapabilityContext) async throws -> CapabilityExecutionResult {
+        let desc = try validateDispatch(opId: job.opId, context: context)
+        if desc.ownerAuthRequired || desc.riskTier >= .tier2ExternalOrSpend {
+            guard let proposal,
+                  proposal.opId == job.opId,
+                  proposal.status == .approved,
+                  proposal.isValidForAntseedExecution(
+                    currentPosture: context.policy,
+                    currentStateSnapshotHash: proposal.stateSnapshotHash
+                  ) else {
+                throw AntseedFailure("Valid approved WorkProposal required", detail: job.opId)
+            }
+        }
+        return CapabilityExecutionResult(job: job, outputJSON: Data("{}".utf8), receipt: nil)
+    }
+
+    public func reconcile(job: DurableJob, context: CapabilityContext) async throws -> JobState {
+        guard let checkpoint = job.checkpointJSON,
+              var batch = try? AntseedBuildReserveBatchJob.decodeCheckpointJSON(checkpoint) else {
+            return .reconciling
+        }
+        batch.reconcileAfterAppRestart()
+        return batch.state
+    }
+
+    public func stop(job: DurableJob) async -> JobStopResult {
+        .stopped
+    }
 }

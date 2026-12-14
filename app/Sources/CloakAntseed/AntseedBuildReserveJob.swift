@@ -1,21 +1,15 @@
+import CloakControl
 import Foundation
 
-/// Lifecycle states of the serving yield lease (coupled to a build `DeviceReservation`).
+/// Lifecycle states of the serving yield lease (coupled to a canonical `DeviceReservation`).
 public enum AntseedServingYieldState: String, Codable, Equatable, Sendable {
-    case inactive
-    case drainingStop = "draining_stop"
-    case yieldedHeld = "yielded_held"
-    case stopUnconfirmed = "stop_unconfirmed"
-    case cancelledByOwner = "cancelled_by_owner"
-    case resumeEvaluating = "resume_evaluating"
-    case resumed
-    case resumeBlocked = "resume_blocked"
+    case inactive, drainingStop = "draining_stop", yieldedHeld = "yielded_held"
+    case stopUnconfirmed = "stop_unconfirmed", cancelledByOwner = "cancelled_by_owner"
+    case resumeEvaluating = "resume_evaluating", resumed, resumeBlocked = "resume_blocked"
 }
 
-/// Which Cloak-owned Antseed serving role was yielded for a build reservation.
 public enum AntseedServingTargetKind: String, Codable, Equatable, Sendable {
-    case colony
-    case seller
+    case colony, seller
 }
 
 /// Exact reasons conditional serving resume can be blocked (every failure is surfaced explicitly).
@@ -41,17 +35,10 @@ public enum AntseedResumeBlockReason: String, Codable, Equatable, Hashable, Send
     case terminatedByQuit = "terminated_by_quit"
 }
 
-/// Fresh host QoS & mutual-exclusion snapshot evaluated before resuming serving.
 public struct AntseedHostConditions: Codable, Equatable, Sendable {
-    public let onBattery: Bool
-    public let pauseOnBattery: Bool
-    public let lowPowerMode: Bool
-    public let thermalSeriousOrCritical: Bool
-    public let pauseOnHighThermal: Bool
-    public let inQuietHours: Bool
-    public let ramHeadroomSufficient: Bool
-    public let darkbloomServingActive: Bool
-    public let localInferenceOrTrainingActive: Bool
+    public let onBattery, pauseOnBattery, lowPowerMode: Bool
+    public let thermalSeriousOrCritical, pauseOnHighThermal, inQuietHours: Bool
+    public let ramHeadroomSufficient, darkbloomServingActive, localInferenceOrTrainingActive: Bool
 
     public init(
         onBattery: Bool = false, pauseOnBattery: Bool = true, lowPowerMode: Bool = false,
@@ -83,7 +70,6 @@ public struct AntseedHostConditions: Codable, Equatable, Sendable {
     }
 }
 
-/// Immutable snapshot captured when an approved serving job is yielded for a build.
 public struct AntseedPreYieldSnapshot: Codable, Equatable, Sendable {
     public let servingKind: AntseedServingTargetKind
     public let originalGrantID: UUID?
@@ -109,14 +95,13 @@ public struct AntseedPreYieldSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// Non-cached live inputs supplied when evaluating all 6 mandatory Safe Conditional Resume Predicates.
 public struct AntseedResumeEvaluationInput: Sendable {
     public let explicitRelease: Bool
     public let otherActiveReservationsCount: Int
     public let grantStillActive: Bool
     public let currentGrantDigest: String?
     public let agentPausedOrRevoked: Bool
-    public let posture: AntseedPostureSnapshot
+    public let posture: PolicySnapshot
     public let hostConditions: AntseedHostConditions
     public let currentTargetConfigDigest: String
     public let currentWorkerIdentityDigest: String?
@@ -126,7 +111,7 @@ public struct AntseedResumeEvaluationInput: Sendable {
     public init(
         explicitRelease: Bool = true, otherActiveReservationsCount: Int = 0,
         grantStillActive: Bool = true, currentGrantDigest: String? = nil,
-        agentPausedOrRevoked: Bool = false, posture: AntseedPostureSnapshot,
+        agentPausedOrRevoked: Bool = false, posture: PolicySnapshot,
         hostConditions: AntseedHostConditions = AntseedHostConditions(),
         currentTargetConfigDigest: String, currentWorkerIdentityDigest: String? = nil,
         servingRoleCurrentlyClear: Bool = true, hasVerifiedTorWrapper: Bool = false
@@ -146,7 +131,7 @@ public struct AntseedResumeEvaluationInput: Sendable {
 }
 
 /// Durable serving yield lease coordinating pause, sleep/restart safety, TTL timeout,
-/// and 6-predicate conditional resume.
+/// and all 6 Safe Conditional Resume Predicates (projects 1:1 to `CloakControl.ServingYieldLease`).
 public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
     public let reservationID: UUID
     public let jobID: UUID
@@ -162,11 +147,8 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
     public private(set) var blockedReasons: [AntseedResumeBlockReason]
 
     public init(
-        reservationID: UUID = UUID(),
-        jobID: UUID,
-        createdAt: Date = .now,
-        ttlSeconds: TimeInterval = 3600,
-        snapshot: AntseedPreYieldSnapshot
+        reservationID: UUID = UUID(), jobID: UUID, createdAt: Date = .now,
+        ttlSeconds: TimeInterval = 3600, snapshot: AntseedPreYieldSnapshot
     ) {
         let floored = Date(timeIntervalSince1970: floor(createdAt.timeIntervalSince1970))
         self.reservationID = reservationID
@@ -183,21 +165,28 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         self.blockedReasons = []
     }
 
-    public mutating func confirmStopped() {
-        if state == .drainingStop { state = .yieldedHeld }
+    public func toCanonicalLease(serviceId: String = "antseed", updatedAt: Date = .now) -> ServingYieldLease {
+        ServingYieldLease(
+            leaseId: reservationID,
+            jobId: jobID,
+            serviceId: serviceId,
+            preYieldPostureHash: snapshot.preYieldPostureHash,
+            ownerCancelledDuringYield: ownerCancelledDuringYield,
+            sleptDuringYield: sleptDuringYield,
+            state: state.rawValue,
+            updatedAt: updatedAt
+        )
     }
 
-    public mutating func markStopUnconfirmed() {
-        if state == .drainingStop { state = .stopUnconfirmed }
-    }
+    public mutating func confirmStopped() { if state == .drainingStop { state = .yieldedHeld } }
+    public mutating func markStopUnconfirmed() { if state == .drainingStop { state = .stopUnconfirmed } }
+    public mutating func recordMacWillSleep() { sleptDuringYield = true }
 
     public mutating func recordOwnerManualStop() {
         ownerCancelledDuringYield = true
         state = .cancelledByOwner
         blockedReasons = [.ownerCancelledDuringYield]
     }
-
-    public mutating func recordMacWillSleep() { sleptDuringYield = true }
 
     public mutating func recordGracefulQuit() {
         terminatedByQuit = true
@@ -211,7 +200,6 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         blockedReasons = [.appRestartedRequiresOwnerReview]
     }
 
-    /// Clears a stale lock when TTL elapses without explicit release -> `.resumeBlocked(.reservationTimedOut)`.
     @discardableResult
     public mutating func expireTTLIfNeeded(now: Date) -> Bool {
         guard state == .yieldedHeld, now >= expiresAt else { return false }
@@ -221,7 +209,6 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         return true
     }
 
-    /// Evaluates all 6 mandatory Safe Conditional Resume Predicates on live inputs.
     @discardableResult
     public mutating func evaluateConditionalResume(
         _ input: AntseedResumeEvaluationInput
@@ -239,9 +226,8 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         }
         if input.agentPausedOrRevoked { reasons.append(.agentPausedOrRevoked) }
 
-        switch input.posture.evaluateExternalSubprocessAccess(hasVerifiedTorWrapper: input.hasVerifiedTorWrapper) {
-        case .success:
-            break
+        switch input.posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: input.hasVerifiedTorWrapper) {
+        case .success: break
         case .failure(.offlineSessionEnforced), .failure(.localOnlyProfile):
             reasons.append(.postureOfflineOrLocalOnly)
         case .failure(.torRequiredNotRunning), .failure(.torUnsupportedForExternalAntseedCLI), .failure(.postureMutationForbidden):
@@ -264,21 +250,19 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
     }
 }
 
-/// Canonical durable job states matching `CloakControl.JobState` (Stages 1–4 contract).
-public enum AntseedJobState: String, Codable, Equatable, Sendable {
-    case drafted, rehearsing
-    case awaitingApproval = "awaiting_approval"
-    case queued, running
-    case stopRequested = "stop_requested"
-    case stopped
-    case stopUnconfirmed = "stop_unconfirmed"
-    case suspendedOnSleep = "suspended_on_sleep"
-    case reconciling, completed
-    case partialCompleted = "partial_completed"
-    case failed, cancelled
+public extension WorkProposal {
+    func isValidForAntseedExecution(
+        currentPosture: PolicySnapshot,
+        currentStateSnapshotHash: String,
+        now: Date = .now
+    ) -> Bool {
+        now < expiresAt
+            && currentPosture.policyEpoch == policyEpoch
+            && currentPosture.postureHash == postureHash
+            && currentStateSnapshotHash == stateSnapshotHash
+    }
 }
 
-/// Single prompt item in a bounded Antseed inference batch.
 public struct AntseedBatchItem: Codable, Equatable, Sendable, Identifiable {
     public enum Status: String, Codable, Equatable, Sendable {
         case pending, completed, failed, ambiguous
@@ -307,64 +291,16 @@ public struct AntseedBatchItem: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-/// Immutable pre-flight rehearsal artifact (maps 1:1 to `CloakControl.WorkProposal`).
-public struct AntseedProposalSnapshot: Codable, Equatable, Sendable {
-    public let proposalID: UUID
-    public let proposalHash: String
-    public let stateSnapshotHash: String
-    public let policyEpoch: UInt64
-    public let postureHash: String
-    public let permittedSources: [String]
-    public let recipients: PermittedRecipientSet
-    public let estimatedPreFlightMicroUSD: UInt64
-    public let authorizedAllowanceMicroUSD: UInt64
-    public let outputDestination: String
-    public let confidentialityDisclosure: String
-    public let expiresAt: Date
-
-    public init(
-        proposalID: UUID = UUID(), proposalHash: String, stateSnapshotHash: String,
-        posture: AntseedPostureSnapshot, permittedSources: [String], recipients: PermittedRecipientSet,
-        estimatedPreFlightMicroUSD: UInt64, authorizedAllowanceMicroUSD: UInt64,
-        outputDestination: String, expiresAt: Date
-    ) {
-        self.proposalID = proposalID
-        self.proposalHash = proposalHash
-        self.stateSnapshotHash = stateSnapshotHash
-        self.policyEpoch = posture.policyEpoch
-        self.postureHash = posture.postureHash
-        self.permittedSources = permittedSources
-        self.recipients = recipients
-        self.estimatedPreFlightMicroUSD = estimatedPreFlightMicroUSD
-        self.authorizedAllowanceMicroUSD = authorizedAllowanceMicroUSD
-        self.outputDestination = outputDestination
-        self.confidentialityDisclosure =
-            "Encrypted in transit; serving worker decrypts plaintext prompt. Colony pools observe routing and usage accounting metadata."
-        self.expiresAt = Date(timeIntervalSince1970: floor(expiresAt.timeIntervalSince1970))
-    }
-
-    public func isValidForExecution(
-        currentPosture: AntseedPostureSnapshot,
-        currentStateSnapshotHash: String,
-        now: Date = .now
-    ) -> Bool {
-        now < expiresAt
-            && currentPosture.policyEpoch == policyEpoch
-            && currentPosture.postureHash == postureHash
-            && currentStateSnapshotHash == stateSnapshotHash
-    }
-}
-
-/// Durable parent checkpoint for the Stage 5 flagship demo.
-/// Serializes cleanly into `DurableJob.checkpointJSON`.
+/// Durable checkpoint for the Stage 5 flagship demo, using canonical `CloakControl.JobState`,
+/// `PolicySnapshot`, `WorkProposal`, and `DurableJob.checkpointJSON`.
 public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     public let jobID: UUID
     public let grantID: UUID
     public let callerAppID: UUID
     public let callerAppName: String
-    public private(set) var state: AntseedJobState
+    public private(set) var state: JobState
     public private(set) var yieldLease: AntseedServingYieldLease?
-    public private(set) var proposal: AntseedProposalSnapshot?
+    public private(set) var proposal: WorkProposal?
     public let recipients: PermittedRecipientSet
     public private(set) var items: [AntseedBatchItem]
     public private(set) var costTracker: AntseedBatchCostTracker
@@ -394,9 +330,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     public var remainingItemCount: Int { items.filter { $0.status == .pending }.count }
 
     public mutating func beginYieldingServing(
-        snapshot: AntseedPreYieldSnapshot,
-        createdAt: Date = .now,
-        ttlSeconds: TimeInterval = 3600
+        snapshot: AntseedPreYieldSnapshot, createdAt: Date = .now, ttlSeconds: TimeInterval = 3600
     ) {
         yieldLease = AntseedServingYieldLease(jobID: jobID, createdAt: createdAt, ttlSeconds: ttlSeconds, snapshot: snapshot)
         state = .rehearsing
@@ -412,13 +346,13 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
 
     @discardableResult
     public mutating func completePreFlight(
-        posture: AntseedPostureSnapshot,
+        posture: PolicySnapshot,
         disclosureClean: Bool,
-        proposal: AntseedProposalSnapshot,
+        proposal: WorkProposal,
         needsHumanApproval: Bool,
         hasVerifiedTorWrapper: Bool = false
-    ) -> Result<AntseedJobState, AntseedPostureBlock> {
-        if case .failure(let block) = posture.evaluateExternalSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
+    ) -> Result<JobState, AntseedPostureBlock> {
+        if case .failure(let block) = posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
             state = .stopped
             failureReason = "Blocked by Cloak posture: \(block.rawValue)"
             return .failure(block)
@@ -435,46 +369,37 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
 
     @discardableResult
     public mutating func approveProposal(
-        currentPosture: AntseedPostureSnapshot,
+        currentPosture: PolicySnapshot,
         currentStateSnapshotHash: String,
         now: Date = .now
     ) -> Bool {
         guard state == .awaitingApproval,
-              let proposal,
-              proposal.isValidForExecution(currentPosture: currentPosture, currentStateSnapshotHash: currentStateSnapshotHash, now: now) else {
+              var prop = proposal,
+              prop.isValidForAntseedExecution(
+                currentPosture: currentPosture,
+                currentStateSnapshotHash: currentStateSnapshotHash,
+                now: now
+              ) else {
+            proposal?.status = .stale
             state = .cancelled
             failureReason = "Proposal invalidated by posture drift, state drift, or expiry."
             return false
         }
+        prop.status = .approved
+        proposal = prop
         state = .running
         return true
     }
 
-    public func nextPermittedRecipient(
-        excluding attemptedKeys: Set<String>,
-        washFlaggedAddresses: Set<String> = [],
-        liveSellerAddressByPeerID: [String: String]? = nil
-    ) -> AntseedRecipient? {
-        recipients.nextPermittedCandidate(
-            excluding: attemptedKeys,
-            washFlaggedAddresses: washFlaggedAddresses,
-            liveSellerAddressByPeerID: liveSellerAddressByPeerID
-        )
-    }
-
     public mutating func reserveAttempt(
-        itemIndex: Int,
-        attemptIndex: Int,
-        recipient: AntseedRecipient,
-        posture: AntseedPostureSnapshot,
-        maxMicroUSD: UInt64,
-        hasVerifiedTorWrapper: Bool = false
+        itemIndex: Int, attemptIndex: Int, recipient: AntseedRecipient,
+        posture: PolicySnapshot, maxMicroUSD: UInt64, hasVerifiedTorWrapper: Bool = false
     ) -> Result<UUID, Error> {
         guard state == .running else {
             return .failure(AntseedFailure("Job not running", detail: "Current state: \(state.rawValue)"))
         }
         let transport: AntseedTransportMode
-        switch posture.evaluateExternalSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
+        switch posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
         case .success(let mode): transport = mode
         case .failure(let block):
             state = .stopped
@@ -501,14 +426,9 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     }
 
     public mutating func recordItemSuccess(
-        itemIndex: Int,
-        reservationID: UUID,
-        recipient: AntseedRecipient,
-        outputText: String,
-        actualMicroUSD: UInt64?,
-        feeMicroUSD: UInt64 = 0,
-        costSource: AntseedCostSource,
-        txHash: String? = nil
+        itemIndex: Int, reservationID: UUID, recipient: AntseedRecipient,
+        outputText: String, actualMicroUSD: UInt64?, feeMicroUSD: UInt64 = 0,
+        costSource: AntseedCostSource, txHash: String? = nil
     ) {
         _ = costTracker.settle(
             reservationID: reservationID, actualMicroUSD: actualMicroUSD, feeMicroUSD: feeMicroUSD,
@@ -519,19 +439,6 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
             items[idx].outputText = outputText
             items[idx].recipientUsed = recipient
         }
-    }
-
-    public mutating func recordItemRetryCharge(
-        reservationID: UUID,
-        actualMicroUSD: UInt64?,
-        feeMicroUSD: UInt64 = 0,
-        costSource: AntseedCostSource,
-        note: String
-    ) {
-        _ = costTracker.settle(
-            reservationID: reservationID, actualMicroUSD: actualMicroUSD, feeMicroUSD: feeMicroUSD,
-            costSource: costSource, isPrimarySuccess: false, note: note
-        )
     }
 
     public mutating func markRecipientExhausted(itemIndex: Int) {
@@ -564,11 +471,9 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
 
     @discardableResult
     public mutating func handleMacDidWake(
-        posture: AntseedPostureSnapshot,
-        grantStillActive: Bool,
-        clockRollbackDetected: Bool = false,
-        hasVerifiedTorWrapper: Bool = false
-    ) -> AntseedJobState {
+        posture: PolicySnapshot, grantStillActive: Bool,
+        clockRollbackDetected: Bool = false, hasVerifiedTorWrapper: Bool = false
+    ) -> JobState {
         guard state == .suspendedOnSleep else { return state }
         state = .reconciling
         if clockRollbackDetected {
@@ -581,7 +486,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
             failureReason = "Grant expired or revoked during sleep."
             return state
         }
-        if case .failure(let block) = posture.evaluateExternalSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
+        if case .failure(let block) = posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
             state = .stopped
             failureReason = "Posture changed during sleep: \(block.rawValue)"
             return state
@@ -642,9 +547,32 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
         return try encoder.encode(self)
     }
 
-    public static func decodeCheckpointJSON(_ data: Data) throws -> AntseedBuildReserveBatchJob {
+    public static func decodeCheckpointJSON(_ data: Data) throws -> Self {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(AntseedBuildReserveBatchJob.self, from: data)
+        return try decoder.decode(Self.self, from: data)
+    }
+
+    /// Projects this batch job into a canonical `CloakControl.DurableJob` for Rust `agent_home` persistence.
+    public func toDurableJob(projectId: UUID? = nil) throws -> DurableJob {
+        var durable = DurableJob(
+            jobId: jobID,
+            principalId: callerAppID,
+            projectId: projectId,
+            opId: "antseed.reserve_and_prepare_batch",
+            state: state,
+            checkpointJSON: try encodeCheckpointJSON()
+        )
+        durable.proposalId = proposal?.proposalId
+        durable.grantId = grantID
+        durable.deviceReservationId = yieldLease?.reservationID
+        return durable
+    }
+
+    public static func fromDurableJob(_ durable: DurableJob) throws -> Self {
+        guard let data = durable.checkpointJSON else {
+            throw AntseedFailure("Missing checkpointJSON", detail: durable.jobId.uuidString)
+        }
+        return try decodeCheckpointJSON(data)
     }
 }
