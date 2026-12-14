@@ -93,13 +93,15 @@ public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
         offlineSessionEnforced: Bool = false,
         torRunning: Bool = false,
         appsPaused: Bool = false,
-        servingEnabled: Bool = false
+        servingEnabled: Bool = false,
+        requireTorForWork: Bool = true
     ) {
         self.securityProfile = securityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
         self.torRunning = torRunning
         self.appsPaused = appsPaused
         self.servingEnabled = servingEnabled
+        self.requireTorForWork = requireTorForWork
     }
 }
 
@@ -120,6 +122,22 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case policyEpoch, postureHash, hardBlockedScopes, capturedAt
+    }
+
+    public init(
+        policyEpoch: UInt64 = 1,
+        postureHash: String = "",
+        dimensions: PolicyDimensions = PolicyDimensions(),
+        hardBlockedScopes: [CapabilityScope] = CapabilityScope.hardBlockedScopes,
+        capturedAt: Date = .now
+    ) {
+        self.policyEpoch = policyEpoch
+        self.dimensions = dimensions
+        self.postureHash = postureHash.isEmpty
+            ? "\(policyEpoch):\(dimensions.securityProfile):offline=\(dimensions.offlineSessionEnforced):torWork=\(dimensions.requireTorForWork):tor=\(dimensions.torRunning)"
+            : postureHash
+        self.hardBlockedScopes = hardBlockedScopes
+        self.capturedAt = capturedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -165,6 +183,20 @@ public struct AgentResource: Codable, Equatable, Hashable, Identifiable, Sendabl
     public let displayLabel: String
     public let contentSha256: String?
     public var id: String { resourceId }
+
+    public init(
+        resourceId: String,
+        kind: AgentResourceKind,
+        projectId: UUID? = nil,
+        displayLabel: String,
+        contentSha256: String? = nil
+    ) {
+        self.resourceId = resourceId
+        self.kind = kind
+        self.projectId = projectId
+        self.displayLabel = displayLabel
+        self.contentSha256 = contentSha256
+    }
 }
 
 /// Object 4: Bounded capability grant (strips hard-blocked scopes on construction and decode).
@@ -292,6 +324,46 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
     public let expiresAt: Date
     public var status: WorkProposalStatus
     public var id: UUID { proposalId }
+
+    public init(
+        proposalId: UUID = UUID(),
+        principalId: UUID,
+        projectId: UUID? = nil,
+        opId: String,
+        policyEpoch: UInt64,
+        postureHash: String,
+        stateSnapshotHash: String,
+        proposalHash: String,
+        plainEnglishSummary: String,
+        exactEffect: String,
+        reversibility: ReversibilityClass,
+        touchedResources: [AgentResource] = [],
+        secretCount: Int = 0,
+        redactedTermCount: Int = 0,
+        destinationLabel: String,
+        costCeilingMicroUsd: UInt64,
+        expiresAt: Date,
+        status: WorkProposalStatus = .pending
+    ) {
+        self.proposalId = proposalId
+        self.principalId = principalId
+        self.projectId = projectId
+        self.opId = opId
+        self.policyEpoch = policyEpoch
+        self.postureHash = postureHash
+        self.stateSnapshotHash = stateSnapshotHash
+        self.proposalHash = proposalHash
+        self.plainEnglishSummary = plainEnglishSummary
+        self.exactEffect = exactEffect
+        self.reversibility = reversibility
+        self.touchedResources = touchedResources
+        self.secretCount = secretCount
+        self.redactedTermCount = redactedTermCount
+        self.destinationLabel = destinationLabel
+        self.costCeilingMicroUsd = costCeilingMicroUsd
+        self.expiresAt = Date(timeIntervalSince1970: floor(expiresAt.timeIntervalSince1970))
+        self.status = status
+    }
 }
 
 /// All 14 canonical durable job states (interlocked with Rust `JobJournal` and Antseed Stage 5).
@@ -314,6 +386,22 @@ public struct DeviceReservation: Codable, Equatable, Hashable, Identifiable, Sen
     public let expiresAt: Date
     public var releasedAt: Date?
     public var id: UUID { reservationId }
+
+    public init(
+        reservationId: UUID = UUID(),
+        ownerJobId: UUID,
+        reason: String,
+        acquiredAt: Date = .now,
+        expiresAt: Date,
+        releasedAt: Date? = nil
+    ) {
+        self.reservationId = reservationId
+        self.ownerJobId = ownerJobId
+        self.reason = reason
+        self.acquiredAt = acquiredAt
+        self.expiresAt = expiresAt
+        self.releasedAt = releasedAt
+    }
 }
 
 public struct ServingYieldLease: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -326,6 +414,26 @@ public struct ServingYieldLease: Codable, Equatable, Hashable, Identifiable, Sen
     public var state: String
     public var updatedAt: Date
     public var id: UUID { leaseId }
+
+    public init(
+        leaseId: UUID = UUID(),
+        jobId: UUID,
+        serviceId: String,
+        preYieldPostureHash: String,
+        ownerCancelledDuringYield: Bool = false,
+        sleptDuringYield: Bool = false,
+        state: String,
+        updatedAt: Date = .now
+    ) {
+        self.leaseId = leaseId
+        self.jobId = jobId
+        self.serviceId = serviceId
+        self.preYieldPostureHash = preYieldPostureHash
+        self.ownerCancelledDuringYield = ownerCancelledDuringYield
+        self.sleptDuringYield = sleptDuringYield
+        self.state = state
+        self.updatedAt = updatedAt
+    }
 }
 
 /// Object 7: Crash-safe durable job persisted in `<data_dir>/jobs/journal.json`.

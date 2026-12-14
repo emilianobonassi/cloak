@@ -1,10 +1,8 @@
 import Foundation
 
-/// Mirrors `CloakChat.SpendCostSource` without adding a `CloakChat` dependency to `CloakAntseed`.
+/// Mirrors `SpendCostSource` without adding a `CloakChat` dependency to `CloakAntseed`.
 public enum AntseedCostSource: String, Codable, Equatable, Sendable {
-    case reported
-    case estimated
-    case unknown
+    case reported, estimated, unknown
 }
 
 /// Lifecycle state of one reserved per-attempt batch spend entry.
@@ -61,8 +59,7 @@ public struct JobCostSummary: Codable, Equatable, Sendable {
     public let feeNotes: [String]
 }
 
-/// Pure-Swift per-job spend tracker mirroring `SpendLedger` reserve/settle/markAmbiguous/release
-/// semantics for durable checkpoints and Plane B task-allowance reporting.
+/// Per-job spend tracker with strict reserve/settle/markAmbiguous/release finalized-state guards.
 public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
     public let authorizedAllowanceMicroUSD: UInt64
     public let estimatedPreFlightMicroUSD: UInt64
@@ -101,21 +98,14 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
         if !trimmed.isEmpty, !feeNotes.contains(trimmed) { feeNotes.append(trimmed) }
     }
 
-    /// Reserves worst-case spend for one attempt with deterministic idempotency.
     public mutating func reserve(
-        idempotencyKey: String,
-        itemIndex: Int,
-        attemptIndex: Int,
-        isFailover: Bool,
-        recipient: AntseedRecipient,
-        transport: AntseedTransportMode,
-        maxMicroUSD: UInt64
+        idempotencyKey: String, itemIndex: Int, attemptIndex: Int, isFailover: Bool,
+        recipient: AntseedRecipient, transport: AntseedTransportMode, maxMicroUSD: UInt64
     ) -> Result<UUID, AntseedCostError> {
         if let existing = attempts.first(where: { $0.idempotencyKey == idempotencyKey }) {
-            if existing.outcome == .reserved || existing.outcome == .ambiguous {
-                return .failure(.duplicateInFlight(idempotencyKey: idempotencyKey))
-            }
-            return .failure(.reservationAlreadyFinalized(existing.id))
+            return existing.outcome == .reserved || existing.outcome == .ambiguous
+                ? .failure(.duplicateInFlight(idempotencyKey: idempotencyKey))
+                : .failure(.reservationAlreadyFinalized(existing.id))
         }
         let remaining = remainingAllowanceMicroUSD
         guard remaining >= maxMicroUSD else {
@@ -131,16 +121,10 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
         return .success(entry.id)
     }
 
-    /// Settles a reserved or ambiguous attempt with honest `AntseedCostSource` attribution.
     @discardableResult
     public mutating func settle(
-        reservationID: UUID,
-        actualMicroUSD: UInt64?,
-        feeMicroUSD: UInt64 = 0,
-        costSource: AntseedCostSource,
-        isPrimarySuccess: Bool,
-        txHash: String? = nil,
-        note: String? = nil
+        reservationID: UUID, actualMicroUSD: UInt64?, feeMicroUSD: UInt64 = 0,
+        costSource: AntseedCostSource, isPrimarySuccess: Bool, txHash: String? = nil, note: String? = nil
     ) -> Result<Void, AntseedCostError> {
         guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
             return .failure(.reservationNotFound(reservationID))
@@ -193,16 +177,8 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
     }
 
     public func summary() -> JobCostSummary {
-        var primary: UInt64 = 0
-        var retryFailover: UInt64 = 0
-        var fees: UInt64 = 0
-        var ambiguous: UInt64 = 0
-        var reported = 0
-        var estimated = 0
-        var unknown = 0
-        var ambiguousCount = 0
-        var retries = 0
-        var failovers = 0
+        var primary: UInt64 = 0, retryFailover: UInt64 = 0, fees: UInt64 = 0, ambiguous: UInt64 = 0
+        var reported = 0, estimated = 0, unknown = 0, ambiguousCount = 0, retries = 0, failovers = 0
 
         for entry in attempts {
             if entry.attemptIndex > 0 { retries += 1 }
@@ -230,32 +206,21 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
         }
 
         let endToEnd = Self.add(Self.add(primary, retryFailover), fees)
-        let delta: Int64 = if endToEnd >= estimatedPreFlightMicroUSD {
-            Int64(min(endToEnd - estimatedPreFlightMicroUSD, UInt64(Int64.max)))
-        } else {
-            -Int64(min(estimatedPreFlightMicroUSD - endToEnd, UInt64(Int64.max)))
-        }
+        let delta: Int64 = endToEnd >= estimatedPreFlightMicroUSD
+            ? Int64(min(endToEnd - estimatedPreFlightMicroUSD, UInt64(Int64.max)))
+            : -Int64(min(estimatedPreFlightMicroUSD - endToEnd, UInt64(Int64.max)))
 
         return JobCostSummary(
             estimatedPreFlightMicroUSD: estimatedPreFlightMicroUSD,
-            observedPrimaryMicroUSD: primary,
-            observedRetryFailoverMicroUSD: retryFailover,
-            observedFeesMicroUSD: fees,
-            ambiguousHeldMicroUSD: ambiguous,
-            observedEndToEndMicroUSD: endToEnd,
-            deltaVsEstimateMicroUSD: delta,
-            reportedCount: reported,
-            estimatedCount: estimated,
-            unknownCount: unknown,
-            ambiguousCount: ambiguousCount,
-            attemptsTotal: attempts.count,
-            retriesCount: retries,
-            failoversCount: failovers,
-            feeNotes: feeNotes
+            observedPrimaryMicroUSD: primary, observedRetryFailoverMicroUSD: retryFailover,
+            observedFeesMicroUSD: fees, ambiguousHeldMicroUSD: ambiguous,
+            observedEndToEndMicroUSD: endToEnd, deltaVsEstimateMicroUSD: delta,
+            reportedCount: reported, estimatedCount: estimated, unknownCount: unknown,
+            ambiguousCount: ambiguousCount, attemptsTotal: attempts.count,
+            retriesCount: retries, failoversCount: failovers, feeNotes: feeNotes
         )
     }
 
-    /// Deduplicated ordered list of every recipient actually contacted across primary, retries, and failovers.
     public func actualRecipientsContacted() -> [AntseedRecipient] {
         var seen = Set<String>()
         return attempts
@@ -265,11 +230,8 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
     }
 
     public func allowanceStatus(
-        grantID: UUID,
-        jobID: UUID,
-        nextQuoteMicroUSD: UInt64,
-        itemsCompleted: Int,
-        itemsRemaining: Int
+        grantID: UUID, jobID: UUID, nextQuoteMicroUSD: UInt64,
+        itemsCompleted: Int, itemsRemaining: Int
     ) -> TaskAllowanceStatusDTO {
         TaskAllowanceStatusDTO(
             grantID: grantID, jobID: jobID,
@@ -278,8 +240,7 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
             observedSpentMicroUSD: observedSettledMicroUSD,
             ambiguousHeldMicroUSD: ambiguousHeldMicroUSD,
             nextQuoteMicroUSD: nextQuoteMicroUSD,
-            itemsCompleted: itemsCompleted,
-            itemsRemaining: itemsRemaining
+            itemsCompleted: itemsCompleted, itemsRemaining: itemsRemaining
         )
     }
 
