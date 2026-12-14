@@ -1,0 +1,538 @@
+//! Gnosis Safe v1.4.1 (`SafeL2` / `MultiSendCallOnly` / `SafeWebAuthnSigner`),
+//! canonical EIP-712 `safeTxHash`, Zodiac Roles v2 `SafePolicyGuard`, social recovery config,
+//! and atomic exact-amount `approve + deposit` batch builder.
+
+use crate::{
+    action::hex_address,
+    chain::Erc20,
+    clear_sign::{
+        ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag, RiskSeverity,
+        decode_calldata, default_true, empty_hex, is_unlimited_approval, parse_hex_bytes,
+        parse_u256_dec, req_addr, zero_str,
+    },
+    protocol::Failure,
+};
+use alloy::{
+    primitives::{Address, B256, Bytes, U256, address, b256, keccak256},
+    sol_types::SolCall,
+};
+use serde::{Deserialize, Serialize};
+
+pub const SAFE_L2_V141: Address = address!("0x29fcB43b46531BcA003ddC8FCB67FFE91900C762");
+pub const SAFE_MULTISEND_CALL_ONLY_V141: Address =
+    address!("0x9641d764fc13c8B624c04430C7356C1C7C8102e2");
+pub const SAFE_WEBAUTHN_SIGNER_FACTORY_V021: Address =
+    address!("0x1d31F259eE307358a26dFb23EB365939E8641195");
+pub const SAFE_DOMAIN_SEPARATOR_TYPEHASH: B256 =
+    b256!("0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218");
+pub const SAFE_TX_TYPEHASH: B256 =
+    b256!("0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8");
+pub const MIN_RECOVERY_DELAY_SECS: u64 = 7 * 86_400;
+const MAX_MULTISEND_CALLS: usize = 32;
+const MAX_SUBCALL_DATA_BYTES: usize = 128 * 1024;
+fn zero_addr() -> String {
+    Address::ZERO.to_checksum(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiSendCall {
+    pub to: Address,
+    pub value: U256,
+    pub data: Bytes,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeTxHashes {
+    pub domain: B256,
+    pub struct_hash: B256,
+    pub safe_tx_hash: B256,
+    pub safe_addr: Address,
+    pub to: Address,
+    pub value: U256,
+    pub data: Bytes,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeTxInput {
+    pub chain_id: u64,
+    pub safe_address: String,
+    pub to: String,
+    #[serde(default = "zero_str")]
+    pub value_wei: String,
+    #[serde(default = "empty_hex")]
+    pub data_hex: String,
+    #[serde(default)]
+    pub operation: u8,
+    #[serde(default = "zero_str")]
+    pub safe_tx_gas: String,
+    #[serde(default = "zero_str")]
+    pub base_gas: String,
+    #[serde(default = "zero_str")]
+    pub gas_price: String,
+    #[serde(default = "zero_addr")]
+    pub gas_token: String,
+    #[serde(default = "zero_addr")]
+    pub refund_receiver: String,
+    pub nonce: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedTargetSelector {
+    pub target: String,
+    pub selector_hex: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZodiacDailyCapPolicy {
+    pub token: String,
+    pub daily_limit_raw: String,
+    pub spent_today_raw: String,
+    #[serde(default)]
+    pub allowed_targets: Vec<AllowedTargetSelector>,
+    #[serde(default = "default_true")]
+    pub forbid_delegatecall: bool,
+    #[serde(default = "default_true")]
+    pub forbid_unlimited_approval: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeWebAuthnSignerConfig {
+    pub secure_enclave_p256_qx_hex: String,
+    pub secure_enclave_p256_qy_hex: String,
+    pub factory_address: String,
+    pub eip1271_contract_signature_v: u8,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocialRecoveryConfig {
+    pub guardians: Vec<String>,
+    pub threshold: u32,
+    pub delay_seconds: u64,
+}
+impl SocialRecoveryConfig {
+    pub fn validate(&self) -> Result<(), Failure> {
+        Failure::reject_if(
+            self.delay_seconds < MIN_RECOVERY_DELAY_SECS,
+            "Social recovery cancel window must be at least 7 days.",
+            "safe recovery_delay",
+        )?;
+        Failure::reject_if(
+            self.guardians.is_empty()
+                || self.threshold == 0
+                || (self.threshold as usize) > self.guardians.len(),
+            "Invalid social recovery guardian threshold.",
+            "safe recovery_threshold",
+        )?;
+        let mut seen = std::collections::BTreeSet::new();
+        for g in &self.guardians {
+            Failure::reject_if(
+                !seen.insert(req_addr(
+                    g,
+                    true,
+                    "Invalid or zero social recovery guardian address.",
+                    "safe recovery_guardian",
+                )?),
+                "Duplicate social recovery guardian address.",
+                "safe recovery_dup",
+            )?;
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafePolicyDecision {
+    pub allowed_within_daily_cap: bool,
+    pub requires_owner_quorum: bool,
+    pub blocked: bool,
+    pub signer_tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeTxPreviewRequest {
+    pub safe_tx: SafeTxInput,
+    #[serde(default)]
+    pub policy: Option<ZodiacDailyCapPolicy>,
+    #[serde(default)]
+    pub recovery: Option<SocialRecoveryConfig>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeTxPreviewResponse {
+    pub domain_separator_hex: String,
+    pub struct_hash_hex: String,
+    pub safe_tx_hash_hex: String,
+    pub decoded: DecodedCallIntent,
+    pub risks: Vec<RiskFlag>,
+    pub binding: ClearSignReviewBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<SafePolicyDecision>,
+    pub requires_explicit_risk_ack: bool,
+}
+fn word_addr(a: Address) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..32].copy_from_slice(a.as_slice());
+    w
+}
+pub fn safe_domain_separator(chain_id: u64, safe_address: Address) -> B256 {
+    let mut buf = [0u8; 96];
+    buf[0..32].copy_from_slice(SAFE_DOMAIN_SEPARATOR_TYPEHASH.as_slice());
+    buf[32..64].copy_from_slice(&U256::from(chain_id).to_be_bytes::<32>());
+    buf[64..96].copy_from_slice(&word_addr(safe_address));
+    keccak256(buf)
+}
+pub fn compute_safe_tx_hashes(tx: &SafeTxInput) -> Result<SafeTxHashes, Failure> {
+    let safe_addr = req_addr(
+        &tx.safe_address,
+        true,
+        "Invalid Safe address.",
+        "safe address",
+    )?;
+    let to = req_addr(&tx.to, false, "Invalid Safe tx target address.", "safe to")?;
+    let gas_token = req_addr(
+        &tx.gas_token,
+        false,
+        "Invalid Safe gasToken address.",
+        "safe gas_token",
+    )?;
+    let refund = req_addr(
+        &tx.refund_receiver,
+        false,
+        "Invalid Safe refundReceiver address.",
+        "safe refund",
+    )?;
+    Failure::reject_if(
+        tx.operation > 1,
+        "Safe operation must be 0 (CALL) or 1 (DELEGATECALL).",
+        "safe operation",
+    )?;
+    let (value, data) = (
+        parse_u256_dec(&tx.value_wei, "safe value")?,
+        parse_hex_bytes(&tx.data_hex)?,
+    );
+    let (stx_gas, base_gas, gas_price) = (
+        parse_u256_dec(&tx.safe_tx_gas, "safe tx_gas")?,
+        parse_u256_dec(&tx.base_gas, "safe base_gas")?,
+        parse_u256_dec(&tx.gas_price, "safe gas_price")?,
+    );
+    let domain = safe_domain_separator(tx.chain_id, safe_addr);
+    let mut enc = Vec::with_capacity(352);
+    for w in [
+        *SAFE_TX_TYPEHASH,
+        word_addr(to),
+        value.to_be_bytes::<32>(),
+        *keccak256(&data),
+        U256::from(tx.operation).to_be_bytes::<32>(),
+        stx_gas.to_be_bytes::<32>(),
+        base_gas.to_be_bytes::<32>(),
+        gas_price.to_be_bytes::<32>(),
+        word_addr(gas_token),
+        word_addr(refund),
+        U256::from(tx.nonce).to_be_bytes::<32>(),
+    ] {
+        enc.extend_from_slice(&w);
+    }
+    let struct_hash = keccak256(&enc);
+    let mut eip712 = [0u8; 66];
+    eip712[0] = 0x19;
+    eip712[1] = 0x01;
+    eip712[2..34].copy_from_slice(domain.as_slice());
+    eip712[34..66].copy_from_slice(struct_hash.as_slice());
+    Ok(SafeTxHashes {
+        domain,
+        struct_hash,
+        safe_tx_hash: keccak256(eip712),
+        safe_addr,
+        to,
+        value,
+        data,
+    })
+}
+pub fn encode_multi_send_call_only(calls: &[MultiSendCall]) -> Result<Bytes, Failure> {
+    Failure::reject_if(
+        calls.is_empty() || calls.len() > MAX_MULTISEND_CALLS,
+        "MultiSendCallOnly batch must contain 1..=32 calls.",
+        "safe multisend_count",
+    )?;
+    let mut packed = Vec::new();
+    for c in calls {
+        Failure::reject_if(
+            c.to == Address::ZERO,
+            "MultiSendCallOnly forbids zero-address targets.",
+            "safe multisend_zero_to",
+        )?;
+        Failure::reject_if(
+            c.data.len() > MAX_SUBCALL_DATA_BYTES,
+            "MultiSendCallOnly subcall data exceeds safety limit.",
+            "safe multisend_data_len",
+        )?;
+        packed.push(0u8);
+        packed.extend_from_slice(c.to.as_slice());
+        packed.extend_from_slice(&c.value.to_be_bytes::<32>());
+        packed.extend_from_slice(&U256::from(c.data.len()).to_be_bytes::<32>());
+        packed.extend_from_slice(&c.data);
+    }
+    Ok(Bytes::from(
+        IClearSignAbi::multiSendCall {
+            transactions: Bytes::from(packed),
+        }
+        .abi_encode(),
+    ))
+}
+pub fn decode_multi_send_call_only(packed: &[u8]) -> Result<Vec<MultiSendCall>, Failure> {
+    Failure::reject_if(
+        packed.is_empty(),
+        "Empty MultiSendCallOnly payload.",
+        "safe multisend_empty",
+    )?;
+    let (mut i, mut calls) = (0usize, Vec::new());
+    while i < packed.len() {
+        Failure::reject_if(
+            calls.len() >= MAX_MULTISEND_CALLS,
+            "MultiSendCallOnly batch exceeds 32 subcalls.",
+            "safe multisend_count",
+        )?;
+        Failure::reject_if(
+            i + 85 > packed.len(),
+            "Truncated MultiSendCallOnly header.",
+            "safe multisend_truncated",
+        )?;
+        Failure::reject_if(
+            packed[i] != 0,
+            "DELEGATECALL (operation != 0) is strictly forbidden inside MultiSendCallOnly batches.",
+            "safe delegatecall_forbidden",
+        )?;
+        let len: usize = U256::from_be_slice(&packed[i + 53..i + 85])
+            .try_into()
+            .map_err(|_| {
+                Failure::rejected(
+                    "Invalid MultiSendCallOnly data length.",
+                    "safe multisend_len",
+                )
+            })?;
+        Failure::reject_if(
+            len > MAX_SUBCALL_DATA_BYTES || i + 85 + len > packed.len(),
+            "Truncated or oversized MultiSendCallOnly subcall data.",
+            "safe multisend_data",
+        )?;
+        calls.push(MultiSendCall {
+            to: Address::from_slice(&packed[i + 1..i + 21]),
+            value: U256::from_be_slice(&packed[i + 21..i + 53]),
+            data: Bytes::copy_from_slice(&packed[i + 85..i + 85 + len]),
+        });
+        i += 85 + len;
+    }
+    Ok(calls)
+}
+pub fn build_exact_approve_and_deposit_batch(
+    token: Address,
+    spender: Address,
+    exact_amount: U256,
+    deposit_target: Address,
+    deposit_value: U256,
+    deposit_calldata: Bytes,
+    reset_approval_after: bool,
+) -> Result<Bytes, Failure> {
+    Failure::reject_any(&[
+        (
+            token == Address::ZERO || spender == Address::ZERO || deposit_target == Address::ZERO,
+            "Approve+deposit batch requires non-zero token, spender, and target.",
+            "safe batch_zero_addr",
+        ),
+        (
+            exact_amount.is_zero(),
+            "Approve+deposit exact amount must be greater than zero.",
+            "safe batch_zero_amount",
+        ),
+        (
+            is_unlimited_approval(exact_amount),
+            "Unlimited ERC-20 approvals (uint256.max) are strictly forbidden in atomic batches.",
+            "safe batch_unlimited_approval",
+        ),
+    ])?;
+    let mut calls = vec![
+        MultiSendCall {
+            to: token,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender,
+                    value: exact_amount,
+                }
+                .abi_encode(),
+            ),
+        },
+        MultiSendCall {
+            to: deposit_target,
+            value: deposit_value,
+            data: deposit_calldata,
+        },
+    ];
+    if reset_approval_after {
+        calls.push(MultiSendCall {
+            to: token,
+            value: U256::ZERO,
+            data: Bytes::from(
+                Erc20::approveCall {
+                    spender,
+                    value: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+        });
+    }
+    encode_multi_send_call_only(&calls)
+}
+fn is_pinned_multisend(op: u8, to: Address, data: &[u8]) -> Option<Bytes> {
+    (op == 1 && to == SAFE_MULTISEND_CALL_ONLY_V141)
+        .then(|| {
+            IClearSignAbi::multiSendCall::abi_decode_validate(data)
+                .ok()
+                .map(|c| c.transactions)
+        })
+        .flatten()
+}
+pub struct SafePolicyGuard;
+impl SafePolicyGuard {
+    pub fn evaluate(
+        h: &SafeTxHashes,
+        op: u8,
+        decoded: &DecodedCallIntent,
+        risks: &[RiskFlag],
+        policy: &ZodiacDailyCapPolicy,
+    ) -> Result<SafePolicyDecision, Failure> {
+        let policy_tok = req_addr(
+            &policy.token,
+            false,
+            "Invalid policy token address.",
+            "safe policy_token",
+        )?;
+        let (daily_limit, spent_today) = (
+            parse_u256_dec(&policy.daily_limit_raw, "safe daily_limit")?,
+            parse_u256_dec(&policy.spent_today_raw, "safe spent_today")?,
+        );
+        let deny = |blocked, tier: &str, reason: String| {
+            Ok(SafePolicyDecision {
+                allowed_within_daily_cap: false,
+                requires_owner_quorum: true,
+                blocked,
+                signer_tier: tier.into(),
+                reason: Some(reason),
+            })
+        };
+        let ms = is_pinned_multisend(op, h.to, &h.data);
+        if op != 0 && ms.is_none() {
+            return deny(true, "blocked_delegatecall", "Arbitrary DELEGATECALL is blocked; only pinned MultiSendCallOnly batches are permitted.".into());
+        }
+        if policy.forbid_unlimited_approval && risks.iter().any(|r| r.code == "unlimited_approval")
+        {
+            return deny(
+                true,
+                "blocked_unlimited_approval",
+                "Unlimited ERC-20 approvals are blocked by Zodiac Roles policy.".into(),
+            );
+        }
+        if decoded.blind_calldata_warning {
+            return deny(
+                false,
+                "owner_quorum_required",
+                "Unverified calldata requires full Safe owner quorum.".into(),
+            );
+        }
+        let calls = match ms {
+            Some(packed) => decode_multi_send_call_only(&packed)?,
+            None => vec![MultiSendCall {
+                to: h.to,
+                value: h.value,
+                data: h.data.clone(),
+            }],
+        };
+        let mut tx_spend = U256::ZERO;
+        for c in &calls {
+            let sel = format!("0x{}", hex::encode(&c.data[..c.data.len().min(4)]));
+            if !policy.allowed_targets.is_empty()
+                && !policy.allowed_targets.iter().any(|a| {
+                    hex_address(&a.target) == Some(c.to)
+                        && a.selector_hex.eq_ignore_ascii_case(&sel)
+                })
+            {
+                return deny(
+                    false,
+                    "owner_quorum_required",
+                    format!(
+                        "Target {} selector {sel} is outside the Zodiac Roles daily allowlist.",
+                        c.to.to_checksum(None)
+                    ),
+                );
+            }
+            if policy_tok == Address::ZERO {
+                tx_spend = tx_spend.saturating_add(c.value);
+            } else if c.to == policy_tok && c.data.len() == 68 {
+                if let Ok(a) = Erc20::approveCall::abi_decode_validate(&c.data) {
+                    tx_spend = tx_spend.saturating_add(a.value);
+                } else if let Ok(t) = Erc20::transferCall::abi_decode_validate(&c.data) {
+                    tx_spend = tx_spend.saturating_add(t.value);
+                }
+            }
+        }
+        let projected = spent_today.checked_add(tx_spend).unwrap_or(U256::MAX);
+        if projected > daily_limit {
+            return deny(
+                false,
+                "owner_quorum_required",
+                format!(
+                    "Projected daily spend ({projected}) exceeds Zodiac Roles daily cap ({daily_limit}); full owner / hardware quorum required."
+                ),
+            );
+        }
+        Ok(SafePolicyDecision {
+            allowed_within_daily_cap: true,
+            requires_owner_quorum: false,
+            blocked: false,
+            signer_tier: "touch_id_daily_cap".into(),
+            reason: None,
+        })
+    }
+}
+pub fn preview_safe_tx(req: &SafeTxPreviewRequest) -> Result<SafeTxPreviewResponse, Failure> {
+    if let Some(rec) = &req.recovery {
+        rec.validate()?;
+    }
+    let h = compute_safe_tx_hashes(&req.safe_tx)?;
+    Failure::reject_if(
+        req.safe_tx.operation != 0
+            && is_pinned_multisend(req.safe_tx.operation, h.to, &h.data).is_none(),
+        "DELEGATECALL is strictly forbidden except to pinned Safe MultiSendCallOnly v1.4.1.",
+        "safe delegatecall_forbidden",
+    )?;
+    let (decoded, risks) = decode_calldata(req.safe_tx.chain_id, h.to, h.value, &h.data, None)?;
+    let policy_decision = req
+        .policy
+        .as_ref()
+        .map(|p| SafePolicyGuard::evaluate(&h, req.safe_tx.operation, &decoded, &risks, p))
+        .transpose()?;
+    let binding = ClearSignReviewBinding::bind_digest(
+        req.safe_tx.chain_id,
+        h.safe_tx_hash,
+        h.struct_hash,
+        &decoded,
+        "0".into(),
+        "cloak-safe-v1.4.1/v1",
+    );
+    let requires_explicit_risk_ack = decoded.blind_calldata_warning
+        || risks.iter().any(|r| r.severity >= RiskSeverity::High)
+        || policy_decision
+            .as_ref()
+            .is_some_and(|d| d.blocked || d.requires_owner_quorum);
+    Ok(SafeTxPreviewResponse {
+        domain_separator_hex: format!("{:#x}", h.domain),
+        struct_hash_hex: format!("{:#x}", h.struct_hash),
+        safe_tx_hash_hex: format!("{:#x}", h.safe_tx_hash),
+        decoded,
+        risks,
+        binding,
+        policy_decision,
+        requires_explicit_risk_ack,
+    })
+}

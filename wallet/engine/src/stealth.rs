@@ -23,7 +23,7 @@ use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{chain::QuorumRpc, http, protocol::Failure};
+use crate::{chain::{Erc20, QuorumRpc}, http, protocol::Failure};
 
 pub const ERC5564_SCHEME_ID: u64 = 1;
 pub const ERC5564_ANNOUNCER_ADDRESS: Address = address!("0x55649E01B5Df198D18F95b5cc5051630cfD45564");
@@ -33,7 +33,6 @@ pub const ENS_STEALTH_TEXT_KEY: &str = "stealth-address-scheme-1";
 pub const MAX_CCIP_RESPONSE_BYTES: usize = 64 * 1024;
 
 sol! {
-    interface IERC20Transfer { function transfer(address to, uint256 value) external returns (bool); }
     interface IERC5564Announcer {
         function announce(uint256 schemeId, address stealthAddress, bytes calldata ephemeralPubKey, bytes calldata metadata) external;
     }
@@ -204,7 +203,7 @@ pub fn build_atomic_stealth_send_batch(
         },
         Some(erc20) => AtomicBatchCall {
             to: erc20, value: U256::ZERO,
-            data: Bytes::from(IERC20Transfer::transferCall { to: output.stealth_address, value: amount }.abi_encode()),
+            data: Bytes::from(Erc20::transferCall { to: output.stealth_address, value: amount }.abi_encode()),
             summary: format!("Transfer {amount} units of ERC-20 {erc20} to stealth address {}", output.stealth_address),
         },
     };

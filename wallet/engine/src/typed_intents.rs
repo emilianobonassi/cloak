@@ -1,24 +1,19 @@
 //! Strictly typed, Solidity-security-validated execution intents (`cloak-wallet/v1` dry-run)
 //! blocking unrestricted raw `--tail-calls` / `transact-raw`, plus structured BN254 advisory.
 
-use alloy::{primitives::{Address, Bytes, U256, address, keccak256}, sol, sol_types::SolCall};
+use alloy::{primitives::{Address, Bytes, U256, address, keccak256}, sol_types::SolCall};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-sol! { interface IERC20Transfer { function transfer(address to, uint256 value) external returns (bool); } }
-
-use crate::{protocol::{Code, Failure}, stealth::{AtomicBatchCall, StealthMetaAddress, build_atomic_stealth_send_batch}};
+use crate::{
+    chain::Erc20,
+    clear_sign::{default_true, is_dangerous_selector, is_unlimited_approval},
+    protocol::{Code, Failure},
+    stealth::{AtomicBatchCall, StealthMetaAddress, build_atomic_stealth_send_batch},
+};
 
 const ENTRYPOINT_V07: Address = address!("0x0000000071727De22E5E9d8BAf0edAc6f37da032");
 const ENTRYPOINT_V08: Address = address!("0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108");
-const SELECTOR_ERC20_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
-const FORBIDDEN_SELECTORS: &[([u8; 4], &str)] = &[
-    ([0xa2, 0x2c, 0xb4, 0x65], "setApprovalForAll(address,bool)"),
-    ([0x36, 0x59, 0xcf, 0xe6], "upgradeTo(address)"),
-    ([0x4f, 0x1e, 0xf2, 0x86], "upgradeToAndCall(address,bytes)"),
-    ([0xf2, 0xfd, 0xe3, 0x8b], "transferOwnership(address)"),
-    ([0x79, 0xba, 0x50, 0x97], "acceptOwnership()"),
-];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -51,7 +46,6 @@ pub struct PrepareTypedIntentRequest {
     pub raw_tail_calls: Option<Vec<String>>,
 }
 
-fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,13 +100,13 @@ pub fn validate_compiled_batch_with_delegate(
         if total_value > max_eth_value_wei { return Err(Failure::rejected("Batch ETH value exceeds the owner-approved spend ceiling.", "intent value_exceeds_ceiling")); }
         if call.data.len() >= 4 {
             let selector: [u8; 4] = call.data[..4].try_into().expect("4 bytes");
-            if FORBIDDEN_SELECTORS.iter().any(|(f, _)| *f == selector) {
+            if is_dangerous_selector(selector) {
                 return Err(Failure::rejected("Refused forbidden admin, proxy-upgrade, or NFT operator-approval selector.", "intent forbidden_selector"));
             }
-            if selector == SELECTOR_ERC20_APPROVE {
+            if selector == Erc20::approveCall::SELECTOR {
                 if call.data.len() != 68 { return Err(Failure::rejected("Malformed ERC-20 approve calldata length.", "intent approve_malformed")); }
                 let approved = U256::from_be_slice(&call.data[36..68]);
-                if approved == U256::MAX { return Err(Failure::rejected("Refused unlimited ERC-20 approval (uint256.max); exact approvals only.", "intent unlimited_approval")); }
+                if is_unlimited_approval(approved) { return Err(Failure::rejected("Refused unlimited ERC-20 approval (uint256.max); exact approvals only.", "intent unlimited_approval")); }
                 if max_erc20_approval.is_some_and(|c| approved > c) {
                     return Err(Failure::rejected("ERC-20 approval exceeds the exact intent spend ceiling.", "intent approval_exceeds_ceiling"));
                 }
@@ -145,7 +139,7 @@ pub fn prepare_typed_intent_dry_run(chain_id: u64, sender: Address, req: &Prepar
             if amount.is_zero() { return Err(Failure::invalid_request("Transfer amount must be positive.", "intent zero_amount")); }
             calls.push(AtomicBatchCall {
                 to: token_addr, value: U256::ZERO,
-                data: Bytes::from(IERC20Transfer::transferCall { to: recipient, value: amount }.abi_encode()),
+                data: Bytes::from(Erc20::transferCall { to: recipient, value: amount }.abi_encode()),
                 summary: format!("Transfer {amount} units of {} to {}", token_addr.to_checksum(None), recipient.to_checksum(None)),
             });
         }

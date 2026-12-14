@@ -213,6 +213,35 @@ impl Session {
             Op::ResolveEns => parse_do!(wallet stealth::ResolveEnsRequest, |w, r| w.resolve_ens(&r).await.map(Reply::ResolvedEns)),
             Op::PrepareTypedIntent => parse_do!(wallet typed_intents::PrepareTypedIntentRequest, |w, r| w.prepare_typed_intent(&r).map(Reply::TypedIntentDryRun)),
             Op::Bn254Advisory => Ok(Reply::Bn254Advisory(typed_intents::bn254_advisory())),
+            Op::ClearSignPreview => parse_do!(crate::clear_sign::ClearSignPreviewRequest, |r| {
+                let rpc = self.wallet.as_ref().map(|w| &w.rpc);
+                crate::clear_sign::preview_clear_sign_with_rpc(&r, rpc)
+                    .await
+                    .map(|res| Reply::ClearSignPreview(Box::new(res)))
+            }),
+            Op::AllowanceScan => {
+                parse_do!(wallet crate::clear_sign::AllowanceScanRequest, |w, r| {
+                    let owner = w.keys.public.as_ref().map(PrivateKeySigner::address);
+                    crate::clear_sign::scan_allowances(w.network.chain_id(), owner, &w.rpc, &r)
+                        .await
+                        .map(Reply::AllowanceScan)
+                })
+            }
+            Op::AllowanceRevokeBuild => {
+                parse_do!(crate::clear_sign::AllowanceRevokeBuildRequest, |r| {
+                    let rpc = self.wallet.as_ref().map(|w| &w.rpc);
+                    crate::clear_sign::build_allowance_revoke(&r, rpc)
+                        .await
+                        .map(|res| Reply::AllowanceRevokeBuild(Box::new(res)))
+                })
+            }
+            Op::SafeTxPreview => parse_do!(crate::safe_vault::SafeTxPreviewRequest, |r| {
+                crate::safe_vault::preview_safe_tx(&r)
+                    .map(|res| Reply::SafeTxPreview(Box::new(res)))
+            }),
+            Op::HardwareSignTx => parse_do!(hardware::HardwareSignTxRequest, |r| {
+                hardware::hardware_sign_tx(&r).map(Reply::HardwareSignTx)
+            }),
         }
     }
 

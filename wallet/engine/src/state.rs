@@ -307,10 +307,6 @@ pub struct LeanPcsSubmissionRecord {
     pub created_at_unix: i64,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Saved {
     pub checkpoint: Checkpoint,
@@ -334,7 +330,7 @@ pub struct Saved {
     pub lean_pcs_submissions: Vec<LeanPcsSubmissionRecord>,
     #[serde(default)]
     pub pq_key_reservations: BTreeMap<String, u64>,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::clear_sign::default_true")]
     pub recovery_complete: bool,
     /// True when a mid-sync checkpoint was saved without a matching up-to-date `snapshot`.
     #[serde(default)]

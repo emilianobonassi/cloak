@@ -29,7 +29,7 @@ use alloy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{chains, http, protocol::Failure};
+use crate::{chain::Erc20, chains, http, protocol::Failure};
 
 /// Canonical CoW Protocol GPv2Settlement contract (same address on Ethereum, Arbitrum, Base, Sepolia).
 pub const COW_GP_V2_SETTLEMENT: Address = address!("0x9008D19f58AAbD9eD0D60971565AA8510560ab41");
@@ -130,11 +130,6 @@ sol! {
             uint256 value;
         }
         function multicall(bool _requireSuccess, Call[] calldata _calls) external payable;
-    }
-
-    interface MinimalErc20 {
-        function approve(address spender, uint256 value) external returns (bool);
-        function transfer(address to, uint256 value) external returns (bool);
     }
 }
 
@@ -270,7 +265,7 @@ pub fn encode_relay_adapt_across_bridge(
     params: &AcrossDepositV3Params,
 ) -> TransactionRequest {
     let approve_data = Bytes::from(
-        MinimalErc20::approveCall {
+        Erc20::approveCall {
             spender: spoke_pool,
             value: params.input_amount,
         }
@@ -300,7 +295,7 @@ pub fn encode_relay_adapt_across_bridge(
 
 /// Encodes canonical `ERC20.transfer(to, amount)` calldata.
 pub fn encode_erc20_transfer(to: Address, amount: U256) -> Bytes {
-    Bytes::from(MinimalErc20::transferCall { to, value: amount }.abi_encode())
+    Bytes::from(Erc20::transferCall { to, value: amount }.abi_encode())
 }
 
 /// Builds the Hop-2 Private AI provider deposit transaction from a fresh ephemeral HD

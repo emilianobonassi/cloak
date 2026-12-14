@@ -125,6 +125,17 @@ pub enum Op {
     PrepareTypedIntent,
     #[serde(alias = "bn254_advisory")]
     Bn254Advisory,
+    // Native wallet-signer upgrade: ERC-7730 clear-signing, allowance revoker, Safe v1.4.1, USB hw tx signing.
+    #[serde(alias = "clear_sign_preview")]
+    ClearSignPreview,
+    #[serde(alias = "allowance_scan")]
+    AllowanceScan,
+    #[serde(alias = "allowance_revoke_build")]
+    AllowanceRevokeBuild,
+    #[serde(alias = "safe_tx_preview")]
+    SafeTxPreview,
+    #[serde(alias = "hardware_sign_tx")]
+    HardwareSignTx,
 }
 
 #[derive(Deserialize)]
@@ -653,7 +664,7 @@ pub struct PrivateAIFundingQuoteRequest {
     pub source_amount_decimal: String,
     #[serde(default = "default_slippage_bps", alias = "max_slippage_bps")]
     pub max_slippage_bps: u32,
-    #[serde(default = "default_true", alias = "require_isolated_tor_circuit")]
+    #[serde(default = "crate::clear_sign::default_true", alias = "require_isolated_tor_circuit")]
     pub require_isolated_tor_circuit: bool,
     /// Optional verified EIP-55 AI provider deposit/escrow address for automatic Hop 2
     /// activation (`0zk -> ephemeral HD -> destinationDepositAddress`).
@@ -663,10 +674,6 @@ pub struct PrivateAIFundingQuoteRequest {
 
 fn default_source_chain() -> u64 {
     1
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -914,6 +921,11 @@ pub enum Reply {
     ResolvedEns(crate::stealth::ResolvedEnsRecord),
     TypedIntentDryRun(crate::typed_intents::TypedIntentDryRunV1),
     Bn254Advisory(crate::typed_intents::Bn254AdvisoryReply),
+    ClearSignPreview(Box<crate::clear_sign::ClearSignPreviewResponse>),
+    AllowanceScan(crate::clear_sign::AllowanceScanResponse),
+    AllowanceRevokeBuild(Box<crate::clear_sign::AllowanceRevokeBuildResponse>),
+    SafeTxPreview(Box<crate::safe_vault::SafeTxPreviewResponse>),
+    HardwareSignTx(crate::hardware::HardwareSignTxResponse),
 }
 
 #[derive(Clone, Serialize)]

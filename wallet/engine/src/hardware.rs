@@ -37,6 +37,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical honest disclosure required before persisting hardware-derived keys.
 pub const HARDWARE_CUSTODY_DISCLOSURE: &str = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing. Physical USB device signing has not yet been independently verified on real hardware.";
+/// Honest disclosure for on-device USB transaction & EIP-712 signing framing.
+pub const HARDWARE_TX_SIGNING_DISCLOSURE: &str = "On-device USB HID transaction (Ledger 0x04 / Trezor 452) and EIP-712 (Ledger 0x0C / Trezor 464) framing is bound to Cloak Clear-Signing review hashes and verified with mock USB HID unit tests. Physical USB Ledger and Trezor transaction signing has NOT yet been independently verified on real hardware devices.";
 
 /// Explicit minimum safe versions (fail-closed allowlist).
 pub const MIN_LEDGER_ETH_APP: SemVer = SemVer::new(1, 11, 0);
@@ -51,14 +53,19 @@ pub const MIN_TREZOR_SAFE_5_FW: SemVer = SemVer::new(2, 7, 0);
 
 /// Ledger APDU constants (Ethereum app).
 pub const LEDGER_CLA_ETH: u8 = 0xE0;
+pub const LEDGER_INS_SIGN_TRANSACTION: u8 = 0x04;
 pub const LEDGER_INS_GET_APP_CONFIG: u8 = 0x06;
 pub const LEDGER_INS_SIGN_PERSONAL_MESSAGE: u8 = 0x08;
+pub const LEDGER_INS_SIGN_EIP712: u8 = 0x0C;
 pub const LEDGER_HID_CHANNEL: u16 = 0x0101;
 pub const LEDGER_HID_TAG_APDU: u8 = 0x05;
 pub const HID_PACKET_SIZE: usize = 64;
 
 /// Trezor USB wire framing constants.
 pub const TREZOR_MSG_INITIALIZE: u16 = 0;
+pub const TREZOR_MSG_ETHEREUM_SIGN_TX: u16 = 58;
+pub const TREZOR_MSG_ETHEREUM_SIGN_TX_EIP1559: u16 = 452;
+pub const TREZOR_MSG_ETHEREUM_SIGN_TYPED_HASH: u16 = 464;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -69,7 +76,11 @@ pub struct SemVer {
 
 impl SemVer {
     pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
-        Self { major, minor, patch }
+        Self {
+            major,
+            minor,
+            patch,
+        }
     }
 
     /// Strict `major.minor.patch` parser (rejects pre-release suffixes, leading `v`
@@ -83,7 +94,11 @@ impl SemVer {
         if parts.next().is_some() || (major == 0 && minor == 0 && patch == 0) {
             return None;
         }
-        Some(Self { major, minor, patch })
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
     }
 }
 
@@ -242,28 +257,29 @@ pub fn validate_device_policy(
     firmware_raw: &str,
     app_raw: Option<&str>,
 ) -> Result<(String, String, SemVer, Option<SemVer>), Failure> {
-    if !transport_raw.trim().eq_ignore_ascii_case("usb_hid") {
-        return Err(Failure::rejected(
-            "Hardware custody requires a direct USB connection. Bluetooth and wireless transports are blocked.",
-            "hw transport",
-        ));
-    }
-
-    let vendor = vendor_raw.trim().to_ascii_lowercase();
-    let model = model_raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    if vendor == "ledger" && model == "nano_s" {
-        return Err(Failure::rejected(
-            "Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.",
-            "hw ledger eol",
-        ));
-    }
+    Failure::reject_if(
+        !transport_raw.trim().eq_ignore_ascii_case("usb_hid"),
+        "Hardware custody requires a direct USB connection. Bluetooth and wireless transports are blocked.",
+        "hw transport",
+    )?;
+    let (vendor, model) = (
+        vendor_raw.trim().to_ascii_lowercase(),
+        model_raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_"),
+    );
+    Failure::reject_if(
+        vendor == "ledger" && model == "nano_s",
+        "Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.",
+        "hw ledger eol",
+    )?;
     let firmware = SemVer::parse(firmware_raw).ok_or_else(|| {
         Failure::rejected(
             "Hardware firmware version could not be verified. Update device firmware and retry.",
             "hw firmware parse",
         )
     })?;
-
     match vendor.as_str() {
         "ledger" => {
             let min_fw = match model.as_str() {
@@ -271,37 +287,78 @@ pub fn validate_device_policy(
                 "nano_x" => MIN_LEDGER_NANO_X_FW,
                 "stax" => MIN_LEDGER_STAX_FW,
                 "flex" => MIN_LEDGER_FLEX_FW,
-                _ => return Err(Failure::rejected("Unsupported or unrecognized Ledger hardware model.", "hw ledger model")),
+                _ => {
+                    return Err(Failure::rejected(
+                        "Unsupported or unrecognized Ledger hardware model.",
+                        "hw ledger model",
+                    ));
+                }
             };
-            if firmware < min_fw {
-                return Err(Failure::rejected(format!("Ledger {model} firmware {firmware} is below the minimum safe version {min_fw}."), "hw ledger firmware"));
-            }
+            Failure::reject_if(
+                firmware < min_fw,
+                format!(
+                    "Ledger {model} firmware {firmware} is below the minimum safe version {min_fw}."
+                ),
+                "hw ledger firmware",
+            )?;
             let app_str = app_raw
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| Failure::rejected("Ledger Ethereum app version is required and must be >= 1.11.0.", "hw ledger app missing"))?;
-            let app_ver = SemVer::parse(app_str)
-                .ok_or_else(|| Failure::rejected("Ledger Ethereum app version could not be verified.", "hw ledger app parse"))?;
-            if app_ver < MIN_LEDGER_ETH_APP {
-                return Err(Failure::rejected(format!("Ledger Ethereum app version {app_ver} is blocked (minimum safe version is {MIN_LEDGER_ETH_APP})."), "hw ledger app unsafe"));
-            }
+                .ok_or_else(|| {
+                    Failure::rejected(
+                        "Ledger Ethereum app version is required and must be >= 1.11.0.",
+                        "hw ledger app missing",
+                    )
+                })?;
+            let app_ver = SemVer::parse(app_str).ok_or_else(|| {
+                Failure::rejected(
+                    "Ledger Ethereum app version could not be verified.",
+                    "hw ledger app parse",
+                )
+            })?;
+            Failure::reject_if(
+                app_ver < MIN_LEDGER_ETH_APP,
+                format!(
+                    "Ledger Ethereum app version {app_ver} is blocked (minimum safe version is {MIN_LEDGER_ETH_APP})."
+                ),
+                "hw ledger app unsafe",
+            )?;
             Ok((vendor, model, firmware, Some(app_ver)))
         }
         "trezor" => {
-            let (canonical, min_fw) = match model.as_str() {
+            let (canon, min_fw) = match model.as_str() {
                 "trezor_one" | "one" => ("trezor_one", MIN_TREZOR_ONE_FW),
                 "trezor_model_t" | "model_t" => ("trezor_model_t", MIN_TREZOR_MODEL_T_FW),
                 "trezor_safe_3" | "safe_3" => ("trezor_safe_3", MIN_TREZOR_SAFE_3_FW),
                 "trezor_safe_5" | "safe_5" => ("trezor_safe_5", MIN_TREZOR_SAFE_5_FW),
-                _ => return Err(Failure::rejected("Unsupported or unrecognized Trezor hardware model.", "hw trezor model")),
+                _ => {
+                    return Err(Failure::rejected(
+                        "Unsupported or unrecognized Trezor hardware model.",
+                        "hw trezor model",
+                    ));
+                }
             };
-            if firmware < min_fw {
-                return Err(Failure::rejected(format!("Trezor {canonical} firmware {firmware} is below the minimum safe version {min_fw}."), "hw trezor firmware"));
-            }
-            let app_ver = app_raw.map(str::trim).filter(|s| !s.is_empty()).and_then(SemVer::parse);
-            Ok((vendor, canonical.to_owned(), firmware, app_ver))
+            Failure::reject_if(
+                firmware < min_fw,
+                format!(
+                    "Trezor {canon} firmware {firmware} is below the minimum safe version {min_fw}."
+                ),
+                "hw trezor firmware",
+            )?;
+            Ok((
+                vendor,
+                canon.to_owned(),
+                firmware,
+                app_raw
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(SemVer::parse),
+            ))
         }
-        _ => Err(Failure::rejected("Only USB Ledger and Trezor devices are supported for hardware-derived custody.", "hw vendor")),
+        _ => Err(Failure::rejected(
+            "Only USB Ledger and Trezor devices are supported for hardware-derived custody.",
+            "hw vendor",
+        )),
     }
 }
 
@@ -314,28 +371,33 @@ pub fn inspect_device_status(
     firmware_version: String,
     app_version: Option<String>,
 ) -> HardwareDeviceInfo {
-    let (vendor, model, transport, firmware_version, app_version, version_allowed, block_reason) =
-        match validate_device_policy(&vendor, &model, &transport, &firmware_version, app_version.as_deref()) {
-            Ok((v, m, fw, app)) => (
-                v,
-                m,
-                "usb_hid".to_owned(),
-                fw.to_string(),
-                app.map(|a| a.to_string()),
-                true,
-                None,
-            ),
-            Err(err) => (vendor, model, transport, firmware_version, app_version, false, Some(err.message)),
-        };
-    HardwareDeviceInfo {
-        device_id,
-        vendor,
-        model,
-        transport,
-        firmware_version,
-        app_version,
-        version_allowed,
-        block_reason,
+    match validate_device_policy(
+        &vendor,
+        &model,
+        &transport,
+        &firmware_version,
+        app_version.as_deref(),
+    ) {
+        Ok((v, m, fw, app)) => HardwareDeviceInfo {
+            device_id,
+            vendor: v,
+            model: m,
+            transport: "usb_hid".to_owned(),
+            firmware_version: fw.to_string(),
+            app_version: app.map(|a| a.to_string()),
+            version_allowed: true,
+            block_reason: None,
+        },
+        Err(err) => HardwareDeviceInfo {
+            device_id,
+            vendor,
+            model,
+            transport,
+            firmware_version,
+            app_version,
+            version_allowed: false,
+            block_reason: Some(err.message),
+        },
     }
 }
 
@@ -356,10 +418,9 @@ pub fn hardware_devices(req: &HardwareDevicesRequest) -> HardwareDevicesResponse
             #[serde(default)]
             app_version: Option<String>,
         }
-
         std::env::var("CLOAK_WALLET_MOCK_HID_DEVICES")
             .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<MockDeviceSpec>>(&raw).ok())
+            .and_then(|r| serde_json::from_str::<Vec<MockDeviceSpec>>(&r).ok())
             .unwrap_or_default()
             .into_iter()
             .map(|d| {
@@ -390,6 +451,52 @@ pub fn hardware_devices(req: &HardwareDevicesRequest) -> HardwareDevicesResponse
     }
 }
 
+fn verify_ecdsa_sig_for_hash(
+    expected_addr: Address,
+    digest: &B256,
+    signature_hex: &str,
+    mismatch_place: &'static str,
+) -> Result<[u8; 65], Failure> {
+    let trimmed = signature_hex.trim();
+    let trimmed = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let raw_bytes = Zeroizing::new(hex::decode(trimmed).map_err(|_| {
+        Failure::rejected("Hardware signature hex could not be decoded.", "hw sig hex")
+    })?);
+    Failure::reject_if(
+        raw_bytes.len() != 65,
+        "Hardware signature must be exactly 65 bytes (r || s || v).",
+        "hw sig len",
+    )?;
+    let mut sig_bytes = [0u8; 65];
+    sig_bytes.copy_from_slice(&raw_bytes);
+    if sig_bytes[64] < 27 {
+        sig_bytes[64] = sig_bytes[64].saturating_add(27);
+    }
+    Failure::reject_if(
+        !matches!(sig_bytes[64], 27 | 28),
+        "Hardware signature recovery byte (v) is invalid.",
+        "hw sig v",
+    )?;
+    let parsed = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {
+        Failure::rejected("Hardware signature could not be parsed.", "hw sig parse")
+    })?;
+    let recovered = parsed.recover_address_from_prehash(digest).map_err(|_| {
+        Failure::rejected(
+            "Hardware signature verification (ecrecover) failed.",
+            "hw ecrecover",
+        )
+    })?;
+    Failure::reject_if(
+        recovered != expected_addr,
+        "Hardware signature does not match the claimed USB device address.",
+        mismatch_place,
+    )?;
+    Ok(sig_bytes)
+}
+
 /// Verifies a 65-byte EIP-191 personal_sign signature against `device_address` via
 /// `ecrecover`, returning normalized 65-byte `r || s || v` (`v` in `{27, 28}`).
 pub fn verify_hardware_signature(
@@ -398,30 +505,18 @@ pub fn verify_hardware_signature(
     signature_hex: &str,
 ) -> Result<(Address, [u8; 65]), Failure> {
     let expected_addr = hex_address(device_address_raw).ok_or_else(|| {
-        Failure::new(Code::InvalidAddress, "The hardware device address is not a valid EIP-55 Ethereum address.", "hw device address")
+        Failure::new(
+            Code::InvalidAddress,
+            "The hardware device address is not a valid EIP-55 Ethereum address.",
+            "hw device address",
+        )
     })?;
-    let trimmed = signature_hex.trim();
-    let trimmed = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
-    let raw_bytes = Zeroizing::new(hex::decode(trimmed).map_err(|_| Failure::rejected("Hardware signature hex could not be decoded.", "hw sig hex"))?);
-    if raw_bytes.len() != 65 {
-        return Err(Failure::rejected("Hardware signature must be exactly 65 bytes (r || s || v).", "hw sig len"));
-    }
-    let mut sig_bytes = [0u8; 65];
-    sig_bytes.copy_from_slice(&raw_bytes);
-    if sig_bytes[64] < 27 {
-        sig_bytes[64] = sig_bytes[64].saturating_add(27);
-    }
-    if !matches!(sig_bytes[64], 27 | 28) {
-        return Err(Failure::rejected("Hardware signature recovery byte (v) is invalid.", "hw sig v"));
-    }
-    let parsed = Signature::try_from(sig_bytes.as_slice())
-        .map_err(|_| Failure::rejected("Hardware signature could not be parsed.", "hw sig parse"))?;
-    let recovered = parsed
-        .recover_address_from_prehash(&eip191_hash(&challenge_message(account_index)))
-        .map_err(|_| Failure::rejected("Hardware signature verification (ecrecover) failed.", "hw ecrecover"))?;
-    if recovered != expected_addr {
-        return Err(Failure::rejected("Hardware signature does not match the claimed USB device address.", "hw signer mismatch"));
-    }
+    let sig_bytes = verify_ecdsa_sig_for_hash(
+        expected_addr,
+        &eip191_hash(&challenge_message(account_index)),
+        signature_hex,
+        "hw signer mismatch",
+    )?;
     Ok((expected_addr, sig_bytes))
 }
 
@@ -448,7 +543,10 @@ pub fn hardware_derive_wallet(
     req: &HardwareDeriveWalletRequest,
 ) -> Result<HardwareDeriveWalletResponse, Failure> {
     if !req.disclosure_acknowledged {
-        return Err(Failure::rejected("You must acknowledge the hardware-derived software custody disclosure before deriving keys.", "hw disclosure"));
+        return Err(Failure::rejected(
+            "You must acknowledge the hardware-derived software custody disclosure before deriving keys.",
+            "hw disclosure",
+        ));
     }
     let (vendor, model, fw, app) = validate_device_policy(
         &req.vendor,
@@ -496,57 +594,68 @@ pub fn ledger_build_get_app_config_apdu() -> Vec<u8> {
 /// Parses Ledger Ethereum `GET_APP_CONFIGURATION` response `[flags, major, minor, patch, 0x90, 0x00]`.
 pub fn ledger_parse_app_config_response(resp: &[u8]) -> Result<SemVer, Failure> {
     if resp.len() < 6 || resp[resp.len() - 2..] != [0x90, 0x00] {
-        return Err(Failure::rejected("Ledger Ethereum app did not return a valid configuration response.", "ledger apdu config"));
+        return Err(Failure::rejected(
+            "Ledger Ethereum app did not return a valid configuration response.",
+            "ledger apdu config",
+        ));
     }
     let ver = SemVer::new(u16::from(resp[1]), u16::from(resp[2]), u16::from(resp[3]));
     if ver.major == 0 && ver.minor == 0 && ver.patch == 0 {
-        return Err(Failure::rejected("Ledger Ethereum app reported an invalid zero version.", "ledger apdu zero"));
+        return Err(Failure::rejected(
+            "Ledger Ethereum app reported an invalid zero version.",
+            "ledger apdu zero",
+        ));
     }
     Ok(ver)
 }
 
 /// Encodes BIP-32 path `m/44'/60'/0'/0/<account_index>` in Ledger binary format.
 pub fn ledger_encode_eth_bip32_path(account_index: u32) -> Vec<u8> {
-    let components: [u32; 5] = [
+    let comps: [u32; 5] = [
         44 | 0x8000_0000,
         60 | 0x8000_0000,
         0x8000_0000,
         0,
         account_index,
     ];
-    let mut out = Vec::with_capacity(1 + components.len() * 4);
-    out.push(components.len() as u8);
-    for c in components {
+    let mut out = Vec::with_capacity(21);
+    out.push(5);
+    for c in comps {
         out.extend_from_slice(&c.to_be_bytes());
     }
     out
 }
 
-/// Builds Ledger Ethereum `SIGN_PERSONAL_MESSAGE` (`INS=0x08`) APDU chunk(s).
-pub fn ledger_build_sign_personal_message_apdus(account_index: u32, message: &str) -> Vec<Vec<u8>> {
-    let msg_bytes = message.as_bytes();
-    let mut payload = ledger_encode_eth_bip32_path(account_index);
-    payload.extend_from_slice(&(msg_bytes.len() as u32).to_be_bytes());
-    payload.extend_from_slice(msg_bytes);
-
+fn ledger_chunk_apdus(ins: u8, payload: &[u8]) -> Vec<Vec<u8>> {
     payload
         .chunks(255)
         .enumerate()
-        .map(|(chunk_idx, chunk)| {
-            let p1 = if chunk_idx == 0 { 0x00 } else { 0x80 };
+        .map(|(i, chunk)| {
             let mut apdu = Vec::with_capacity(5 + chunk.len());
-            apdu.extend_from_slice(&[LEDGER_CLA_ETH, LEDGER_INS_SIGN_PERSONAL_MESSAGE, p1, 0x00, chunk.len() as u8]);
+            apdu.extend_from_slice(&[
+                LEDGER_CLA_ETH,
+                ins,
+                if i == 0 { 0x00 } else { 0x80 },
+                0x00,
+                chunk.len() as u8,
+            ]);
             apdu.extend_from_slice(chunk);
             apdu
         })
         .collect()
 }
 
+/// Builds Ledger Ethereum `SIGN_PERSONAL_MESSAGE` (`INS=0x08`) APDU chunk(s).
+pub fn ledger_build_sign_personal_message_apdus(account_index: u32, message: &str) -> Vec<Vec<u8>> {
+    let mut payload = ledger_encode_eth_bip32_path(account_index);
+    payload.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    payload.extend_from_slice(message.as_bytes());
+    ledger_chunk_apdus(LEDGER_INS_SIGN_PERSONAL_MESSAGE, &payload)
+}
+
 /// Frames a raw Ledger APDU into canonical 64-byte USB HID packets (`0x0101`, tag `0x05`).
 pub fn ledger_frame_hid_packets(apdu: &[u8]) -> Vec<[u8; HID_PACKET_SIZE]> {
-    let mut packets = Vec::new();
-    let mut seq: u16 = 0;
-    let mut offset = 0usize;
+    let (mut packets, mut seq, mut offset) = (Vec::new(), 0u16, 0usize);
     while offset < apdu.len() || seq == 0 {
         let mut pkt = [0u8; HID_PACKET_SIZE];
         pkt[0..2].copy_from_slice(&LEDGER_HID_CHANNEL.to_be_bytes());
@@ -575,18 +684,21 @@ pub fn ledger_unframe_hid_packets(packets: &[[u8; HID_PACKET_SIZE]]) -> Result<V
     let first = packets
         .first()
         .ok_or_else(|| Failure::rejected("Empty Ledger HID stream.", "ledger hid"))?;
-    if first[0..2] != LEDGER_HID_CHANNEL.to_be_bytes()
-        || first[2] != LEDGER_HID_TAG_APDU
-        || first[3..5] != 0u16.to_be_bytes()
-    {
-        return Err(Failure::rejected("Invalid Ledger USB HID framing header.", "ledger hid hdr"));
-    }
+    Failure::reject_if(
+        first[0..2] != LEDGER_HID_CHANNEL.to_be_bytes()
+            || first[2] != LEDGER_HID_TAG_APDU
+            || first[3..5] != 0u16.to_be_bytes(),
+        "Invalid Ledger USB HID framing header.",
+        "ledger hid hdr",
+    )?;
     let total_len = u16::from_be_bytes([first[5], first[6]]) as usize;
     let mut out = Vec::with_capacity(total_len);
     for (idx, pkt) in packets.iter().enumerate() {
-        if u16::from_be_bytes([pkt[3], pkt[4]]) as usize != idx {
-            return Err(Failure::rejected("Out-of-order Ledger USB HID packet sequence.", "ledger hid seq"));
-        }
+        Failure::reject_if(
+            u16::from_be_bytes([pkt[3], pkt[4]]) as usize != idx,
+            "Out-of-order Ledger USB HID packet sequence.",
+            "ledger hid seq",
+        )?;
         let start = if idx == 0 { 7 } else { 5 };
         let take = (HID_PACKET_SIZE - start).min(total_len.saturating_sub(out.len()));
         out.extend_from_slice(&pkt[start..start + take]);
@@ -594,9 +706,11 @@ pub fn ledger_unframe_hid_packets(packets: &[[u8; HID_PACKET_SIZE]]) -> Result<V
             break;
         }
     }
-    if out.len() != total_len {
-        return Err(Failure::rejected("Truncated Ledger USB HID response.", "ledger hid trunc"));
-    }
+    Failure::reject_if(
+        out.len() != total_len,
+        "Truncated Ledger USB HID response.",
+        "ledger hid trunc",
+    )?;
     Ok(out)
 }
 
@@ -607,7 +721,6 @@ pub fn trezor_frame_wire_message(msg_type: u16, payload: &[u8]) -> Vec<[u8; HID_
     wire.extend_from_slice(&msg_type.to_be_bytes());
     wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     wire.extend_from_slice(payload);
-
     wire.chunks(HID_PACKET_SIZE - 1)
         .map(|chunk| {
             let mut pkt = [0u8; HID_PACKET_SIZE];
@@ -616,6 +729,251 @@ pub fn trezor_frame_wire_message(msg_type: u16, payload: &[u8]) -> Vec<[u8; HID_
             pkt
         })
         .collect()
+}
+
+// MARK: - On-Device USB Transaction (0x04 / 452) & EIP-712 (0x0C / 464) Signing
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSignTxRequest {
+    pub vendor: String,
+    pub model: String,
+    pub transport: String,
+    pub firmware_version: String,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub account_index: u32,
+    pub device_address: String,
+    pub binding: crate::clear_sign::ClearSignReviewBinding,
+    #[serde(default)]
+    pub tx: Option<crate::clear_sign::UnsignedEip1559Tx>,
+    #[serde(default)]
+    pub safe_tx: Option<crate::safe_vault::SafeTxInput>,
+    #[serde(default)]
+    pub signature_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSignTxResponse {
+    pub vendor: String,
+    pub model: String,
+    pub transport: String,
+    pub derivation_path: String,
+    pub signing_kind: String,
+    pub signing_hash_hex: String,
+    pub review_binding_digest_hex: String,
+    pub hid_packets_hex: Vec<String>,
+    pub signature_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_signer: Option<String>,
+    pub disclosure_summary: String,
+}
+
+pub fn ledger_build_sign_tx_apdus(
+    account_index: u32,
+    unsigned_eip1559: &[u8],
+) -> Result<Vec<Vec<u8>>, Failure> {
+    Failure::reject_if(
+        unsigned_eip1559.first() != Some(&0x02),
+        "Ledger EIP-1559 payload must start with type byte 0x02.",
+        "ledger tx type",
+    )?;
+    let mut payload = ledger_encode_eth_bip32_path(account_index);
+    payload.extend_from_slice(unsigned_eip1559);
+    Ok(ledger_chunk_apdus(LEDGER_INS_SIGN_TRANSACTION, &payload))
+}
+
+pub fn ledger_build_sign_eip712_apdu(
+    account_index: u32,
+    domain_hash: B256,
+    message_hash: B256,
+) -> Vec<u8> {
+    let mut payload = ledger_encode_eth_bip32_path(account_index);
+    payload.extend_from_slice(domain_hash.as_slice());
+    payload.extend_from_slice(message_hash.as_slice());
+    ledger_chunk_apdus(LEDGER_INS_SIGN_EIP712, &payload)
+        .pop()
+        .unwrap_or_default()
+}
+
+pub fn ledger_parse_signature_response(resp: &[u8]) -> Result<[u8; 65], Failure> {
+    if resp.len() >= 2 && resp[resp.len() - 2..] == [0x69, 0x85] {
+        return Err(Failure::rejected(
+            "Signature rejected on Ledger hardware device.",
+            "ledger user_rejected",
+        ));
+    }
+    Failure::reject_if(
+        resp.len() != 67 || resp[65..67] != [0x90, 0x00],
+        "Malformed Ledger signature APDU response.",
+        "ledger sig apdu",
+    )?;
+    Failure::reject_if(
+        resp[1..33].iter().all(|&b| b == 0) || resp[33..65].iter().all(|&b| b == 0),
+        "Ledger returned zero ECDSA signature component.",
+        "ledger sig zero",
+    )?;
+    let v = if resp[0] < 27 {
+        resp[0].saturating_add(27)
+    } else {
+        resp[0]
+    };
+    Failure::reject_if(
+        !matches!(v, 27 | 28),
+        "Ledger signature recovery byte (v) is invalid.",
+        "ledger sig v",
+    )?;
+    let mut out = [0u8; 65];
+    out[0..32].copy_from_slice(&resp[1..33]);
+    out[32..64].copy_from_slice(&resp[33..65]);
+    out[64] = v;
+    Ok(out)
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        out.push(if v == 0 { b } else { b | 0x80 });
+        if v == 0 {
+            break;
+        }
+    }
+}
+fn pb_u64(out: &mut Vec<u8>, field: u32, v: u64) {
+    pb_varint(out, u64::from(field << 3));
+    pb_varint(out, v);
+}
+fn pb_bytes(out: &mut Vec<u8>, field: u32, b: &[u8]) {
+    pb_varint(out, u64::from((field << 3) | 2));
+    pb_varint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+fn pb_eth_path(out: &mut Vec<u8>, idx: u32) {
+    for c in [44 | 0x8000_0000u32, 60 | 0x8000_0000, 0x8000_0000, 0, idx] {
+        pb_u64(out, 1, u64::from(c));
+    }
+}
+fn trim_be(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len())..]
+}
+
+pub fn trezor_build_sign_eip1559_packets(
+    account_index: u32,
+    tx: &crate::clear_sign::UnsignedEip1559Tx,
+) -> Result<Vec<[u8; HID_PACKET_SIZE]>, Failure> {
+    let (b, to, data) = crate::clear_sign::to_alloy_eip1559(tx)?;
+    let mut pb = Vec::new();
+    pb_eth_path(&mut pb, account_index);
+    for (f, bytes) in [
+        (2, trim_be(&b.nonce.to_be_bytes())),
+        (3, trim_be(&b.max_fee_per_gas.to_be_bytes())),
+        (4, trim_be(&b.max_priority_fee_per_gas.to_be_bytes())),
+        (5, trim_be(&b.gas_limit.to_be_bytes())),
+        (6, to.to_checksum(None).as_bytes()),
+        (7, trim_be(&b.value.to_be_bytes::<32>())),
+        (8, &data[..data.len().min(1024)]),
+    ] {
+        pb_bytes(&mut pb, f, bytes);
+    }
+    pb_u64(&mut pb, 9, data.len() as u64);
+    pb_u64(&mut pb, 10, b.chain_id);
+    Ok(trezor_frame_wire_message(
+        TREZOR_MSG_ETHEREUM_SIGN_TX_EIP1559,
+        &pb,
+    ))
+}
+
+pub fn trezor_build_sign_typed_hash_packets(
+    account_index: u32,
+    domain_hash: B256,
+    message_hash: B256,
+) -> Vec<[u8; HID_PACKET_SIZE]> {
+    let mut pb = Vec::new();
+    pb_eth_path(&mut pb, account_index);
+    pb_bytes(&mut pb, 2, domain_hash.as_slice());
+    pb_bytes(&mut pb, 3, message_hash.as_slice());
+    trezor_frame_wire_message(TREZOR_MSG_ETHEREUM_SIGN_TYPED_HASH, &pb)
+}
+
+pub fn hardware_sign_tx(req: &HardwareSignTxRequest) -> Result<HardwareSignTxResponse, Failure> {
+    let (vendor, model, _, _) = validate_device_policy(
+        &req.vendor,
+        &req.model,
+        &req.transport,
+        &req.firmware_version,
+        req.app_version.as_deref(),
+    )?;
+    let expected_addr = crate::clear_sign::req_addr(
+        &req.device_address,
+        false,
+        "Invalid hardware device address.",
+        "hw tx addr",
+    )?;
+    let (signing_kind, signing_hash, packets) = match (&req.tx, &req.safe_tx) {
+        (Some(tx), None) => {
+            let h = req.binding.verify_unmutated(tx)?;
+            let pkts = if vendor == "ledger" {
+                ledger_build_sign_tx_apdus(
+                    req.account_index,
+                    &crate::clear_sign::encode_eip1559_for_signing(tx)?.0,
+                )?
+                .into_iter()
+                .flat_map(|a| ledger_frame_hid_packets(&a))
+                .collect()
+            } else {
+                trezor_build_sign_eip1559_packets(req.account_index, tx)?
+            };
+            ("eip1559_tx", h, pkts)
+        }
+        (None, Some(stx)) => {
+            let h = crate::safe_vault::compute_safe_tx_hashes(stx)?;
+            req.binding
+                .verify_digest_unmutated(stx.chain_id, h.safe_tx_hash, h.struct_hash)?;
+            let pkts = if vendor == "ledger" {
+                ledger_frame_hid_packets(&ledger_build_sign_eip712_apdu(
+                    req.account_index,
+                    h.domain,
+                    h.struct_hash,
+                ))
+            } else {
+                trezor_build_sign_typed_hash_packets(req.account_index, h.domain, h.struct_hash)
+            };
+            ("safe_eip712", h.safe_tx_hash, pkts)
+        }
+        _ => {
+            return Err(Failure::invalid_request(
+                "Provide exactly one of tx or safeTx for hardware signing.",
+                "hw tx payload",
+            ));
+        }
+    };
+    let verified_signer = req
+        .signature_hex
+        .as_deref()
+        .map(|h| {
+            verify_ecdsa_sig_for_hash(expected_addr, &signing_hash, h, "hw tx signer_mismatch")
+                .map(|_| expected_addr.to_checksum(None))
+        })
+        .transpose()?;
+    Ok(HardwareSignTxResponse {
+        vendor,
+        model,
+        transport: "usb_hid".to_owned(),
+        derivation_path: derivation_path(req.account_index),
+        signing_kind: signing_kind.to_owned(),
+        signing_hash_hex: format!("{signing_hash:#x}"),
+        review_binding_digest_hex: req.binding.local_clear_signing_digest_hex.clone(),
+        hid_packets_hex: packets
+            .iter()
+            .map(|p| format!("0x{}", hex::encode(p)))
+            .collect(),
+        signature_verified: verified_signer.is_some(),
+        verified_signer,
+        disclosure_summary: HARDWARE_TX_SIGNING_DISCLOSURE.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -658,9 +1016,18 @@ mod tests {
         // 4. EOL Nano S, 5. outdated Trezor Safe 3 fw (< 2.7.0), 6. unacknowledged disclosure,
         // 7. tampered / mismatched hardware signature MUST all fail closed.
         let cases = [
-            HardwareDeriveWalletRequest { transport: "bluetooth".to_owned(), ..base.clone() },
-            HardwareDeriveWalletRequest { app_version: Some("1.10.4".to_owned()), ..base.clone() },
-            HardwareDeriveWalletRequest { firmware_version: "2.1.0".to_owned(), ..base.clone() },
+            HardwareDeriveWalletRequest {
+                transport: "bluetooth".to_owned(),
+                ..base.clone()
+            },
+            HardwareDeriveWalletRequest {
+                app_version: Some("1.10.4".to_owned()),
+                ..base.clone()
+            },
+            HardwareDeriveWalletRequest {
+                firmware_version: "2.1.0".to_owned(),
+                ..base.clone()
+            },
             HardwareDeriveWalletRequest {
                 model: "nano_s".to_owned(),
                 firmware_version: "2.1.0".to_owned(),
@@ -673,7 +1040,10 @@ mod tests {
                 app_version: None,
                 ..base.clone()
             },
-            HardwareDeriveWalletRequest { disclosure_acknowledged: false, ..base.clone() },
+            HardwareDeriveWalletRequest {
+                disclosure_acknowledged: false,
+                ..base.clone()
+            },
             HardwareDeriveWalletRequest {
                 device_address: other.address().to_checksum(None),
                 ..base
