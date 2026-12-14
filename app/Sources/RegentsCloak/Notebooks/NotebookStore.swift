@@ -357,11 +357,14 @@ final class NotebookStore {
             "sourcePath": sourcePath,
         ]
         if let staged: StagedSciencePayloadDTO = await call("molecule.stage_upload", args) {
-            let secrets = staged.disclosure?.leakScan?.secretCount ?? 0
-            let terms = staged.disclosure?.leakScan?.privateTermHits.count ?? 0
+            let scan = staged.disclosure?.leakScan
+            let secrets = scan?.secretCount ?? 0
+            let pii = scan?.piiCount ?? 0
+            let terms = scan?.privateTermHits.count ?? 0
+            let corpus = scan?.corpusOverlapHits.count ?? 0
             noticeText = staged.readyForReview
                 ? "Molecule IP X-Ray Clear: \(staged.fileName) frozen (sha256 \(staged.frozenSha256.prefix(12))…) — review in Work → Bio → Labs."
-                : "Molecule IP X-Ray Blocked \(staged.fileName): \(secrets) secret(s), \(terms) private-term hit(s)."
+                : "Molecule IP X-Ray Blocked \(staged.fileName): \(secrets) secret(s), \(pii) PII, \(terms) private-term, \(corpus) corpus-overlap hit(s)."
         }
     }
 

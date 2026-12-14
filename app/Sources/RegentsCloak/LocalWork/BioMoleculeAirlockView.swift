@@ -313,7 +313,7 @@ struct BioMoleculeAirlockView: View {
             } else {
                 nil
             }
-            guard let url else { return }
+            guard let url, url.isFileURL else { return }
             Task { @MainActor in await store.stageLabFile(at: url) }
         }
         return true

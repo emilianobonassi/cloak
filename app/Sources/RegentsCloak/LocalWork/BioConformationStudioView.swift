@@ -403,7 +403,7 @@ struct BioConformationStudioView: View {
             } else {
                 nil
             }
-            guard let url else { return }
+            guard let url, url.isFileURL else { return }
             Task { @MainActor in loadPDB(from: url) }
         }
         return true

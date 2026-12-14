@@ -288,7 +288,7 @@ fn molecule_lab_binding_private_terms_mcp_and_human_op_approval() {
     ));
     assert!(matches!(
         journal.approve_op(op.op_id, "deadbeef", true, false),
-        Err(ScienceError::PayloadHashMismatch)
+        Err(ScienceError::ApprovalRequired(ref msg)) if msg.contains("hash changed")
     ));
     let approved = journal.approve_op(op.op_id, &op.payload_sha256, true, false).unwrap();
     assert_eq!(approved.phase, ScienceOpPhase::Approved);
