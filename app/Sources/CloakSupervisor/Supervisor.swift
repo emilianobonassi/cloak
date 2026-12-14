@@ -43,12 +43,13 @@ public final class Supervisor {
     public private(set) var resting = false; public private(set) var commands: [[String]] = []; public private(set) var lastMemoryPressureUnload: Date?
     public let manifest: Manifest; public let runtimePacks: RuntimePackManager
     @ObservationIgnored public let memoryGovernor: CloakFFIHandle?
-    /// Shared Seatbelt-confined managed `mlx-serve` lifecycle actor sharing `memoryGovernor`
-    /// for mutual exclusion and unload/shutdown quiescence (interactive chat dispatch follows in Stage 1B).
+    /// Shared Seatbelt-confined managed `mlx-serve` runtime actor sharing `memoryGovernor`
+    /// for interactive dispatch, mutual exclusion, idle rest, and shutdown quiescence.
     @ObservationIgnored public let managedMlxServe: MlxServeManagedRuntime
     @ObservationIgnored public var door: ((Int32) -> Void)?
     public var allowStart: () -> Bool = { true }; public var allowDirectCloud: () -> Bool = { true }
     public var persistEncryptedKVCache: () -> Bool = { false }
+    public var preferredMlxEngine: () -> ManagedMlxEnginePreference = { .vmlxWorker }
 
     public nonisolated static func llamaMetalEnvironment(osMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> [String: String] {
         var env = ["GGML_METAL_NO_RESIDENCY": "1"]
@@ -65,6 +66,7 @@ public final class Supervisor {
     }
 
     private var localWorker = LocalWorker.none
+    private var managedMlxSnapshot: MlxServeManagedRuntime.RuntimeSnapshot?
     @ObservationIgnored private let layout: Layout; @ObservationIgnored private let hardware: Checks.Hardware
     @ObservationIgnored private let wantsCover: @MainActor () -> Bool; @ObservationIgnored private let restAfter: @Sendable () -> Duration?
     @ObservationIgnored private var stack = Stack(); @ObservationIgnored private var preparation: Task<Void, Never>?
@@ -75,6 +77,10 @@ public final class Supervisor {
     @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "supervisor")
 
     public var loadedLocalModel: LoadedLocalModel? {
+        if let snap = managedMlxSnapshot, !snap.isLoading,
+           let m = manifest.answerModels.first(where: { $0.name == snap.modelID }) {
+            return LoadedLocalModel(name: m.name, label: "\(m.label) · mlx-serve", pid: snap.pid, estimatedMemoryBytes: m.memory)
+        }
         if case .up(let pid) = localWorker, let active = local, let m = manifest.answerModels.first(where: { $0.name == active.model }) {
             return LoadedLocalModel(name: m.name, label: m.label, pid: pid, estimatedMemoryBytes: m.memory)
         }
@@ -87,6 +93,9 @@ public final class Supervisor {
 
     /// The label of the model a Local chat is loading, until its worker is ready.
     public var loadingLocalModel: String? {
+        if let snap = managedMlxSnapshot, snap.isLoading {
+            return manifest.answerModels.first { $0.name == snap.modelID }.map { "\($0.label) · mlx-serve" }
+        }
         guard case .loading = localWorker, let local else { return nil }
         return manifest.answerModels.first { $0.name == local.model }?.label
     }
@@ -120,13 +129,47 @@ public final class Supervisor {
             let _: [String: Bool]? = try? gov.call("set_memory_budget", params: BudgetReq(usableRam: usable, sealedVmBytes: 0, darkbloomReserve: 0, marginBytes: 0))
         }
         self.memoryGovernor = gov
-        self.managedMlxServe = MlxServeManagedRuntime(memoryGovernor: gov)
+        self.managedMlxServe = MlxServeManagedRuntime(memoryGovernor: gov, restAfter: restAfter)
         try Places.makeOwnerOnly(layout.bootFiles); try Guest.removeBootFiles(in: layout.bootFiles)
         installMemoryPressureMonitor()
+        let mlx = self.managedMlxServe
+        Task { [weak self] in
+            await mlx.setStateObserver { [weak self] snap in
+                self?.managedMlxSnapshot = snap
+            }
+        }
+    }
+
+    /// Returns a binding refusal message when the user explicitly chose Managed `mlx-serve`
+    /// for a built-in `.vmlx` model whose runtime prerequisites are not met (never silently switches).
+    public func managedMlxServeBlockReason(
+        for model: Manifest.Model,
+        lora: Manifest.Model.Adapter? = nil,
+        supportsPlatform: Bool = MacHardwareProfile.supportsManagedMlxServe
+    ) -> String? {
+        guard model.engine == .vmlx, preferredMlxEngine() == .managedMlxServe else { return nil }
+        if !supportsPlatform {
+            return "Managed mlx-serve requires Apple Silicon and macOS 26.2 or later. Switch MLX engine back to vmlx-worker."
+        }
+        if lora != nil {
+            return "Managed mlx-serve does not mount built-in Unfiltered LoRA adapters. Turn off Unfiltered or switch MLX engine to vmlx-worker."
+        }
+        guard manifest.pack(.mlxServe) != nil else {
+            return "This Cloak build does not include a signed mlx-serve runtime pack. Switch MLX engine to vmlx-worker."
+        }
+        if !runtimePacks.state(for: .mlxServe).isReady {
+            return "Install or update the SHA-256-verified mlx-serve runtime pack in Local Models, or switch MLX engine to vmlx-worker."
+        }
+        return nil
+    }
+
+    public func usesManagedMlxServe(for model: Manifest.Model, lora: Manifest.Model.Adapter? = nil) -> Bool {
+        model.engine == .vmlx && preferredMlxEngine() == .managedMlxServe && managedMlxServeBlockReason(for: model, lora: lora) == nil
     }
 
     public func unloadLocalModels() {
         endLocal(.interrupted)
+        managedMlxSnapshot = nil
         let mlx = managedMlxServe
         Task { await mlx.stop() }
         if let relay = stack.relay { Task { await relay.restNow() } }
@@ -238,10 +281,14 @@ public final class Supervisor {
     }
 
     public func isLocalModelLoading(_ model: Manifest.Model, lora: Manifest.Model.Adapter? = nil) -> Bool {
-        localWorker == .loading && local?.model == model.name && local?.lora == lora?.name
+        if let snap = managedMlxSnapshot, snap.isLoading, snap.modelID == model.name, lora == nil { return true }
+        return localWorker == .loading && local?.model == model.name && local?.lora == lora?.name
     }
 
     public func isLocalModelWarm(_ model: Manifest.Model, lora: Manifest.Model.Adapter? = nil) -> Bool {
+        if usesManagedMlxServe(for: model, lora: lora) {
+            return managedMlxSnapshot?.isLoading == false && managedMlxSnapshot?.modelID == model.name
+        }
         if phase == .running && model.name == manifest.model && lora == nil { return !resting && stack.worker != nil }
         guard let local, local.model == model.name, local.lora == lora?.name, case .up = localWorker else { return false }
         return true
@@ -252,8 +299,20 @@ public final class Supervisor {
         reasoningEffort: LocalReasoningEffort? = nil, toolsJSON: String? = nil,
         onStage: (@Sendable (LocalAnswerStage) -> Void)? = nil, onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws(AnswerStop) -> LocalAnswer {
+        if model.engine == .vmlx, preferredMlxEngine() == .managedMlxServe {
+            return try await answerViaManagedMlxServe(
+                messages, with: model, lora: lora,
+                reasoningEffort: reasoningEffort, toolsJSON: toolsJSON,
+                onStage: onStage, onPartial: onPartial
+            )
+        }
         guard let request = LocalLlama.request(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON) else { throw .tooLong }
         _ = await settled(); guard !Task.isCancelled else { throw .stopped }
+        if managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting) {
+            await managedMlxServe.stop()
+            managedMlxSnapshot = nil
+            guard !Task.isCancelled else { throw .stopped }
+        }
         let (relay, ending): (Relay, Ending?) = (phase == .running && model.name == manifest.model && lora == nil)
             ? stack.relay.map { ($0, nil) } ?? openLocal(model, lora: lora)
             : openLocal(model, lora: lora)
@@ -291,6 +350,63 @@ public final class Supervisor {
             logger.info("Local Llama answered in \(started.duration(to: .now), privacy: .public)"); return reply
         } catch {
             logger.info("Local Llama \(String(describing: error), privacy: .public) after \(started.duration(to: .now), privacy: .public)"); throw error
+        }
+    }
+
+    private func answerViaManagedMlxServe(
+        _ messages: [LocalMessage], with model: Manifest.Model, lora: Manifest.Model.Adapter?,
+        reasoningEffort: LocalReasoningEffort?, toolsJSON: String?,
+        onStage: (@Sendable (LocalAnswerStage) -> Void)?, onPartial: (@Sendable (String) -> Void)?
+    ) async throws(AnswerStop) -> LocalAnswer {
+        if let reason = managedMlxServeBlockReason(for: model, lora: lora) {
+            logger.warning("Managed mlx-serve preflight blocked: \(reason, privacy: .public)")
+            throw .failed(.workerUnavailable)
+        }
+        _ = await settled(); guard !Task.isCancelled else { throw .stopped }
+        for case (_, let failure?) in [manifest.answerCheck(model, hardware: hardware), Checks.modelCheck(model, in: layout.model(model))] {
+            logger.error("Managed mlx-serve check failed: \(failure.detail, privacy: .public)")
+            throw .failed(failure.reason)
+        }
+        // Strict mutual exclusion: drain any resident vmlx/llama worker & rest rewriter before
+        // acquiring unified memory for Seatbelt-confined mlx-serve.
+        if local != nil { endLocal(.interrupted) }
+        await localEnding?.value
+        await stack.relay?.restNow()
+        guard !Task.isCancelled else { throw .stopped }
+
+        let started = ContinuousClock.now
+        await managedMlxServe.setStateObserver { [weak self] snap in
+            self?.managedMlxSnapshot = snap
+        }
+        if managedMlxSnapshot?.modelID != model.name || managedMlxSnapshot?.isLoading != false {
+            onStage?(.startingModel)
+        }
+        do {
+            let reply = try await managedMlxServe.answer(
+                messages,
+                manifest: manifest,
+                layout: layout,
+                modelPath: layout.model(model),
+                modelID: model.name,
+                estimatedBytes: model.memory,
+                reasoningEffort: reasoningEffort,
+                toolsJSON: toolsJSON,
+                onStage: onStage,
+                onPartial: onPartial
+            )
+            logger.info("Managed mlx-serve answered in \(started.duration(to: .now), privacy: .public)")
+            return reply
+        } catch is CancellationError {
+            throw .stopped
+        } catch MlxServeManagedError.requestTooLong {
+            throw .tooLong
+        } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
+            throw .thinkingLimit
+        } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
+            throw .emptyAnswer
+        } catch {
+            logger.error("Managed mlx-serve failed: \(String(describing: error), privacy: .public)")
+            throw .failed(.workerUnavailable)
         }
     }
 
@@ -596,9 +712,11 @@ public final class Supervisor {
         coverTraffic.stop()
         if runtimePacks.state(for: .linuxVM).isBusy { runtimePacks.cancel(.linuxVM) }
         let prep = preparation; prep?.cancel(); for w in stack.watches { w.cancel() }; stack.tasks.stop(); endLocal(.interrupted)
+        managedMlxSnapshot = nil
         Task {
             await prep?.value; await localEnding?.value
             await managedMlxServe.stop()
+            managedMlxSnapshot = nil
             let s = self.stack; self.stack = Stack(); resting = false; cover = nil; for w in s.watches { w.cancel() }
             try? await s.guest?.stop(); s.verification?.close(); await s.relay?.finish(); await s.tor?.stop()
             if case .stopping(.quit) = phase {

@@ -5,6 +5,19 @@ import Darwin
 import Foundation
 import os
 
+public enum ManagedMlxEnginePreference: String, CaseIterable, Identifiable, Codable, Sendable {
+    case vmlxWorker = "vmlx_worker"
+    case managedMlxServe = "managed_mlx_serve"
+
+    public var id: Self { self }
+    public var title: String {
+        switch self {
+        case .vmlxWorker: "vmlx-worker (Default)"
+        case .managedMlxServe: "Managed mlx-serve (macOS 26.2+)"
+        }
+    }
+}
+
 public enum MlxServeManagedError: Error, LocalizedError, Equatable, Sendable {
     case unsupportedPlatform
     case packNotInstalled
@@ -14,6 +27,9 @@ public enum MlxServeManagedError: Error, LocalizedError, Equatable, Sendable {
     case portUnavailable
     case spawnFailed(String)
     case healthTimeout(String)
+    case requestTooLong
+    case clientError(Int, String)
+    case invalidResponse(String)
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +49,12 @@ public enum MlxServeManagedError: Error, LocalizedError, Equatable, Sendable {
             "Could not start sandboxed mlx-serve: \(d)"
         case .healthTimeout(let d):
             "Managed mlx-serve did not report /health 200 ready: \(d)"
+        case .requestTooLong:
+            "The prompt exceeds the local request size limit."
+        case .clientError(let status, let detail):
+            detail.isEmpty ? "Managed mlx-serve returned HTTP \(status)." : detail
+        case .invalidResponse(let d):
+            "Managed mlx-serve returned an invalid response: \(d)"
         }
     }
 }
@@ -44,7 +66,7 @@ public enum MlxServeHealthProbe: Equatable, Sendable {
     case failed(Int)
 }
 
-/// Watchdog P1-1 / P1-2 / P2-1 / P2-2 compliant macOS 26.2+ Seatbelt-confined launcher
+/// Watchdog P1-1 / P1-2 / P2-1 / P2-2 compliant macOS 26.2+ Seatbelt-confined runtime
 /// for Cloak's optional `mlx_serve` runtime pack (repackaged from MIT `ddalcu/mlx-serve` `>= v26.12.4`).
 public actor MlxServeManagedRuntime {
     /// Upstream release provenance pinned for Regents Developer-ID repackaging (`app/build.sh`).
@@ -54,6 +76,29 @@ public actor MlxServeManagedRuntime {
     public static let upstreamArchiveURL = "https://github.com/ddalcu/mlx-serve/releases/download/v26.12.4/mlx-serve-bin-macos-arm64.tar.gz"
     public static let upstreamArchiveSHA256 = "6af05dfbe960ebcc3a172fa1fcd4662fc9b3471bb8bd031da125eaaa748ca2fa"
     public static let maxHealthBodyBytes = 64 * 1024
+
+    public struct RuntimeSnapshot: Equatable, Sendable {
+        public let modelID: String
+        public let pid: Int32
+        public let estimatedBytes: UInt64
+        public let isLoading: Bool
+        public let baseURL: URL?
+
+        public init(modelID: String, pid: Int32, estimatedBytes: UInt64, isLoading: Bool, baseURL: URL?) {
+            self.modelID = modelID
+            self.pid = pid
+            self.estimatedBytes = estimatedBytes
+            self.isLoading = isLoading
+            self.baseURL = baseURL
+        }
+    }
+
+    public struct RunningTarget: Equatable, Sendable {
+        public let baseURL: URL
+        public let servedModelID: String
+        public let pid: Int32
+        public let wasWarm: Bool
+    }
 
     public struct LaunchSpec: Equatable, Sendable {
         public let binaryURL: URL
@@ -90,24 +135,72 @@ public actor MlxServeManagedRuntime {
     }
 
     private struct ActiveProcess {
+        let id: UUID
         let process: Process
         let exitTask: Task<Int32, Never>
+        let exitWatcher: Task<Void, Never>
         let modelID: String
+        var servedModelID: String
+        let modelPath: String
+        let estimatedBytes: UInt64
         let baseURL: URL
         let tmpDir: URL
+        var inFlightRequests: Int = 0
+        var idleRestTask: Task<Void, Never>?
+    }
+
+    private struct PendingStart {
+        let id: UUID
+        let modelID: String
+        let modelPath: String
+        let task: Task<RunningTarget, any Error>
+        var waiters: Int
     }
 
     private var active: ActiveProcess?
+    private var pendingStart: PendingStart?
     private let governor: CloakFFIHandle?
+    private let restAfter: @Sendable () -> Duration?
+    private var onStateChanged: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)?
     private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "mlx-serve-managed")
 
-    public init(memoryGovernor: CloakFFIHandle? = nil) {
+    public init(
+        memoryGovernor: CloakFFIHandle? = nil,
+        restAfter: @escaping @Sendable () -> Duration? = { nil },
+        onStateChanged: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)? = nil
+    ) {
         self.governor = memoryGovernor
+        self.restAfter = restAfter
+        self.onStateChanged = onStateChanged
+    }
+
+    public func setStateObserver(_ observer: (@MainActor @Sendable (RuntimeSnapshot?) -> Void)?) {
+        self.onStateChanged = observer
+    }
+
+    public var isActiveOrStarting: Bool {
+        active != nil || pendingStart != nil
     }
 
     public var runningBaseURL: URL? {
         guard let active, active.process.isRunning else { return nil }
         return active.baseURL
+    }
+
+    public var currentSnapshot: RuntimeSnapshot? {
+        guard let active, active.process.isRunning else { return nil }
+        return RuntimeSnapshot(
+            modelID: active.modelID,
+            pid: active.process.processIdentifier,
+            estimatedBytes: active.estimatedBytes,
+            isLoading: false,
+            baseURL: active.baseURL
+        )
+    }
+
+    private func notifyState(_ snapshot: RuntimeSnapshot?) {
+        guard let observer = onStateChanged else { return }
+        Task { @MainActor in observer(snapshot) }
     }
 
     /// Reserves an ephemeral TCP port bound strictly to `127.0.0.1`.
@@ -262,6 +355,351 @@ public actor MlxServeManagedRuntime {
         return .failed(http.statusCode)
     }
 
+    /// Bounded `<= 64 KiB` `GET /v1/models` query resolving the exact served model ID that
+    /// `mlx-serve --strict-model-ids` expects for completions on this ephemeral loopback instance.
+    public static func discoverServedModelID(
+        baseURL: URL,
+        fallbackModelID: String,
+        session: URLSession? = nil
+    ) async -> String {
+        let ownSession = session == nil
+        let client = session ?? URLSession.cloakEphemeralNoRedirect(requestTimeout: 2, resourceTimeout: 3, bypassProxies: true)
+        defer { if ownSession { client.invalidateAndCancel() } }
+        var req = URLRequest(url: baseURL.appending(path: "v1/models"))
+        req.httpMethod = "GET"
+        guard let (data, http) = try? await client.cloakBoundedData(for: req, maxBytes: maxHealthBodyBytes),
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["data"] as? [[String: Any]] else {
+            return fallbackModelID
+        }
+        for item in items {
+            if let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                return id
+            }
+        }
+        return fallbackModelID
+    }
+
+    /// Builds a bounded OpenAI chat-completions JSON payload from `LocalMessage`s, preserving
+    /// multimodal images (up to 4 per user turn), reasoning traces, and tool call schemas.
+    public static func buildChatPayload(
+        messages: [LocalMessage],
+        servedModelID: String,
+        reasoningEffort: LocalReasoningEffort? = nil,
+        toolsJSON: String? = nil,
+        streaming: Bool
+    ) -> Data? {
+        let trimmedModel = servedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty, !messages.isEmpty else { return nil }
+        let hasImages = messages.contains { !$0.images.isEmpty }
+        let wireMessages: [[String: Any]] = messages.map { msg in
+            var dict: [String: Any] = ["role": msg.role]
+            if msg.role == "user", !msg.images.isEmpty {
+                var parts: [[String: Any]] = [["type": "text", "text": msg.content]]
+                for img in msg.images.prefix(4) {
+                    parts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(img.base64EncodedString())"]])
+                }
+                dict["content"] = parts
+            } else {
+                dict["content"] = msg.content
+            }
+            if msg.role == "assistant" {
+                if let thinking = msg.thinking, !thinking.isEmpty { dict["reasoning_content"] = thinking }
+                if !msg.toolCalls.isEmpty {
+                    dict["tool_calls"] = msg.toolCalls.prefix(32).map { tc -> [String: Any] in
+                        ["id": tc.id, "type": "function", "function": ["name": tc.name, "arguments": tc.argumentsJSON]]
+                    }
+                }
+            }
+            if msg.role == "tool", let tcID = msg.toolCallID, !tcID.isEmpty {
+                dict["tool_call_id"] = tcID
+            }
+            return dict
+        }
+        var payload: [String: Any] = [
+            "model": trimmedModel,
+            "messages": wireMessages,
+            "stream": streaming,
+        ]
+        if streaming {
+            payload["stream_options"] = ["include_usage": true]
+        }
+        if let effort = reasoningEffort {
+            payload["reasoning_effort"] = effort.rawValue
+        }
+        if let toolsJSON, !toolsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let parsedTools = try? JSONSerialization.jsonObject(with: Data(toolsJSON.utf8)) as? [[String: Any]],
+           !parsedTools.isEmpty {
+            payload["tools"] = parsedTools
+        }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else {
+            return nil
+        }
+        let maxBytes = hasImages ? LocalLlama.maxMultimodalRequest : LocalLlama.maxRequest
+        return encoded.count <= maxBytes ? encoded : nil
+    }
+
+    /// Parses an OpenAI chat completion JSON object (or SSE-reconstructed completion) into `LocalAnswer`.
+    public static func parseCompletion(_ raw: Data) -> LocalAnswer? {
+        guard let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let first = (root["choices"] as? [[String: Any]])?.first,
+              let msg = first["message"] as? [String: Any] else { return nil }
+        let content = (msg["content"] as? String) ?? ""
+        let thinking = (msg["reasoning_content"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let rawCalls = (msg["tool_calls"] as? [[String: Any]]) ?? []
+        let calls: [LocalToolCall] = rawCalls.compactMap { tc in
+            guard let id = tc["id"] as? String,
+                  let fn = tc["function"] as? [String: Any],
+                  let name = fn["name"] as? String else { return nil }
+            let args = (fn["arguments"] as? String) ?? "{}"
+            return LocalToolCall(id: id, name: name, argumentsJSON: args)
+        }
+        let finish = (first["finish_reason"] as? String) ?? (calls.isEmpty ? "stop" : "tool_calls")
+        return LocalAnswer(text: content, thinking: thinking, finishReason: finish, toolCalls: calls)
+    }
+
+    /// Dispatches a strictly loopback, no-redirect, bounded SSE/JSON completion against a managed
+    /// `mlx-serve` endpoint and validates `--strict-model-ids` model echo via Rust FFI.
+    public static func completeLoopback(
+        baseURL: URL,
+        servedModelID: String,
+        body: Data,
+        allowTools: Bool,
+        timeout: TimeInterval = 180,
+        session: URLSession? = nil,
+        onPartial: (@Sendable (String) -> Void)? = nil
+    ) async throws -> LocalAnswer {
+        guard baseURL.scheme?.lowercased() == "http",
+              baseURL.host() == "127.0.0.1" || baseURL.host() == "::1" else {
+            throw MlxServeManagedError.unsafePath(baseURL.absoluteString)
+        }
+        var request = URLRequest(url: baseURL.appending(path: "v1/chat/completions"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let ownSession = session == nil
+        let client = session ?? URLSession.cloakEphemeralNoRedirect(requestTimeout: timeout, resourceTimeout: timeout, bypassProxies: true)
+        defer { if ownSession { client.invalidateAndCancel() } }
+
+        let rawReply: Data
+        if onPartial != nil {
+            let outcome = try await client.cloakStreamOrBufferLoopback(
+                for: request,
+                model: servedModelID,
+                allowTools: allowTools,
+                onPartial: onPartial,
+                nonHTTPError: { MlxServeManagedError.invalidResponse("non-HTTP response") }
+            )
+            try Task.checkCancellation()
+            switch outcome {
+            case .sseComplete(let json):
+                rawReply = json
+            case .buffered(let data, let http):
+                rawReply = try Self.validateHTTPStatus(data: data, http: http)
+            }
+        } else {
+            let (data, http): (Data, HTTPURLResponse)
+            do {
+                (data, http) = try await client.cloakBoundedData(for: request, maxBytes: CloakLoopbackStreamDelegate.maxBufferedBytes)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                throw MlxServeManagedError.invalidResponse(error.localizedDescription)
+            }
+            rawReply = try Self.validateHTTPStatus(data: data, http: http)
+        }
+
+        try Task.checkCancellation()
+        struct Check: Encodable { let completionBase64, model: String; let textOnly, strictModelEcho: Bool }
+        try CloakFFI.invokeVoid("local_server.validate_completion", params: Check(
+            completionBase64: rawReply.base64EncodedString(),
+            model: servedModelID,
+            textOnly: !allowTools,
+            strictModelEcho: true
+        ))
+        guard let answer = parseCompletion(rawReply) else {
+            throw MlxServeManagedError.invalidResponse("missing choices[0].message in completion JSON")
+        }
+        return answer
+    }
+
+    private static func validateHTTPStatus(data: Data, http: HTTPURLResponse) throws -> Data {
+        if http.statusCode == 413 { throw MlxServeManagedError.requestTooLong }
+        if (400...499).contains(http.statusCode) {
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let detail = ((root?["error"] as? [String: Any])?["message"] as? String)
+                ?? (root?["error"] as? String)
+                ?? (root?["message"] as? String)
+                ?? String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+            throw MlxServeManagedError.clientError(http.statusCode, detail)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw MlxServeManagedError.invalidResponse("HTTP \(http.statusCode)")
+        }
+        return data
+    }
+
+    private func cancelPendingWaiter(id: UUID) {
+        guard var pending = pendingStart, pending.id == id else { return }
+        pending.waiters = max(0, pending.waiters - 1)
+        if pending.waiters == 0 {
+            pending.task.cancel()
+            pendingStart = nil
+        } else {
+            pendingStart = pending
+        }
+    }
+
+    /// Reuses an already-warm resident Seatbelt `mlx-serve` process for `(modelID, modelPath)` or
+    /// serializes a verified cold launch under `MemoryGovernor` mutual exclusion.
+    public func ensureRunning(
+        manifest: Manifest,
+        layout: Layout,
+        modelPath: URL,
+        modelID: String,
+        estimatedBytes: UInt64,
+        onHealthProgress: (@Sendable (MlxServeHealthProbe) -> Void)? = nil
+    ) async throws -> RunningTarget {
+        let canonicalModel = try Self.canonicalSafePath(modelPath)
+        if var pending = pendingStart {
+            if pending.modelID == modelID && pending.modelPath == canonicalModel {
+                pending.waiters += 1
+                pendingStart = pending
+                let pendingID = pending.id
+                let pendingTask = pending.task
+                let target = try await withTaskCancellationHandler {
+                    try await pendingTask.value
+                } onCancel: {
+                    Task { await self.cancelPendingWaiter(id: pendingID) }
+                }
+                return RunningTarget(baseURL: target.baseURL, servedModelID: target.servedModelID, pid: target.pid, wasWarm: false)
+            }
+            pendingStart = nil
+            pending.task.cancel()
+            _ = try? await pending.task.value
+            try Task.checkCancellation()
+        }
+
+        if let current = active, current.process.isRunning,
+           current.modelID == modelID, current.modelPath == canonicalModel {
+            current.idleRestTask?.cancel()
+            active?.idleRestTask = nil
+            if await Self.probeHealth(baseURL: current.baseURL) == .ready {
+                return RunningTarget(
+                    baseURL: current.baseURL,
+                    servedModelID: current.servedModelID,
+                    pid: current.process.processIdentifier,
+                    wasWarm: true
+                )
+            }
+        }
+
+        let pendingID = UUID()
+        let task = Task<RunningTarget, any Error> {
+            let url = try await self.start(
+                manifest: manifest,
+                layout: layout,
+                modelPath: modelPath,
+                modelID: modelID,
+                estimatedBytes: estimatedBytes,
+                onHealthProgress: onHealthProgress
+            )
+            guard let cur = self.active, cur.baseURL == url else {
+                throw MlxServeManagedError.spawnFailed("managed mlx-serve stopped before accepting requests.")
+            }
+            return RunningTarget(
+                baseURL: url,
+                servedModelID: cur.servedModelID,
+                pid: cur.process.processIdentifier,
+                wasWarm: false
+            )
+        }
+        pendingStart = PendingStart(id: pendingID, modelID: modelID, modelPath: canonicalModel, task: task, waiters: 1)
+        defer { if pendingStart?.id == pendingID { pendingStart = nil } }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.cancelPendingWaiter(id: pendingID) }
+        }
+    }
+
+    /// Interactive streaming completion over the resident Seatbelt-confined `mlx-serve` instance.
+    public func answer(
+        _ messages: [LocalMessage],
+        manifest: Manifest,
+        layout: Layout,
+        modelPath: URL,
+        modelID: String,
+        estimatedBytes: UInt64,
+        reasoningEffort: LocalReasoningEffort? = nil,
+        toolsJSON: String? = nil,
+        onStage: (@Sendable (LocalAnswerStage) -> Void)? = nil,
+        onPartial: (@Sendable (String) -> Void)? = nil
+    ) async throws -> LocalAnswer {
+        let target = try await ensureRunning(
+            manifest: manifest,
+            layout: layout,
+            modelPath: modelPath,
+            modelID: modelID,
+            estimatedBytes: estimatedBytes,
+            onHealthProgress: { probe in
+                if probe == .loading || probe == .warming { onStage?(.startingModel) }
+            }
+        )
+        try Task.checkCancellation()
+        onStage?(.answering)
+
+        let hasTools: Bool = {
+            guard let toolsJSON, !toolsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let parsed = try? JSONSerialization.jsonObject(with: Data(toolsJSON.utf8)) as? [[String: Any]] else {
+                return false
+            }
+            return !parsed.isEmpty
+        }()
+        guard let body = Self.buildChatPayload(
+            messages: messages,
+            servedModelID: target.servedModelID,
+            reasoningEffort: reasoningEffort,
+            toolsJSON: toolsJSON,
+            streaming: onPartial != nil
+        ) else {
+            throw MlxServeManagedError.requestTooLong
+        }
+
+        let runID = active?.id
+        active?.idleRestTask?.cancel()
+        active?.idleRestTask = nil
+        active?.inFlightRequests += 1
+        defer {
+            if let runID, active?.id == runID {
+                active?.inFlightRequests = max(0, (active?.inFlightRequests ?? 1) - 1)
+                if active?.inFlightRequests == 0 {
+                    scheduleIdleRest(for: runID)
+                }
+            }
+        }
+
+        do {
+            return try await Self.completeLoopback(
+                baseURL: target.baseURL,
+                servedModelID: target.servedModelID,
+                body: body,
+                allowTools: hasTools,
+                onPartial: onPartial
+            )
+        } catch is CancellationError {
+            // Run post-cancel GPU quiescence probe in a fresh non-cancelled task so the caller's
+            // cancellation state does not abort the /health probe and spuriously kill a warm server.
+            await Task { await self.confirmQuiescentAfterCancel(runID: runID, baseURL: target.baseURL) }.value
+            throw CancellationError()
+        }
+    }
+
     public func start(
         manifest: Manifest,
         layout: Layout,
@@ -280,7 +718,8 @@ public actor MlxServeManagedRuntime {
         try Self.verifyPinnedFile(at: binaryURL, expectedSHA256: binPin.sha256, label: "mlx-serve")
         try Self.verifyPinnedFile(at: metallibURL, expectedSHA256: metallibPin.sha256, label: "mlx.metallib")
 
-        await stop()
+        await stopActiveProcess()
+        try Task.checkCancellation()
 
         if let governor {
             struct AcquireReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
@@ -291,16 +730,20 @@ public actor MlxServeManagedRuntime {
             }
         }
 
+        notifyState(RuntimeSnapshot(modelID: modelID, pid: 0, estimatedBytes: estimatedBytes, isLoading: true, baseURL: nil))
+
         let tmpDir = layout.runtimePacksRoot.appending(path: "mlx_serve/.run-\(UUID().uuidString.prefix(8))")
         do {
             try Places.makeOwnerOnly(tmpDir)
         } catch {
+            notifyState(nil)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.spawnFailed(error.localizedDescription)
         }
 
         guard let port = Self.reserveLoopbackPort() else {
             try? FileManager.default.removeItem(at: tmpDir)
+            notifyState(nil)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.portUnavailable
         }
@@ -319,15 +762,25 @@ public actor MlxServeManagedRuntime {
         let policy: String
         let env: [String: String]
         let binCanonical: String
+        let modelCanonical: String
         do {
             args = try Self.buildArguments(for: spec)
             policy = try Self.sandboxPolicy(packDirectory: packDir, modelPath: modelPath, tmpDirectory: tmpDir, port: port)
             env = try Self.sanitizedEnvironment(tmpDirectory: tmpDir)
             binCanonical = try Self.canonicalSafePath(binaryURL)
+            modelCanonical = try Self.canonicalSafePath(modelPath)
         } catch {
             try? FileManager.default.removeItem(at: tmpDir)
+            notifyState(nil)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw error
+        }
+
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: tmpDir)
+            notifyState(nil)
+            releaseGovernorOnEarlyFailure(modelID: modelID)
+            throw CancellationError()
         }
 
         let process = Process()
@@ -347,6 +800,7 @@ public actor MlxServeManagedRuntime {
         } catch {
             exitCont.finish()
             try? FileManager.default.removeItem(at: tmpDir)
+            notifyState(nil)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.spawnFailed(error.localizedDescription)
         }
@@ -356,14 +810,30 @@ public actor MlxServeManagedRuntime {
             for await status in exits { code = status }
             return code
         }
+        let runID = UUID()
+        let exitWatcher = Task { [weak self] in
+            _ = await exitTask.value
+            await self?.handleUnexpectedExit(id: runID)
+        }
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
-        active = ActiveProcess(process: process, exitTask: exitTask, modelID: modelID, baseURL: baseURL, tmpDir: tmpDir)
+        active = ActiveProcess(
+            id: runID,
+            process: process,
+            exitTask: exitTask,
+            exitWatcher: exitWatcher,
+            modelID: modelID,
+            servedModelID: modelID,
+            modelPath: modelCanonical,
+            estimatedBytes: estimatedBytes,
+            baseURL: baseURL,
+            tmpDir: tmpDir
+        )
 
         let deadline = ContinuousClock.now + .seconds(120)
         var lastProbe: MlxServeHealthProbe = .loading
         while ContinuousClock.now < deadline {
             if Task.isCancelled || !process.isRunning {
-                await stop()
+                await stopActiveProcess()
                 try Task.checkCancellation()
                 throw MlxServeManagedError.spawnFailed("mlx-serve exited before becoming ready (status \(process.terminationStatus)).")
             }
@@ -371,20 +841,46 @@ public actor MlxServeManagedRuntime {
             lastProbe = probe
             onHealthProgress?(probe)
             if probe == .ready {
-                logger.notice("managed Seatbelt mlx-serve ready on 127.0.0.1:\(port, privacy: .public)")
+                let served = await Self.discoverServedModelID(baseURL: baseURL, fallbackModelID: modelID)
+                if active?.id == runID {
+                    active?.servedModelID = served
+                    notifyState(RuntimeSnapshot(
+                        modelID: modelID,
+                        pid: process.processIdentifier,
+                        estimatedBytes: estimatedBytes,
+                        isLoading: false,
+                        baseURL: baseURL
+                    ))
+                    scheduleIdleRest(for: runID)
+                }
+                logger.notice("managed Seatbelt mlx-serve ready on 127.0.0.1:\(port, privacy: .public) (model=\(served, privacy: .public))")
                 return baseURL
             }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        await stop()
+        await stopActiveProcess()
         throw MlxServeManagedError.healthTimeout(String(describing: lastProbe))
     }
 
-    /// 4-state cancellation holding the `MemoryGovernor` heavy lease until process termination
-    /// confirms GPU compute quiescence (`SIGTERM` + 2s `SIGKILL` fallback).
+    /// 4-state cancellation holding the `MemoryGovernor` heavy lease until any in-flight start
+    /// settles and process termination confirms GPU compute quiescence (`SIGTERM` + 2s `SIGKILL`).
     public func stop() async {
-        guard let current = active else { return }
+        if let pending = pendingStart {
+            pendingStart = nil
+            pending.task.cancel()
+            _ = try? await pending.task.value
+        }
+        await stopActiveProcess()
+    }
+
+    private func stopActiveProcess() async {
+        guard let current = active else {
+            notifyState(nil)
+            return
+        }
         active = nil
+        current.idleRestTask?.cancel()
+        current.exitWatcher.cancel()
         advanceGovernorCancel(modelID: current.modelID, phase: "requested", begin: true)
         advanceGovernorCancel(modelID: current.modelID, phase: "transportClosed", begin: false)
         if current.process.isRunning {
@@ -401,6 +897,45 @@ public actor MlxServeManagedRuntime {
         }
         advanceGovernorCancel(modelID: current.modelID, phase: "computeQuiescent", begin: false)
         try? FileManager.default.removeItem(at: current.tmpDir)
+        notifyState(nil)
+    }
+
+    private func handleUnexpectedExit(id: UUID) {
+        guard let current = active, current.id == id else { return }
+        active = nil
+        current.idleRestTask?.cancel()
+        advanceGovernorCancel(modelID: current.modelID, phase: "requested", begin: true)
+        advanceGovernorCancel(modelID: current.modelID, phase: "computeQuiescent", begin: false)
+        try? FileManager.default.removeItem(at: current.tmpDir)
+        notifyState(nil)
+        logger.warning("managed Seatbelt mlx-serve exited unexpectedly (model=\(current.modelID, privacy: .public))")
+    }
+
+    private func confirmQuiescentAfterCancel(runID: UUID?, baseURL: URL) async {
+        guard let runID, active?.id == runID else { return }
+        for _ in 0..<3 {
+            if await Self.probeHealth(baseURL: baseURL) == .ready { return }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        if active?.id == runID {
+            logger.warning("managed mlx-serve remained unresponsive after cancellation; recycling process to enforce GPU quiescence")
+            await stopActiveProcess()
+        }
+    }
+
+    private func scheduleIdleRest(for runID: UUID) {
+        guard let delay = restAfter(), delay > .zero, active?.id == runID, active?.inFlightRequests == 0 else { return }
+        active?.idleRestTask?.cancel()
+        active?.idleRestTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.restIfIdle(id: runID)
+        }
+    }
+
+    private func restIfIdle(id: UUID) async {
+        guard let current = active, current.id == id, current.inFlightRequests == 0 else { return }
+        logger.info("managed Seatbelt mlx-serve rested after idle timeout to free unified memory")
+        await stopActiveProcess()
     }
 
     private func releaseGovernorOnEarlyFailure(modelID: String) {
