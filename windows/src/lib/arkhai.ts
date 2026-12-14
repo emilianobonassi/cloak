@@ -56,6 +56,123 @@ export interface Quote {
   total?: number;
   detail?: string;
   expiry?: number;
+  rateCents?: number;
+  feeCents?: number;
+  termHours?: number;
+  gpuCount?: number;
+  gpuModel?: typeof gpus[number];
+}
+
+export interface HardwareTruthReportDto {
+  passed: boolean;
+  deliveredGpu: string;
+  deliveredCount: number;
+  deliveredVramGb: number;
+  failureReasons: string[];
+}
+
+export interface DealReceiptDto {
+  receiptSha256: string;
+  shareableMarkdown: string;
+}
+
+export interface AlkahestDealDto {
+  dealId: string;
+  reference: string;
+  gpu: string;
+  gpuCount: number;
+  hours: number;
+  totalCents: number;
+  capU256Hex: string;
+  reclaimDeadlineUtc: string;
+  approvalDigestA: string;
+  approvalDigestB: string;
+  stage: string;
+  stepAApprovedAtUtc?: string | null;
+  hardwareReport?: HardwareTruthReportDto | null;
+  receipt?: DealReceiptDto | null;
+}
+
+export interface AgentDealProposalDto {
+  proposalId: string;
+  callerLabel: string;
+  reference: string;
+  gpu: string;
+  gpuCount: number;
+  hours: number;
+  totalCents: number;
+  rationale: string;
+  status: string;
+}
+
+export interface ArkhaiSnapshotDto {
+  posture: { summary: string };
+  deals: AlkahestDealDto[];
+  proposals: AgentDealProposalDto[];
+}
+
+export interface QuoteExtractionResultDto {
+  canonicalQuotesText: string;
+  disclosureBlocked: boolean;
+  disclosureFindings: string[];
+  injectionFlagged: boolean;
+  injectionReasons: string[];
+}
+
+export interface ComputeRouteRecommendationDto {
+  headline: string;
+  rationale: string;
+  rails: Array<{
+    rail: string;
+    title: string;
+    estimatedTotalCents: number;
+    privacyPosture: string;
+    summary: string;
+    blockReason?: string | null;
+  }>;
+}
+
+export interface EphemeralNodeSpecDto {
+  engine: string;
+  transport: string;
+  leaseExpiresUtc: string;
+  blockReason?: string | null;
+  launchCommand: string;
+}
+
+export interface ShieldedFundingPlanDto {
+  exactU256Hex: string;
+  privacyRail: string;
+  ephemeralBuyerNote: string;
+}
+
+export interface BountyMarginReportDto {
+  withinSafeMargin: boolean;
+  rationale: string;
+}
+
+export function sanitizeShellComment(raw: string, maxChars = 96): string {
+  return raw
+    .replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, Math.max(0, maxChars));
+}
+
+export function guardedHardwareProbeCommand(reference: string | null | undefined, dealId: string): string {
+  const parts = [sanitizeShellComment(dealId, 64), reference ? sanitizeShellComment(reference, 96) : ""].filter(Boolean);
+  const header = parts.length > 0
+    ? `# Arkhai SCM hardware probe · ${parts.join(" · ")}`
+    : "# Arkhai SCM hardware probe (copy-only; paste output into Cloak Hardware Truth Verifier)";
+  return `${header}\nnvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader`;
+}
+
+export function sampleHardwareProbe(gpu: string, count: number, maxLines = 16): { text: string; truncated: boolean } {
+  const vram = gpu === "B200" ? 192 : gpu === "H200" ? 141 : 80;
+  const requested = Math.max(1, Math.floor(count));
+  const cap = Math.max(1, maxLines);
+  const line = `NVIDIA ${gpu}, ${vram} GiB, ECC On, NVLink 900 GB/s, 989 TFLOPS`;
+  return { text: Array.from({ length: Math.min(requested, cap) }, () => line).join("\n"), truncated: requested > cap };
 }
 
 export function compare(draft: Draft, now: number): Quote[] {
@@ -88,7 +205,11 @@ export function compare(draft: Draft, now: number): Quote[] {
       return exclude("GPU, count or duration differs from your request.");
     const total = rate * Number(hours) + fees;
     const detail = usd(rate) + "/h × " + hours + " h + " + usd(fees) + " fees · expires " + utc;
-    return { id, reference, total, detail, expiry, reason: total > limit ? "Over budget." : null };
+    const gpuModel = gpu.toUpperCase() as typeof gpus[number];
+    return {
+      id, reference, total, detail, expiry, reason: total > limit ? "Over budget." : null,
+      rateCents: rate, feeCents: fees, termHours: Number(hours), gpuCount: Number(count), gpuModel,
+    };
   });
   const rank = (q: Quote) => q.reason ? Infinity : q.total!;
   return results.sort((a, b) => rank(a) - rank(b) || a.id - b.id);

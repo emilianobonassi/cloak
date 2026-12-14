@@ -185,6 +185,7 @@ export const cloakIpc = {
   yukonInspectCheckout: <TRes = unknown>(request: { rootDir: string; arm?: boolean; editablePaths?: string[] }): Promise<TRes> => rpc("yukon_inspect_checkout", { request }),
   openYukonUrl: (url: string): Promise<void> => rpc("open_yukon_url", { url }),
   taskmarketAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("taskmarket_action", { action, params }),
+  arkhaiAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("arkhai_action", { action, params }),
   windowReady: (label: string): Promise<void> => rpc<void>("window_ready", { label }, () => undefined).catch(() => {}),
   getActiveTripwirePrompt: (): Promise<T.TripwirePromptEvent | null> => rpc<T.TripwirePromptEvent | null>("get_active_tripwire_prompt", undefined, () => null).catch(() => null),
   hideUtilityWindow: (label: string): Promise<void> => rpc<void>("hide_utility_window", { label }, () => undefined).catch(async () => {

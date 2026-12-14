@@ -3137,6 +3137,49 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         other => Err(AppError::InvalidInput(format!("unsupported agent_home action: {other}"))),
     }
 }
+#[tauri::command]
+async fn arkhai_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+    run_arkhai_action_with_app(&runtime, Some(&app), &action, params).await
+}
+pub(crate) async fn run_arkhai_action_with_app(rt: &CloakRuntime, app: Option<&AppHandle>, action: &str, params: Value) -> Result<Value, AppError> {
+    let cfg = rt.door_state.config();
+    let effective_profile = if cfg.offline_session_enforced { SecurityProfile::LocalOnly } else { cfg.security_profile() };
+    let tor_running = rt.tor_manager.socks_addr().is_some()
+        || rt.tor_manager.status().unix_socks_path.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let mut params = if params.is_object() { params } else { json!({}) };
+    let op = action.strip_prefix("arkhai.").unwrap_or(action);
+    if op == "approve_step_b" {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("liveBroadcast".into(), Value::Bool(false));
+            if let Some(app_handle) = app {
+                let fallback = obj.remove("ownerAuthFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+                obj.insert("ownerAuthVerified".into(), Value::Bool(false));
+                let deal_id = obj.get("dealId").and_then(Value::as_str).unwrap_or("deal").to_string();
+                let prompt = format!("Approve Arkhai SCM simulated escrow cap for {deal_id} (local simulation, zero on-chain funds)");
+                let verified = match crate::funds::confirm_owner_for(app_handle, &prompt).await {
+                    Ok(true) => true,
+                    Ok(false) => return Err(AppError::Vault("OS owner authentication was cancelled — simulated escrow was NOT locked.".into())),
+                    Err(err) if fallback && is_owner_auth_unavailable_error(&err.to_string()) => true,
+                    Err(err) => return Err(err),
+                };
+                obj.insert("ownerAuthVerified".into(), Value::Bool(verified));
+            }
+        }
+    } else if op == "create_deal"
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("liveBroadcast".into(), Value::Bool(false));
+    }
+    let dir = rt.data_dir.clone();
+    let action_owned = action.to_string();
+    let offline = cfg.offline_session_enforced;
+    tokio::task::spawn_blocking(move || {
+        cloak_core::dispatch_arkhai_action(&dir, &action_owned, params, effective_profile, offline, tor_running, Utc::now())
+            .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))
+    })
+    .await
+    .map_err(|e| AppError::Runtime(format!("arkhai worker join error: {e}")))?
+}
 tauri_sync_cmd!(get_platform_isolation_posture() -> cloak_core::PlatformIsolationPosture => cloak_core::detect_platform_isolation_posture());
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -4587,7 +4630,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, arkhai_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });
@@ -5435,5 +5478,88 @@ mod tests {
         let receipts = run_agent_home_action(&rt.data_dir, &cfg, false, "receipt_list", json!({ "limit": 10 })).unwrap();
         assert_eq!(receipts.as_array().map(|a| a.len()), Some(1));
         assert_eq!(receipts[0]["verified"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn arkhai_action_enforces_simulation_and_owner_auth_roundtrip() {
+        let (_t, rt) = test_rt("arkhai-action");
+        let empty = run_arkhai_action_with_app(&rt, None, "snapshot", json!({})).await.unwrap();
+        assert_eq!(empty["deals"].as_array().map(|a| a.len()), Some(0));
+
+        let deal = run_arkhai_action_with_app(
+            &rt,
+            None,
+            "create_deal",
+            json!({
+                "reference": "rack-win-01",
+                "gpu": "H200",
+                "gpuCount": 2,
+                "hours": 4,
+                "hourlyVmCents": 650,
+                "feesCents": 100,
+                "liveBroadcast": true
+            }),
+        )
+        .await
+        .unwrap();
+        let deal_id = deal["dealId"].as_str().unwrap().to_string();
+        let digest_a = deal["approvalDigestA"].as_str().unwrap().to_string();
+        let digest_b = deal["approvalDigestB"].as_str().unwrap().to_string();
+        assert_eq!(deal["stage"], json!("demand"));
+
+        let after_a = run_arkhai_action_with_app(
+            &rt,
+            None,
+            "approve_step_a",
+            json!({ "dealId": deal_id, "expectedDigestA": digest_a }),
+        )
+        .await
+        .unwrap();
+        assert!(after_a["stepAApprovedAtUtc"].as_str().is_some());
+
+        // Step B MUST fail closed without ownerAuthVerified.
+        assert!(run_arkhai_action_with_app(
+            &rt,
+            None,
+            "approve_step_b",
+            json!({ "dealId": deal_id, "expectedDigestB": digest_b, "ownerAuthVerified": false }),
+        )
+        .await
+        .is_err());
+
+        let locked = run_arkhai_action_with_app(
+            &rt,
+            None,
+            "approve_step_b",
+            json!({ "dealId": deal_id, "expectedDigestB": digest_b, "ownerAuthVerified": true, "liveBroadcast": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(locked["stage"], json!("escrowLocked"));
+
+        let verified = run_arkhai_action_with_app(
+            &rt,
+            None,
+            "verify_hardware",
+            json!({
+                "dealId": deal_id,
+                "rawText": "NVIDIA H200 SXM, 143771 MiB, Enabled\nNVIDIA H200 SXM, 143771 MiB, Enabled"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified["stage"], json!("fulfilled"));
+        assert_eq!(verified["hardwareReport"]["passed"], json!(true));
+        assert_eq!(verified["hardwareReport"]["eccEnabled"], json!(true));
+
+        let settled = run_arkhai_action_with_app(
+            &rt,
+            None,
+            "settle_or_reclaim",
+            json!({ "dealId": deal_id, "action": "settle" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled["stage"], json!("settled"));
     }
 }

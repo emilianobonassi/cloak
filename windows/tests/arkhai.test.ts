@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { brief, cents, compare, initialDraft, readDraft, requestIssue, usd, type Draft } from "../src/lib/arkhai.ts";
+import {
+  brief, cents, compare, guardedHardwareProbeCommand, initialDraft, readDraft, requestIssue,
+  sampleHardwareProbe, usd, type Draft,
+} from "../src/lib/arkhai.ts";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 
@@ -71,4 +74,30 @@ test("Arkhai readDraft fails closed on corrupted, oversized, or out-of-range sto
     store.set("bad", raw);
     assert.throws(() => readDraft("bad"));
   }
+});
+
+test("Arkhai Phase 2D helpers sanitize shell probe comments, cap sample probes, and expose staging quote fields", () => {
+  const cmd = guardedHardwareProbeCommand("rack-1\nrm -rf /\r\u202Eevil", "deal-9\t\u2028bad");
+  const lines = cmd.split("\n");
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].startsWith("# Arkhai SCM hardware probe"));
+  assert.ok(!lines[0].includes("\r") && !lines[0].includes("\u202E") && !lines[0].includes("\u2028"));
+  assert.equal(lines[1], "nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader");
+
+  const small = sampleHardwareProbe("H200", 3);
+  assert.equal(small.truncated, false);
+  assert.equal(small.text.split("\n").length, 3);
+
+  const huge = sampleHardwareProbe("B200", 99);
+  assert.equal(huge.truncated, true);
+  assert.equal(huge.text.split("\n").length, 16);
+
+  const base: Draft = { ...initialDraft, gpu: "H200", count: "2", hours: "4", ceiling: "60.00" };
+  const [q] = compare({ ...base, quotes: "rack-a | H200 | 2 | 4 | USD | 10.50 | 3.00 | 2027-01-01T00:00Z" }, NOW);
+  assert.equal(q.reason, null);
+  assert.equal(q.rateCents, 1050);
+  assert.equal(q.feeCents, 300);
+  assert.equal(q.termHours, 4);
+  assert.equal(q.gpuCount, 2);
+  assert.equal(q.gpuModel, "H200");
 });
