@@ -240,18 +240,34 @@ struct MalibuTests {
             _ = try EphemeralSecretFile.create(secret: "\(syntheticInvite)\nnewline", inDirectory: dir)
         }
 
-        // Stripped installer environment drops DYLD_*, LD_*, and shell injection hooks.
-        let cleanEnv = VerifiedScriptEnvelope.cleanInstallerEnvironment(extra: [
-            "MACPROVIDER_NO_PROMPT": "1",
-            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
-            "BASH_ENV": "/tmp/evil.sh",
-            "LD_PRELOAD": "/tmp/evil.so",
-        ])
+        // Stripped installer environment drops DYLD_*, LD_*, and shell injection hooks,
+        // and uses the per-user temporaryDirectory rather than world-writable /tmp.
+        let customTemp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-custom-tmp-\(UUID().uuidString)", isDirectory: true)
+        let cleanEnv = VerifiedScriptEnvelope.cleanInstallerEnvironment(
+            temporaryDirectory: customTemp,
+            extra: [
+                "MACPROVIDER_NO_PROMPT": "1",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "BASH_ENV": "/tmp/evil.sh",
+                "LD_PRELOAD": "/tmp/evil.so",
+            ]
+        )
         #expect(cleanEnv["MACPROVIDER_NO_PROMPT"] == "1")
         #expect(cleanEnv["DYLD_INSERT_LIBRARIES"] == nil)
         #expect(cleanEnv["BASH_ENV"] == nil)
         #expect(cleanEnv["LD_PRELOAD"] == nil)
         #expect(cleanEnv["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin")
+        #expect(cleanEnv["TMPDIR"] == customTemp.path)
+        let defaultEnv = VerifiedScriptEnvelope.cleanInstallerEnvironment()
+        #expect(defaultEnv["TMPDIR"] == FileManager.default.temporaryDirectory.path)
+        #expect(defaultEnv["TMPDIR"] != "/tmp")
+
+        // WorkControlSocketPath rejects sockets in foreign-owned or symlinked parent directories.
+        let regularFile = dir.appendingPathComponent("not-a-socket.sock")
+        try Data("x".utf8).write(to: regularFile)
+        #expect(!WorkControlSocketPath.isVerifiedOwnerSocket(at: regularFile))
+        #expect(!WorkControlSocketPath.isVerifiedOwnerSocket(at: URL(fileURLWithPath: "/usr/bin/fake.sock")))
     }
 
     @Test("MalibuInstallExitClassifier maps CLIInstallRunner exit codes 8, 20-28, and 30 accurately")
@@ -304,6 +320,14 @@ struct MalibuTests {
         defer { try? FileManager.default.removeItem(at: symDir) }
         #expect(throws: Error.self) {
             _ = try MalibuVerifiedInstaller.writeOwnerOnlyAtomic(data: bytes, toDirectory: symDir, filename: "install.sh")
+        }
+
+        // Foreign-owned directory (root-owned /usr/bin) is rejected fail-closed by ensureOwnerOnlyDirectory.
+        #expect(throws: Error.self) {
+            try VerifiedScriptEnvelope.ensureOwnerOnlyDirectory(URL(fileURLWithPath: "/usr/bin"))
+        }
+        #expect(throws: Error.self) {
+            try VerifiedScriptEnvelope.ensureOwnerOnlyDirectory(symDir)
         }
     }
 

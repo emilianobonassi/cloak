@@ -434,7 +434,10 @@ final class MalibuStore {
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput
         if script.kind == .install {
-            let classified = MalibuInstallExitClassifier.classify(exitCode: result.exitCode)
+            let classified = MalibuInstallExitClassifier.classify(
+                exitCode: result.exitCode,
+                repairExistingInstall: localProbe.installDirPresent || localProbe.installManifestPresent
+            )
             lastInstallClassification = classified
             installerMessage = classified?.userMessage ?? "\(script.kind.title) finished (exit 0)."
         } else {
@@ -532,15 +535,18 @@ final class MalibuStore {
         process.arguments = arguments
 
         let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        let tempURL = FileManager.default.temporaryDirectory
         let home = homeURL.path
         if useCleanInstallerEnv {
             process.environment = VerifiedScriptEnvelope.cleanInstallerEnvironment(
                 homeDirectory: homeURL,
+                temporaryDirectory: tempURL,
                 extra: extraEnvironment
             )
         } else {
             var env: [String: String] = [
                 "HOME": home,
+                "TMPDIR": tempURL.path,
                 "PATH": "\(home)/macprovider:\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                 "LANG": "en_US.UTF-8",
             ]

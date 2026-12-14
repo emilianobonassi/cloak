@@ -21,12 +21,19 @@ public enum WorkHostRuntimeState: String, Codable, Equatable, Sendable {
 }
 
 /// Validates owner-only Unix domain control sockets (e.g., `$TMPDIR/macprovider-cli/ctl.sock`,
-/// Antseed / Darkbloom local IPC sockets) before probing or connecting.
+/// Antseed / Darkbloom local IPC sockets) AND their immediate parent directory before probing or connecting.
 public enum WorkControlSocketPath {
     public static func isVerifiedOwnerSocket(
         at url: URL,
         expectedUID: uid_t = geteuid()
     ) -> Bool {
+        let parentURL = url.deletingLastPathComponent()
+        var parentStat = stat()
+        guard lstat(parentURL.path, &parentStat) == 0 else { return false }
+        guard (parentStat.st_mode & S_IFMT) == S_IFDIR else { return false }
+        guard parentStat.st_uid == expectedUID else { return false }
+        guard (parentStat.st_mode & 0o022) == 0 else { return false }
+
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         guard (st.st_mode & S_IFMT) == S_IFSOCK else { return false }
@@ -396,33 +403,57 @@ public enum VerifiedScriptEnvelope {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Ensures `dirURL` is a real non-symlink owner-only `0700` directory.
-    public static func ensureOwnerOnlyDirectory(_ dirURL: URL) throws {
-        var dirStat = stat()
-        if lstat(dirURL.path, &dirStat) == 0 {
-            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-                throw NSError(
-                    domain: "VerifiedScriptEnvelope",
-                    code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: "Refused non-directory or symlink staging directory."]
-                )
+    /// Ensures `dirURL` is a real non-symlink owner-only `0700` directory owned by `expectedUID`.
+    /// Uses `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `fstat` + `fchmod` to eliminate
+    /// path-based TOCTOU and fail closed on foreign-owned, symlink, or un-chmodable directories.
+    public static func ensureOwnerOnlyDirectory(
+        _ dirURL: URL,
+        expectedUID: uid_t = geteuid()
+    ) throws {
+        var preStat = stat()
+        if lstat(dirURL.path, &preStat) != 0 {
+            guard errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
             }
-            chmod(dirURL.path, 0o700)
-        } else {
             try FileManager.default.createDirectory(
                 at: dirURL,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            guard lstat(dirURL.path, &dirStat) == 0,
-                  (dirStat.st_mode & S_IFMT) == S_IFDIR
-            else {
-                throw NSError(
-                    domain: "VerifiedScriptEnvelope",
-                    code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: "Staging directory failed safety check."]
-                )
-            }
+        } else if (preStat.st_mode & S_IFMT) != S_IFDIR {
+            throw NSError(
+                domain: "VerifiedScriptEnvelope",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Refused non-directory or symlink staging directory."]
+            )
+        }
+
+        let fd = open(dirURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw NSError(
+                domain: "VerifiedScriptEnvelope",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Staging directory failed directory type check."]
+            )
+        }
+        guard st.st_uid == expectedUID else {
+            throw NSError(
+                domain: "VerifiedScriptEnvelope",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Refused staging directory not owned by current user."]
+            )
+        }
+        guard fchmod(fd, 0o700) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
         }
     }
 
@@ -516,14 +547,16 @@ public enum VerifiedScriptEnvelope {
 
     /// Builds a stripped, non-inherited environment for verified installers — never forwarding
     /// parent tokens, `DYLD_*`, `LD_*`, or shell startup hooks (`BASH_ENV`, `ENV`, `IFS`).
+    /// Uses the per-user Darwin temporary directory (`0700`) rather than world-writable `/tmp`.
     public static func cleanInstallerEnvironment(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         extra: [String: String] = [:]
     ) -> [String: String] {
         var env: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": homeDirectory.path,
-            "TMPDIR": "/tmp",
+            "TMPDIR": temporaryDirectory.path,
             "LC_ALL": "C",
         ]
         for (key, value) in extra {
@@ -613,12 +646,19 @@ public struct EphemeralSecretFile: Sendable, CustomStringConvertible, CustomDebu
         }
     }
 
-    /// Overwrites the secret file with zero bytes (`O_NOFOLLOW`), fsyncs, and unlinks it.
-    public func zeroizeAndRemove() {
+    /// Overwrites the secret file with zero bytes (`O_NOFOLLOW`, owner + single-link verified),
+    /// fsyncs, and unlinks it.
+    public func zeroizeAndRemove(expectedUID: uid_t = geteuid()) {
         let fd = open(url.path, O_WRONLY | O_NOFOLLOW)
         if fd >= 0 {
             var st = stat()
-            if fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size <= 65_536 {
+            if fstat(fd, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFREG,
+               st.st_uid == expectedUID,
+               st.st_nlink == 1,
+               st.st_size > 0,
+               st.st_size <= 65_536
+            {
                 let zeros = Data(repeating: 0, count: Int(st.st_size))
                 try? VerifiedScriptEnvelope.writeAllBytes(zeros, toFD: fd)
                 _ = fsync(fd)

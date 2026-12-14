@@ -7,14 +7,15 @@ import Testing
 @Suite("Provider Expansion & Prime Inference FFI")
 struct ProviderExpansionTests {
     @Test func newRoutesAndProviderRegistryFFIParity() throws {
-        let newRoutes: [Door.MacRoute] = [.primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified]
+        let newRoutes: [Door.MacRoute] = [.primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified]
         for r in newRoutes {
             #expect(r.isCloud && r.isCompatCloud && r.usesSpendLedger)
             #expect(!r.providerName.isEmpty && !r.title.isEmpty)
         }
         struct Def: Decodable { let id: String }
         let defs: [Def] = try CloakFFI.invoke("providers.list_definitions")
-        #expect(defs.count == 17)
+        #expect(defs.count == 18)
+        #expect(defs.contains(where: { $0.id == "malibu" }))
         #expect(defs.contains(where: { $0.id == "phala" }))
         #expect(defs.contains(where: { $0.id == "orbio_incognito" }))
         #expect(defs.contains(where: { $0.id == "orbio_gateway" }))

@@ -585,7 +585,7 @@ public enum MalibuInstallExitClassifier {
                 nextAction: "Check network connectivity or install Apple Command Line Tools (`xcode-select --install`), then retry."
             )
         }
-        if repairExistingInstall && (exitCode == 20 || exitCode == 28) {
+        if exitCode == 28 || (repairExistingInstall && exitCode == 20) {
             return WorkInstallExitClassification(
                 exitCode: exitCode,
                 category: "repair_evidence_missing",
