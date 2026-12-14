@@ -270,7 +270,39 @@ public enum PrivacyShield {
         let r = try protectRequestJSONWithPolicy(body, map: &map, policy: policy, neuralDetector: neuralDetector); return (r.data, r.maskedCount)
     }
 
-    static func protectRequestJSONWithPolicy(_ body: Data, map: inout RedactionMap, policy: PrivacyShieldPolicy, neuralDetector: NeuralSpanDetector? = nil) throws(Failure) -> RequestProtection {
+    public static func protectChatMessages(
+        modelID: String,
+        systemPrompt: String,
+        userPrompt: String,
+        visionDataURI: String? = nil,
+        policy: PrivacyShieldPolicy,
+        neuralDetector: NeuralSpanDetector? = nil
+    ) throws(Failure) -> (data: Data, map: RedactionMap, maskedCount: Int) {
+        let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vision = (visionDataURI ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var messages: [[String: Any]] = sys.isEmpty ? [] : [["role": "system", "content": sys]]
+        if !vision.isEmpty {
+            messages.append(["role": "user", "content": [["type": "text", "text": prompt], ["type": "image_url", "image_url": ["url": vision]]]])
+        } else {
+            messages.append(["role": "user", "content": prompt])
+        }
+        guard let rawData = try? JSONSerialization.data(withJSONObject: ["model": modelID, "messages": messages, "stream": false]) else {
+            throw Failure(400, "invalid_request", "Could not encode outbound chat request.")
+        }
+        var strictPolicy = policy
+        strictPolicy.blockSecrets = true
+        var map = RedactionMap()
+        let prot = try protectRequestJSONWithPolicy(
+            rawData,
+            map: &map,
+            policy: strictPolicy,
+            neuralDetector: strictPolicy.neuralPII ? neuralDetector : nil
+        )
+        return (data: prot.data, map: map, maskedCount: prot.maskedCount)
+    }
+
+    public static func protectRequestJSONWithPolicy(_ body: Data, map: inout RedactionMap, policy: PrivacyShieldPolicy, neuralDetector: NeuralSpanDetector? = nil) throws(Failure) -> RequestProtection {
         guard policy.isActive else { return RequestProtection(data: body, maskedCount: 0, degradedNeuralReason: nil) }
         guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             if policy.blockSecrets { let hits = try detectSecretsStrict(in: String(decoding: body, as: UTF8.self)); if !hits.isEmpty { throw secretFailure(hits) } }

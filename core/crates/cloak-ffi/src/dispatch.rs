@@ -2256,7 +2256,15 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
             let profile: SecurityProfile = params.get("profile").cloned().map(parse_params).transpose()?.unwrap_or(SecurityProfile::LocalOnly);
             let has_api_key = params.get("hasApiKey").and_then(Value::as_bool).unwrap_or(false);
             let is_remote = params.get("isRemoteLease").and_then(Value::as_bool).unwrap_or(false);
-            let ctx = cloak_core::PearlMcpDispatchContext { data_dir: &dir, security_profile: profile, has_api_key, is_remote_lease: is_remote };
+            let offline_param = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
+            let (eff_profile, eff_offline) = effective_science_policy(profile, offline_param);
+            let ctx = cloak_core::PearlMcpDispatchContext {
+                data_dir: &dir,
+                security_profile: if eff_offline { SecurityProfile::LocalOnly } else { eff_profile },
+                has_api_key,
+                is_remote_lease: is_remote,
+                offline_session_enforced: eff_offline,
+            };
             cloak_core::dispatch_pearl_mcp_tool(&ctx, name, &args).map_err(pearl_err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported pearl op: {op}"))),

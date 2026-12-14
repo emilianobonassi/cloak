@@ -1,10 +1,17 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use axum::body::to_bytes;
 use cloak_core::{
-    CloakConfig, DoorRoute, NormalizedTokenUsage, PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL,
-    PearlResidency, SecurityProfile, SmartPrivatePreset, SpendLedger,
+    AiProfileCategory, AiProfileEntry, CloakConfig, ContextPermissionScope, DoorRoute,
+    NormalizedTokenUsage, PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency,
+    PermissionCheckOutcome, ProjectProfile, SecurityProfile, SmartPrivatePreset, SpendLedger,
+};
+use cloak_door::context_api::{
+    ContextBackend, ContextMemorySnapshot, ContextPermissionDecision, ContextSearchHit,
+    handle_mcp_jsonrpc, handle_mcp_jsonrpc_scoped,
 };
 use cloak_door::{
     BoxFuture, CloudRouteSettings, DoorFailure, DoorServer, DoorState, IncrementalSseTranslator,
@@ -13,6 +20,7 @@ use cloak_door::{
     encode_openai_sse_chunk,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 #[test]
 fn sm01_sse_parses_structured_reasoning_and_preserves_cache_usage() {
@@ -248,4 +256,77 @@ async fn sm03_sm04_pearl_zero_fallback_one_shot_refresh_and_legacy_completions()
     assert_eq!(empty_prompt.status(), reqwest::StatusCode::BAD_REQUEST);
 
     server.shutdown().await;
+}
+
+struct OfflinePearlMcpBackend {
+    dir: PathBuf,
+    profile: SecurityProfile,
+    offline: bool,
+}
+
+impl ContextBackend for OfflinePearlMcpBackend {
+    fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> PermissionCheckOutcome {
+        PermissionCheckOutcome::NeedsPrompt
+    }
+    fn prompt_user<'a>(&'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str) -> BoxFuture<'a, ContextPermissionDecision> {
+        Box::pin(async move {
+            ContextPermissionDecision { allowed: true, duration: None, allowed_profile_categories: vec![] }
+        })
+    }
+    fn record_grant_and_consume(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &ContextPermissionDecision) -> Result<Vec<AiProfileCategory>, String> { Ok(vec![]) }
+    fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+    fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> { vec![] }
+    fn read_memory(&self) -> ContextMemorySnapshot { ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() } }
+    fn read_projects(&self) -> Vec<ProjectProfile> { vec![] }
+    fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
+    fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+    fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+        Some((self.profile, None, None))
+    }
+    fn offline_session_enforced(&self) -> bool { self.offline }
+    fn pearl_has_api_key(&self) -> bool { true }
+}
+
+#[tokio::test]
+async fn watchdog_pearl_mcp_enforces_offline_session_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn ContextBackend> = Arc::new(OfflinePearlMcpBackend {
+        dir: dir.path().to_path_buf(),
+        profile: SecurityProfile::PrivateCloud,
+        offline: true,
+    });
+
+    // 1. Strict Offline Session blocks cloak_pearl_propose_run fail-closed with 403 / network_gate_blocked.
+    let propose_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "cloak_pearl_propose_run",
+            "arguments": {"model": "pearl/v1", "prompt": "Summarize"}
+        }
+    });
+    let resp = handle_mcp_jsonrpc(&backend, Uuid::nil(), "agent", propose_req.to_string().as_bytes()).await;
+    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["data"]["code"], json!("network_gate_blocked"));
+
+    // 2. Strict Offline Session blocks remote-lease cloak_pearl_* tools fail-closed with network_gate_blocked.
+    let status_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "cloak_pearl_status", "arguments": {}}
+    });
+    let allow = vec!["cloak_pearl_status".to_string()];
+    let (remote_resp, _) = handle_mcp_jsonrpc_scoped(
+        &backend, Uuid::nil(), "remote-agent", status_req.to_string().as_bytes(), Some(&allow), true,
+    ).await;
+    let remote_body: Value = serde_json::from_slice(&to_bytes(remote_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(remote_body["error"]["data"]["code"], json!("network_gate_blocked"));
+
+    // 3. Local cloak_pearl_status honestly reports offlineSessionEnforced = true and allowedBySecurityProfile = false.
+    let local_resp = handle_mcp_jsonrpc(&backend, Uuid::nil(), "agent", status_req.to_string().as_bytes()).await;
+    let local_body: Value = serde_json::from_slice(&to_bytes(local_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(local_body["result"]["structuredContent"]["offlineSessionEnforced"], json!(true));
+    assert_eq!(local_body["result"]["structuredContent"]["allowedBySecurityProfile"], json!(false));
 }

@@ -317,10 +317,23 @@ fn state_persistence_corrupt_quarantine_mcp_tools_and_mediation_latency() {
     }
     assert!(!is_remote_mcp_safe_tool("cloak_pearl_propose_run"));
 
-    let ctx_local = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::LocalOnly, has_api_key: true, is_remote_lease: false };
+    let ctx_local = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::LocalOnly, has_api_key: true, is_remote_lease: false, offline_session_enforced: false };
     assert!(dispatch_pearl_mcp_tool(&ctx_local, "cloak_pearl_propose_run", &json!({"model": "pearl/eu-model", "prompt": "hi"})).is_err());
 
-    let ctx_ok = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::PrivateCloud, has_api_key: true, is_remote_lease: false };
+    let ctx_offline = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::PrivateCloud, has_api_key: true, is_remote_lease: false, offline_session_enforced: true };
+    let offline_err = dispatch_pearl_mcp_tool(&ctx_offline, "cloak_pearl_propose_run", &json!({"model": "pearl/eu-model", "prompt": "hi"})).unwrap_err();
+    assert_eq!(offline_err.code(), "network_gate_blocked");
+    assert_eq!(offline_err.http_status(), 403);
+    let offline_status = dispatch_pearl_mcp_tool(&ctx_offline, "cloak_pearl_status", &json!({})).unwrap();
+    assert_eq!(offline_status["offlineSessionEnforced"], true);
+    assert_eq!(offline_status["allowedBySecurityProfile"], false);
+
+    let ctx_offline_remote = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::PrivateCloud, has_api_key: true, is_remote_lease: true, offline_session_enforced: true };
+    let offline_remote_err = dispatch_pearl_mcp_tool(&ctx_offline_remote, "cloak_pearl_status", &json!({})).unwrap_err();
+    assert_eq!(offline_remote_err.code(), "network_gate_blocked");
+    assert_eq!(offline_remote_err.http_status(), 403);
+
+    let ctx_ok = PearlMcpDispatchContext { data_dir: dir.path(), security_profile: SecurityProfile::PrivateCloud, has_api_key: true, is_remote_lease: false, offline_session_enforced: false };
     let status = dispatch_pearl_mcp_tool(&ctx_ok, "cloak_pearl_status", &json!({})).unwrap();
     assert_eq!(status["allowedBySecurityProfile"], true);
     assert_eq!(status["storePromptsNotice"], "Store prompts: Unknown / user declared");

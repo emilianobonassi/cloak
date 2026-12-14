@@ -37,6 +37,7 @@ pub struct PearlMcpDispatchContext<'a> {
     pub security_profile: SecurityProfile,
     pub has_api_key: bool,
     pub is_remote_lease: bool,
+    pub offline_session_enforced: bool,
 }
 
 fn tool_def(name: &str, desc: &str, required: &[&str], props: Value) -> Value {
@@ -93,13 +94,24 @@ pub fn dispatch_pearl_mcp_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, PearlError> {
+    if ctx.offline_session_enforced && (ctx.is_remote_lease || name == "cloak_pearl_propose_run") {
+        return Err(PearlError::NetworkGateBlocked(
+            "Strict Offline Session blocks Pearl cloud runs and remote MCP access.".into(),
+        ));
+    }
     let state = load_pearl_state(ctx.data_dir);
     let profile = &state.profile;
+    let effective_profile = if ctx.offline_session_enforced {
+        SecurityProfile::LocalOnly
+    } else {
+        ctx.security_profile
+    };
     match name {
         "cloak_pearl_status" => Ok(json!({
             "provider": "pearl",
-            "allowedBySecurityProfile": enforce_pearl_profile(ctx.security_profile).is_ok(),
-            "securityProfile": ctx.security_profile.as_str(),
+            "offlineSessionEnforced": ctx.offline_session_enforced,
+            "allowedBySecurityProfile": !ctx.offline_session_enforced && enforce_pearl_profile(effective_profile).is_ok(),
+            "securityProfile": effective_profile.as_str(),
             "hasApiKey": ctx.has_api_key,
             "residency": profile.residency,
             "residencyLabel": profile.residency.label(),

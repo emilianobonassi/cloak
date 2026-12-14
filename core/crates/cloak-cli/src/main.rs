@@ -1611,6 +1611,7 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
         security_profile: cfg.security_profile(),
         has_api_key: cloak_core::has_stored_pearl_api_key(&dir),
         is_remote_lease: false,
+        offline_session_enforced: cfg.offline_session_enforced,
     };
     let (tool, args) = match action {
         PearlAction::Status => ("cloak_pearl_status", json!({})),

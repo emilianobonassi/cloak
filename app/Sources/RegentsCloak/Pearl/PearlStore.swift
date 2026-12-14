@@ -261,13 +261,23 @@ final class PearlStore {
             streamState = .failed(code: "pearl_bad_request", message: visionErr, preCharge: true)
             return
         }
-        let secretHits = PrivacyShield.detectSecrets(in: prompt)
-        if !secretHits.isEmpty {
-            let kinds = Array(Set(secretHits.map(\.kind))).sorted().joined(separator: ", ")
-            streamState = .failed(code: "secret_blocked", message: "Privacy Shield blocked detected secret(s): \(kinds).", preCharge: true)
+        let sys = systemPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let privacyPolicy = settings.doorPrivacyPolicy
+        let neuralDetector: NeuralSpanDetector? = privacyPolicy.neuralPII ? NeuralPIIManager.shared.detector : nil
+        let protected: (data: Data, map: RedactionMap, maskedCount: Int)
+        do {
+            protected = try PrivacyShield.protectChatMessages(
+                modelID: modelID,
+                systemPrompt: sys,
+                userPrompt: prompt,
+                visionDataURI: visionDataURIDraft,
+                policy: privacyPolicy,
+                neuralDetector: neuralDetector
+            )
+        } catch {
+            streamState = .failed(code: error.code, message: error.message, preCharge: true)
             return
         }
-        let sys = systemPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let estPromptTokens = max(1, (prompt.utf8.count + sys.utf8.count + 3) / 4)
         let estTurnMicroUSD = estimateMicroUSD(modelID: modelID, prompt: estPromptTokens, completion: 1_024) ?? 50_000
         if let capErr = PearlFormatting.checkLocalSpendCap(
@@ -284,17 +294,8 @@ final class PearlStore {
         let myGen = sendGen
         streamState = .preparing
 
-        var messages: [[String: Any]] = sys.isEmpty ? [] : [["role": "system", "content": sys]]
-        let visionURI = visionDataURIDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !visionURI.isEmpty {
-            messages.append(["role": "user", "content": [["type": "text", "text": prompt], ["type": "image_url", "image_url": ["url": visionURI]]]])
-        } else {
-            messages.append(["role": "user", "content": prompt])
-        }
-        guard let reqData = try? JSONSerialization.data(withJSONObject: ["model": modelID, "messages": messages, "stream": false]) else {
-            streamState = .failed(code: "invalid_request", message: "Could not encode Pearl request.", preCharge: true)
-            return
-        }
+        let reqData = protected.data
+        let redactionMap = protected.map
 
         let residency = profile.residency
         let host = URL(string: profile.resolvedEndpointDisplay)?.host() ?? profile.resolvedEndpointDisplay
@@ -307,7 +308,8 @@ final class PearlStore {
                     self.streamState = .clientStopped(content: "", reasoning: "")
                     return
                 }
-                let p = Self.parsePearlCompletion(resData)
+                let restoredData = redactionMap.isEmpty ? resData : PrivacyShield.restoreCompletionJSON(resData, map: redactionMap).data
+                let p = Self.parsePearlCompletion(restoredData)
                 self.streamState = .completed(content: p.content, reasoning: p.reasoning, promptTokens: p.promptTokens, completionTokens: p.completionTokens, cachedTokens: p.cachedTokens)
                 await self.recordReceipt(PearlUsageReceiptDTO(
                     residency: residency, endpointHost: host, modelId: modelID, upstreamRequestId: p.requestID,

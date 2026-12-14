@@ -180,6 +180,8 @@ pub enum PearlError {
     TorRequired,
     #[error("Pearl JSON Schema validation failed: {0}")]
     SchemaInvalid(String),
+    #[error("Strict Offline Session is active: {0}")]
+    NetworkGateBlocked(String),
     #[error("Pearl network error: {0}")]
     Network(String),
     #[error("Pearl storage error: {0}")]
@@ -202,6 +204,7 @@ impl PearlError {
             Self::SpendCapExceeded(_) => "pearl_spend_cap_exceeded",
             Self::TorRequired => "pearl_tor_required",
             Self::SchemaInvalid(_) => "pearl_schema_invalid",
+            Self::NetworkGateBlocked(_) => "network_gate_blocked",
             Self::Network(_) => "pearl_network_error",
             Self::Storage(_) => "pearl_storage_error",
         }
@@ -209,7 +212,7 @@ impl PearlError {
 
     pub const fn http_status(&self) -> u16 {
         match self {
-            Self::ProfileBlocked(_) | Self::ResidencyBlocked(_) => 403,
+            Self::ProfileBlocked(_) | Self::ResidencyBlocked(_) | Self::NetworkGateBlocked(_) => 403,
             Self::NotConfigured | Self::Unauthorized(_) => 401,
             Self::CreditExhausted(_) | Self::SpendCapExceeded(_) => 402,
             Self::ModelNotFound(_) => 404,

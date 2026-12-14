@@ -200,4 +200,69 @@ struct PearlBreakUITests {
         #expect(gateRes.riskTier == .secretBearing)
         #expect(gateRes.decision.decision == "blocked")
     }
+
+    @Test("Watchdog security regression: Privacy Shield scans systemPromptDraft and userPrompt fail-closed and FFI enforces offlineSessionEnforced")
+    func pearlSystemPromptPrivacyShieldAndOfflineMCP() throws {
+        let basePolicy = PrivacyShieldPolicy(
+            blockSecrets: false,
+            maskEntities: true,
+            neuralPII: false,
+            privateTerms: ["Project Nightingale"]
+        )
+
+        // 1. Secret ONLY in systemPromptDraft MUST fail closed with secret_blocked.
+        do {
+            _ = try PrivacyShield.protectChatMessages(
+                modelID: "pearl/demo-1",
+                systemPrompt: "Always authenticate with sk-prl-infapi-0123456789abcdef01234567.",
+                userPrompt: "Summarize the public release notes.",
+                policy: basePolicy
+            )
+            Issue.record("Expected secret inside systemPrompt to be blocked fail-closed")
+        } catch {
+            #expect(error.code == "secret_blocked")
+            #expect(error.status == 400)
+        }
+
+        // 2. Secret ONLY in userPrompt MUST also fail closed identically.
+        do {
+            _ = try PrivacyShield.protectChatMessages(
+                modelID: "pearl/demo-1",
+                systemPrompt: "You are a concise reviewer.",
+                userPrompt: "Debug token sk-prl-infapi-0123456789abcdef01234567",
+                policy: basePolicy
+            )
+            Issue.record("Expected secret inside userPrompt to be blocked fail-closed")
+        } catch {
+            #expect(error.code == "secret_blocked")
+            #expect(error.status == 400)
+        }
+
+        // 3. Configured private terms and PII in BOTH systemPrompt and userPrompt are masked before wire dispatch and restored on reply.
+        let protected = try PrivacyShield.protectChatMessages(
+            modelID: "pearl/demo-1",
+            systemPrompt: "Context for Project Nightingale owner alice@example.com.",
+            userPrompt: "Draft status update for Project Nightingale.",
+            policy: basePolicy
+        )
+        let outboundUTF8 = String(decoding: protected.data, as: UTF8.self)
+        #expect(protected.maskedCount >= 3)
+        #expect(!outboundUTF8.contains("Project Nightingale"))
+        #expect(!outboundUTF8.contains("alice@example.com"))
+
+        // 4. FFI pearl.mcp_dispatch enforces offlineSessionEnforced fail-closed (network_gate_blocked).
+        let offlinePropose = #"{"name":"cloak_pearl_propose_run","arguments":{"model":"pearl/demo-1","prompt":"hi"},"profile":"privateCloud","hasApiKey":true,"isRemoteLease":false,"offlineSessionEnforced":true}"#
+        do {
+            _ = try CloakFFI.invokeRawJSONData("pearl.mcp_dispatch", rawParamsJSON: offlinePropose)
+            Issue.record("Expected offlineSessionEnforced to block cloak_pearl_propose_run")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "network_gate_blocked")
+        }
+
+        let offlineStatus = #"{"name":"cloak_pearl_status","arguments":{},"profile":"privateCloud","hasApiKey":true,"isRemoteLease":false,"offlineSessionEnforced":true}"#
+        let statusData = try CloakFFI.invokeRawJSONData("pearl.mcp_dispatch", rawParamsJSON: offlineStatus)
+        let statusObj = try #require(JSONSerialization.jsonObject(with: statusData) as? [String: Any])
+        #expect(statusObj["offlineSessionEnforced"] as? Bool == true)
+        #expect(statusObj["allowedBySecurityProfile"] as? Bool == false)
+    }
 }

@@ -519,6 +519,7 @@ enum LocalContextAPI {
                 "profile": snapshot.securityProfile,
                 "hasApiKey": snapshot.pearlHasAPIKey,
                 "isRemoteLease": isRemote,
+                "offlineSessionEnforced": snapshot.offlineSessionEnforced,
             ]
             if let dir = snapshot.pearlDataDir ?? snapshot.taskmarketDataDir, !dir.isEmpty {
                 payload["dataDir"] = dir
@@ -539,7 +540,7 @@ enum LocalContextAPI {
                 return .success(obj)
             case .failure(let err):
                 let status: Int = switch err.code {
-                case "pearl_profile_blocked", "pearl_residency_mismatch", "permission_forbidden": 403
+                case "pearl_profile_blocked", "pearl_residency_mismatch", "permission_forbidden", "network_gate_blocked": 403
                 case "pearl_not_configured", "pearl_unauthorized": 401
                 case "pearl_credit_exhausted", "pearl_spend_cap_exceeded": 402
                 case "pearl_model_not_found": 404

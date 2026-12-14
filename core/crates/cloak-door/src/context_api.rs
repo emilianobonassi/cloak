@@ -535,17 +535,31 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     };
                     match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
                         Ok(_) => {
-                            let profile = backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0);
-                            let data_dir = backend.taskmarket_data_dir();
-                            let p_ctx = cloak_core::PearlMcpDispatchContext {
-                                data_dir: &data_dir,
-                                security_profile: profile,
-                                has_api_key: backend.pearl_has_api_key(),
-                                is_remote_lease: is_remote,
-                            };
-                            cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, &args).map_err(|e| {
-                                DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())
-                            })
+                            let offline = backend.offline_session_enforced();
+                            if offline && (is_remote || n == "cloak_pearl_propose_run") {
+                                Err(DoorFailure::new(
+                                    StatusCode::FORBIDDEN,
+                                    "network_gate_blocked",
+                                    "Strict Offline Session blocks Pearl cloud runs and remote MCP access.",
+                                ))
+                            } else {
+                                let profile = if offline {
+                                    SecurityProfile::LocalOnly
+                                } else {
+                                    backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0)
+                                };
+                                let data_dir = backend.taskmarket_data_dir();
+                                let p_ctx = cloak_core::PearlMcpDispatchContext {
+                                    data_dir: &data_dir,
+                                    security_profile: profile,
+                                    has_api_key: backend.pearl_has_api_key(),
+                                    is_remote_lease: is_remote,
+                                    offline_session_enforced: offline,
+                                };
+                                cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, &args).map_err(|e| {
+                                    DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())
+                                })
+                            }
                         }
                         Err(e) => Err(e),
                     }
