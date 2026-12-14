@@ -68,7 +68,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
         run: |
-          pnpm install --frozen-lockfile && pnpm build
+          pnpm install --frozen-lockfile && pnpm build && pnpm test
           pnpm tauri build --config src-tauri/tauri.linux.conf.json --config src-tauri/tauri.linux.release.conf.json --bundles deb,rpm -- --locked
           if [[ "${{ matrix.verify_appimage }}" == "true" ]]; then
             LD_LIBRARY_PATH="${{ github.workspace }}/windows/src-tauri/target/cloud-binaries:${{ github.workspace }}/windows/src-tauri/target/llama-runtime${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \

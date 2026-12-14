@@ -23,14 +23,16 @@ DISTRO_ID="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknow
 
 log "1. Installing test harness dependencies & Regents Cloak RPM on ${DISTRO_ID}..."
 dnf install -y --setopt=install_weak_deps=False \
-  python3 binutils findutils procps-ng xorg-x11-server-Xvfb dbus-daemon dbus-tools \
-  gnome-keyring libsecret polkit >/dev/null
+  python3 binutils findutils procps-ng shadow-utils util-linux \
+  xorg-x11-server-Xvfb dbus-daemon dbus-tools gnome-keyring libsecret polkit >/dev/null
+RPM_NAME="$(rpm -qp --qf '%{NAME}\n' "${RPM_PATH}")"
+[[ -n "${RPM_NAME}" ]] || fail "Could not determine RPM package name from ${RPM_PATH}"
 dnf install -y --setopt=install_weak_deps=False "${RPM_PATH}"
 
-RPM_PKG="$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' regents-cloak)"
-log "Installed package: ${RPM_PKG}"
-rpm -V --nomtime regents-cloak || fail "rpm -V verification failed for regents-cloak"
-rpm -ql regents-cloak
+RPM_PKG="$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "${RPM_NAME}")"
+log "Installed package: ${RPM_PKG} (name=${RPM_NAME})"
+rpm -V --nomtime "${RPM_NAME}" || fail "rpm -V verification failed for ${RPM_NAME}"
+rpm -ql "${RPM_NAME}"
 
 log "2. Verifying installed binaries, Polkit policy, glibc <= 2.39, and bundled sidecars..."
 for exe in /usr/bin/regents-cloak /usr/bin/cloak /usr/bin/cloak-share-worker; do
@@ -71,12 +73,15 @@ log "Bundled llama-server (${RESOURCE_ROOT}): ${LLAMA_VER}"
 
 WORK_ROOT="$(mktemp -d /tmp/cloak-rpm-smoke.XXXXXX)"
 trap 'rm -rf "${WORK_ROOT}"' EXIT
+id -u cloaktest >/dev/null 2>&1 || useradd -m -s /bin/bash cloaktest
 export TEST_HOME="${WORK_ROOT}/home" TEST_RUNTIME="${WORK_ROOT}/runtime" TEST_CONFIG="${WORK_ROOT}/config" \
        TEST_DATA="${WORK_ROOT}/data" TEST_CACHE="${WORK_ROOT}/cache" TEST_LOG_DIR="${WORK_ROOT}/logs"
 mkdir -p "${TEST_HOME}" "${TEST_RUNTIME}" "${TEST_CONFIG}" "${TEST_DATA}" "${TEST_CACHE}" "${TEST_LOG_DIR}"
+chmod 755 "${WORK_ROOT}"
 chmod 700 "${TEST_RUNTIME}"
+chown -R cloaktest:cloaktest "${WORK_ROOT}"
 
-SHARE_JSON="$(/usr/bin/cloak models share-status --json --data-dir "${WORK_ROOT}/share-data")"
+SHARE_JSON="$(runuser -u cloaktest -- /usr/bin/cloak models share-status --json --data-dir "${WORK_ROOT}/share-data")"
 python3 -c '
 import json, sys
 s = json.loads(sys.argv[1])
@@ -187,21 +192,28 @@ printf '%s\n' "${STATUS_JSON}" > "${WORK_ROOT}/status.json"
 printf '%s\n' "${DOCTOR_JSON}" > "${WORK_ROOT}/doctor.json"
 EOF
 
-chmod +x "${INNER_SCRIPT}"
+chmod 755 "${INNER_SCRIPT}"
+chown cloaktest:cloaktest "${INNER_SCRIPT}"
 export WORK_ROOT
 if command -v xvfb-run >/dev/null 2>&1; then
-  xvfb-run -a -s "-screen 0 1280x800x24" -- dbus-run-session -- "${INNER_SCRIPT}"
+  runuser -u cloaktest -- env \
+    WORK_ROOT="${WORK_ROOT}" TEST_HOME="${TEST_HOME}" TEST_RUNTIME="${TEST_RUNTIME}" \
+    TEST_CONFIG="${TEST_CONFIG}" TEST_DATA="${TEST_DATA}" TEST_CACHE="${TEST_CACHE}" TEST_LOG_DIR="${TEST_LOG_DIR}" \
+    xvfb-run -a -s "-screen 0 1280x800x24" -- dbus-run-session -- "${INNER_SCRIPT}"
 else
   Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
   XVFB_PID=$!
   trap 'kill "${XVFB_PID}" 2>/dev/null || true; rm -rf "${WORK_ROOT}"' EXIT
-  DISPLAY=:99 dbus-run-session -- "${INNER_SCRIPT}"
+  runuser -u cloaktest -- env DISPLAY=:99 \
+    WORK_ROOT="${WORK_ROOT}" TEST_HOME="${TEST_HOME}" TEST_RUNTIME="${TEST_RUNTIME}" \
+    TEST_CONFIG="${TEST_CONFIG}" TEST_DATA="${TEST_DATA}" TEST_CACHE="${TEST_CACHE}" TEST_LOG_DIR="${TEST_LOG_DIR}" \
+    dbus-run-session -- "${INNER_SCRIPT}"
   kill "${XVFB_PID}" 2>/dev/null || true
 fi
 
-log "3. Verifying clean RPM uninstall..."
-dnf remove -y regents-cloak >/dev/null
-if rpm -q regents-cloak >/dev/null 2>&1; then fail "regents-cloak still registered in RPM database after dnf remove"; fi
+log "3. Verifying clean RPM uninstall (${RPM_NAME})..."
+dnf remove -y "${RPM_NAME}" >/dev/null
+if rpm -q "${RPM_NAME}" >/dev/null 2>&1; then fail "${RPM_NAME} still registered in RPM database after dnf remove"; fi
 for removed in /usr/bin/regents-cloak /usr/bin/cloak /usr/bin/cloak-share-worker "${POLKIT_FILE}"; do
   [[ ! -e "${removed}" ]] || fail "${removed} remained after RPM uninstall"
 done
@@ -235,5 +247,6 @@ with open(report, "w", encoding="utf-8") as fh:
     }, fh, indent=2)
 print(f"[verify-rpm] Wrote verification report to {report}")
 PY
+chmod 644 "${REPORT_PATH}"
 
 log "ALL Fedora installed-RPM checks PASSED."

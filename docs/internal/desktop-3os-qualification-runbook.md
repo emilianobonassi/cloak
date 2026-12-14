@@ -1,8 +1,8 @@
 # Regents Cloak — 3-OS Clean-Installer Qualification Runbook
 
-**Contract:** Common Desktop Release Contract & Workflow Superiority Gate  
-**Gate Validator:** `scripts/qualify_desktop_release.py` (`scripts/test_qualify_desktop_release.py`)  
-**Scope:** Exactly 3 narrowed Focus Workflows qualified on **clean installed binaries** across **macOS Apple Silicon**, **Windows 11 x64**, and **Linux (Ubuntu 24.04 DEB + Fedora 41 RPM + x64 AppImage)** before any public release cut.
+- **Contract:** Common Desktop Release Contract & Workflow Superiority Gate
+- **Gate Validator:** `scripts/qualify_desktop_release.py` (`scripts/test_qualify_desktop_release.py`)
+- **Scope:** Exactly 3 narrowed Focus Workflows qualified on **clean installed binaries** across **macOS Apple Silicon**, **Windows 11 x64**, and **Linux (Ubuntu 24.04 DEB + Fedora 41 RPM + x64 AppImage)** before any public release cut.
 
 > No workflow enters the common desktop support promise until all 6 clean-installer builds come from the **same release commit SHA**, pass clean install/uninstall, pass all 7 outcome stages (`install`, `dependency_runtime_download`, `authentication`, `task_completion`, `cancellation`, `persistence`, `recovery`) across all 3 OSes, and demonstrate **>= 2 measured wins across the 5 superiority dimensions with 0 task-critical regressions** against actual official clients.
 

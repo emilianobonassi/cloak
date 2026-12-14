@@ -169,6 +169,16 @@ class QualifyDesktopReleaseTests(unittest.TestCase):
         self.assertTrue(any("need >= 2 of" in v for v in r["violations"]))
         self.assertTrue(any("ease_of_use.measuredMetric" in v for v in r["violations"]))
 
+    def test_core_critical_dimensions_and_tradeoff_note_honesty_enforced(self) -> None:
+        m = _make_passing_manifest()
+        dims = m["workflows"]["wf1_private_ai_coding"]["osResults"]["linux"]["superiority"]["dimensions"]
+        dims["privacy_and_control"]["taskCritical"] = False
+        dims["speed_and_efficiency"]["tradeoffNote"] = "Uses verified streaming on NEAR."
+        r = qdr.validate_manifest(m)
+        self.assertFalse(r["passed"])
+        self.assertTrue(any("must be true for core dimension 'privacy_and_control'" in v for v in r["violations"]))
+        self.assertTrue(any("tradeoffNote: dishonest claim 'verified streaming'" in v for v in r["violations"]))
+
     def test_cli_exit_codes_and_template_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpl_path = Path(tmp) / "rc-template.json"
