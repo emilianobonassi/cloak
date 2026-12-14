@@ -8,9 +8,11 @@ use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use cloak_core::imd::client::ReqwestImdTransport;
 use cloak_core::imd::client::{
     BoxFuture, ImdClientError, ImdHttpTransport, ImdNetworkPolicy, ImdRawResponse,
-    ReqwestImdTransport, fetch_imd_route, parse_clamped_retry_after, quarantine_deliverable_bytes,
+    fetch_imd_route, parse_clamped_retry_after, quarantine_deliverable_bytes,
 };
 use cloak_core::imd::mcp::{ImdMcpContext, dispatch_imd_mcp_tool, imd_mcp_tool_definitions};
 use cloak_core::imd::models::{

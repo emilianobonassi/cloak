@@ -14,6 +14,7 @@ use cloak_model_share::contracts::{
     TransportBindingV1, TrustBadge, derive_trust_badge,
 };
 use cloak_model_share::coordinator::{CoordinatorError, ModelDistributionCoordinator, TransferJobPhase};
+#[cfg(unix)]
 use cloak_model_share::openface::collect_local_dir_for_packing;
 use cloak_model_share::runtime::ShareRuntimeManager;
 use cloak_model_share::tuf_trust::{
