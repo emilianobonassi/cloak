@@ -307,6 +307,13 @@ impl ContextBackend for TauriContextBackend {
     fn on_taskmarket_proposal(&self, operation: &serde_json::Value) {
         if let Some(ref hook) = self.on_tm_proposal { hook(operation); }
     }
+    fn private_terms(&self) -> Vec<String> {
+        cloak_core::PrivacyShieldPolicy::parse_private_terms(&self.door_state.config().effective_private_words(None))
+    }
+    fn route_via_tor(&self) -> bool {
+        let cfg = self.door_state.config();
+        cfg.security_profile().enforces_tor_and_cover() || cfg.firewall_snapshot.token_tor
+    }
 }
 
 // Pillar 1 Commands: Surplus Intelligence (`@AskSurplus`)

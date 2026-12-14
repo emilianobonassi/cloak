@@ -105,9 +105,11 @@ fn chutes_https_and_zkapi_tor_and_platform_gates_hold() {
     let reg = ProviderRegistry::bundled();
     let mut ctx = RuntimePrivacyContext::default();
 
-    // Chutes Standard HTTPS is runnable when chutes_e2ee_enabled == false (even though catalog windows=false),
-    // while Attested E2EE stays non-runnable until live negotiation is wired.
-    assert!(!reg.get("chutes").unwrap().supported_platforms.windows);
+    // Chutes Standard HTTPS is supported on all 3 desktop platforms when chutes_e2ee_enabled == false,
+    // while Attested E2EE stays non-runnable until live ML-KEM-768 negotiation is wired.
+    assert!(reg.get("chutes").unwrap().supported_platforms.macos);
+    assert!(reg.get("chutes").unwrap().supported_platforms.linux);
+    assert!(reg.get("chutes").unwrap().supported_platforms.windows);
     let chutes_default = reg.evaluated_modes_for("chutes", &ctx);
     let https = chutes_default.iter().find(|m| m.id == "https").expect("chutes https mode");
     let e2ee = chutes_default.iter().find(|m| m.id == "e2ee-tee").expect("chutes e2ee mode");
@@ -182,4 +184,24 @@ fn validate_url_enforces_path_boundaries_and_overlay_persists_narrowing() {
     assert_eq!(reg.get("orbio_incognito").unwrap().allowed_origins, vec!["https://api.orbio.so"]);
     assert!(reg.validate_url("orbio_incognito", "https://www.orbio.so/api/v1/models").is_err());
     assert_eq!(reg.get("zkapi").unwrap().required_profile, SecurityProfile::PrivateCloud);
+}
+
+#[test]
+fn provider_catalog_platform_flags_and_streaming_match_runtime_gates() {
+    let reg = ProviderRegistry::bundled();
+    let zk = reg.get("zkapi").expect("zkapi provider");
+    assert_eq!(zk.supported_platforms.macos, zkapi_supported_on_platform(PlatformKind::Macos));
+    assert_eq!(zk.supported_platforms.windows, zkapi_supported_on_platform(PlatformKind::Windows));
+    assert_eq!(zk.supported_platforms.linux, zkapi_supported_on_platform(PlatformKind::Linux));
+
+    let chutes = reg.get("chutes").expect("chutes provider");
+    assert!(chutes.supported_platforms.macos && chutes.supported_platforms.linux && chutes.supported_platforms.windows);
+    let mut ctx = RuntimePrivacyContext::default();
+    let e2ee = reg.evaluated_modes_for("chutes", &ctx).into_iter().find(|m| m.id == "e2ee-tee").expect("e2ee mode");
+    assert!(!e2ee.runnable && e2ee.enforced_tags.is_empty());
+    ctx.chutes_e2ee_enabled = true;
+    assert!(reg.evaluated_modes_for("chutes", &ctx).iter().all(|m| !m.runnable));
+
+    let surplus = reg.get("surplus").expect("surplus provider");
+    assert!(surplus.capabilities.streaming, "Surplus CloakDoor supports incremental SSE streaming");
 }

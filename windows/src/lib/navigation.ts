@@ -63,7 +63,6 @@ export interface ProviderCatalogBinding {
   desktopUiStatus: "active" | "local" | "pending_workspace";
 }
 const ALL_OS: ProviderPlatformSupport = { macos: true, linux: true, windows: true };
-const MAC_LINUX: ProviderPlatformSupport = { macos: true, linux: true, windows: false };
 const MAC_ONLY: ProviderPlatformSupport = { macos: true, linux: false, windows: false };
 export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "local", doorRoute: "local", cloudTab: null, clientPlatforms: ALL_OS, desktopUiStatus: "local" },
@@ -71,14 +70,14 @@ export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "venice", doorRoute: "venice", cloudTab: "venice", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "tempo", doorRoute: "tempo", cloudTab: "boundless", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "surplus", doorRoute: "surplus", cloudTab: "surplus", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
-  { catalogId: "zkapi", doorRoute: "zkapi", cloudTab: "zkapi", clientPlatforms: ALL_OS, runtimePlatforms: MAC_ONLY, desktopUiStatus: "active" },
+  { catalogId: "zkapi", doorRoute: "zkapi", cloudTab: "zkapi", clientPlatforms: MAC_ONLY, runtimePlatforms: MAC_ONLY, desktopUiStatus: "active" },
   { catalogId: "prime_inference", doorRoute: "prime_inference", cloudTab: "prime_inference", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "openrouter", doorRoute: "openrouter", cloudTab: "openrouter", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "engy", doorRoute: "engy", cloudTab: "engy", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "deepinfra", doorRoute: "deepinfra", cloudTab: "deepinfra", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "akashml", doorRoute: "akashml", cloudTab: "akashml", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "malibu", doorRoute: "malibu", cloudTab: "malibu", clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "active" },
-  { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: MAC_LINUX, desktopUiStatus: "active" },
+  { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "phala", doorRoute: "phala", cloudTab: "phala", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "pearl", doorRoute: "pearl", cloudTab: null, clientPlatforms: ALL_OS, desktopUiStatus: "pending_workspace" },
   { catalogId: "orbio_incognito", doorRoute: "orbio_incognito", cloudTab: "orbio", clientPlatforms: ALL_OS, desktopUiStatus: "active" },

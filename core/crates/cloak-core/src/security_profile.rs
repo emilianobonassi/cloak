@@ -71,6 +71,24 @@ impl DoorRoute {
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
     ];
 
+    /// Parses any canonical route slug (`as_str`) or documented CLI alias into a [`DoorRoute`].
+    pub fn from_cli_slug(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        if let Some(found) = Self::ALL.into_iter().find(|r| r.as_str() == norm) {
+            return Some(found);
+        }
+        match norm.as_str() {
+            "boundless" => Some(Self::Tempo),
+            "prime" => Some(Self::PrimeInference),
+            "open_router" => Some(Self::OpenRouter),
+            "deep_infra" => Some(Self::DeepInfra),
+            "akash" | "akash_ml" => Some(Self::AkashMl),
+            "orbio" => Some(Self::OrbioIncognito),
+            "opengradient" => Some(Self::OpenGradientPrivate),
+            _ => None,
+        }
+    }
+
     const fn meta(self) -> RouteMeta {
         match self {
             Self::Local => (
@@ -551,5 +569,21 @@ mod tests {
         assert_eq!(SecurityProfile::LocalOnly.title_for_platform(PlatformKind::Macos), "Local Mac only");
         assert_eq!(SecurityProfile::AnonCloud.title_for_platform(PlatformKind::Windows), "zkAPI only");
         assert_eq!(SecurityProfile::PrivateCloud.title_for_platform(PlatformKind::Windows), "Cloud allowed");
+    }
+
+    #[test]
+    fn from_cli_slug_covers_all_routes_and_aliases() {
+        for route in DoorRoute::ALL {
+            assert_eq!(DoorRoute::from_cli_slug(route.as_str()), Some(route), "missing canonical slug {}", route.as_str());
+            assert_eq!(DoorRoute::from_cli_slug(&route.as_str().replace('_', "-")), Some(route), "missing hyphenated slug for {:?}", route);
+        }
+        assert_eq!(DoorRoute::from_cli_slug("boundless"), Some(DoorRoute::Tempo));
+        assert_eq!(DoorRoute::from_cli_slug("SURPLUS"), Some(DoorRoute::Surplus));
+        assert_eq!(DoorRoute::from_cli_slug("prime"), Some(DoorRoute::PrimeInference));
+        assert_eq!(DoorRoute::from_cli_slug("akash"), Some(DoorRoute::AkashMl));
+        assert_eq!(DoorRoute::from_cli_slug("openrouter"), Some(DoorRoute::OpenRouter));
+        assert_eq!(DoorRoute::from_cli_slug("orbio"), Some(DoorRoute::OrbioIncognito));
+        assert_eq!(DoorRoute::from_cli_slug("opengradient"), Some(DoorRoute::OpenGradientPrivate));
+        assert_eq!(DoorRoute::from_cli_slug("not-a-route"), None);
     }
 }

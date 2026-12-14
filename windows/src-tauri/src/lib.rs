@@ -2258,16 +2258,38 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             let eff_surplus_cap = if live.spend_policy.enabled { live.surplus_max_turn_micro_usd.min(live.spend_policy.per_call_limit_micro_usd) } else { live.surplus_max_turn_micro_usd };
             match unless_stopped(ctx.stopped, async {
                 ctx.announce();
-                client.chat_completions(ctx.body, Some(model), live.surplus_require_zdr, live.surplus_privacy_level, live.surplus_route_objective, live.surplus_min_discount_pct, live.surplus_provider_pin.as_deref(), api_key.as_deref(), signing_wallet.as_ref().map(|(a, k)| (a.as_str(), k)), eff_surplus_cap, live.surplus_prefer_permit2_upto, Some(&live.spend_policy), |entry| { sg_cb.store(true, Ordering::SeqCst); rt.update_and_save_cfg(|c| c.surplus_uncertain_payment = Some(entry)).map(|_| ()).map_err(|e| e.to_string()) }).await
+                let mut handle = client.chat_completions_stream(
+                    ctx.body, Some(model), live.surplus_require_zdr, live.surplus_privacy_level, live.surplus_route_objective,
+                    live.surplus_min_discount_pct, live.surplus_provider_pin.as_deref(), api_key.as_deref(),
+                    signing_wallet.as_ref().map(|(a, k)| (a.as_str(), k)), eff_surplus_cap, live.surplus_prefer_permit2_upto,
+                    Some(&live.spend_policy), ctx.restores.then(|| ctx.redaction_map.clone()),
+                    |entry| { sg_cb.store(true, Ordering::SeqCst); rt.update_and_save_cfg(|c| c.surplus_uncertain_payment = Some(entry)).map(|_| ()).map_err(|e| e.to_string()) },
+                    |_| {},
+                ).await?;
+                let (mut text, mut tokens, mut completed) = (String::new(), None, false);
+                while let Some(ev) = handle.rx.recv().await {
+                    match ev {
+                        cloak_door::StreamEvent::TextDelta { text: d } => { text.push_str(&d); let _ = on_reply.send(d); }
+                        cloak_door::StreamEvent::Completed { usage, .. } => {
+                            completed = true;
+                            tokens = usage.and_then(|u| Some(Tokens { input: u.prompt_tokens?, output: u.completion_tokens? }));
+                        }
+                        cloak_door::StreamEvent::Failed { code, message } => return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "surplus_stream_failed", format!("{code}: {message}"))),
+                        _ => {}
+                    }
+                }
+                if !completed { return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "surplus_stream_failed", "Surplus stream ended before completion.")); }
+                Ok((text, tokens, handle.receipt))
             }).await {
                 None => ctx.stopped("Surplus", g),
-                Some(Ok(res)) => {
+                Some(Ok((ans, tokens, receipt))) => {
                     if signed_guard.load(Ordering::SeqCst) && let Err(e) = rt.update_and_save_cfg(|c| c.surplus_uncertain_payment = None) { session_log::note("surplus", format!("failed clearing Surplus guard: {e}")); }
-                    if let Some(ref p) = res.receipt.provider { g.push(format!("Served by {p}")); }
-                    if let Some(ref c) = res.receipt.cost_usd { g.push(format!("Paid {c}")); }
-                    CloudReply { cost_micro_usd: res.receipt.buyer_cost_micro_usd.unwrap_or(0), surplus_receipt: Some(res.receipt), ..ctx.finish_json("Surplus", res.body, g, None, None, true) }
+                    if let Some(ref p) = receipt.provider { g.push(format!("Served by {p}")); }
+                    if let Some(ref c) = receipt.cost_usd { g.push(format!("Paid {c}")); }
+                    CloudReply { tokens, cost_micro_usd: receipt.buyer_cost_micro_usd.unwrap_or(0), surplus_receipt: Some(receipt), ..CloudReply::completed("Surplus", model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) }
                 }
                 Some(Err(err)) => {
+                    if signed_guard.load(Ordering::SeqCst) && matches!(err.status.as_u16(), 400..=404 | 422 | 429) && let Err(e) = rt.update_and_save_cfg(|c| c.surplus_uncertain_payment = None) { session_log::note("surplus", format!("failed clearing rejected Surplus guard: {e}")); }
                     note_failure("surplus", &err);
                     let f = if matches!(err.code, "surplus_unreachable" | "surplus_cap_exceeded" | "surplus_guard_persist_failed") { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
                     CloudReply::failed(f, format!("Surplus stopped before it answered. {}", err.message), g, "Surplus didn't answer".into())

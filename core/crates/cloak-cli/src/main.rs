@@ -720,8 +720,9 @@ fn run_serve(args: ServeArgs) -> CliRes {
     let mut cfg = CloakConfig::load_or_default(&CloakConfig::default_path());
     cfg.door_port = args.port;
     if let Some(ref raw) = args.route {
-        cfg.default_route = parse_route(raw).ok_or_else(|| {
-            CliErr::fail(format!("cloak serve: invalid --route '{raw}' (expected local|near|venice|tempo|zkapi|phala)"))
+        cfg.default_route = DoorRoute::from_cli_slug(raw).ok_or_else(|| {
+            let valid = DoorRoute::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>().join("|");
+            CliErr::fail(format!("cloak serve: invalid --route '{raw}' (expected {valid})"))
         })?;
     }
     if let Some(ref raw) = args.profile {
@@ -1727,13 +1728,6 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
 
 fn parse_csv_list(values: &[String]) -> Vec<String> {
     values.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
-
-fn parse_route(raw: &str) -> Option<DoorRoute> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "local" => Some(DoorRoute::Local), "near" => Some(DoorRoute::Near), "venice" => Some(DoorRoute::Venice),
-        "tempo" | "boundless" => Some(DoorRoute::Tempo), "zkapi" => Some(DoorRoute::Zkapi), "phala" => Some(DoorRoute::Phala), "pearl" => Some(DoorRoute::Pearl), _ => None,
-    }
 }
 
 fn parse_profile(raw: &str) -> Option<SecurityProfile> {

@@ -328,6 +328,7 @@ impl VeniceClient {
         let hdrs = BTreeMap::from([("sign-in-with-x", sign_in.into()), ("content-type", "application/json".into())]);
         self.sender.venice_stream(&self.identity, "POST", &self.chat_url(), hdrs, Some(openai_body)).await } }
 #[derive(Debug, Clone)] pub struct SurplusCompletionResult { pub body: Vec<u8>, pub receipt: SurplusTurnReceipt, pub payment_scheme: Option<SurplusPaymentScheme>, }
+pub struct SurplusStreamHandle { pub receipt: SurplusTurnReceipt, pub rx: tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, pub payment_scheme: Option<SurplusPaymentScheme>, }
 #[derive(Clone)] pub struct SurplusClient { sender: Arc<SenderSidecarClient>, identity: String, via_tor: bool }
 impl SurplusClient {
     pub fn new(sender: Arc<SenderSidecarClient>, identity: impl Into<String>, via_tor: bool) -> Self { Self { sender, identity: identity.into(), via_tor } }
@@ -347,19 +348,23 @@ impl SurplusClient {
         if !(200..300).contains(&st) {
             return Err(DoorFailure::new(StatusCode::BAD_GATEWAY, "surplus_providers_failed", format!("Surplus returned HTTP {st} while listing providers."))); }
         Ok(parse_surplus_providers(&body)) }
-    #[allow(clippy::too_many_arguments)] pub async fn chat_completions<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
-        &self, openai_body: &[u8], requested_model: Option<&str>, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective,
+    #[allow(clippy::too_many_arguments)] async fn send_inference_stream<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
+        &self, openai_body: &[u8], stream: bool, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective,
         min_discount_pct: Option<u8>, provider_pin: Option<&str>, api_key: Option<&str>, wallet: Option<(&str, &WalletSigningKey)>, max_turn_micro_usd: u64,
-        prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, mut on_signing: F,) -> Result<SurplusCompletionResult, DoorFailure> {
+        prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, mut on_signing: F,
+    ) -> Result<(VeniceAnswer, Option<SurplusPaymentScheme>), DoorFailure> {
         let path = surplus_chat_completions_path(require_zdr, min_discount_pct).map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "surplus_invalid_route", e.to_string()))?;
         let url = format!("{SURPLUS_API_ORIGIN}{path}"); is_allowed_surplus_url(&url).map_err(|e| DoorFailure::new(StatusCode::FORBIDDEN, "surplus_url_blocked", e.to_string()))?;
-        let enriched = inject_surplus_body_policy(openai_body, privacy_level, provider_pin)?;
-        let init_hdrs = build_surplus_chat_headers(require_zdr, route_objective, min_discount_pct, api_key, None);
-        let (status, resp_hdrs, body) = self.sender.surplus_whole(&self.identity, "POST", &url, init_hdrs, Some(&enriched)).await.map_err(|s| self.map_send_err(s))?;
-        if (200..300).contains(&status) { let mut receipt = SurplusTurnReceipt::from_headers(requested_model, &resp_hdrs, None); merge_json_receipt_fields(&body, &mut receipt);
-            return Ok(SurplusCompletionResult { body, receipt, payment_scheme: None }); }
+        let enriched = inject_surplus_body_policy(openai_body, privacy_level, provider_pin, Some(stream))?;
+        let mut init_hdrs = build_surplus_chat_headers(require_zdr, route_objective, min_discount_pct, api_key, None);
+        if stream { init_hdrs.insert("accept".into(), "text/event-stream, application/json".into()); }
+        let init_ans = self.sender.surplus_stream(&self.identity, "POST", &url, init_hdrs, Some(&enriched)).await.map_err(|s| self.map_send_err(s))?;
+        if (200..300).contains(&init_ans.status) { return Ok((init_ans, None)); }
+        let (status, resp_hdrs) = (init_ans.status, init_ans.headers.clone());
+        let body = init_ans.whole().await.map_err(|s| self.map_send_err(s))?;
         if status != 402 { let code = if status == 401 || status == 403 { "surplus_unauthorized" } else { "surplus_failed" };
-            return Err(DoorFailure::new(StatusCode::BAD_GATEWAY, code, format!("Surplus returned HTTP {status}."))); } let Some((addr, key)) = wallet else {
+            return Err(DoorFailure::new(StatusCode::BAD_GATEWAY, code, format!("Surplus returned HTTP {status}."))); }
+        let Some((addr, key)) = wallet else {
             return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS)); };
         let p2 = self.sender.surplus_permit2_status(addr).await.ok();
         let prefer_upto = prefer_permit2_upto && p2.as_ref().is_some_and(|s| s.upto_ready && s.allowance_micro_usd > 0);
@@ -370,9 +375,13 @@ impl SurplusClient {
                 Ok(exact) if exact.scheme == SurplusPaymentScheme::Exact => terms = exact,
                 _ => return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "permit2_allowance_required", "Approve Surplus Permit2 allowance in Private Cloud → Surplus or use an exact USDC route.")),
             }
-        } terms.enforce_budget(max_turn_micro_usd, spend_policy)
-            .map_err(|e| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_cap_exceeded", e.to_string()))?; let now = chrono::Utc::now().timestamp().max(0) as u64;
-        let mut nonce = [0u8; 32]; OsRng.fill_bytes(&mut nonce); let (pay_hdr, scheme, signed_nonce) = match terms.scheme { SurplusPaymentScheme::Exact => {
+        }
+        terms.enforce_budget(max_turn_micro_usd, spend_policy)
+            .map_err(|e| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_cap_exceeded", e.to_string()))?;
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let mut nonce = [0u8; 32]; OsRng.fill_bytes(&mut nonce);
+        let (pay_hdr, scheme, signed_nonce) = match terms.scheme {
+            SurplusPaymentScheme::Exact => {
                 let nonce_hex = format!("0x{}", hex::encode(nonce)); let t = SurplusEip3009Transfer {
                     from: addr.into(), to: terms.pay_to.clone(), value_micro_usd: terms.amount_micro_usd,
                     valid_after: now.saturating_sub(60), valid_before: now.saturating_add(terms.max_timeout_seconds), nonce_hex: nonce_hex.clone(), };
@@ -383,20 +392,86 @@ impl SurplusClient {
             SurplusPaymentScheme::Upto => { let nonce_dec = decimal_uint256_from_bytes(&nonce); let t = SurplusPermit2Transfer {
                     from: addr.into(), token: SURPLUS_BASE_USDC.into(), amount_micro_usd: terms.amount_micro_usd,
                     spender: SURPLUS_UPTO_PERMIT2_PROXY.into(), nonce_decimal: nonce_dec.clone(), deadline: now.saturating_add(terms.max_timeout_seconds), to: terms.pay_to.clone(),
-                    facilitator: terms.facilitator_address.clone().unwrap_or_default(), valid_after: now.saturating_sub(60), }; let sig = sign_permit2_upto(key, &t)
+                    facilitator: terms.facilitator_address.clone().unwrap_or_default(), valid_after: now.saturating_sub(60), };
+                let sig = sign_permit2_upto(key, &t)
                     .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "surplus_sign_failed", e.to_string()))?;
                 let h = encode_permit2_payment_signature_header(&t, &sig, &terms)
                     .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "surplus_encode_failed", e.to_string()))?; (h, "upto", nonce_dec) } };
         let guard_entry = SurplusPaymentGuard::new(Some(addr.into()), terms.amount_micro_usd, p2.as_ref().map(|s| s.usdc_balance_micro_usd), now, Some(terms.max_timeout_seconds))
             .with_signed_auth(scheme, signed_nonce);
         on_signing(guard_entry).map_err(|r| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "surplus_guard_persist_failed", format!("Refused to transmit x402 payment before saving payment guard: {r}")))?;
-        let paid_hdrs = build_surplus_chat_headers(require_zdr, route_objective, min_discount_pct, api_key, Some(&pay_hdr));
-        let (paid_st, paid_resp_hdrs, paid_body) = self.sender.surplus_whole(&self.identity, "POST", &url, paid_hdrs, Some(&enriched)).await.map_err(|s| self.map_send_err(s))?;
-        if !(200..300).contains(&paid_st) {
+        let mut paid_hdrs = build_surplus_chat_headers(require_zdr, route_objective, min_discount_pct, api_key, Some(&pay_hdr));
+        if stream { paid_hdrs.insert("accept".into(), "text/event-stream, application/json".into()); }
+        let paid_ans = self.sender.surplus_stream(&self.identity, "POST", &url, paid_hdrs, Some(&enriched)).await.map_err(|s| self.map_send_err(s))?;
+        if !(200..300).contains(&paid_ans.status) {
+            let paid_st = paid_ans.status; let _ = paid_ans.whole().await;
             let (st, code) = if matches!(paid_st, 400..=404 | 422 | 429) { (StatusCode::from_u16(paid_st).unwrap_or(StatusCode::PAYMENT_REQUIRED), if paid_st == 402 { "insufficient_funds" } else { "surplus_payment_rejected" }) } else { (StatusCode::BAD_GATEWAY, "surplus_upstream_uncertain") };
             return Err(DoorFailure::new(st, code, format!("Surplus rejected x402 payment with HTTP {paid_st}.")));
-        } let mut receipt = SurplusTurnReceipt::from_headers(requested_model, &paid_resp_hdrs, Some(terms.scheme)); merge_json_receipt_fields(&paid_body, &mut receipt);
-        Ok(SurplusCompletionResult { body: paid_body, receipt, payment_scheme: Some(terms.scheme) }) }
+        }
+        Ok((paid_ans, Some(terms.scheme)))
+    }
+    #[allow(clippy::too_many_arguments)] pub async fn chat_completions<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
+        &self, openai_body: &[u8], requested_model: Option<&str>, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective,
+        min_discount_pct: Option<u8>, provider_pin: Option<&str>, api_key: Option<&str>, wallet: Option<(&str, &WalletSigningKey)>, max_turn_micro_usd: u64,
+        prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, on_signing: F,) -> Result<SurplusCompletionResult, DoorFailure> {
+        let (ans, payment_scheme) = self.send_inference_stream(openai_body, false, require_zdr, privacy_level, route_objective, min_discount_pct, provider_pin,
+            api_key, wallet, max_turn_micro_usd, prefer_permit2_upto, spend_policy, on_signing).await?;
+        let resp_hdrs = ans.headers.clone(); let body = ans.whole().await.map_err(|s| self.map_send_err(s))?;
+        let mut receipt = SurplusTurnReceipt::from_headers(requested_model, &resp_hdrs, payment_scheme);
+        merge_json_receipt_fields(&body, &mut receipt);
+        Ok(SurplusCompletionResult { body, receipt, payment_scheme })
+    }
+    #[allow(clippy::too_many_arguments)] pub async fn chat_completions_stream<F, S>(
+        &self, openai_body: &[u8], requested_model: Option<&str>, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective,
+        min_discount_pct: Option<u8>, provider_pin: Option<&str>, api_key: Option<&str>, wallet: Option<(&str, &WalletSigningKey)>, max_turn_micro_usd: u64,
+        prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, redaction_map: Option<cloak_core::RedactionMap>, on_signing: F, on_settled: S,
+    ) -> Result<SurplusStreamHandle, DoorFailure>
+    where F: FnMut(SurplusPaymentGuard) -> Result<(), String>, S: FnOnce(bool) + Send + 'static {
+        let (mut ans, payment_scheme) = self.send_inference_stream(openai_body, true, require_zdr, privacy_level, route_objective, min_discount_pct, provider_pin,
+            api_key, wallet, max_turn_micro_usd, prefer_permit2_upto, spend_policy, on_signing).await?;
+        let mut receipt = SurplusTurnReceipt::from_headers(requested_model, &ans.headers, payment_scheme);
+        let is_json = ans.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| v.to_ascii_lowercase().starts_with("application/json"));
+        if is_json {
+            let body = ans.whole().await.map_err(|s| self.map_send_err(s))?;
+            merge_json_receipt_fields(&body, &mut receipt);
+            on_settled(true);
+            let rx = crate::provider_stream::completion_stream(body, DoorRoute::Surplus.destination_host(), requested_model.map(str::to_string), redaction_map)?;
+            return Ok(SurplusStreamHandle { receipt, rx, payment_scheme });
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let model_owned = requested_model.map(str::to_string);
+        let via_tor = self.via_tor;
+        tokio::spawn(async move {
+            let mut translator = crate::provider_stream::IncrementalSseTranslator::new(DoorRoute::Surplus.destination_host(), model_owned, redaction_map);
+            let mut settled = false;
+            loop {
+                match ans.piece().await {
+                    Ok(Some(bytes)) => {
+                        for ev in translator.push_bytes(&bytes) {
+                            let done = matches!(ev, crate::provider_stream::StreamEvent::Completed { .. });
+                            if done { settled = true; }
+                            if tx.send(ev).await.is_err() { on_settled(settled); return; }
+                        }
+                        if translator.is_finished() { on_settled(settled); return; }
+                    }
+                    Ok(None) => {
+                        for ev in translator.finish_eof() {
+                            if matches!(ev, crate::provider_stream::StreamEvent::Completed { .. }) { settled = true; }
+                            let _ = tx.send(ev).await;
+                        }
+                        on_settled(settled);
+                        return;
+                    }
+                    Err(stop) => {
+                        let _ = tx.send(crate::provider_stream::StreamEvent::Failed { code: "surplus_stream_failed".into(), message: stop.kind.words(via_tor).into() }).await;
+                        on_settled(false);
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(SurplusStreamHandle { receipt, rx, payment_scheme })
+    }
     #[allow(clippy::too_many_arguments)] pub async fn probe_route<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
         &self, model: &str, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective, min_discount_pct: Option<u8>,
         provider_pin: Option<&str>, api_key: Option<&str>, wallet: Option<(&str, &WalletSigningKey)>, prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, on_signing: F,
@@ -409,12 +484,20 @@ impl SurplusClient {
         let cost = res.receipt.cost_usd.as_deref().map(|c| format!(" ({c})")).unwrap_or_default();
         Ok(SurplusRouteProbeResult { ok: true, model: model.into(), latency_ms, summary: format!("Route verified via {by} in {latency_ms} ms{cost}"), receipt: Some(res.receipt) })
     } }
-fn inject_surplus_body_policy(body: &[u8], privacy: SurplusPrivacyLevel, pin: Option<&str>) -> Result<Vec<u8>, DoorFailure> {
+fn inject_surplus_body_policy(body: &[u8], privacy: SurplusPrivacyLevel, pin: Option<&str>, stream: Option<bool>) -> Result<Vec<u8>, DoorFailure> {
     let mut val: Value = serde_json::from_slice(body).map_err(|_| DoorFailure::new(StatusCode::BAD_REQUEST, "invalid_request", "Body must be JSON."))?;
-    if let Some(obj) = val.as_object_mut() { if privacy != SurplusPrivacyLevel::Default && !obj.contains_key("min_privacy") {
-            obj.insert("min_privacy".into(), Value::String(privacy.wire_value().into())); }
-        if let Some(p) = pin.map(str::trim).filter(|p| !p.is_empty()) && !obj.contains_key("provider") { obj.insert("provider".into(), Value::String(p.into())); } }
-    serde_json::to_vec(&val).map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "surplus_encode_failed", e.to_string())) }
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(s) = stream {
+            obj.insert("stream".into(), Value::Bool(s));
+            if s && !obj.contains_key("stream_options") { obj.insert("stream_options".into(), json!({"include_usage": true})); }
+        }
+        if privacy != SurplusPrivacyLevel::Default && !obj.contains_key("min_privacy") {
+            obj.insert("min_privacy".into(), Value::String(privacy.wire_value().into()));
+        }
+        if let Some(p) = pin.map(str::trim).filter(|p| !p.is_empty()) && !obj.contains_key("provider") { obj.insert("provider".into(), Value::String(p.into())); }
+    }
+    serde_json::to_vec(&val).map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "surplus_encode_failed", e.to_string()))
+}
 fn merge_json_receipt_fields(body: &[u8], receipt: &mut SurplusTurnReceipt) { let Ok(val) = serde_json::from_slice::<Value>(body) else { return; }; let u = val.get("usage");
     let buyer = u.and_then(|u| u.get("buyer_cost_micro")).or_else(|| val.get("buyer_cost_micro")).and_then(Value::as_u64);
     let list = u.and_then(|u| u.get("list_cost_micro")).or_else(|| val.get("list_cost_micro")).and_then(Value::as_u64);
@@ -721,6 +804,42 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<cloak_core::RedactionMap>) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             if route == DoorRoute::Local { return self.local.complete_stream(route, openai_body, identity, redaction_map).await; }
+            if route == DoorRoute::Surplus {
+                let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials();
+                if api_key.is_none() && wallet.is_none() {
+                    return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS));
+                }
+                let gate_slot = Arc::new(Mutex::new(Some(self.surplus_gate.clone().lock_owned().await)));
+                if self.surplus_guard_reader.lock().ok().and_then(|g| g.clone()).is_some_and(|r| r().is_some()) {
+                    return Err(DoorFailure::new(StatusCode::CONFLICT, "surplus_payment_uncertain", "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base USDC balance in Private Cloud and clear the alert before sending again."));
+                }
+                let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string));
+                let client = SurplusClient::new(self.venice_sender(s.token_tor).await?, identity, s.token_tor);
+                let writer = self.surplus_guard_writer.lock().ok().and_then(|g| g.clone());
+                let w_sign = writer.clone(); let w_settle = writer.clone(); let signed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let s_sign = Arc::clone(&signed); let s_settle = Arc::clone(&signed); let gate_settle = Arc::clone(&gate_slot);
+                let handle = match client.chat_completions_stream(
+                    &openai_body, model.as_deref(), s.surplus_require_zdr, s.surplus_privacy_level,
+                    s.surplus_route_objective, s.surplus_min_discount_pct, s.surplus_provider_pin.as_deref(),
+                    api_key.as_deref(), wallet.as_ref().map(|(a, k)| (a.as_str(), k)), s.surplus_max_turn_micro_usd,
+                    s.surplus_prefer_permit2_upto, Some(&s.spend_policy), redaction_map,
+                    |guard| { s_sign.store(true, std::sync::atomic::Ordering::SeqCst); if let Some(w) = &w_sign { w(Some(guard))?; } Ok(()) },
+                    move |ok| {
+                        if ok && s_settle.load(std::sync::atomic::Ordering::SeqCst) && let Some(w) = &w_settle && let Err(e) = w(None) { eprintln!("SurplusPaymentGuard failed to clear after streamed turn: {e}"); }
+                        if let Ok(mut g) = gate_settle.lock() { let _ = g.take(); }
+                    },
+                ).await {
+                    Ok(h) => {
+                        if !signed.load(std::sync::atomic::Ordering::SeqCst) && let Ok(mut g) = gate_slot.lock() { let _ = g.take(); }
+                        h
+                    }
+                    Err(err) => {
+                        if signed.load(std::sync::atomic::Ordering::SeqCst) && matches!(err.status.as_u16(), 400..=404 | 422 | 429) && let Some(w) = &writer { let _ = w(None); }
+                        return Err(err);
+                    }
+                };
+                return Ok(handle.rx);
+            }
             if Self::is_compat_route(route) {
                 let s = self.current_settings();
                 let key = self.resolve_compat_key(route, &s, true).await?.unwrap_or_default();
@@ -900,5 +1019,68 @@ mod tests { use super::*;
         let err = adapter.complete(DoorRoute::Tempo, br#"{"model":"m","messages":[]}"#.to_vec(), &fresh_64_hex_identity()).await.unwrap_err();
         assert_eq!(err.code, "tempo_deposit_corrupt");
         assert_eq!(opened.load(Ordering::SeqCst), 0, "must never contact sender when deposit state is corrupt");
+    }
+
+    #[tokio::test]
+    async fn surplus_streams_incremental_sse_and_captures_turn_receipt_headers() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let kept = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_TURN, &[]);
+                let Ok(Some((SENDER_FRAME_REQUEST, p))) = read_wire_frame(&mut s) else { continue; };
+                let req: Value = serde_json::from_slice(&p).unwrap();
+                kept.lock().unwrap().push(req);
+                let hdrs = json!({
+                    "content-type": "text/event-stream",
+                    "x-request-id": "req-surplus-stream-1",
+                    "x-si-served-by": "seller-alpha",
+                    "x-si-provider-family": "anthropic",
+                    "x-si-privacy-level": "zero_retention",
+                    "x-si-buyer-cost-micro": "1200"
+                });
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_HEAD, json!({"status": 200, "headers": hdrs}).to_string().as_bytes());
+                let c1 = "data: {\"id\":\"cmpl-1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello [ENTITY_\"},\"finish_reason\":null}]}\n\n";
+                let c2 = "data: {\"id\":\"cmpl-1\",\"model\":\"anthropic/claude-sonnet-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1]!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"name\\\":\\\"[ENTITY_1]\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, c1.as_bytes());
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, c2.as_bytes());
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_ANSWER, json!({"ok": {}}).to_string().as_bytes());
+            }
+        });
+        let opened = Arc::new(AtomicUsize::new(0));
+        let client = SurplusClient::new(counted(addr, &opened), fresh_64_hex_identity(), false);
+        let mut map = cloak_core::RedactionMap::new();
+        let (masked, _) = map.mask("Alice", &["Alice".into()]);
+        assert_eq!(masked, "[ENTITY_1]");
+        let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s_flag = Arc::clone(&settled);
+        let mut handle = client.chat_completions_stream(
+            br#"{"model":"anthropic/claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#,
+            Some("anthropic/claude-sonnet-4"), true, SurplusPrivacyLevel::ZeroRetention,
+            SurplusRouteObjective::Price, None, None, Some("si_live_test"), None, 500_000, false, None,
+            Some(map), |_| Ok(()), move |ok| { s_flag.store(ok, Ordering::SeqCst); },
+        ).await.unwrap();
+        assert_eq!(handle.receipt.request_id.as_deref(), Some("req-surplus-stream-1"));
+        assert_eq!(handle.receipt.provider.as_deref(), Some("seller-alpha"));
+        assert_eq!(handle.receipt.privacy_level.as_deref(), Some("zero_retention"));
+        let mut text = String::new(); let mut completed_tools = Vec::new(); let mut completed = false;
+        while let Some(ev) = handle.rx.recv().await {
+            match ev {
+                crate::provider_stream::StreamEvent::TextDelta { text: t } => text.push_str(&t),
+                crate::provider_stream::StreamEvent::Completed { tool_calls, .. } => { completed = true; completed_tools = tool_calls; }
+                _ => {}
+            }
+        }
+        assert!(completed && text == "Hello Alice!", "streamed text={text:?}");
+        assert_eq!(completed_tools.len(), 1);
+        assert_eq!(completed_tools[0].arguments, "{\"name\":\"[ENTITY_1]\"}", "tool_calls must never be unmasked");
+        assert!(settled.load(Ordering::SeqCst));
+        let req0 = asked.lock().unwrap()[0].clone();
+        assert_eq!(req0["headers"]["accept"], json!("text/event-stream, application/json"));
+        let sent_body: Value = serde_json::from_str(req0["body"].as_str().unwrap()).unwrap();
+        assert_eq!(sent_body["stream"], json!(true));
+        assert_eq!(sent_body["stream_options"]["include_usage"], json!(true));
     }
 }

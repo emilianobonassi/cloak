@@ -84,7 +84,7 @@ const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   deepinfra: "DeepInfra · Direct cloud with your API key",
   akashml: "AkashML · Direct cloud (30-day error log note)",
   malibu: "Malibu · Apple Silicon pool (1M free tokens/day, API key)",
-  chutes: "Chutes · Encrypted cloud with your API key",
+  chutes: "Chutes · Cloud inference with your API key",
   pearl: "Pearl · Prepaid USD inference (API key)",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",
   opengradient_private: "OpenGradient Private · Encrypted chat, no wallet needed", opengradient_verified: "OpenGradient Verified · Secure hardware, paid per request",

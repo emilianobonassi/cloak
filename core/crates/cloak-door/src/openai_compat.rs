@@ -86,7 +86,10 @@ impl<H: OpenAiCompatHooks> OpenAiCompatAdapter<H> {
         serde_json::to_vec(&body).map_err(|e| DispatchOutcome::new(false, DoorFailure::invalid(e.to_string())))
     }
     fn check_status(&self, status: u16, body: &[u8]) -> Result<(), DispatchOutcome> {
-        if (300..400).contains(&status) { return Err(DispatchOutcome::new(false, DoorFailure::new(StatusCode::BAD_GATEWAY, "redirect_refused", "Provider HTTP redirect refused (origin-pinned transport)."))); }
+        if (300..400).contains(&status) {
+            if self.hooks.provider_id() == "pearl" { return Err(DispatchOutcome::new(false, self.hooks.map_http_error(status, body))); }
+            return Err(DispatchOutcome::new(false, DoorFailure::new(StatusCode::BAD_GATEWAY, "redirect_refused", "Provider HTTP redirect refused (origin-pinned transport).")));
+        }
         if !(200..300).contains(&status) {
             let sent = !matches!(status, 400..=404 | 422 | 429 | 501 | 503);
             return Err(DispatchOutcome::new(sent, self.hooks.map_http_error(status, body)));

@@ -140,6 +140,13 @@ public final class Door {
     }
 
     public struct Parts: Sendable {
+        public typealias SurplusStreamHandler = @Sendable (
+            _ body: Data,
+            _ identity: String,
+            _ onHeaders: @escaping @Sendable (SurplusTurnReceipt, Bool) async -> Void,
+            _ onChunk: @escaping @Sendable (Data) async throws -> Void,
+            _ onEOF: @escaping @Sendable () async throws -> Void
+        ) async throws -> SurplusTurnReceipt
         let reword: @Sendable ([String]) async throws(RewriteStop) -> [String], queue: PayQueue, exchange: Exchange
         let wallet: @Sendable () async throws -> String?, key: Remote.Key, sealing: @Sendable () async throws -> SymmetricKey?
         let macRoute: @Sendable () -> MacRoute, routeAllowed: @Sendable (MacRoute) -> String?
@@ -147,6 +154,7 @@ public final class Door {
         let localComplete, localEmbeddings, nearComplete: @Sendable (Data) async throws -> Data
         let phalaComplete: @Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?)
         let veniceComplete, surplusComplete: @Sendable (Data, String) async throws -> Data
+        let surplusStream: SurplusStreamHandler?
         let compatModels: @Sendable (MacRoute) async throws -> Data
         let compatComplete: @Sendable (MacRoute, Data, String) async throws -> Data
         let decisionServerURL, preferredVeniceModel, preferredSurplusModel, forcedModel: @Sendable () -> String?
@@ -171,7 +179,7 @@ public final class Door {
             nearComplete: (@Sendable (Data) async throws -> Data)? = nil, veniceModels: (@Sendable () async throws -> Data)? = nil,
             veniceComplete: (@Sendable (Data, String) async throws -> Data)? = nil, venicePays: @escaping @Sendable () -> VeniceChat.Pays = { .wallet },
             preferredVeniceModel: @escaping @Sendable () -> String? = { nil }, surplusModels: (@Sendable () async throws -> Data)? = nil,
-            surplusComplete: (@Sendable (Data, String) async throws -> Data)? = nil, preferredSurplusModel: @escaping @Sendable () -> String? = { nil },
+            surplusComplete: (@Sendable (Data, String) async throws -> Data)? = nil, surplusStream: SurplusStreamHandler? = nil, preferredSurplusModel: @escaping @Sendable () -> String? = { nil },
             compatModels: (@Sendable (MacRoute) async throws -> Data)? = nil,
             compatComplete: (@Sendable (MacRoute, Data, String) async throws -> Data)? = nil,
             phalaModels: (@Sendable () async throws -> Data)? = nil, phalaComplete: (@Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?))? = nil,
@@ -198,6 +206,7 @@ public final class Door {
             self.venicePays = venicePays; self.preferredVeniceModel = preferredVeniceModel
             self.surplusModels = surplusModels ?? { throw Failure(503, "surplus_unavailable", "Surplus Intelligence is not configured for Connected Apps.") }
             self.surplusComplete = surplusComplete ?? { _, _ in throw Failure(503, "surplus_unavailable", "Surplus Intelligence is not configured for Connected Apps.") }
+            self.surplusStream = surplusStream
             self.compatModels = compatModels ?? { r in throw Failure(503, "provider_unavailable", "\(r.providerName) is not configured for Connected Apps.") }
             self.compatComplete = compatComplete ?? { r, _, _ in throw Failure(503, "provider_unavailable", "\(r.providerName) is not configured for Connected Apps.") }
             self.phalaModels = phalaModels ?? { throw Failure(503, "phala_unavailable", "Phala is not set up for Connected Apps.") }
@@ -234,7 +243,7 @@ public final class Door {
     private enum Access { case unread, loading(Task<Void, Never>), read(SymmetricKey?), failed }
     private enum Side { case mac, guest }
     private enum Routing { case preparing, dropped, sending, unread, answered }
-    private enum Routed: Sendable { case answer(HTTPResponse), stopped(AgentRequest.ID, Failure), ready(Ready), sent(AgentRequest.ID, Result<HTTPResponse, Failure>), ended }
+    private enum Routed: Sendable { case answer(HTTPResponse), stopped(AgentRequest.ID, Failure), ready(Ready), sent(AgentRequest.ID, Result<HTTPResponse, Failure>), streamed(AgentRequest.ID, Failure?), ended }
     internal struct ModelPricing: Sendable, Equatable { let protocolCapMicroUSD: UInt64?, inputPerMillionUSD, outputPerMillionUSD: Double? }
     private struct SessionKey: Hashable, Sendable { let app: UUID; let session: String? }
     private struct Ready: Sendable {
@@ -607,7 +616,13 @@ public final class Door {
                     if let refusal { await releaseBeforeSend(ready, endStage: .stopped(refusal.message), clearReceipt: true); await finish(refusal.response(anthropic: isAnthropic), at: &stage); continue }
                     guard stage == .preparing else { await releaseBeforeSend(ready, endStage: .left(paid: false), clearReceipt: false); continue }
                     stage = .sending; activeSendIsLocal = (ready.way.route == .local); activeSessionKey = ready.sessionKey; note(ready.listed) { $0.stage = .sending }
-                    let sendTask = Task { await self.send(ready) }; activeSendTask = sendTask
+                    let sendTask: Task<Routed, Never>
+                    if case .surplus = ready.way, ready.streaming, case .chatCompletions = ready.wire, let streamFn = parts.surplusStream {
+                        sendTask = Task { await self.sendSurplusStream(ready, via: streamFn, on: connection, since: started) }
+                    } else {
+                        sendTask = Task { await self.send(ready) }
+                    }
+                    activeSendTask = sendTask
                     group.addTask {
                         await withTaskCancellationHandler { await sendTask.value } onCancel: { sendTask.cancel() }
                     }
@@ -616,6 +631,15 @@ public final class Door {
                 case .sent(let listed, .failure(let f)):
                     activeSendTask = nil; if ["tor_down", "tor_exit_blocked", "failed", "timed_out"].contains(f.code) { memories[activeSessionKey]?.rotateIdentity() }
                     note(listed) { $0.end(stage == .dropped ? .left(paid: false) : .stopped(f.message)) }; await finish(f.response(anthropic: isAnthropic), at: &stage)
+                case .streamed(let listed, let failure):
+                    activeSendTask = nil
+                    if let f = failure {
+                        if ["tor_down", "tor_exit_blocked", "failed", "timed_out", "surplus_torExitBlocked", "surplus_unreachable"].contains(f.code) { memories[activeSessionKey]?.rotateIdentity() }
+                        note(listed) { $0.end(stage == .dropped ? .left(paid: false) : .stopped(f.message)) }
+                    } else {
+                        note(listed) { $0.end(stage == .unread ? .left(paid: true) : (stage == .dropped ? .left(paid: false) : .answered)) }
+                    }
+                    stage = .answered
                 }
             }
         }
@@ -1202,7 +1226,78 @@ public final class Door {
         }
     }
 
-    private func settleReservation(ready: Ready, reservationID: UUID, completion: Data, tempoVoucherDeltaMicroUSD: UInt64?) async {
+    private func sendSurplusStream(_ ready: Ready, via streamFn: Parts.SurplusStreamHandler, on connection: some Link, since started: ContinuousClock.Instant) async -> Routed {
+        var extraHeaders: [(String, String)] = []
+        if let ed = ready.economyDecision { extraHeaders.append(("X-Cloak-Economy-Decision", ed)) }
+        if let er = ready.economyReason { extraHeaders.append(("X-Cloak-Economy-Reason", er)) }
+        if ready.degradedPrivacyReason != nil { extraHeaders.append(("X-Cloak-Privacy-Mode", "degraded-regex-only")) }
+        let restoreMap = ready.restoreMap ?? redactionMaps[ready.sessionKey]
+        let sink = SurplusStreamSink(redactionMap: restoreMap, extraHeaders: extraHeaders, connection: connection)
+        let targetModel = (try? JSONSerialization.jsonObject(with: ready.body) as? [String: Any])?["model"] as? String
+        var providerResponded = false, definitePreCharge = false
+        do throws(Failure) {
+            guard !Task.isCancelled else { throw .stopped }
+            let finalReceipt: SurplusTurnReceipt
+            do {
+                finalReceipt = try await streamFn(
+                    ready.body,
+                    ready.identity,
+                    { receipt, isJSON in await sink.acceptHeaders(receipt, isJSON: isJSON) },
+                    { chunk in try await sink.acceptChunk(chunk) },
+                    { try await sink.validateEOF() }
+                )
+            } catch let s as SurplusStop {
+                if !s.sent { definitePreCharge = true }
+                logger.error("door Surplus stream stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
+                if s.kind == .badKey { throw Failure(401, "surplus_auth_failed", s.text) }
+                if [.noFunds, .exceedsTurnSpendCap, .networkNotAllowed, .permit2AllowanceRequired].contains(s.kind) { throw Failure(402, "surplus_\(s.kind.rawValue)", s.text) }
+                throw Failure(s.sent ? 502 : 503, "surplus_\(s.kind.rawValue)", s.text)
+            } catch let f as Failure {
+                if f.code == "surplus_unavailable" { definitePreCharge = true }
+                throw f
+            } catch {
+                logger.error("door Surplus stream failed: \(String(describing: error), privacy: .private)")
+                throw Failure(502, "surplus_failed", error.localizedDescription)
+            }
+            providerResponded = true
+            let summary: SurplusStreamSink.Summary
+            do { summary = try await sink.finishSuccess(finalReceipt: finalReceipt) }
+            catch let f as Failure { throw f }
+            catch { throw Failure(502, "surplus_stream_failed", error.localizedDescription) }
+            if let r = summary.receipt { note(ready.listed) { $0.sentReceipt?.surplusReceipt = r } }
+            if summary.restoredCount > 0 {
+                note(ready.listed) { $0.restoredPlaceholderCount = summary.restoredCount; $0.sentReceipt?.restoredPlaceholderCount = summary.restoredCount }
+            }
+            let usageData = summary.usageJSON ?? Data()
+            if let u = Self.parseTokenUsage(from: usageData) {
+                note(ready.listed) { e in
+                    e.promptTokens = u.prompt; e.completionTokens = u.completion
+                    e.cachedPromptTokens = u.cached; e.cacheWriteTokens = u.cacheWrite; e.cacheHitPercent = u.hitPct
+                    if let existing = e.sentReceipt?.usage {
+                        e.sentReceipt?.usage = existing.withTokens(prompt: u.prompt, completion: u.completion, cachedInput: u.cached, cacheWrite: u.cacheWrite, cachedIncluded: u.cachedIncluded)
+                    }
+                }
+            }
+            if let resID = ready.reservationID {
+                await settleReservation(ready: ready, reservationID: resID, completion: usageData, tempoVoucherDeltaMicroUSD: nil, surplusBuyerCostMicro: summary.inlineBuyerCostMicro)
+            }
+            parts.onRailOutcome(.surplus, targetModel, true, nil, false)
+            if let fallback = summary.fallbackResponse { return .sent(ready.listed, .success(fallback)) }
+            logger.info("door streamed Surplus 200 after \(started.duration(to: .now), privacy: .public)")
+            return .streamed(ready.listed, nil)
+        } catch {
+            let headersSent = await sink.finishFailure(error)
+            if headersSent { providerResponded = true }
+            let acceptedUncertain = !definitePreCharge && !Self.isDefinitePreChargeFailure(error)
+            parts.onRailOutcome(.surplus, targetModel, false, error.code, acceptedUncertain)
+            if let resID = ready.reservationID {
+                await settleFailedReservation(ready: ready, reservationID: resID, providerResponded: providerResponded, dispatchedPaidRequest: true, definitePreChargeStop: definitePreCharge, error: error)
+            }
+            return headersSent ? .streamed(ready.listed, error) : .sent(ready.listed, .failure(error))
+        }
+    }
+
+    private func settleReservation(ready: Ready, reservationID: UUID, completion: Data, tempoVoucherDeltaMicroUSD: UInt64?, surplusBuyerCostMicro: UInt64? = nil) async {
         let resStr = ArcUSDC(microUnits: ready.estimatedMaxMicroUSD).formattedUSD
         func commitSettled(_ amount: UInt64, source: SpendCostSource, diem: UInt64? = nil, usd: UInt64? = nil, receipt: CloudUsageReceipt, detail: String) async {
             await parts.spendLedger.settle(reservationID: reservationID, actualMicroUSD: amount, costSource: source, diemCreditsMicroUSD: diem, usdCreditsMicroUSD: usd)
@@ -1244,8 +1339,13 @@ public final class Door {
             await commitEstOrUnres(.accountCredit, rail: "Phala account (API key)", noteFn: { "Estimated \($0) compute value from Phala token counts (no wallet transfer)." }, detailFn: { "Estimated \($0) compute usage on your Phala account (reserved up to \(resStr))." },
                                    unres: .unresolvedProvider(rail: "Phala account (API key)", reason: "provider omitted token counts"), unresDetail: "Usage unknown — Phala omitted token counts (conservatively counted up to \(resStr)).")
         case .surplus:
-            await commitEstOrUnres(.walletPayment, rail: "Surplus · Base USDC x402 / Key", noteFn: { "Estimated \($0) compute value from Surplus token counts." }, detailFn: { "Estimated \($0) compute usage on Surplus (reserved up to \(resStr))." },
-                                   unres: .unresolvedSurplus(reason: "provider omitted token counts"), unresDetail: "Usage unknown — Surplus omitted token counts (conservatively counted up to \(resStr)).")
+            if let buyer = surplusBuyerCostMicro {
+                let s = ArcUSDC(microUnits: buyer).formattedUSD
+                await commitSettled(buyer, source: .reported, receipt: .forSurplusCompletion(pays: .wallet, buyerCostMicro: buyer, promptTokens: nil, answerTokens: nil), detail: "\(s) reported by Surplus (reserved up to \(resStr)).")
+            } else {
+                await commitEstOrUnres(.walletPayment, rail: "Surplus · Base USDC x402 / Key", noteFn: { "Estimated \($0) compute value from Surplus token counts." }, detailFn: { "Estimated \($0) compute usage on Surplus (reserved up to \(resStr))." },
+                                       unres: .unresolvedSurplus(reason: "provider omitted token counts"), unresDetail: "Usage unknown — Surplus omitted token counts (conservatively counted up to \(resStr)).")
+            }
         case .payer, .local:
             await commitEstOrUnres(.walletPayment, rail: "Ethereum ETH deposit (zkAPI)", noteFn: { "Estimated \($0) compute value from token counts (settled in ETH from your zkAPI deposit)." }, detailFn: { "Estimated \($0) compute usage from zkAPI ETH deposit (reserved up to \(resStr))." },
                                    unres: .unresolvedZkAPI(reason: "provider omitted token counts"), unresDetail: "Usage unknown — Anon Inference omitted token counts (conservatively counted up to \(resStr)).")

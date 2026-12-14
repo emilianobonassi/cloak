@@ -127,7 +127,7 @@ pub(crate) fn nothing_charged(failure: &DoorFailure) -> bool {
             | "zkapi_unreachable" | "pay_frame_too_large" | "prime_unavailable" | "provider_unavailable"
             | "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed"
             | "chutes_e2ee_not_configured" | "disallowed_provider_origin" | "redirect_refused"
-            | "capability_unsupported" | "surplus_payment_uncertain" | "surplus_guard_persist_failed"
+            | "capability_unsupported" | "surplus_payment_uncertain" | "surplus_guard_persist_failed" | "surplus_sign_failed" | "surplus_encode_failed"
             | "near_sidecar_missing" | "near_sidecar_spawn_failed" | "tor_not_running" | "near_not_sent"
             | "phala_not_sent" | "phala_no_verified_host"
             | "invalid_identity" | "orbio_tor_not_qualified" | "orbio_worker_unavailable"

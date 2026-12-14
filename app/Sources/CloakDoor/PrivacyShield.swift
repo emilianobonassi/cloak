@@ -222,15 +222,19 @@ public struct RedactionMap: Sendable {
 public struct StreamingUnscrubber: Sendable {
     private let map: RedactionMap; private var pending = ""
     public init(map: RedactionMap) { self.map = map }
-    public mutating func push(_ chunk: String) -> String {
-        guard !chunk.isEmpty else { return "" }; pending += chunk
-        guard !map.isEmpty else { defer { pending = "" }; return pending }
+    public mutating func push(_ chunk: String) -> String { pushCounting(chunk).text }
+    public mutating func pushCounting(_ chunk: String) -> (text: String, restoredCount: Int) {
+        guard !chunk.isEmpty else { return ("", 0) }; pending += chunk
+        guard !map.isEmpty else { defer { pending = "" }; return (pending, 0) }
         if let b = pending.lastIndex(of: "["), map.isAliasPrefix(String(pending[b...])) {
-            let p = String(pending[..<b]); pending = String(pending[b...]); return p.isEmpty ? "" : map.restore(p)
+            let p = String(pending[..<b]); pending = String(pending[b...]); return p.isEmpty ? ("", 0) : map.restoreCounting(p)
         }
-        defer { pending = "" }; return map.restore(pending)
+        defer { pending = "" }; return map.restoreCounting(pending)
     }
-    public mutating func finish() -> String { guard !pending.isEmpty else { return "" }; defer { pending = "" }; return map.restore(pending) }
+    public mutating func finish() -> String { finishCounting().text }
+    public mutating func finishCounting() -> (text: String, restoredCount: Int) {
+        guard !pending.isEmpty else { return ("", 0) }; defer { pending = "" }; return map.restoreCounting(pending)
+    }
 }
 
 /// Pre-send secret check and Reversible Alias Shield backed by `cloak-core::privacy_shield` via `CloakFFI`.

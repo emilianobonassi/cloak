@@ -141,6 +141,7 @@ pub fn compat_postprocess_with_evidence(
 ) -> Result<(Vec<u8>, cloak_core::EvidenceStatus), DoorFailure> {
     let hooks = CompatProviderHooks::for_route(route, s, !is_models)?;
     if (300..400).contains(&status) {
+        if route == DoorRoute::Pearl { return Err(hooks.map_http_error(status, resp_body)); }
         return Err(DoorFailure::new(axum::http::StatusCode::BAD_GATEWAY, "redirect_refused", "Provider HTTP redirect refused (origin-pinned transport)."));
     }
     if !(200..300).contains(&status) { return Err(hooks.map_http_error(status, resp_body)); }
