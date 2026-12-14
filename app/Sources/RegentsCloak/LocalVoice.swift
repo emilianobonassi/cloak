@@ -33,6 +33,7 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         var resultsTask: Task<Void, Never>?; var configObserver: NSObjectProtocol?
         var prefixText: String; var finalizedText = ""; var lastEmittedDraft: String
         let onTranscript: (String) -> Void; let currentDraft: () -> String
+        private var tornDown = false
 
         init(token: UUID, audioEngine: AVAudioEngine, analyzer: SpeechAnalyzer, inputContinuation: AsyncStream<AnalyzerInput>.Continuation, prefixText: String, currentDraft: @escaping () -> String, onTranscript: @escaping (String) -> Void) {
             self.token = token; self.audioEngine = audioEngine; self.analyzer = analyzer
@@ -41,11 +42,11 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         }
 
         @MainActor func teardown() {
+            guard !tornDown else { return }; tornDown = true
             if let observer = configObserver { NotificationCenter.default.removeObserver(observer); configObserver = nil }
-            audioEngine.inputNode.removeTap(onBus: 0); audioEngine.stop(); inputContinuation.finish()
+            audioEngine.inputNode.removeTap(onBus: 0); audioEngine.stop(); audioEngine.reset(); inputContinuation.finish()
             resultsTask?.cancel(); resultsTask = nil
-            let activeAnalyzer = analyzer
-            Task { await activeAnalyzer.cancelAndFinishNow() }
+            let activeAnalyzer = analyzer; Task { await activeAnalyzer.cancelAndFinishNow() }
         }
     }
 
@@ -61,17 +62,23 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
 
     @MainActor
     private final class SpeechPlayback {
-        let engine = AVAudioEngine(); let player = AVAudioPlayerNode(); var task: Task<Void, Never>?
-        func stop() { task?.cancel(); player.stop(); engine.stop() }
+        let engine = AVAudioEngine(); let player = AVAudioPlayerNode()
+        var task: Task<Void, Never>?; var configObserver: NSObjectProtocol?; var governorLeased = false
+        func stop() {
+            if let obs = configObserver { NotificationCenter.default.removeObserver(obs); configObserver = nil }
+            task?.cancel(); player.stop(); engine.stop(); engine.reset()
+        }
     }
 
+    static var allowsSpeechAssetDownloads: Bool { VoiceSessionPolicy.canDownloadSpeechAssets(securityProfileRaw: AppSettings.standard.effectiveSecurityProfile.rawValue, offlineSessionEnforced: AppSettings.standard.offlineSessionEnforced) }
     static let modelDownload: ModelDownload? = Launch.manifest.localVoice.map {
         let dl = ModelDownload(model: $0, manifest: Launch.manifest, layout: Launch.layout)
-        dl.policyProvider = { (AppSettings.standard.securityProfile.rawValue, AppSettings.standard.offlineSessionEnforced) }
+        dl.policyProvider = { (AppSettings.standard.effectiveSecurityProfile.rawValue, AppSettings.standard.offlineSessionEnforced) }
         return dl
     }
     @ObservationIgnored private var supertonic: (model: Supertonic3Manager, style: Supertonic3VoiceStyle)?
     @ObservationIgnored private var supertonicIdleTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSynthesisTask: Task<Void, Never>?
 
     @ObservationIgnored private var phase: Phase = .idle
     private(set) var state: PublicState = .idle
@@ -79,7 +86,6 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
 
     var isListening: Bool { switch state { case .starting, .downloading, .listening: true; default: false } }
     var speakingTurn: UUID? { if case .speaking(let turnID) = state { return turnID }; return nil }
-    var isActive: Bool { switch state { case .starting, .downloading, .listening, .speaking: true; default: false } }
     var statusTitle: String {
         switch state {
         case .starting: "Starting microphone…"
@@ -109,7 +115,9 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         case .downloading(_, let task, let progress): if !preservingSetupTask { progress.cancel(); task.cancel() }
         case .listening(let session): session.teardown()
         case .speaking: if let madeSynthesizer, madeSynthesizer.isSpeaking { madeSynthesizer.stopSpeaking(at: .immediate) }
-        case .speakingWithModel(_, let playback): playback.stop()
+        case .speakingWithModel(_, let playback):
+            playback.stop()
+            if playback.governorLeased { playback.governorLeased = false; notifyGovernor(acquire: false) }
         }
         phase = next
         switch next {
@@ -122,6 +130,11 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         case .error(let message, let pane):
             level = 0; state = .error(message, settingsPane: pane); scheduleSupertonicIdleUnload()
         }
+    }
+
+    private func notifyGovernor(acquire: Bool) {
+        struct Req: Encodable { let kind: String; let estimatedBytes: UInt64? }
+        let _: [String: Bool]? = try? Launch.supervisor.memoryGovernor?.call(acquire ? "acquire_auxiliary" : "release_auxiliary", params: Req(kind: "supertonicVoice", estimatedBytes: acquire ? 260 << 20 : nil))
     }
 
     /// Releases Supertonic 3 CoreML/Neural Engine buffers (~180–350 MB) after 60s of idle playback.
@@ -156,25 +169,24 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         let token = UUID(), initialPrefix = currentDraft()
         let task = Task { @MainActor [weak self] in
             guard let self, self.isCurrentDictation(token) else { return }
-            let micGranted = await Self.requestMicrophoneAuthorization()
+            let micStatus = await Self.requestMicrophoneAuthorization()
             guard self.isCurrentDictation(token) else { return }
-            guard micGranted else {
-                self.transition(to: .error("Allow Microphone access for Cloak in System Settings to use Local Voice.", settingsPane: .microphone), preservingSetupTask: true); return
+            if let denial = VoiceSessionPolicy.microphoneDenialMessage(for: micStatus) {
+                self.transition(to: .error(denial.message, settingsPane: denial.openSettings ? .microphone : nil), preservingSetupTask: true); return
             }
             guard SpeechTranscriber.isAvailable else {
                 self.transition(to: .error("Transcription isn't available on this Mac. Check Dictation in Keyboard settings.", settingsPane: .keyboardDictation), preservingSetupTask: true); return
             }
             let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) ?? Locale(identifier: "en-US")
             guard self.isCurrentDictation(token) else { return }
-            do {
-                let reserved = await AssetInventory.reservedLocales
-                if !reserved.contains(where: { $0.identifier == locale.identifier }) { _ = try await AssetInventory.reserve(locale: locale) }
-            } catch { self.logger.notice("locale reserve notice for \(locale.identifier, privacy: .public): \(String(describing: error), privacy: .public)") }
+            if !(await AssetInventory.reservedLocales).contains(where: { $0.identifier == locale.identifier }) { _ = try? await AssetInventory.reserve(locale: locale) }
             guard self.isCurrentDictation(token) else { return }
-
             let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
             do {
                 if let installer = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    guard Self.allowsSpeechAssetDownloads else {
+                        self.transition(to: .error(VoiceSessionPolicy.offlineAssetBlockedMessage, settingsPane: nil), preservingSetupTask: true); return
+                    }
                     guard self.isCurrentDictation(token), case .starting(_, let runningTask) = self.phase else { return }
                     self.transition(to: .downloading(token: token, setupTask: runningTask, progress: installer.progress), preservingSetupTask: true)
                     try await installer.downloadAndInstall()
@@ -205,7 +217,10 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
 
             let session = ListeningSession(token: token, audioEngine: engine, analyzer: analyzer, inputContinuation: continuation, prefixText: initialPrefix, currentDraft: currentDraft, onTranscript: onUpdate)
             session.configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { guard let self, self.isCurrentDictation(token) else { return }; self.transition(to: .idle) }
+                MainActor.assumeIsolated {
+                    guard let self, self.isCurrentDictation(token) else { return }
+                    self.transition(to: .error(VoiceSessionPolicy.audioDeviceChangedMessage, settingsPane: nil))
+                }
             }
             let levelUpdate: @Sendable (Float) -> Void = { [weak self] rms in
                 Task { @MainActor [weak self] in
@@ -237,7 +252,8 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                 } catch is CancellationError {} catch {
                     await MainActor.run {
                         guard let self, self.isCurrentDictation(token) else { return }
-                        self.logger.notice("dictation ended: \(String(describing: error), privacy: .public)"); self.transition(to: .idle)
+                        self.logger.notice("dictation ended: \(String(describing: error), privacy: .public)")
+                        self.transition(to: .error("Dictation stopped unexpectedly. Try again or check Microphone settings.", settingsPane: .microphone))
                     }
                 }
             }
@@ -259,7 +275,7 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
     func speak(_ text: String, turnID: UUID) {
         let spoken = VoiceText.spoken(from: text)
         guard !spoken.isEmpty else { stopSpeaking(); return }
-        if AppSettings.standard.localUseDownloadedVoice, Self.replyLanguage(spoken) == "en" { speakWithDownloadedVoice(spoken, turnID: turnID); return }
+        if AppSettings.standard.localUseDownloadedVoice, Self.replyLanguage(spoken).code == "en" { speakWithDownloadedVoice(spoken, turnID: turnID); return }
         let utterance = AVSpeechUtterance(string: spoken)
         utterance.voice = Self.preferredOfflineVoice(for: spoken)
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate + 0.0875)
@@ -270,19 +286,22 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
     func stopSpeaking() { if speakingTurn != nil { transition(to: .idle) } }
 
     private func speakWithDownloadedVoice(_ text: String, turnID: UUID) {
-        let playback = SpeechPlayback()
+        let playback = SpeechPlayback(), previousSynthesis = lastSynthesisTask
         transition(to: .speakingWithModel(turnID: turnID, playback))
-        playback.task = Task { [weak self, weak playback] in
+        let task = Task { [weak self, weak playback] in
+            await previousSynthesis?.value
             guard let self, let playback, self.isCurrentPlayback(playback), !Task.isCancelled else { return }
             do {
-                guard let download = Self.modelDownload, download.state == .installed else {
-                    transition(to: .error("Download Supertonic 3 in Local Voice settings to use it.", settingsPane: nil)); return
+                guard let download = Self.modelDownload, download.state == .installed, !download.isReplacing else {
+                    supertonic = nil
+                    transition(to: .error("Download Supertonic 3 in Settings → General → Voice to use it.", settingsPane: nil)); return
                 }
+                notifyGovernor(acquire: true); playback.governorLeased = true
                 let directory = Launch.layout.model(download.model)
                 let voice: (model: Supertonic3Manager, style: Supertonic3VoiceStyle)
                 if let supertonic { voice = supertonic } else {
                     guard try await download.installedFilesMatchPins() else {
-                        if isCurrentPlayback(playback) { transition(to: .error("The downloaded voice files changed. Download Supertonic 3 again in Local Voice settings.", settingsPane: nil)) }
+                        if isCurrentPlayback(playback) { transition(to: .error("The downloaded voice files changed. Download Supertonic 3 again in Settings → General → Voice.", settingsPane: nil)) }
                         return
                     }
                     try Task.checkCancellation(); ModelHub.offlineMode = true
@@ -300,6 +319,9 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                 else { throw CocoaError(.fileReadCorruptFile) }
                 buffer.frameLength = AVAudioFrameCount(samples.count)
                 samples.withUnsafeBufferPointer { if let start = $0.baseAddress { channel.update(from: start, count: $0.count) } }
+                playback.configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: playback.engine, queue: .main) { [weak self, weak playback] _ in
+                    MainActor.assumeIsolated { guard let self, let playback, self.isCurrentPlayback(playback) else { return }; self.transition(to: .idle) }
+                }
                 playback.engine.attach(playback.player)
                 playback.engine.connect(playback.player, to: playback.engine.mainMixerNode, format: format)
                 try playback.engine.start()
@@ -311,10 +333,11 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
                 if isCurrentPlayback(playback) && !Task.isCancelled {
                     let failure = error as NSError
                     logger.error("Offline voice playback failed (\(failure.domain, privacy: .public), \(failure.code, privacy: .public)).")
-                    transition(to: .error("Supertonic 3 couldn’t read this reply. Check the downloaded voice in Local Voice settings.", settingsPane: nil))
+                    transition(to: .error("Supertonic 3 couldn’t read this reply. Check the downloaded voice in Settings → General → Voice.", settingsPane: nil))
                 }
             }
         }
+        playback.task = task; lastSynthesisTask = task
     }
 
     private func isCurrentPlayback(_ playback: SpeechPlayback) -> Bool {
@@ -332,15 +355,14 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private static func replyLanguage(_ text: String) -> String {
+    private static func replyLanguage(_ text: String) -> (code: String, recognized: String?) {
         let recognized = text.count >= 40 ? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue : nil
-        return recognized.flatMap { Locale.Language(identifier: $0).languageCode?.identifier } ?? Locale.current.language.languageCode?.identifier ?? "en"
+        return (recognized.flatMap { Locale.Language(identifier: $0).languageCode?.identifier } ?? Locale.current.language.languageCode?.identifier ?? "en", recognized)
     }
 
     static func preferredOfflineVoice(for text: String = "") -> AVSpeechSynthesisVoice? {
         let locale = Locale.current, localLanguage = locale.language.languageCode?.identifier ?? "en"
-        let recognized = text.count >= 40 ? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue : nil
-        let language = recognized.flatMap { Locale.Language(identifier: $0).languageCode?.identifier } ?? localLanguage
+        let (language, recognized) = replyLanguage(text)
         let tag = language == localLanguage ? locale.identifier.replacingOccurrences(of: "_", with: "-") : recognized ?? language
         let matching = AVSpeechSynthesisVoice.speechVoices().filter { Locale.Language(identifier: $0.language).languageCode?.identifier == language }
         for quality: AVSpeechSynthesisVoiceQuality in [.premium, .enhanced] {
@@ -350,11 +372,12 @@ final class LocalVoice: NSObject, AVSpeechSynthesizerDelegate {
         return AVSpeechSynthesisVoice(language: tag) ?? AVSpeechSynthesisVoice(language: localLanguage)
     }
 
-    private static func requestMicrophoneAuthorization() async -> Bool {
+    private static func requestMicrophoneAuthorization() async -> VoiceSessionPolicy.MicrophoneAccess {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: true
-        case .notDetermined: await AVCaptureDevice.requestAccess(for: .audio)
-        default: false
+        case .authorized: .authorized
+        case .notDetermined: await AVCaptureDevice.requestAccess(for: .audio) ? .authorized : .denied
+        case .restricted: .restricted
+        default: .denied
         }
     }
 
@@ -433,6 +456,17 @@ struct VoiceSpeakButton: View {
         .buttonStyle(.tactile(Circle(), pressScale: 0.92))
         .tip(speaking ? "Stop reading" : "Read aloud on this Mac")
         .accessibilityLabel(speaking ? "Stop reading aloud" : "Read answer aloud")
+    }
+}
+
+struct VoiceErrorBanner: View {
+    let voice: LocalVoice
+    var body: some View {
+        if let err = voice.errorInfo {
+            InlineNoticeBanner(text: err.message, tone: .attention, symbol: "mic.slash", onDismiss: { voice.dismissError() }) {
+                if let pane = err.settingsPane { Button(pane.buttonTitle) { voice.openSettings(pane) }.controlSize(.mini) }
+            }
+        }
     }
 }
 
