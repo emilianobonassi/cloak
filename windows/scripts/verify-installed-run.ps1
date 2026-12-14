@@ -24,7 +24,7 @@ if ($byName -ine $cloak) { throw "cloak runs $byName, not $cloak." }
 
 # The installer carries every helper, and the Tor it carries runs on this PC.
 $helpers = [ordered]@{}
-foreach ($name in 'tor.exe', 'cloak-sender.exe', 'cloak-near.exe') {
+foreach ($name in 'tor.exe', 'cloak-sender.exe', 'cloak-near.exe', 'cloak-share-worker.exe') {
     $helpers[$name] = (Get-FileHash -LiteralPath (Join-Path $binaries $name)).Hash.ToLowerInvariant()
 }
 $helpers['cloak.exe'] = (Get-FileHash -LiteralPath $cloak).Hash.ToLowerInvariant()

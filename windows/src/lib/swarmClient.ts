@@ -165,6 +165,76 @@ export function checkDownloadDiskSpace(payloadBytes: number, availableBytes: num
   return { status: "insufficient", requiredBytes: required, availableBytes, shortfallBytes: required - availableBytes, requiresDoubleSpace: !supportsHardLinks };
 }
 
+/** Matches Tauri `run_download` & `local_models_studio.rs` 256 MiB reserve for built-in GGUF / HF downloads. */
+export function checkSimpleModelDiskSpace(totalBytes: number, downloadedBytes: number, availableBytes: number | null): SwarmDiskCheckResult {
+  if (totalBytes <= 0 || availableBytes === null || !Number.isFinite(availableBytes)) return { status: "unknown" };
+  const remaining = Math.max(0, totalBytes - Math.max(0, downloadedBytes));
+  if (remaining === 0) return { status: "sufficient", requiredBytes: 0, availableBytes };
+  const required = remaining + 256 * 1_048_576;
+  if (availableBytes >= required) return { status: "sufficient", requiredBytes: required, availableBytes };
+  return { status: "insufficient", requiredBytes: required, availableBytes, shortfallBytes: required - availableBytes, requiresDoubleSpace: false };
+}
+
+export interface SmokeRunSummaryInput {
+  suiteVersion: string;
+  ttftMs: number | null;
+  tokPerSec: number | null;
+  measurementVersion?: "monotonicStreamingV2" | "legacyWallClockNonStreaming" | null;
+  firstGenTokenMs?: number | null;
+  firstVisibleTokenMs?: number | null;
+  decodeMsExclPrefill?: number | null;
+  checks: ReadonlyArray<{ outcome: string }>;
+}
+
+export interface SmokeRunSummary {
+  suiteLabel: string;
+  isLegacyV1: boolean;
+  passedCount: number;
+  failedCount: number;
+  inconclusiveCount: number;
+  tone: "ok" | "warn";
+  metricsLine: string | null;
+}
+
+/** Formats streaming `smoke-v2` telemetry (matching macOS `LocalModelStudioSection.swift`) while flagging legacy v1 or `503 warming` inconclusive runs. */
+export function formatSmokeRunSummary(run: SmokeRunSummaryInput): SmokeRunSummary {
+  const passedCount = run.checks.filter((c) => c.outcome === "passed").length;
+  const failedCount = run.checks.filter((c) => c.outcome === "failed").length;
+  const inconclusiveCount = run.checks.filter((c) => c.outcome === "inconclusive").length;
+  const isLegacyV1 =
+    run.measurementVersion === "legacyWallClockNonStreaming" ||
+    (!run.measurementVersion && run.suiteVersion.endsWith("-v1"));
+  const suiteLabel = run.suiteVersion || (isLegacyV1 ? "smoke-v1" : "smoke-v2");
+  let metricsLine: string | null = null;
+  if (isLegacyV1) {
+    const rate = run.tokPerSec != null && Number.isFinite(run.tokPerSec) ? ` · ${run.tokPerSec.toFixed(1)} tok/s` : "";
+    metricsLine = `Legacy v1 wall-clock estimate (includes prefill & non-streaming)${rate}`;
+  } else {
+    const parts: string[] = [];
+    const ttft = run.firstGenTokenMs ?? run.ttftMs;
+    if (ttft != null && Number.isFinite(ttft)) parts.push(`TTFT ${Math.round(ttft)} ms`);
+    if (run.firstVisibleTokenMs != null && Number.isFinite(run.firstVisibleTokenMs) && run.firstVisibleTokenMs !== ttft) {
+      parts.push(`First visible ${Math.round(run.firstVisibleTokenMs)} ms`);
+    }
+    if (run.decodeMsExclPrefill != null && Number.isFinite(run.decodeMsExclPrefill)) {
+      parts.push(`Decode ${Math.round(run.decodeMsExclPrefill)} ms`);
+    }
+    if (run.tokPerSec != null && Number.isFinite(run.tokPerSec)) {
+      parts.push(`${run.tokPerSec.toFixed(1)} tok/s (decode)`);
+    }
+    if (parts.length > 0) metricsLine = parts.join(" · ");
+  }
+  return {
+    suiteLabel,
+    isLegacyV1,
+    passedCount,
+    failedCount,
+    inconclusiveCount,
+    tone: failedCount > 0 || inconclusiveCount > 0 ? "warn" : "ok",
+    metricsLine,
+  };
+}
+
 /** Evaluates canonical Cloak privacy-mode posture ("Local only", "Anon only", "All modes") and fails closed on unknown inputs. */
 export function evaluateSwarmPosture(input: SwarmPostureInput): SwarmPostureDecision {
   const isLocalOnly = input.securityProfile === "localOnly";

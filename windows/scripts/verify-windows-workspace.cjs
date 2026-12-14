@@ -568,6 +568,7 @@ async function run(exe, proofDir) {
     });
     await verifyTrustProofsAndCli({ page, cloak, proofDir, record });
     await require("./verify-win11-runtime-subsystems.cjs").verifyRuntimeSubsystems({
+      exe,
       getPage: page,
       getBrowser: () => current.browser,
       restart: async () => { await current.close(); current = await launchInstalled(exe); },

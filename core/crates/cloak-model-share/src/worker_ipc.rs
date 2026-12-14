@@ -431,10 +431,19 @@ impl Drop for WorkerClientHandle {
     }
 }
 
+/// Relative install directories searched beside `current_exe()` for `cloak-share-worker`.
+pub fn share_worker_install_dirs(target_os: &str) -> &'static [&'static str] {
+    match target_os {
+        "macos" => &["../Helpers", "."],
+        "windows" => &["binaries", ".", "helpers"],
+        _ => &[".", "helpers"],
+    }
+}
+
 /// Locates `cloak-share-worker` using Cloak's signed sidecar integrity resolver (`P0-4`).
 pub fn resolve_share_worker_binary(exe_path: Option<&Path>) -> Option<PathBuf> {
     let bin_names: &[&str] = if cfg!(windows) { &["cloak-share-worker.exe"] } else { &["cloak-share-worker"] };
-    let install_dirs: &[&str] = if cfg!(target_os = "macos") { &["../Helpers", "."] } else { &[".", "helpers"] };
+    let install_dirs = share_worker_install_dirs(std::env::consts::OS);
     let dev_dirs: &[&str] = &["target/debug", "target/release", "core/target/debug", "core/target/release"];
     cloak_core::resolve_sidecar_path(
         exe_path,

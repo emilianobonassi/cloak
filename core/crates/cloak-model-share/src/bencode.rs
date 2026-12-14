@@ -233,6 +233,34 @@ fn as_u64(v: &BVal<'_>) -> Result<u64, BencodeError> {
     match v { BVal::Int(n) if *n >= 0 => Ok(*n as u64), _ => Err(BencodeError::Malformed("expected non-negative int".into())) }
 }
 
+/// Strips any top-level `nodes` entry from a canonical bencoded `.torrent` before handing bytes to
+/// `librqbit` (`GHSA-cwwp-h393-7c44`), preserving the raw `info` dictionary byte-for-byte so
+/// `infohash_v1` and `infohash_v2` stay invariant.
+pub fn strip_top_level_nodes_field(raw: &[u8]) -> Result<Vec<u8>, BencodeError> {
+    if raw.is_empty() { return Err(BencodeError::Malformed("empty metainfo".into())); }
+    if raw.len() > MAX_METAINFO_BYTES { return Err(BencodeError::MetainfoTooLarge); }
+    let mut dec = BDecoder { raw, pos: 0 };
+    let root = dec.parse(0)?;
+    if dec.pos != raw.len() { return Err(BencodeError::Malformed("trailing bytes after root dict".into())); }
+    let BVal::Dict(root_entries) = root else { return Err(BencodeError::Malformed("root is not a dict".into())); };
+    if dict_get(&root_entries, b"nodes").is_none() {
+        return Ok(raw.to_vec());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    out.push(b'd');
+    for (key, _, (val_start, val_end)) in root_entries {
+        if key == b"nodes" {
+            continue;
+        }
+        out.extend_from_slice(key.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(key);
+        out.extend_from_slice(&raw[val_start..val_end]);
+    }
+    out.push(b'e');
+    Ok(out)
+}
+
 /// Parses a BitTorrent v1 `.torrent` strictly without re-encoding the `info` dictionary (`TRN-01`).
 pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeError> {
     if raw.is_empty() { return Err(BencodeError::Malformed("empty metainfo".into())); }

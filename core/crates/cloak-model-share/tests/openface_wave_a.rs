@@ -7,7 +7,9 @@ use std::fs;
 
 use chrono::{SecondsFormat, Utc};
 use cloak_core::{ModelTransferSource, SecurityProfile};
-use cloak_model_share::bencode::{BencodeError, compare_canonical_paths, parse_v1_torrent_bytes};
+use cloak_model_share::bencode::{
+    BencodeError, compare_canonical_paths, parse_v1_torrent_bytes, strip_top_level_nodes_field,
+};
 use cloak_model_share::coordinator::{ModelDistributionCoordinator, probe_data_dir_fs};
 use cloak_model_share::openface::{
     DEFAULT_OPENFACE_MIRROR, MAX_OPENFACE_ATTESTATIONS, OPENFACE_DEFAULT_TRACKERS,
@@ -16,8 +18,9 @@ use cloak_model_share::openface::{
     canonical_openface_manifest_digest, collect_local_dir_for_packing, count_openface_witnesses,
     display_witness_label, has_invalid_attestation, is_canonical_ed25519_point,
     pack_openface_hybrid_bytes, pack_openface_hybrid_files, parse_canonical_ed25519_pubkey,
-    verify_openface_attestation,
+    validate_openface_mirror_url, verify_openface_attestation,
 };
+use cloak_model_share::worker_ipc::share_worker_install_dirs;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 #[test]
@@ -203,4 +206,80 @@ fn data_dir_fs_probe_and_same_volume_atomic_rename_promotion() {
         assert_eq!(fs::metadata(inst.runtime_view_dir.join("weights.gguf")).unwrap().ino(), staged_inode);
     }
     assert_eq!(fs::read(inst.runtime_view_dir.join("weights.gguf")).unwrap(), weights);
+}
+
+#[test]
+fn ghsa_cwwp_ipv6_ssrf_and_torrent_nodes_stripping_and_pack_secret_guard() {
+    // GHSA-cwwp-h393-7c44: reject 6to4 (2002::/16), Teredo (2001::/32), and non-global IPv6 outside 2000::/3.
+    for blocked in [
+        "https://[2002:7f00:1::1]",
+        "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]",
+        "https://[2001:db8::1]",
+        "https://[4000::1]",
+        "https://[fd00:ec2::254]",
+        "https://[fe80::1]",
+    ] {
+        assert!(validate_openface_mirror_url(Some(blocked)).is_err(), "expected SSRF rejection for {blocked}");
+    }
+    assert!(validate_openface_mirror_url(Some("https://[2606:4700::1]")).is_ok());
+
+    // Stripping root `nodes` preserves exact raw `info` bytes and both v1 & v2 infohashes.
+    let packed = pack_openface_hybrid_bytes("org--nodes@111111111111", &[("model.gguf", b"weights-payload")], Some(16_384), &[], &[]).unwrap();
+    let pl_marker = b"12:piece layers";
+    let pl_pos = packed.torrent_bytes.windows(pl_marker.len()).position(|w| w == pl_marker).unwrap();
+    let mut with_nodes = Vec::with_capacity(packed.torrent_bytes.len() + 32);
+    with_nodes.extend_from_slice(&packed.torrent_bytes[..pl_pos]);
+    with_nodes.extend_from_slice(b"5:nodesll9:127.0.0.1i6881eee");
+    with_nodes.extend_from_slice(&packed.torrent_bytes[pl_pos..]);
+    let before = parse_v1_torrent_bytes(&with_nodes).unwrap();
+    let stripped = strip_top_level_nodes_field(&with_nodes).unwrap();
+    assert_eq!(stripped, packed.torrent_bytes, "stripping root nodes must restore exact canonical metainfo");
+    let after = parse_v1_torrent_bytes(&stripped).unwrap();
+    assert_eq!(after.infohash_v1, before.infohash_v1);
+    assert_eq!(after.infohash_v2, before.infohash_v2);
+    assert_eq!(after.raw_info_sha256, before.raw_info_sha256);
+
+    // PirateFace v0.3.1 #413: refuse packing secret/private-key files fail-closed and skip __pycache__.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("weights.gguf"), b"ok").unwrap();
+    fs::create_dir_all(dir.path().join("__pycache__")).unwrap();
+    fs::write(dir.path().join("__pycache__/mod.cpython-312.pyc"), b"pyc").unwrap();
+    let clean = collect_local_dir_for_packing(dir.path()).unwrap();
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0].0, "weights.gguf");
+    for secret in ["id_rsa", "id_ed25519", "server.pem", "private.key", ".env", ".env.production"] {
+        let sdir = tempfile::tempdir().unwrap();
+        fs::write(sdir.path().join("weights.gguf"), b"ok").unwrap();
+        fs::write(sdir.path().join(secret), b"secret-bytes").unwrap();
+        let err = collect_local_dir_for_packing(sdir.path()).unwrap_err().to_string();
+        assert!(err.contains("sensitive key or secret"), "expected secret refusal for {secret}, got: {err}");
+    }
+}
+
+#[test]
+fn windows_share_worker_install_dirs_resolve_bundled_binaries_in_release_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("Regents Cloak");
+    let exe = install_dir.join("regents-cloak.exe");
+    let bundled = install_dir.join("binaries").join("cloak-share-worker.exe");
+    let env_decoy = tmp.path().join("decoy-worker.exe");
+    fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    fs::write(&exe, b"exe").unwrap();
+    fs::write(&bundled, b"signed-worker").unwrap();
+    fs::write(&env_decoy, b"decoy").unwrap();
+
+    let win_dirs = share_worker_install_dirs("windows");
+    assert_eq!(win_dirs.first().copied(), Some("binaries"));
+    let resolved = cloak_core::resolve_sidecar_path(
+        Some(&exe),
+        Some(&env_decoy),
+        Some(tmp.path()),
+        None,
+        &["cloak-share-worker.exe"],
+        win_dirs,
+        &["core/target/release"],
+        false,
+        true,
+    );
+    assert_eq!(resolved, Some(bundled));
 }

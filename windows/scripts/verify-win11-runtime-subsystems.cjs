@@ -676,12 +676,96 @@ try {
   return diag;
 }
 
-async function verifyRuntimeSubsystems({ getPage, getBrowser, restart, proofDir, record }) {
+async function resolveInstalledShareWorkerExe(exe) {
+  if (exe) {
+    return path.join(path.dirname(exe), "binaries", "cloak-share-worker.exe");
+  }
+  const script = `
+$ErrorActionPreference = 'Stop'
+$reg = @(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Regents Cloak' })
+if ($reg.Count -lt 1) { throw 'Regents Cloak uninstall entry not found' }
+$dir = $reg[0].InstallLocation.Trim('"')
+Write-Output (Join-Path (Join-Path $dir 'binaries') 'cloak-share-worker.exe')
+`;
+  const { stdout } = await runWindowsPowerShell51(script);
+  return stdout;
+}
+
+async function verifyModelShareWorkerAndAppContainer({ exe, getPage, record }) {
+  const invoke = (cmd, args) =>
+    getPage().evaluate(({ c, a }) => window.__TAURI_INTERNALS__.invoke(c, a), { c: cmd, a: args });
+
+  const workerExe = await resolveInstalledShareWorkerExe(exe);
+  const stat = await fs.stat(workerExe);
+  assert.ok(stat.isFile() && stat.size > 0, `Installed cloak-share-worker.exe missing or empty: ${workerExe}`);
+
+  const shareStatus = await invoke("get_model_share_status");
+  assert.equal(
+    shareStatus.workerBinaryAvailable,
+    true,
+    `Installed Cloak did not locate cloak-share-worker.exe: ${JSON.stringify(shareStatus)}`
+  );
+  assert.equal(
+    shareStatus.posture?.sandboxMode,
+    "windows-appcontainer",
+    `Expected windows-appcontainer sandbox mode, got: ${JSON.stringify(shareStatus.posture)}`
+  );
+  assert.equal(
+    shareStatus.posture?.sandboxEnforced,
+    true,
+    `Windows AppContainer sandbox was not enforced: ${JSON.stringify(shareStatus.posture)}`
+  );
+
+  // Prove the staged worker refuses to run directly outside AppContainer even with a spoofed env flag.
+  let directFailure = null;
+  try {
+    await runProcess(workerExe, ["--job-id", "qa-outside-appcontainer"], {
+      env: {
+        SystemRoot: process.env.SystemRoot || "C:\\Windows",
+        CLOAK_WORKER_NONCE: "a".repeat(64),
+        CLOAK_SHARE_WORKER_APPCONTAINER: "1",
+      },
+      timeout: 10000,
+      windowsHide: true,
+    });
+  } catch (err) {
+    directFailure = err;
+  }
+  assert.ok(directFailure && directFailure.code !== 0, "Directly launched cloak-share-worker.exe must exit non-zero outside AppContainer");
+  const stderr = String(directFailure.stderr || "");
+  assert.match(
+    stderr,
+    /refusing to run outside AppContainer confinement/i,
+    `Unexpected stderr from unsandboxed cloak-share-worker.exe: ${stderr}`
+  );
+
+  // Zero-network offline inspect IPC check proving the Model Swarm bridge is responsive.
+  const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=cloak-qa";
+  const inspected = await invoke("inspect_local_torrent", { input: magnet });
+  assert.equal(inspected.kind, "magnet", `Expected magnet inspection result, got: ${JSON.stringify(inspected)}`);
+  assert.equal(inspected.magnet?.infohashV1, "0123456789abcdef0123456789abcdef01234567");
+
+  record(
+    `Installed cloak-share-worker.exe (${stat.size} B) resolved via get_model_share_status (sandboxMode=windows-appcontainer, sandboxEnforced=true) and failed closed outside AppContainer`
+  );
+  return {
+    workerExe,
+    workerBytes: stat.size,
+    workerBinaryAvailable: shareStatus.workerBinaryAvailable,
+    sandboxMode: shareStatus.posture.sandboxMode,
+    sandboxEnforced: shareStatus.posture.sandboxEnforced,
+    directOutsideAppContainerRefused: true,
+    offlineInspectInfohashV1: inspected.magnet.infohashV1,
+  };
+}
+
+async function verifyRuntimeSubsystems({ exe, getPage, getBrowser, restart, proofDir, record }) {
   const result = {
     passed: false,
     webview2: null,
     dpapiAndAcl: null,
     winrtToastSchedule: null,
+    modelShareWorker: null,
     errors: [],
   };
   const outPath = path.join(proofDir, "win11-runtime-subsystems.json");
@@ -701,6 +785,11 @@ async function verifyRuntimeSubsystems({ getPage, getBrowser, restart, proofDir,
     } catch (error) {
       result.errors.push({ subsystem: "winrtToastSchedule", error: error && error.stack ? error.stack : String(error) });
     }
+    try {
+      result.modelShareWorker = await verifyModelShareWorkerAndAppContainer({ exe, getPage, record });
+    } catch (error) {
+      result.errors.push({ subsystem: "modelShareWorker", error: error && error.stack ? error.stack : String(error) });
+    }
     if (result.errors.length > 0) {
       result.error = result.errors.map((e) => `[${e.subsystem}] ${e.error}`).join("\n\n");
       throw new Error(result.error);
@@ -712,4 +801,4 @@ async function verifyRuntimeSubsystems({ getPage, getBrowser, restart, proofDir,
   }
 }
 
-module.exports = { extractScheduleScript, verifyRuntimeSubsystems };
+module.exports = { extractScheduleScript, verifyModelShareWorkerAndAppContainer, verifyRuntimeSubsystems };

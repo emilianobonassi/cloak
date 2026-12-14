@@ -37,3 +37,5 @@ run("go", ["build", "-trimpath", "-o", pathOf(new URL("cloak-handoff.exe", binar
 
 // `cloak.exe` gets its own PATH folder so no helper sits on PATH beside it.
 await cargoBin("../../core/", at("../src-tauri/target/cli-build/"), "cloak.exe", at("../src-tauri/target/cloak-cli/"), ["--package", "cloak-cli"]);
+// Confined Model Swarm / OpenFace P2P worker (`cloak-share-worker.exe`), bundled into `binaries/` and launched inside Windows AppContainer.
+await cargoBin("../../core/", at("../src-tauri/target/cli-build/"), "cloak-share-worker.exe", binaries, ["--package", "cloak-model-share", "--bin", "cloak-share-worker"]);
