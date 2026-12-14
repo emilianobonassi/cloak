@@ -19,6 +19,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use crate::arkhai::{
+    ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context,
+};
 use crate::imd::{
     REMOTE_MCP_IMD_PROPOSE_TOOLS, REMOTE_MCP_IMD_READ_TOOLS, imd_mcp_tool_definitions,
 };
@@ -32,7 +35,8 @@ use crate::notebooks::{
 };
 use crate::regents_work::validate_tor_socks_proxy;
 use crate::remote_mcp::{
-    REMOTE_MCP_CONTEXT_TOOLS, REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,
+    REMOTE_MCP_ARKHAI_PROPOSE_TOOLS, REMOTE_MCP_ARKHAI_READ_TOOLS, REMOTE_MCP_CONTEXT_TOOLS,
+    REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,
     REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
     REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS,
 };
@@ -637,6 +641,19 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_private_cloud_only: true,
     },
     DomainMcpDescriptor {
+        domain_id: "arkhai",
+        display_name: "Arkhai SCM",
+        sphere: "localWork",
+        tab_id: "arkhai",
+        posture_support: "torSupported",
+        prefixes: &["cloak_arkhai_"],
+        read_tools: REMOTE_MCP_ARKHAI_READ_TOOLS,
+        propose_tools: REMOTE_MCP_ARKHAI_PROPOSE_TOOLS,
+        corpus_tools: &["cloak_arkhai_compare_quotes", "cloak_arkhai_propose_deal"],
+        remote_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
         domain_id: "regents",
         display_name: "Regents",
         sphere: "regents",
@@ -683,6 +700,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(local_ai_mcp_tool_definitions());
     out.extend(science_mcp_tool_definitions());
     out.extend(notebook_mcp_tool_definitions());
+    out.extend(arkhai_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }
@@ -781,6 +799,19 @@ pub fn dispatch_domain_mcp_tool_sync(
                 offline_session_enforced: Some(ctx.offline_session_enforced),
             };
             dispatch_notebook_mcp_tool_with_context(data_dir, name, args, &nctx)
+        }
+        "arkhai" => {
+            let actx = ArkhaiMcpContext {
+                caller_label: ctx.caller_label.clone(),
+                is_remote: ctx.is_remote,
+                security_profile: ctx.security_profile,
+                offline_session_enforced: Some(ctx.offline_session_enforced),
+                has_tor_socket: ctx.tor_socks_port.is_some()
+                    || ctx.tor_socks_unix_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                private_terms: Vec::new(),
+                private_corpus: ctx.private_corpus.clone(),
+            };
+            dispatch_arkhai_mcp_tool_with_context(data_dir, name, args, &actx)
         }
         "local_ai" | "regents" => {
             let eff_profile = if ctx.offline_session_enforced || desc.domain_id == "regents" {

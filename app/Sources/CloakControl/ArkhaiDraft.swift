@@ -116,6 +116,11 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         public var detail = ""
         public var expiryDate: Date?
         public var reason: String?
+        public var rateCents: Int?
+        public var feeCents: Int?
+        public var termHours: Int?
+        public var gpuCount: Int?
+        public var gpuModel: GPU?
 
         public init(
             id: Int,
@@ -123,7 +128,12 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
             total: Int? = nil,
             detail: String = "",
             expiryDate: Date? = nil,
-            reason: String? = nil
+            reason: String? = nil,
+            rateCents: Int? = nil,
+            feeCents: Int? = nil,
+            termHours: Int? = nil,
+            gpuCount: Int? = nil,
+            gpuModel: GPU? = nil
         ) {
             self.id = id
             self.reference = reference
@@ -131,6 +141,28 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
             self.detail = detail
             self.expiryDate = expiryDate
             self.reason = reason
+            self.rateCents = rateCents
+            self.feeCents = feeCents
+            self.termHours = termHours
+            self.gpuCount = gpuCount
+            self.gpuModel = gpuModel
+        }
+
+        public var baseCents: Int? {
+            guard let total, let feeCents else { return nil }
+            return max(0, total - feeCents)
+        }
+
+        public var feeSharePercent: Int? {
+            guard let total, total > 0, let feeCents else { return nil }
+            return min(100, (feeCents * 100) / total)
+        }
+
+        public var effectiveHourlyPerGpuCents: Int? {
+            guard let total, let termHours, termHours > 0, let gpuCount, gpuCount > 0 else { return nil }
+            let denom = termHours * gpuCount
+            guard denom > 0 else { return nil }
+            return total / denom
         }
     }
 
@@ -148,6 +180,47 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         value.formatted(.number.locale(enUS))
     }
 
+    public static func plural(_ count: Int, singular: String, plural: String? = nil) -> String {
+        let word = count == 1 ? singular : (plural ?? "\(singular)s")
+        return "\(grouped(count)) \(word)"
+    }
+
+    public static func cleanDisplay(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// Formats a bounded, overflow-safe expiry countdown (rolls up to days and UTC date beyond 30 days).
+    public static func formatExpiryCountdown(
+        until expiry: Date,
+        now: Date
+    ) -> (text: String, isUrgent: Bool, isExpired: Bool) {
+        let delta = expiry.timeIntervalSince(now)
+        guard delta.isFinite, delta > 0 else { return ("Expired", false, true) }
+        if delta > 30 * 86_400 {
+            let utc = expiry.formatted(.iso8601.year().month().day().dateSeparator(.dash))
+            return ("Expires \(utc)", false, false)
+        }
+        let secs = Int(min(delta, Double(Int.max / 2)))
+        if secs >= 48 * 3600 {
+            return ("Expires in \(grouped(secs / 86_400))d", false, false)
+        }
+        let hours = secs / 3600
+        let mins = (secs % 3600) / 60
+        let text = hours > 0 ? "Expires in \(hours)h \(mins)m" : "Expires in \(max(1, mins))m"
+        return (text, secs < 1800, false)
+    }
+
+    /// Builds a bounded sample `nvidia-smi` CSV probe so huge GPU counts (e.g. 999) never freeze the editor.
+    public static func sampleHardwareProbe(gpu: String, count: Int, maxLines: Int = 16) -> (text: String, truncated: Bool) {
+        let vram = gpu == "B200" ? 192 : (gpu == "H200" ? 141 : 80)
+        let requested = max(1, count)
+        let cap = max(1, maxLines)
+        let emitted = min(requested, cap)
+        let line = "NVIDIA \(gpu), \(vram) GiB, ECC On, NVLink 900 GB/s, 989 TFLOPS"
+        return (Array(repeating: line, count: emitted).joined(separator: "\n"), requested > cap)
+    }
+
     private static func trim(_ text: String) -> String {
         text.trimmingCharacters(in: trimChars)
     }
@@ -158,7 +231,7 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         return Int(s)
     }
 
-    private static func cents(_ text: String, allowZero: Bool = false) -> Int? {
+    public static func cents(_ text: String, allowZero: Bool = false) -> Int? {
         let s = trim(text)
         guard s.wholeMatch(of: /[0-9]{1,8}(?:\.[0-9]{1,2})?/) != nil else { return nil }
         let parts = s.split(separator: ".")
@@ -254,7 +327,12 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
                 total: total,
                 detail: detail,
                 expiryDate: end,
-                reason: total > limit ? "Over budget." : nil
+                reason: total > limit ? "Over budget." : nil,
+                rateCents: rate,
+                feeCents: fees,
+                termHours: term,
+                gpuCount: units,
+                gpuModel: model
             )
         }.sorted { lhs, rhs in
             let leftTotal = lhs.reason == nil ? lhs.total : nil
@@ -264,7 +342,18 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
     }
 
     public func nextExpiry(after now: Date) -> Date? {
-        compare(at: now).compactMap(\.expiryDate).filter { $0 > now }.min()
+        upcomingExpiries(after: now).first
+    }
+
+    /// Returns all unique finite future quote expiry instants in ascending order (capped at 256) so `TimelineView(.explicit(...))`
+    /// transitions 1st, 2nd, and 3rd staggered quotes automatically without stale visual state (Finding #17).
+    public func upcomingExpiries(after now: Date) -> [Date] {
+        let future = Set(
+            compare(at: now).compactMap(\.expiryDate).filter {
+                $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture
+            }
+        )
+        return Array(future.sorted().prefix(256))
     }
 
     public func selectReview(_ id: Int, at now: Date) -> ArkhaiDraft? {

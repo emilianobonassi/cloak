@@ -29,6 +29,7 @@ pub mod agent_task;
 pub mod agents;
 pub mod ai_profile;
 pub mod app_platform;
+pub mod arkhai;
 pub mod attachments;
 pub mod bridge;
 pub mod cloud_usage;
@@ -133,7 +134,8 @@ pub use app_platform::{
     validate_remote_domain_mcp_call,
 };
 pub use remote_mcp::{
-    CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_CONTEXT_TOOLS,
+    CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_ARKHAI_PROPOSE_TOOLS,
+    REMOTE_MCP_ARKHAI_READ_TOOLS, REMOTE_MCP_CONTEXT_TOOLS,
     REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,
     REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
     REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS, REMOTE_MCP_TOKEN_PREFIX,
@@ -141,6 +143,7 @@ pub use remote_mcp::{
     RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_remote_mcp_safe_tool,
     record_remote_mcp_call, remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
 };
+pub use arkhai::*;
 pub use notebooks::{
     MARIMO_SANDBOX_HONESTY_NOTICE, MarimoExportFormat, MarimoServerLaunchSpec,
     NotebookAgentPolicyPreset, NotebookCell, NotebookCellType, NotebookConsumerOrigin,
