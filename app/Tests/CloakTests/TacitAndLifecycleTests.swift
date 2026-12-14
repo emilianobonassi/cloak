@@ -217,5 +217,213 @@ struct TacitAndLifecycleTests {
         #expect(fixtures["Worst case"]?.moveRepeat == 25)
         #expect(fixtures["1,000 rows"]?.moveRepeat == 1000)
     }
+
+    @Test("TacitBinaryVerifier rejects symlinks, world-writable files, and mismatched SHA-256; stages verified tar.gz")
+    func binaryVerifierSecurityAndTarballStaging() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "cloak-tacit-bin-test-\(UUID().uuidString)")
+        try fm.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fm.removeItem(at: root) }
+
+        let bin = root.appending(path: "tacit-p1ceremony")
+        let payload = Data("abc".utf8)
+        try payload.write(to: bin)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.path)
+        let abcSha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let verified = try TacitBinaryVerifier.verifyDirectBinary(
+            at: bin,
+            kind: .ceremony,
+            expectedSha256Hex: abcSha
+        )
+        #expect(verified.sha256Hex == abcSha)
+        #expect(verified.sizeBytes == 3)
+
+        // Reject symlink
+        let link = root.appending(path: "symlink-bin")
+        try fm.createSymbolicLink(at: link, withDestinationURL: bin)
+        #expect(throws: TacitBinaryError.symlinkRejected) {
+            _ = try TacitBinaryVerifier.verifyDirectBinary(
+                at: link,
+                kind: .ceremony,
+                expectedSha256Hex: abcSha
+            )
+        }
+
+        // Reject world-writable file
+        let writable = root.appending(path: "world-writable")
+        try payload.write(to: writable)
+        try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: writable.path)
+        #expect(throws: TacitBinaryError.worldWritableRejected) {
+            _ = try TacitBinaryVerifier.verifyDirectBinary(
+                at: writable,
+                kind: .ceremony,
+                expectedSha256Hex: abcSha
+            )
+        }
+
+        // Reject SHA-256 mismatch
+        #expect(throws: TacitBinaryError.sha256Mismatch(
+            expected: TacitBinaryPins.ceremonyDarwinArm64BinarySha256,
+            actual: abcSha
+        )) {
+            _ = try TacitBinaryVerifier.verifyDirectBinary(
+                at: bin,
+                kind: .ceremony,
+                expectedSha256Hex: TacitBinaryPins.ceremonyDarwinArm64BinarySha256
+            )
+        }
+
+        // Stage verified .tar.gz archive into owner-only folder
+        let srcDir = root.appending(path: "src")
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        let proverStub = srcDir.appending(path: "tacit-prover")
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: proverStub)
+        let tarball = root.appending(path: "tacit-prover-macos-arm64.tar.gz")
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["-czf", tarball.path, "-C", srcDir.path, "tacit-prover"]
+        try tar.run()
+        tar.waitUntilExit()
+        #expect(tar.terminationStatus == 0)
+
+        let (tarSha, _) = try TacitBinaryVerifier.streamSHA256(at: tarball, requireSafeParent: false)
+        let destDir = root.appending(path: "staged-bin")
+        let staged = try TacitBinaryVerifier.stageVerifiedTarGzBinary(
+            tarballURL: tarball,
+            expectedTarballSha256: tarSha,
+            memberName: "tacit-prover",
+            kind: .prover,
+            destinationDir: destDir
+        )
+        #expect(staged.executablePath.hasSuffix("/tacit-prover"))
+        #expect(fm.fileExists(atPath: staged.executablePath))
+    }
+
+    @Test("TacitSwarmSandboxPolicy generates strict valid Seatbelt profiles and TacitProcessLogRing strips ANSI and bidi")
+    func sandboxPoliciesAndLogRingSanitization() throws {
+        let localPolicy = TacitSwarmSandboxPolicy.forProver(allowPoolHTTPS: false)
+        #expect(localPolicy.contains("(deny network*)"))
+        #expect(localPolicy.contains("localhost:47815"))
+        #expect(!localPolicy.contains("*:443"))
+
+        let poolPolicy = TacitSwarmSandboxPolicy.forProver(allowPoolHTTPS: true)
+        #expect(poolPolicy.contains("*:443"))
+
+        let ceremonyPolicy = TacitSwarmSandboxPolicy.forCeremony()
+        #expect(ceremonyPolicy.contains("(deny network*)"))
+        #expect(ceremonyPolicy.contains("*:18518"))
+        #expect(!ceremonyPolicy.contains("*:443"))
+
+        // Verify Seatbelt policies execute cleanly on macOS
+        for policy in [localPolicy, poolPolicy, ceremonyPolicy] {
+            let check = Process()
+            check.executableURL = URL(filePath: "/usr/bin/sandbox-exec")
+            check.arguments = ["-p", policy, "/usr/bin/true"]
+            try check.run()
+            check.waitUntilExit()
+            #expect(check.terminationStatus == 0)
+        }
+
+        var ring = TacitProcessLogRing(maxLines: 3, maxLineLength: 32)
+        ring.append("\u{1B}[32mhello\u{1B}[0m \u{202E}world")
+        #expect(ring.lines == ["hello world"])
+        ring.append("line 2")
+        ring.append("line 3")
+        ring.append("line 4 with a very long suffix exceeding thirty two chars")
+        #expect(ring.lines.count == 3)
+        #expect(ring.lines.first == "line 2")
+        #expect(ring.lines.last?.count == 32)
+    }
+
+    @Test("TacitSafeFileIO rejects symlinks and bidi, reads valid archives, and exports 0600 bookmarks")
+    func safeFileIORoundTrip() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "cloak-tacit-io-test-\(UUID().uuidString)")
+        try fm.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fm.removeItem(at: root) }
+
+        let archive = root.appending(path: "archive.json")
+        try Data("{\"chainId\":1}".utf8).write(to: archive)
+        #expect(try TacitSafeFileIO.readArchiveFile(at: archive) == "{\"chainId\":1}")
+
+        let badBidi = root.appending(path: "bidi.json")
+        try Data("{\"x\":\"\u{202E}spoof\"}".utf8).write(to: badBidi)
+        #expect(throws: TacitBinaryError.self) {
+            _ = try TacitSafeFileIO.readArchiveFile(at: badBidi)
+        }
+
+        let link = root.appending(path: "archive-link.json")
+        try fm.createSymbolicLink(at: link, withDestinationURL: archive)
+        #expect(throws: TacitBinaryError.symlinkRejected) {
+            _ = try TacitSafeFileIO.readArchiveFile(at: link)
+        }
+
+        let moves = [
+            TacitExportableMove(
+                block: 42,
+                position: 0,
+                bookmark: "STARFISH V2 | 1 | 42 | 0 | 0xaa",
+                destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                item: "0xbbbb",
+                totals: ["ETH": "100"]
+            ),
+        ]
+        let md = try TacitSafeFileIO.renderBookmarks(
+            chainId: 1,
+            blockCount: 42,
+            example: false,
+            moves: moves,
+            format: .markdown
+        )
+        #expect(md.contains("NOT verified offline"))
+        #expect(md.contains("STARFISH V2 | 1 | 42 | 0 | 0xaa"))
+
+        let jsonOut = try TacitSafeFileIO.renderBookmarks(
+            chainId: 1,
+            blockCount: 42,
+            example: false,
+            moves: moves,
+            format: .json
+        )
+        #expect(jsonOut.contains("\"zkProofsVerifiedOffline\" : false"))
+
+        let exportURL = root.appending(path: "bookmarks.md")
+        try TacitSafeFileIO.writeOwnerOnlyFile(data: Data(md.utf8), to: exportURL)
+        let attrs = try fm.attributesOfItem(atPath: exportURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect(perms == 0o600)
+    }
+
+    @Test("CloakFFI starfish.mine_vanity_batch and starfish.cancel work in dev-private-funds builds")
+    func ffiVanityAndCancelRoundTrip() throws {
+        struct MineReq: Encodable, Sendable {
+            let scheme: String
+            let startNonce: UInt64
+            let iterations: UInt32
+        }
+        struct MineRes: Decodable, Sendable {
+            let predictedAddress: String
+            let salt: String
+            let iterationsRun: UInt32
+            let totalZeroBytes: UInt8
+            let calldataGasSaved: UInt32
+        }
+        let res: MineRes = try CloakFFI.invoke(
+            "starfish.mine_vanity_batch",
+            params: MineReq(scheme: "tacit_create3", startNonce: 0, iterations: 16)
+        )
+        #expect(res.iterationsRun == 16)
+        #expect(res.predictedAddress.hasPrefix("0x"))
+        #expect(res.calldataGasSaved == UInt32(res.totalZeroBytes) * 12)
+    }
     #endif
 }

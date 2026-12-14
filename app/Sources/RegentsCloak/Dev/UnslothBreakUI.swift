@@ -764,6 +764,9 @@ final class BreakUIStore {
 #if CLOAK_DEV_PRIVATE_FUNDS
 struct TacitBreakUIFixture: Decodable {
     let report: StarfishArchiveReportDTO?
+    let liveSnapshot: StarfishLiveSnapshotDTO?
+    let pqCoverage: PQCoverageReportDTO?
+    let vanityResult: VanityBatchResultDTO?
     let proverHealthy: Bool?
     let proverStatus: String?
     let preFlight: TacitCeremonyPreFlight
