@@ -243,6 +243,10 @@ public final class PoidhStore {
         if pending == item { pending = nil }
     }
 
+    private static func ffiErrorMessage(_ error: Error) -> String {
+        (error as? CloakFFIError)?.message ?? error.localizedDescription
+    }
+
     public func verifyOnChain(_ bounty: PoidhBounty, policy: PoidhPolicyContext) async {
         guard connection.canRead else { return }
         let token = UUID()
@@ -255,27 +259,18 @@ public final class PoidhStore {
             let torSocksProxy: String?
         }
         let params = VerifyParams(
-            url: bounty.id.url.absoluteString,
-            securityProfile: policy.securityProfile.rawValue,
-            expectedIssuer: bounty.issuer,
-            expectedAmountWei: bounty.amountWei,
-            expectedStage: bounty.stage.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
+            url: bounty.id.url.absoluteString, securityProfile: policy.securityProfile.rawValue,
+            expectedIssuer: bounty.issuer, expectedAmountWei: bounty.amountWei, expectedStage: bounty.stage.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced, preferTor: policy.preferTor, torSocksProxy: policy.torSocksProxy
         )
         do {
             let result: PoidhChainVerificationDTO = try await CloakFFI.invokeDetached("poidh.verify_bounty", params: params)
             guard verifyTokens[bounty.id] == token else { return }
             verifications[bounty.id] = result
-        } catch let err as CloakFFIError {
-            guard verifyTokens[bounty.id] == token else { return }
-            verifications[bounty.id] = nil
-            verificationErrors[bounty.id] = err.message
         } catch {
             guard verifyTokens[bounty.id] == token else { return }
             verifications[bounty.id] = nil
-            verificationErrors[bounty.id] = error.localizedDescription
+            verificationErrors[bounty.id] = Self.ffiErrorMessage(error)
         }
         if verifyTokens[bounty.id] == token { verifyingIDs.remove(bounty.id) }
     }
@@ -292,54 +287,63 @@ public final class PoidhStore {
             let torSocksProxy: String?
         }
         let params = Params(
-            network: network.slug,
-            address: address.trimmingCharacters(in: .whitespacesAndNewlines),
-            securityProfile: policy.securityProfile.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
+            network: network.slug, address: address.trimmingCharacters(in: .whitespacesAndNewlines),
+            securityProfile: policy.securityProfile.rawValue, offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor, torSocksProxy: policy.torSocksProxy
         )
         do {
             let result: PoidhPendingWithdrawalDTO = try await CloakFFI.invokeDetached("poidh.pending_withdrawals", params: params)
             guard withdrawalToken == token else { return }
             withdrawalCheck = result
-        } catch let err as CloakFFIError {
-            guard withdrawalToken == token else { return }
-            withdrawalCheck = nil
-            withdrawalError = err.message
         } catch {
             guard withdrawalToken == token else { return }
             withdrawalCheck = nil
-            withdrawalError = error.localizedDescription
+            withdrawalError = Self.ffiErrorMessage(error)
         }
         if withdrawalToken == token { checkingWithdrawal = false }
     }
 
-    public func preflightProofFile(for bountyID: PoidhID? = nil, sourcePath: String, exportPath: String? = nil, privateTerms: [String] = []) async {
+    public func preflightProofFile(
+        for bountyID: PoidhID? = nil,
+        sourcePath: String,
+        exportPath: String? = nil,
+        policy: PoidhPolicyContext = .init()
+    ) async {
         let token = UUID()
         proofToken = token
         proofBountyID = bountyID
         checkingProof = true
         proofError = nil
+        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
+        struct ProbeRes: Decodable, Sendable { let text: String }
         struct Params: Encodable, Sendable {
+            let dataDir, exportPath: String?
             let filePath: String
-            let exportPath: String?
             let privateTerms: [String]
+            let privateCorpus: [[String]]
         }
-        let params = Params(filePath: sourcePath, exportPath: exportPath, privateTerms: privateTerms)
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let probed = (try? CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: policy.dataDir, sourcePath: sourcePath)) as ProbeRes)?.text ?? ""
+            let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: String(probed.prefix(8_000)), userMarkdown: mem.user, memoryMarkdown: mem.memory,
+                projectName: policy.projectName, projectNotes: policy.projectNotes, folders: policy.approvedFolders
+            )
+        }.value
+        guard proofToken == token else { return }
+        let params = Params(
+            dataDir: policy.dataDir, exportPath: exportPath, filePath: sourcePath,
+            privateTerms: policy.privateTerms, privateCorpus: corpus
+        )
         do {
             let resp: PoidhProofPreflightResponseDTO = try await CloakFFI.invokeDetached("poidh.preflight_proof", params: params)
             guard proofToken == token else { return }
             proofSourcePath = sourcePath
             proofPreflight = resp.fileReport
-        } catch let err as CloakFFIError {
-            guard proofToken == token else { return }
-            proofPreflight = nil
-            proofError = err.message
         } catch {
             guard proofToken == token else { return }
             proofPreflight = nil
-            proofError = error.localizedDescription
+            proofError = Self.ffiErrorMessage(error)
         }
         if proofToken == token { checkingProof = false }
     }

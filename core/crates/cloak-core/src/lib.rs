@@ -672,9 +672,9 @@ pub use poidh::{
     PoidhChainVerification, PoidhContractDescriptor, PoidhError, PoidhExpectedSnapshot,
     PoidhMcpContext, PoidhNetwork, PoidhPendingWithdrawal, PoidhProofPreflightReport,
     PoidhProofUrlReport, PoidhRpcPolicy, PoidhVerificationStatus, REMOTE_MCP_POIDH_READ_TOOLS,
-    dispatch_poidh_mcp_tool, poidh_mcp_tool_definitions, poidh_v3_contract_registry,
-    preflight_proof_bytes, preflight_proof_file, query_pending_withdrawals, validate_proof_url,
-    verify_bounty_on_chain,
+    dispatch_poidh_mcp_tool, evaluate_poidh_egress, poidh_mcp_tool_definitions,
+    poidh_v3_contract_registry, preflight_proof_bytes, preflight_proof_file,
+    query_pending_withdrawals, validate_proof_url, verify_bounty_on_chain,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,

@@ -478,14 +478,25 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 } else {
                                     Vec::new()
                                 };
+                                let private_terms: Vec<String> = if domain_needs_private_corpus(n) {
+                                    backend
+                                        .read_projects()
+                                        .into_iter()
+                                        .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let data_dir = backend.taskmarket_data_dir();
                                 let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
                                 let ctx = PoidhMcpContext {
+                                    data_dir: &data_dir,
                                     is_remote,
                                     security_profile: eff_profile,
                                     offline,
                                     prefer_tor: true,
                                     tor_socks_proxy: tor_proxy.as_deref(),
-                                    private_terms: &[],
+                                    private_terms: &private_terms,
                                     private_corpus: &private_corpus,
                                 };
                                 dispatch_poidh_mcp_tool(n, &args, &ctx)

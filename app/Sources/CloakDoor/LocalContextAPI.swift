@@ -472,13 +472,7 @@ enum LocalContextAPI {
                 } else if let inline = args["inlineContent"] as? String {
                     probeText = String(inline.prefix(8_000))
                 } else if !isRemote, let p = args["sourcePath"] as? String {
-                    let dir = snapshot.taskmarketDataDir
-                    struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
-                    struct ProbeRes: Decodable, Sendable { let text: String }
-                    let probed = await taskmarketGate.run {
-                        try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dir, sourcePath: p)) as ProbeRes
-                    }
-                    probeText = (try? probed.get().text) ?? ""
+                    probeText = await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: p)
                 } else {
                     probeText = ""
                 }
@@ -553,6 +547,15 @@ enum LocalContextAPI {
         }
     }
 
+    private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
+        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
+        struct ProbeRes: Decodable, Sendable { let text: String }
+        let probed = await taskmarketGate.run {
+            try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dataDir, sourcePath: sourcePath)) as ProbeRes
+        }
+        return (try? probed.get().text) ?? ""
+    }
+
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
         let rag = snapshot.ragIndex, mem = snapshot.memory, proj = snapshot.scopedProject, folders = snapshot.approvedFolders
         return await Task.detached(priority: .utility) {
@@ -598,7 +601,12 @@ enum LocalContextAPI {
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 } else if name == "cloak_poidh_preflight_proof" {
-                    let probe = "\((args["proofUrl"] as? String) ?? "") \((args["filePath"] as? String) ?? "")"
+                    let terms = snapshot.scopedProject?.parsedPrivateTerms ?? []
+                    if !terms.isEmpty { payload["privateTerms"] = terms }
+                    let urlPart = (args["proofUrl"] as? String) ?? ""
+                    let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
+                    let probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }

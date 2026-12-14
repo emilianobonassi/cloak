@@ -2805,17 +2805,22 @@ pub fn taskmarket_agent_config_snippet(door_port: u16) -> Value {
         ]
     })
 }
-pub fn is_safe_mcp_staging_path(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
-    let canon = std::fs::canonicalize(candidate).ok()?;
+pub fn is_blocked_sensitive_path(data_dir: &Path, candidate: &Path) -> bool {
     if let Ok(tm_dir) = std::fs::canonicalize(data_dir.join("taskmarket")) {
         let ws = tm_dir.join("workspaces");
-        if canon.starts_with(&tm_dir) && !canon.starts_with(&ws) { return None; }
+        if candidate.starts_with(&tm_dir) && !candidate.starts_with(&ws) { return true; }
     }
-    let low = canon.to_string_lossy().to_ascii_lowercase();
-    let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let low = candidate.to_string_lossy().to_ascii_lowercase();
+    let fname = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     const BLOCKED: &[&str] = &["wallet.seal", "legal-receipts.seal", "pending-pay-", "spend-ledger", "credentials", ".cloakvault", "cli-wallet", "/.ssh/", "\\.ssh\\", "/.aws/", "\\.aws\\", "/.gnupg/", "\\.gnupg\\", "keychain"];
-    if BLOCKED.iter().any(|p| low.contains(p)) || fname == ".env" || fname.starts_with(".env.") || matches!(fname.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa") || fname.ends_with(".pem") || fname.ends_with(".p12") || fname.ends_with(".pfx") || fname.ends_with(".seal") { return None; }
-    Some(canon)
+    crate::private_inbox::is_refused_secret_file(candidate)
+        || BLOCKED.iter().any(|p| low.contains(p))
+        || matches!(fname.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa")
+        || fname.ends_with(".seal")
+}
+pub fn is_safe_mcp_staging_path(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    (!is_blocked_sensitive_path(data_dir, &canon)).then_some(canon)
 }
 /// Atomically validates `is_safe_mcp_staging_path`, opens with `O_NOFOLLOW | O_NONBLOCK` (Unix),
 /// verifies regular file via `fstat`, and reads up to `max_bytes`.

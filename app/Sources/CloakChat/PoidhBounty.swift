@@ -192,24 +192,36 @@ public struct PoidhBounty: Identifiable, Sendable {
 }
 
 public struct PoidhPolicyContext: Equatable, Sendable {
+    public let dataDir: String?
     public let securityProfile: SecurityProfile
-    public let offlineSessionEnforced: Bool
-    public let preferTor: Bool
-    public let torSocksProxy: String?
-    public let privateTerms: [String]
+    public let offlineSessionEnforced, preferTor, useMemory, syncHermesMemory: Bool
+    public let torSocksProxy, projectName, projectNotes: String?
+    public let privateTerms, approvedFolders: [String]
 
     public init(
+        dataDir: String? = nil,
         securityProfile: SecurityProfile = .localOnly,
         offlineSessionEnforced: Bool = false,
         preferTor: Bool = true,
         torSocksProxy: String? = nil,
-        privateTerms: [String] = []
+        privateTerms: [String] = [],
+        approvedFolders: [String] = [],
+        useMemory: Bool = false,
+        syncHermesMemory: Bool = false,
+        projectName: String? = nil,
+        projectNotes: String? = nil
     ) {
+        self.dataDir = dataDir
         self.securityProfile = securityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
         self.preferTor = preferTor
         self.torSocksProxy = torSocksProxy
         self.privateTerms = privateTerms
+        self.approvedFolders = approvedFolders
+        self.useMemory = useMemory
+        self.syncHermesMemory = syncHermesMemory
+        self.projectName = projectName
+        self.projectNotes = projectNotes
     }
 }
 

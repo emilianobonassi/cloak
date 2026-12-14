@@ -66,7 +66,7 @@ struct PoidhBrowser: View {
             GeometryReader { area in
                 let compact = area.size.width < 700
                 VStack(spacing: 0) {
-                    header(review.count, compact: compact, now: tick.date)
+                    header(review, compact: compact, now: tick.date)
                     Divider()
                     if review.isEmpty {
                         discovery(compact: compact, now: tick.date)
@@ -92,8 +92,9 @@ struct PoidhBrowser: View {
         .buttonStyle(.cloakPush)
     }
 
-    private func header(_ count: Int, compact: Bool, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func header(_ review: [PoidhBounty], compact: Bool, now: Date) -> some View {
+        let count = review.count
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 if count > 0 {
                     Button { store.focus = nil; store.failure = nil } label: { Label("Back", systemImage: "chevron.left") }
@@ -102,7 +103,7 @@ struct PoidhBrowser: View {
                 }
                 Text(count == 2 ? "Compare requirements" : count == 0 ? "Proof bounties" : "Proof requirements")
                     .font(.headline).accessibilityAddTraits(.isHeader)
-                if !compact { provenance(now: now) }
+                if !compact { provenance(now: now, review: review) }
                 Spacer()
                 if busy {
                     ProgressView().controlSize(.small)
@@ -112,7 +113,7 @@ struct PoidhBrowser: View {
                         .accessibilityIdentifier("cloak.poidh.load")
                 }
             }
-            if compact { provenance(now: now) }
+            if compact { provenance(now: now, review: review) }
             if connection == .needsTor {
                 InlineStartTorBanner(message: "Start Tor to read public POIDH data.")
             } else if case .blocked(let offline, let disallowed, _) = connection, let reason = connection.blockMessage {
@@ -141,14 +142,23 @@ struct PoidhBrowser: View {
         .frame(maxWidth: .infinity, alignment: .leading).background(.bar)
     }
 
-    private func provenance(now: Date) -> some View {
-        TMFlowLayout(spacing: 6) {
+    private func provenance(now: Date, review: [PoidhBounty]) -> some View {
+        let statuses = review.compactMap { store.verifications[$0.id]?.status }
+        let allVerified = !review.isEmpty && statuses.count == review.count && statuses.allSatisfy { $0 == "verified" }
+        let anyMismatch = statuses.contains("mismatch")
+        return TMFlowLayout(spacing: 6) {
             StatusPill("Indexed", .working, symbol: "list.bullet").fixedSize()
             connection.statusPill.fixedSize()
             if let page = store.page, networkNotice != nil || store.failure != nil || now.timeIntervalSince(page.received) >= 600 {
                 StatusPill("Last known · \(page.received.formatted(date: .omitted, time: .shortened))", .attention).fixedSize()
             }
-            Text("No chain confirmation").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if allVerified {
+                StatusPill("Chain-verified", .ready, symbol: "checkmark.shield").fixedSize()
+            } else if anyMismatch {
+                StatusPill("Chain mismatch", .blocked, symbol: "exclamationmark.triangle").fixedSize()
+            } else {
+                Text("No chain confirmation").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -499,7 +509,7 @@ struct PoidhBrowser: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            Task { await store.preflightProofFile(for: bountyID, sourcePath: url.path, privateTerms: policy.privateTerms) }
+            Task { await store.preflightProofFile(for: bountyID, sourcePath: url.path, policy: policy) }
         }
     }
 
@@ -507,7 +517,7 @@ struct PoidhBrowser: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "scrubbed-\(suggestedName)"
         if panel.runModal() == .OK, let dest = panel.url {
-            Task { await store.preflightProofFile(for: bountyID, sourcePath: sourcePath, exportPath: dest.path, privateTerms: policy.privateTerms) }
+            Task { await store.preflightProofFile(for: bountyID, sourcePath: sourcePath, exportPath: dest.path, policy: policy) }
         }
     }
 }

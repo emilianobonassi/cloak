@@ -2598,101 +2598,66 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
 fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
     use cloak_core::poidh::{
         PoidhCanonicalId, PoidhError, PoidhExpectedSnapshot, PoidhMcpContext, PoidhNetwork,
-        PoidhRpcPolicy, dispatch_poidh_mcp_tool, poidh_v3_contract_registry, preflight_proof_file,
-        query_pending_withdrawals, validate_proof_url, verify_bounty_on_chain,
+        PoidhRpcPolicy, dispatch_poidh_mcp_tool, evaluate_poidh_egress,
+        poidh_v3_contract_registry, preflight_proof_file, query_pending_withdrawals,
+        validate_proof_url, verify_bounty_on_chain,
     };
     let map_err = |e: PoidhError| FfiError::new(e.code(), e.to_string());
     let build_policy = |sp: Option<SecurityProfile>, off: bool, prefer_tor: bool, tor_socks_proxy: Option<String>| {
         let (profile, offline) = effective_science_policy(sp.unwrap_or(SecurityProfile::LocalOnly), off);
-        PoidhRpcPolicy {
-            profile,
-            offline,
-            prefer_tor,
-            tor_socks_proxy,
-            rpc_url_override: None,
-            allow_loopback_rpc_for_test: false,
-        }
+        PoidhRpcPolicy { profile, offline, prefer_tor, tor_socks_proxy, rpc_url_override: None, allow_loopback_rpc_for_test: false }
     };
+    let resolve_dir = |dir: Option<PathBuf>| dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(default_data_dir);
     match op {
         "poidh.status" => {
             let p = ffi_params!(default params;
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
+                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
+                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
             );
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let egress = cloak_core::app_platform::evaluate_egress_policy_with_proxy(
-                policy.profile,
-                policy.offline,
-                policy.prefer_tor,
-                policy.tor_socks_proxy.as_deref(),
-                cloak_core::EgressTransport::HttpsTorCapable,
-            );
+            let pol = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
             Ok(json!({
-                "readOnly": true,
-                "canSign": false,
-                "canSubmit": false,
-                "egress": egress,
+                "readOnly": true, "canSign": false, "canSubmit": false,
+                "egress": evaluate_poidh_egress(pol.profile, pol.offline, pol.prefer_tor, pol.tor_socks_proxy.as_deref()),
                 "contracts": poidh_v3_contract_registry(),
             }))
         }
         "poidh.verify_bounty" => {
             let p = ffi_params!(params;
-                url: String,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-                expected_issuer: Option<String>,
-                expected_amount_wei: Option<String>,
-                expected_stage: Option<String>,
+                url: String, security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
+                tor_socks_proxy: Option<String>, expected_issuer: Option<String>,
+                expected_amount_wei: Option<String>, expected_stage: Option<String>,
             );
             let id = PoidhCanonicalId::parse_link(&p.url).map_err(map_err)?;
-            let expected = PoidhExpectedSnapshot {
-                issuer: p.expected_issuer,
-                amount_wei: p.expected_amount_wei,
-                stage: p.expected_stage,
-            };
+            let expected = PoidhExpectedSnapshot { issuer: p.expected_issuer, amount_wei: p.expected_amount_wei, stage: p.expected_stage };
             let has_exp = expected.issuer.is_some() || expected.amount_wei.is_some() || expected.stage.is_some();
             let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime()
-                .block_on(verify_bounty_on_chain(&id, has_exp.then_some(&expected), &policy))
-                .map_err(map_err)?)
+            val(ffi_runtime().block_on(verify_bounty_on_chain(&id, has_exp.then_some(&expected), &policy)).map_err(map_err)?)
         }
         "poidh.pending_withdrawals" => {
             let p = ffi_params!(params;
-                network: String,
-                address: String,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
+                network: String, address: String, security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
                 tor_socks_proxy: Option<String>,
             );
             let network = PoidhNetwork::parse_slug(&p.network).map_err(map_err)?;
             let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime()
-                .block_on(query_pending_withdrawals(network, &p.address, &policy))
-                .map_err(map_err)?)
+            val(ffi_runtime().block_on(query_pending_withdrawals(network, &p.address, &policy)).map_err(map_err)?)
         }
         "poidh.preflight_proof" => {
             let p = ffi_params!(default params;
-                file_path: Option<PathBuf>,
-                export_path: Option<PathBuf>,
-                proof_url: Option<String>,
-                #[serde(default)] private_terms: Vec<String>,
+                data_dir: Option<PathBuf>, file_path: Option<PathBuf>, export_path: Option<PathBuf>,
+                proof_url: Option<String>, #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<[String; 2]>,
             );
+            let dir = resolve_dir(p.data_dir);
             let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
             let url_report = match p.proof_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(u) => Some(validate_proof_url(u).map_err(map_err)?),
                 None => None,
             };
             let file_report = match p.file_path.as_deref() {
-                Some(fp) => Some(
-                    preflight_proof_file(fp, &p.private_terms, &corpus, p.export_path.as_deref())
-                        .map_err(map_err)?,
-                ),
+                Some(fp) => Some(preflight_proof_file(&dir, fp, &p.private_terms, &corpus, p.export_path.as_deref()).map_err(map_err)?),
                 None => None,
             };
             if url_report.is_none() && file_report.is_none() {
@@ -2702,39 +2667,25 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
         }
         "poidh.mcp_call" => {
             let p = ffi_params!(params;
-                name: String,
-                #[serde(default)] arguments: Value,
-                #[serde(default)] is_remote: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_port: Option<u16>,
-                tor_socks_unix_path: Option<String>,
-                #[serde(default)] private_terms: Vec<String>,
-                #[serde(default)] private_corpus: Vec<[String; 2]>,
+                name: String, #[serde(default)] arguments: Value, #[serde(default)] is_remote: bool,
+                data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
+                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>,
+                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<[String; 2]>,
             );
-            let (profile, offline) = effective_science_policy(
-                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-                p.offline_session_enforced,
-            );
+            let (profile, offline) = effective_science_policy(p.security_profile.unwrap_or(SecurityProfile::LocalOnly), p.offline_session_enforced);
             cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, Some(profile), offline)
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
-            let tor_proxy = p
-                .tor_socks_unix_path
-                .filter(|s| !s.trim().is_empty())
+            let dir = resolve_dir(p.data_dir);
+            let tor_proxy = p.tor_socks_unix_path.filter(|s| !s.trim().is_empty())
                 .or_else(|| p.tor_socks_port.map(|port| format!("socks5h://127.0.0.1:{port}")));
             let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
             let ctx = PoidhMcpContext {
-                is_remote: p.is_remote,
-                security_profile: profile,
-                offline,
-                prefer_tor: p.prefer_tor,
-                tor_socks_proxy: tor_proxy.as_deref(),
-                private_terms: &p.private_terms,
-                private_corpus: &corpus,
+                data_dir: &dir, is_remote: p.is_remote, security_profile: profile, offline,
+                prefer_tor: p.prefer_tor, tor_socks_proxy: tor_proxy.as_deref(),
+                private_terms: &p.private_terms, private_corpus: &corpus,
             };
-            ffi_runtime()
-                .block_on(dispatch_poidh_mcp_tool(&p.name, &p.arguments, &ctx))
+            ffi_runtime().block_on(dispatch_poidh_mcp_tool(&p.name, &p.arguments, &ctx))
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported poidh op: {op}"))),
