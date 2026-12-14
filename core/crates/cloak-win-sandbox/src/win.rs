@@ -545,7 +545,10 @@ pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, Sa
     si_ex.lpAttributeList = attr_list.as_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
-    let flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    // Use `DETACHED_PROCESS` (not `CREATE_NO_WINDOW`) so console workers (`node.exe`, Rust helpers)
+    // do not spawn `conhost.exe` during `kernelbase.dll` init, which `ACTIVE_PROCESS = 1` and
+    // `CHILD_PROCESS_RESTRICTED` would otherwise reject with `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
+    let flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT;
     let created = unsafe {
         CreateProcessW(
             exe_w.as_ptr(), cmdline.as_mut_ptr(), ptr::null(), ptr::null(), 1, flags,
