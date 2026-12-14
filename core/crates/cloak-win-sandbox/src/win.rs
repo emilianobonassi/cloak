@@ -395,8 +395,8 @@ fn create_confined_job(spec: &AppContainerSpawnSpec) -> Result<SendHandle, Sandb
 fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Result<RwAclGuard, SandboxError> {
     // Validate ALL readonly and readwrite paths BEFORE mutating any NTFS ACL.
     let mut ro_dirs: Vec<PathBuf> = spec.readonly_dirs.iter().map(|d| canonical_safe_path(d, true)).collect::<Result<_, _>>()?;
-    if let Some(exe_dir) = exe.parent() && !ro_dirs.iter().any(|d| d == exe_dir) {
-        ro_dirs.push(exe_dir.to_path_buf());
+    if let Some(exe_dir) = exe.parent().map(Path::to_path_buf) && !ro_dirs.contains(&exe_dir) {
+        ro_dirs.push(exe_dir);
     }
     for dir in &ro_dirs {
         if !is_system_readonly_dir(dir) && is_forbidden_broad_root(dir) {
@@ -484,8 +484,9 @@ pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, Sa
             env_block.as_ptr().cast(), cwd_w.as_ptr(), &raw const si_ex.StartupInfo, &raw mut pi,
         )
     };
+    let create_res = win_ok(created, "CreateProcessW");
     drop((attr_list, child_handles));
-    win_ok(created, "CreateProcessW")?;
+    create_res?;
 
     let (proc_guard, thread_guard) = (SendHandle(pi.hProcess), SendHandle(pi.hThread));
     let finish = (|| -> Result<SendHandle, SandboxError> {

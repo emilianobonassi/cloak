@@ -34,6 +34,18 @@ use std::time::Duration;
 
 const SYSTEM_ROOT_DEFAULTS: [&str; 3] = [r"c:\windows", r"c:\program files", r"c:\program files (x86)"];
 const SYSTEM_ROOT_VARS: [&str; 4] = ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"];
+const SAFE_HOST_ENV_ALLOWLIST: [&str; 10] = [
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
 
 /// Strictly isolated per-feature AppContainer profile identity (distinct derived SID per class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,7 +271,7 @@ pub fn is_forbidden_broad_root(path: &Path) -> bool {
         return true;
     }
     let vars = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"];
-    env_roots(&vars).iter().any(|r| norm == *r)
+    env_roots(&vars).contains(&norm)
         || env_roots(&["LOCALAPPDATA", "APPDATA"]).iter().any(|r| norm == format!(r"{r}\regents\cloak"))
         || env_roots(&["USERPROFILE"]).iter().any(|r| norm == format!(r"{r}\.cloak"))
 }
@@ -324,17 +336,43 @@ pub fn build_windows_command_line(exe: &Path, args: &[OsString]) -> Result<Vec<u
 }
 
 /// Builds the minimal sanitized base environment for AppContainer children.
+///
+/// Copies only the non-secret Windows OS/profile allowlist required by `CreateProcessW`'s
+/// AppContainer environment setup (`BasepAppContainerEnvironmentExtension` fails with
+/// `ERROR_ENVVAR_NOT_FOUND` (203) if `LOCALAPPDATA`/`USERPROFILE`/`TEMP`/`TMP` are missing),
+/// locks `PATH` to `<SystemRoot>\System32`, and redirects `TEMP`/`TMP` to `readwrite_dirs[0]`.
 pub fn default_minimal_env(readwrite_dirs: &[PathBuf]) -> Vec<(OsString, OsString)> {
     let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| sys_root.clone());
+    let sys_drive = std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:"));
     let mut env = vec![
         (OsString::from("SystemRoot"), sys_root.clone()),
         (OsString::from("WINDIR"), windir),
+        (OsString::from("SystemDrive"), sys_drive),
         (OsString::from("PATH"), PathBuf::from(&sys_root).join("System32").into_os_string()),
     ];
+    let (mut has_temp, mut has_tmp) = (false, false);
+    for key in SAFE_HOST_ENV_ALLOWLIST {
+        if matches!(key, "SystemRoot" | "WINDIR" | "SystemDrive") {
+            continue;
+        }
+        if let Some(val) = std::env::var_os(key) {
+            has_temp |= key == "TEMP";
+            has_tmp |= key == "TMP";
+            env.push((OsString::from(key), val));
+        }
+    }
     if let Some(scratch) = readwrite_dirs.first() {
         let val = scratch.as_os_str().to_os_string();
         env.extend([(OsString::from("TEMP"), val.clone()), (OsString::from("TMP"), val)]);
+    } else {
+        let fallback = PathBuf::from(&sys_root).join("Temp").into_os_string();
+        if !has_temp {
+            env.push((OsString::from("TEMP"), fallback.clone()));
+        }
+        if !has_tmp {
+            env.push((OsString::from("TMP"), fallback));
+        }
     }
     env
 }
@@ -435,5 +473,18 @@ mod tests {
         let entries: Vec<&str> = text.split('\0').collect();
         assert_eq!(entries, vec!["NODE_NO_WARNINGS=1", r"path=C:\Custom", r"SystemRoot=C:\Windows"]);
         assert!(build_unicode_env_block(&[], &[(OsString::from("BAD=KEY"), OsString::from("1"))]).is_err());
+    }
+
+    #[test]
+    fn default_minimal_env_locks_path_redirects_temp_and_excludes_secrets() {
+        let scratch = PathBuf::from(r"C:\CloakWorkers\scratch\job-1");
+        let block = build_unicode_env_block(&default_minimal_env(&[scratch]), &[]).unwrap();
+        let text = String::from_utf16(&block[..block.len() - 2]).unwrap();
+        let entries: Vec<&str> = text.split('\0').collect();
+        assert!(entries.iter().any(|e| e.starts_with("SystemRoot=")));
+        assert!(entries.iter().any(|e| e.starts_with("PATH=") && e.ends_with("System32")));
+        assert!(entries.contains(&r"TEMP=C:\CloakWorkers\scratch\job-1"));
+        assert!(entries.contains(&r"TMP=C:\CloakWorkers\scratch\job-1"));
+        assert!(!entries.iter().any(|e| e.starts_with("CLOAK_") || e.starts_with("GITHUB_")));
     }
 }
