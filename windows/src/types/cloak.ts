@@ -291,7 +291,7 @@ export type TaskmarketErrorClass = "approvalRequired" | "grantExpired" | "policy
 export interface TaskmarketOperationDto {
   opId: string; kind: TaskmarketOpKind; phase: TaskmarketOpPhase;
   chainId: number; taskId: string | null; workerAddress: string | null; submissionId: string | null; artifactId: string | null; artifactIds?: string[]; approvedArtifactSha256: string | null;
-  idempotencyKey: string; requestPath?: string; requestBodyJson?: string; approvalSummary: string; exactEffect: string; approvedByHuman: boolean; biometricVerified?: boolean; approvedAt?: string | null; approvalExpiresAt?: string | null; inspectedTermsDigest?: string | null; acceptanceScope?: string | null; proposedBy?: string | null;
+  idempotencyKey: string; requestPath?: string; requestBodyJson?: string; approvalSummary: string; exactEffect: string; approvedByHuman: boolean; biometricVerified?: boolean; approvedAt?: string | null; approvalExpiresAt?: string | null; inspectedTermsDigest?: string | null; acceptanceScope?: string | null; proposedBy?: string | null; proposalHash?: string | null; policyEpoch?: number | null;
   approvedMaxMicroUsd: number; escrowMicroUsd: number; feeCeilingMicroUsd: number; paymentTxHash?: string | null; remoteIntentId?: string | null; remoteIntentStatus?: string | null; refundTxHash?: string | null;
   paymentOutcome: TaskmarketOutcomeTrack; taskActionOutcome: TaskmarketOutcomeTrack; indexingOutcome: TaskmarketOutcomeTrack; refundOutcome: TaskmarketOutcomeTrack;
   errorClass?: TaskmarketErrorClass | null; financialCertainty?: TaskmarketFinancialCertainty; retryAfterSecs?: number | null;
@@ -363,7 +363,7 @@ export interface TaskmarketSnapshotDto {
   events: Array<{ id: string; kind: string; taskId: string | null; address: string | null; chainId: number | null; createdAt: string | null; payload: unknown }>;
   queuedNotificationIds: string[]; spendSnapshot: SpendSnapshot; lastSpendPersistenceError: string | null;
   modelLeaderboard: Array<{ harnessId?: string | null; modelId: string; adapterId: string | null; category: string; attempts: number; accepted: number; acceptRatePct: number; avgRating?: number; totalNetProfitMicroUsd: number; netUsdPerHour: number }>;
-  playbookCount: number; hasLegalReceipt?: boolean; taskBudgets?: Record<string, TaskmarketMarginBudgetDto>; cleanRooms?: TaskmarketCleanRoomSummaryDto[]; holdoutSuites?: TaskmarketHoldoutSuiteSummaryDto[]; loraCandidates?: TaskmarketLoraCandidateDto[]; promotedAdapters?: TaskmarketPromotedAdapterDto[]; deadEnds?: TaskmarketDeadEndDto[]; scoutAlerts?: TaskmarketScoutAlertDto[]; platformIsolation?: { platform: string; available: string[]; note: string; sandboxSummary?: string | null; fullWorkerSandbox?: boolean; ownerAuthMode?: "windowsHello" | "linuxPolkit" | "holdToConfirm" | string };
+  playbookCount: number; hasLegalReceipt?: boolean; policyEpoch?: number; postureHash?: string; taskBudgets?: Record<string, TaskmarketMarginBudgetDto>; cleanRooms?: TaskmarketCleanRoomSummaryDto[]; holdoutSuites?: TaskmarketHoldoutSuiteSummaryDto[]; loraCandidates?: TaskmarketLoraCandidateDto[]; promotedAdapters?: TaskmarketPromotedAdapterDto[]; deadEnds?: TaskmarketDeadEndDto[]; scoutAlerts?: TaskmarketScoutAlertDto[]; platformIsolation?: { platform: string; available: string[]; note: string; sandboxSummary?: string | null; fullWorkerSandbox?: boolean; ownerAuthMode?: "windowsHello" | "linuxPolkit" | "osAuthUnavailable" | string; ownerAuthFailClosed?: boolean };
 }
 
 // Metadata tables & domain helpers

@@ -23,12 +23,12 @@ const RAIL_META = {
   railgun: { label: "RAILGUN 0zk (Ethereum)", short: "0zk", network: "ethereum" as const, chainId: 1, minEth: 0.003, gasNote: "Gas note (Ethereum): ETH shields directly into RAILGUN 0zk. USDC requires ETH gas on that same staging address (not from your main wallet)." },
 };
 
-export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", initialDest, torRunning, securityProfile, onClose, onStartTor, onOpenGeneral, onCompleted, onAnnounce }: {
-  open: boolean; initialSourceKind?: CloakBaseWalletDto["kind"] | "darkbloom"; initialDest?: string | null; torRunning: boolean; securityProfile: SecurityProfile;
+export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", initialDest, torRunning, securityProfile, platform, policyEpoch, onClose, onStartTor, onOpenGeneral, onCompleted, onAnnounce }: {
+  open: boolean; initialSourceKind?: CloakBaseWalletDto["kind"] | "darkbloom"; initialDest?: string | null; torRunning: boolean; securityProfile: SecurityProfile; platform?: string; policyEpoch?: number;
   onClose: () => void; onStartTor?: () => void; onOpenGeneral?: () => void; onCompleted?: (info: { rail: "ppv2" | "railgun"; network: "base" | "ethereum"; amount: string }) => void; onAnnounce: (msg: string) => void;
 }) {
   const [rail, setRail] = useLocalStorageState<"ppv2" | "railgun">("cloak.privateDepositRail.v1", "ppv2", savedRail), [railAdvOpen, setRailAdvOpen] = useState(false);
-  const [wallets, setWallets] = useState<CloakBaseWalletDto[]>([]), [srcKind, setSrcKind] = useState<string>(initialSourceKind);
+  const [wallets, setWallets] = useState<CloakBaseWalletDto[]>([]), [srcKind, setSrcKind] = useState<string>(initialSourceKind), [liveEpoch, setLiveEpoch] = useState<number | undefined>(policyEpoch);
   const [dest, setDest] = useState(initialDest ?? ""), [amount, setAmount] = useState("10.00"), [useGaslessEth, setUseGaslessEth] = useState(false);
   const [freshDbDest, setFreshDbDest] = useState<string | null>(null), [dbVaults, setDbVaults] = useState<EphemeralVaultStatusDto[]>([]), [own0zk, setOwn0zk] = useState<string | null>(null);
   const [step1Receipt, setStep1Receipt] = useState<{ ref: string; detail: string; next: { rail: "ppv2" | "railgun"; network: "base" | "ethereum"; amount: string } } | null>(null);
@@ -40,8 +40,10 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
 
   const loadDbVaults = async () => { const r = await shieldedWalletIpc.ephemeralVaults().catch(() => null); if (r?.vaults) setDbVaults(r.vaults.filter((v) => v.target.toLowerCase().includes("darkbloom") && v.status !== "swept")); };
   const loadSources = () => op.run("load", async () => {
-    const [{ wallets: list = [] }, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] })), shieldedWalletIpc.status().catch(() => null)]);
+    const [baseRes, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[]; policyEpoch?: number }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] as CloakBaseWalletDto[], policyEpoch: undefined })), shieldedWalletIpc.status().catch(() => null)]);
+    const list = baseRes.wallets ?? [];
     setWallets(list);
+    if (typeof baseRes.policyEpoch === "number") setLiveEpoch(baseRes.policyEpoch);
     if (!initialDest && shRes?.opened?.publicAddress) setDest(shRes.opened.publicAddress);
     if (shRes?.opened?.privateAddress) setOwn0zk(shRes.opened.privateAddress);
     if (initialSourceKind !== "darkbloom") setSrcKind((list.find((w) => w.kind === initialSourceKind) ?? list[0])?.kind ?? initialSourceKind);
@@ -84,12 +86,13 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
     if (bad || !micros) return op.setError(bad!);
     return op.run("submit", async () => {
       const sourceKind = active?.kind ?? srcKind, to = dest.trim(), floor = formatMicroFloor(micros);
+      const expectedPolicyEpoch = liveEpoch ?? policyEpoch;
       const out = useRelay
-        ? await cloakIpc.taskmarketAction<{ requestId: string; amountOutFormatted: string }>("relay_base_permit_tor", { sourceKind, to, destinationAsset: "ETH", amountMicroUsd: micros }).then((r) => {
+        ? await cloakIpc.taskmarketAction<{ requestId: string; amountOutFormatted: string }>("relay_base_permit_tor", { sourceKind, to, destinationAsset: "ETH", amountMicroUsd: micros, ...(expectedPolicyEpoch != null ? { expectedPolicyEpoch } : {}) }).then((r) => {
           const clean = snapToCleanBucket(Number(r.amountOutFormatted), "ETH")?.suggested ?? r.amountOutFormatted;
           return { ref: r.requestId, summary: `Bridged $${floor} Base USDC → ~${r.amountOutFormatted} ETH gaslessly over Tor to your public staging address (~5–30s fill).`, bucket: `${clean} ETH`, next: { rail, network: "ethereum" as const, amount: clean } };
         })
-        : await cloakIpc.taskmarketAction<{ txHash: string }>("base_transfer_tor", { sourceKind, chainId: 8453, to, asset: "USDC", amountAtomic: String(micros) }).then((r) => {
+        : await cloakIpc.taskmarketAction<{ txHash: string }>("base_transfer_tor", { sourceKind, chainId: 8453, to, asset: "USDC", amountAtomic: String(micros), ...(expectedPolicyEpoch != null ? { expectedPolicyEpoch } : {}) }).then((r) => {
           const clean = snapToCleanBucket(micros / 1e6, "USDC")?.suggested ?? floor;
           return { ref: r.txHash, summary: `Transferred $${floor} Base USDC publicly over Tor to your staging address.`, bucket: `${clean} USDC`, next: { rail: "ppv2" as const, network: "base" as const, amount: clean } };
         });
@@ -105,7 +108,7 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
     return <ItemRow key={v.addressIndex} className="rounded border border-hairline bg-card px-2.5 py-1.5" primary={<>Vault #{v.addressIndex} <code className="font-mono-cloak font-normal text-sec">{shortMiddle(v.ephemeralAddress, 8, 6)}</code></>} secondary={<><p className="tabular-nums">{balLine}</p>{!canShield && v.sweepBlockedReason && <p className="text-[10.5px] text-warn">{v.sweepBlockedReason}</p>}</>} actions={canShield ? <button type="button" className="cloak-btn-primary py-1 text-[11px]" disabled={!gateOk || sweeping} onClick={() => void shieldDbVault(v)}>{op.isBusy(`sweep:${v.addressIndex}`) ? "Shielding…" : `Step 2: Shield into ${meta.short}`}</button> : <span className="text-[11px] text-sec">{v.sweepBlockedReason ? "Blocked" : "Awaiting payout"}</span>} />;
   };
   return (
-    <Modal maxWidth="max-w-lg" open={open} busy={busy} title="Deposit into Private Funds" subtitle="2-step deposit over Tor: Step 1 transfers publicly to staging, Step 2 shields into the pool." onClose={() => !busy && onClose()}
+    <Modal maxWidth="max-w-lg" open={open} busy={busy} title="Deposit into Private Funds" subtitle={`2-step deposit over Tor: Step 1 prompts ${platform === "linux" ? "Linux Polkit" : "Windows Hello"} to transfer publicly to staging, Step 2 shields into the pool.`} onClose={() => !busy && onClose()}
       footer={<div className="flex justify-end gap-2"><button type="button" className="cloak-btn-secondary" disabled={busy} onClick={onClose}>Close</button>{!isDarkbloom && !step1Receipt && <button type="button" className="cloak-btn-primary" disabled={busy || !gateOk || !active} onClick={() => void submit()}>{busy ? "Submitting Step 1 over Tor…" : useRelay ? "Step 1: Bridge to Staging (Tor · $0 ETH)" : "Step 1: Transfer to Staging (Tor)"}</button>}</div>}>
       <div data-testid="cloak-send-private-modal" className="space-y-3 text-[12.5px]">
         <div className="space-y-1.5 rounded-[8px] border border-hairline bg-subtle p-2.5">

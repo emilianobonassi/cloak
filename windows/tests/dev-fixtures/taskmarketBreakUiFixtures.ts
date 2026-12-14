@@ -260,6 +260,7 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
     playbookCount: 1284, hasLegalReceipt: false,
     platformIsolation: makeIsolation(platform, paths.isolationNote, {
       ownerAuthMode: platform === "linux" ? "linuxPolkit" : "windowsHello",
+      ownerAuthFailClosed: true,
       sandboxSummary: platform === "linux" ? "Landlock ABI v4 · bubblewrap /usr/bin/bwrap · Ubuntu AppArmor restricts unprivileged userns" : null,
       fullWorkerSandbox: false,
     }),

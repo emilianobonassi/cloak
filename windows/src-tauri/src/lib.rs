@@ -65,7 +65,7 @@ mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; 
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data; mod orbio; mod parity_070; mod phone_companion; mod pins; mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
-mod shielded_phase3; mod shielded_wallet; mod supertonic; mod trust_proofs;
+mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
 
@@ -276,7 +276,9 @@ pub struct CloakRuntime {
     pub(crate) phone_companion: Arc<phone_companion::PhoneCompanionRuntime>,
     pub(crate) tempo_gate: Arc<tokio::sync::Mutex<()>>, pub(crate) surplus_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) venice_top_up_gate: Arc<tokio::sync::Mutex<()>>, pub(crate) cctp_mint_gate: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) taskmarket_gate: Arc<tokio::sync::Mutex<()>>, app_handle: Arc<std::sync::OnceLock<AppHandle>>, vm_memory_reclaimed: AtomicBool,
+    pub(crate) taskmarket_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) taskmarket_attestations: taskmarket_auth::TaskmarketOwnerAttestations,
+    app_handle: Arc<std::sync::OnceLock<AppHandle>>, vm_memory_reclaimed: AtomicBool,
     hyperv_ready_cache: Mutex<Option<(Instant, bool)>>,
 }
 
@@ -487,7 +489,8 @@ impl CloakRuntime {
             guest_tor: Default::default(), chat_turns: Default::default(), chat_identities: Default::default(), downloads: Default::default(),
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
-            venice_top_up_gate, cctp_mint_gate: Arc::new(tokio::sync::Mutex::new(())), taskmarket_gate, app_handle, vm_memory_reclaimed: AtomicBool::new(false),
+            venice_top_up_gate, cctp_mint_gate: Arc::new(tokio::sync::Mutex::new(())), taskmarket_gate,
+            taskmarket_attestations: Default::default(), app_handle, vm_memory_reclaimed: AtomicBool::new(false),
             hyperv_ready_cache: Mutex::new(None),
         }
     }
@@ -3493,8 +3496,9 @@ async fn show_gguf_model(model_id: String, app: AppHandle, runtime: State<'_, Ar
 }
 
 fn tm_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> { serde_json::to_value(v).map_err(|e| AppError::Runtime(e.to_string())) }
-fn taskmarket_snapshot_json(c: &cloak_core::TaskmarketController) -> Result<Value, AppError> {
+fn taskmarket_snapshot_json(rt: &CloakRuntime, cfg: &CloakConfig, c: &cloak_core::TaskmarketController) -> Result<Value, AppError> {
     let mut v = tm_val(c.snapshot())?;
+    let live = taskmarket_auth::observe_live_policy(rt, cfg)?;
     if let Some(o) = v.as_object_mut() {
         let (note, sandbox_summary, full_worker_sandbox) = {
             #[cfg(target_os = "linux")]
@@ -3519,18 +3523,13 @@ fn taskmarket_snapshot_json(c: &cloak_core::TaskmarketController) -> Result<Valu
             "untrustedCommandChecksEnabled": false,
             "fullWorkerSandbox": full_worker_sandbox,
             "sandboxSummary": sandbox_summary,
-            "ownerAuthMode": if cfg!(windows) { "windowsHello" } else if cfg!(target_os = "linux") { "linuxPolkit" } else { "holdToConfirm" },
+            "ownerAuthMode": taskmarket_auth::owner_auth_mode_wire(),
+            "ownerAuthFailClosed": true,
             "note": note,
         }));
     }
+    taskmarket_auth::attach_snapshot_bindings(&mut v, c, &live)?;
     Ok(v)
-}
-
-fn is_owner_auth_unavailable_error(msg: &str) -> bool {
-    let l = msg.to_ascii_lowercase();
-    ["isn't set up", "isn't installed", "no authentication agent", "couldn't show an authentication prompt", "requires os owner re-authentication"]
-        .iter()
-        .any(|needle| l.contains(needle))
 }
 
 #[derive(serde::Deserialize)]
@@ -3554,7 +3553,9 @@ pub(crate) async fn run_taskmarket_action(rt: &CloakRuntime, action: &str, param
     run_taskmarket_action_with_app(rt, None, action, params).await
 }
 
-pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Option<&AppHandle>, action: &str, params: Value) -> Result<Value, AppError> {
+pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Option<&AppHandle>, action: &str, mut params: Value) -> Result<Value, AppError> {
+    let action = taskmarket_auth::canonical_action_alias(action);
+    let expected_binding = taskmarket_auth::extract_and_strip_binding(&mut params);
     if matches!(action, "recommend_model" | "recommend_models_batch") {
         let data_dir = rt.data_dir.clone();
         let action_owned = action.to_string();
@@ -3575,6 +3576,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         .await
         .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
+    let live_policy = taskmarket_auth::observe_live_policy(rt, &cfg)?;
     let (profile, tor_port, tor_unix) = (cfg.security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
     let effective_port = c.config.tor_socks_port.or(tor_port);
     if c.config.security_profile != profile || c.config.tor_socks_port != effective_port || c.config.tor_socks_unix_path != tor_unix {
@@ -3582,6 +3584,8 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         let _ = c.save_config();
     }
     if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
+        taskmarket_auth::authorize_shared_action(rt, app, &c, action, &params, &expected_binding, &live_policy).await?;
+        let cancel_op_id = (action == "cancel_op").then(|| taskmarket_auth::parse_op_id(&params).ok()).flatten();
         let corpus = matches!(action, "stage_and_check_artifact" | "abstract_task" | "draft_task_request")
             .then(|| build_taskmarket_local_corpus(rt, &cfg))
             .unwrap_or_default();
@@ -3594,9 +3598,17 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             default_caller_label: Some("desktop-owner"),
             fallback_private_corpus: &corpus,
         };
-        if let Some(val) = cloak_core::taskmarket::dispatch_taskmarket_action(&mut c, &rt.data_dir, action, params, &ctx).await
+        if let Some(mut val) = cloak_core::taskmarket::dispatch_taskmarket_action(&mut c, &rt.data_dir, action, params, &ctx).await
             .map_err(|e| match e { cloak_core::taskmarket::TaskmarketDispatchError::InvalidParams(m) => AppError::InvalidInput(m), cloak_core::taskmarket::TaskmarketDispatchError::Core(e) => AppError::from(e) })?
         {
+            if let Some(oid) = cancel_op_id { rt.taskmarket_attestations.invalidate(oid); }
+            if matches!(action, "prepare_op" | "prepare_create_task_from_draft" | "execute_op" | "retry_op" | "cancel_op")
+                && let Some(oid) = val.get("opId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+                && let Some(op) = c.journal.get(oid)
+            {
+                let post_policy = taskmarket_auth::observe_live_policy(rt, &rt.door_state.config())?;
+                taskmarket_auth::attach_op_binding(&mut val, &c, op, &post_policy)?;
+            }
             return Ok(val);
         }
         return Err(AppError::InvalidInput(format!("unsupported taskmarket action ({action})")));
@@ -3604,28 +3616,36 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
     let cmd: TaskmarketHostCmd = serde_json::from_value(json!({ "action": action, "params": if params.is_null() { json!({}) } else { params } }))
         .map_err(|e| AppError::InvalidInput(format!("invalid taskmarket action/params ({action}): {e}")))?;
     match cmd {
-        TaskmarketHostCmd::Snapshot(_) => taskmarket_snapshot_json(&c),
-        TaskmarketHostCmd::UpdateConfig(mut p) => { p.security_profile = Some(profile); if p.tor_socks_port.is_none() { p.tor_socks_port = Some(effective_port); } p.tor_socks_unix_path = Some(tor_unix); c.update_config(p)?; taskmarket_snapshot_json(&c) }
-        TaskmarketHostCmd::UpdateGrant(p) => { c.update_grant(p)?; taskmarket_snapshot_json(&c) }
+        TaskmarketHostCmd::Snapshot(_) => taskmarket_snapshot_json(rt, &cfg, &c),
+        TaskmarketHostCmd::UpdateConfig(mut p) => {
+            if app.is_some() && p.require_biometric_on_financial_ops == Some(false) {
+                return Err(AppError::Vault(format!(
+                    "{} verification is required fail-closed for consequential Taskmarket actions and cannot be disabled.",
+                    taskmarket_auth::owner_auth_os_label()
+                )));
+            }
+            p.security_profile = Some(profile); if p.tor_socks_port.is_none() { p.tor_socks_port = Some(effective_port); } p.tor_socks_unix_path = Some(tor_unix); c.update_config(p)?; taskmarket_snapshot_json(rt, &cfg, &c)
+        }
+        TaskmarketHostCmd::UpdateGrant(p) => { c.update_grant(p)?; taskmarket_snapshot_json(rt, &cfg, &c) }
         TaskmarketHostCmd::ApproveOp { op_id, artifact_id, biometric_verified } => {
-            let needs_os_auth = app.is_some()
-                && c.config.require_biometric_on_financial_ops
-                && c.journal.get(op_id).is_some_and(|op| op.kind.is_financial());
-            let verified = if needs_os_auth {
-                let prompt = format!(
-                    "Approve Taskmarket financial action: {}",
-                    c.journal.get(op_id).map_or("financial operation", |o| o.exact_effect.as_str())
-                );
-                match crate::funds::confirm_owner_for(app.expect("checked"), &prompt).await {
-                    Ok(true) => true,
-                    Ok(false) => return Err(AppError::Vault("OS owner authentication was cancelled — action was NOT approved.".into())),
-                    Err(err) if biometric_verified && is_owner_auth_unavailable_error(&err.to_string()) => true,
-                    Err(err) => return Err(err),
-                }
+            let op = c.journal.get(op_id).cloned().ok_or_else(|| AppError::NotFound(format!("Taskmarket op {op_id} not found")))?;
+            let proposal_hash = taskmarket_auth::op_proposal_hash(&c, &op, artifact_id.as_deref(), &live_policy)?;
+            taskmarket_auth::verify_expected_binding(&expected_binding, &proposal_hash, &live_policy, app.is_some())?;
+            let verified = if let Some(app_ref) = app {
+                let prompt = taskmarket_auth::build_op_prompt("Approve", &op, &proposal_hash, live_policy.policy_epoch);
+                taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
+                true
             } else {
                 biometric_verified
             };
-            tm_val(c.approve_op_with_biometric(op_id, artifact_id.as_deref(), verified)?)
+            let approved = c.approve_op_with_biometric(op_id, artifact_id.as_deref(), verified)?;
+            let post_hash = taskmarket_auth::op_proposal_hash(&c, &approved, None, &live_policy)?;
+            if app.is_some() {
+                rt.taskmarket_attestations.record(op_id, post_hash, &live_policy)?;
+            }
+            let mut out = tm_val(&approved)?;
+            taskmarket_auth::attach_op_binding(&mut out, &c, &approved, &live_policy)?;
+            Ok(out)
         }
         TaskmarketHostCmd::CloakBaseWallets(_) => {
             let mut items = Vec::new();
@@ -3642,24 +3662,45 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
                 let bal = if tor_ready { cloak_core::fetch_wallet_balance_with_unix(cloak_core::TASKMARKET_BASE_CHAIN_ID, &addr, profile, effective_port, tor_unix.as_deref(), true, None).await.ok() } else { None };
                 items.push(json!({ "kind": id, "group": group, "label": label, "address": addr, "stableMicroUsd": bal.as_ref().map(|b| b.stable_micro_usd).unwrap_or(0), "nativeWei": bal.as_ref().map(|b| b.native_wei.clone()).unwrap_or_else(|| "0".into()), "balanceChecked": bal.is_some() && bal.as_ref().and_then(|b| b.rpc_error.as_ref()).is_none() }));
             }
-            Ok(json!({ "wallets": items, "torReady": tor_ready }))
+            Ok(json!({ "wallets": items, "torReady": tor_ready, "policyEpoch": live_policy.policy_epoch }))
         }
         TaskmarketHostCmd::ReuseCloakWallet { kind } => {
+            let payload = json!({ "kind": kind });
+            let proposal_hash = taskmarket_auth::action_proposal_hash("reuse_cloak_wallet", &payload, &live_policy)?;
+            taskmarket_auth::verify_expected_binding(&expected_binding, &proposal_hash, &live_policy, false)?;
+            if let Some(app_ref) = app {
+                let prompt = taskmarket_auth::build_action_prompt(&format!("Reuse Cloak {kind} wallet for Taskmarket"), &proposal_hash, live_policy.policy_epoch);
+                taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
+            }
             let pk = load_cloud_wallet_key(rt, &kind, "unsupported Cloak wallet kind")?;
             tm_val(c.import_dedicated_wallet(pk.to_string())?)
         }
         TaskmarketHostCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
-            if let Some(app_ref) = app { funds::require_owner(app_ref, &format!("Send Base {asset} over Tor to Private Wallet ({to})"), "Owner authentication cancelled.").await?; }
             if gas_sponsor_kind.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                 return Err(AppError::InvalidInput("Cross-wallet gas sponsorship is disabled to prevent linking Work, Cloud, and Private Funds addresses on-chain. Use the gasless Tor permit bridge or fund this wallet directly.".into()));
             }
+            let eff_chain = chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID);
+            let payload = json!({ "sourceKind": source_kind, "chainId": eff_chain, "to": to, "asset": asset, "amountAtomic": amount_atomic });
+            let proposal_hash = taskmarket_auth::action_proposal_hash("base_transfer_tor", &payload, &live_policy)?;
+            taskmarket_auth::verify_expected_binding(&expected_binding, &proposal_hash, &live_policy, false)?;
+            if let Some(app_ref) = app {
+                let prompt = taskmarket_auth::build_action_prompt(&format!("Transfer Base {asset} over Tor to Private Funds staging"), &proposal_hash, live_policy.policy_epoch);
+                taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
+            }
             let signer = load_taskmarket_or_cloud_signer(rt, &c, source_kind.as_deref())?;
-            tm_val(cloak_core::send_base_transfer_over_tor_sponsored(&signer, None, chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &to, &asset, &amount_atomic, profile, effective_port, tor_unix.as_deref(), None).await?)
+            tm_val(cloak_core::send_base_transfer_over_tor_sponsored(&signer, None, eff_chain, &to, &asset, &amount_atomic, profile, effective_port, tor_unix.as_deref(), None).await?)
         }
         TaskmarketHostCmd::RelayBasePermitTor { source_kind, to, destination_asset, amount_micro_usd } => {
-            if let Some(app_ref) = app { funds::require_owner(app_ref, &format!("Bridge Base USDC gaslessly over Tor to Private Wallet ({to})"), "Owner authentication cancelled.").await?; }
+            let dest_asset = destination_asset.as_deref().unwrap_or("ETH");
+            let payload = json!({ "sourceKind": source_kind, "to": to, "destinationAsset": dest_asset, "amountMicroUsd": amount_micro_usd });
+            let proposal_hash = taskmarket_auth::action_proposal_hash("relay_base_permit_tor", &payload, &live_policy)?;
+            taskmarket_auth::verify_expected_binding(&expected_binding, &proposal_hash, &live_policy, false)?;
+            if let Some(app_ref) = app {
+                let prompt = taskmarket_auth::build_action_prompt(&format!("Bridge {} Base USDC over Tor to Private Funds staging", format_micro_usd(amount_micro_usd)), &proposal_hash, live_policy.policy_epoch);
+                taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
+            }
             let signer = load_taskmarket_or_cloud_signer(rt, &c, source_kind.as_deref())?;
-            tm_val(cloak_core::relay_base_usdc_permit_over_tor(&signer, &to, destination_asset.as_deref().unwrap_or("ETH"), amount_micro_usd, profile, effective_port, tor_unix.as_deref(), None).await?)
+            tm_val(cloak_core::relay_base_usdc_permit_over_tor(&signer, &to, dest_asset, amount_micro_usd, profile, effective_port, tor_unix.as_deref(), None).await?)
         }
         TaskmarketHostCmd::WireAgentMcp { tool_id } => {
             let tid = tool_id.trim(); let mcp_url = format!("http://127.0.0.1:{}/v1/context/mcp", rt.door_port());
@@ -3685,8 +3726,8 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             let tool = DetectedCodingTool { id: tool_id, name: spec_name, path: tool_path.unwrap_or_default(), wired: false, wsl: false };
             tm_val(cloak_core::build_harness_launch_plan(&tool, &workspace_path, &prompt_seed, &task_id, rt.door_port(), custom_template.as_deref()))
         }
-        TaskmarketHostCmd::AckNotifications { ids } => Ok(json!({ "cleared": c.acknowledge_notifications(&ids)?, "snapshot": taskmarket_snapshot_json(&c)? })),
-        TaskmarketHostCmd::ResetCorruptSpendLedger { carry_forward_spent_today_micro_usd } => { c.acknowledge_and_reset_corrupt_spend_ledger(carry_forward_spent_today_micro_usd)?; taskmarket_snapshot_json(&c) }
+        TaskmarketHostCmd::AckNotifications { ids } => Ok(json!({ "cleared": c.acknowledge_notifications(&ids)?, "snapshot": taskmarket_snapshot_json(rt, &cfg, &c)? })),
+        TaskmarketHostCmd::ResetCorruptSpendLedger { carry_forward_spent_today_micro_usd } => { c.acknowledge_and_reset_corrupt_spend_ledger(carry_forward_spent_today_micro_usd)?; taskmarket_snapshot_json(rt, &cfg, &c) }
         TaskmarketHostCmd::RunLocalDisclosureReview { base_url, model_id, draft_text, user_rule } => {
             let llama = rt.managed_llama.status();
             let eff_url = base_url.filter(|s| !s.trim().is_empty()).or(llama.base_url).or_else(|| cfg.local_server_url.clone()).ok_or_else(|| AppError::Runtime("No local model server is running on 127.0.0.1. Start a local model first to run $0 local disclosure review.".into()))?;
@@ -3696,7 +3737,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         }
         TaskmarketHostCmd::PollEvents { tracked_task_ids, caller_auth } => {
             let adp = c.build_adapter(0)?;
-            Ok(json!({ "added": c.poll_events(adp.as_ref(), &tracked_task_ids, caller_auth.as_ref()).await?, "snapshot": taskmarket_snapshot_json(&c)? }))
+            Ok(json!({ "added": c.poll_events(adp.as_ref(), &tracked_task_ids, caller_auth.as_ref()).await?, "snapshot": taskmarket_snapshot_json(rt, &cfg, &c)? }))
         }
     }
 }
@@ -5268,12 +5309,18 @@ mod tests {
         let snap = tm("update_config", json!({ "securityProfile": "privateCloud", "requireTor": false, "enabled": true })).await.unwrap();
         assert_eq!((&snap["config"]["securityProfile"], &snap["networkGate"]["allowed"], &snap["capabilities"]["xmtpEnabled"], &snap["platformIsolation"]["untrustedCommandChecksEnabled"]), (&json!("localOnly"), &json!(false), &json!(false), &json!(false)));
         assert!(snap["platformIsolation"]["ownerAuthMode"].is_string());
-        assert!(is_owner_auth_unavailable_error("Windows Hello isn't set up on this PC.") && is_owner_auth_unavailable_error("Linux Polkit (pkcheck) isn't installed") && !is_owner_auth_unavailable_error("OS owner authentication was cancelled"));
+        assert_eq!(snap["platformIsolation"]["ownerAuthFailClosed"], json!(true));
+        assert!(snap["policyEpoch"].as_u64().unwrap_or(0) >= 1);
         assert!(matches!(tm("browse_tasks", json!({})).await, Err(AppError::SecurityProfileBlocked(_))));
         let addr = "0x1111111111111111111111111111111111111111";
         assert_eq!((tm("pin_withdrawal", json!({ "chainId": 84532, "address": addr })).await.unwrap()["pinnedAddress"].as_str(), tm("verify_withdrawal", json!({ "chainId": 84532, "serverReported": addr })).await.unwrap()["verified"].as_bool()), (Some(addr), Some(true)));
         let op = tm("prepare_op", json!({ "kind": "acceptSubmission", "taskId": "task-42", "workerAddress": addr, "body": {}, "escrowMicroUsd": 250000, "feeCeilingMicroUsd": 10000 })).await.unwrap();
-        assert_eq!((op["phase"].as_str(), op["exactEffect"].as_str(), tm("approve_op", json!({ "opId": op["opId"], "biometricVerified": true })).await.unwrap()["biometricVerified"].as_bool()), (Some("prepared"), Some(cloak_core::ACCEPT_HONEST_EFFECT), Some(true)));
+        let prop_hash = op["proposalHash"].as_str().unwrap().to_string();
+        let prop_epoch = op["policyEpoch"].as_u64().unwrap();
+        assert!(prop_hash.starts_with("sha256:") && prop_epoch >= 1);
+        assert!(tm("approve_op", json!({ "opId": op["opId"], "expectedProposalHash": "sha256:0000", "expectedPolicyEpoch": prop_epoch })).await.is_err());
+        assert!(tm("approve_op", json!({ "opId": op["opId"], "expectedProposalHash": &prop_hash, "expectedPolicyEpoch": prop_epoch + 9 })).await.is_err());
+        assert_eq!((op["phase"].as_str(), op["exactEffect"].as_str(), tm("approve_op", json!({ "opId": op["opId"], "biometricVerified": true, "expectedProposalHash": &prop_hash, "expectedPolicyEpoch": prop_epoch })).await.unwrap()["biometricVerified"].as_bool()), (Some("prepared"), Some(cloak_core::ACCEPT_HONEST_EFFECT), Some(true)));
         let raw_task = json!({ "id": "tm-99", "title": "Solidity security audit", "description": "Audit vault", "tags": ["security", "solidity"], "rewardMicroUsd": 2000000 });
         assert_eq!(tm("recommend_model", json!({ "rawTask": raw_task, "hostRamGib": 32, "installedModels": ["inkling-mini-cyber-iq4"] })).await.unwrap()["modelId"], "inkling-mini-cyber-iq4");
         assert!(Path::new(tm("create_isolated_workspace", json!({ "rawTask": raw_task })).await.unwrap()["briefPath"].as_str().unwrap()).is_file());
