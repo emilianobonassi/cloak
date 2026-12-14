@@ -126,7 +126,7 @@
       "verificationEvidence": [
         "core/crates/cloak-core/src/memory_governor.rs#tests"
       ],
-      "statusTier": "implemented",
+      "statusTier": "enforced",
       "releaseDeltaNote": "Single admission authority across heavy models, KV growth, auxiliaries, provers, notebooks, VMs, and Work hosts under 5-tier priority."
     },
     {

@@ -331,18 +331,20 @@ pub use mcp_firewall::{
     McpSemanticRisk, evaluate_mcp_semantic_risk,
 };
 pub use memory_governor::{
-    AcquireHeavyPlan, AuxiliaryRuntimeKind, CancellationPhase, DEFAULT_AUXILIARY_IDLE_TIMEOUT,
+    AcquireAuxiliaryPlan, AcquireHeavyPlan, AcquireWorkLeasePlan, ActiveWorkLeaseInfo,
+    AdmissionDenied, AuxiliaryRuntimeKind, CancellationPhase, DEFAULT_AUXILIARY_IDLE_TIMEOUT,
     DEFAULT_DECISION_IDLE_TIMEOUT, DEFAULT_HEAVY_IDLE_TIMEOUT,
     DEFAULT_SIDECAR_PROVER_IDLE_TIMEOUT, DEFAULT_WEBVIEW_HIBERNATE_DELAY, HeavyModelKind,
-    LoadedHeavySlotInfo, MemoryGovernor, MemoryGovernorSnapshot, MemoryPressureLevel,
-    autofit_context_tokens, classify_linux_cgroup_events, classify_linux_meminfo,
-    classify_linux_psi, max_memory_pressure, moe_offload_override_arg, physical_usable_budget_bytes,
-    probe_linux_memory_pressure,
+    LeasePriority, LoadedHeavySlotInfo, MemoryGovernor, MemoryGovernorSnapshot, MemoryPressureLevel,
+    Preemptibility, WorkLeaseKind, autofit_context_tokens, classify_linux_cgroup_events,
+    classify_linux_meminfo, classify_linux_psi, max_memory_pressure, moe_offload_override_arg,
+    physical_usable_budget_bytes, probe_linux_memory_pressure,
 };
 pub use models::{
     AdapterSpec, AdapterStatus, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome,
     DownloadOutcome, DownloadResumeToken, DrafterSpec, GpuBackend, InstalledModelStatus,
-    ModelDownloadProgress, ModelError, ModelFileSpec, ModelRole, ModelUpdateInfo,
+    ModelDownloadProgress, ModelError, ModelEvictionOwnershipRegistry, ModelFileSpec,
+    ModelOwnerKind, ModelRole, ModelUpdateInfo,
     PARALLEL_DOWNLOAD_STREAMS, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, RewordingModelSpec,
     RewordingModelStatus, RewordingTier, UserModelOverride, UserModelOverridesReport,
     UserOverrideDiagnostic, VerifiedFileRecord, VerifiedInstallReceipt, check_model_updates,

@@ -564,8 +564,47 @@ fn probe_windows_dll(name: &str) -> bool { use std::os::windows::ffi::OsStrExt; 
     if handle.is_null() { return false; }
     unsafe { FreeLibrary(handle); }
     true }
+/// Workload owners that may share a verified cloned/reflinked model directory on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelOwnerKind { LocalChat, Darkbloom, Antseed, Malibu, P2pSeeding }
+
+/// Tracks active runtime owners per model ID so eviction/deletion respects cross-workload leases.
+#[derive(Debug, Default)]
+pub struct ModelEvictionOwnershipRegistry { owners: Mutex<HashMap<String, BTreeSet<ModelOwnerKind>>> }
+impl ModelEvictionOwnershipRegistry {
+    pub fn claim(&self, model_id: &str, owner: ModelOwnerKind) {
+        if let Ok(mut g) = self.owners.lock() { g.entry(model_id.to_string()).or_default().insert(owner); }
+    }
+    pub fn release(&self, model_id: &str, owner: ModelOwnerKind) {
+        if let Ok(mut g) = self.owners.lock()
+            && let Some(set) = g.get_mut(model_id)
+        {
+            set.remove(&owner);
+            if set.is_empty() { g.remove(model_id); }
+        }
+    }
+    pub fn active_owners(&self, model_id: &str) -> Vec<ModelOwnerKind> {
+        self.owners.lock().ok().and_then(|g| g.get(model_id).map(|s| s.iter().copied().collect())).unwrap_or_default()
+    }
+    pub fn can_evict(&self, model_id: &str) -> bool { self.active_owners(model_id).is_empty() }
+}
+
 #[cfg(test)]
 mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use tokio::net::TcpListener;
+    #[test]
+    fn model_eviction_ownership_blocks_eviction_until_all_owners_release() {
+        let reg = ModelEvictionOwnershipRegistry::default();
+        assert!(reg.can_evict("qwen38-27b"));
+        reg.claim("qwen38-27b", ModelOwnerKind::LocalChat);
+        reg.claim("qwen38-27b", ModelOwnerKind::Malibu);
+        assert!(!reg.can_evict("qwen38-27b"));
+        assert_eq!(reg.active_owners("qwen38-27b"), vec![ModelOwnerKind::LocalChat, ModelOwnerKind::Malibu]);
+        reg.release("qwen38-27b", ModelOwnerKind::LocalChat);
+        assert!(!reg.can_evict("qwen38-27b"));
+        reg.release("qwen38-27b", ModelOwnerKind::Malibu);
+        assert!(reg.can_evict("qwen38-27b"));
+    }
     #[test]
     fn embedded_manifest_exposes_curated_models_with_pinned_digests() { let catalog = load_curated_catalog(None).expect("embedded manifest must parse");
         assert_eq!(catalog.len(), 9); let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
