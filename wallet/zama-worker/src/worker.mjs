@@ -208,7 +208,66 @@ async function brokerRelayerPost({ brokerHttp, opId, relayerUrl, pathSuffix, bod
   return JSON.parse(Buffer.from(resp.bodyBase64 || "", "base64").toString("utf8") || "{}");
 }
 
-async function loadFheEncryptor(override = null) {
+/// Bridges Fetch API calls from `@zama-fhe/sdk` through Cloak's host `brokerHttp` inside the
+/// zero-network Seatbelt sandbox (`deny network*`), pinning origins to `relayerUrl`/`fheRpcUrl`
+/// and stripping telemetry/credential headers.
+export function createBrokerFetch({ brokerHttp, opId, relayerUrl, fheRpcUrl = null }) {
+  const relayerOrigin = relayerUrl ? new URL(relayerUrl).origin : null;
+  const fheOrigin = fheRpcUrl ? new URL(fheRpcUrl).origin : null;
+  return async (input, init = {}) => {
+    if (typeof brokerHttp !== "function") {
+      const err = new Error("Cloak brokerHttp bridge is required inside the zero-network sandbox.");
+      err.code = "broker_unavailable";
+      throw err;
+    }
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : String(input?.url ?? "");
+    const parsed = new URL(rawUrl);
+    let role = null;
+    if (relayerOrigin && parsed.origin === relayerOrigin) role = "zama_relayer";
+    else if (fheOrigin && parsed.origin === fheOrigin) role = "zama_fhe_rpc";
+    if (!role) {
+      const err = new Error(`Refused unpinned SDK fetch origin '${parsed.origin}'`);
+      err.code = "disallowed_sdk_fetch_origin";
+      throw err;
+    }
+    const method = String(init?.method || (typeof input === "object" && input?.method) || "GET").toUpperCase();
+    const rawHeaders = {};
+    const srcHeaders = init?.headers || (typeof input === "object" && input?.headers);
+    if (srcHeaders && typeof srcHeaders.forEach === "function") {
+      srcHeaders.forEach((v, k) => { rawHeaders[k] = String(v); });
+    } else if (srcHeaders && typeof srcHeaders === "object") {
+      for (const [k, v] of Object.entries(srcHeaders)) rawHeaders[k] = String(v);
+    }
+    let bodyBase64 = null;
+    if (init?.body != null) {
+      if (typeof init.body === "string") bodyBase64 = Buffer.from(init.body, "utf8").toString("base64");
+      else if (init.body instanceof Uint8Array || Buffer.isBuffer(init.body)) bodyBase64 = Buffer.from(init.body).toString("base64");
+      else if (init.body instanceof ArrayBuffer) bodyBase64 = Buffer.from(new Uint8Array(init.body)).toString("base64");
+      else bodyBase64 = Buffer.from(String(init.body), "utf8").toString("base64");
+    }
+    const resp = await brokerHttp({
+      role,
+      opId,
+      method,
+      url: parsed.toString(),
+      headers: sanitizeOutboundHeaders(rawHeaders),
+      bodyBase64,
+    });
+    const status = Number(resp?.status ?? 500);
+    const bytes = Buffer.from(resp?.bodyBase64 || "", "base64");
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Map(),
+      async text() { return bytes.toString("utf8"); },
+      async json() { return JSON.parse(bytes.toString("utf8") || "{}"); },
+      async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+      async bytes() { return new Uint8Array(bytes); },
+    };
+  };
+}
+
+async function loadFheEncryptor(override = null, brokerContext = null) {
   if (typeof override === "function") return override;
   let sdk;
   try {
@@ -221,10 +280,20 @@ async function loadFheEncryptor(override = null) {
   if (typeof sdk?.encryptUint64 === "function") return sdk.encryptUint64;
   if (typeof sdk?.createInstance === "function") {
     return async ({ chainId, contractAddress, userAddress, amount, relayerUrl }) => {
-      // Runtime-pack wiring note: inside Cloak's zero-network Seatbelt sandbox (`deny network*`),
-      // `sdk.createInstance` cannot open direct sockets and must be supplied a custom `fetch`
-      // adapter bridged through `brokerHttp` when the pinned `@zama-fhe/sdk` pack is enabled.
-      const instance = await sdk.createInstance({ chainId, relayerUrl, telemetry: TELEMETRY_MODE });
+      const fetchAdapter = brokerContext?.brokerHttp
+        ? createBrokerFetch({
+            brokerHttp: brokerContext.brokerHttp,
+            opId: brokerContext.opId,
+            relayerUrl,
+            fheRpcUrl: brokerContext.fheRpcUrl || null,
+          })
+        : undefined;
+      const instance = await sdk.createInstance({
+        chainId,
+        relayerUrl,
+        telemetry: TELEMETRY_MODE,
+        ...(fetchAdapter ? { fetch: fetchAdapter } : {}),
+      });
       const input = instance.createEncryptedInput(contractAddress, userAddress);
       input.add64(amount);
       const enc = await input.encrypt();
@@ -443,15 +512,18 @@ export async function prepareConfidentialTransfer({
   recipient,
   amountAtomic,
   relayerUrl,
+  fheRpcUrl = null,
   wrapperVerificationStatus = "verifiedValid",
   fheEncryptor = null,
+  brokerHttp = null,
+  opId = null,
 }) {
   const net = requireNetwork(network, { requireVerified: true, wrapperVerificationStatus, action: "confidential transfer" });
   const wrapper = assertValidAddress(wrapperAddress, "wrapperAddress");
   const from = assertValidAddress(sender, "sender");
   const to = assertValidAddress(recipient, "recipient");
   const amount = assertPositiveUint(amountAtomic, "amountAtomic", UINT64_MAX);
-  const encrypt = await loadFheEncryptor(fheEncryptor);
+  const encrypt = await loadFheEncryptor(fheEncryptor, { brokerHttp, opId, fheRpcUrl });
   const enc = await encrypt({
     chainId: net.chainId,
     contractAddress: wrapper,
@@ -486,15 +558,18 @@ export async function prepareUnwrap({
   recipient,
   amountAtomic,
   relayerUrl,
+  fheRpcUrl = null,
   wrapperVerificationStatus = "verifiedValid",
   fheEncryptor = null,
+  brokerHttp = null,
+  opId = null,
 }) {
   const net = requireNetwork(network, { requireVerified: true, wrapperVerificationStatus, action: "unwrap" });
   const wrapper = assertValidAddress(wrapperAddress, "wrapperAddress");
   const from = assertValidAddress(sender, "sender");
   const to = assertValidAddress(recipient, "recipient");
   const amount = assertPositiveUint(amountAtomic, "amountAtomic", UINT64_MAX);
-  const encrypt = await loadFheEncryptor(fheEncryptor);
+  const encrypt = await loadFheEncryptor(fheEncryptor, { brokerHttp, opId, fheRpcUrl });
   const enc = await encrypt({
     chainId: net.chainId,
     contractAddress: wrapper,
@@ -662,10 +737,10 @@ function startStdioLoop() {
           ok = prepareWrap(params);
           break;
         case "prepare_confidential_transfer":
-          ok = await prepareConfidentialTransfer(params);
+          ok = await prepareConfidentialTransfer({ ...params, brokerHttp, opId });
           break;
         case "prepare_unwrap":
-          ok = await prepareUnwrap(params);
+          ok = await prepareUnwrap({ ...params, brokerHttp, opId });
           break;
         case "check_and_prepare_finalize_unwrap":
           ok = await checkAndPrepareFinalizeUnwrap({ ...params, brokerHttp, opId });

@@ -114,6 +114,79 @@ struct ZamaWalletTests {
         #expect(clean["X-Zama-SDK-Version"] == nil)
         #expect(clean["x-api-key"] == nil)
         #expect(clean["Cookie"] == nil)
+        #expect(ZamaNetwork.sepolia.chainId == 11_155_111)
+        #expect(ZamaNetwork.ethereumMainnet.chainId == 1)
+    }
+
+    @Test
+    func signerRequestDecodesEIP712DecryptPayload() throws {
+        let raw = Data("""
+        {
+          "id": 7,
+          "opId": "zama_1",
+          "action": "sign_typed_data",
+          "payload": {
+            "domain": {
+              "name": "Decryption",
+              "version": "1",
+              "chainId": 11155111,
+              "verifyingContract": "0x2222222222222222222222222222222222222222"
+            },
+            "message": {
+              "publicKey": "0x1111",
+              "contractAddresses": ["0x2222222222222222222222222222222222222222"],
+              "startTimestamp": "1734000000",
+              "durationDays": "1"
+            }
+          }
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(ZamaSignerRequest.self, from: raw)
+        #expect(decoded.action == "sign_typed_data")
+        #expect(decoded.payload?.domain?.name == "Decryption")
+        #expect(decoded.payload?.domain?.chainId == 11_155_111)
+        #expect(decoded.payload?.message?.durationDays == "1")
+    }
+
+    @Test
+    func feeBudgetFailsClosedOnUInt64OverflowAndMultiTxCumulativeCap() {
+        // Normal fee calculation: 2 * 10 gwei + 2 gwei = 22 gwei.
+        #expect(ZamaFeeBudget.computeMaxFeePerGas(baseFee: 10_000_000_000, priorityFee: 2_000_000_000) == 22_000_000_000)
+
+        // Multiplication overflow (baseFee * 2 > UInt64.max) fails closed (nil), never wraps.
+        #expect(ZamaFeeBudget.computeMaxFeePerGas(baseFee: (UInt64.max / 2) + 1, priorityFee: 1) == nil)
+
+        // Addition overflow ((baseFee * 2) + priorityFee > UInt64.max) fails closed (nil), never wraps!
+        #expect(ZamaFeeBudget.computeMaxFeePerGas(baseFee: UInt64.max / 2, priorityFee: 2) == nil)
+        #expect(ZamaFeeBudget.computeMaxFeePerGas(baseFee: (UInt64.max / 2) - 5, priorityFee: 20) == nil)
+
+        // Multi-tx MakeConfidential cumulative fee cap: step 1 (3e15) + step 2 (3e15) = 6e15 > 5e15 cap -> nil!
+        let cap: UInt128 = 5_000_000_000_000_000
+        let afterStep1 = ZamaFeeBudget.checkCumulativeMaxFee(
+            priorCumulativeWei: 0,
+            gasLimit: 150_000,
+            maxFeePerGas: 20_000_000_000, // 3_000_000_000_000_000 wei
+            approvedCapWei: cap
+        )
+        #expect(afterStep1 == 3_000_000_000_000_000)
+        // Step 2 alone (3e15) would fit under cap, but combined (6e15) exceeds cap -> refused!
+        #expect(
+            ZamaFeeBudget.checkCumulativeMaxFee(
+                priorCumulativeWei: afterStep1!,
+                gasLimit: 150_000,
+                maxFeePerGas: 20_000_000_000,
+                approvedCapWei: cap
+            ) == nil
+        )
+        // Step 2 within remaining budget (2e15) succeeds and totals 5e15 == cap.
+        #expect(
+            ZamaFeeBudget.checkCumulativeMaxFee(
+                priorCumulativeWei: afterStep1!,
+                gasLimit: 100_000,
+                maxFeePerGas: 20_000_000_000,
+                approvedCapWei: cap
+            ) == cap
+        )
     }
 
     @Test

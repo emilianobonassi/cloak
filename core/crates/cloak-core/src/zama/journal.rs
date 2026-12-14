@@ -601,8 +601,107 @@ fn validate_pending_proposal_for_intent(
     Ok(())
 }
 
+/// Reconciles an in-flight Zama operation against a verified `eth_getTransactionReceipt` result.
+/// - `receipt_succeeded == None`: transaction is still pending confirmation (`Confirming`).
+/// - `receipt_succeeded == Some(false)`: transaction reverted onchain (`Failed`).
+/// - `receipt_succeeded == Some(true)`: advances non-unwrap ops (or step-2 finalizations) to
+///   `Complete`, and keeps step-1 `ConvertToPublic` in `WaitingForFinalization` until step 2.
+pub fn reconcile_zama_operation_receipt(
+    data_dir: &Path,
+    op_id: &str,
+    tx_hash: &str,
+    receipt_succeeded: Option<bool>,
+    block_number: Option<u64>,
+    now: DateTime<Utc>,
+) -> Result<ZamaOperationRecord, ZamaError> {
+    let checked_hash = validate_tx_hash(tx_hash, "txHash")?;
+    let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
+    journal
+        .mutate(|j| {
+            let Some(op) = j.operations.iter_mut().find(|o| o.op_id == op_id) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("unknown Zama operation '{op_id}'"),
+                ));
+            };
+            let matches_primary = op
+                .tx_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&checked_hash));
+            let matches_finalize = op
+                .finalize_tx_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&checked_hash));
+            if !matches_primary && !matches_finalize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "receipt txHash does not match recorded operation hash",
+                ));
+            }
+            // Terminal phases are strictly immutable: ignore duplicate/late receipt polls idempotently.
+            if matches!(
+                op.phase,
+                ZamaOperationPhase::Complete
+                    | ZamaOperationPhase::Failed
+                    | ZamaOperationPhase::Cancelled
+                    | ZamaOperationPhase::Expired
+            ) {
+                return Ok(op.clone());
+            }
+            // Once a two-step ConvertToPublic unwrap has progressed to WaitingForFinalization or
+            // ReadyToFinish, stale step-1 polls must never regress it to Confirming/Failed/Waiting.
+            if op.kind == ZamaOperationKind::ConvertToPublic
+                && !matches_finalize
+                && matches!(
+                    op.phase,
+                    ZamaOperationPhase::WaitingForFinalization | ZamaOperationPhase::ReadyToFinish
+                )
+            {
+                if receipt_succeeded == Some(true) {
+                    op.needs_reconcile_on_reopen = false;
+                    op.updated_at = now.to_rfc3339();
+                }
+                return Ok(op.clone());
+            }
+            let block_label = block_number
+                .map(|b| format!(" (block #{b})"))
+                .unwrap_or_default();
+            match receipt_succeeded {
+                None => {
+                    if op.phase == ZamaOperationPhase::Submitted {
+                        op.phase = ZamaOperationPhase::Confirming;
+                    }
+                    op.needs_reconcile_on_reopen = true;
+                    op.note = Some("Transaction still pending onchain confirmation.".into());
+                }
+                Some(false) => {
+                    op.phase = ZamaOperationPhase::Failed;
+                    op.needs_reconcile_on_reopen = false;
+                    op.error_message = Some(format!("Transaction reverted onchain{block_label}."));
+                    op.note = Some(format!("Reverted onchain{block_label}."));
+                }
+                Some(true) => {
+                    op.needs_reconcile_on_reopen = false;
+                    op.error_message = None;
+                    if op.kind == ZamaOperationKind::ConvertToPublic && !matches_finalize {
+                        op.phase = ZamaOperationPhase::WaitingForFinalization;
+                        op.note = Some(format!(
+                            "Unwrap confirmed onchain{block_label}; awaiting Zama relayer finalization proof."
+                        ));
+                    } else {
+                        op.phase = ZamaOperationPhase::Complete;
+                        op.note = Some(format!("Confirmed onchain{block_label}."));
+                    }
+                }
+            }
+            op.updated_at = now.to_rfc3339();
+            Ok(op.clone())
+        })
+        .map_err(|e| ZamaError::JournalIo(e.to_string()))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn validate_zama_action_preconditions(
+pub(crate) fn validate_zama_action_preconditions(
     data_dir: &Path,
     profile: SecurityProfile,
     offline_enforced: bool,

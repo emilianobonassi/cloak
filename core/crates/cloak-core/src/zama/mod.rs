@@ -7,6 +7,7 @@ pub mod journal;
 pub mod mcp;
 pub mod policy;
 pub mod registry;
+pub mod signer;
 
 pub use journal::{
     ZAMA_MAX_OPERATIONS, ZAMA_MAX_PROPOSALS, ZamaAccessGrantRequest, ZamaAgentBalanceGrant,
@@ -15,8 +16,8 @@ pub use journal::{
     advance_unwrap_to_ready_to_finish, complete_unwrap_finalization, default_zama_journal_path,
     execute_verified_zama_action, has_verified_valid_wrapper, load_zama_journal_read_only,
     manage_zama_access_grant, mark_interrupted_ops_for_reconcile, mint_zama_approval_binding,
-    persist_verified_wrapper, prepare_zama_approval_review, record_zama_operation,
-    update_zama_proposal_status, verify_zama_approval_for_execution,
+    persist_verified_wrapper, prepare_zama_approval_review, reconcile_zama_operation_receipt,
+    record_zama_operation, update_zama_proposal_status, verify_zama_approval_for_execution,
 };
 pub use mcp::{
     ZAMA_MCP_PROPOSE_TOOLS, ZAMA_MCP_READ_TOOLS, dispatch_zama_mcp_tool, zama_mcp_tool_definitions,
@@ -33,4 +34,9 @@ pub use registry::{
     ZamaDeploymentSnapshot, ZamaDisclosureSummary, ZamaGrantStatus, ZamaOperatorGrant,
     ZamaTokenObserverPolicy, ZamaWrapperVerificationStatus, build_zama_disclosure_summary,
     reviewed_zama_deployment, verify_wrapper_registry_lookup,
+};
+pub use signer::{
+    ZamaSignEip1559Request, ZamaSignedTxOutcome, ZamaSignedTypedDataOutcome,
+    ZamaUserDecryptSignRequest, compute_zama_user_decrypt_eip712_digest, sign_zama_eip1559_tx,
+    sign_zama_user_decrypt_eip712,
 };

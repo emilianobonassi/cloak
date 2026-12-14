@@ -2831,11 +2831,13 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
     use cloak_core::approval_contract::ApprovalBindingV3;
     use cloak_core::zama::{
         ZamaAccessGrantRequest, ZamaApprovalIntent, ZamaExecuteRequest, ZamaJournal, ZamaNetwork,
-        ZamaProposalStatus, ZamaTokenObserverPolicy, advance_unwrap_to_ready_to_finish,
+        ZamaProposalStatus, ZamaSignEip1559Request, ZamaTokenObserverPolicy,
+        ZamaUserDecryptSignRequest, advance_unwrap_to_ready_to_finish,
         complete_unwrap_finalization, default_zama_journal_path, dispatch_zama_mcp_tool,
         evaluate_zama_egress, execute_verified_zama_action, load_zama_journal_read_only,
         manage_zama_access_grant, mark_interrupted_ops_for_reconcile, persist_verified_wrapper,
-        prepare_zama_approval_review, reviewed_zama_deployment, update_zama_proposal_status,
+        prepare_zama_approval_review, reconcile_zama_operation_receipt, reviewed_zama_deployment,
+        sign_zama_eip1559_tx, sign_zama_user_decrypt_eip712, update_zama_proposal_status,
     };
 
     let resolve_dir = |dir: Option<PathBuf>| {
@@ -3025,6 +3027,120 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
                 p.tor_socks_proxy.as_deref(),
                 p.has_user_relayer_api_key,
                 req,
+                Utc::now(),
+            )
+            .map_err(map_err)?)
+        }
+        "zama.sign_eip1559_tx" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool,
+                #[serde(default = "default_true")] prefer_tor: bool,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] has_user_relayer_api_key: bool,
+                binding: ApprovalBindingV3,
+                intent: ZamaApprovalIntent,
+                source_proposal_id: Option<String>,
+                private_key_hex: String,
+                to: String,
+                data_hex: String,
+                #[serde(default)] value_wei: Option<String>,
+                nonce: u64,
+                gas_limit: u64,
+                max_priority_fee_per_gas_wei: String,
+                max_fee_per_gas_wei: String,
+                #[serde(default)] prior_step_max_fee_wei: Option<String>,
+                allowed_approve_token: Option<String>,
+                #[serde(default)] actual_cost_micro_usd: u64,
+            );
+            let dir = resolve_dir(p.data_dir);
+            let (profile, offline) = effective_science_policy(
+                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                p.offline_session_enforced,
+            );
+            let req = ZamaSignEip1559Request {
+                binding: p.binding,
+                intent: p.intent,
+                source_proposal_id: p.source_proposal_id,
+                private_key_hex: Zeroizing::new(p.private_key_hex),
+                to: p.to,
+                data_hex: p.data_hex,
+                value_wei: p.value_wei.unwrap_or_else(|| "0".into()),
+                nonce: p.nonce,
+                gas_limit: p.gas_limit,
+                max_priority_fee_per_gas_wei: p.max_priority_fee_per_gas_wei,
+                max_fee_per_gas_wei: p.max_fee_per_gas_wei,
+                prior_step_max_fee_wei: p.prior_step_max_fee_wei.unwrap_or_else(|| "0".into()),
+                allowed_approve_token: p.allowed_approve_token,
+                actual_cost_micro_usd: p.actual_cost_micro_usd,
+            };
+            val(sign_zama_eip1559_tx(
+                &dir,
+                profile,
+                offline,
+                p.prefer_tor,
+                p.tor_socks_proxy.as_deref(),
+                p.has_user_relayer_api_key,
+                req,
+                Utc::now(),
+            )
+            .map_err(map_err)?)
+        }
+        "zama.sign_user_decrypt_eip712" => {
+            let p = ffi_params!(params;
+                network: String,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool,
+                #[serde(default = "default_true")] prefer_tor: bool,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] has_user_relayer_api_key: bool,
+                private_key_hex: String,
+                verifying_contract: String,
+                public_key_hex: String,
+                contract_addresses: Vec<String>,
+                start_timestamp: u64,
+                duration_days: u64,
+            );
+            let network = ZamaNetwork::parse(&p.network).map_err(map_err)?;
+            let (profile, offline) = effective_science_policy(
+                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                p.offline_session_enforced,
+            );
+            let req = ZamaUserDecryptSignRequest {
+                network,
+                private_key_hex: Zeroizing::new(p.private_key_hex),
+                verifying_contract: p.verifying_contract,
+                public_key_hex: p.public_key_hex,
+                contract_addresses: p.contract_addresses,
+                start_timestamp: p.start_timestamp,
+                duration_days: p.duration_days,
+            };
+            val(sign_zama_user_decrypt_eip712(
+                profile,
+                offline,
+                p.prefer_tor,
+                p.tor_socks_proxy.as_deref(),
+                p.has_user_relayer_api_key,
+                req,
+            )
+            .map_err(map_err)?)
+        }
+        "zama.reconcile_operation_receipt" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                op_id: String,
+                tx_hash: String,
+                receipt_succeeded: Option<bool>,
+                block_number: Option<u64>,
+            );
+            let dir = resolve_dir(p.data_dir);
+            val(reconcile_zama_operation_receipt(
+                &dir,
+                &p.op_id,
+                &p.tx_hash,
+                p.receipt_succeeded,
+                p.block_number,
                 Utc::now(),
             )
             .map_err(map_err)?)

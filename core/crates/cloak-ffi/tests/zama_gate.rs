@@ -87,6 +87,9 @@ fn zama_dispatch_strictly_matches_dev_private_funds_feature() {
             "zama.verify_wrapper_result",
             "zama.prepare_approval_review",
             "zama.execute_verified_action",
+            "zama.sign_eip1559_tx",
+            "zama.sign_user_decrypt_eip712",
+            "zama.reconcile_operation_receipt",
             "zama.manage_access_grant",
             "zama.mcp_call",
         ] {

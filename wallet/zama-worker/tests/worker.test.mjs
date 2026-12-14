@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   SELECTORS,
+  createBrokerFetch,
   encodeDynamicBytes,
   prepareConfidentialTransfer,
   prepareUnwrap,
@@ -277,4 +278,53 @@ test("Solidity ABI dynamic-bytes encoding (confidentialTransfer, unwrap, finaliz
   const locked = await w.call("lock_session");
   assert.equal(locked.locked, true);
   assert.equal(locked.cachedEntries, 0);
+});
+
+test("createBrokerFetch bridges @zama-fhe/sdk through brokerHttp, pins origins, and strips telemetry/API keys", async () => {
+  const seen = [];
+  const brokerFetch = createBrokerFetch({
+    brokerHttp: async (req) => {
+      seen.push(req);
+      return {
+        status: 200,
+        bodyBase64: Buffer.from(JSON.stringify({ ok: true, role: req.role }), "utf8").toString("base64"),
+      };
+    },
+    opId: "op_sdk_fetch_1",
+    relayerUrl: "https://relayer.testnet.zama.org",
+    fheRpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
+  });
+
+  // 1. Relayer origin routes as zama_relayer with telemetry & x-api-key stripped.
+  const relResp = await brokerFetch("https://relayer.testnet.zama.org/v1/input-proof", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Zama-SDK-Version": "0.9.0",
+      "x-api-key": "worker-spoofed",
+      Cookie: "sid=bad",
+    },
+    body: JSON.stringify({ handle: "0x01" }),
+  });
+  assert.equal(relResp.ok, true);
+  assert.equal((await relResp.json()).role, "zama_relayer");
+  assert.equal(seen[0].role, "zama_relayer");
+  assert.equal(seen[0].headers["X-Zama-SDK-Version"], undefined);
+  assert.equal(seen[0].headers["x-api-key"], undefined);
+  assert.equal(seen[0].headers.Cookie, undefined);
+
+  // 2. FHE RPC origin routes as zama_fhe_rpc.
+  const fheResp = await brokerFetch("https://ethereum-sepolia-rpc.publicnode.com", {
+    method: "POST",
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+  });
+  assert.equal(fheResp.status, 200);
+  assert.equal((await fheResp.json()).role, "zama_fhe_rpc");
+
+  // 3. Unpinned external origin is rejected fail-closed before touching brokerHttp.
+  await assert.rejects(
+    () => brokerFetch("https://evil.example/exfil", { method: "POST", body: "secret" }),
+    (err) => err?.code === "disallowed_sdk_fetch_origin"
+  );
+  assert.equal(seen.length, 2);
 });
