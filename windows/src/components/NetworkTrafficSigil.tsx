@@ -50,7 +50,7 @@ export function NetworkTrafficSigil({ telemetry: propTelemetry, torRunning, torS
   useDismissOnOutsideOrEscape(open, wrapRef, (via) => { setOpen(false); if (via === "escape") btnRef.current?.focus(); });
 
   const snap = propTelemetry ?? liveTelemetry ?? IDLE_NETWORK_TELEMETRY;
-  const pres = sigilPresentation(snap), anomaly = isPolicyAnomaly(snap.verdict), hasFlow = snap.uploadBps > 0 || snap.downloadBps > 0;
+  const pres = sigilPresentation(snap), anomaly = isPolicyAnomaly(snap.verdict);
   const txWave = reduceMotion ? null : buildWavePath(snap.txHistory, 38, 8, 6.8, true), rxWave = reduceMotion ? null : buildWavePath(snap.rxHistory, 38, 8, 6.8, false);
   const txColor = anomaly ? "var(--status-red)" : "var(--status-amber)", rxColor = anomaly ? "var(--status-red)" : "var(--status-green)";
   const waves = ([txWave && { wave: txWave, color: txColor }, rxWave && { wave: rxWave, color: rxColor }]).filter((x): x is { wave: NonNullable<typeof txWave>; color: string } => Boolean(x));
@@ -60,13 +60,22 @@ export function NetworkTrafficSigil({ telemetry: propTelemetry, torRunning, torS
   return (
     <div ref={wrapRef} className="relative">
       <button ref={btnRef} type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} aria-haspopup="dialog" aria-label={`Live network watcher: ${pres.label}, upload ${fmtRate(snap.uploadBps)}, download ${fmtRate(snap.downloadBps)}`} title={snap.anomalyMessage ?? `Live OS network watcher · ${pres.label} · ↑ ${fmtRate(snap.uploadBps)} · ↓ ${fmtRate(snap.downloadBps)}`} className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-[3px] text-[11px] cursor-pointer ${anomaly ? "border-err-border bg-err-bg text-err hover:brightness-95" : "border-hairline bg-card/90 text-ink hover:bg-hover hover:border-strong"}`}>
-        <span className="inline-flex items-center gap-1 font-semibold"><Icon aria-hidden="true" className={`h-3 w-3 ${TONE_COLOR[pres.tone]}`} /><span>{pres.label}</span></span>
+        <span className="inline-flex items-center gap-1 font-semibold"><Icon aria-hidden="true" className={`h-3 w-3 shrink-0 ${TONE_COLOR[pres.tone]}`} /><span>{pres.label}</span></span>
         <svg width="38" height="16" viewBox="0 0 38 16" aria-hidden="true" className="shrink-0 overflow-visible">
           <line x1="0" y1="8" x2="38" y2="8" stroke="currentColor" strokeOpacity="0.18" strokeWidth="0.7" />
           {reduceMotion ? snap.txHistory.map((tx, i) => { const x = i * (38 / Math.max(1, snap.txHistory.length)), up = normBar(tx), dn = normBar(snap.rxHistory[i] ?? 0); return <g key={i}>{up > 0.3 && <rect x={x} y={8 - up} width="1.6" height={up} fill={txColor} fillOpacity="0.85" />}{dn > 0.3 && <rect x={x} y={8} width="1.6" height={dn} fill={rxColor} fillOpacity="0.85" />}</g>; })
             : waves.map(({ wave, color }, idx) => <g key={idx}><path d={wave.area} fill={color} fillOpacity="0.22" /><path d={wave.line} fill="none" stroke={color} strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" /></g>)}
         </svg>
-        <span className="font-mono-cloak text-[10px] tabular-nums">{hasFlow ? <span className="inline-flex items-center gap-1"><span style={{ color: txColor }}>↑{formatCompactRate(snap.uploadBps)}</span><span style={{ color: rxColor }}>↓{formatCompactRate(snap.downloadBps)}</span></span> : <span className="text-muted">0 B/s</span>}</span>
+        <span className="font-mono-cloak text-[10px] tabular-nums inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
+          <span className="inline-grid text-right">
+            <span aria-hidden="true" className="invisible col-start-1 row-start-1">↑999K</span>
+            <span className={`col-start-1 row-start-1 ${snap.uploadBps > 0 ? "" : "text-muted"}`} style={snap.uploadBps > 0 ? { color: txColor } : undefined}>↑{formatCompactRate(snap.uploadBps)}</span>
+          </span>
+          <span className="inline-grid text-right">
+            <span aria-hidden="true" className="invisible col-start-1 row-start-1">↓999K</span>
+            <span className={`col-start-1 row-start-1 ${snap.downloadBps > 0 ? "" : "text-muted"}`} style={snap.downloadBps > 0 ? { color: rxColor } : undefined}>↓{formatCompactRate(snap.downloadBps)}</span>
+          </span>
+        </span>
       </button>
 
       {open && (
