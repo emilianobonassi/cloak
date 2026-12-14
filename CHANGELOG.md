@@ -18,7 +18,7 @@ All notable changes to Cloak are documented in this file.
 
 ## v0.11.0 (Mac Beta) — 2026-12-13
 
-[Mac 0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) ships on the separate Beta feed (signed, Apple-notarized, with a 15 MB binary delta from build 919 and 5 notarized runtime packs). Mac Stable and GitHub Latest remain [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919).
+[Mac 0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) ships on the separate Beta feed (signed, Apple-notarized, with a 15 MB binary delta from build 919 and 5 notarized runtime packs). Mac Stable and GitHub Latest remain [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919). The `beta` branch below also integrates all 13 `0.11.0` Beta waves (macOS-first, with fast-follow Windows/Linux parity) ahead of the next notarized Mac Beta build.
 
 ### Work
 
@@ -27,6 +27,22 @@ All notable changes to Cloak are documented in this file.
 - **Taskmarket tools.** Copy Task JSON reports whether the clipboard changed. If the launch command was copied, run it in your chosen tool. A request to open an app does not confirm that work started.
 - **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.
 - **40-integration hardening.** Cloud provider taxonomy gates now honor Chutes E2EE and required Tor status, OpenAI-compatible connection tests report live catalog counts, Work→Chat handoffs (POIDH, IMD, Arkhai, Taskmarket) use isolated drafts with inline Settings/Chat recovery, Private Funds fixes settlement/sweep/rounding/quote-expiry bugs across Privacy Pools v2, RAILGUN, Kohaku, Zcash, Chainlink, Ledger, Trezor, Circle Arc, Relay, CoW, and Across, and download/setup cards show full clickable source URLs and stay visible through completion.
+
+### Beta Waves #1–#13 (Integrated on `origin/beta` for Next 0.11.0 Beta Cut)
+
+- **Wave #1 — OpenFace + Model Swarm + Pirate Face.** Promoted `Local → Swarm` with Wave B1 Tor `.onion` mirror validation, offline snapshot search, selective quant binding, Pirate Face Spotlight, `INTEGRATION_ARCHITECTURE.md` alignment, and fixes + regression tests for repository review findings `#13` and `#18–#25`.
+- **Wave #2 — Bio, Molecule Labs, marimo Notebooks & `BioEmu2-MLX` (macOS).** Added 5 scientific UI upgrades — 3D Metal PDB viewer (with bounded `O_NOFOLLOW` async parsing), hardware gauge, IP X-Ray airlock, Evidence Workbench, and inline notebook diffs — plus off-main-thread environment probing.
+- **Wave #3 — Yukon Research Workbench (macOS).** Added `Work → Yukon` over shared `cloak-core::yukon` FFI with lossless arbitrary-precision frontier/Pareto charts, offline Privacy Shield pre-flight, research ledger, cross-Cloak stack cards, and fixes + regression tests for review findings `#26–#29`.
+- **Wave #4 — Personal Agent Home (Stages 1–2).** Implemented the `PolicyEpoch` authority kernel, 8 canonical `CloakControl` DTOs, LocalOnly two-agent handoff, Proposals inbox, and synchronized all `46` TLA+ models / `214` configs formal docs.
+- **Wave #5 — Tacit & STARFISH V2 *(dev-gated preview)***. Added compile-time dev-gated (`-D CLOAK_DEV` / `--features dev-private-funds`, strictly excluded from production builds) STARFISH V2 dual-leg verifier, CREATE2 miner, Swarm Node, ERC-8810 PQ recovery, `cloak_tacit_review` MCP tool, and unified macOS Private Funds teardown across EVM, Zcash, and dev rails.
+- **Wave #6 — IMD Swarm (macOS + shared Rust core).** Added `cloak-core::imd` PR 1–2B with `cloak_imd_*` MCP tools, offline disk cache, deliverable quarantine, and SM-1..18 / `/break-ui` hardening.
+- **Wave #7 — Antseed Stage 5 (macOS).** Consolidated Stage 5 onto canonical `CloakControl` Personal Agent Home DTOs with proposal argument/state binding, full lattice checks, 17-dim `postureHash`, and finalized reservation guards.
+- **Wave #8 — Aztec Stage 1B UI *(dev-gated preview)***. Added compile-time dev-gated SwiftUI Private Funds rail, coordinator, and `PrivateFundsLifecycle` wiring (strictly excluded from production builds).
+- **Wave #9 — Unified App Platform Primitives & Regents Crown.** Unified `app_platform` (`DOMAIN_REGISTRY`, `79` live MCP tools across Context, Taskmarket, Bio/Molecule, Notebooks, Local AI, IMD, Arkhai, Pearl, Regents, and Malibu), gallery UI upgrades, 13-block `5×3` pixel-grid Regents Crown geometry, and state-machine hardening.
+- **Wave #10 — Arkhai SCM (macOS + shared Rust core).** Added the Alkahest escrow cockpit, 5 `cloak_arkhai_*` MCP tools, cross-Cloak fabric, and `/break-ui` hardening alongside cross-OS local quote comparison.
+- **Wave #11 — Pearl Inference Platform (macOS + shared Rust core/Door/CLI).** Added Global / strict Enterprise EU / explicit HTTPS custom residency endpoints, dynamic `GET /models`, local JSON Schema validation, Touch ID tool approvals, `cloak pearl` CLI, and `cloak_pearl_*` MCP tools.
+- **Wave #12 — Malibu Work & Cloud + `WorkHostPrimitives` (macOS + shared catalog).** Added the `Work → Malibu` Apple Silicon MLX host workbench over reusable `WorkHostPrimitives` (`VerifiedBinaryResolver`, `EphemeralSecretFile`, zero unapproved exec), `Cloud → Malibu` `OpenAiCompat` rail (bringing the catalog to `19` inference providers), and local-only `cloak_malibu_*` MCP tools (failing closed `-32003` on remote leases).
+- **Wave #13 — Cloak Local Benchmarks V1 (`cloak-bench/1`, macOS + cross-platform CLI).** Added `Local → Benchmarks` and `cloak bench` CLI running 100% offline loopback `speed-mem-v1` and 12-case `tool-call-v1` suites with fail-closed sanitizer (`[\x00-\x1F\x7F-\x9F\uFFFE\uFFFF]` + secret/path/IP blocking), Ed25519 receipts, symlink-safe `O_NOFOLLOW` signing key reads, HTTP redirects disabled across all 4 Rust/Swift clients, narrow-only CLI `--profile`, 4 MiB non-streaming JSON caps, and opt-in `PrivateCloud`-only submission to `regents.sh`. *(Post-beta simplification follow-up queued: consolidate duplicated Swift sanitizer, signer/verifier, 12-case suite/scorer, and receipt store onto shared `cloak-ffi` to reclaim ~1,000–1,550 prod LOC and ratchet `beta`'s temporary `282,000` ceiling back down cleanly; `origin/main` remains untouched at `242,000`.)*
 
 ## v0.11.0-beta.1 (Windows and Linux) — 2026-12-13
 

@@ -18,7 +18,18 @@ Package versions and transitive dependencies belong in manifests and lockfiles. 
 
 ## Baseline and evidence
 
-This registry was initialized on `2026-11-26` and reconciled on `2026-12-02` against **`v0.6.4` Beta** — including the canonical 3-tier `SecurityProfile` (**Local only**, **Anon only**, **All modes**), simplified **Firewall** presets (`Standard` / `Strict` / `Paranoid` / `Custom`), triple sandboxed local workers (`vmlx-swift`, `nanoattention`, `llama.cpp` + `libmtmd` vision, including Inkling 2 Mini Cyber GGUFs), Projects, Obsidian frontmatter/`[[wikilink]]` + `FSEvents` live RAG, full 5-rail Cloak Incognito (Anthropic Messages + OpenAI, 12 1-click coding agent wirers, `NewmeanPII` on-device NER, Spend Guardrails with corrupt-ledger quarantine), stdio MCP Firewall (`cloak mcp-proxy`) + `cloak scrub` CLI, live Arc Mainnet + CCTP V2 + Relay.link 12-pair bridge ("Bridge to other chains") + per-chain wallet totals + `.cloakvault` recovery, NEAR E2EE v4 + `provider_tee` signatures, event-driven background `DarkbloomQoSMonitor`, and experimental Zig `vercel-labs/fx` guest runner (`experiment/fx-guest-runner`).
+This registry was initialized on `2026-11-26` and reconciled on `2026-12-14` against **`v0.11.0` Beta (`origin/beta`, Waves #1–#13)** — macOS Stable remains **`0.10.10 (919)`**, macOS Beta currently serves **`0.11.0 Beta (985)`** (with Waves #1–#13 integrated on `origin/beta` for the next notarized Mac Beta cut), and Windows/Linux fast-follow prereleases are **`windows-0.11.0-beta.1`** / **`linux-0.11.0-beta.1`**.
+
+### `v0.11.0` Beta Truth Table (Platform Parity & Dev-Gate Honesty)
+
+| Sphere | Integrated on `origin/beta` (`v0.11.0`) | macOS | Windows / Linux | Status & Honesty Boundary |
+| --- | --- | :---: | :---: | --- |
+| **Inference Catalog (`19` providers)** | Local AI, NEAR AI TEE, Venice, Boundless (Tempo MPP), Surplus (`:zdr`), zkAPI, Phala ACI TEE, Orbio (`Incognito` + `Gateway`), OpenGradient (`OHTTP` + `$OPG` x402), Chutes (`SN64` E2EE), Pearl Inference, Malibu, Prime Inference, OpenRouter, Engy (`SN53`), DeepInfra, AkashML | All 19 | 18 (`Chutes` E2EE macOS/Linux; Pearl/Malibu UI macOS-first, core/Door cross-platform) | `implemented` + `fixture/unit-tested`; paid provider exchanges require user key/wallet funding |
+| **App Platform & Connected Apps (`79` live MCP tools)** | Cloak Incognito (`127.0.0.1:8742`), 14+ coding-agent wirers, `PrivacyShield` + `NewmeanPII`, `app_platform` `DOMAIN_REGISTRY` (`79` live MCP tools), Personal Agent Home Stages 1–2 (`PolicyEpoch`, 8 canonical DTOs, LocalOnly two-agent handoff, Proposals inbox), Secrets & SSH Broker (`nearai/op-broker`) | Full | Core/Door/CLI + Tauri (`79` MCP tools macOS Door; fast-follow desktop parity) | `implemented` + `fixture/unit-tested` |
+| **Local AI, Swarm, Notebooks & Benchmarks** | Local Models (`vmlx-swift`, `nanoattention`, `llama.cpp` + `libmtmd`), Model Swarm (`OpenFace` + `Pirate Face` Wave B1 Tor `.onion`, selective quants, confined P2P), `marimo` Notebooks (`SourceOnly` default, `BioEmu2-MLX` starter), **Cloak Local Benchmarks V1** (`cloak-bench/1`, `Local → Benchmarks` + `cloak bench` CLI) | Full | Models, Swarm (`Linux` P2P Landlock ABI 4+; `Windows` HTTPS), `cloak bench` CLI; Notebooks & Benchmarks GUI macOS-first | `implemented` + `fixture/unit-tested` (`LocalBenchmarksTests` + 7 Rust core + CLI tests) |
+| **Work & Science** | Taskmarket, Arkhai SCM (Alkahest escrow + 5 MCP tools), Darkbloom (`macOS 27+`), Antseed (Colony/Network + Stage 5 Agent Home), Malibu (`WorkHostPrimitives`), Pearl Workspace, Bio & Molecule (3D Metal PDB viewer, IP X-Ray airlock, Evidence Workbench), Yukon Research Workbench, IMD Swarm (`cloak_imd_*` + offline cache), POIDH | Full | Taskmarket, Arkhai local quote planner, Antseed Network; remaining Work UIs macOS-first (shared Rust cores cross-platform) | `implemented` + `fixture/unit-tested`; external write/payout paths gated or read-only as noted per entry |
+| **Private Funds** | Privacy Pools v2 (Base/Ethereum/Sepolia + Tor ENS `.eth`), RAILGUN (`Kohaku`), Zcash Shielded Testnet Beta (`anon_funds_zcash`), Ledger/Trezor USB, Chainlink feeds, ERC-5564 Stealth | Full (on-demand packs) | EVM/PPv2/RAILGUN/ENS/Ledger/Trezor; Zcash UI macOS-first | **Dev-gated only** (`-D CLOAK_DEV` / `--features dev-private-funds`, excluded from prod): **Aztec Stage 1A + 1B UI** and **Tacit & STARFISH V2** |
+| **Formal Verification (`formal/`)** | **46 Everystate TLA+ models (`214` configs)**, **6 decisive OpenShell Z3 containment checks**, **13 Lean 4 `CloakPPv2` theorems (`0` `sorryAx`)** | CI / dev | CI / dev | Development/CI proofs only — not runtime proofs and not a third-party security audit |
 
 Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-stack.md), [docs/plan.md](docs/plan.md), [AGENTS.md](AGENTS.md). Existing repository instructions and approved product decisions remain authoritative.
 
@@ -64,7 +75,7 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 
 ### Pearl Inference Platform
 - **ID:** `pearl-inference`
-- **Status:** Active (implemented on macOS-first branch `feat/pearl-inference-macos`, unreleased)
+- **Status:** Active (`0.11.0` Beta, macOS-first; shared Rust core, Door gateway, FFI, and `cloak pearl` CLI compile cross-platform; Windows/Linux UI fast-follow)
 - **User benefit:** Connect prepaid USD Pearl Inference Platform endpoints (`Global` or strict `Enterprise EU` / explicit HTTPS custom enterprise hosts) through Cloak's local Privacy Shield, dynamic `GET /models` catalog, local bounded JSON Schema validation, safe tool-call approval gate, and localhost OpenAI-compatible broker for OpenCode, Aider, Continue, and Cline without ever exposing `sk-prl-infapi-...` credentials to agents.
 - **Cloak baseline & contract:**
   - **Code:** Shared Rust core `core/crates/cloak-core/src/pearl/{mod.rs, catalog.rs, schema_tools.rs, mcp.rs}`, localhost OpenAI-compat Door adapter `core/crates/cloak-door/src/providers/pearl.rs` + `/v1/completions` & `/v1/chat/completions`, FFI `pearl.*` ops (`core/crates/cloak-ffi/src/dispatch.rs`), CLI `cloak pearl` (`core/crates/cloak-cli/src/main.rs`), macOS SwiftUI + Keychain (`app/Sources/RegentsCloak/Pearl/{PearlModels.swift, PearlStore.swift, PearlWorkspaceView.swift}`, `PrivateCloudPane.swift`, `Door.swift`, `LocalContextAPI.swift`).
@@ -76,7 +87,7 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 
 ### Phala Private AI Gateway
 - **ID:** `phala`
-- **Status:** Active (implemented, unreleased)
+- **Status:** Active (shipped in macOS `0.10.10+` and Windows/Linux `0.11.0-beta.1`; live paid receipt exchange remains unverified)
 - **User benefit:** A second hardware-attested cloud rail beside NEAR: Phala's gateway (`inference.phala.com`, open ACI rules `aci/1`) runs in Intel TDX and forwards only to model servers it has verified, and Cloak checks the gateway's proof and every reply's signed receipt itself before showing anything.
 - **Cloak baseline & contract:**
   - **Code:** `guest/near/src/phala.rs` inside the existing `cloak-near` helper (lines `phala_models`, `phala_check`, `phala_ask`), shared core `core/crates/cloak-door/src/cloud.rs` (`DoorRoute::Phala`, `ProviderId::Phala`), Mac `app/Sources/CloakChat/Phala.swift` + `PhalaMode.swift`, Windows/Linux `windows/src-tauri/src/lib.rs`. Pins: `reference/phala-pins.json`.
@@ -146,15 +157,15 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 
 ### IMD
 
-- **ID** `imd`
-- **Status** Active in the unreleased Mac source. Offline responses exercised browsing, failed refreshes and retries. Public read access gives no authority over a worker or job.
+- **ID:** `imd`
+- **Status:** Active on `0.11.0` Beta (macOS-first; shared Rust core `core/crates/cloak-core/src/imd/` cross-platform; PR 1–2B with `cloak_imd_*` MCP tools, offline disk cache, deliverable quarantine, and SM-1..18 / `/break-ui` hardening). Public read access gives no authority over a worker or job.
 - **Workflow** In Work, inspect a worker, job or goal. Refresh to compare its status with the previous snapshot. A failed refresh leaves the last result and timestamp visible. Snapshots at least a minute old show Last known. After rate limiting, wait until the time shown before retrying.
 - **Data** The [IMD client](core/crates/cloak-core/src/imd/client.rs) reads `api.imd.fun` in All modes with Strict Offline Session off. It uses direct HTTPS or waits for Tor when required. The service receives the identifiers you look up, including a public wallet address if entered. [Draft in Chat](app/Sources/RegentsCloak/LocalWork/IMDStore.swift) prepares an unsent local summary using status, counts and time. It omits remote text and identifiers. There is no device pairing, account link, job execution or payment.
 
 ### Arkhai SCM
 
-- **ID** `arkhai-scm`
-- **Status** Local planner in unreleased Mac, Windows and Linux source. The [Mac planner](app/Sources/RegentsCloak/Arkhai/ArkhaiDraft.swift) and [shared desktop planner](windows/src/lib/arkhai.ts) compare manually supplied terms. There is no live marketplace connection.
+- **ID:** `arkhai-scm`
+- **Status:** Active on `0.11.0` Beta — macOS adds the Alkahest escrow cockpit, 5 `cloak_arkhai_*` MCP tools, cross-Cloak fabric, and `/break-ui` hardening; Windows and Linux (`windows-0.11.0-beta.1` / `linux-0.11.0-beta.1`) ship the [shared desktop local quote planner](windows/src/lib/arkhai.ts). No autonomous on-chain reservation, listing, or payment execution occurs without explicit user confirmation.
 - **Market** Enter one fixed term of 1–9,999 whole hours for 1–999 GPUs of one type (A100, H100, H200 or B200). Supply up to three quotes, 4,096 bytes in total. With more than three rows, Cloak skips the comparison. Each line needs a unique reference, GPU type, count, hours, USD, hourly price for the entire VM, total fees and a UTC expiry. Cloak multiplies the VM rate by the hours and adds fees once. It excludes expired, incomplete, mismatched and over-budget terms from the brief.
 - **Review** My deals shows a local review. Sell calculates gross revenue before fees. Agents & activity lets you copy a brief or open it unsent in Local Chat. Seller references stay out of the brief. No offer is requested or accepted, no capacity is reserved and nothing is listed, renewed or paid.
 - **Storage** Drafts stay on the device by project and privacy mode. Enter public terms only. Clearing the draft in Arkhai SCM Settings leaves separate copies in Chat or on the clipboard. Local previews covered invalid input, expiry and the handoff. No remote deal was exercised.
@@ -162,7 +173,7 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 ### Yukon
 
 - **ID:** `yukon`
-- **Status:** Implemented in unreleased macOS source (`Work → Yukon`); Windows/Linux UI deferred to Phase B while shared Rust core (`cloak-core::yukon`) compiles cross-platform. Managed solver runs, autonomous scheduling, CLI invocation, fleet sharing, and code submission are unavailable.
+- **Status:** Active on `0.11.0` Beta (macOS-first `Work → Yukon`, including review findings `#26–#29` fixes and regression tests; shared Rust core `cloak-core::yukon` compiles cross-platform; Windows/Linux UI deferred to Phase B). Managed solver runs, autonomous scheduling, CLI invocation, fleet sharing, and code submission remain unavailable.
 - **Workflow (`implemented`, unreleased):** Browse public challenges (`GET https://api.yukon.org/api/benchmarks`, `4 MiB` cap) and per-track submission histories (`GET /api/benchmarks/{id}/submissions`, `64 MiB` cap) over Cloak's shared Rust FFI layer (`yukon.read` / `yukon.cancel` / offline `yukon.preflight_scan`) in **All modes** with Offline Session off (Tor-routed when required via validated loopback/socket proxy, redirects disabled, clamped `Retry-After`). Rank active scalar evaluations via lossless arbitrary-precision signed plain-decimal comparison (`officialScoreExact` / `officialScore` conflict fail-closed), visualize interactive lossless frontier progression step-down charts and 2D Pareto scatter plots, and inspect 3-step receipt provenance timelines (`Submitted → Evaluated → Promoted / Rejected`). Keep one offline pinned receipt per track with `Last seen` and `Missing from results dated…` provenance. Inspect local `labinius.fast` checkouts (`solution-arm/` or `solution/`, `<= 16 MiB`, `<= 4,096` entries, `O_NOFOLLOW` single-link `fstat`, rejecting symlinks/hard links/`.env*`/`.git`) without executing code, display upload byte budget gauges, diff summaries, and offline **Privacy Shield** secret scan findings (never persisting raw secrets), track hypotheses and unverified local 5-trial p50 timings with macOS thermal/power honesty pills, observe live `Door.requests` session attribution (or explicit `Actual solver model: Unknown` when zero traffic is observed), export fail-closed Privacy Shield–scrubbed Discussion/Submission notes, link into Local AI / Private Cloud / Private Funds (readiness-only) / Regents, and copy a guarded Cloak Incognito agent command (never auto-executed).
 - **Code:** Shared Rust core (`core/crates/cloak-core/src/{work_http,yukon}.rs`, `core/crates/cloak-ffi/src/dispatch.rs`), macOS models/store/inspection (`app/Sources/CloakChat/{YukonModels,YukonStore,YukonCandidate,YukonRunner}.swift`), macOS Work UI (`app/Sources/RegentsCloak/LocalWork/{YukonView,YukonChartsView,YukonWorkbenchSections}.swift`, `ConnectedApps/AgentsView+Yukon.swift`), docs (`docs/yukon.md`).
 - **Boundary:** Never spawn `yukon` CLI subprocesses (even passive status checks can sync transcripts in the background), never auto-execute coding agents, never submit code or spend funds automatically, and route all external Yukon/GitHub URLs through `ExternalBrowserConfirmSheet`. Always report `Trace capture: Unknown`, `CLI telemetry: Unknown`, and `Actual solver model: Unknown` whenever zero matching Cloak Incognito traffic has been observed. Optional Regents guidance (`regents-yukon/SKILL.md`) is installed only after exact byte-length (`6,946`) and SHA-256 verification. See [docs/yukon.md](docs/yukon.md).
@@ -187,9 +198,9 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
   - *Fix triggers:* Legal document version/hash rotations (`/legal/current`), EIP-191 auth string changes, upload-URL schema changes (`/submissions/request-upload-url`, `/from-keys`), Tempo `OUSD`/MPP facilitator updates, or hook registry schema changes.
 - **Boundary:** Never execute financial writes or key signing from `cloak_tm_*` MCP tools without explicit human UI + OS biometric confirmation (`TaskmarketSupervisionGate.tla`). Keep private holdout tests, clean-room alias dictionaries, and local paths strictly inside encrypted local storage — never uploaded to Taskmarket or leaked in error messages. Keep XMTP excluded (`HTTP` market events + `/wakeup-filters` only).
 
-### OpenFace, ModelTorrent & librqbit (Unified Model Sharing)
+### OpenFace, ModelTorrent & librqbit (Unified Model Sharing / Model Swarm)
 - **ID:** `model-sharing`
-- **Status** Active. HTTPS remains the default. The candidate adds optional peer transfers on Linux with the packaged helper and Landlock ABI 4 or later (Linux 6.7 or newer). Linux 0.10.7 has peer transfers off. Mac supports the confined helper. Windows keeps peer transfers off pending worker qualification.
+- **Status:** Active on `0.11.0` Beta (`Local → Swarm`: Wave B1 Pirate Face Spotlight, Tor `.onion` mirror snapshots, selective quant binding, `INTEGRATION_ARCHITECTURE.md` alignment, and review findings `#13` & `#18–#25` fixes). HTTPS remains the default. Optional confined P2P transfers are supported on macOS and Linux (with packaged helper + Landlock ABI 4+ / Linux 6.7+); Windows keeps peer transfers off pending worker qualification.
 - **Selection** Mac, Windows and Linux carry the [OpenFace selection](core/crates/cloak-model-share/src/openface.rs) through review and retry. The source, repository, revision, subset, part and manifest fingerprints identify the choice. A changed listing requires a new review. Custom mirrors use HTTPS only. OpenFace hybrid torrents use the v1 side of the swarm. ModelTorrent uses BitTorrent v1. Unknown torrents and magnets are for local inspection.
 - **Mac archives** Local Models can reuse matching files from a verified archive. Use for Chat checks the installed copy before selecting it.
 - **Built-in models** On Mac, a publisher notice summarizes changed files once per model. [Verify and Repair](app/Sources/CloakSupervisor/ModelDownload.swift) use the files pinned by this release. Repair stages the replacement separately and checks every file against its SHA-256 fingerprint before swapping folders. If a file fails, retry or cancel the replacement. The old files stay in place if any check fails.
@@ -203,8 +214,8 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
 
 ### Antseed
 - **ID:** `antseed`
-- **Updated:** `2026-12-11`, against `@antseed/cli` `0.1.278` and Antseed source `8c8d4644`
-- **Status** Mac preview. The separate Windows and Linux preview supports Network comparison only. See [release notes](CHANGELOG.md) for availability on each desktop.
+- **Updated:** `2026-12-14`, against `@antseed/cli` `0.1.278` and Antseed source `8c8d4644` (including `0.11.0` Beta Stage 5 Personal Agent Home integration)
+- **Status:** Active on `0.11.0` Beta (macOS-first full Colony/Network/Serve/ANTS + Stage 5 Personal Agent Home integration using canonical `CloakControl` DTOs, proposal arg/state binding, full lattice checks, 17-dim `postureHash`, and finalized reservation guards). Windows and Linux (`0.11.0-beta.1`) support Network offer browsing, `peerId` search, and `peerId@service` route copy. See [CHANGELOG.md](CHANGELOG.md) for platform availability.
 - **Network** Browse the public market without the CLI. Pin up to three offers and compare the same workload at advertised rates before fees. Missing cache rates use the regular input price. Per-item services are priced separately. Advertised capacity does not guarantee a reply.
 - **Recovery** If the listing is stale, refresh before reviewing the route. Keep the last comparison while you retry. On Mac, return to Serve to check an interrupted change before trying it again. A running process alone cannot confirm seller health. Choosing another Colony model clears the previous revision.
 - **Comparison** The [Work pane](app/Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift) keeps the comparison while you visit Use or another provider. Returning to Network or an offer in Use refreshes the market. A failed read offers a refresh. An offer that disappeared can be removed from the comparison. Review sends no prompt. If the buyer lists only a model name, the seller and price can change.
@@ -226,6 +237,15 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
   - *Fix triggers:* Changes to `--json` shapes of `buyer balance`, `buyer identity list`, `seller status`, `ants status|positions|pools`; the buyer endpoint port or `/_antseed/*` routes; action flags (`--accept-slashing`, `--yes`, `--preview`, `--agent`, `--epochs`); the Antscan listing shape; a `buyer stop` / `seller stop` command (would replace signal-based stopping).
   - *Investigate / Build triggers* Revisit the separate Colony worker if its service mapping, report signing or pool protocol changes. Review payout linking and claims independently before describing them as available.
 - **Boundary:** Never copy Antseed source into Cloak. Never read, log or copy the wallet key file. Never run a value-moving command without the user's own press and device-owner check, and never during a review. Sellers can read the requests they serve, and Antseed's serving process is not sandboxed by Cloak: say so in the UI and never describe Antseed traffic as private. Do not offer hosted-API reselling. Payout settlement and the verification layer remain unverified by Cloak.
+
+### Malibu (Work Host Workbench & Cloud OpenAiCompat Rail)
+- **ID:** `malibu`
+- **Status:** Active on `0.11.0` Beta (macOS-first `Work → Malibu` host workbench + `Cloud → Malibu` OpenAI-compatible inference rail; `malibu` registered across `provider-catalog.v1.json`, `DoorRoute`, and `app_platform` `DOMAIN_REGISTRY`; Windows/Linux UI fast-follow).
+- **User benefit:** Host Apple Silicon MLX inference on Malibu with zero unapproved command execution, owner-only `0600` `O_NOFOLLOW` secret staging (`EphemeralSecretFile`), verified binary resolution (`VerifiedBinaryResolver` via shared `WorkHostPrimitives`), and live pool capacity monitoring — plus route Chat / Connected Apps to Malibu's OpenAI-compatible inference API through Cloak's Privacy Shield.
+- **Cloak baseline & contract (`implemented`, `fixture/unit-tested`):**
+  - **Code:** Shared primitives (`app/Sources/CloakControl/{WorkHostPrimitives.swift, MalibuContract.swift}`), macOS workspace (`app/Sources/RegentsCloak/LocalWork/{MalibuStore.swift, MalibuWorkspaceView.swift}`), provider catalog (`reference/provider-catalog.v1.json`, `core/crates/cloak-core/src/{provider_registry,app_platform,security_profile}.rs`), local-only MCP tools `cloak_malibu_describe` and `cloak_malibu_host_status` (`LocalContextAPI.swift`, strictly failing closed `-32003` on Remote MCP leases).
+  - **Boundary:** Never executes host CLI commands without explicit user confirmation; honors `SecurityProfile` and `offlineSessionEnforced`; surfaces honest non-TEE privacy disclosures for Malibu Cloud inference.
+- **Primary sources:** [Malibu Host](https://malibu.tech/host), `reference/provider-catalog.v1.json` (`malibu`).
 
 ### Gonka
 - **ID:** `gonka`
@@ -328,7 +348,10 @@ These candidates serve the shielded balance in the Mac dev app. The [research pl
 | `railgun-rust` | Planned (research only) | Can the pinned scanner reproduce owned and spent notes offline on Apple Silicon with only viewing keys? A mandatory proving runtime that prevents a hardened scanner build would change this choice. [Scanner](https://github.com/triamazikamno/railgun-rust/blob/f5b18218b59f040b611ff6fe7bc14fd34423c412/crates/railgun-wallet/src/scan.rs) |
 | `kohaku-rs` | Watch | Does an individual crate solve a specific scanner or transport gap under Cloak’s connection profiles? [Rust workspace](https://github.com/ethereum/kohaku-rs/tree/a1936eb6dfe7ec505f9c939a2a789da79883ac12) |
 | `helios` | Watch | Which wallet read can Cloak authenticate to a finalized Ethereum block? Scope a verification claim to that read. [Light client](https://github.com/a16z/helios/tree/77a88ee29cae45c9fdc7d9c776b58cb2fd78f8b5) |
-| `stealth-addresses` | Watch | Can a user receive at a fresh address and restore the payment from a backup? [ERC-5564](https://eips.ethereum.org/EIPS/eip-5564) · [ERC-6538](https://eips.ethereum.org/EIPS/eip-6538) |
+| `stealth-addresses` | Active (macOS/Win/Linux Beta) | One-time stealth addresses for unlinkable EVM payouts integrated in Cloak Private Funds. [ERC-5564](https://eips.ethereum.org/EIPS/eip-5564) · [ERC-6538](https://eips.ethereum.org/EIPS/eip-6538) |
+| `zcash-orchard` | Active (`Testnet Beta`, macOS-first) | Isolated 24-word ZIP-32 shielded-only wallet (`utest1…`, SQLCipher, Tor-first `lightwalletd`/`Zaino`, on-demand `anon_funds_zcash`); Mainnet compile-time locked until Phase 4 audit. [Guide](docs/zcash-wallet.md) |
+| `aztec` | **Dev-gated preview** (`-D CLOAK_DEV` / `--features dev-private-funds`) | Stage 1A engine + Stage 1B SwiftUI Private Funds rail, coordinator, and `PrivateFundsLifecycle` wiring (`0.11.0` Beta source); strictly excluded from production builds (`PROD_EXCLUSION_OK`). |
+| `tacit-starfish` | **Dev-gated preview** (`-D CLOAK_DEV` / `--features dev-private-funds`) | STARFISH V2 dual-leg Ziren + SP1 verifier, CREATE2 miner, Swarm Node, ERC-8810 PQ recovery, and `cloak_tacit_review` MCP tool (`0.11.0` Beta source); strictly excluded from production builds (`PROD_EXCLUSION_OK`). |
 
 ---
 
@@ -344,6 +367,16 @@ These candidates serve the shielded balance in the Mac dev app. The [research pl
 - **Primary sources:** [Cloak site](https://regents.sh/cloak), [reference](https://regents.sh/docs/cloak/reference), [agent discovery](https://regents.sh/llms.txt).
 - **Watch for:** New agent tools or user workflows; capability/price/auth changes; release/hash drift; documentation or API descriptions that drift from shipped Cloak behavior; useful account or billing capabilities.
 - **Boundary:** Treat these as first-party upstream interfaces. Avoid introducing a mandatory Regents account or telemetry into existing accountless/offline paths.
+
+### Cloak Local Benchmarks V1 (`cloak-bench/1`)
+- **ID:** `cloak-benchmarks`
+- **Status:** Active on `0.11.0` Beta (`Local → Benchmarks` in macOS SwiftUI + cross-platform `cloak bench` CLI in `cloak-core`/`cloak-cli`, wire-compatible with `regents-ai/regents`).
+- **User benefit:** Run 100% offline, loopback-only local LLM benchmarks (`speed-mem-v1` throughput/memory and deterministic 12-case `tool-call-v1` strict JSON Schema accuracy), produce tamper-evident Ed25519-signed `cloak-bench/1` receipts, and optionally share sanitized benchmark cards to `regents.sh/cloak/benchmarks` only when explicitly confirmed under **All modes** (`PrivateCloud`).
+- **Cloak baseline & contract (`implemented`, `fixture/unit-tested`):**
+  - **Code:** Shared Rust core & CLI (`core/crates/cloak-core/src/benchmarks.rs`, `core/crates/cloak-cli/src/main.rs` `cloak bench`), macOS engine & SwiftUI (`app/Sources/CloakChat/LocalBenchmarks.swift`, `app/Sources/RegentsCloak/LocalBenchmarksView.swift`, `app/Tests/CloakTests/LocalBenchmarksTests.swift`).
+  - **Hardening:** Strict loopback-only runner (`127.0.0.1` / `localhost` / `[::1]`), HTTP redirects disabled across all 4 Rust/Swift HTTP clients, narrow-only CLI `--profile` (cannot widen `LocalOnly`/`AnonCloud`/`offline_session_enforced`), `[\x00-\x1F\x7F-\x9F\uFFFE\uFFFF]` control-char & secret/path/IP fail-closed sanitizer, `4 MiB` cap on non-streaming JSON responses, symlink-safe `O_NOFOLLOW` `bench-signing.key` reads, and `ExternalBrowserConfirmSheet` on all external URLs.
+  - **Post-beta simplification planned:** Consolidate duplicated Swift sanitizer, signer/verifier, 12-case suite/scorer, and receipt store onto shared `cloak-ffi` (`~1,000–1,550` prod LOC reduction).
+- **Primary sources:** [Regents Benchmarks Hub](https://regents.sh/cloak/benchmarks), [Trust Boundaries](https://regents.sh/docs/trust-boundaries).
 
 ### SIWA
 - **ID:** `siwa`
@@ -508,11 +541,11 @@ No single competitor combines all five layers Cloak occupies. Today, users eithe
 | **Tier 3** | `offline-meeting-notes` *(Watch)* | **100% Offline Private Meeting Recorder** *(ScreenCaptureKit + `SpeechAnalyzer`)* | Expands Cloak's addressable audience 5× beyond coders: private local Zoom/Meet/in-person transcription & action items (like Granola/MacWhisper) with zero cloud bot joining the call, reusing Cloak's 0 MB `SpeechAnalyzer`, encrypted store, and Projects. | Strictly Local (`0700`, `.metadata_never_index`); zero network traffic. | Medium |
 | **Tier 3** | `lan-cluster` *(Watch)* | **Multi-Mac LAN Private Inference** *(Exo / `mlx.distributed` opt-in)* | Lets users with a Mac Studio + MacBook Pro shard 70B–600B models privately across their own desk instead of paying cloud APIs. | Opt-in mTLS-authenticated private LAN only; hard-blocked under single-device **Local only** unless explicitly allowed. | High |
 
-### Bio Protocol, Molecule Labs & marimo Notebooks *(Release Cut 1 — macOS-First)*
+### Bio Protocol, Molecule Labs & marimo Notebooks *(Release Cut 1 — Active on `0.11.0` Beta, macOS-First)*
 
 #### Bio Protocol (`bio-protocol`)
 - **ID:** `bio-protocol`
-- **Status:** Planned *(Release Cut 1 implemented on feature branch `feat/bio-molecule-phase1`; live BIOS API/x402 & Release Cut 2 Launchpad/Tokenization handoffs gated on upstream verification)*
+- **Status:** Active (`0.11.0` Beta Release Cut 1, macOS-first; includes 3D Metal PDB viewer, hardware gauge, IP X-Ray airlock, Evidence Workbench, and `O_NOFOLLOW` bounded async PDB parsing; live BIOS API/x402 & Release Cut 2 Launchpad/Tokenization handoffs remain gated on upstream verification)
 - **User benefit:** Private, local-first literature/evidence synthesis, OpenLabs/OpenLabs Index research discovery, and local Metal scientific model workflows inside `Work → Bio` with strict scientific safety boundaries and zero clearnet leakage.
 - **Cloak baseline:** Shared Rust core (`core/crates/cloak-core/src/science.rs`), FFI (`science.*`/`bio.*`), dual CloakDoor MCP registration (12 core `cloak_bio_*`/`cloak_mol_*`/`cloak_science_*` tools), and macOS SwiftUI `Work → Bio` (`Explore`, `Research`, `Labs`) consuming Cloak's shared Notebook Service via `"Analyze in Notebook"`.
 - **Evidence grade:** `implemented` & `fixture/unit-tested` (Release Cut 1 read-only, disclosure preview, safety boundary, Tor fail-closed gate, crash-safe journal); `documented` (OpenLabs / BIOS docs); `source-observed` (Nov 12, 2026 Base x402 payee); `unavailable` (live BIOS x402/API-key dispatch, OpenLabs write API, Bio Launchpad ABI).
@@ -520,7 +553,7 @@ No single competitor combines all five layers Cloak occupies. Today, users eithe
 
 #### Molecule Labs (`molecule`)
 - **ID:** `molecule`
-- **Status:** Planned *(Release Cut 1 implemented on feature branch `feat/bio-molecule-phase1`; private envelope crypto & Base Labs onchain writes fail closed pending upstream verification)*
+- **Status:** Active (`0.11.0` Beta Release Cut 1, macOS-first; private envelope crypto & Base Labs onchain writes remain fail-closed pending upstream verification)
 - **User benefit:** Local-first research data-room inspection, honest non-zero-knowledge encryption labeling, separate `Agent Contributor` attribution, and read-only contract/legal separation inside `Work → Bio → Labs`.
 - **Cloak baseline:** Shared Rust core (`core/crates/cloak-core/src/science.rs`), `MoleculeEnvelope` trait (`UnverifiedProtocolEnvelope` fail-closed default), compiled 10-entry contract manifest (5 legacy Ethereum IP-NFT `Documented`, 3 third-party observed Base Labs `SourceObserved` read-only), `cloak_mol_*` MCP tools, and macOS SwiftUI `Labs` tab.
 - **Evidence grade:** `implemented` & `fixture/unit-tested` (Release Cut 1 read-only, non-ZK labeling, symlink/remote staging defense, legal separation); `documented` (legacy Ethereum IP-NFT contracts); `source-observed` (Nov 12, 2026 Base Labs contracts); `unavailable` (upstream `MoleculeEnvelope` cipher/key-service spec & official Molecule Base deployment registry).
@@ -528,7 +561,7 @@ No single competitor combines all five layers Cloak occupies. Today, users eithe
 
 #### marimo Notebooks (`marimo`)
 - **ID:** `marimo`
-- **Status:** Planned *(Release Cut 1 local-first substrate implemented on feature branch `feat/bio-molecule-phase1`; signed macOS arm64 Notebook Runtime Pack & self-hosted `marimoHub` remote sync/conflict UI planned for Release Cut 2)*
+- **Status:** Active (`0.11.0` Beta Release Cut 1, macOS-first; includes inline notebook diffs and `SourceOnly` default; signed macOS arm64 Notebook Runtime Pack & self-hosted `marimoHub` remote sync/conflict UI planned for Release Cut 2)
 - **User benefit:** Treat `.py` marimo notebooks as a first-class Cloak document type and execution service across `Local → Files → Notebooks` and `Work → Bio`, keeping execution local-first, offline-capable, untrusted-by-default (`SourceOnly`), and independently permissioned for humans and agents.
 - **Cloak baseline:** Shared Rust substrate (`core/crates/cloak-core/src/notebooks/{mod.rs,runtime.rs}`, `MemoryGovernor` `NotebookPython`/`NotebookWasm`), 12 typed `cloak_notebook_*` MCP tools in Rust & macOS CloakDoor, macOS SwiftUI `Local → Files → Notebooks` with loopback-pinned token-authenticated `MarimoWebView` (`WKWebView`, zero native JS bridges), `.ipynb` importer, 7 export formats, WASM `MW` compatibility check, and runtime-pack SHA-256 tamper verification.
 - **Evidence grade:** `implemented` & `fixture/unit-tested` (document service, `SourceOnly` default, isolated loopback launch spec, independent `Inspect`/`Suggest`/`Drive` permissions, crash recovery, WASM `MW` check, BioEmu2-MLX starter notebook); `documented` (`marimo 0.26.1` Apache-2.0 CLI/PEP 723/export); `unavailable` (signed/notarized arm64 Python Runtime Pack & Release Cut 2 live Hub REST client).
@@ -536,7 +569,7 @@ No single competitor combines all five layers Cloak occupies. Today, users eithe
 
 #### BioEmu2-MLX (`bioemu2-mlx`)
 - **ID:** `bioemu2-mlx`
-- **Status:** Planned *(Cataloged as **Recommended for Science** in `reference/tested-local-models.json`, `LocalModelRole.science`, `LlamaPane`, and `Work → Bio → Explore` with one-click `"Open BioEmu2-MLX Notebook in marimo"` on `feat/bio-molecule-phase1`)*
+- **Status:** Active (`0.11.0` Beta cataloged as **Recommended for Science** in `reference/tested-local-models.json`, `LocalModelRole.science`, `LlamaPane`, and `Work → Bio → Explore` with one-click `"Open BioEmu2-MLX Notebook in marimo"`; bundled MLX runtime pack & pinned commit SHA-256 weight receipts planned)
 - **User benefit:** Metal-accelerated local biomolecular equilibrium conformational sampling and molecular dynamics analysis on Apple Silicon Macs (`bios-labs/BioEmu2-MLX`, MIT, ~2 GB weights; reported `9.9–14.5×` faster than PyTorch-MPS, 20 ubiquitin structures in 12.7s, 50 µs adenylate kinase trajectory in 64 min), keeping unpublished sequences on-device via local alignments.
 - **Evidence grade:** `documented` / `source-observed` (`huggingface.co/bios-labs/BioEmu2-MLX` model card & MIT license); `unavailable` (pinned commit SHA-256 weight receipts & bundled MLX runtime pack).
 - **Boundary:** Benign conformational sampling & trajectory analysis only; runs in a local Python/MLX / marimo environment (not Cloak's GGUF chat server). Local alignments stay strictly on-device (`LocalOnly`, network Off).
