@@ -2515,7 +2515,9 @@ async fn answer_chat_turn(
     let sent_request_out = (cloud.failure != Some(ChatTurnFailure::NotSent)).then_some(sent_request);
     if let Some(ref sent_record) = sent_request_out {
         let usage = trust_proofs::build_turn_usage(request.route, pays, cloud.venice_cost.as_ref(), cloud.failure.is_some() || cloud.stopped);
-        runtime.trust_state.record_receipt(trust_proofs::receipt_entry_from_sent_with_usage(sent_record, cloud.near_signature.as_ref(), cloud.restored_count, Some(usage))?);
+        let mut entry = trust_proofs::receipt_entry_from_sent_with_usage(sent_record, cloud.near_signature.as_ref(), cloud.restored_count, Some(usage))?;
+        entry.phala = cloud.phala_proof.as_ref().zip(cloud.phala_receipt.as_ref()).and_then(|(p, r)| trust_proofs::phala_summary(p, r));
+        runtime.trust_state.record_receipt(entry);
     }
     let mut final_guarantees = cloud.guarantees;
     if degraded_privacy_reason.is_some() { final_guarantees.push("Regex-only (Smart masking unavailable)".into()); }

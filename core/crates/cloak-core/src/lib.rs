@@ -608,9 +608,9 @@ pub use tor_relay::{GuestSocket, TorRelay};
 pub use trust_bundle::{
     AttestationSummary as TrustAttestationSummary, BuildPosture as TrustBuildPosture,
     FormalSpecItem, FormalVerificationCatalog, MAX_RECEIPT_FILE_BYTES, PINNED_TAURI_UPDATER_PUBKEY,
-    RECEIPT_SCHEMA_VERSION, REDACTION_POLICY, ReceiptBundle, ReceiptBundleCheck,
-    ReceiptEntry as TrustReceiptEntry, ReceiptId, ReceiptTime, ReceiptUsageTotals,
-    SignatureSummary as TrustSignatureSummary, UsageSummary as TrustUsageSummary,
+    PhalaSummary as TrustPhalaSummary, RECEIPT_SCHEMA_VERSION, REDACTION_POLICY, ReceiptBundle,
+    ReceiptBundleCheck, ReceiptEntry as TrustReceiptEntry, ReceiptId, ReceiptTime,
+    ReceiptUsageTotals, SignatureSummary as TrustSignatureSummary, UsageSummary as TrustUsageSummary,
     formal_verification_catalog, mac_pretty_json, read_capped, regents_account_trust_line,
     sha256_file_hex, sha256_hex, verify_minisign_signature, verify_receipt_bundle_bytes,
     verify_receipt_bundle_file,

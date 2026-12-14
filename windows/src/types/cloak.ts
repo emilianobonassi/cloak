@@ -241,8 +241,9 @@ export interface ArcBridges { cctpBurns: Array<{ burnTxHash: string; recipient: 
 
 // Trust & Proofs
 export interface CloudUsageReceipt { fundingKind: "wallet_payment" | "account_credit" | (string & {}); costSource: "reported" | "estimated" | "unknown" | (string & {}); status: "settled" | "estimated" | "unresolved" | (string & {}); promptTokens?: number | null; totalTokens?: number | null; computeValueMicroUSD?: number | null; diemCreditsMicroUSD?: number | null; usdCreditsMicroUSD?: number | null; railLabel?: string | null; note?: string | null; }
-export interface CloudReceipt { receiptID: string; sentAt: string; providerName: string; modelName: string; destination: string; transport: string; rewrittenLocally: boolean; replacementCount: number; spendingMethod: string; spendingDetail: string; nearSignature?: { kind: "provider_tee" | "gateway" | "unverified"; verified: boolean; requestHash?: string; responseHash?: string; chatId?: string }; usage?: CloudUsageReceipt; }
-export interface HardwareTrust { allowsNear: boolean; model: string; nearTor: boolean; torRunning: boolean; helperInstalled: boolean; requireSignature: boolean; freshness: ProofFreshness; check: { checkedAt: string; modelServers: number; gpus: number; tlsProtocol: string | null; tlsCipherSuite: string | null; tlsKeyExchange: string | null; postQuantum: boolean; viaTor: boolean } | null; checkStop: string | null; sessions: Array<{ recordedAt: string; viaTor: boolean; tlsProtocol: string; tlsKeyExchange: string }>; }
+export interface PhalaReceiptSummary { appId: string; composeSha256: string; keyId: string; keysetDigest: string; passedAt: string; receiptId: string; repoCommit: string; repoUrl: string; requestSha256: string; responseSha256: string; servedAt: string; tlsKeyExchange?: string; tlsProtocol?: string; upstreamHosts: string[]; }
+export interface CloudReceipt { receiptID: string; sentAt: string; providerName: string; modelName: string; destination: string; transport: string; rewrittenLocally: boolean; replacementCount: number; spendingMethod: string; spendingDetail: string; nearSignature?: { kind: "provider_tee" | "gateway" | "unverified"; verified: boolean; requestHash?: string; responseHash?: string; chatId?: string }; phala?: PhalaReceiptSummary; usage?: CloudUsageReceipt; }
+export interface HardwareTrust { allowsNear: boolean; offlineSessionEnforced?: boolean; model: string; nearTor: boolean; torRunning: boolean; helperInstalled: boolean; requireSignature: boolean; freshness: ProofFreshness; check: { checkedAt: string; modelServers: number; gpus: number; tlsProtocol: string | null; tlsCipherSuite: string | null; tlsKeyExchange: string | null; postQuantum: boolean; viaTor: boolean } | null; checkStop: string | null; sessions: Array<{ recordedAt: string; viaTor: boolean; tlsProtocol: string; tlsKeyExchange: string }>; }
 export interface ReleaseTrust { version: string; binarySha256: string | null; signature: { status: SignatureStatus; detail: string; signer: string | null; thumbprint: string | null }; updateKeyId: string | null; commands: Array<{ label: string; command: string }>; }
 export type ExpiryTrust = { state: "off" } | { state: "notRunning" } | { state: "noDeposit" } | { state: "deposit"; expiresAt: string } | { state: "unreadable"; reason: string };
 export interface ExpiryCareDto { status: ExpiryScheduleStatus; detail: string; autoWithdrawBeforeExpiry: boolean; reminders: ExpiryReminder[]; veniceKeyExpiry?: { expiresAt: string; status: ExpiryScheduleStatus; detail: string; reminders: ExpiryReminder[] }; }
@@ -410,6 +411,33 @@ export function resolveAppRouteStatus(app: Pick<ConnectedAppDto, "localOnly" | "
 }
 export const routeRewords = (route: DoorRoute) => route === "zkapi" || route === "venice" || route === "tempo" || route === "surplus" || route === "opengradient_verified" || route === "phala";
 export const enforcesPromptRewriting = (profile: SecurityProfile) => profile === "anonCloud";
+export function secretsBrokerRemoteAccess(state: Pick<AppStateSnapshot, "securityProfile" | "offlineSessionEnforced">): { allowed: boolean; blockedReason: string | null } {
+  if (state.offlineSessionEnforced) {
+    return { allowed: false, blockedReason: "Remote SSH tunnels are paused while Offline Session is enabled." };
+  }
+  if (state.securityProfile === "localOnly") {
+    return { allowed: false, blockedReason: "Remote SSH tunnels pause in Local-only mode." };
+  }
+  if (state.securityProfile !== "privateCloud") {
+    return { allowed: false, blockedReason: "Remote SSH tunnels require Cloud allowed in Settings → General." };
+  }
+  return { allowed: true, blockedReason: null };
+}
+export function normalizeHostLabelCommit(raw: string, current: string): { next: string | null; resetValue: string } {
+  const trimmed = raw.trim();
+  const fallback = current.trim() || "devbox";
+  if (!trimmed) return { next: null, resetValue: fallback };
+  return { next: trimmed !== current ? trimmed : null, resetValue: trimmed };
+}
+export function phalaReceiptBadge(phala: PhalaReceiptSummary | null | undefined): { label: string; title: string } | null {
+  if (!phala) return null;
+  const commit = phala.repoCommit.trim().slice(0, 7);
+  if (!commit) return null;
+  return {
+    label: `Phala ACI · ${commit}`,
+    title: `Verified Phala gateway attestation (${phala.appId}) and signed receipt ${phala.receiptId}.`,
+  };
+}
 
 const DIGITS = /^\d+$/;
 const WEI_PER_ETH = 10n ** 18n;

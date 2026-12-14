@@ -128,7 +128,29 @@ pub struct UsageSummary {
     pub usd_credits_micro_usd: Option<u64>,
 }
 
-/// `CloudReceiptBundle.Entry` in exact `.sortedKeys` field order (including optional `usage`).
+/// `CloudReceiptBundle.PhalaSummary` in exact ASCII `.sortedKeys` field order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhalaSummary {
+    pub app_id: String,
+    pub compose_sha256: String,
+    pub key_id: String,
+    pub keyset_digest: String,
+    pub passed_at: ReceiptTime,
+    pub receipt_id: String,
+    pub repo_commit: String,
+    pub repo_url: String,
+    pub request_sha256: String,
+    pub response_sha256: String,
+    pub served_at: ReceiptTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_exchange: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_protocol: Option<String>,
+    pub upstream_hosts: Vec<String>,
+}
+
+/// `CloudReceiptBundle.Entry` in exact `.sortedKeys` field order (including optional `phala` and `usage`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptEntry {
@@ -140,6 +162,8 @@ pub struct ReceiptEntry {
     pub near_signature: Option<SignatureSummary>,
     #[serde(rename = "outgoingTextSHA256")]
     pub outgoing_text_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phala: Option<PhalaSummary>,
     pub prior_turn_count: i64,
     pub provider_name: String,
     #[serde(rename = "receiptID")]
@@ -520,7 +544,7 @@ mod tests {
     fn sample_entry_with_usage() -> ReceiptEntry {
         ReceiptEntry {
             degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),
-            near_signature: None, outgoing_text_sha256: sha256_hex(b"Summarize [PERSON 1]'s draft"), prior_turn_count: 1,
+            near_signature: None, outgoing_text_sha256: sha256_hex(b"Summarize [PERSON 1]'s draft"), phala: None, prior_turn_count: 1,
             provider_name: "Venice AI".into(), receipt_id: ReceiptId::parse("11111111-2222-4333-8444-55555555aaaa").unwrap(),
             replaced_kinds: vec!["PERSON".into()], replacement_count: 1, restored_placeholder_count: 1, rewritten_locally: true,
             sent_at: ReceiptTime::parse("2026-12-06T15:30:00Z").unwrap(), spending_detail: "0.0125 DIEM · Venice account".into(),
