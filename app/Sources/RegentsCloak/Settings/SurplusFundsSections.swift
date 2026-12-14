@@ -116,7 +116,7 @@ struct SurplusFundsSections: View {
                 }
             }
             .sheet(isPresented: $showExistingWallet) {
-                ExistingWalletSheet(targetName: "Surplus", excludeSlot: "Surplus", onImportHex: { try await surplus.importWallet(privateKeyHex: $0) }, onImportData: { try await surplus.importWallet(keyData: $0) })
+                ExistingWalletSheet(targetName: "Surplus", excludeSlot: "Surplus", onImportHex: { try await surplus.importWallet(privateKeyHex: $0) }, onCloneSlot: { try await surplus.cloneWallet(from: $0) })
             }
         case .creating: LabeledContent("Base USDC Wallet") { StatusPill("Creating…", .working).fixedSize() }
         case .held(let address):

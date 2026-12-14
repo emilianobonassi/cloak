@@ -33,8 +33,10 @@ use super::{
     validate_opengradient_relay_url, validate_registry_rpc_url, validate_supabase_url, validate_tee_endpoint_url,
     verify::{parse_and_verify_sse_stream, prepare_chat_call, response_content_for_hash, verify_tee_response},
     x402::{
-        OpenGradientPaymentGuard, build_pinned_tee_http_client, fetch_opg_wallet_status,
-        parse_opg_x402_challenge, send_bounded_opg_permit2_approve, sign_opg_permit2_payment_header,
+        OpenGradientPaymentGuard, PreparedOpgPermit2ApproveTx, broadcast_opg_permit2_approve_raw_tx,
+        build_opg_permit2_typed_data_json, build_pinned_tee_http_client, encode_opg_permit2_payment_header,
+        fetch_opg_wallet_status, parse_opg_x402_challenge, prepare_bounded_opg_permit2_approve,
+        send_bounded_opg_permit2_approve, sign_opg_permit2_payment_header,
     },
 };
 use crate::{
@@ -547,6 +549,39 @@ impl OpenGradientService {
         fetch_opg_wallet_status(&client, &self.settings().base_rpc_url, address).await
     }
 
+    fn preflight_opg_permit2(&self, profile: SecurityProfile, spend_policy: &SpendPolicy) -> Result<(), OpenGradientError> {
+        Self::require_private_cloud(profile, "OpenGradient")?;
+        if spend_policy.enabled && !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
+            return Err(OpenGradientError::BudgetRejected("Base network is disabled in Spend Policy.".into()));
+        }
+        if self.has_pending_payment_guard() {
+            return Err(OpenGradientError::PaymentUncertainPending("cannot modify Permit2 allowance while an x402 payment is pending".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn prepare_opg_permit2_approve(
+        &self, profile: SecurityProfile, wallet_address: &str, opg_cap_decimal: &str, via_tor: bool, spend_policy: &SpendPolicy,
+    ) -> Result<PreparedOpgPermit2ApproveTx, OpenGradientError> {
+        self.preflight_opg_permit2(profile, spend_policy)?;
+        let wei = opg_decimal_to_wei_string_allowing_zero(opg_cap_decimal)?;
+        let client = self.build_standard_http_client(via_tor)?;
+        prepare_bounded_opg_permit2_approve(&client, &self.settings().base_rpc_url, wallet_address, &wei).await
+    }
+
+    pub async fn broadcast_opg_permit2_approve(
+        &self, profile: SecurityProfile, raw_tx_hex: &str, approved_opg_wei: &str, via_tor: bool, spend_policy: &SpendPolicy,
+    ) -> Result<Value, OpenGradientError> {
+        self.preflight_opg_permit2(profile, spend_policy)?;
+        let _x402_lock = self.x402_gate.lock().await;
+        if self.has_pending_payment_guard() {
+            return Err(OpenGradientError::PaymentUncertainPending("cannot modify Permit2 allowance while an x402 payment is pending".into()));
+        }
+        let client = self.build_standard_http_client(via_tor)?;
+        let tx_hash = broadcast_opg_permit2_approve_raw_tx(&client, &self.settings().base_rpc_url, raw_tx_hex).await?;
+        Ok(json!({ "txHash": tx_hash, "approvedOpgWei": approved_opg_wei }))
+    }
+
     pub async fn approve_opg_permit2(
         &self,
         profile: SecurityProfile,
@@ -556,10 +591,7 @@ impl OpenGradientService {
         via_tor: bool,
         spend_policy: &SpendPolicy,
     ) -> Result<Value, OpenGradientError> {
-        Self::require_private_cloud(profile, "OpenGradient")?;
-        if spend_policy.enabled && !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
-            return Err(OpenGradientError::BudgetRejected("Base network is disabled in Spend Policy.".into()));
-        }
+        self.preflight_opg_permit2(profile, spend_policy)?;
         let _x402_lock = self.x402_gate.lock().await;
         if self.has_pending_payment_guard() {
             return Err(OpenGradientError::PaymentUncertainPending(
@@ -790,50 +822,142 @@ impl OpenGradientService {
             (first, None)
         };
 
+        self.finalize_verified_x402_response(final_resp, signed_nonce.is_some(), dispatch, &call, &tee, settlement, est_micro).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_verified_x402_response(
+        &self, final_resp: reqwest::Response, had_signed_payment: bool, dispatch: OpenGradientDispatch<'_>,
+        call: &super::verify::PreparedCall, tee: &ResolvedTee, settlement: OpenGradientSettlementMode, est_micro: u64,
+    ) -> Result<OpenGradientChatResult, OpenGradientError> {
         let status = final_resp.status().as_u16();
         let hdr = |name: &str| final_resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let processing_hash = hdr("x-processing-hash");
-        let settlement_tx_hash = hdr("x-settlement-tx-hash");
-        let settlement_blob_id = hdr("x-settlement-walrus-blob-id");
-        let payment_response_tx = hdr("payment-response")
-            .or_else(|| hdr("x-payment-response"))
+        let (processing_hash, settlement_tx_hash, settlement_blob_id) = (hdr("x-processing-hash"), hdr("x-settlement-tx-hash"), hdr("x-settlement-walrus-blob-id"));
+        let payment_response_tx = hdr("payment-response").or_else(|| hdr("x-payment-response"))
             .and_then(|raw| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, raw.trim()).ok())
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v.get("transaction").or_else(|| v.get("txHash")).and_then(Value::as_str).map(str::to_string));
-        let body_bytes = final_resp.bytes().await.map_err(|e| {
-            dispatch.finalize_failure(signed_nonce.is_some());
-            ambiguous_io_err("x402_body_io", e)
-        })?;
-
+        let body_bytes = final_resp.bytes().await.map_err(|e| { dispatch.finalize_failure(had_signed_payment); ambiguous_io_err("x402_body_io", e) })?;
         if status >= 400 {
-            dispatch.finalize_failure(signed_nonce.is_some());
-            return Err(OpenGradientError::Upstream {
-                status,
-                code: format!("x402_http_{status}"),
-                message: String::from_utf8_lossy(&body_bytes).to_string(),
-                retryable: false,
-            });
+            dispatch.finalize_failure(had_signed_payment);
+            return Err(OpenGradientError::Upstream { status, code: format!("x402_http_{status}"), message: String::from_utf8_lossy(&body_bytes).to_string(), retryable: false });
         }
-
-        let inner: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|_| dispatch.fail_post(OpenGradientError::VerificationFailed("TEE response not valid JSON".into())))?;
+        let inner: Value = serde_json::from_slice(&body_bytes).map_err(|_| dispatch.fail_post(OpenGradientError::VerificationFailed("TEE response not valid JSON".into())))?;
         let content = response_content_for_hash(&inner);
         let proof = verify_tee_response(&call.canonical, &inner, &content, &tee.signing_key_der, &tee.tee_id).map_err(|e| dispatch.fail_post(e))?;
-
         self.clear_payment_guard_for(dispatch.operation_id);
         let cost_usd = inner.pointer("/opengradient/cost_usd").and_then(Value::as_f64);
         let actual_micro = cost_usd.map(|u| (u * 1_000_000.0).ceil().max(1.0) as u64).unwrap_or(est_micro);
-        Ok(dispatch.complete(
-            &call, &tee, proof, inner, content,
-            DispatchCompletion {
-                mode: OpenGradientMode::WalletVerified, tls_cert_pinned: true, enclave_saw_client_ip: true,
-                settlement_mode: Some(settlement), payment_tx_hash: payment_response_tx, processing_hash,
-                settlement_tx_hash, settlement_blob_id, settle_micro: actual_micro,
-                settle_source: if cost_usd.is_some() { SpendCostSource::Reported } else { SpendCostSource::Estimated },
-                journal_cost_status: CostStatus::Settled,
-                receipt_cost_status: if cost_usd.is_some() { CostStatus::Settled } else { CostStatus::Estimated },
-            },
-        ))
+        Ok(dispatch.complete(&call, &tee, proof, inner, content, DispatchCompletion {
+            mode: OpenGradientMode::WalletVerified, tls_cert_pinned: true, enclave_saw_client_ip: true,
+            settlement_mode: Some(settlement), payment_tx_hash: payment_response_tx, processing_hash,
+            settlement_tx_hash, settlement_blob_id, settle_micro: actual_micro,
+            settle_source: if cost_usd.is_some() { SpendCostSource::Reported } else { SpendCostSource::Estimated },
+            journal_cost_status: CostStatus::Settled,
+            receipt_cost_status: if cost_usd.is_some() { CostStatus::Settled } else { CostStatus::Estimated },
+        }))
+    }
+
+    /// Probes an x402 TEE without any private key; returns either a completed result or a typed-data challenge for external XPC signing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn probe_verified_x402(
+        &self, profile: SecurityProfile, openai_body: &Value, wallet_address: &str,
+        settlement_override: Option<OpenGradientSettlementMode>, via_tor: bool,
+        spend_policy: &SpendPolicy, spend_sink: Option<&dyn OpenGradientSpendSink>,
+    ) -> Result<Value, OpenGradientError> {
+        Self::require_private_cloud(profile, "OpenGradient Verified")?;
+        let _x402_lock = self.x402_gate.lock().await;
+        if self.has_pending_payment_guard() {
+            return Err(OpenGradientError::PaymentUncertainPending("previous Base $OPG x402 authorization is still pending reconciliation".into()));
+        }
+        let mut body_non_stream = openai_body.clone();
+        if let Some(m) = body_non_stream.as_object_mut() { m.insert("stream".into(), Value::Bool(false)); }
+        let call = prepare_chat_call(&body_non_stream)?;
+        let s = self.settings();
+        let settlement = settlement_override.unwrap_or(s.settlement_mode);
+        let tees = self.load_or_fetch_tees(via_tor, false).await?;
+        let tee = select_tee(&tees, false, true, s.expected_pcr_hash.as_deref())?;
+        let chat_url = format!("{}/v1/chat/completions", validate_tee_endpoint_url(&tee.endpoint)?.as_str().trim_end_matches('/'));
+        let resolved_tor = if via_tor { Some(self.resolve_tor_proxy_url()?) } else { None };
+        let pinned_client = build_pinned_tee_http_client(&tee.tls_cert_der, resolved_tor.as_deref(), via_tor)?;
+        let first = pinned_client.post(&chat_url).header("content-type", "application/json")
+            .header("authorization", format!("Bearer {OG_X402_PLACEHOLDER_KEY}")).header("x-settlement-type", settlement.wire_value())
+            .json(&call.wire).send().await
+            .map_err(|e| OpenGradientError::Upstream { status: 503, code: "tee_tls_or_connect".into(), message: e.to_string(), retryable: false })?;
+        if first.status().as_u16() == 402 {
+            let pr_header = first.headers().get("payment-required").and_then(|v| v.to_str().ok())
+                .ok_or_else(|| OpenGradientError::Payment("402 response missing PAYMENT-REQUIRED header".into()))?;
+            let max_opg_wei = opg_decimal_to_wei_string(&s.max_turn_opg).and_then(|w| Ok(parse_decimal_uint256_be(&w)?))?;
+            let challenge = parse_opg_x402_challenge(pr_header, &tee.payment_address, &max_opg_wei)?;
+            validate_x402_spend_policy(spend_policy, &challenge.pay_to)?;
+            let now_unix = Utc::now().timestamp().max(0) as u64;
+            let mut nonce_bytes = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce_bytes);
+            let nonce_decimal = crate::surplus::decimal_uint256_from_bytes(&nonce_bytes);
+            let (valid_after, deadline) = (now_unix.saturating_sub(60), now_unix.saturating_add(challenge.max_timeout_seconds));
+            let typed_data_json = build_opg_permit2_typed_data_json(&challenge, &nonce_decimal, valid_after, deadline);
+            return Ok(json!({
+                "status": "needs_signature",
+                "teeId": tee.tee_id,
+                "walletAddress": wallet_address,
+                "typedDataJson": typed_data_json,
+                "paymentRequiredHeader": pr_header,
+                "nonceDecimal": nonce_decimal,
+                "validAfter": valid_after,
+                "deadline": deadline,
+                "amountWeiDecimal": challenge.amount_wei_decimal,
+                "expiresAtUnix": now_unix.saturating_add(challenge.max_timeout_seconds).saturating_add(30),
+            }));
+        }
+        let est_micro = 50_000u64;
+        let dispatch = self.begin_dispatch(ProviderId::OpenGradientVerified, "opengradient_verified", Some(&tee.payment_address), est_micro, &call, spend_policy, spend_sink)?;
+        let res = self.finalize_verified_x402_response(first, false, dispatch, &call, &tee, settlement, est_micro).await?;
+        Ok(json!({ "status": "completed", "result": res }))
+    }
+
+    /// Submits an externally-signed (XPC) Base `$OPG` Permit2 x402 verified chat turn over pinned TEE TLS.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_verified_x402(
+        &self, profile: SecurityProfile, openai_body: &Value, wallet_address: &str,
+        tee_id: &str, payment_required_header: &str, nonce_decimal: &str, valid_after: u64, deadline: u64,
+        signature_hex: &str, settlement_override: Option<OpenGradientSettlementMode>, via_tor: bool,
+        spend_policy: &SpendPolicy, spend_sink: Option<&dyn OpenGradientSpendSink>,
+    ) -> Result<OpenGradientChatResult, OpenGradientError> {
+        Self::require_private_cloud(profile, "OpenGradient Verified")?;
+        let _x402_lock = self.x402_gate.lock().await;
+        if self.has_pending_payment_guard() {
+            return Err(OpenGradientError::PaymentUncertainPending("previous Base $OPG x402 authorization is still pending reconciliation".into()));
+        }
+        let mut body_non_stream = openai_body.clone();
+        if let Some(m) = body_non_stream.as_object_mut() { m.insert("stream".into(), Value::Bool(false)); }
+        let call = prepare_chat_call(&body_non_stream)?;
+        let s = self.settings();
+        let settlement = settlement_override.unwrap_or(s.settlement_mode);
+        let tees = self.load_or_fetch_tees(via_tor, false).await?;
+        let tee = tees.into_iter().find(|t| t.tee_id.eq_ignore_ascii_case(tee_id))
+            .ok_or_else(|| OpenGradientError::Registry("selected TEE rotated out before signed x402 submission".into()))?;
+        let max_opg_wei = opg_decimal_to_wei_string(&s.max_turn_opg).and_then(|w| Ok(parse_decimal_uint256_be(&w)?))?;
+        let challenge = parse_opg_x402_challenge(payment_required_header, &tee.payment_address, &max_opg_wei)?;
+        validate_x402_spend_policy(spend_policy, &challenge.pay_to)?;
+        let payment_sig_header = encode_opg_permit2_payment_header(wallet_address, &challenge, nonce_decimal, valid_after, deadline, signature_hex)?;
+        let chat_url = format!("{}/v1/chat/completions", validate_tee_endpoint_url(&tee.endpoint)?.as_str().trim_end_matches('/'));
+        let resolved_tor = if via_tor { Some(self.resolve_tor_proxy_url()?) } else { None };
+        let pinned_client = build_pinned_tee_http_client(&tee.tls_cert_der, resolved_tor.as_deref(), via_tor)?;
+        let est_micro = 50_000u64;
+        let dispatch = self.begin_dispatch(ProviderId::OpenGradientVerified, "opengradient_verified", Some(&tee.payment_address), est_micro, &call, spend_policy, spend_sink)?;
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        self.set_payment_guard(Some(OpenGradientPaymentGuard {
+            operation_id: dispatch.operation_id, wallet_address: wallet_address.to_string(),
+            nonce_decimal: nonce_decimal.to_string(), amount_wei_decimal: challenge.amount_wei_decimal.clone(),
+            tee_id: tee.tee_id.clone(), expires_at_unix: now_unix.saturating_add(challenge.max_timeout_seconds).saturating_add(30),
+            recorded_at: Utc::now(),
+        }));
+        dispatch.mark_accepted();
+        let paid = pinned_client.post(&chat_url).header("content-type", "application/json")
+            .header("authorization", format!("Bearer {OG_X402_PLACEHOLDER_KEY}")).header("x-settlement-type", settlement.wire_value())
+            .header("payment-signature", payment_sig_header).json(&call.wire).send().await
+            .map_err(|e| dispatch.fail_post(ambiguous_io_err("x402_post_sign_lost", e)))?;
+        self.finalize_verified_x402_response(paid, true, dispatch, &call, &tee, settlement, est_micro).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1119,6 +1243,16 @@ impl OpenGradientService {
                     .ok_or(OpenGradientError::WalletMissing)?;
                 og_to_val(self.opg_wallet_status(ctx.profile, &addr, via_tor).await?)?
             }
+            "prepare_opg_permit2_approve" => {
+                let addr = resolve_wallet_addr("address").ok_or(OpenGradientError::WalletMissing)?;
+                let cap = str_opt("opgCap").unwrap_or("5.0");
+                og_to_val(self.prepare_opg_permit2_approve(ctx.profile, &addr, cap, via_tor, &eff_policy()).await?)?
+            }
+            "broadcast_opg_permit2_approve" => {
+                let raw = str_opt("rawTxHex").ok_or_else(|| OpenGradientError::Payment("rawTxHex is required".into()))?;
+                let wei = str_opt("approvedOpgWei").unwrap_or("0");
+                self.broadcast_opg_permit2_approve(ctx.profile, raw, wei, via_tor, &eff_policy()).await?
+            }
             "opg_approve_permit2" => {
                 let (addr, key) = resolve_wallet_pair("address")?;
                 let cap = str_opt("opgCap").unwrap_or("5.0");
@@ -1134,6 +1268,20 @@ impl OpenGradientService {
                     .ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
                 let pol = eff_policy();
                 og_to_val(self.run_private_ohttp(ctx.profile, body, via_tor, &pol, ctx.spend_sink).await?)?
+            }
+            "probe_verified_x402" => {
+                let body = params.get("body").ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
+                let addr = resolve_wallet_addr("walletAddress").ok_or(OpenGradientError::WalletMissing)?;
+                let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
+                self.probe_verified_x402(ctx.profile, body, &addr, sm, via_tor, &eff_policy(), ctx.spend_sink).await?
+            }
+            "submit_verified_x402" => {
+                let body = params.get("body").ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
+                let addr = resolve_wallet_addr("walletAddress").ok_or(OpenGradientError::WalletMissing)?;
+                let req = |k: &str| str_opt(k).ok_or_else(|| OpenGradientError::Payment(format!("{k} is required")));
+                let u64_p = |k: &str| params.get(k).and_then(Value::as_u64).ok_or_else(|| OpenGradientError::Payment(format!("{k} is required")));
+                let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
+                og_to_val(self.submit_verified_x402(ctx.profile, body, &addr, req("teeId")?, req("paymentRequiredHeader")?, req("nonceDecimal")?, u64_p("validAfter")?, u64_p("deadline")?, req("signatureHex")?, sm, via_tor, &eff_policy(), ctx.spend_sink).await?)?
             }
             "run_verified_chat" => {
                 let body = params.get("body")

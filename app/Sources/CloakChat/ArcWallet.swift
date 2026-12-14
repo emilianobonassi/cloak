@@ -203,6 +203,10 @@ public struct ArcBridgeJournal: Sendable {
     @discardableResult public func acknowledgeAndResetCorruptJournal() -> URL? { store.acknowledgeAndResetCorruptJournal() }
 }
 
+/// Client for Arc Mainnet USDC transfers, Circle Gateway, and CCTP V2 via the isolated `cloak-sender` sidecar.
+/// Custody note: Arc wallet creation, import, slot cloning, and address reads run inside `CloakEVMSigner.xpc`
+/// (with Secure Enclave wrapping at rest); on-chain Arc/Gateway/CCTP mutations still pass a short-lived delegated
+/// `Remote.Key` closure into `cloak-sender` until `cloak-sender` supports unsigned-tx XPC callbacks (Q3c).
 public enum ArcClient {
     public static func isValidEVMAddress(_ address: String) -> Bool {
         let t = address.trimmingCharacters(in: .whitespacesAndNewlines)

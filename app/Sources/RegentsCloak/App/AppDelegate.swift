@@ -759,38 +759,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let body, let decoded = try? JSONSerialization.jsonObject(with: body) else {
                     throw CloakDoor.Failure(400, "invalid_request", "OpenGradient request body must be JSON.")
                 }
-                let policyObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ffiPolicy))
-                var payload: [String: Any] = [
-                    "dataDir": pre.dataDir,
-                    "profile": pre.profile,
-                    "viaTor": pre.tokenTor,
-                    "skipInnerSpendLedger": fromDoor,
-                    "spendPolicy": policyObj,
-                    "body": decoded,
-                ]
-                if let torProxy = pre.tokenTorProxy { payload["torSocksProxy"] = torProxy }
-                let op: String
+                let resData: Data
                 if route == .openGradientVerified {
                     guard pre.walletTerms else { throw CloakDoor.Failure(403, "wallet_terms_required", "Accept Beta Wallet Terms in Settings → Cloud before spending Base $OPG via x402.") }
                     if pre.spendPolicy.enabled && !pre.spendPolicy.allowedNetworks.contains(.base) {
                         throw CloakDoor.Failure(403, "network_not_allowed", "Blocked by Cloak Spend Guardrails: Base is disabled in Allowed networks.")
                     }
                     if pre.ogPaymentPending { throw CloakDoor.Failure(402, "opengradient_payment_pending", "An earlier OpenGradient Base $OPG payment is still pending confirmation.") }
-                    guard let addr = try await OpenGradientWalletKeychain.address(), var keyBytes = try? OpenGradientWalletKeychain.key() else {
+                    guard let addr = try await OpenGradientWalletKeychain.address() else {
                         throw CloakDoor.Failure(402, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first.")
                     }
-                    defer { Places.zeroize(&keyBytes) }
-                    payload["walletAddress"] = addr
-                    payload["privateKeyHex"] = keyBytes.cloakHexString
-                    payload["settlementMode"] = pre.ogSettlement
-                    op = "opengradient.run_verified_chat"
+                    resData = try await OpenGradientMode.runVerifiedChatViaXPC(
+                        dataDir: pre.dataDir, profile: pre.profile, viaTor: pre.tokenTor, torSocksProxy: pre.tokenTorProxy,
+                        skipInnerSpendLedger: fromDoor, spendPolicyData: try JSONEncoder().encode(ffiPolicy),
+                        bodyData: body, walletAddress: addr, settlementMode: pre.ogSettlement
+                    )
                 } else {
-                    op = "opengradient.run_private_chat"
+                    let policyObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ffiPolicy))
+                    var payload: [String: Any] = ["dataDir": pre.dataDir, "profile": pre.profile, "viaTor": pre.tokenTor, "skipInnerSpendLedger": fromDoor, "spendPolicy": policyObj, "body": decoded]
+                    if let torProxy = pre.tokenTorProxy { payload["torSocksProxy"] = torProxy }
+                    let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+                    resData = try await Task.detached(priority: .userInitiated) {
+                        try CloakFFI.invokeRawJSONData("opengradient.run_private_chat", rawParamsJSON: rawParams)
+                    }.value
                 }
-                let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-                let resData = try await Task.detached(priority: .userInitiated) {
-                    try CloakFFI.invokeRawJSONData(op, rawParamsJSON: rawParams)
-                }.value
                 if let root = try? JSONSerialization.jsonObject(with: resData) as? [String: Any], let inner = root["body"] {
                     return try JSONSerialization.data(withJSONObject: inner)
                 }

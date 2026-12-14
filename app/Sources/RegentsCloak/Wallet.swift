@@ -1,5 +1,6 @@
 import CloakChat
 import CloakControl
+import CloakEVMSignerCore
 import CloakSupervisor
 import Foundation
 import Observation
@@ -85,6 +86,8 @@ final class Wallet: EVMWalletMode {
         readStop = err
     }
 
+    // Custody note: Boundless wallet creation/import/cloning/address reads cross `CloakEVMSigner.xpc`;
+    // Tempo MPP channel send/close/withdraw still delegate key handoff to the `cloak-sender` sidecar (Q3c).
     func close() async {
         guard mutation == nil, let deposits else { return }
         do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to close your Boundless Tempo deposit channel.") }
@@ -191,4 +194,5 @@ extension EVMWalletMode {
     func createWallet() async { try? await provisionWallet(.create) }
     func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
     func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
+    func cloneWallet(from sourceSlot: EVMSignerSlot) async throws(RemoteStop) { try await provisionWallet(.cloneSlot(sourceSlot)) }
 }

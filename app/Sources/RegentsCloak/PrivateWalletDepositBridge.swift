@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakEVMSignerCore
 import CloakFFI
 import CloakSupervisor
 import Foundation
@@ -385,10 +386,8 @@ struct SendToPrivateWalletSheet: View {
         while frac.count > minFractionDigits && frac.last == "0" { frac.removeLast() }
         return frac.isEmpty ? whole : "\(whole).\(frac)"
     }
-    nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
-        guard var data: Data = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() } else { return nil }
-        defer { Places.zeroize(&data) }
-        return "0x" + data.cloakHexString
+    private static func xpcSlot(for kind: CloakFundedSourceWallet.SourceKind) -> EVMSignerSlot? {
+        switch kind { case .venice: .venice; case .surplus: .surplus; case .openGradient: .opengradient; case .taskmarket, .darkbloom: nil }
     }
     private func executeTransfer() async {
         guard !busy else { return }
@@ -400,11 +399,22 @@ struct SendToPrivateWalletSheet: View {
             errorMessage = "Transfer parameters or Tor posture changed during authentication. Review and retry."; return
         }
         let dir = Launch.layout.support.path, profile = settings.effectiveSecurityProfile.rawValue
-        let keyHex: String?; do { keyHex = try Self.loadSourceKeyHex(src.kind) } catch { errorMessage = "Could not read \(src.label) key from Keychain."; return }
+        let xpcSlot = Self.xpcSlot(for: src.kind)
         if !useRelay {
             guard let atomic = parseAtomic(amountText, decimals: selAsset == "ETH" ? 18 : 6) else { errorMessage = "Enter a valid positive \(selAsset) amount."; return }
             do {
-                let r: TMBaseTorTransferReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.base_transfer_tor", params: P(dataDir: dir, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock, privateKeyHex: keyHex)) }.value
+                let r: TMBaseTorTransferReceipt
+                if let slot = xpcSlot, let fromAddr = src.address {
+                    struct PrepP: Encodable, Sendable { let dataDir, from: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String }
+                    struct PrepR: Decodable, Sendable { let chainId, nonce, gasLimit: UInt64; let from, to, asset, amountAtomic, maxPriorityFeeWei, maxFeeWei, txTo, txValueWei, txDataHex: String }
+                    struct BcastP: Encodable, Sendable { let dataDir: String; let chainId: UInt64; let from, to, asset, amountAtomic, rawTxHex, securityProfile, torSocksUnixPath: String }
+                    let prep: PrepR = try await CloakFFI.invokeDetached("taskmarket.prepare_base_transfer_tor", params: PrepP(dataDir: dir, from: fromAddr, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock))
+                    let signed = try await EVMSignerXPCClient.shared.signTransaction(EVMSignerSignTransactionRequest(slot: slot, chainId: prep.chainId, nonce: prep.nonce, maxPriorityFeeWei: prep.maxPriorityFeeWei, maxFeeWei: prep.maxFeeWei, gasLimit: prep.gasLimit, to: prep.txTo, valueWei: prep.txValueWei, dataHex: prep.txDataHex, purpose: "private_wallet_deposit_base_transfer", expectedAddress: fromAddr))
+                    r = try await CloakFFI.invokeDetached("taskmarket.broadcast_base_raw_tx_tor", params: BcastP(dataDir: dir, chainId: prep.chainId, from: prep.from, to: prep.to, asset: prep.asset, amountAtomic: prep.amountAtomic, rawTxHex: signed.rawTxHex, securityProfile: profile, torSocksUnixPath: torSock))
+                } else {
+                    struct P: Encodable, Sendable { let dataDir: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String; let privateKeyHex: String? }
+                    r = try await CloakFFI.invokeDetached("taskmarket.base_transfer_tor", params: P(dataDir: dir, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock, privateKeyHex: nil))
+                }
                 let cleanAmt = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: amountText, tokenSymbol: selAsset, snapshot: activePoolSnap)?.suggestedAmount ?? amountText
                 step1TxRef = r.txHash; completedShield = .init(rail: .privacyPoolsV2, network: .base, symbol: selAsset, amount: cleanAmt)
                 statusMessage = "Step 1 complete (public transfer of \(amountText) Base \(selAsset) over Tor — NOT private yet). Finish Step 2 below to shield into clean bucket \(cleanAmt) \(selAsset)."; await fundedStore.refresh()
@@ -412,7 +422,18 @@ struct SendToPrivateWalletSheet: View {
         } else {
             guard let micros = BridgeAsset.baseUSDC.parseStablecoinMicros(amountText) else { errorMessage = "Enter a valid positive USDC amount."; return }
             do {
-                let r: TMRelayBasePermitReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir, to, destinationAsset, securityProfile, torSocksUnixPath: String; let amountMicroUsd: UInt64; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.relay_base_permit_tor", params: P(dataDir: dir, to: dest, destinationAsset: "ETH", securityProfile: profile, torSocksUnixPath: torSock, amountMicroUsd: micros, privateKeyHex: keyHex)) }.value
+                let r: TMRelayBasePermitReceipt
+                if let slot = xpcSlot, let fromAddr = src.address {
+                    struct PrepP: Encodable, Sendable { let dataDir, from, to, destinationAsset, securityProfile, torSocksUnixPath: String; let amountMicroUsd: UInt64 }
+                    struct PrepR: Codable, Sendable { let requestId, api, from, to, destinationAsset, amountOutFormatted, nonceHex, typedDataJson: String; let amountMicroUsd, validAfter, validBefore: UInt64 }
+                    struct SubP: Encodable, Sendable { let dataDir: String; let prepared: PrepR; let signatureHex, securityProfile, torSocksUnixPath: String }
+                    let prep: PrepR = try await CloakFFI.invokeDetached("taskmarket.prepare_relay_base_permit_tor", params: PrepP(dataDir: dir, from: fromAddr, to: dest, destinationAsset: "ETH", securityProfile: profile, torSocksUnixPath: torSock, amountMicroUsd: micros))
+                    let sig = try await EVMSignerXPCClient.shared.signTypedData(slot: slot, typedDataJSON: prep.typedDataJson, policy: .baseUsdcReceiveWithAuth, expectedAddress: fromAddr)
+                    r = try await CloakFFI.invokeDetached("taskmarket.submit_relay_base_permit_tor", params: SubP(dataDir: dir, prepared: prep, signatureHex: sig.signatureHex, securityProfile: profile, torSocksUnixPath: torSock))
+                } else {
+                    struct P: Encodable, Sendable { let dataDir, to, destinationAsset, securityProfile, torSocksUnixPath: String; let amountMicroUsd: UInt64; let privateKeyHex: String? }
+                    r = try await CloakFFI.invokeDetached("taskmarket.relay_base_permit_tor", params: P(dataDir: dir, to: dest, destinationAsset: "ETH", securityProfile: profile, torSocksUnixPath: torSock, amountMicroUsd: micros, privateKeyHex: nil))
+                }
                 let snapped = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: r.amountOutFormatted, tokenSymbol: "ETH", snapshot: activePoolSnap)
                 let cleanEth = snapped?.suggestedAmount ?? r.amountOutFormatted
                 step1TxRef = r.requestId; completedShield = .init(rail: rail, network: .ethereum, symbol: "ETH", amount: cleanEth)

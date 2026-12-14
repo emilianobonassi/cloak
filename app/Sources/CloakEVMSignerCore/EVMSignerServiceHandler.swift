@@ -5,430 +5,343 @@ import os
 import Security
 import Synchronization
 
-/// Keychain storage abstraction for `EVMSignerServiceHandler` (live macOS Keychain in
-/// production/dev builds; isolated in-memory backend for unit tests).
 public protocol EVMSignerKeychainBackend: Sendable {
     func readAddress(slot: EVMSignerSlot) throws(EVMSignerError) -> String?
     func readPrivateKey(slot: EVMSignerSlot) throws(EVMSignerError) -> Data
     func addUniqueWallet(slot: EVMSignerSlot, address: String, privateKey: Data) throws(EVMSignerError)
 }
 
-/// Live macOS Keychain backend backed by `KeychainStore` (Data Protection Keychain
-/// when embedded provisioning profile is present, preserving `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
+/// Live macOS Keychain backend backed by `KeychainStore` with transparent Apple Secure Enclave P-256 ECIES wrapping
+/// and automatic non-destructive upgrade of legacy 32-byte Keychain items.
 public struct MacOSKeychainEVMSignerBackend: EVMSignerKeychainBackend, Sendable {
     public let isDev: Bool
+    private let keyProvider: any EVMSignerWrappingKeyProvider
     private static let writeLock = NSLock()
+    private static let logger = Logger(subsystem: "sh.regents.cloak.evm-signer", category: "keychain")
 
-    public init(isDev: Bool = Places.isDev) {
-        self.isDev = isDev
+    public init(isDev: Bool = Places.isDev, keyProvider: any EVMSignerWrappingKeyProvider = HardwareSecureEnclaveKeyProvider()) {
+        self.isDev = isDev; self.keyProvider = keyProvider
     }
 
     private func baseQuery(for slot: EVMSignerSlot) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: slot.keychainService(isDev: isDev),
-        ]
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: slot.keychainService(isDev: isDev)]
     }
 
     public func readAddress(slot: EVMSignerSlot) throws(EVMSignerError) -> String? {
         let result = KeychainStore.readAttributes(matching: baseQuery(for: slot))
         if result.status == errSecItemNotFound { return nil }
-        guard result.status == errSecSuccess,
-              let account = result.attributes?[kSecAttrAccount as String] as? String,
-              !account.isEmpty
-        else {
+        guard result.status == errSecSuccess, let account = result.attributes?[kSecAttrAccount as String] as? String, !account.isEmpty else {
             throw .keychainFailure(result.status)
         }
         return account
     }
 
     public func readPrivateKey(slot: EVMSignerSlot) throws(EVMSignerError) -> Data {
-        let result = KeychainStore.readData(matching: baseQuery(for: slot), migrationLabel: slot.keychainLabel)
-        if result.status == errSecItemNotFound {
-            throw .walletNotFound(slot)
+        let base = baseQuery(for: slot)
+        let result = KeychainStore.readData(matching: base, migrationLabel: slot.keychainLabel)
+        if result.status == errSecItemNotFound { throw .walletNotFound(slot) }
+        guard result.status == errSecSuccess, var stored = result.data else { throw .keychainFailure(result.status) }
+        if stored.count == 32 {
+            tryUpgradeLegacyKeyIfPossible(slot: slot, base: base, legacyKey: stored)
+            return stored
         }
-        guard result.status == errSecSuccess, let key = result.data, key.count == 32 else {
-            throw .keychainFailure(result.status)
-        }
-        return key
+        defer { Places.zeroize(&stored) }
+        let envelope = try EVMSignerKeyCustodyWrapper.decodeEnvelope(stored)
+        return try EVMSignerKeyCustodyWrapper.unwrap(envelope, provider: keyProvider)
     }
 
     public func addUniqueWallet(slot: EVMSignerSlot, address: String, privateKey: Data) throws(EVMSignerError) {
-        guard privateKey.count == 32 else {
-            throw .invalidRequest("Private key must be 32 bytes.")
-        }
+        guard privateKey.count == 32 else { throw .invalidRequest("Private key must be 32 bytes.") }
+        var payloadToStore = wrapForStorageOrFallback(slot: slot, privateKey: privateKey)
+        defer { Places.zeroize(&payloadToStore) }
         let status: OSStatus = Self.writeLock.withLock {
             let base = baseQuery(for: slot)
             let existing = KeychainStore.readAttributes(matching: base)
             if existing.status == errSecSuccess { return errSecDuplicateItem }
             if existing.status != errSecItemNotFound { return existing.status }
-            var item = base
-            item[kSecAttrAccount as String] = address
-            return KeychainStore.addUnique(base: item, label: slot.keychainLabel, data: privateKey)
+            var item = base; item[kSecAttrAccount as String] = address
+            return KeychainStore.addUnique(base: item, label: slot.keychainLabel, data: payloadToStore)
         }
-        if status == errSecDuplicateItem {
-            throw .walletAlreadyExists(slot)
+        if status == errSecDuplicateItem { throw .walletAlreadyExists(slot) }
+        guard status == errSecSuccess else { throw .keychainFailure(status) }
+    }
+
+    private func wrapForStorageOrFallback(slot: EVMSignerSlot, privateKey: Data) -> Data {
+        guard keyProvider.isAvailable else { return privateKey }
+        let tag = slot.secureEnclaveKeyTag(isDev: isDev)
+        do {
+            let env = try EVMSignerKeyCustodyWrapper.wrap(privateKey: privateKey, keyTag: tag, provider: keyProvider)
+            var verified = try EVMSignerKeyCustodyWrapper.unwrap(env, provider: keyProvider)
+            defer { Places.zeroize(&verified) }
+            guard verified == privateKey else { return privateKey }
+            return try EVMSignerKeyCustodyWrapper.encodeEnvelope(env)
+        } catch {
+            Self.logger.info("Secure Enclave wrap unavailable for slot=\(slot.rawValue, privacy: .public); using Keychain protection fallback")
+            return privateKey
         }
-        guard status == errSecSuccess else {
-            throw .keychainFailure(status)
+    }
+
+    private func tryUpgradeLegacyKeyIfPossible(slot: EVMSignerSlot, base: [String: Any], legacyKey: Data) {
+        guard keyProvider.isAvailable else { return }
+        let wrapped = wrapForStorageOrFallback(slot: slot, privateKey: legacyKey)
+        guard wrapped.count > 32 else { return }
+        Self.writeLock.withLock {
+            let attrs = KeychainStore.readAttributes(matching: base)
+            guard attrs.status == errSecSuccess, let account = attrs.attributes?[kSecAttrAccount as String] as? String else { return }
+            var item = base; item[kSecAttrAccount as String] = account
+            if KeychainStore.upsert(base: item, label: slot.keychainLabel, data: wrapped) == errSecSuccess {
+                Self.logger.notice("Upgraded legacy EVM Keychain item to Secure Enclave envelope slot=\(slot.rawValue, privacy: .public)")
+            }
         }
     }
 }
 
-/// Thread-safe in-memory Keychain backend strictly for unit testing XPC round-trips.
+/// Thread-safe in-memory Keychain backend for unit tests, optionally exercising P-256 ECIES wrapping & legacy auto-upgrade.
 public final class InMemoryEVMSignerKeychainBackend: EVMSignerKeychainBackend, Sendable {
-    private struct StoredEntry: Sendable {
-        let address: String
-        let key: Data
-    }
-
+    private struct StoredEntry: Sendable { let address: String; var rawPayload: Data }
     private let entries = Mutex<[EVMSignerSlot: StoredEntry]>([:])
+    private let keyProvider: (any EVMSignerWrappingKeyProvider)?
+    private let isDev: Bool
 
-    public init() {}
-
-    public func readAddress(slot: EVMSignerSlot) throws(EVMSignerError) -> String? {
-        entries.withLock { $0[slot]?.address }
+    public init(keyProvider: (any EVMSignerWrappingKeyProvider)? = nil, isDev: Bool = true) {
+        self.keyProvider = keyProvider; self.isDev = isDev
     }
+
+    public func storedPayload(slot: EVMSignerSlot) -> Data? { entries.withLock { $0[slot]?.rawPayload } }
+    public func seedLegacyPlaintextWallet(slot: EVMSignerSlot, address: String, privateKey: Data) {
+        entries.withLock { $0[slot] = StoredEntry(address: address, rawPayload: privateKey) }
+    }
+    public func overwriteStoredPayload(slot: EVMSignerSlot, payload: Data) {
+        entries.withLock { if var e = $0[slot] { e.rawPayload = payload; $0[slot] = e } }
+    }
+
+    public func readAddress(slot: EVMSignerSlot) throws(EVMSignerError) -> String? { entries.withLock { $0[slot]?.address } }
 
     public func readPrivateKey(slot: EVMSignerSlot) throws(EVMSignerError) -> Data {
-        guard let key = entries.withLock({ $0[slot]?.key }) else {
-            throw .walletNotFound(slot)
+        guard var raw = entries.withLock({ $0[slot]?.rawPayload }) else { throw .walletNotFound(slot) }
+        if raw.count == 32 {
+            if let keyProvider, keyProvider.isAvailable,
+               let env = try? EVMSignerKeyCustodyWrapper.wrap(privateKey: raw, keyTag: slot.secureEnclaveKeyTag(isDev: isDev), provider: keyProvider),
+               let encoded = try? EVMSignerKeyCustodyWrapper.encodeEnvelope(env) {
+                entries.withLock { if var e = $0[slot] { e.rawPayload = encoded; $0[slot] = e } }
+            }
+            return raw
         }
-        return key
+        defer { Places.zeroize(&raw) }
+        guard let keyProvider else { throw .keychainFailure(errSecDecode) }
+        return try EVMSignerKeyCustodyWrapper.unwrap(try EVMSignerKeyCustodyWrapper.decodeEnvelope(raw), provider: keyProvider)
     }
 
     public func addUniqueWallet(slot: EVMSignerSlot, address: String, privateKey: Data) throws(EVMSignerError) {
-        guard privateKey.count == 32 else {
-            throw .invalidRequest("Private key must be 32 bytes.")
+        guard privateKey.count == 32 else { throw .invalidRequest("Private key must be 32 bytes.") }
+        let payload: Data
+        if let keyProvider, keyProvider.isAvailable {
+            let env = try EVMSignerKeyCustodyWrapper.wrap(privateKey: privateKey, keyTag: slot.secureEnclaveKeyTag(isDev: isDev), provider: keyProvider)
+            payload = try EVMSignerKeyCustodyWrapper.encodeEnvelope(env)
+        } else {
+            payload = privateKey
         }
-        let inserted: Bool = entries.withLock { map in
+        let inserted = entries.withLock { map -> Bool in
             guard map[slot] == nil else { return false }
-            map[slot] = StoredEntry(address: address, key: privateKey)
-            return true
+            map[slot] = StoredEntry(address: address, rawPayload: payload); return true
         }
-        if !inserted {
-            throw .walletAlreadyExists(slot)
-        }
+        if !inserted { throw .walletAlreadyExists(slot) }
     }
 }
 
 /// Core EVM Keychain custody & secp256k1 signing service executing inside `CloakEVMSigner.xpc`.
-/// Raw private keys stay strictly inside this process/handler and are zeroized immediately after use.
 public final class EVMSignerServiceHandler: NSObject, EVMSignerXPCProtocol, @unchecked Sendable {
     public let serviceBundleID: String
     public let isolatedProcess: Bool
     private let backend: any EVMSignerKeychainBackend
     private let logger = Logger(subsystem: "sh.regents.cloak.evm-signer", category: "service")
 
-    public init(
-        serviceBundleID: String,
-        isolatedProcess: Bool,
-        backend: any EVMSignerKeychainBackend = MacOSKeychainEVMSignerBackend()
-    ) {
-        self.serviceBundleID = serviceBundleID
-        self.isolatedProcess = isolatedProcess
-        self.backend = backend
+    public init(serviceBundleID: String, isolatedProcess: Bool, backend: any EVMSignerKeychainBackend = MacOSKeychainEVMSignerBackend()) {
+        self.serviceBundleID = serviceBundleID; self.isolatedProcess = isolatedProcess; self.backend = backend
         super.init()
     }
 
-    // MARK: - Typed Operations
-
-    public func handlePing(_ request: EVMSignerPingRequest) throws(EVMSignerError) -> EVMSignerPingResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        return EVMSignerPingResponse(
-            protocolVersion: EVMSignerXPCConstants.protocolVersion,
-            serviceBundleId: serviceBundleID,
-            helperPid: getpid(),
-            isolatedProcess: isolatedProcess,
-            supportedSlots: EVMSignerSlot.allCases
-        )
+    public func handlePing(_ req: EVMSignerPingRequest) throws(EVMSignerError) -> EVMSignerPingResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        return EVMSignerPingResponse(protocolVersion: EVMSignerXPCConstants.protocolVersion, serviceBundleId: serviceBundleID, helperPid: getpid(), isolatedProcess: isolatedProcess, supportedSlots: EVMSignerSlot.allCases)
     }
 
-    public func handleWalletAddress(_ request: EVMSignerAddressRequest) throws(EVMSignerError) -> EVMSignerAddressResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        let address = try backend.readAddress(slot: request.slot)
-        return EVMSignerAddressResponse(slot: request.slot, address: address)
+    public func handleWalletAddress(_ req: EVMSignerAddressRequest) throws(EVMSignerError) -> EVMSignerAddressResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        return EVMSignerAddressResponse(slot: req.slot, address: try backend.readAddress(slot: req.slot))
     }
 
-    public func handleCreateWallet(_ request: EVMSignerCreateWalletRequest) throws(EVMSignerError) -> EVMSignerProvisionResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        if try backend.readAddress(slot: request.slot) != nil {
-            throw .walletAlreadyExists(request.slot)
-        }
-        var key = Data(count: 32)
-        defer { Places.zeroize(&key) }
-        let randStatus = key.withUnsafeMutableBytes { buf -> OSStatus in
-            guard let base = buf.baseAddress else { return errSecParam }
-            return SecRandomCopyBytes(kSecRandomDefault, 32, base)
-        }
-        guard randStatus == errSecSuccess else {
+    public func handleCreateWallet(_ req: EVMSignerCreateWalletRequest) throws(EVMSignerError) -> EVMSignerProvisionResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        if try backend.readAddress(slot: req.slot) != nil { throw .walletAlreadyExists(req.slot) }
+        var key = Data(count: 32); defer { Places.zeroize(&key) }
+        guard key.withUnsafeMutableBytes({ $0.baseAddress.map { SecRandomCopyBytes(kSecRandomDefault, 32, $0) } ?? errSecParam }) == errSecSuccess else {
             throw .signingFailure("Cryptographic random key generation failed.")
         }
         let address = try deriveAddress(from: key)
-        try backend.addUniqueWallet(slot: request.slot, address: address, privateKey: key)
-        logger.notice("Created EVM wallet in XPC helper slot=\(request.slot.rawValue, privacy: .public) req=\(request.requestId, privacy: .public)")
-        return EVMSignerProvisionResponse(slot: request.slot, address: address)
+        try backend.addUniqueWallet(slot: req.slot, address: address, privateKey: key)
+        logger.notice("Created EVM wallet slot=\(req.slot.rawValue, privacy: .public) req=\(req.requestId, privacy: .public)")
+        return EVMSignerProvisionResponse(slot: req.slot, address: address)
     }
 
-    public func handleImportWallet(_ request: EVMSignerImportWalletRequest) throws(EVMSignerError) -> EVMSignerProvisionResponse {
-        let normalizedHex = try EVMSignerPolicyValidator.validate(request)
-        guard var key = Self.decodeHexBytes(normalizedHex), key.count == 32 else {
-            throw .invalidRequest("Private key hex could not be decoded.")
-        }
+    public func handleImportWallet(_ req: EVMSignerImportWalletRequest) throws(EVMSignerError) -> EVMSignerProvisionResponse {
+        let hex = try EVMSignerPolicyValidator.validate(req)
+        guard var key = Self.decodeHexBytes(hex), key.count == 32 else { throw .invalidRequest("Private key hex could not be decoded.") }
         defer { Places.zeroize(&key) }
         let address = try deriveAddress(from: key)
-        if let expected = request.expectedAddress,
-           expected.caseInsensitiveCompare(address) != .orderedSame {
+        if let expected = req.expectedAddress, expected.caseInsensitiveCompare(address) != .orderedSame {
             throw .addressMismatch(expected: expected, actual: address)
         }
-        try backend.addUniqueWallet(slot: request.slot, address: address, privateKey: key)
-        logger.notice("Imported EVM wallet in XPC helper slot=\(request.slot.rawValue, privacy: .public) req=\(request.requestId, privacy: .public)")
-        return EVMSignerProvisionResponse(slot: request.slot, address: address)
+        try backend.addUniqueWallet(slot: req.slot, address: address, privateKey: key)
+        logger.notice("Imported EVM wallet slot=\(req.slot.rawValue, privacy: .public) req=\(req.requestId, privacy: .public)")
+        return EVMSignerProvisionResponse(slot: req.slot, address: address)
     }
 
-    public func handleSignDigest(_ request: EVMSignerSignDigestRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
-        let digestHex = try EVMSignerPolicyValidator.validate(request)
-        var key = try backend.readPrivateKey(slot: request.slot)
-        defer { Places.zeroize(&key) }
-        let derivedAddress = try verifySlotAddress(slot: request.slot, key: key, expectedAddress: request.expectedAddress)
+    public func handleCloneWallet(_ req: EVMSignerCloneWalletRequest) throws(EVMSignerError) -> EVMSignerProvisionResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        if try backend.readAddress(slot: req.destinationSlot) != nil { throw .walletAlreadyExists(req.destinationSlot) }
+        var key = try backend.readPrivateKey(slot: req.sourceSlot); defer { Places.zeroize(&key) }
+        let address = try verifySlotAddress(slot: req.sourceSlot, key: key, expectedAddress: nil)
+        try backend.addUniqueWallet(slot: req.destinationSlot, address: address, privateKey: key)
+        logger.notice("Cloned EVM wallet \(req.sourceSlot.rawValue, privacy: .public) -> \(req.destinationSlot.rawValue, privacy: .public) req=\(req.requestId, privacy: .public)")
+        return EVMSignerProvisionResponse(slot: req.destinationSlot, address: address)
+    }
 
-        struct Req: Encodable { let privateKeyHex: String; let digestHex: String }
-        struct Res: Decodable { let address: String; let signature: String }
+    public func handleSignDigest(_ req: EVMSignerSignDigestRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
+        let digestHex = try EVMSignerPolicyValidator.validate(req)
+        struct Params: Encodable { let privateKeyHex, digestHex: String }
+        return try signWithSlot(slot: req.slot, expectedAddress: req.expectedAddress, op: "evm_signer.sign_digest", logLabel: "digest:\(req.purpose)", requestId: req.requestId) {
+            Params(privateKeyHex: $0, digestHex: digestHex)
+        }
+    }
+
+    public func handleSignPersonalMessage(_ req: EVMSignerSignPersonalMessageRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        struct Params: Encodable { let privateKeyHex, message: String }
+        return try signWithSlot(slot: req.slot, expectedAddress: req.expectedAddress, op: "evm_signer.sign_personal_message", logLabel: "personal:\(req.policy.rawValue)", requestId: req.requestId) {
+            Params(privateKeyHex: $0, message: req.message)
+        }
+    }
+
+    public func handleSignTypedData(_ req: EVMSignerSignTypedDataRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        struct Params: Encodable { let privateKeyHex, policy, typedJson: String }
+        return try signWithSlot(slot: req.slot, expectedAddress: req.expectedAddress, op: "evm_signer.sign_typed_data", logLabel: "typed:\(req.policy.rawValue)", requestId: req.requestId) {
+            Params(privateKeyHex: $0, policy: req.policy.rawValue, typedJson: req.typedDataJSON)
+        }
+    }
+
+    public func handleSignTransaction(_ req: EVMSignerSignTransactionRequest) throws(EVMSignerError) -> EVMSignerSignedTransactionResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        var key = try backend.readPrivateKey(slot: req.slot); defer { Places.zeroize(&key) }
+        let derived = try verifySlotAddress(slot: req.slot, key: key, expectedAddress: req.expectedAddress)
+        struct Params: Encodable { let privateKeyHex: String; let chainId, nonce: UInt64; let maxPriorityFeeWei, maxFeeWei: String; let gasLimit: UInt64; let to, valueWei, dataHex: String }
+        struct Res: Decodable { let address, rawTxHex: String }
         let res: Res
         do {
-            res = try CloakFFI.invoke(
-                "evm_signer.sign_digest",
-                params: Req(privateKeyHex: Self.hexString(key), digestHex: digestHex)
-            )
-        } catch {
-            throw .signingFailure("Digest signing failed: \(error.localizedDescription)")
-        }
-        guard res.address.caseInsensitiveCompare(derivedAddress) == .orderedSame else {
-            throw .addressMismatch(expected: derivedAddress, actual: res.address)
-        }
-        logger.notice("Signed EVM digest in XPC helper slot=\(request.slot.rawValue, privacy: .public) purpose=\(request.purpose, privacy: .public) req=\(request.requestId, privacy: .public)")
-        return EVMSignerSignatureResponse(slot: request.slot, address: res.address, signatureHex: res.signature)
+            res = try CloakFFI.invoke("evm_signer.sign_eip1559_tx", params: Params(privateKeyHex: Self.hexString(key), chainId: req.chainId, nonce: req.nonce, maxPriorityFeeWei: req.maxPriorityFeeWei, maxFeeWei: req.maxFeeWei, gasLimit: req.gasLimit, to: req.to, valueWei: req.valueWei, dataHex: req.dataHex))
+        } catch { throw .signingFailure("Transaction signing failed: \(error.localizedDescription)") }
+        guard res.address.caseInsensitiveCompare(derived) == .orderedSame else { throw .addressMismatch(expected: derived, actual: res.address) }
+        logger.notice("Signed EIP-1559 tx slot=\(req.slot.rawValue, privacy: .public) chain=\(req.chainId) purpose=\(req.purpose, privacy: .public) req=\(req.requestId, privacy: .public)")
+        return EVMSignerSignedTransactionResponse(slot: req.slot, address: res.address, rawTxHex: res.rawTxHex)
     }
 
-    public func handleSignPersonalMessage(_ request: EVMSignerSignPersonalMessageRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        var key = try backend.readPrivateKey(slot: request.slot)
-        defer { Places.zeroize(&key) }
-        let derivedAddress = try verifySlotAddress(slot: request.slot, key: key, expectedAddress: request.expectedAddress)
-
-        struct Req: Encodable { let privateKeyHex: String; let message: String }
-        struct Res: Decodable { let address: String; let signature: String }
-        let res: Res
-        do {
-            res = try CloakFFI.invoke(
-                "evm_signer.sign_personal_message",
-                params: Req(privateKeyHex: Self.hexString(key), message: request.message)
-            )
-        } catch {
-            throw .signingFailure("Personal message signing failed: \(error.localizedDescription)")
-        }
-        guard res.address.caseInsensitiveCompare(derivedAddress) == .orderedSame else {
-            throw .addressMismatch(expected: derivedAddress, actual: res.address)
-        }
-        logger.notice("Signed EIP-191 personal message in XPC helper slot=\(request.slot.rawValue, privacy: .public) policy=\(request.policy.rawValue, privacy: .public) req=\(request.requestId, privacy: .public)")
-        return EVMSignerSignatureResponse(slot: request.slot, address: res.address, signatureHex: res.signature)
-    }
-
-    public func handleSignTypedData(_ request: EVMSignerSignTypedDataRequest) throws(EVMSignerError) -> EVMSignerSignatureResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        var key = try backend.readPrivateKey(slot: request.slot)
-        defer { Places.zeroize(&key) }
-        let derivedAddress = try verifySlotAddress(slot: request.slot, key: key, expectedAddress: request.expectedAddress)
-
-        struct Req: Encodable { let privateKeyHex: String; let policy: String; let typedJson: String }
-        struct Res: Decodable { let address: String; let signature: String }
-        let res: Res
-        do {
-            res = try CloakFFI.invoke(
-                "evm_signer.sign_typed_data",
-                params: Req(privateKeyHex: Self.hexString(key), policy: request.policy.rawValue, typedJson: request.typedDataJSON)
-            )
-        } catch {
-            throw .signingFailure("Typed data signing failed: \(error.localizedDescription)")
-        }
-        guard res.address.caseInsensitiveCompare(derivedAddress) == .orderedSame else {
-            throw .addressMismatch(expected: derivedAddress, actual: res.address)
-        }
-        logger.notice("Signed EIP-712 typed data in XPC helper slot=\(request.slot.rawValue, privacy: .public) policy=\(request.policy.rawValue, privacy: .public) req=\(request.requestId, privacy: .public)")
-        return EVMSignerSignatureResponse(slot: request.slot, address: res.address, signatureHex: res.signature)
-    }
-
-    public func handleSealRecoveryVault(_ request: EVMSignerSealRecoveryVaultRequest) throws(EVMSignerError) -> EVMSignerSealRecoveryVaultResponse {
-        try EVMSignerPolicyValidator.validate(request)
-        struct VaultEntryWire: Encodable {
-            let kind: String
-            let address: String
-            let chainID: UInt64
-            let privateKeyHex: String
-        }
-        struct SealReq: Encodable {
-            let entries: [VaultEntryWire]
-            let passphrase: String
-            let rounds: UInt32
-            let exportedAt: Date
-        }
+    public func handleSealRecoveryVault(_ req: EVMSignerSealRecoveryVaultRequest) throws(EVMSignerError) -> EVMSignerSealRecoveryVaultResponse {
+        try EVMSignerPolicyValidator.validate(req)
+        struct EntryWire: Encodable { let kind, address: String; let chainID: UInt64; let privateKeyHex: String }
+        struct SealReq: Encodable { let entries: [EntryWire]; let passphrase: String; let rounds: UInt32; let exportedAt: Date }
         struct SealRes: Decodable { let vaultBase64: String }
-
-        var entries: [VaultEntryWire] = []
-        var summaries: [EVMSignerSealedSlotSummary] = []
-        for slot in request.slots {
-            var key = try backend.readPrivateKey(slot: slot)
-            defer { Places.zeroize(&key) }
+        var entries: [EntryWire] = []; var summaries: [EVMSignerSealedSlotSummary] = []
+        for slot in req.slots {
+            var key = try backend.readPrivateKey(slot: slot); defer { Places.zeroize(&key) }
             let address = try verifySlotAddress(slot: slot, key: key, expectedAddress: nil)
-            entries.append(VaultEntryWire(
-                kind: slot.vaultKindRawValue,
-                address: address,
-                chainID: slot.defaultChainID,
-                privateKeyHex: "0x" + Self.hexString(key)
-            ))
+            entries.append(EntryWire(kind: slot.vaultKindRawValue, address: address, chainID: slot.defaultChainID, privateKeyHex: "0x" + Self.hexString(key)))
             summaries.append(EVMSignerSealedSlotSummary(slot: slot, address: address))
         }
         let sealed: SealRes
-        do {
-            sealed = try CloakFFI.invoke(
-                "vault.seal",
-                params: SealReq(entries: entries, passphrase: request.passphrase, rounds: request.rounds, exportedAt: .now)
-            )
-        } catch {
-            throw .signingFailure("Recovery vault sealing failed: \(error.localizedDescription)")
-        }
-        logger.notice("Sealed recovery vault in XPC helper slots=\(summaries.count) req=\(request.requestId, privacy: .public)")
+        do { sealed = try CloakFFI.invoke("vault.seal", params: SealReq(entries: entries, passphrase: req.passphrase, rounds: req.rounds, exportedAt: .now)) }
+        catch { throw .signingFailure("Recovery vault sealing failed: \(error.localizedDescription)") }
+        logger.notice("Sealed recovery vault slots=\(summaries.count) req=\(req.requestId, privacy: .public)")
         return EVMSignerSealRecoveryVaultResponse(vaultDataBase64: sealed.vaultBase64, included: summaries)
     }
 
     // MARK: - EVMSignerXPCProtocol Wire Adapters
 
-    public func ping(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerPingRequest.self, reply: reply, handler: handlePing)
-    }
-
-    public func walletAddress(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerAddressRequest.self, reply: reply, handler: handleWalletAddress)
-    }
-
-    public func createWallet(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerCreateWalletRequest.self, reply: reply, handler: handleCreateWallet)
-    }
-
-    public func importWallet(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerImportWalletRequest.self, reply: reply, handler: handleImportWallet)
-    }
-
-    public func signDigest(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerSignDigestRequest.self, reply: reply, handler: handleSignDigest)
-    }
-
-    public func signPersonalMessage(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerSignPersonalMessageRequest.self, reply: reply, handler: handleSignPersonalMessage)
-    }
-
-    public func signTypedData(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerSignTypedDataRequest.self, reply: reply, handler: handleSignTypedData)
-    }
-
-    public func sealRecoveryVault(_ requestData: Data, withReply reply: @escaping @Sendable (Data?, NSError?) -> Void) {
-        dispatch(requestData, as: EVMSignerSealRecoveryVaultRequest.self, reply: reply, handler: handleSealRecoveryVault)
-    }
+    public func ping(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handlePing) }
+    public func walletAddress(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleWalletAddress) }
+    public func createWallet(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleCreateWallet) }
+    public func importWallet(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleImportWallet) }
+    public func cloneWallet(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleCloneWallet) }
+    public func signDigest(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleSignDigest) }
+    public func signPersonalMessage(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleSignPersonalMessage) }
+    public func signTypedData(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleSignTypedData) }
+    public func signTransaction(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleSignTransaction) }
+    public func sealRecoveryVault(_ d: Data, withReply r: @escaping @Sendable (Data?, NSError?) -> Void) { dispatch(d, reply: r, handler: handleSealRecoveryVault) }
 
     // MARK: - Helpers
 
-    private func dispatch<Req: Decodable, Res: Encodable>(
-        _ requestData: Data,
-        as type: Req.Type,
-        reply: @escaping @Sendable (Data?, NSError?) -> Void,
-        handler: (Req) throws(EVMSignerError) -> Res
-    ) {
+    private struct FFISignatureRes: Decodable { let address, signature: String }
+
+    private func signWithSlot<P: Encodable>(
+        slot: EVMSignerSlot, expectedAddress: String?, op: String, logLabel: String, requestId: String, buildParams: (String) -> P
+    ) throws(EVMSignerError) -> EVMSignerSignatureResponse {
+        var key = try backend.readPrivateKey(slot: slot); defer { Places.zeroize(&key) }
+        let derived = try verifySlotAddress(slot: slot, key: key, expectedAddress: expectedAddress)
+        let res: FFISignatureRes
+        do { res = try CloakFFI.invoke(op, params: buildParams(Self.hexString(key))) }
+        catch { throw .signingFailure("Signing failed (\(logLabel)): \(error.localizedDescription)") }
+        guard res.address.caseInsensitiveCompare(derived) == .orderedSame else { throw .addressMismatch(expected: derived, actual: res.address) }
+        logger.notice("Signed \(logLabel, privacy: .public) slot=\(slot.rawValue, privacy: .public) req=\(requestId, privacy: .public)")
+        return EVMSignerSignatureResponse(slot: slot, address: res.address, signatureHex: res.signature)
+    }
+
+    private func dispatch<Req: Decodable, Res: Encodable>(_ data: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void, handler: (Req) throws(EVMSignerError) -> Res) {
         let req: Req
-        do {
-            req = try JSONDecoder().decode(Req.self, from: requestData)
-        } catch {
-            reply(nil, EVMSignerError.invalidRequest("Malformed XPC request payload.").nsError)
-            return
-        }
+        do { req = try JSONDecoder().decode(Req.self, from: data) }
+        catch { reply(nil, EVMSignerError.invalidRequest("Malformed XPC request payload.").nsError); return }
         let res: Res
-        do throws(EVMSignerError) {
-            res = try handler(req)
-        } catch {
-            reply(nil, error.nsError)
-            return
-        }
-        do {
-            let data = try JSONEncoder().encode(res)
-            reply(data, nil)
-        } catch {
-            reply(nil, EVMSignerError.signingFailure("Failed to encode XPC response.").nsError)
-        }
+        do throws(EVMSignerError) { res = try handler(req) }
+        catch { reply(nil, error.nsError); return }
+        do { reply(try JSONEncoder().encode(res), nil) }
+        catch { reply(nil, EVMSignerError.signingFailure("Failed to encode XPC response.").nsError) }
     }
 
     private func deriveAddress(from key: Data) throws(EVMSignerError) -> String {
-        struct Req: Encodable { let privateKeyHex: String }
-        struct Res: Decodable { let address: String }
-        do {
-            let res: Res = try CloakFFI.invoke("vault.derive_evm_address", params: Req(privateKeyHex: Self.hexString(key)))
-            return res.address
-        } catch {
-            throw .invalidRequest("Invalid secp256k1 private key: \(error.localizedDescription)")
-        }
+        struct Req: Encodable { let privateKeyHex: String }; struct Res: Decodable { let address: String }
+        do { return (try CloakFFI.invoke("vault.derive_evm_address", params: Req(privateKeyHex: Self.hexString(key))) as Res).address }
+        catch { throw .invalidRequest("Invalid secp256k1 private key: \(error.localizedDescription)") }
     }
 
     private func verifySlotAddress(slot: EVMSignerSlot, key: Data, expectedAddress: String?) throws(EVMSignerError) -> String {
         let derived = try deriveAddress(from: key)
-        if let storedAddress = try backend.readAddress(slot: slot),
-           storedAddress.caseInsensitiveCompare(derived) != .orderedSame {
-            throw .addressMismatch(expected: storedAddress, actual: derived)
-        }
-        if let expectedAddress,
-           expectedAddress.caseInsensitiveCompare(derived) != .orderedSame {
-            throw .addressMismatch(expected: expectedAddress, actual: derived)
-        }
+        if let stored = try backend.readAddress(slot: slot), stored.caseInsensitiveCompare(derived) != .orderedSame { throw .addressMismatch(expected: stored, actual: derived) }
+        if let expectedAddress, expectedAddress.caseInsensitiveCompare(derived) != .orderedSame { throw .addressMismatch(expected: expectedAddress, actual: derived) }
         return derived
     }
 
-    private static func hexString(_ data: Data) -> String {
-        data.map { String(format: "%02x", $0) }.joined()
-    }
-
+    private static func hexString(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
     private static func decodeHexBytes(_ hex: String) -> Data? {
         guard hex.count.isMultiple(of: 2) else { return nil }
-        var out = Data(capacity: hex.count / 2)
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
-            out.append(byte)
-            index = next
+        var out = Data(capacity: hex.count / 2); var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            out.append(byte); idx = next
         }
         return out
     }
 }
 
-/// Hardened `NSXPCListenerDelegate` that enforces `EVMSignerClientAuthenticator` on every incoming connection.
 public final class EVMSignerXPCListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let service: EVMSignerServiceHandler
     private let authorizeConnection: @Sendable (NSXPCConnection) -> EVMSignerAuthDecision
     private let logger = Logger(subsystem: "sh.regents.cloak.evm-signer", category: "listener")
 
-    public init(
-        service: EVMSignerServiceHandler,
-        authenticator: EVMSignerClientAuthenticator
-    ) {
-        self.service = service
-        self.authorizeConnection = { connection in authenticator.authorize(connection: connection) }
-        super.init()
+    public init(service: EVMSignerServiceHandler, authenticator: EVMSignerClientAuthenticator) {
+        self.service = service; self.authorizeConnection = { authenticator.authorize(connection: $0) }; super.init()
     }
-
-    public init(
-        service: EVMSignerServiceHandler,
-        authorizeConnection: @escaping @Sendable (NSXPCConnection) -> EVMSignerAuthDecision
-    ) {
-        self.service = service
-        self.authorizeConnection = authorizeConnection
-        super.init()
+    public init(service: EVMSignerServiceHandler, authorizeConnection: @escaping @Sendable (NSXPCConnection) -> EVMSignerAuthDecision) {
+        self.service = service; self.authorizeConnection = authorizeConnection; super.init()
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
@@ -437,7 +350,7 @@ public final class EVMSignerXPCListenerDelegate: NSObject, NSXPCListenerDelegate
             newConnection.exportedInterface = EVMSignerXPCInterface.makeInterface()
             newConnection.exportedObject = service
             newConnection.resume()
-            logger.info("Accepted XPC connection from pid=\(peer.pid) bundle=\(peer.bundleIdentifier ?? "unknown", privacy: .public)")
+            logger.info("Accepted XPC connection pid=\(peer.pid) bundle=\(peer.bundleIdentifier ?? "unknown", privacy: .public)")
             return true
         case .rejected(let reason):
             logger.error("Denied XPC connection: \(reason, privacy: .public)")

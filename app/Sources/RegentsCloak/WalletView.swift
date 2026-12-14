@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakEVMSignerCore
 import CloakSupervisor
 import CoreImage.CIFilterBuiltins
 import SwiftUI
@@ -406,9 +407,9 @@ struct WalletPresenceGate<Held: View>: View {
 
 struct ExistingWalletSheet: View {
     let targetName: String; let excludeSlot: String
-    let onImportHex: (String) async throws -> Void; let onImportData: (Data) async throws -> Void
+    let onImportHex: (String) async throws -> Void; let onCloneSlot: (EVMSignerSlot) async throws -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var found: [(slot: String, address: String, loadKey: @Sendable () throws -> Data)] = []
+    @State private var found: [(slot: EVMSignerSlot, label: String, address: String)] = []
     @State private var loadingFound = true
     @State private var hexInput = ""; @State private var busy = false; @State private var errorMessage: String?
 
@@ -430,23 +431,20 @@ struct ExistingWalletSheet: View {
                     } else if !found.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Reuse a Cloak EVM Wallet").font(.subheadline.weight(.medium))
-                            Text("Copies the key into \(targetName)'s Keychain slot offline. Note: reusing an address links on-chain activity across providers.")
+                            Text("Clones the key into \(targetName)'s Keychain slot strictly inside Cloak's isolated XPC signer. Note: reusing an address links on-chain activity across providers.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             ForEach(found, id: \.slot) { item in
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.slot).font(.callout.weight(.medium))
+                                        Text(item.label).font(.callout.weight(.medium))
                                         Text(item.address).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(item.address)
                                     }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                                     Button("Use") {
                                         busy = true; errorMessage = nil
                                         Task {
                                             defer { busy = false }
-                                            do {
-                                                var data = try await Task.detached(priority: .userInitiated) { try item.loadKey() }.value
-                                                defer { Places.zeroize(&data) }
-                                                try await onImportData(data); dismiss()
-                                            } catch { errorMessage = error.localizedDescription }
+                                            do { try await onCloneSlot(item.slot); dismiss() }
+                                            catch { errorMessage = error.localizedDescription }
                                         }
                                     }.controlSize(.small).fixedSize().disabled(busy)
                                 }.padding(.vertical, 3)
@@ -478,17 +476,13 @@ struct ExistingWalletSheet: View {
             .modalEditingGuard(busy || !hexInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .onDisappear { hexInput = "" }
             .task {
-                let candidates: [(String, () async throws -> String?, @Sendable () throws -> Data)] = [
-                    ("Boundless", { try await WalletKeychain.address() }, { try WalletKeychain.key() }),
-                    ("Venice", { try await VeniceWalletKeychain.address() }, { try VeniceWalletKeychain.key() }),
-                    ("Surplus", { try await SurplusWalletKeychain.address() }, { try SurplusWalletKeychain.key() }),
-                    ("Arc", { try await ArcWalletKeychain.address() }, { try ArcWalletKeychain.key() }),
-                    ("OpenGradient", { try await OpenGradientWalletKeychain.address() }, { try OpenGradientWalletKeychain.key() }),
-                    ("Taskmarket", { try await TaskmarketWalletKeychain.address() }, { try TaskmarketWalletKeychain.key() }),
+                let candidates: [(EVMSignerSlot, String)] = [
+                    (.boundless, "Boundless"), (.venice, "Venice"), (.surplus, "Surplus"),
+                    (.arc, "Arc"), (.opengradient, "OpenGradient"), (.taskmarket, "Taskmarket"),
                 ]
-                var results: [(slot: String, address: String, loadKey: @Sendable () throws -> Data)] = []
-                for (slot, addrFn, keyFn) in candidates where slot != excludeSlot {
-                    if let addr = try? await addrFn() { results.append((slot, addr, keyFn)) }
+                var results: [(slot: EVMSignerSlot, label: String, address: String)] = []
+                for (slot, label) in candidates where label != excludeSlot {
+                    if let addr = try? await EVMSignerXPCClient.shared.walletAddress(slot: slot) { results.append((slot, label, addr)) }
                 }
                 found = results; loadingFound = false
             }
@@ -676,7 +670,7 @@ struct VeniceFundsSections: View {
             }
             .sheet(item: $onRampTarget) { target in CardOnRampSheet(target: target) { Task { await venice.refreshBalances() } } }
             .sheet(isPresented: $showExistingWallet) {
-                ExistingWalletSheet(targetName: "Venice", excludeSlot: "Venice", onImportHex: { try await venice.importWallet(privateKeyHex: $0) }, onImportData: { try await venice.importWallet(keyData: $0) })
+                ExistingWalletSheet(targetName: "Venice", excludeSlot: "Venice", onImportHex: { try await venice.importWallet(privateKeyHex: $0) }, onCloneSlot: { try await venice.cloneWallet(from: $0) })
             }
     }
 
@@ -881,7 +875,7 @@ struct WalletSections: View {
             Models(wallet: wallet)
         }
         .sheet(isPresented: $showExistingWallet) {
-            ExistingWalletSheet(targetName: "Boundless", excludeSlot: "Boundless", onImportHex: { try await wallet.importWallet(privateKeyHex: $0) }, onImportData: { try await wallet.importWallet(keyData: $0) })
+            ExistingWalletSheet(targetName: "Boundless", excludeSlot: "Boundless", onImportHex: { try await wallet.importWallet(privateKeyHex: $0) }, onCloneSlot: { try await wallet.cloneWallet(from: $0) })
         }
         BoundlessAttributionSection(settings: wallet.settings)
     }

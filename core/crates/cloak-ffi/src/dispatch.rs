@@ -25,7 +25,7 @@ use cloak_core::local_models_workflows::{CompareProfilesRequest, EscalationBuild
 use cloak_core::mcp_firewall::{MCPFirewallEngine, MCPFirewallPolicy};
 use cloak_core::models::{DEFAULT_HUGGINGFACE_BASE_URL, ModelDownloadProgress, ModelFileSpec, OFFLINE_DATASETS_JSON, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, RewordingTier, TESTED_LOCAL_MODELS_JSON, check_model_updates, default_user_overrides_path, delete_model_preserving_shared_sidecars, detect_gpu_backend, detect_system_memory_gib, find_curated_model, is_safe_model_id, load_curated_catalog, load_user_model_overrides, local_weight_search_roots, recommended_for_hardware, reuse_cached_model_file, rewording_model_for_tier, scan_all_installed_models};
 use cloak_core::neural_pii::{NeuralPiiManager, NeuralSpanDetector};
-use cloak_core::opengradient::{OpenGradientError, service::{OpenGradientDispatchCtx, OpenGradientService}};
+use cloak_core::opengradient::{OG_BASE_OPG_ADDRESS, OpenGradientError, service::{OpenGradientDispatchCtx, OpenGradientService}};
 use cloak_core::orbio::{policy::validate_incognito_openai_compat_request, service::{OrbioDispatchCtx, OrbioService}};
 use cloak_core::prime::{PRIME_LOCAL_SPEND_CAP_DISCLAIMER, parse_prime_models};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy};
@@ -41,11 +41,17 @@ use cloak_core::spend_guard::SpendPolicy;
 use cloak_core::state::{DEFAULT_DOOR_PORT, SmartPrivatePreset};
 use cloak_core::storage::default_data_dir;
 use cloak_core::surplus::{
-    SURPLUS_BASE_CHAIN_ID, SURPLUS_BASE_USDC, SURPLUS_PERMIT2_CONTRACT, SURPLUS_USDC_TOKEN_NAME,
-    SURPLUS_USDC_TOKEN_VERSION, SurplusEip3009Transfer, SurplusPaymentResponse,
-    SurplusPermit2Transfer, SurplusX402Terms, sign_eip3009_exact, sign_permit2_upto,
+    SURPLUS_BASE_CHAIN_ID, SURPLUS_BASE_USDC, SURPLUS_PERMIT2_CONTRACT, SURPLUS_UPTO_PERMIT2_PROXY,
+    SURPLUS_USDC_TOKEN_NAME, SURPLUS_USDC_TOKEN_VERSION, SurplusEip3009Transfer,
+    SurplusPaymentResponse, SurplusPermit2Transfer, SurplusX402Terms, parse_decimal_uint256_be,
+    permit2_witness_transfer_digest, sign_base_permit2_digest, sign_eip3009_exact, sign_permit2_upto,
 };
-use cloak_core::taskmarket::{CallerAuth, DeviceGrantPatch, EvmSecp256k1Signer, TaskmarketConfigPatch, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError, dispatch_taskmarket_action, is_shared_taskmarket_action, taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions};
+use cloak_core::taskmarket::{
+    CallerAuth, DeviceGrantPatch, EvmSecp256k1Signer, PreparedRelayBasePermit, TaskmarketConfigPatch,
+    TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError, dispatch_taskmarket_action,
+    eip3009_digest_for_type, encode_signed_eip1559_tx, is_shared_taskmarket_action,
+    taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions,
+};
 use cloak_core::trust_bundle::formal_verification_catalog;
 use cloak_core::vault::{VaultEntry, WalletRecoveryVault, derive_evm_address_from_key};
 use cloak_core::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeModelProfile, TargetShell};
@@ -444,9 +450,48 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
                     sign_permit2_upto(&key_hex, &transfer)
                         .map_err(|e| FfiError::failed("evm_signer_error", e))?
                 }
+                "base_usdc_receive_with_auth" => {
+                    let domain_ver = req_str(domain, "version")?;
+                    if primary_type != "ReceiveWithAuthorization" || chain_id != SURPLUS_BASE_CHAIN_ID || !verifying.eq_ignore_ascii_case(SURPLUS_BASE_USDC) || domain_name != SURPLUS_USDC_TOKEN_NAME || domain_ver != SURPLUS_USDC_TOKEN_VERSION {
+                        return Err(FfiError::invalid("typed data is not a Base USDC EIP-3009 ReceiveWithAuthorization"));
+                    }
+                    let from = req_str(msg, "from")?;
+                    if !from.eq_ignore_ascii_case(signer.address()) { return Err(FfiError::invalid("EIP-3009 ReceiveWithAuthorization from mismatch")); }
+                    let nonce_raw = hex::decode(req_str(msg, "nonce")?.trim_start_matches("0x").trim_start_matches("0X")).map_err(|e| FfiError::invalid(format!("invalid nonce hex: {e}")))?;
+                    let nonce: [u8; 32] = nonce_raw.as_slice().try_into().map_err(|_| FfiError::invalid("nonce must be 32 bytes"))?;
+                    let digest = eip3009_digest_for_type(b"ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)", &domain_name, &domain_ver, chain_id, &verifying, &from, &req_str(msg, "to")?, parse_u64(msg, "value")?, parse_u64(msg, "validAfter")?, parse_u64(msg, "validBefore")?, nonce).map_err(|e| FfiError::failed("evm_signer_error", e))?;
+                    signer.sign_prehash_hex(&digest).map_err(|e| FfiError::failed("evm_signer_error", e))?
+                }
+                "base_opg_permit2_upto" => {
+                    if primary_type != "PermitWitnessTransferFrom" || chain_id != SURPLUS_BASE_CHAIN_ID || !verifying.eq_ignore_ascii_case(SURPLUS_PERMIT2_CONTRACT) || domain_name != "Permit2" {
+                        return Err(FfiError::invalid("typed data is not a Base $OPG Permit2 PermitWitnessTransferFrom"));
+                    }
+                    let permitted = msg.get("permitted").and_then(Value::as_object).ok_or_else(|| FfiError::invalid("missing permitted object"))?;
+                    let witness = msg.get("witness").and_then(Value::as_object).ok_or_else(|| FfiError::invalid("missing witness object"))?;
+                    let token = req_str(permitted, "token")?;
+                    let spender = req_str(msg, "spender")?;
+                    if !token.eq_ignore_ascii_case(OG_BASE_OPG_ADDRESS) || !spender.eq_ignore_ascii_case(SURPLUS_UPTO_PERMIT2_PROXY) {
+                        return Err(FfiError::invalid("typed data violates Base $OPG Permit2 token or spender policy"));
+                    }
+                    let amount_word = parse_decimal_uint256_be(&req_str(permitted, "amount")?).map_err(|e| FfiError::invalid(e.to_string()))?;
+                    let digest = permit2_witness_transfer_digest(&token, amount_word, &spender, &req_str(msg, "nonce")?, parse_u64(msg, "deadline")?, &req_str(witness, "to")?, &req_str(witness, "facilitator")?, parse_u64(witness, "validAfter")?).map_err(|e| FfiError::failed("evm_signer_error", e))?;
+                    sign_base_permit2_digest(&key_hex, signer.address(), digest).map_err(|e| FfiError::failed("evm_signer_error", e))?
+                }
                 _ => return Err(FfiError::invalid("unsupported EIP-712 signing policy")),
             };
             Ok(json!({ "address": signer.address(), "signature": signature }))
+        }
+        "evm_signer.sign_eip1559_tx" => {
+            let p = ffi_params!(params; private_key_hex: String, chain_id: u64, nonce: u64, max_priority_fee_wei: String, max_fee_wei: String, gas_limit: u64, to: String, value_wei: String, data_hex: String);
+            let key_hex = Zeroizing::new(p.private_key_hex);
+            let signer = EvmSecp256k1Signer::from_private_key_hex(key_hex.to_string()).map_err(|e| FfiError::invalid(e.to_string()))?;
+            let prio: u128 = p.max_priority_fee_wei.trim().parse().map_err(|_| FfiError::invalid("invalid maxPriorityFeeWei"))?;
+            let max_f: u128 = p.max_fee_wei.trim().parse().map_err(|_| FfiError::invalid("invalid maxFeeWei"))?;
+            let val_w: u128 = p.value_wei.trim().parse().map_err(|_| FfiError::invalid("invalid valueWei"))?;
+            let clean_data = p.data_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+            let data = if clean_data.is_empty() { Vec::new() } else { hex::decode(clean_data).map_err(|e| FfiError::invalid(format!("invalid dataHex: {e}")))? };
+            let raw = encode_signed_eip1559_tx(&signer, p.chain_id, p.nonce, prio, max_f, p.gas_limit, &p.to, val_w, &data).map_err(|e| FfiError::failed("evm_signer_error", e))?;
+            Ok(json!({ "address": signer.address(), "rawTxHex": format!("0x{}", hex::encode(&raw)) }))
         }
 
         // ---- Cross-Rail Bridge ----
@@ -1611,6 +1656,26 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, op_id: Uuid, artifact_id: Option<String>, #[serde(default)] biometric_verified: bool);
             val(open_tm(p.data_dir)?.approve_op_with_biometric(p.op_id, p.artifact_id.as_deref(), p.biometric_verified).map_err(tm_err)?)
         }
+        "prepare_base_transfer_tor" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, from: String, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, rpc_url: Option<String>);
+            let c = open_tm(p.data_dir)?;
+            val(ffi_runtime().block_on(cloak_core::prepare_base_transfer_over_tor(&p.from, p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &p.to, &p.asset, &p.amount_atomic, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), p.rpc_url.as_deref())).map_err(tm_err)?)
+        }
+        "broadcast_base_raw_tx_tor" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, chain_id: Option<u64>, from: String, to: String, asset: String, amount_atomic: String, raw_tx_hex: String, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, rpc_url: Option<String>);
+            let c = open_tm(p.data_dir)?;
+            val(ffi_runtime().block_on(cloak_core::broadcast_base_raw_tx_over_tor(p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &p.from, &p.to, &p.asset, &p.amount_atomic, &p.raw_tx_hex, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), p.rpc_url.as_deref())).map_err(tm_err)?)
+        }
+        "prepare_relay_base_permit_tor" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, from: String, to: String, destination_asset: Option<String>, amount_micro_usd: u64, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>);
+            let c = open_tm(p.data_dir)?;
+            val(ffi_runtime().block_on(cloak_core::prepare_relay_base_usdc_permit_over_tor(&p.from, &p.to, p.destination_asset.as_deref().unwrap_or("ETH"), p.amount_micro_usd, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), None)).map_err(tm_err)?)
+        }
+        "submit_relay_base_permit_tor" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, prepared: PreparedRelayBasePermit, signature_hex: String, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>);
+            let c = open_tm(p.data_dir)?;
+            val(ffi_runtime().block_on(cloak_core::submit_relay_base_usdc_permit_over_tor(&p.prepared, &p.signature_hex, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), None)).map_err(tm_err)?)
+        }
         "base_transfer_tor" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String, private_key_hex: Option<String>, gas_sponsor_private_key_hex: Option<String>, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, rpc_url: Option<String>);
             let c = open_tm(p.data_dir)?;
@@ -1768,7 +1833,9 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
     let updates_tor = matches!(
         action,
         "status" | "list_active_tees" | "opg_status" | "opg_approve_permit2"
+            | "prepare_opg_permit2_approve" | "broadcast_opg_permit2_approve"
             | "doctor" | "run_private_chat" | "run_verified_chat"
+            | "probe_verified_x402" | "submit_verified_x402"
     );
     let svc = if updates_tor {
         cloak_door::providers::shared_opengradient_service(data_dir.clone(), tor)
@@ -1817,7 +1884,7 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
         }
         other => {
             let skip = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
-            let ledger = (!skip && matches!(other, "run_private_chat" | "run_verified_chat"))
+            let ledger = (!skip && matches!(other, "run_private_chat" | "run_verified_chat" | "probe_verified_x402" | "submit_verified_x402"))
                 .then(|| get_or_open_orbio_spend_ledger(&data_dir));
             let sink = ledger.as_deref().map(|l| l as &dyn cloak_core::SpendSink);
             let default_pol = SpendPolicy::default();

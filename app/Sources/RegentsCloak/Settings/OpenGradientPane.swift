@@ -189,7 +189,7 @@ struct OpenGradientPane: View {
                         Button("Create Isolated OpenGradient Base Wallet") { og.createIsolatedBaseWallet() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(og.busyMessage != nil)
                         Button("Use Existing…") { showExistingWallet = true }.controlSize(.small).disabled(og.busyMessage != nil)
                     }.sheet(isPresented: $showExistingWallet) {
-                        ExistingWalletSheet(targetName: "OpenGradient", excludeSlot: "OpenGradient", onImportHex: { try await og.importWallet(privateKeyHex: $0) }, onImportData: { try await og.importWallet(keyData: $0) })
+                        ExistingWalletSheet(targetName: "OpenGradient", excludeSlot: "OpenGradient", onImportHex: { try await og.importWallet(privateKeyHex: $0) }, onCloneSlot: { try await og.cloneWallet(from: $0) })
                     }
                 }
             }

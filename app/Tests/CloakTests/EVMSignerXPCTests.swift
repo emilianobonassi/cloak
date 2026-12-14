@@ -2,12 +2,24 @@ import CloakChat
 import CloakControl
 import CloakEVMSignerCore
 import Foundation
+import Security
 import Testing
 
 @Suite("EVM Signer XPC Boundary & Policy")
 struct EVMSignerXPCTests {
     private static let testKeyHex = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
     private static let testAddress = "0x2c7536E3605D9C16a7a3D7b1898e529396a65c23"
+
+    private static func hexBytes(_ hex: String) -> Data {
+        var out = Data(capacity: hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            out.append(UInt8(hex[idx..<next], radix: 16)!)
+            idx = next
+        }
+        return out
+    }
 
     @Test("Service bundle identifiers derive strictly from host bundle ID and reject unauthorized hosts")
     func bundleIdentifierDerivationAndPinning() {
@@ -438,5 +450,230 @@ struct EVMSignerXPCTests {
                 Issue.record("Expected serviceUnavailable on rejected XPC peer, got \(error)")
             }
         }
+    }
+
+    @Test("P-256 ECIES key-wrapping envelope conceals plaintext, uses variable IV, detects tampering, and supports SE probe")
+    func secureEnclaveEnvelopeWrapUnwrapAndTamperDetection() throws {
+        let rawKey = Self.hexBytes(Self.testKeyHex)
+        #expect(rawKey.count == 32)
+        let provider = EphemeralSoftwareP256KeyProvider()
+        let tag = EVMSignerSlot.opengradient.secureEnclaveKeyTag(isDev: true)
+
+        let env1 = try EVMSignerKeyCustodyWrapper.wrap(privateKey: rawKey, keyTag: tag, provider: provider)
+        let env2 = try EVMSignerKeyCustodyWrapper.wrap(privateKey: rawKey, keyTag: tag, provider: provider)
+        #expect(env1.format == EVMSignerKeyEnvelope.formatName)
+        #expect(env1.version == EVMSignerKeyEnvelope.currentVersion)
+        #expect(env1.protection == .softwareP256ECIES)
+        #expect(env1.ciphertextBase64 != env2.ciphertextBase64)
+
+        let encoded = try EVMSignerKeyCustodyWrapper.encodeEnvelope(env1)
+        let encodedUTF8 = String(decoding: encoded, as: UTF8.self)
+        #expect(!encodedUTF8.lowercased().contains(Self.testKeyHex))
+        #expect(!encodedUTF8.contains(rawKey.base64EncodedString()))
+        #expect(encoded.range(of: rawKey) == nil)
+
+        let unwrapped1 = try EVMSignerKeyCustodyWrapper.unwrap(env1, provider: provider)
+        let unwrapped2 = try EVMSignerKeyCustodyWrapper.unwrap(env2, provider: provider)
+        #expect(unwrapped1 == rawKey)
+        #expect(unwrapped2 == rawKey)
+
+        // Flip a byte inside ECIES ciphertext/GCM tag -> must fail closed
+        var tamperedCT = try #require(Data(base64Encoded: env1.ciphertextBase64))
+        tamperedCT[tamperedCT.count - 1] ^= 0xFF
+        let tamperedEnv = EVMSignerKeyEnvelope(
+            protection: env1.protection,
+            keyTag: env1.keyTag,
+            ciphertextBase64: tamperedCT.base64EncodedString()
+        )
+        #expect(throws: EVMSignerError.keychainFailure(errSecDecode)) {
+            _ = try EVMSignerKeyCustodyWrapper.unwrap(tamperedEnv, provider: provider)
+        }
+
+        // Unknown key tag must fail closed with errSecItemNotFound
+        let missingKeyEnv = EVMSignerKeyEnvelope(
+            protection: env1.protection,
+            keyTag: "sh.regents.cloak.missing.tag",
+            ciphertextBase64: env1.ciphertextBase64
+        )
+        #expect(throws: EVMSignerError.keychainFailure(errSecItemNotFound)) {
+            _ = try EVMSignerKeyCustodyWrapper.unwrap(missingKeyEnv, provider: provider)
+        }
+
+        // Hardware Secure Enclave provider path: exercise live SE when available & entitled, or verify graceful fallback error
+        let hwProvider = HardwareSecureEnclaveKeyProvider(useDataProtectionKeychain: false)
+        if hwProvider.isAvailable {
+            let hwTag = "sh.regents.cloak.test.se.\(UUID().uuidString)"
+            defer {
+                _ = SecItemDelete([
+                    kSecClass as String: kSecClassKey,
+                    kSecAttrApplicationTag as String: Data(hwTag.utf8),
+                    kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                ] as CFDictionary)
+            }
+            do {
+                let hwEnv = try EVMSignerKeyCustodyWrapper.wrap(privateKey: rawKey, keyTag: hwTag, provider: hwProvider)
+                #expect(hwEnv.protection == .secureEnclaveP256ECIES)
+                let hwPlain = try EVMSignerKeyCustodyWrapper.unwrap(hwEnv, provider: hwProvider)
+                #expect(hwPlain == rawKey)
+            } catch EVMSignerError.keychainFailure {
+                // Expected on non-profiled swift test binaries lacking Data Protection Keychain entitlements
+            }
+        }
+    }
+
+    @Test("Legacy 32-byte Keychain items read seamlessly and auto-upgrade in place to P-256 ECIES envelopes")
+    func legacyKeyTransparentReadAndAutoUpgrade() throws {
+        let rawKey = Self.hexBytes(Self.testKeyHex)
+        let provider = EphemeralSoftwareP256KeyProvider()
+        let backend = InMemoryEVMSignerKeychainBackend(keyProvider: provider, isDev: true)
+        backend.seedLegacyPlaintextWallet(slot: .venice, address: Self.testAddress, privateKey: rawKey)
+        #expect(backend.storedPayload(slot: .venice) == rawKey)
+
+        // First read returns the exact legacy key AND upgrades stored payload in place
+        let firstRead = try backend.readPrivateKey(slot: .venice)
+        #expect(firstRead == rawKey)
+
+        let upgradedPayload = try #require(backend.storedPayload(slot: .venice))
+        #expect(upgradedPayload.count > 32)
+        #expect(upgradedPayload.range(of: rawKey) == nil)
+        let decodedEnv = try EVMSignerKeyCustodyWrapper.decodeEnvelope(upgradedPayload)
+        #expect(decodedEnv.keyTag == EVMSignerSlot.venice.secureEnclaveKeyTag(isDev: true))
+
+        // Subsequent reads unwrap the upgraded envelope cleanly
+        let secondRead = try backend.readPrivateKey(slot: .venice)
+        #expect(secondRead == rawKey)
+
+        // Tampering with the upgraded stored payload fails closed
+        backend.overwriteStoredPayload(slot: .venice, payload: Data("{\"corrupt\":true}".utf8))
+        #expect(throws: EVMSignerError.keychainFailure(errSecDecode)) {
+            _ = try backend.readPrivateKey(slot: .venice)
+        }
+    }
+
+    @Test("XPC v2 operations: cloneWallet, EIP-1559 signTransaction, Base USDC ReceiveWithAuthorization, and Base $OPG Permit2")
+    func xpcV2CloneTxAndNewTypedDataPolicies() async throws {
+        let provider = EphemeralSoftwareP256KeyProvider()
+        let backend = InMemoryEVMSignerKeychainBackend(keyProvider: provider, isDev: true)
+        let service = EVMSignerServiceHandler(
+            serviceBundleID: "sh.regents.cloak.dev.l.evm-signer",
+            isolatedProcess: true,
+            backend: backend
+        )
+        let peer = EVMSignerPeerIdentity(
+            effectiveUID: geteuid(), pid: getpid(),
+            bundleIdentifier: "sh.regents.cloak.dev.l",
+            teamIdentifier: EVMSignerXPCConstants.teamIdentifier,
+            hasHardenedRuntime: true, passesDesignatedRequirement: true
+        )
+        let delegate = EVMSignerXPCListenerDelegate(service: service) { _ in .accepted(peer) }
+        let listener = NSXPCListener.anonymous()
+        listener.delegate = delegate
+        listener.resume()
+        defer { listener.invalidate() }
+
+        let client = EVMSignerXPCClient(endpoint: listener.endpoint)
+        defer { client.invalidate() }
+
+        // 1. Import into OpenGradient (wrapped with P-256 ECIES at rest) and clone to Arc inside XPC
+        let ogAddr = try await client.importWallet(slot: .opengradient, privateKeyHex: Self.testKeyHex, expectedAddress: Self.testAddress)
+        let storedOG = try #require(backend.storedPayload(slot: .opengradient))
+        #expect(storedOG.count > 32)
+        #expect(!String(decoding: storedOG, as: UTF8.self).lowercased().contains(Self.testKeyHex))
+
+        let clonedArc = try await client.cloneWallet(sourceSlot: .opengradient, destinationSlot: .arc)
+        #expect(clonedArc.caseInsensitiveCompare(ogAddr) == .orderedSame)
+        let storedArc = try #require(backend.storedPayload(slot: .arc))
+        #expect(storedArc.count > 32)
+        #expect(storedArc != storedOG)
+
+        // Cloning onto same slot or already-occupied slot fails closed
+        do {
+            _ = try await client.cloneWallet(sourceSlot: .opengradient, destinationSlot: .opengradient)
+            Issue.record("Expected self-clone to fail")
+        } catch EVMSignerError.invalidRequest {}
+        do {
+            _ = try await client.cloneWallet(sourceSlot: .opengradient, destinationSlot: .arc)
+            Issue.record("Expected duplicate destination clone to fail")
+        } catch let err {
+            #expect(err == .walletAlreadyExists(.arc))
+        }
+
+        // 2. Sign EIP-1559 Base transaction inside XPC (OpenGradient Permit2 approve / Deposit Bridge transfer)
+        let signedTx = try await client.signTransaction(EVMSignerSignTransactionRequest(
+            slot: .opengradient,
+            chainId: 8453,
+            nonce: 7,
+            maxPriorityFeeWei: "1000000",
+            maxFeeWei: "20000000",
+            gasLimit: 100_000,
+            to: EVMSignerPolicyValidator.baseOPGContract,
+            valueWei: "0",
+            dataHex: "0x095ea7b3000000000000000000000000000000000022d473030f116ddee9f6b43ac78ba30000000000000000000000000000000000000000000000001bc16d674ec80000",
+            purpose: "opengradient_approve_opg_permit2",
+            expectedAddress: ogAddr
+        ))
+        #expect(signedTx.address.caseInsensitiveCompare(ogAddr) == .orderedSame)
+        #expect(signedTx.rawTxHex.hasPrefix("0x02"))
+        #expect(!signedTx.rawTxHex.lowercased().contains(Self.testKeyHex))
+
+        // Disallowed chain ID or zero recipient must be rejected by policy validator
+        do {
+            _ = try await client.signTransaction(EVMSignerSignTransactionRequest(
+                slot: .opengradient, chainId: 999_999, nonce: 1, maxPriorityFeeWei: "1", maxFeeWei: "2",
+                gasLimit: 21_000, to: "0x1111111111111111111111111111111111111111", valueWei: "1", dataHex: "0x", purpose: "bad_chain"
+            ))
+            Issue.record("Expected disallowed chainId to fail")
+        } catch EVMSignerError.policyViolation {}
+
+        // 3. Sign Base USDC EIP-3009 ReceiveWithAuthorization (Relay gasless deposit bridge)
+        let receiveAuthJSON = """
+        {
+          "types": {
+            "EIP712Domain": [{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],
+            "ReceiveWithAuthorization": [{"name":"from","type":"address"},{"name":"to","type":"address"},{"name":"value","type":"uint256"},{"name":"validAfter","type":"uint256"},{"name":"validBefore","type":"uint256"},{"name":"nonce","type":"bytes32"}]
+          },
+          "primaryType": "ReceiveWithAuthorization",
+          "domain": {"name":"USD Coin","version":"2","chainId":8453,"verifyingContract":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"},
+          "message": {"from":"\(ogAddr)","to":"0x1111111111111111111111111111111111111111","value":"10000000","validAfter":"1700000000","validBefore":"1900000000","nonce":"0x\(String(repeating: "cd", count: 32))"}
+        }
+        """
+        let receiveSig = try await client.signTypedData(
+            slot: .opengradient, typedDataJSON: receiveAuthJSON, policy: .baseUsdcReceiveWithAuth, expectedAddress: ogAddr
+        )
+        #expect(receiveSig.signatureHex.hasPrefix("0x"))
+        #expect(receiveSig.signatureHex.count == 132)
+
+        // 4. Sign Base $OPG Permit2 PermitWitnessTransferFrom (OpenGradient verified x402 with 18-decimal uint256 wei)
+        let opgPermit2JSON = """
+        {
+          "types": {
+            "EIP712Domain": [{"name":"name","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],
+            "PermitWitnessTransferFrom": [{"name":"permitted","type":"TokenPermissions"},{"name":"spender","type":"address"},{"name":"nonce","type":"uint256"},{"name":"deadline","type":"uint256"},{"name":"witness","type":"Witness"}],
+            "TokenPermissions": [{"name":"token","type":"address"},{"name":"amount","type":"uint256"}],
+            "Witness": [{"name":"to","type":"address"},{"name":"facilitator","type":"address"},{"name":"validAfter","type":"uint256"}]
+          },
+          "primaryType": "PermitWitnessTransferFrom",
+          "domain": {"name":"Permit2","chainId":8453,"verifyingContract":"0x000000000022D473030F116dDEE9F6B43aC78BA3"},
+          "message": {
+            "permitted": {"token":"\(EVMSignerPolicyValidator.baseOPGContract)","amount":"5000000000000000000"},
+            "spender": "\(EVMSignerPolicyValidator.baseUptoPermit2Proxy)",
+            "nonce": "98765432109876543210",
+            "deadline": "1900000000",
+            "witness": {"to":"0x1111111111111111111111111111111111111111","facilitator":"0x2222222222222222222222222222222222222222","validAfter":"1700000000"}
+          }
+        }
+        """
+        let opgSig = try await client.signTypedData(
+            slot: .opengradient, typedDataJSON: opgPermit2JSON, policy: .baseOpgPermit2Upto, expectedAddress: ogAddr
+        )
+        #expect(opgSig.signatureHex.hasPrefix("0x"))
+        #expect(opgSig.signatureHex.count == 132)
+
+        // Wrong token under baseOpgPermit2Upto must be rejected
+        let wrongTokenJSON = opgPermit2JSON.replacingOccurrences(of: EVMSignerPolicyValidator.baseOPGContract, with: EVMSignerPolicyValidator.baseUSDCContract)
+        do {
+            _ = try await client.signTypedData(slot: .opengradient, typedDataJSON: wrongTokenJSON, policy: .baseOpgPermit2Upto)
+            Issue.record("Expected non-$OPG token under baseOpgPermit2Upto to be rejected")
+        } catch EVMSignerError.policyViolation {}
     }
 }

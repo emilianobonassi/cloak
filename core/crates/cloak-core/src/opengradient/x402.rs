@@ -228,31 +228,16 @@ pub fn parse_opg_x402_challenge(
     Err(OpenGradientError::Payment("no valid Base Mainnet $OPG Permit2 'upto' option in 402 challenge".into()))
 }
 
-/// Signs an x402 v2 Base `$OPG` Permit2 `upto` payment authorization and encodes `PAYMENT-SIGNATURE`.
-pub fn sign_opg_permit2_payment_header(
-    wallet_key: &WalletSigningKey,
+/// Encodes an x402 v2 Base `$OPG` Permit2 `PAYMENT-SIGNATURE` header from an already-signed EIP-712 signature.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_opg_permit2_payment_header(
     wallet_address: &str,
     challenge: &OpgX402Challenge,
-    now_unix: u64,
-) -> Result<(String, String), OpenGradientError> {
-    let mut nonce_bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce_bytes);
-    let nonce_decimal = decimal_uint256_from_bytes(&nonce_bytes);
-    let valid_after = now_unix.saturating_sub(60);
-    let deadline = now_unix.saturating_add(challenge.max_timeout_seconds);
-
-    let digest = permit2_witness_transfer_digest(
-        &challenge.asset,
-        challenge.amount_word,
-        &challenge.spender,
-        &nonce_decimal,
-        deadline,
-        &challenge.pay_to,
-        &challenge.facilitator,
-        valid_after,
-    )?;
-    let sig_hex = sign_base_permit2_digest(wallet_key, wallet_address, digest)?;
-
+    nonce_decimal: &str,
+    valid_after: u64,
+    deadline: u64,
+    sig_hex: &str,
+) -> Result<String, OpenGradientError> {
     let payload = json!({
         "signature": sig_hex,
         "permit2Authorization": {
@@ -278,7 +263,61 @@ pub fn sign_opg_permit2_payment_header(
     }
     let raw = serde_json::to_vec(&Value::Object(root))
         .map_err(|e| OpenGradientError::Payment(format!("encode x402 header: {e}")))?;
-    Ok((BASE64.encode(raw), nonce_decimal))
+    Ok(BASE64.encode(raw))
+}
+
+/// Builds canonical EIP-712 typed-data JSON for Base `$OPG` Permit2 `PermitWitnessTransferFrom`.
+pub fn build_opg_permit2_typed_data_json(
+    challenge: &OpgX402Challenge,
+    nonce_decimal: &str,
+    valid_after: u64,
+    deadline: u64,
+) -> String {
+    json!({
+        "types": {
+            "EIP712Domain": [{"name":"name","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],
+            "PermitWitnessTransferFrom": [{"name":"permitted","type":"TokenPermissions"},{"name":"spender","type":"address"},{"name":"nonce","type":"uint256"},{"name":"deadline","type":"uint256"},{"name":"witness","type":"Witness"}],
+            "TokenPermissions": [{"name":"token","type":"address"},{"name":"amount","type":"uint256"}],
+            "Witness": [{"name":"to","type":"address"},{"name":"facilitator","type":"address"},{"name":"validAfter","type":"uint256"}]
+        },
+        "primaryType": "PermitWitnessTransferFrom",
+        "domain": { "name": "Permit2", "chainId": OG_BASE_CHAIN_ID, "verifyingContract": SURPLUS_PERMIT2_CONTRACT },
+        "message": {
+            "permitted": { "token": challenge.asset, "amount": challenge.amount_wei_decimal },
+            "spender": challenge.spender,
+            "nonce": nonce_decimal,
+            "deadline": deadline.to_string(),
+            "witness": { "to": challenge.pay_to, "facilitator": challenge.facilitator, "validAfter": valid_after.to_string() }
+        }
+    }).to_string()
+}
+
+/// Signs an x402 v2 Base `$OPG` Permit2 `upto` payment authorization and encodes `PAYMENT-SIGNATURE`.
+pub fn sign_opg_permit2_payment_header(
+    wallet_key: &WalletSigningKey,
+    wallet_address: &str,
+    challenge: &OpgX402Challenge,
+    now_unix: u64,
+) -> Result<(String, String), OpenGradientError> {
+    let mut nonce_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce_bytes);
+    let nonce_decimal = decimal_uint256_from_bytes(&nonce_bytes);
+    let valid_after = now_unix.saturating_sub(60);
+    let deadline = now_unix.saturating_add(challenge.max_timeout_seconds);
+
+    let digest = permit2_witness_transfer_digest(
+        &challenge.asset,
+        challenge.amount_word,
+        &challenge.spender,
+        &nonce_decimal,
+        deadline,
+        &challenge.pay_to,
+        &challenge.facilitator,
+        valid_after,
+    )?;
+    let sig_hex = sign_base_permit2_digest(wallet_key, wallet_address, digest)?;
+    let header = encode_opg_permit2_payment_header(wallet_address, challenge, &nonce_decimal, valid_after, deadline, &sig_hex)?;
+    Ok((header, nonce_decimal))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,23 +460,23 @@ pub fn encode_opg_permit2_approve_calldata(amount_wei_decimal: &str) -> Result<V
     Ok(out)
 }
 
-/// Signs and broadcasts a bounded Base Mainnet EIP-1559 (Type-2) ERC-20 `approve(Permit2, cap)` tx.
-pub async fn send_bounded_opg_permit2_approve(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedOpgPermit2ApproveTx {
+    pub chain_id: u64, pub from: String, pub nonce: u64, pub max_priority_fee_wei: String,
+    pub max_fee_wei: String, pub gas_limit: u64, pub to: String, pub value_wei: String,
+    pub data_hex: String, pub approved_opg_wei: String,
+}
+
+/// Builds an unsigned bounded Base Mainnet EIP-1559 ERC-20 `approve(Permit2, cap)` tx (no private key needed).
+pub async fn prepare_bounded_opg_permit2_approve(
     client: &reqwest::Client,
     base_rpc_url: &str,
-    wallet_key: &WalletSigningKey,
     wallet_address: &str,
     amount_wei_decimal: &str,
-) -> Result<String, OpenGradientError> {
-    let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
-        .map_err(|_| OpenGradientError::Payment("invalid secp256k1 wallet private key".into()))?;
-    if !signer.payer_address().eq_ignore_ascii_case(wallet_address.trim()) {
-        return Err(OpenGradientError::Payment(
-            "OpenGradient wallet private key does not match expected walletAddress".into(),
-        ));
-    }
+) -> Result<PreparedOpgPermit2ApproveTx, OpenGradientError> {
+    let _ = strip_evm_address_hex(wallet_address, true, "invalid OpenGradient walletAddress")?;
     let calldata = encode_opg_permit2_approve_calldata(amount_wei_decimal)?;
-    // Fetch nonce & gas price via Base RPC
     let batch = json!([
         {"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":[wallet_address,"pending"]},
         {"jsonrpc":"2.0","id":2,"method":"eth_gasPrice","params":[]}
@@ -450,39 +489,62 @@ pub async fn send_bounded_opg_permit2_approve(
     let nonce = parse_u64(1)?;
     let gas_price = parse_u64(2)?.saturating_mul(12).saturating_div(10).max(1_000_000);
     let priority_fee = u128::from((gas_price / 10).max(100_000));
-    let raw = crate::taskmarket::encode_signed_eip1559_tx(
-        &signer, OG_BASE_CHAIN_ID, nonce, priority_fee, u128::from(gas_price), 100_000, OG_BASE_OPG_ADDRESS, 0, &calldata,
-    ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
-    let raw_tx_hex = format!("0x{}", hex::encode(raw));
-    let send_req = json!({"jsonrpc":"2.0","id":3,"method":"eth_sendRawTransaction","params":[raw_tx_hex]});
+    Ok(PreparedOpgPermit2ApproveTx {
+        chain_id: OG_BASE_CHAIN_ID, from: wallet_address.trim().to_string(), nonce,
+        max_priority_fee_wei: priority_fee.to_string(), max_fee_wei: u128::from(gas_price).to_string(),
+        gas_limit: 100_000, to: OG_BASE_OPG_ADDRESS.to_string(), value_wei: "0".to_string(),
+        data_hex: format!("0x{}", hex::encode(&calldata)), approved_opg_wei: amount_wei_decimal.to_string(),
+    })
+}
+
+/// Broadcasts an already-signed Base Mainnet EIP-1559 Permit2 approval raw tx and polls receipt for revert detection.
+pub async fn broadcast_opg_permit2_approve_raw_tx(
+    client: &reqwest::Client,
+    base_rpc_url: &str,
+    raw_tx_hex: &str,
+) -> Result<String, OpenGradientError> {
+    let prefixed = if raw_tx_hex.starts_with("0x") { raw_tx_hex.to_string() } else { format!("0x{raw_tx_hex}") };
+    let send_req = json!({"jsonrpc":"2.0","id":3,"method":"eth_sendRawTransaction","params":[prefixed]});
     let body: Value = post_base_rpc(client, base_rpc_url, &send_req, 20, "Base eth_sendRawTransaction").await?;
     if let Some(err) = body.get("error") && !err.is_null() {
         return Err(OpenGradientError::Payment(format!("Permit2 approval tx rejected: {err}")));
     }
-    let tx_hash = body
-        .get("result")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    let tx_hash = body.get("result").and_then(Value::as_str).map(str::to_string)
         .ok_or_else(|| OpenGradientError::Payment("Base RPC returned no tx hash".into()))?;
-    // Poll Base receipt (~2s blocks, bounded to 12s) so reverted approvals fail closed and
-    // immediate allowance refreshes reflect the newly mined approval or revocation.
     let receipt_req = json!({"jsonrpc":"2.0","id":4,"method":"eth_getTransactionReceipt","params":[&tx_hash]});
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let Ok(rec): Result<Value, _> = post_base_rpc(client, base_rpc_url, &receipt_req, 8, "Base eth_getTransactionReceipt").await else {
-            continue;
-        };
+        let Ok(rec): Result<Value, _> = post_base_rpc(client, base_rpc_url, &receipt_req, 8, "Base eth_getTransactionReceipt").await else { continue; };
         match rec.get("result").and_then(classify_tx_receipt_status) {
             Some(true) => break,
-            Some(false) => {
-                return Err(OpenGradientError::Payment(format!(
-                    "Permit2 approval transaction reverted on Base ({tx_hash})"
-                )));
-            }
+            Some(false) => return Err(OpenGradientError::Payment(format!("Permit2 approval transaction reverted on Base ({tx_hash})"))),
             None => continue,
         }
     }
     Ok(tx_hash)
+}
+
+/// Signs and broadcasts a bounded Base Mainnet EIP-1559 (Type-2) ERC-20 `approve(Permit2, cap)` tx.
+pub async fn send_bounded_opg_permit2_approve(
+    client: &reqwest::Client,
+    base_rpc_url: &str,
+    wallet_key: &WalletSigningKey,
+    wallet_address: &str,
+    amount_wei_decimal: &str,
+) -> Result<String, OpenGradientError> {
+    let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
+        .map_err(|_| OpenGradientError::Payment("invalid secp256k1 wallet private key".into()))?;
+    if !signer.payer_address().eq_ignore_ascii_case(wallet_address.trim()) {
+        return Err(OpenGradientError::Payment("OpenGradient wallet private key does not match expected walletAddress".into()));
+    }
+    let prep = prepare_bounded_opg_permit2_approve(client, base_rpc_url, wallet_address, amount_wei_decimal).await?;
+    let calldata = hex::decode(prep.data_hex.trim_start_matches("0x")).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
+    let prio: u128 = prep.max_priority_fee_wei.parse().unwrap_or(100_000);
+    let max_f: u128 = prep.max_fee_wei.parse().unwrap_or(1_000_000);
+    let raw = crate::taskmarket::encode_signed_eip1559_tx(
+        &signer, prep.chain_id, prep.nonce, prio, max_f, prep.gas_limit, &prep.to, 0, &calldata,
+    ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
+    broadcast_opg_permit2_approve_raw_tx(client, base_rpc_url, &format!("0x{}", hex::encode(raw))).await
 }
 
 /// Classifies an `eth_getTransactionReceipt` `result` object: `None` if pending/null,

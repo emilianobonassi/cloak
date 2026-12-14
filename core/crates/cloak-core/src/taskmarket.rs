@@ -593,7 +593,7 @@ fn addr_word(addr: &str) -> Result<[u8; 32], TaskmarketError> { let raw = hex::d
 fn u64_word(v: u64) -> [u8; 32] { let mut w = [0u8; 32]; w[24..32].copy_from_slice(&v.to_be_bytes()); w }
 fn keccak_words(words: &[[u8; 32]]) -> [u8; 32] { let mut b = Vec::with_capacity(words.len() * 32); for w in words { b.extend_from_slice(w); } keccak256(&b) }
 /// Computes EIP-712 `TransferWithAuthorization` or `ReceiveWithAuthorization` (EIP-3009) signing digest.
-#[allow(clippy::too_many_arguments)] fn eip3009_digest_for_type( type_sig: &[u8], token_name: &str, token_version: &str, chain_id: u64, verifying_contract: &str, from: &str, to: &str, value: u64, valid_after: u64, valid_before: u64, nonce: [u8; 32], ) -> Result<[u8; 32], TaskmarketError> {
+#[allow(clippy::too_many_arguments)] pub fn eip3009_digest_for_type( type_sig: &[u8], token_name: &str, token_version: &str, chain_id: u64, verifying_contract: &str, from: &str, to: &str, value: u64, valid_after: u64, valid_before: u64, nonce: [u8; 32], ) -> Result<[u8; 32], TaskmarketError> {
     let domain_sep = keccak_words(&[keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"), keccak256(token_name.as_bytes()), keccak256(token_version.as_bytes()), u64_word(chain_id), addr_word(verifying_contract)?]);
     let struct_hash = keccak_words(&[keccak256(type_sig), addr_word(from)?, addr_word(to)?, u64_word(value), u64_word(valid_after), u64_word(valid_before), nonce]);
     let mut pre = [0u8; 66]; pre[0] = 0x19; pre[1] = 0x01; pre[2..34].copy_from_slice(&domain_sep); pre[34..66].copy_from_slice(&struct_hash); Ok(keccak256(&pre))
@@ -1252,11 +1252,93 @@ pub async fn send_base_transfer_over_tor(
     send_base_transfer_over_tor_sponsored(signer, None, chain_id, to, asset, amount_atomic, profile, tor_socks_port, tor_socks_unix_path, rpc_url_override).await
 }
 /// Like `send_base_transfer_over_tor`, and when `asset == "USDC"` with insufficient Base ETH on `signer`,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
+pub struct PreparedBaseTransferTx {
+    pub chain_id: u64, pub from: String, pub to: String, pub asset: String, pub amount_atomic: String,
+    pub nonce: u64, pub max_priority_fee_wei: String, pub max_fee_wei: String, pub gas_limit: u64,
+    pub tx_to: String, pub tx_value_wei: String, pub tx_data_hex: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
+pub struct PreparedRelayBasePermit {
+    pub request_id: String, pub api: String, pub from: String, pub to: String, pub destination_asset: String,
+    pub amount_micro_usd: u64, pub amount_out_formatted: String, pub valid_after: u64, pub valid_before: u64,
+    pub nonce_hex: String, pub typed_data_json: String,
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_base_transfer_over_tor(
+    from: &str, chain_id: u64, to: &str, asset: &str, amount_atomic: &str, profile: SecurityProfile,
+    tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, rpc_url_override: Option<&str>,
+) -> Result<PreparedBaseTransferTx, TaskmarketError> {
+    if !matches!(chain_id, TASKMARKET_BASE_CHAIN_ID | TASKMARKET_TEST_CHAIN_ID) { return Err(TaskmarketError::InvalidState(format!("Tor transfer only supports Base (8453) or Base Sepolia (84532), got {chain_id}"))); }
+    let from = from.trim(); if !is_valid_evm_address(from) { return Err(TaskmarketError::InvalidState(format!("invalid sender address '{from}'"))); }
+    let dest = to.trim(); if !is_valid_evm_address(dest) { return Err(TaskmarketError::InvalidState(format!("invalid destination address '{dest}'"))); }
+    let amount: u128 = amount_atomic.trim().parse().ok().filter(|&v| v > 0).ok_or_else(|| TaskmarketError::InvalidState("transfer amount must be a positive integer".into()))?;
+    let asset_up = asset.trim().to_ascii_uppercase(); if !matches!(asset_up.as_str(), "USDC" | "ETH") { return Err(TaskmarketError::InvalidState(format!("unsupported Base transfer asset '{asset}' (expected USDC or ETH)"))); }
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?; let client = &iso.client;
+    let spec = network_spec_for_chain(chain_id).ok_or_else(|| TaskmarketError::InvalidState("missing Base network spec".into()))?;
+    let rpc = rpc_url_override.unwrap_or(spec.rpc_url);
+    let bal_call = format!("0x70a08231{:0>64}", from.trim_start_matches("0x").to_ascii_lowercase());
+    let batch_vec = vec![json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}), json!({"jsonrpc":"2.0","id":2,"method":"eth_getTransactionCount","params":[from,"pending"]}), json!({"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",false]}), json!({"jsonrpc":"2.0","id":4,"method":"eth_maxPriorityFeePerGas","params":[]}), json!({"jsonrpc":"2.0","id":5,"method":"eth_getBalance","params":[from,"latest"]}), json!({"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":spec.token_contract,"data":bal_call},"latest"]})];
+    let resp = client.post(rpc).json(&Value::Array(batch_vec)).send().await.map_err(|e| TaskmarketError::TransportPreSend(format!("Base RPC over Tor: {e}")))?;
+    if !resp.status().is_success() { return Err(TaskmarketError::Http(format!("Base RPC HTTP {}", resp.status().as_u16()))); }
+    let items: Value = resp.json().await.map_err(|e| TaskmarketError::Http(format!("Base RPC decode: {e}")))?;
+    let (mut rpc_cid, mut nonce, mut base_fee, mut prio_fee, mut eth_bal, mut usdc_bal) = (0u64, 0u64, 1_000_000u128, 1_000_000u128, 0u128, 0u128);
+    for item in items.as_array().into_iter().flatten() {
+        if let Some(err) = item.get("error") { return Err(TaskmarketError::Http(format!("Base RPC error: {err}"))); }
+        let hex_res = || item.get("result").and_then(Value::as_str).map(parse_rpc_hex_u128);
+        match item.get("id").and_then(Value::as_u64) {
+            Some(1) => rpc_cid = hex_res().unwrap_or(0) as u64, Some(2) => nonce = hex_res().unwrap_or(0) as u64,
+            Some(3) => base_fee = item.pointer("/result/baseFeePerGas").and_then(Value::as_str).map(parse_rpc_hex_u128).unwrap_or(1_000_000),
+            Some(4) => prio_fee = hex_res().unwrap_or(1_000_000).max(100_000),
+            Some(5) => eth_bal = hex_res().unwrap_or(0), Some(6) => usdc_bal = hex_res().unwrap_or(0), _ => {}
+        }
+    }
+    if rpc_cid != chain_id { return Err(TaskmarketError::Http(format!("Base RPC chain ID mismatch: expected {chain_id}, got {rpc_cid}"))); }
+    let max_fee = base_fee.saturating_mul(2).saturating_add(prio_fee).max(prio_fee);
+    let (tx_to, tx_val, tx_data, gas_limit): (&str, u128, Vec<u8>, u64) = if asset_up == "USDC" {
+        if usdc_bal < amount { return Err(TaskmarketError::InvalidState(format!("Insufficient Base USDC balance (have {usdc_bal}, need {amount} micro-USD)."))); }
+        if eth_bal < max_fee.saturating_mul(85_000) {
+            return Err(TaskmarketError::InvalidState("Base ETH gas required (~0.0001 ETH) for direct Base USDC transfer. Use Gasless Permit over Tor (Ethereum PPv2 / RAILGUN) or fund tiny Base ETH.".into()));
+        }
+        (spec.token_contract, 0, encode_tip20_transfer(dest, amount)?, 85_000)
+    } else {
+        if eth_bal < amount.saturating_add(max_fee.saturating_mul(21_000)) { return Err(TaskmarketError::InvalidState("Insufficient Base ETH balance after reserving L2 gas.".into())); }
+        (dest, amount, Vec::new(), 21_000)
+    };
+    Ok(PreparedBaseTransferTx {
+        chain_id, from: from.into(), to: dest.into(), asset: asset_up, amount_atomic: amount.to_string(), nonce,
+        max_priority_fee_wei: prio_fee.to_string(), max_fee_wei: max_fee.to_string(), gas_limit,
+        tx_to: tx_to.into(), tx_value_wei: tx_val.to_string(), tx_data_hex: format!("0x{}", hex::encode(&tx_data)),
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn broadcast_base_raw_tx_over_tor(
+    chain_id: u64, from: &str, to: &str, asset: &str, amount_atomic: &str, raw_tx_hex: &str,
+    profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, rpc_url_override: Option<&str>,
+) -> Result<BaseTorTransferReceipt, TaskmarketError> {
+    let spec = network_spec_for_chain(chain_id).ok_or_else(|| TaskmarketError::InvalidState("missing Base network spec".into()))?;
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?;
+    let rpc = rpc_url_override.unwrap_or(spec.rpc_url);
+    let raw_prefixed = if raw_tx_hex.starts_with("0x") { raw_tx_hex.to_string() } else { format!("0x{raw_tx_hex}") };
+    let send_val: Value = iso.client.post(rpc).json(&json!({"jsonrpc":"2.0","id":9,"method":"eth_sendRawTransaction","params":[raw_prefixed]})).send().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Base broadcast over Tor: {e}")))?.json().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Base broadcast decode: {e}")))?;
+    if let Some(err) = send_val.get("error") { return Err(TaskmarketError::Http(format!("Base tx rejected: {err}"))); }
+    let tx_hash = send_val.get("result").and_then(Value::as_str).map(str::to_string).ok_or_else(|| TaskmarketError::TransportAmbiguous("Base RPC missing txHash".into()))?;
+    Ok(BaseTorTransferReceipt { tx_hash, chain_id, from: from.into(), to: to.into(), asset: asset.trim().to_ascii_uppercase(), amount_atomic: amount_atomic.into(), via_tor: true, gas_sponsored_by: None })
+}
 /// optionally uses `gas_sponsor` to broadcast an EIP-3009 `transferWithAuthorization` over Tor ($0 Base ETH on `signer`).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_base_transfer_over_tor_sponsored(
     signer: &EvmSecp256k1Signer, gas_sponsor: Option<&EvmSecp256k1Signer>, chain_id: u64, to: &str, asset: &str, amount_atomic: &str, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, rpc_url_override: Option<&str>,
 ) -> Result<BaseTorTransferReceipt, TaskmarketError> {
+    if gas_sponsor.is_none() {
+        let p = prepare_base_transfer_over_tor(signer.payer_address(), chain_id, to, asset, amount_atomic, profile, tor_socks_port, tor_socks_unix_path, rpc_url_override).await?;
+        let data = hex::decode(p.tx_data_hex.trim_start_matches("0x")).map_err(|e| TaskmarketError::InvalidState(e.to_string()))?;
+        let prio: u128 = p.max_priority_fee_wei.parse().unwrap_or(1_000_000);
+        let max_f: u128 = p.max_fee_wei.parse().unwrap_or(2_000_000);
+        let val: u128 = p.tx_value_wei.parse().unwrap_or(0);
+        let raw_tx = encode_signed_eip1559_tx(signer, chain_id, p.nonce, prio, max_f, p.gas_limit, &p.tx_to, val, &data)?;
+        return broadcast_base_raw_tx_over_tor(chain_id, &p.from, &p.to, &p.asset, &p.amount_atomic, &format!("0x{}", hex::encode(&raw_tx)), profile, tor_socks_port, tor_socks_unix_path, rpc_url_override).await;
+    }
     if !matches!(chain_id, TASKMARKET_BASE_CHAIN_ID | TASKMARKET_TEST_CHAIN_ID) { return Err(TaskmarketError::InvalidState(format!("Tor transfer only supports Base (8453) or Base Sepolia (84532), got {chain_id}"))); }
     let dest = to.trim(); if !is_valid_evm_address(dest) { return Err(TaskmarketError::InvalidState(format!("invalid destination address '{dest}'"))); }
     let amount: u128 = amount_atomic.trim().parse().ok().filter(|&v| v > 0).ok_or_else(|| TaskmarketError::InvalidState("transfer amount must be a positive integer".into()))?;
@@ -1306,23 +1388,23 @@ pub async fn send_base_transfer_over_tor_sponsored(
         (dest, amount, Vec::new(), 21_000)
     };
     let raw_tx = encode_signed_eip1559_tx(tx_signer, chain_id, tx_nonce, prio_fee, max_fee, gas_limit, tx_to, tx_val, &tx_data)?;
-    let send_val: Value = client.post(rpc).json(&json!({"jsonrpc":"2.0","id":9,"method":"eth_sendRawTransaction","params":[format!("0x{}", hex::encode(&raw_tx))]})).send().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Base broadcast over Tor: {e}")))?.json().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Base broadcast decode: {e}")))?;
-    if let Some(err) = send_val.get("error") { return Err(TaskmarketError::Http(format!("Base tx rejected: {err}"))); }
-    let tx_hash = send_val.get("result").and_then(Value::as_str).map(str::to_string).ok_or_else(|| TaskmarketError::TransportAmbiguous("Base RPC missing txHash".into()))?;
-    Ok(BaseTorTransferReceipt { tx_hash, chain_id, from: from.into(), to: dest.into(), asset: asset_up, amount_atomic: amount.to_string(), via_tor: true, gas_sponsored_by })
+    let mut rec = broadcast_base_raw_tx_over_tor(chain_id, from, dest, &asset_up, &amount.to_string(), &format!("0x{}", hex::encode(&raw_tx)), profile, tor_socks_port, tor_socks_unix_path, rpc_url_override).await?;
+    rec.gas_sponsored_by = gas_sponsored_by;
+    Ok(rec)
 }
-/// Gasless Base USDC (8453) -> Ethereum ETH/USDC (1) transfer via Relay.link EIP-3009 ReceiveWithAuthorization strictly over Tor ($0 Base ETH required).
 #[allow(clippy::too_many_arguments)]
-pub async fn relay_base_usdc_permit_over_tor(
-    signer: &EvmSecp256k1Signer, to: &str, destination_asset: &str, amount_micro_usd: u64, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, api_base_override: Option<&str>,
-) -> Result<RelayBasePermitReceipt, TaskmarketError> {
+pub async fn prepare_relay_base_usdc_permit_over_tor(
+    from: &str, to: &str, destination_asset: &str, amount_micro_usd: u64, profile: SecurityProfile,
+    tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, api_base_override: Option<&str>,
+) -> Result<PreparedRelayBasePermit, TaskmarketError> {
+    let from = from.trim(); if !is_valid_evm_address(from) { return Err(TaskmarketError::InvalidState(format!("invalid sender address '{from}'"))); }
     let dest = to.trim(); if !is_valid_evm_address(dest) { return Err(TaskmarketError::InvalidState(format!("invalid destination address '{dest}'"))); }
     if amount_micro_usd == 0 { return Err(TaskmarketError::InvalidState("amount must be greater than zero".into())); }
     let asset_up = destination_asset.trim().to_ascii_uppercase();
     let dst_cur = match asset_up.as_str() { "ETH" => "0x0000000000000000000000000000000000000000", "USDC" => "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", _ => return Err(TaskmarketError::InvalidState(format!("unsupported Relay destination asset '{destination_asset}' (expected ETH or USDC)"))) };
     let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?; let client = &iso.client;
     let base = api_base_override.unwrap_or("https://api.relay.link").trim_end_matches('/');
-    let from = signer.payer_address(); let amt_str = amount_micro_usd.to_string();
+    let amt_str = amount_micro_usd.to_string();
     let q_resp = client.post(format!("{base}/quote/v2")).json(&json!({"user": from, "recipient": dest, "refundTo": from, "originChainId": TASKMARKET_BASE_CHAIN_ID, "destinationChainId": 1, "originCurrency": TASKMARKET_BASE_USDC, "destinationCurrency": dst_cur, "amount": amt_str, "tradeType": "EXACT_INPUT", "usePermit": true, "useDepositAddress": false})).send().await.map_err(|e| TaskmarketError::TransportPreSend(format!("Relay quote over Tor: {e}")))?;
     let q_status = q_resp.status(); let q_json: Value = q_resp.json().await.map_err(|e| TaskmarketError::Http(format!("Relay quote JSON: {e}")))?;
     if !q_status.is_success() { return Err(TaskmarketError::Http(format!("Relay ({}): {}", q_status.as_u16(), q_json.get("message").and_then(Value::as_str).unwrap_or("quote failed")))); }
@@ -1344,7 +1426,7 @@ pub async fn relay_base_usdc_permit_over_tor(
     let now = Utc::now().timestamp().max(0) as u64;
     if vb <= va || vb <= now || va > now.saturating_add(300) || vb.saturating_sub(now) > 86_400 { return Err(TaskmarketError::SpendGuardRejected("Relay permit validity window outside safety bounds".into())); }
     let nonce_hex = msg.get("nonce").and_then(Value::as_str).ok_or_else(|| TaskmarketError::Http("Relay permit missing nonce".into()))?;
-    let nonce_arr = parse_hex_32(nonce_hex).ok_or_else(|| TaskmarketError::Http("Relay permit invalid bytes32 nonce".into()))?;
+    let _ = parse_hex_32(nonce_hex).ok_or_else(|| TaskmarketError::Http("Relay permit invalid bytes32 nonce".into()))?;
     let api = data.pointer("/post/body/api").and_then(Value::as_str).unwrap_or("swap");
     if api != "swap" && api != "bridge" { return Err(TaskmarketError::SpendGuardRejected(format!("Unsupported Relay permit api '{api}'"))); }
     let f64_p = |ptr: &str| q_json.pointer(ptr).and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
@@ -1354,11 +1436,44 @@ pub async fn relay_base_usdc_permit_over_tor(
     }
     let out_fmt = q_json.pointer("/details/currencyOut/amountFormatted").and_then(Value::as_str).unwrap_or("").to_string();
     if out_fmt.parse::<f64>().unwrap_or(0.0) <= 0.0 { return Err(TaskmarketError::SpendGuardRejected("Relay quote returned zero output".into())); }
-    let digest = eip3009_digest_for_type(b"ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)", "USD Coin", "2", TASKMARKET_BASE_CHAIN_ID, TASKMARKET_BASE_USDC, from, p_to, amount_micro_usd, va, vb, nonce_arr)?;
-    let sig_hex = signer.sign_digest(&digest)?;
-    let ex_resp = client.post(format!("{base}/execute/permits?signature={sig_hex}")).json(&json!({"kind": "eip3009", "requestId": req_id, "api": api})).send().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Relay permit submit over Tor: {e}")))?;
+    let typed = json!({
+        "types": {
+            "EIP712Domain": [{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],
+            "ReceiveWithAuthorization": [{"name":"from","type":"address"},{"name":"to","type":"address"},{"name":"value","type":"uint256"},{"name":"validAfter","type":"uint256"},{"name":"validBefore","type":"uint256"},{"name":"nonce","type":"bytes32"}]
+        },
+        "primaryType": "ReceiveWithAuthorization",
+        "domain": { "name": "USD Coin", "version": "2", "chainId": TASKMARKET_BASE_CHAIN_ID, "verifyingContract": TASKMARKET_BASE_USDC },
+        "message": { "from": from, "to": p_to, "value": amt_str, "validAfter": va.to_string(), "validBefore": vb.to_string(), "nonce": nonce_hex }
+    });
+    Ok(PreparedRelayBasePermit {
+        request_id: req_id.into(), api: api.into(), from: from.into(), to: dest.into(), destination_asset: asset_up,
+        amount_micro_usd, amount_out_formatted: out_fmt, valid_after: va, valid_before: vb,
+        nonce_hex: nonce_hex.into(), typed_data_json: typed.to_string(),
+    })
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_relay_base_usdc_permit_over_tor(
+    prepared: &PreparedRelayBasePermit, signature_hex: &str, profile: SecurityProfile,
+    tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, api_base_override: Option<&str>,
+) -> Result<RelayBasePermitReceipt, TaskmarketError> {
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?;
+    let base = api_base_override.unwrap_or("https://api.relay.link").trim_end_matches('/');
+    let ex_resp = iso.client.post(format!("{base}/execute/permits?signature={signature_hex}")).json(&json!({"kind": "eip3009", "requestId": prepared.request_id, "api": prepared.api})).send().await.map_err(|e| TaskmarketError::TransportAmbiguous(format!("Relay permit submit over Tor: {e}")))?;
     if !ex_resp.status().is_success() { let st = ex_resp.status().as_u16(); let txt = ex_resp.text().await.unwrap_or_default(); return Err(TaskmarketError::Http(format!("Relay permit submit ({st}): {}", &txt[..txt.len().min(180)]))); }
-    Ok(RelayBasePermitReceipt { request_id: req_id.into(), status: "submitted".into(), from: from.into(), to: dest.into(), destination_chain_id: 1, destination_asset: asset_up, amount_in_micro_usd: amount_micro_usd, amount_out_formatted: out_fmt, via_tor: true })
+    Ok(RelayBasePermitReceipt { request_id: prepared.request_id.clone(), status: "submitted".into(), from: prepared.from.clone(), to: prepared.to.clone(), destination_chain_id: 1, destination_asset: prepared.destination_asset.clone(), amount_in_micro_usd: prepared.amount_micro_usd, amount_out_formatted: prepared.amount_out_formatted.clone(), via_tor: true })
+}
+/// Gasless Base USDC (8453) -> Ethereum ETH/USDC (1) transfer via Relay.link EIP-3009 ReceiveWithAuthorization strictly over Tor ($0 Base ETH required).
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_base_usdc_permit_over_tor(
+    signer: &EvmSecp256k1Signer, to: &str, destination_asset: &str, amount_micro_usd: u64, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, api_base_override: Option<&str>,
+) -> Result<RelayBasePermitReceipt, TaskmarketError> {
+    let prep = prepare_relay_base_usdc_permit_over_tor(signer.payer_address(), to, destination_asset, amount_micro_usd, profile, tor_socks_port, tor_socks_unix_path, api_base_override).await?;
+    let typed: Value = serde_json::from_str(&prep.typed_data_json).map_err(|e| TaskmarketError::Http(e.to_string()))?;
+    let p_to = typed.pointer("/message/to").and_then(Value::as_str).unwrap_or("");
+    let nonce_arr = parse_hex_32(&prep.nonce_hex).ok_or_else(|| TaskmarketError::Http("Relay permit invalid bytes32 nonce".into()))?;
+    let digest = eip3009_digest_for_type(b"ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)", "USD Coin", "2", TASKMARKET_BASE_CHAIN_ID, TASKMARKET_BASE_USDC, &prep.from, p_to, amount_micro_usd, prep.valid_after, prep.valid_before, nonce_arr)?;
+    let sig_hex = signer.sign_digest(&digest)?;
+    submit_relay_base_usdc_permit_over_tor(&prep, &sig_hex, profile, tor_socks_port, tor_socks_unix_path, api_base_override).await
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct TaskMarginBudget { pub task_id: String, pub reward_micro_usd: u64, pub max_cloud_spend_micro_usd: u64, pub spent_cloud_micro_usd: u64, #[serde(default)] pub harness_id: Option<String>, pub updated_at: DateTime<Utc> }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct TaskMarginCheck { pub task_id: String, pub allowed: bool, pub remaining_micro_usd: u64, pub max_cloud_spend_micro_usd: u64, pub spent_cloud_micro_usd: u64, pub reason: Option<String> }

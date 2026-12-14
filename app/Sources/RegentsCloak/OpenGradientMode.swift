@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakEVMSignerCore
 import CloakFFI
 import Foundation
 import Observation
@@ -215,16 +216,26 @@ final class OpenGradientMode: EVMWalletMode {
             defer { self.busyMessage = nil }
             guard await self.authenticateOwner(reason: authReason) else { return }
             self.busyMessage = busyText
-            struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool; let spendPolicy: TMFFISpendPolicy }
+            struct PrepReq: Encodable, Sendable { let dataDir, profile, address, opgCap: String; let torSocksProxy: String?; let viaTor: Bool; let spendPolicy: TMFFISpendPolicy }
+            struct PrepRes: Decodable, Sendable { let chainId, nonce, gasLimit: UInt64; let maxPriorityFeeWei, maxFeeWei, to, valueWei, dataHex, approvedOpgWei: String }
+            struct BcastReq: Encodable, Sendable { let dataDir, profile, rawTxHex, approvedOpgWei: String; let torSocksProxy: String?; let viaTor: Bool; let spendPolicy: TMFFISpendPolicy }
             struct Res: Decodable, Sendable { let txHash: String }
             do {
-                let res: Res = try await Task.detached(priority: .userInitiated) {
-                    var keyData = try OpenGradientWalletKeychain.key(); defer { Places.zeroize(&keyData) }
-                    return try CloakFFI.invoke(
-                        "opengradient.opg_approve_permit2",
-                        params: Req(dataDir: dir, profile: prof, address: addr, privateKeyHex: keyData.cloakHexString, opgCap: trimmedCap, torSocksProxy: tor, viaTor: viaTor, spendPolicy: ffiPolicy)
-                    )
-                }.value
+                let prep: PrepRes = try await CloakFFI.invokeDetached(
+                    "opengradient.prepare_opg_permit2_approve",
+                    params: PrepReq(dataDir: dir, profile: prof, address: addr, opgCap: trimmedCap, torSocksProxy: tor, viaTor: viaTor, spendPolicy: ffiPolicy)
+                )
+                let signed = try await EVMSignerXPCClient.shared.signTransaction(EVMSignerSignTransactionRequest(
+                    slot: .opengradient, chainId: prep.chainId, nonce: prep.nonce,
+                    maxPriorityFeeWei: prep.maxPriorityFeeWei, maxFeeWei: prep.maxFeeWei, gasLimit: prep.gasLimit,
+                    to: prep.to, valueWei: prep.valueWei, dataHex: prep.dataHex,
+                    purpose: isRevoke ? "opengradient_revoke_opg_permit2" : "opengradient_approve_opg_permit2",
+                    expectedAddress: addr
+                ))
+                let res: Res = try await CloakFFI.invokeDetached(
+                    "opengradient.broadcast_opg_permit2_approve",
+                    params: BcastReq(dataDir: dir, profile: prof, rawTxHex: signed.rawTxHex, approvedOpgWei: prep.approvedOpgWei, torSocksProxy: tor, viaTor: viaTor, spendPolicy: ffiPolicy)
+                )
                 self.doctorSummary = isRevoke
                     ? "Permit2 allowance revoked on Base: \(res.txHash)"
                     : "Permit2 approved on Base: \(res.txHash)"
@@ -270,20 +281,79 @@ final class OpenGradientMode: EVMWalletMode {
                 self.busyMessage = self.progressStage
             }
             do {
-                let op = verifiedX402 ? "opengradient.run_verified_chat" : "opengradient.run_private_chat"
-                self.lastResult = try await Task.detached(priority: .userInitiated) {
-                    var payload: [String: Any] = ["dataDir": dir, "profile": prof, "viaTor": viaTor, "body": ["model": model, "messages": [["role": "user", "content": prompt]], "max_tokens": 512, "stream": !verifiedX402]]
-                    if let polData = try? JSONEncoder().encode(spendPolicy), let polObj = try? JSONSerialization.jsonObject(with: polData) { payload["spendPolicy"] = polObj }
-                    if let tor { payload["torSocksProxy"] = tor }
-                    if verifiedX402, let addr {
-                        var keyData = try OpenGradientWalletKeychain.key(); defer { Places.zeroize(&keyData) }
-                        payload["walletAddress"] = addr; payload["privateKeyHex"] = keyData.cloakHexString; payload["settlementMode"] = settlement
-                    }
-                    let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-                    return try JSONDecoder().decode(OpenGradientChatResultDTO.self, from: try CloakFFI.invokeRawJSONData(op, rawParamsJSON: rawParams))
-                }.value
+                if verifiedX402, let addr {
+                    let bodyObj: [String: Any] = ["model": model, "messages": [["role": "user", "content": prompt]], "max_tokens": 512, "stream": false]
+                    let rawRes = try await Self.runVerifiedChatViaXPC(
+                        dataDir: dir, profile: prof, viaTor: viaTor, torSocksProxy: tor,
+                        skipInnerSpendLedger: false, spendPolicyData: try JSONEncoder().encode(spendPolicy),
+                        bodyData: try JSONSerialization.data(withJSONObject: bodyObj),
+                        walletAddress: addr, settlementMode: settlement
+                    )
+                    self.lastResult = try JSONDecoder().decode(OpenGradientChatResultDTO.self, from: rawRes)
+                } else {
+                    self.lastResult = try await Task.detached(priority: .userInitiated) {
+                        var payload: [String: Any] = ["dataDir": dir, "profile": prof, "viaTor": viaTor, "body": ["model": model, "messages": [["role": "user", "content": prompt]], "max_tokens": 512, "stream": true]]
+                        if let polData = try? JSONEncoder().encode(spendPolicy), let polObj = try? JSONSerialization.jsonObject(with: polData) { payload["spendPolicy"] = polObj }
+                        if let tor { payload["torSocksProxy"] = tor }
+                        let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+                        return try JSONDecoder().decode(OpenGradientChatResultDTO.self, from: try CloakFFI.invokeRawJSONData("opengradient.run_private_chat", rawParamsJSON: rawParams))
+                    }.value
+                }
                 self.refreshStatus()
             } catch { self.errorMessage = error.localizedDescription }
         }
+    }
+
+    /// Executes OpenGradient verified Base `$OPG` x402 inference without reading raw private keys in `RegentsCloak`:
+    /// probe TEE (no key) -> sign Base `$OPG` Permit2 typed data strictly inside `CloakEVMSigner.xpc` -> submit signed turn.
+    nonisolated static func runVerifiedChatViaXPC(
+        dataDir: String, profile: String, viaTor: Bool, torSocksProxy: String?, skipInnerSpendLedger: Bool,
+        spendPolicyData: Data, bodyData: Data, walletAddress: String, settlementMode: String
+    ) async throws -> Data {
+        let basePayload = { () throws -> [String: Any] in
+            var p: [String: Any] = [
+                "dataDir": dataDir, "profile": profile, "viaTor": viaTor,
+                "skipInnerSpendLedger": skipInnerSpendLedger,
+                "spendPolicy": try JSONSerialization.jsonObject(with: spendPolicyData),
+                "body": try JSONSerialization.jsonObject(with: bodyData),
+                "walletAddress": walletAddress, "settlementMode": settlementMode,
+            ]
+            if let torSocksProxy { p["torSocksProxy"] = torSocksProxy }
+            return p
+        }
+        let probeParams = String(decoding: try JSONSerialization.data(withJSONObject: try basePayload()), as: UTF8.self)
+        let probeData = try await Task.detached(priority: .userInitiated) {
+            try CloakFFI.invokeRawJSONData("opengradient.probe_verified_x402", rawParamsJSON: probeParams)
+        }.value
+        guard let probe = try JSONSerialization.jsonObject(with: probeData) as? [String: Any],
+              let status = probe["status"] as? String else {
+            throw NSError(domain: "sh.regents.cloak.opengradient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenGradient x402 probe response."])
+        }
+        if status == "completed", let resultObj = probe["result"] {
+            return try JSONSerialization.data(withJSONObject: resultObj)
+        }
+        guard status == "needs_signature",
+              let teeId = probe["teeId"] as? String,
+              let typedDataJSON = probe["typedDataJson"] as? String,
+              let prHeader = probe["paymentRequiredHeader"] as? String,
+              let nonceDec = probe["nonceDecimal"] as? String,
+              let validAfter = (probe["validAfter"] as? NSNumber)?.uint64Value,
+              let deadline = (probe["deadline"] as? NSNumber)?.uint64Value else {
+            throw NSError(domain: "sh.regents.cloak.opengradient", code: 2, userInfo: [NSLocalizedDescriptionKey: "Incomplete OpenGradient x402 signature challenge."])
+        }
+        let sig = try await EVMSignerXPCClient.shared.signTypedData(
+            slot: .opengradient, typedDataJSON: typedDataJSON, policy: .baseOpgPermit2Upto, expectedAddress: walletAddress
+        )
+        var submitPayload = try basePayload()
+        submitPayload["teeId"] = teeId
+        submitPayload["paymentRequiredHeader"] = prHeader
+        submitPayload["nonceDecimal"] = nonceDec
+        submitPayload["validAfter"] = validAfter
+        submitPayload["deadline"] = deadline
+        submitPayload["signatureHex"] = sig.signatureHex
+        let submitParams = String(decoding: try JSONSerialization.data(withJSONObject: submitPayload), as: UTF8.self)
+        return try await Task.detached(priority: .userInitiated) {
+            try CloakFFI.invokeRawJSONData("opengradient.submit_verified_x402", rawParamsJSON: submitParams)
+        }.value
     }
 }

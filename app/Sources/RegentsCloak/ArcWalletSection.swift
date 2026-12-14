@@ -87,7 +87,7 @@ struct ArcFundsSections: View {
                 } message: { Text(verbatim: $0.message) }
                 .onAppear { if bridgeRecipient.isEmpty, let veniceAddress { bridgeRecipient = veniceAddress } }
                 .sheet(isPresented: $showExistingWallet) {
-                    ExistingWalletSheet(targetName: "Arc", excludeSlot: "Arc", onImportHex: { try await arc.importWallet(privateKeyHex: $0) }, onImportData: { try await arc.importWallet(keyData: $0) })
+                    ExistingWalletSheet(targetName: "Arc", excludeSlot: "Arc", onImportHex: { try await arc.importWallet(privateKeyHex: $0) }, onCloneSlot: { try await arc.cloneWallet(from: $0) })
                 }
                 .confirmationDialog("Clear pending CCTP V2 burn from list?", isPresented: Binding(get: { clearingBurnTxHash != nil }, set: { if !$0 { clearingBurnTxHash = nil } }), presenting: clearingBurnTxHash) { txHash in
                     Button("Clear Entry", role: .destructive) { arc.dismissCCTPBurn(txHash: txHash) }
