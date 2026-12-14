@@ -2151,7 +2151,8 @@ enum SiwaAction {
         #[command(flatten)]
         net: SiwaNetArgs,
     },
-    /// Issue a scoped Cloak action grant restricting an agent caller to typed Regents actions.
+    /// Stage a scoped SIWA action grant proposal for owner biometric approval in desktop Cloak (propose-only; never self-grants from CLI).
+    #[command(alias = "propose-grant")]
     Grant {
         agent_id: String,
         /// Comma-separated typed actions (e.g. regents_check_in,regents_list_assignments).
@@ -2167,6 +2168,11 @@ enum SiwaAction {
         task: Option<String>,
         #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
         origin: String,
+    },
+    /// List pending and resolved SIWA grant proposals awaiting owner approval.
+    Proposals {
+        #[arg(long)]
+        agent_id: Option<String>,
     },
     /// Execute a typed SIWA service action enforced by a Cloak grant (refuses operations outside the grant).
     Exec {
@@ -2246,11 +2252,24 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
             let parsed: Vec<SiwaServiceAction> = actions.split(',').map(str::trim).filter(|s| !s.is_empty())
                 .map(|p| SiwaServiceAction::parse(p).ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{p}'"))))
                 .collect::<Result<_, _>>()?;
-            let grant = default_mgr()
-                .create_action_grant(id, caller, cloak_core::DEFAULT_SIWA_AUDIENCE, vec![origin], parsed, max_calls, Some(ttl_minutes), task)
+            let proposal = default_mgr()
+                .propose_action_grant(id, caller, cloak_core::DEFAULT_SIWA_AUDIENCE, vec![origin], parsed, max_calls, Some(ttl_minutes), task)
                 .ctx("cloak siwa grant")?;
-            Ok(emit_json_or(json, &grant, |g| {
-                println!("Issued SIWA action grant {} (max_calls={}, actions={:?})", g.grant_id, g.max_calls, g.allowed_actions);
+            Ok(emit_json_or(json, &proposal, |p| {
+                println!(
+                    "Staged SIWA grant proposal {} (pending owner approval in Cloak Personal Agent Home; max_calls={}, actions={:?})",
+                    p.proposal_id, p.max_calls, p.allowed_actions
+                );
+            }))
+        }
+        SiwaAction::Proposals { agent_id } => {
+            let filter = agent_id.as_deref().map(|raw| parse_uuid_arg(raw, "agent ")).transpose()?;
+            let proposals = default_mgr().list_grant_proposals(filter).ctx("cloak siwa proposals")?;
+            Ok(emit_json_or(json, &proposals, |items| {
+                if items.is_empty() { println!("No SIWA grant proposals recorded."); }
+                for p in items {
+                    println!("{}  agent={}  [{:?}]  epoch={}  actions={:?}", p.proposal_id, p.agent_id, p.status, p.policy_epoch, p.allowed_actions);
+                }
             }))
         }
         SiwaAction::Exec { agent_id, grant, action, caller_app, body_json, net } => {
@@ -2573,6 +2592,8 @@ mod tests {
             &["cloak", "siwa", "create", "Project Assistant", "--json"],
             &["cloak", "siwa", "list", "--json"],
             &["cloak", "siwa", "grant", "00000000-0000-0000-0000-000000000001", "--actions", "regents_check_in", "--max-calls", "5", "--json"],
+            &["cloak", "siwa", "propose-grant", "00000000-0000-0000-0000-000000000001", "--actions", "regents_check_in", "--max-calls", "5", "--json"],
+            &["cloak", "siwa", "proposals", "--json"],
             &["cloak", "siwa", "exec", "00000000-0000-0000-0000-000000000001", "--grant", "00000000-0000-0000-0000-000000000002", "--action", "regents_check_in", "--json"],
             &["cloak", "siwa", "audit", "--limit", "10", "--json"],
             &["cloak", "bench", "run", "--suite", "speed-mem-v1", "--endpoint", "http://127.0.0.1:8742", "--model", "qwen4", "--quant", "4-bit", "--runtime", "MLX", "--adapter", "pi-lora-v1", "--out", "receipt.json"],

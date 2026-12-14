@@ -14,6 +14,7 @@ final class AgentHomeStore {
     private(set) var livePolicy: PolicySnapshot?
     private(set) var packs: [ProjectContextPack] = []
     private(set) var proposals: [WorkProposal] = []
+    private(set) var siwaProposals: [SiwaGrantProposalRecord] = []
     private(set) var jobs: [DurableJob] = []
     private(set) var receipts: [VerifiedReceiptEntry] = []
     private(set) var loading = false
@@ -47,13 +48,15 @@ final class AgentHomeStore {
             async let policyTask = PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
             async let packsTask = PersonalAgentHomeClient.listPacks(dataDir: dir)
             async let propsTask = PersonalAgentHomeClient.listProposals(dataDir: dir)
+            async let siwaTask = PersonalAgentHomeClient.listSiwaGrantProposals(dataDir: dir)
             async let jobsTask = PersonalAgentHomeClient.listJobs(dataDir: dir)
             async let receiptsTask = PersonalAgentHomeClient.listReceipts(dataDir: dir, limit: 40)
-            let (p, pk, pr, jb, rc) = try await (policyTask, packsTask, propsTask, jobsTask, receiptsTask)
+            let (p, pk, pr, sp, jb, rc) = try await (policyTask, packsTask, propsTask, siwaTask, jobsTask, receiptsTask)
             guard gen == refreshGen else { return }
             livePolicy = p
             packs = pk
             proposals = pr
+            siwaProposals = sp
             jobs = jb
             receipts = rc
             errorMessage = nil
@@ -136,6 +139,70 @@ final class AgentHomeStore {
         }
     }
 
+    func approveSiwaProposal(_ proposal: SiwaGrantProposalRecord, settings: AppSettings, supervisor: Supervisor) async -> SiwaGrantApprovalOutcome? {
+        let dir = Launch.layout.support.path
+        let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
+        do {
+            let prePolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            let expectedEpoch = proposal.policyEpoch > 0 ? proposal.policyEpoch : prePolicy.policyEpoch
+            if proposal.policyEpoch > 0, prePolicy.policyEpoch != proposal.policyEpoch {
+                errorMessage = "Security posture changed since Epoch #\(proposal.policyEpoch) (now #\(prePolicy.policyEpoch)). Re-propose this grant to review."
+                await refresh(settings: settings, supervisor: supervisor)
+                return nil
+            }
+            do {
+                try await OwnerAuth.authenticateForSigning(
+                    reason: "Approve SIWA access grant for \(proposal.agentName)",
+                    bypassGrace: true
+                )
+            } catch OwnerAuth.Failure.cancelled {
+                errorMessage = "Touch ID / password verification was cancelled — grant was not approved."
+                return nil
+            } catch {
+                errorMessage = error.localizedDescription
+                return nil
+            }
+            let livePolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            let outcome = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
+                dataDir: dir,
+                proposalId: proposal.proposalId,
+                expectedProposalHash: proposal.proposalHash,
+                livePolicyEpoch: livePolicy.policyEpoch,
+                expectedPolicyEpoch: expectedEpoch
+            )
+            statusNotice = "Approved SIWA access grant \(outcome.grant.grantId.uuidString.lowercased().prefix(8))… for \(proposal.agentName)."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return outcome
+        } catch {
+            errorMessage = error.localizedDescription
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return nil
+        }
+    }
+
+    func denySiwaProposal(_ proposal: SiwaGrantProposalRecord, reason: String?, settings: AppSettings, supervisor: Supervisor) async -> Bool {
+        let dir = Launch.layout.support.path
+        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try await PersonalAgentHomeClient.denySiwaGrantProposal(
+                dataDir: dir,
+                proposalId: proposal.proposalId,
+                reason: trimmed?.isEmpty == true ? nil : trimmed
+            )
+            statusNotice = "Denied SIWA grant proposal for \(proposal.agentName)."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     func requestStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
         let dir = Launch.layout.support.path
         do {
@@ -180,6 +247,7 @@ struct AgentHomeView: View {
         case newPack
         case editPack(ProjectContextPack)
         case reviewProposal(WorkProposal)
+        case reviewSiwaProposal(SiwaGrantProposalRecord)
         case previewHandoff(VerifiedHandoffReadResult)
 
         var id: String {
@@ -187,6 +255,7 @@ struct AgentHomeView: View {
             case .newPack: "new-pack"
             case .editPack(let p): "edit-\(p.projectId.uuidString)"
             case .reviewProposal(let pr): "review-\(pr.proposalId.uuidString)"
+            case .reviewSiwaProposal(let sp): "siwa-\(sp.proposalId.uuidString)"
             case .previewHandoff(let h): "handoff-\(h.artifact.artifactId.uuidString)"
             }
         }
@@ -196,8 +265,16 @@ struct AgentHomeView: View {
         store.proposals.filter { $0.status == .pending || $0.status == .stale }
     }
 
+    private var pendingSiwaProposals: [SiwaGrantProposalRecord] {
+        store.siwaProposals.filter { $0.status == .pending }
+    }
+
     private var displayedProposals: [WorkProposal] {
         showResolvedProposals ? store.proposals : pendingOrStaleProposals
+    }
+
+    private var displayedSiwaProposals: [SiwaGrantProposalRecord] {
+        showResolvedProposals ? store.siwaProposals : pendingSiwaProposals
     }
 
     var body: some View {
@@ -260,6 +337,13 @@ struct AgentHomeView: View {
                     onApprove: { await store.approveStagedProposal(proposal, settings: settings, supervisor: supervisor) != nil },
                     onDeny: { reason in await store.denyProposal(proposal, reason: reason, settings: settings, supervisor: supervisor) }
                 )
+            case .reviewSiwaProposal(let siwaProposal):
+                SiwaProposalReviewSheet(
+                    proposal: siwaProposal,
+                    livePolicy: store.livePolicy,
+                    onApprove: { await store.approveSiwaProposal(siwaProposal, settings: settings, supervisor: supervisor) != nil },
+                    onDeny: { reason in await store.denySiwaProposal(siwaProposal, reason: reason, settings: settings, supervisor: supervisor) }
+                )
             case .previewHandoff(let verified):
                 VerifiedHandoffSheet(result: verified)
             }
@@ -282,6 +366,9 @@ struct AgentHomeView: View {
         guard let target = selection.selectedAgentHomeProposalID, !target.isEmpty else { return }
         if let match = store.proposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(target) == .orderedSame }) {
             activeSheet = .reviewProposal(match)
+            selection.selectedAgentHomeProposalID = nil
+        } else if let siwaMatch = store.siwaProposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(target) == .orderedSame }) {
+            activeSheet = .reviewSiwaProposal(siwaMatch)
             selection.selectedAgentHomeProposalID = nil
         }
     }
@@ -338,18 +425,52 @@ struct AgentHomeView: View {
     }
 
     private var proposalsSection: some View {
-        Section {
-            if displayedProposals.isEmpty {
+        let totalPendingCount = pendingOrStaleProposals.count + pendingSiwaProposals.count
+        let totalRecordedCount = store.proposals.count + store.siwaProposals.count
+        return Section {
+            if displayedProposals.isEmpty && displayedSiwaProposals.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(showResolvedProposals ? "No proposals recorded yet." : "No pending handoff proposals.")
+                    Text(showResolvedProposals ? "No proposals recorded yet." : "No pending agent proposals.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Text("When Claude Code, Codex, or another connected agent calls cloak_pack_rehearse_handoff, the staged handoff appears here for owner review.")
+                    Text("Staged agent handoffs and CLI SIWA grant requests (cloak siwa grant) appear here for owner review and Touch ID approval.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.vertical, 4)
             } else {
+                ForEach(displayedSiwaProposals.prefix(30)) { sp in
+                    let drifted = isSiwaDrifted(sp)
+                    AdaptiveSplitRow(trailingWrap: .trailing) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            TMFlowLayout(spacing: 6) {
+                                Text(verbatim: "SIWA Grant · \(sp.agentName)")
+                                    .font(.callout.weight(.semibold))
+                                StatusPill(siwaStatusLabel(sp, drifted: drifted), siwaStatusTone(sp, drifted: drifted))
+                                if sp.policyEpoch > 0 { StatusPill("Epoch #\(sp.policyEpoch)", .off) }
+                            }
+                            Text(verbatim: "Allow \(sp.allowedActions.joined(separator: ", ")) · up to \(sp.maxCalls) call\(sp.maxCalls == 1 ? "" : "s")\(sp.ttlMinutes.map { " · \($0)m TTL" } ?? "")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let label = sp.taskLabel, !label.isEmpty {
+                                Text(verbatim: "Task: \(label)").font(.caption2).foregroundStyle(.tertiary)
+                            }
+                        }
+                    } trailing: {
+                        if sp.status == .pending {
+                            Button("Review…") { activeSheet = .reviewSiwaProposal(sp) }
+                                .buttonStyle(.cloakProminent)
+                                .controlSize(.small)
+                                .fixedSize()
+                        } else if let gid = sp.approvedGrantId {
+                            Text(verbatim: "Grant \(gid.uuidString.lowercased().prefix(8))…")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
                 ForEach(displayedProposals.prefix(30)) { prop in
                     let drifted = isDrifted(prop)
                     let expired = prop.expiresAt <= Date()
@@ -391,11 +512,11 @@ struct AgentHomeView: View {
         } header: {
             HStack(spacing: 8) {
                 Text("Proposals Inbox")
-                if !pendingOrStaleProposals.isEmpty {
-                    StatusPill("\(pendingOrStaleProposals.count)", .attention)
+                if totalPendingCount > 0 {
+                    StatusPill("\(totalPendingCount)", .attention)
                 }
                 Spacer()
-                if store.proposals.count > pendingOrStaleProposals.count {
+                if totalRecordedCount > totalPendingCount {
                     Toggle("Show resolved", isOn: $showResolvedProposals)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
@@ -565,6 +686,27 @@ struct AgentHomeView: View {
     private func isDrifted(_ prop: WorkProposal) -> Bool {
         guard let live = store.livePolicy else { return false }
         return prop.policyEpoch != live.policyEpoch || prop.postureHash != live.postureHash
+    }
+
+    private func isSiwaDrifted(_ prop: SiwaGrantProposalRecord) -> Bool {
+        guard let live = store.livePolicy, prop.policyEpoch > 0 else { return false }
+        return prop.policyEpoch != live.policyEpoch
+    }
+
+    private func siwaStatusLabel(_ prop: SiwaGrantProposalRecord, drifted: Bool) -> String {
+        switch prop.status {
+        case .pending: drifted ? "Stale (posture drifted)" : "Needs Touch ID"
+        case .approved: "Approved"
+        case .denied: "Denied"
+        }
+    }
+
+    private func siwaStatusTone(_ prop: SiwaGrantProposalRecord, drifted: Bool) -> Tone {
+        switch prop.status {
+        case .pending: drifted ? .blocked : .attention
+        case .approved: .ready
+        case .denied: .off
+        }
     }
 
     private func statusLabel(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> String {
@@ -866,5 +1008,92 @@ private struct VerifiedHandoffSheet: View {
         }
         .padding(20)
         .frame(width: 580)
+    }
+}
+
+private struct SiwaProposalReviewSheet: View {
+    let proposal: SiwaGrantProposalRecord
+    let livePolicy: PolicySnapshot?
+    let onApprove: () async -> Bool
+    let onDeny: (String?) async -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var busy = false
+    @State private var denyReason = ""
+
+    private var drifted: Bool {
+        guard let live = livePolicy, proposal.policyEpoch > 0 else { return false }
+        return proposal.policyEpoch != live.policyEpoch
+    }
+
+    private var canApprove: Bool {
+        proposal.status == .pending && !drifted && !busy
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Review SIWA Grant Proposal").font(.title3.weight(.semibold))
+                Spacer()
+                if proposal.policyEpoch > 0 {
+                    StatusPill("Staged Epoch #\(proposal.policyEpoch)", .off)
+                }
+                if let live = livePolicy {
+                    StatusPill("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
+                }
+            }
+            Text(verbatim: "Agent: \(proposal.agentName) (\(proposal.agentId.uuidString.lowercased().prefix(8))…)")
+                .font(.callout.weight(.medium))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "Typed actions: \(proposal.allowedActions.joined(separator: ", "))").font(.caption)
+                Text(verbatim: "Allowed origins: \(proposal.allowedOrigins.joined(separator: ", "))").font(.caption)
+                Text(verbatim: "Call limit: \(proposal.maxCalls) · Lifetime: \(proposal.ttlMinutes.map { "\($0) min" } ?? "Until revoked") · Audience: \(proposal.serviceAudience)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let label = proposal.taskLabel, !label.isEmpty {
+                    Text(verbatim: "Task note: \(label)").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(verbatim: "JCS digest: \(String(proposal.proposalHash.prefix(28)))…")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cloakSurfaceCard(cornerRadius: 8)
+            if drifted {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                    Text("Security posture changed after this grant was proposed. Approval is blocked fail-closed; run cloak siwa grant again to re-stage.")
+                        .font(.caption)
+                }
+            }
+            TextField("Optional denial note", text: $denyReason)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(drifted ? "Dismiss" : "Deny", role: .destructive) {
+                    busy = true
+                    Task {
+                        let ok = await onDeny(denyReason)
+                        busy = false
+                        if ok { dismiss() }
+                    }
+                }
+                .disabled(busy)
+                Button("Approve with Touch ID") {
+                    busy = true
+                    Task {
+                        let ok = await onApprove()
+                        busy = false
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .disabled(!canApprove)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
     }
 }
