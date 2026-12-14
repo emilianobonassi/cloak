@@ -183,22 +183,27 @@ struct PearlWorkspaceView: View {
                 }
             }
 
-            Picker("Residency Endpoint", selection: $store.profile.residency) {
+            Picker("Residency Endpoint", selection: $store.residencyDraft) {
                 ForEach(PearlResidency.allCases) { Text($0.title).tag($0) }
-            }.onChange(of: store.profile.residency) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            }.onChange(of: store.residencyDraft) { _, next in
+                Task { await store.handleResidencyDraftChange(next, settings: settings) }
+            }
 
-            if store.profile.residency == .enterpriseCustom {
+            if store.residencyDraft == .enterpriseCustom {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     Text("Enterprise HTTPS Base URL")
                 } trailing: {
                     HStack(spacing: 6) {
-                        TextField("", text: Binding(get: { store.profile.customBaseUrl ?? "" }, set: { store.profile.customBaseUrl = $0 }), prompt: Text("https://inference.example.com/v1"))
+                        TextField("", text: $store.customBaseURLDraft, prompt: Text("https://inference.example.com/v1"))
                             .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 280).environment(\.layoutDirection, .leftToRight)
-                        Button("Apply") { Task { await store.saveProfile(settings: settings) } }.controlSize(.small).fixedSize()
+                        Button("Apply") { Task { await store.applyResidencyDraft(settings: settings) } }.controlSize(.small).fixedSize()
                     }
                 }
-                if let urlErr = PearlFormatting.validateCustomHTTPSURL(store.profile.customBaseUrl ?? "") {
+                if let urlErr = PearlFormatting.validateCustomHTTPSURL(store.customBaseURLDraft) {
                     Text(verbatim: urlErr).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } else if store.profile.residency != .enterpriseCustom || store.profile.customBaseUrl != store.customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    Text("Click Apply to activate this custom HTTPS endpoint (prior working configuration stays active until saved).")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -653,9 +658,12 @@ struct PearlWorkspaceView: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                     Text("Estimated Today").font(.callout.weight(.medium))
                 } trailing: {
+                    let inFlightSuffix = (breakSnapshot == nil && store.inFlightReservedMicroUSD > 0)
+                        ? " (incl. \(PearlFormatting.formatMicroUSD(store.inFlightReservedMicroUSD)) in-flight)"
+                        : ""
                     let spentLabel = cap == 0
-                        ? "\(PearlFormatting.formatMicroUSD(spent)) spent today · No local cap"
-                        : "\(PearlFormatting.formatMicroUSD(spent)) / \(PearlFormatting.formatMicroUSD(cap))"
+                        ? "\(PearlFormatting.formatMicroUSD(spent)) spent today\(inFlightSuffix) · No local cap"
+                        : "\(PearlFormatting.formatMicroUSD(spent)) / \(PearlFormatting.formatMicroUSD(cap))\(inFlightSuffix)"
                     Text(verbatim: spentLabel).font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
                 }
                 if cap > 0 { ProgressView(value: progress).tint(progress >= 0.8 ? .orange : .accentColor) }
