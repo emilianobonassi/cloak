@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloak_core::mcp_firewall::{MCPFirewallDecision, MCPFirewallEngine, MCPFirewallPolicy};
-use cloak_core::memory_governor::{AuxiliaryRuntimeKind, HeavyModelKind, MemoryGovernor, MemoryPressureLevel};
+use cloak_core::memory_governor::{AuxiliaryRuntimeKind, CancellationPhase, HeavyModelKind, MemoryGovernor, MemoryPressureLevel, physical_usable_budget_bytes};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap, StreamingUnscrubber};
 use cloak_core::rag::LocalFolderRagIndex;
 use cloak_core::secrets_broker::{SecretsBroker, SecretsBrokerPolicy};
@@ -151,7 +151,7 @@ impl Drop for SecretsBrokerHandle {
 }
 
 enum HandleInner {
-    LocalTextStream(Box<cloak_door::IncrementalSseTranslator>),
+    LocalTextStream { translator: Box<cloak_door::IncrementalSseTranslator>, allow_tools: bool },
     RedactionMap(RedactionMap),
     StreamingUnscrubber(StreamingUnscrubber),
     Rag(LocalFolderRagIndex),
@@ -188,9 +188,13 @@ fn insert_handle(inner: HandleInner) -> u64 {
 
 pub fn open(kind: &str, config: Value) -> FfiResult<u64> {
     let inner = match kind {
-        "local_text_stream" => HandleInner::LocalTextStream(Box::new(
-            cloak_door::IncrementalSseTranslator::new("loopback", Some(ffi_params!(config; model: String).model), None)
-        )),
+        "local_text_stream" => {
+            let c = ffi_params!(config; model: String, #[serde(default)] allow_tools: bool);
+            HandleInner::LocalTextStream {
+                translator: Box::new(cloak_door::IncrementalSseTranslator::new("loopback", Some(c.model), None)),
+                allow_tools: c.allow_tools,
+            }
+        }
         "redaction_map" => HandleInner::RedactionMap(RedactionMap::new()),
         "rag" => {
             let c = ffi_params!(default config; in_memory: Option<bool>, db_path: Option<PathBuf>);
@@ -289,16 +293,25 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         return invoke_secrets_broker(&sb, op, params);
     }
     match (&mut *guard, op) {
-        (HandleInner::LocalTextStream(stream), "push") => {
+        (HandleInner::LocalTextStream { translator: stream, allow_tools }, "push") => {
             use cloak_door::StreamEvent;
             let bytes = b64_decode(&ffi_params!(params; chunk_base64: String).chunk_base64)?;
             let (mut text_buf, mut thinking_buf, mut finish) = (String::new(), String::new(), None);
+            let mut completed_tool_calls: Vec<Value> = Vec::new();
             for event in stream.push_bytes(&bytes) {
                 match event {
                     StreamEvent::TextDelta { text } => text_buf.push_str(&text),
                     StreamEvent::ReasoningDelta { text } => thinking_buf.push_str(&text),
                     StreamEvent::Started { .. } | StreamEvent::UsageUpdate { .. } => {}
-                    StreamEvent::Completed { finish_reason, tool_calls, .. } if tool_calls.is_empty() => {
+                    StreamEvent::ToolCallDelta { .. } if *allow_tools => {}
+                    StreamEvent::Completed { finish_reason, tool_calls, .. } if tool_calls.is_empty() || *allow_tools => {
+                        for tc in tool_calls {
+                            completed_tool_calls.push(json!({
+                                "id": tc.id.unwrap_or_else(|| format!("call_{}", tc.index)),
+                                "type": tc.kind,
+                                "function": { "name": tc.name, "arguments": tc.arguments },
+                            }));
+                        }
                         finish = Some(finish_reason);
                     }
                     StreamEvent::Failed { code, message } => {
@@ -309,13 +322,14 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
                         };
                         return Err(FfiError::new(ffi_code, message));
                     }
-                    // This native Chat path offers no tools. Never execute unsolicited calls.
+                    // When allow_tools is false, never execute unsolicited tool calls.
                     _ => return Err(FfiError::new("invalid_local_reply", "The local answer did not finish.")),
                 }
             }
             let mut delta = serde_json::Map::new();
             if !text_buf.is_empty() { delta.insert("text".into(), json!(text_buf)); }
             if !thinking_buf.is_empty() { delta.insert("thinking".into(), json!(thinking_buf)); }
+            if !completed_tool_calls.is_empty() { delta.insert("toolCalls".into(), Value::Array(completed_tool_calls)); }
             if let Some(f) = finish { delta.insert("finish".into(), json!(f)); }
             Ok(Value::Object(delta))
         }
@@ -406,6 +420,23 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         (HandleInner::McpFirewall(eng), "inspect_client_message") => Ok(encode_mcp_decision(eng.inspect_client_message(&b64_decode(&ffi_params!(params; line_base64: String).line_base64)?))),
         (HandleInner::McpFirewall(eng), "inspect_server_message") => Ok(encode_mcp_decision(eng.inspect_server_message(&b64_decode(&ffi_params!(params; line_base64: String).line_base64)?))),
         (HandleInner::MemoryGovernor(gov), "set_heavy_idle_timeout") => { gov.set_heavy_idle_timeout(ffi_params!(params; timeout_secs: Option<u64>).timeout_secs.map(Duration::from_secs)); Ok(json!({ "updated": true })) }
+        (HandleInner::MemoryGovernor(gov), "set_memory_budget") => {
+            let p = ffi_params!(params; usable_ram: u64, #[serde(default)] sealed_vm_bytes: u64, #[serde(default)] darkbloom_reserve: u64, #[serde(default)] margin_bytes: u64);
+            gov.set_memory_budget(p.usable_ram, p.sealed_vm_bytes, p.darkbloom_reserve, p.margin_bytes);
+            Ok(json!({ "updated": true }))
+        }
+        (HandleInner::MemoryGovernor(_), "physical_usable_budget") => {
+            let p = ffi_params!(params; physical_ram_bytes: u64, metal_recommended_max_working_set: Option<u64>);
+            Ok(json!({ "usableBytes": physical_usable_budget_bytes(p.physical_ram_bytes, p.metal_recommended_max_working_set) }))
+        }
+        (HandleInner::MemoryGovernor(gov), "begin_cancel") => {
+            let p = ffi_params!(params; kind: HeavyModelKind, model_id: String);
+            Ok(json!({ "cancelling": gov.begin_cancel(p.kind, &p.model_id, Instant::now()) }))
+        }
+        (HandleInner::MemoryGovernor(gov), "advance_cancel_phase") => {
+            let p = ffi_params!(params; kind: HeavyModelKind, model_id: String, phase: CancellationPhase);
+            Ok(json!({ "advanced": gov.advance_cancel_phase(p.kind, &p.model_id, p.phase, Instant::now()) }))
+        }
         (HandleInner::MemoryGovernor(gov), "acquire_heavy") => { let p = ffi_params!(params; kind: HeavyModelKind, model_id: String, estimated_bytes: u64); val(gov.acquire_heavy(p.kind, p.model_id, p.estimated_bytes, Instant::now())) }
         (HandleInner::MemoryGovernor(gov), "release_heavy") => {
             let p = ffi_params!(params; kind: HeavyModelKind, #[serde(default)] model_id: Option<String>);

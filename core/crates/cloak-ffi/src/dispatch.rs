@@ -44,7 +44,7 @@ use cloak_core::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeMod
 use cloak_door::anthropic::AnthropicBridge;
 use cloak_door::decisions::{DecisionEngine, DecisionRequest};
 use cloak_door::failover::{ProviderHealth, classify_routing_outcome, select_auto_routes};
-use cloak_door::local_server::{ExecutionRequirements, TargetEvidence, discover_loopback_servers, evaluate_target_candidates, is_loopback_url};
+use cloak_door::local_server::{ExecutionRequirements, TargetEvidence, check_external_capability_guard, discover_loopback_servers_with_custom, evaluate_target_candidates, is_loopback_url};
 use cloak_door::responses::ResponsesBridge;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1162,8 +1162,15 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
         }
         "local_server.is_loopback_url" => Ok(json!({ "loopback": is_loopback_url(&ffi_params!(params; url: String).url) })),
         "local_server.discover" => {
-            let ms = ffi_params!(default params; timeout_ms: Option<u64>).timeout_ms.unwrap_or(600).clamp(100, 5000);
-            val(ffi_runtime().block_on(discover_loopback_servers(Duration::from_millis(ms))))
+            let p = ffi_params!(default params; timeout_ms: Option<u64>, #[serde(default)] custom_endpoints: Vec<String>);
+            let ms = p.timeout_ms.unwrap_or(600).clamp(100, 5000);
+            val(ffi_runtime().block_on(discover_loopback_servers_with_custom(Duration::from_millis(ms), &p.custom_endpoints)))
+        }
+        "local_server.check_capability_guard" => {
+            let p = ffi_params!(params; kind: String, body_base64: String);
+            let body: Value = serde_json::from_slice(&b64_decode(&p.body_base64)?).map_err(|e| FfiError::invalid(e.to_string()))?;
+            check_external_capability_guard(&p.kind, &body).map_err(|e| FfiError::new("unsupported_capability", e.to_string()))?;
+            Ok(json!({ "allowed": true }))
         }
         "local_server.evaluate_targets" => {
             let p = ffi_params!(params; candidates: Vec<TargetEvidence>, requirements: ExecutionRequirements, now_unix: Option<u64>);

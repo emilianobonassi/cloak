@@ -2,11 +2,100 @@ use std::collections::{BTreeMap, BTreeSet, HashMap}; use std::fs; use std::path:
 use cloak_core::{SecurityProfile, storage::{default_data_dir, write_owner_only_atomically}}; use hmac::{Hmac, Mac}; use reqwest::Client; use serde::{Deserialize, Serialize};
 use serde_json::Value; use sha2::Sha256; use thiserror::Error; use url::{Host, Url}; use crate::chat_stream::{ChatStreamError, local_completion_text, read_reply};
 /// Strictly validates that `raw_url` is plain HTTP targeting ONLY loopback
-/// (`127.0.0.1`, `localhost`, or `[::1]`) with no credentials/userinfo.
+/// (`127.0.0.1`, `localhost`, or `[::1]`) with no credentials/userinfo, query, or fragment.
 /// Fail-closed: rejects HTTPS, remote IPs, RFC1918 LAN IPs, and malformed URLs.
-pub fn is_loopback_url(raw_url: &str) -> bool { let Ok(url) = Url::parse(raw_url) else { return false; }; if url.scheme() != "http" { return false; }
-    if !url.username().is_empty() || url.password().is_some() { return false; } match url.host() { Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(), Some(Host::Ipv6(ip)) => ip.is_loopback(), None => false, } }
+pub fn is_loopback_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else { return false; };
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Strictly validates that `raw_url` targets a numeric loopback IP (`127.0.0.1` or `[::1]`)
+/// with plain HTTP and zero userinfo, query, or fragment (eliminates `localhost` DNS rebinding).
+pub fn is_numeric_loopback_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else { return false; };
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        _ => false,
+    }
+}
+
+/// Rewrites validated loopback URLs (`localhost`, `127.x.x.x`, `[::1]`) to a canonical numeric
+/// loopback URL (`http://127.0.0.1[:port]` or `http://[::1][:port]`) without trailing slash.
+pub fn canonicalize_loopback_to_numeric(raw_url: &str) -> Option<String> {
+    if !is_loopback_url(raw_url) { return None; }
+    let mut url = Url::parse(raw_url.trim()).ok()?;
+    if matches!(url.host(), Some(Host::Domain(_))) {
+        url.set_host(Some("127.0.0.1")).ok()?;
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Parses a `major.minor.patch` semver tuple from server version strings like `"v26.12.4"`.
+pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Fail-closed capability guard for external loopback runtimes before dispatch.
+/// Enforces text-only / no-`response_format` / no-tools on preview `mlx-exl3`.
+pub fn check_external_capability_guard(kind: &str, body: &Value) -> Result<(), LocalServerError> {
+    if !kind.eq_ignore_ascii_case("mlx-exl3") { return Ok(()); }
+    let req = extract_execution_requirements(body, "/v1/chat/completions", true);
+    if req.required_input_modalities.iter().any(|m| *m != InputModality::Text) {
+        return Err(LocalServerError::ClientError {
+            status: 422,
+            message: "mlx-exl3 preview supports text-only inputs; image/audio attachments are not supported.".into(),
+        });
+    }
+    if req.structured_output_mode != RequirementMode::None {
+        return Err(LocalServerError::ClientError {
+            status: 422,
+            message: "mlx-exl3 preview does not support response_format / JSON schema constraints.".into(),
+        });
+    }
+    if req.tool_mode != RequirementMode::None {
+        return Err(LocalServerError::ClientError {
+            status: 422,
+            message: "mlx-exl3 preview does not support tool calling; choose a qualified tool-capable model.".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Rejects silent model substitution when a server echoes a different model ID than requested.
+pub fn verify_strict_model_echo(requested_model: &str, echoed_model: Option<&str>) -> Result<(), LocalServerError> {
+    let req = requested_model.trim();
+    if let Some(echo) = echoed_model.map(str::trim).filter(|s| !s.is_empty())
+        && !echo.eq_ignore_ascii_case(req)
+    {
+        return Err(LocalServerError::ClientError {
+            status: 404,
+            message: format!("Server answered with model '{echo}' instead of requested '{req}' (enable --strict-model-ids on mlx-serve)."),
+        });
+    }
+    Ok(())
+}
 /// Distinguishes Cloak's owned on-device runtime from external loopback HTTP
 /// servers whose execution locality Cloak cannot cryptographically prove
 /// (e.g. LM Studio with LM Link or remote MCP forwarding).
@@ -219,7 +308,8 @@ impl ApprovedDeviceScope {
             return Err(LocalServerError::ScopeDenied(format!("Peer '{endpoint_id}' is outside the request's approved device scope."))); } Ok(()) } }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct DiscoveredLocalServer {
     pub kind: String, pub base_url: String, pub models: Vec<String>, #[serde(default)] pub model_capabilities: BTreeMap<String, Vec<String>>,
-    #[serde(default)] pub execution_locality: ExecutionLocality, #[serde(default)] pub locality_note: String, #[serde(default)] pub target_evidence: Vec<TargetEvidence>, }
+    #[serde(default)] pub execution_locality: ExecutionLocality, #[serde(default)] pub locality_note: String, #[serde(default)] pub target_evidence: Vec<TargetEvidence>,
+    #[serde(default)] pub health_status: Option<String>, #[serde(default)] pub server_version: Option<String>, #[serde(default)] pub caveat_badges: Vec<String>, }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct MeshPeerConfig {
     pub id: String, pub name: String, pub base_url: String, pub spki_sha256_pin: String, pub ed25519_pubkey_hex: String, #[serde(default)] pub hmac_secret_hex: Option<String>,
     #[serde(default)] pub tailscale_host: Option<String>, #[serde(default = "default_peer_enabled")] pub enabled: bool, }
@@ -283,10 +373,16 @@ impl CloakMeshClient {
 /// never uses system HTTP proxies so local prompts cannot be diverted off-device.
 #[derive(Debug, Clone)] pub struct LocalLoopbackClient { base_url: String, http: Client, affinity: Option<String>, }
 impl LocalLoopbackClient {
-    pub fn new(base_url: impl Into<String>) -> Result<Self, LocalServerError> { let raw = base_url.into(); let trimmed = raw.trim().trim_end_matches('/').to_string();
-        if !is_loopback_url(&trimmed) { return Err(LocalServerError::NonLoopbackRejected(trimmed)); } let http = Client::builder().redirect(reqwest::redirect::Policy::none())
-            .no_proxy().connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(300)).build().map_err(|e| LocalServerError::Unreachable(e.to_string()))?; Ok(Self {
-            base_url: trimmed, http, affinity: None, }) }
+    pub fn new(base_url: impl Into<String>) -> Result<Self, LocalServerError> {
+        let raw = base_url.into();
+        let trimmed = raw.trim().trim_end_matches('/').to_string();
+        let Some(canonical) = canonicalize_loopback_to_numeric(&trimmed) else {
+            return Err(LocalServerError::NonLoopbackRejected(trimmed));
+        };
+        let http = Client::builder().redirect(reqwest::redirect::Policy::none())
+            .no_proxy().connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(300)).build().map_err(|e| LocalServerError::Unreachable(e.to_string()))?;
+        Ok(Self { base_url: canonical, http, affinity: None })
+    }
     pub(crate) fn with_local_identity(mut self, identity: &str) -> Self {
         if let Some(token) = identity.strip_prefix("basalt:") {
             use sha2::Digest;
@@ -419,6 +515,52 @@ fn cuda_basalt(props: &Value) -> bool {
         && props["is_sleeping"].is_boolean()
 }
 
+const MAX_HEALTH_PROBE_BYTES: usize = 64 * 1024;
+
+async fn read_response_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = max_bytes.saturating_sub(out.len()).min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes { break; }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct HealthProbeInfo {
+    status: Option<String>,
+    version: Option<String>,
+    body_json: Option<Value>,
+}
+
+async fn probe_server_health(http: &Client, base: &str) -> HealthProbeInfo {
+    let Ok(resp) = http.get(format!("{base}/health")).send().await else { return HealthProbeInfo::default(); };
+    let code = resp.status().as_u16();
+    let header_ver = resp.headers().get("x-mlx-serve-version")
+        .or_else(|| resp.headers().get("server"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = read_response_bounded(resp, MAX_HEALTH_PROBE_BYTES).await;
+    let body_json = serde_json::from_slice::<Value>(&bytes).ok();
+    let text_low = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    let status = if code == 200 {
+        Some("ready".into())
+    } else if code == 503 && text_low.contains("loading") {
+        Some("loading".into())
+    } else if code == 503 && text_low.contains("warming") {
+        Some("warming".into())
+    } else if code == 503 {
+        Some("unavailable".into())
+    } else {
+        None
+    };
+    let version = body_json.as_ref()
+        .and_then(|v| v.get("version").or_else(|| v.get("server_version")).and_then(Value::as_str).map(str::to_string))
+        .or_else(|| header_ver.as_deref().and_then(|h| h.split('/').nth(1)).map(str::to_string));
+    HealthProbeInfo { status, version, body_json }
+}
+
 // Both Basalt projects advertise owned_by=basalt. CUDA also emulates llama.cpp /props.
 async fn identify_server(http: &Client, base: &str, hint: &'static str, models: &Value) -> (&'static str, Option<Value>) {
     let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else { return (hint, None); };
@@ -439,34 +581,165 @@ async fn identify_server(http: &Client, base: &str, hint: &'static str, models: 
         }
         "llamacpp" | "llama.cpp" | "llama-server" => ("llama-server", server_metadata(http, base, "props").await),
         "tensorfold" => ("TensorFold", None),
+        "mlx-serve" | "mlx_serve" => ("mlx-serve", None),
+        "omlx" => ("oMLX", None),
+        "mlx-exl3" | "mlx_exl3" | "exl3" => ("mlx-exl3", None),
         _ => (hint, None),
     }
 }
 
+fn qualify_server_caveats(kind: &str, root: &Value, health: &HealthProbeInfo) -> (Option<String>, Vec<String>) {
+    let mut caveats = vec!["External · Unverified".to_string()];
+    let mut version = health.version.clone().or_else(|| {
+        root.get("server_version").or_else(|| root.get("version")).and_then(Value::as_str).map(str::to_string)
+    });
+    if version.is_none()
+        && let Some(rows) = root.get("data").and_then(Value::as_array)
+    {
+        version = rows.iter().find_map(|r| r.get("server_version").and_then(Value::as_str).map(str::to_string));
+    }
+    match kind {
+        "mlx-serve" => {
+            if matches!(health.status.as_deref(), Some("warming" | "loading")) {
+                caveats.push("Warming model (HTTP 503) — wait for /health 200".into());
+            }
+            if let Some(ver) = version.as_deref()
+                && let Some(triple) = parse_semver_triple(ver)
+                && triple < (26, 12, 4)
+            {
+                caveats.push(format!("Upgrade mlx-serve {ver} to v26.12.4+ (fixes #1752 >32K KV prefix bug)"));
+            }
+            let hjson = health.body_json.as_ref();
+            let has_int8_experts = hjson.and_then(|v| v.get("int8_experts")).and_then(Value::as_bool) == Some(true)
+                || root.get("data").and_then(Value::as_array).is_some_and(|rows| {
+                    rows.iter().any(|r| r.get("int8_experts").and_then(Value::as_bool) == Some(true))
+                });
+            if has_int8_experts { caveats.push("Lossy INT8+Experts mode active".into()); }
+            if hjson.and_then(|v| v.get("recall")).and_then(Value::as_bool) == Some(true) {
+                caveats.push("Disk recall persistence enabled".into());
+            }
+            if hjson.and_then(|v| v.get("strict_model_ids")).and_then(Value::as_bool) == Some(false) {
+                caveats.push("Non-strict model IDs (may substitute default model)".into());
+            }
+        }
+        "oMLX" => {
+            let disk_cache = health.body_json.as_ref()
+                .and_then(|v| v.get("disk_cache").or_else(|| v.pointer("/prefix_cache/disk_cache")))
+                .and_then(Value::as_bool)
+                .or_else(|| root.get("disk_cache").and_then(Value::as_bool));
+            match disk_cache {
+                Some(false) => caveats.push("RAM-Only Cache".into()),
+                Some(true) => caveats.push("Disk KV spill enabled — disable disk prefix cache for private prompts".into()),
+                None => caveats.push("Prefix cache posture unverified".into()),
+            }
+        }
+        "mlx-exl3" => {
+            caveats.push("Preview · EXL3 Greedy Verifier (not exact distribution)".into());
+            caveats.push("Text only (no tools or response_format)".into());
+        }
+        _ => {}
+    }
+    (version, caveats)
+}
+
 /// Probes standard loopback OpenAI-compatible local AI servers (`127.0.0.1` only).
-pub async fn discover_loopback_servers(timeout: Duration) -> Vec<DiscoveredLocalServer> { let targets = [("Ollama", "http://127.0.0.1:11434"),
-        ("LM Studio", "http://127.0.0.1:1234"), (GENERIC_SERVER, "http://127.0.0.1:8080"), ("Splash", "http://127.0.0.1:8000"), ("Jan", "http://127.0.0.1:1337"),];
+pub async fn discover_loopback_servers(timeout: Duration) -> Vec<DiscoveredLocalServer> {
+    discover_loopback_servers_with_custom(timeout, &[]).await
+}
+
+/// Probes standard loopback servers (including `mlx-serve` on `127.0.0.1:11234`) plus up to
+/// 8 user-configured numeric loopback endpoints (`oMLX`, `mlx-exl3`, etc.), deduplicated by URL.
+pub async fn discover_loopback_servers_with_custom(
+    timeout: Duration,
+    custom_endpoints: &[String],
+) -> Vec<DiscoveredLocalServer> {
+    let mut targets: Vec<(&'static str, String)> = vec![
+        ("Ollama", "http://127.0.0.1:11434".into()),
+        ("LM Studio", "http://127.0.0.1:1234".into()),
+        (GENERIC_SERVER, "http://127.0.0.1:8080".into()),
+        ("Splash", "http://127.0.0.1:8000".into()),
+        ("Jan", "http://127.0.0.1:1337".into()),
+        ("mlx-serve", "http://127.0.0.1:11234".into()),
+    ];
+    let mut seen_urls: BTreeSet<String> = targets.iter().map(|(_, u)| u.clone()).collect();
+    for raw in custom_endpoints.iter().take(8) {
+        if let Some(canon) = canonicalize_loopback_to_numeric(raw)
+            && seen_urls.insert(canon.clone())
+        {
+            targets.push((GENERIC_SERVER, canon));
+        }
+    }
     let Ok(client) = Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(timeout).build() else { return Vec::new(); };
-    let mut handles = Vec::with_capacity(targets.len()); for (kind, base) in targets { let http = client.clone(); handles.push(tokio::spawn(async move {
-            let endpoint = format!("{base}/v1/models"); let resp = http.get(&endpoint).send().await.ok()?; if !resp.status().is_success() { return None; }
-            let bytes = resp.bytes().await.ok()?; let root = serde_json::from_slice::<Value>(&bytes).ok()?;
-            let (kind, props) = identify_server(&http, base, kind, &root).await;
+    let mut handles = Vec::with_capacity(targets.len());
+    for (hint, base) in targets {
+        let http = client.clone();
+        handles.push(tokio::spawn(async move {
+            let endpoint = format!("{base}/v1/models");
+            let resp = http.get(&endpoint).send().await.ok()?;
+            if !resp.status().is_success() { return None; }
+            let bytes = read_response_bounded(resp, 2 * 1024 * 1024).await;
+            let root = serde_json::from_slice::<Value>(&bytes).ok()?;
+            let (kind, props) = identify_server(&http, &base, hint, &root).await;
+            let health = if matches!(kind, "mlx-serve" | "oMLX" | "mlx-exl3") {
+                probe_server_health(&http, &base).await
+            } else {
+                HealthProbeInfo::default()
+            };
             let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let mut target_evidence = parse_target_evidence_from_models_list(kind, base, &root, now_unix, 300); if target_evidence.is_empty() { return None; }
-            // Enrich with loopback-only, zero-prompt native metadata endpoints so external local
-            // runtimes emit ProviderDeclared capabilities & serving context instead of NameInferred.
-            match kind { "LM Studio" => { if let Ok(r) = http.get(format!("{base}/api/v0/models")).send().await && r.status().is_success() && let Ok(v) = r.json::<Value>().await {
-                        apply_lm_studio_v0_metadata(&mut target_evidence, &v); } }
+            let mut target_evidence = parse_target_evidence_from_models_list(kind, &base, &root, now_unix, 300);
+            if target_evidence.is_empty() { return None; }
+            match kind {
+                "LM Studio" => {
+                    if let Ok(r) = http.get(format!("{base}/api/v0/models")).send().await
+                        && r.status().is_success()
+                        && let Ok(v) = r.json::<Value>().await
+                    {
+                        apply_lm_studio_v0_metadata(&mut target_evidence, &v);
+                    }
+                }
                 "llama-server" | "Basalt CUDA" => {
                     if let Some(props) = props { apply_llama_server_props_metadata(&mut target_evidence, &props); }
-                } "Ollama" => {
-                    for ev in target_evidence.iter_mut().take(12) { let req_body = serde_json::json!({ "name": ev.exact_model_id });
-                        if let Ok(r) = http.post(format!("{base}/api/show")).json(&req_body).send().await && r.status().is_success() && let Ok(v) = r.json::<Value>().await {
-                            apply_ollama_show_metadata(ev, &v); } } } _ => {} } let models: Vec<String> = target_evidence.iter().map(|t| t.exact_model_id.clone()).collect();
+                }
+                "Ollama" => {
+                    for ev in target_evidence.iter_mut().take(12) {
+                        let req_body = serde_json::json!({ "name": ev.exact_model_id });
+                        if let Ok(r) = http.post(format!("{base}/api/show")).json(&req_body).send().await
+                            && r.status().is_success()
+                            && let Ok(v) = r.json::<Value>().await
+                        {
+                            apply_ollama_show_metadata(ev, &v);
+                        }
+                    }
+                }
+                "mlx-exl3" => {
+                    for ev in &mut target_evidence {
+                        ev.advertised_capabilities = vec!["chat".into()];
+                        ev.source = ev.source.max(EvidenceSource::ProviderDeclared);
+                    }
+                }
+                _ => {}
+            }
+            let (server_version, caveat_badges) = qualify_server_caveats(kind, &root, &health);
+            let models: Vec<String> = target_evidence.iter().map(|t| t.exact_model_id.clone()).collect();
             let model_capabilities: BTreeMap<String, Vec<String>> = target_evidence.iter().map(|t| (t.exact_model_id.clone(), t.advertised_capabilities.clone())).collect();
-            Some(DiscoveredLocalServer { kind: kind.to_string(), base_url: base.to_string(), models, model_capabilities,
-                execution_locality: ExecutionLocality::ExternalLoopbackUnverified, locality_note: external_loopback_locality_note(kind), target_evidence, }) })); }
-    let mut discovered = Vec::new(); for handle in handles { if let Ok(Some(item)) = handle.await { discovered.push(item); } } discovered }
+            Some(DiscoveredLocalServer {
+                kind: kind.to_string(),
+                base_url: base,
+                models,
+                model_capabilities,
+                execution_locality: ExecutionLocality::ExternalLoopbackUnverified,
+                locality_note: external_loopback_locality_note(kind),
+                target_evidence,
+                health_status: health.status,
+                server_version,
+                caveat_badges,
+            })
+        }));
+    }
+    let mut discovered = Vec::new();
+    for handle in handles { if let Ok(Some(item)) = handle.await { discovered.push(item); } }
+    discovered
+}
 pub fn classify_discovered_model_capabilities(model_id: &str) -> Vec<String> { let low = model_id.to_ascii_lowercase(); let mut caps: Vec<String> = [
         (["embed", "bge-", "nomic", "e5-"].iter().any(|k| low.contains(k)), "embeddings"), (["decision", "systemone", "jev"].iter().any(|k| low.contains(k)), "decision"),
         (low.contains("rerank"), "rerank"), (["vl", "vision", "inkling"].iter().any(|k| low.contains(k)), "vision"),

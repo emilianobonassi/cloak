@@ -131,9 +131,13 @@ public enum LocalModelCatalog {
     }
 
     public static func externalCapabilities(server: DiscoveredLocalModel.ServerKind, modelID: String) -> LocalModelCapabilities {
+        if server == .mlxExl3 {
+            // mlx-exl3 preview server is text-only (no vision, audio, tools, or response_format).
+            return LocalModelCapabilities(images: false, tools: false, streaming: true, reasoningEffort: false)
+        }
         let l = modelID.lowercased(), textOnly = ["aion", "coder-only", "text-only", "embed", "rerank"].contains(where: l.contains)
         let vision = ["-vl", "_vl", "vision", "vlm", "gemma-4", "gemma4", "gemma-3", "qwen4", "qwen3.8", "qwen3.5", "qwen2.5-vl", "daisyrose", "pixtral", "fastvlm", "minicpm-v", "smolvlm", "llava", "internvl", "glm-4v"].contains(where: l.contains)
-            || (l.contains("inkling-2") && [DiscoveredLocalModel.ServerKind.splash, .mlxServe, .lmStudio].contains(server))
+            || (l.contains("inkling-2") && [DiscoveredLocalModel.ServerKind.splash, .mlxServe, .omlx, .lmStudio].contains(server))
         let tools = ["qwen", "daisyrose", "inkling", "llama3", "llama-3", "llama4", "mistral", "devstral", "codestral", "deepseek", "gemma-4", "gemma4", "glm", "nemotron", "gpt-oss", "command-r", "hermes", "kimi", "minimax", "bonsai", "kolibri"].contains(where: l.contains)
         return LocalModelCapabilities(images: !textOnly && vision, tools: !textOnly && tools, streaming: true, reasoningEffort: ["inkling", "qwen4", "qwen3", "deepseek-r1", "daisyrose", "gpt-oss"].contains(where: l.contains))
     }

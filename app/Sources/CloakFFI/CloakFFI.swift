@@ -142,23 +142,36 @@ public struct MlxSnapshotMetadataDTO: Codable, Equatable, Sendable {
     public let shardCount: UInt32; public let hasTokenizer, hasChatTemplate, hasVisionConfig, hasVisionProcessor, requiresVlmFactory: Bool
 }
 public struct ModelArtifactDTO: Codable, Equatable, Sendable, Identifiable {
-    public let artifactId, displayName, format: String; public let provenance: ArtifactProvenanceDTO; public let files: [ArtifactFileEntryDTO]
+    public let artifactId, displayName, format: String; public let containerFormat: String?
+    public let provenance: ArtifactProvenanceDTO; public let files: [ArtifactFileEntryDTO]
     public let ggufMetadata: GGUFMetadata?; public let mlxMetadata: MlxSnapshotMetadataDTO?; public let splitShardCount: UInt32; public let hasMmprojSibling: Bool
     public let compatibility: CompatibilityVerdictDTO; public let resourceEstimate: EstimatedMemoryRangeDTO
     public let localDir, installedAt: String?; public let filesVerified: Bool; public let badgeText: String; public var id: String { artifactId }
     public func markedInstalled(localDir: String, installedAt: String) -> ModelArtifactDTO {
-        ModelArtifactDTO(artifactId: artifactId, displayName: displayName, format: format, provenance: provenance, files: files, ggufMetadata: ggufMetadata, mlxMetadata: mlxMetadata, splitShardCount: splitShardCount, hasMmprojSibling: hasMmprojSibling, compatibility: compatibility, resourceEstimate: resourceEstimate, localDir: localDir, installedAt: installedAt, filesVerified: true, badgeText: "Pinned model version · Files verified · Installed for offline use")
+        ModelArtifactDTO(artifactId: artifactId, displayName: displayName, format: format, containerFormat: containerFormat, provenance: provenance, files: files, ggufMetadata: ggufMetadata, mlxMetadata: mlxMetadata, splitShardCount: splitShardCount, hasMmprojSibling: hasMmprojSibling, compatibility: compatibility, resourceEstimate: resourceEstimate, localDir: localDir, installedAt: installedAt, filesVerified: true, badgeText: "Pinned model version · Files verified · Installed for offline use")
     }
 }
 public struct ExecutionProfileDTO: Codable, Equatable, Sendable, Identifiable {
     public let profileId, artifactId, engineName, engineBuild, backend: String; public let contextLength: UInt32; public let kvCacheTypeK, kvCacheTypeV: String
     public let gpuOffloadLayers: Int32?; public let parallelSlots: UInt32; public let adapterPaths: [String]; public let speculativeDraftId, chatTemplateHash: String?
+    public let speculativeMode, prefixCacheMode, verifierPolicy, containerFormat, residentPolicy: String?
+    public let speculativeDepth, prefillChunkSize: UInt32?
     public let temperature, topP: Float?; public let seed: UInt64?; public let fingerprint: String; public var id: String { profileId }
 }
 public struct EvaluationCheckResultDTO: Codable, Equatable, Sendable, Identifiable { public let id, title, outcome: String; public let durationMs: UInt64; public let detail: String; public let capabilityTag: String? }
+public struct PhaseTimestampSummaryDTO: Codable, Equatable, Sendable {
+    public let firstGenTokenMs, firstVisibleTokenMs, prefillMs, decodeMsExclPrefill, promptTokens, completionTokens: UInt64?
+    public let usageEstimatedFromChunks: Bool?
+}
 public struct EvaluationRunDTO: Codable, Equatable, Sendable, Identifiable {
     public let runId, artifactId, profileId, profileFingerprint, suiteVersion, hardwareSummary: String; public let coldLoad: Bool; public let recordedAt: String
-    public let loadMs, ttftMs: UInt64?; public let tokPerSec: Double?; public let checks: [EvaluationCheckResultDTO]; public var id: String { runId }
+    public let loadMs, ttftMs: UInt64?; public let tokPerSec: Double?
+    public let measurementVersion: String?; public let firstGenTokenMs, firstVisibleTokenMs, decodeMsExclPrefill, promptTokens, completionTokens: UInt64?
+    public let phaseTrace: PhaseTimestampSummaryDTO?
+    public let checks: [EvaluationCheckResultDTO]; public var id: String { runId }
+    public var isLegacyWallClockV1: Bool {
+        measurementVersion == "legacyWallClockNonStreaming" || (measurementVersion == nil && suiteVersion.hasSuffix("-v1"))
+    }
 }
 public struct ConnectedAppModelSpecDTO: Codable, Equatable, Sendable {
     public let modelId, displayName, artifactId: String; public let sourceRevision: String?; public let contextWindow, maxOutputTokens: UInt32

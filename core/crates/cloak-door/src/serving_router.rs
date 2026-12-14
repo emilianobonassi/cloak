@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
-pub enum WorkerKind { LocalMlx, LocalLlama, CloakMeshPeer, DarkbloomIdle }
+pub enum WorkerKind { LocalMlx, LocalLlama, ManagedMlxServe, ExternalMlxServe, ExternalOmlx, ExternalMlxExl3, CloakMeshPeer, DarkbloomIdle }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub enum WorkerState { Healthy, Draining, Evicted }
@@ -26,7 +26,10 @@ pub struct WorkerDescriptor {
 }
 
 #[derive(Debug, Clone)]
-struct WorkerSlot { desc: WorkerDescriptor, in_flight: usize, last_heartbeat: Instant, consecutive_failures: u32 }
+struct WorkerSlot { desc: WorkerDescriptor, in_flight: usize, cancelling: usize, last_heartbeat: Instant, consecutive_failures: u32 }
+impl WorkerSlot {
+    fn busy_count(&self) -> usize { self.in_flight.saturating_add(self.cancelling) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteSelection { pub worker_id: String, pub kind: WorkerKind, pub endpoint: String, pub affinity_hit: bool }
@@ -100,7 +103,7 @@ impl ServingRouter {
     }
     pub fn register_worker(&mut self, mut desc: WorkerDescriptor, now: Instant) {
         desc.state = WorkerState::Healthy;
-        self.workers.insert(desc.id.clone(), WorkerSlot { desc, in_flight: 0, last_heartbeat: now, consecutive_failures: 0 });
+        self.workers.insert(desc.id.clone(), WorkerSlot { desc, in_flight: 0, cancelling: 0, last_heartbeat: now, consecutive_failures: 0 });
     }
     pub fn heartbeat(&mut self, worker_id: &str, now: Instant) -> bool {
         let Some(slot) = self.workers.get_mut(worker_id) else { return false };
@@ -111,18 +114,37 @@ impl ServingRouter {
     pub fn begin_drain(&mut self, worker_id: &str) -> bool {
         let Some(slot) = self.workers.get_mut(worker_id) else { return false };
         if slot.desc.state == WorkerState::Healthy {
-            slot.desc.state = if slot.in_flight == 0 { WorkerState::Evicted } else { WorkerState::Draining };
+            slot.desc.state = if slot.busy_count() == 0 { WorkerState::Evicted } else { WorkerState::Draining };
             return true;
         }
         false
+    }
+    /// Transfers one active request into a cancelling-until-quiescent hold so capacity and
+    /// `Draining -> Evicted` transitions wait for GPU compute quiescence (SM-10).
+    pub fn begin_cancel_slot(&mut self, worker_id: &str) -> bool {
+        let Some(slot) = self.workers.get_mut(worker_id) else { return false };
+        if slot.in_flight == 0 { return false; }
+        slot.in_flight -= 1;
+        slot.cancelling = slot.cancelling.saturating_add(1);
+        true
+    }
+    pub fn mark_quiescent_slot(&mut self, worker_id: &str, latency_ms: Option<f64>, succeeded: bool) {
+        if let Some(ms) = latency_ms { self.concurrency.record_latency_ms(ms); }
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.cancelling = slot.cancelling.saturating_sub(1);
+            if succeeded { slot.consecutive_failures = 0; }
+            if slot.desc.state == WorkerState::Draining && slot.busy_count() == 0 {
+                slot.desc.state = WorkerState::Evicted;
+            }
+        }
     }
     pub fn sweep_liveness(&mut self, now: Instant) -> Vec<String> {
         let mut transitioned = Vec::new();
         for (id, slot) in &mut self.workers {
             if slot.desc.state == WorkerState::Healthy && now.duration_since(slot.last_heartbeat) > self.heartbeat_timeout {
-                slot.desc.state = if slot.in_flight == 0 { WorkerState::Evicted } else { WorkerState::Draining };
+                slot.desc.state = if slot.busy_count() == 0 { WorkerState::Evicted } else { WorkerState::Draining };
                 transitioned.push(id.clone());
-            } else if slot.desc.state == WorkerState::Draining && slot.in_flight == 0 {
+            } else if slot.desc.state == WorkerState::Draining && slot.busy_count() == 0 {
                 slot.desc.state = WorkerState::Evicted;
                 transitioned.push(id.clone());
             }
@@ -136,7 +158,7 @@ impl ServingRouter {
         self.sweep_liveness(now);
         let eligible = |slot: &WorkerSlot, ctrl: &AdaptiveConcurrencyController| -> bool {
             let cap = slot.desc.max_concurrency.min(ctrl.effective_limit(slot.desc.kind));
-            slot.desc.state == WorkerState::Healthy && cap > 0 && slot.in_flight < cap
+            slot.desc.state == WorkerState::Healthy && cap > 0 && slot.busy_count() < cap
                 && (slot.desc.model_ids.is_empty() || slot.desc.model_ids.iter().any(|m| m == model_id))
         };
         if let Some(key) = prefix_hash
@@ -148,7 +170,7 @@ impl ServingRouter {
             return Some(RouteSelection { worker_id: wid, kind: slot.desc.kind, endpoint: slot.desc.endpoint.clone(), affinity_hit: true });
         }
         let chosen_id = self.workers.values().filter(|s| eligible(s, &self.concurrency))
-            .min_by(|a, b| (a.in_flight, a.desc.kind as u8, &a.desc.id).cmp(&(b.in_flight, b.desc.kind as u8, &b.desc.id)))
+            .min_by(|a, b| (a.busy_count(), a.desc.kind as u8, &a.desc.id).cmp(&(b.busy_count(), b.desc.kind as u8, &b.desc.id)))
             .map(|s| s.desc.id.clone())?;
         let slot = self.workers.get_mut(&chosen_id)?;
         slot.in_flight += 1;
@@ -167,9 +189,9 @@ impl ServingRouter {
             slot.in_flight = slot.in_flight.saturating_sub(1);
             if succeeded { slot.consecutive_failures = 0; } else {
                 slot.consecutive_failures += 1;
-                if slot.consecutive_failures >= 3 { slot.desc.state = if slot.in_flight == 0 { WorkerState::Evicted } else { WorkerState::Draining }; }
+                if slot.consecutive_failures >= 3 { slot.desc.state = if slot.busy_count() == 0 { WorkerState::Evicted } else { WorkerState::Draining }; }
             }
-            if slot.desc.state == WorkerState::Draining && slot.in_flight == 0 { slot.desc.state = WorkerState::Evicted; }
+            if slot.desc.state == WorkerState::Draining && slot.busy_count() == 0 { slot.desc.state = WorkerState::Evicted; }
         }
     }
 }
