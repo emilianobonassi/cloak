@@ -1,0 +1,48 @@
+name: Gemini Watchdog Audit
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  watchdog:
+    name: Independent Gemini Watchdog (Security, State Machines & LOC Hygiene)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Never run with secrets on untrusted fork PRs (uses pull_request, never pull_request_target).
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gemini Watchdog script unit tests
+        run: python3 -m unittest scripts/ci/test_gemini_watchdog.py -v
+
+      - name: Collect deterministic budget & diff signals
+        run: |
+          python3 scripts/check_budgets.py --json > /tmp/budget.json || true
+          BASE_REF="${{ github.base_ref || 'main' }}"
+          git diff --stat "origin/${BASE_REF}...HEAD" > /tmp/diffstat.txt
+          git diff --unified=3 "origin/${BASE_REF}...HEAD" \
+            ':!Cargo.lock' ':!**/pnpm-lock.yaml' ':!app/Package.resolved' > /tmp/pr.diff
+
+      - name: Run Gemini Watchdog structured audit
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-2.5-pro
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/gemini_watchdog.py
