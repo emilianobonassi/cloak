@@ -57,7 +57,7 @@ test("Swarm posture matrix uses canonical profile titles and never emits Anon Ne
   }
 });
 
-test("Local only + Tor/.onion offers 1-click openface.co & Local Snapshot recovery; Anon only explains disabled HTTPS", () => {
+test("Strict Local only blocks both clearnet & Tor egress and offers Local Snapshot recovery; Anon only explains disabled HTTPS", () => {
   const localOnion = evaluateSwarmPosture({
     securityProfile: "localOnly",
     offlineSessionEnforced: false,
@@ -70,9 +70,26 @@ test("Local only + Tor/.onion offers 1-click openface.co & Local Snapshot recove
     workerBinaryAvailable: true,
   });
   assert.equal(localOnion.canBrowseCatalog, false);
-  assert.equal(localOnion.canOfferClearnetOpenFaceSwitch, true);
+  assert.equal(localOnion.httpsAllowed, false);
+  assert.equal(localOnion.canOfferClearnetOpenFaceSwitch, false);
   assert.equal(localOnion.canOfferLocalSnapshotSwitch, true);
-  assert.match(localOnion.catalogBlockedReason ?? "", /Local only.*Anon only or All modes/);
+  assert.match(localOnion.catalogBlockedReason ?? "", /Local only.*All modes/);
+  assert.match(localOnion.httpsBlockedReason ?? "", /Local only.*All modes/);
+
+  const localClearnet = evaluateSwarmPosture({
+    securityProfile: "localOnly",
+    offlineSessionEnforced: false,
+    useTorControlPlane: false,
+    mirrorIsOnion: false,
+    offlineSnapshotOnly: false,
+    statusLoaded: true,
+    statusError: null,
+    sandboxEnforced: true,
+    workerBinaryAvailable: true,
+  });
+  assert.equal(localClearnet.canBrowseCatalog, false);
+  assert.equal(localClearnet.httpsAllowed, false);
+  assert.equal(localClearnet.canOfferLocalSnapshotSwitch, true);
 
   const anonOnline = evaluateSwarmPosture({
     securityProfile: "anonCloud",

@@ -176,12 +176,15 @@ fn control_plane_url_ssrf_and_pirateface_torrent_path_guards() {
 
 #[test]
 fn control_plane_policy_rejects_local_only_tor_and_offline_session() {
-    // LocalOnly forbids Tor egress (`NetworkTrafficMonitor::localOnlyLeak`) while allowing clearnet HTTPS provisioning.
+    // Strict LocalOnly (05fdec51) forbids BOTH Tor and clearnet HTTPS egress (offline snapshot remains usable).
     assert!(matches!(
         check_control_plane_policy(SecurityProfile::LocalOnly, false, true, "test"),
         Err(OpenFaceError::PolicyDenied(_))
     ));
-    assert!(check_control_plane_policy(SecurityProfile::LocalOnly, false, false, "test").is_ok());
+    assert!(matches!(
+        check_control_plane_policy(SecurityProfile::LocalOnly, false, false, "test"),
+        Err(OpenFaceError::PolicyDenied(_))
+    ));
 
     // AnonCloud forbids clearnet HTTPS while permitting Tor-routed (`socks5h://`) control-plane reads.
     assert!(matches!(

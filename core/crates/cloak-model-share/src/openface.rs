@@ -990,7 +990,8 @@ pub struct ControlPlaneContext<'a> {
 /// - Tor-routed control-plane catalog/snapshot queries are allowed under `AnonCloud` and
 ///   `PrivateCloud` (strictly via Cloak's `TorSocksResolver` `socks5h://`, zero clearnet fallback),
 ///   and REJECTED under `LocalOnly` (where Tor is disabled and flagged as `.localOnlyLeak`).
-/// - Clearnet HTTPS catalog queries follow `ModelTransferSource::HttpsProvisioning` (blocked in `AnonCloud`).
+/// - Clearnet HTTPS catalog queries follow `ModelTransferSource::HttpsProvisioning` (allowed only in
+///   `PrivateCloud`, blocked in `LocalOnly` zero-egress and `AnonCloud` Tor-only).
 pub fn check_control_plane_policy(
     profile: SecurityProfile,
     offline_session_enforced: bool,

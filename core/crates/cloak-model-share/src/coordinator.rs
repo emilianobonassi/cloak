@@ -1285,7 +1285,12 @@ mod tests {
             Err(CoordinatorError::PolicyRevoked(_))
         ));
         let fresh = c.plan_install(&art, &binding, Some(&rights), TrustBadge::RegentsCurated, None, true).unwrap();
-        assert!(c.start_install_job("fresh", &fresh, ModelTransferSource::HttpsProvisioning, 100 << 20, true, 3600).is_ok());
+        // Strict LocalOnly (05fdec51) rejects external HTTPS provisioning while allowing offline LocalImport.
+        assert!(matches!(
+            c.start_install_job("fresh-https", &fresh, ModelTransferSource::HttpsProvisioning, 100 << 20, true, 3600),
+            Err(CoordinatorError::PolicyRevoked(_))
+        ));
+        assert!(c.start_install_job("fresh-local", &fresh, ModelTransferSource::LocalImport, 100 << 20, true, 3600).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1378,7 +1378,7 @@ impl ShareRuntimeManager {
     /// live transfers the new policy forbids stop first, then the coordinator records the change.
     pub async fn sync_policy(&self, data_dir: &Path, profile: SecurityProfile, offline_session_enforced: bool) -> Result<PolicySyncOutcome, String> {
         *self.synced_policy.lock().unwrap_or_else(|e| e.into_inner()) = Some((profile, offline_session_enforced));
-        let disallow_https = offline_session_enforced || matches!(profile, SecurityProfile::AnonCloud);
+        let disallow_https = offline_session_enforced || !matches!(profile, SecurityProfile::PrivateCloud);
         let disallow_p2p = offline_session_enforced || !matches!(profile, SecurityProfile::PrivateCloud);
         let to_revoke: Vec<String> = self.statuses.lock().map(|m| {
             m.values()
@@ -1470,19 +1470,30 @@ mod tests {
         let told_p2p = spawn_stuck_task(&mgr, "job-p2p", true);
         assert_eq!(mgr.telemetry_flags(), (true, true, false));
 
+        // Strict Local only (zero external egress, 05fdec51) stops BOTH live P2P and HTTPS downloads immediately.
         let stopped_local = mgr.sync_policy(tmp.path(), SecurityProfile::LocalOnly, false).await.unwrap().stopped_live;
-        assert_eq!(stopped_local, 1);
+        assert_eq!(stopped_local, 2);
         assert!(told_p2p.load(Ordering::SeqCst));
-        assert!(!told_https.load(Ordering::SeqCst));
-        assert_eq!(mgr.telemetry_flags(), (true, false, false));
+        assert!(told_https.load(Ordering::SeqCst));
+        assert_eq!(mgr.telemetry_flags(), (false, false, false));
 
+        // Re-register an active HTTPS job under PrivateCloud and verify AnonCloud also stops HTTPS immediately.
+        mgr.sync_policy(tmp.path(), SecurityProfile::PrivateCloud, false).await.unwrap();
+        mgr.upsert_status(LiveTransferStatus {
+            id: "job-https-2".into(), kind: "download-https".into(), repo_id: "org/https2".into(),
+            selection: None, install_id: None, include_patterns: Vec::new(), infohash_v1: "d".repeat(40), infohash_v2: None, phase: "downloading".into(),
+            downloaded_bytes: 100, uploaded_bytes: 0, total_bytes: 1000, live_peers: 0,
+            download_speed_bps: 50, upload_speed_bps: 0, upload_cap_bps: None, error: None, updated_at: Utc::now(),
+        });
+        let told_https2 = spawn_stuck_task(&mgr, "job-https-2", true);
         let stopped_anon = mgr.sync_policy(tmp.path(), SecurityProfile::AnonCloud, false).await.unwrap().stopped_live;
         assert_eq!(stopped_anon, 1);
-        assert!(told_https.load(Ordering::SeqCst));
+        assert!(told_https2.load(Ordering::SeqCst));
         assert_eq!(mgr.telemetry_flags(), (false, false, false));
         let statuses = mgr.statuses.lock().unwrap();
         assert_eq!(statuses["job-https"].phase, "stopped");
         assert_eq!(statuses["job-https"].error, None);
+        assert_eq!(statuses["job-https-2"].phase, "stopped");
         assert_eq!(statuses["job-done"].phase, "completed");
         drop(statuses);
 
