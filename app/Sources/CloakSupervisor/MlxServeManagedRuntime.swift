@@ -91,6 +91,7 @@ public actor MlxServeManagedRuntime {
 
     private struct ActiveProcess {
         let process: Process
+        let exitTask: Task<Int32, Never>
         let modelID: String
         let baseURL: URL
         let tmpDir: URL
@@ -172,7 +173,9 @@ public actor MlxServeManagedRuntime {
 
     /// Builds a strict Seatbelt profile denying all non-loopback networking, allowing loopback
     /// bind/accept solely on the ephemeral assigned port, blocking writes outside `/dev/null` and
-    /// Cloak's `0700` temp directory, and denying reads of `~/.ssh`, `wallet/`, Keychain, and vaults.
+    /// Cloak's `0700` temp directory, and denying reads of Cloak's entire Application Support directory
+    /// plus `~/.ssh`, Keychains, `~/.aws`, `~/.gnupg`, `~/.kube`, and `~/.netrc` before narrowly
+    /// re-allowing read access solely to `packDirectory`, `modelPath`, and `tmpDirectory`.
     public static func sandboxPolicy(
         packDirectory: URL,
         modelPath: URL,
@@ -185,10 +188,13 @@ public actor MlxServeManagedRuntime {
         let tmp = try canonicalSafePath(tmpDirectory)
         let home = try canonicalSafePath(homeDirectory)
         let blockedReads = [
+            "\(home)/Library/Application Support/Regents Cloak",
             "\(home)/.ssh",
             "\(home)/Library/Keychains",
-            "\(home)/Library/Application Support/Regents Cloak/wallet",
-            "\(home)/Library/Application Support/Regents Cloak/vault",
+            "\(home)/.aws",
+            "\(home)/.gnupg",
+            "\(home)/.kube",
+            "\(home)/.netrc",
         ]
         var policy = "(version 1)(allow default)(deny network*)"
         policy += "(allow network-bind (local tcp \"localhost:\(port)\"))"
@@ -244,11 +250,10 @@ public actor MlxServeManagedRuntime {
         defer { if ownSession { client.invalidateAndCancel() } }
         var req = URLRequest(url: baseURL.appending(path: "health"))
         req.httpMethod = "GET"
-        guard let (data, resp) = try? await client.data(for: req), let http = resp as? HTTPURLResponse else {
+        guard let (data, http) = try? await client.cloakBoundedData(for: req, maxBytes: maxHealthBodyBytes) else {
             return .failed(0)
         }
-        let bounded = data.prefix(maxHealthBodyBytes)
-        let low = String(decoding: bounded, as: UTF8.self).lowercased()
+        let low = String(decoding: data, as: UTF8.self).lowercased()
         if http.statusCode == 200 { return .ready }
         if http.statusCode == 503 {
             if low.contains("loading") { return .loading }
@@ -313,18 +318,24 @@ public actor MlxServeManagedRuntime {
         let args: [String]
         let policy: String
         let env: [String: String]
+        let binCanonical: String
         do {
             args = try Self.buildArguments(for: spec)
             policy = try Self.sandboxPolicy(packDirectory: packDir, modelPath: modelPath, tmpDirectory: tmpDir, port: port)
             env = try Self.sanitizedEnvironment(tmpDirectory: tmpDir)
+            binCanonical = try Self.canonicalSafePath(binaryURL)
         } catch {
             try? FileManager.default.removeItem(at: tmpDir)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw error
         }
 
-        let binCanonical = try Self.canonicalSafePath(binaryURL)
         let process = Process()
+        let (exits, exitCont) = AsyncStream.makeStream(of: Int32.self)
+        process.terminationHandler = { proc in
+            exitCont.yield(proc.terminationStatus)
+            exitCont.finish()
+        }
         process.executableURL = URL(filePath: "/usr/bin/sandbox-exec")
         process.arguments = ["-p", policy, binCanonical] + args
         process.environment = env
@@ -334,13 +345,19 @@ public actor MlxServeManagedRuntime {
         do {
             try process.run()
         } catch {
+            exitCont.finish()
             try? FileManager.default.removeItem(at: tmpDir)
             releaseGovernorOnEarlyFailure(modelID: modelID)
             throw MlxServeManagedError.spawnFailed(error.localizedDescription)
         }
 
+        let exitTask = Task<Int32, Never> {
+            var code: Int32 = -1
+            for await status in exits { code = status }
+            return code
+        }
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
-        active = ActiveProcess(process: process, modelID: modelID, baseURL: baseURL, tmpDir: tmpDir)
+        active = ActiveProcess(process: process, exitTask: exitTask, modelID: modelID, baseURL: baseURL, tmpDir: tmpDir)
 
         let deadline = ContinuousClock.now + .seconds(120)
         var lastProbe: MlxServeHealthProbe = .loading
@@ -380,7 +397,7 @@ public actor MlxServeManagedRuntime {
             if current.process.isRunning {
                 kill(current.process.processIdentifier, SIGKILL)
             }
-            current.process.waitUntilExit()
+            _ = await current.exitTask.value
         }
         advanceGovernorCancel(modelID: current.modelID, phase: "computeQuiescent", begin: false)
         try? FileManager.default.removeItem(at: current.tmpDir)

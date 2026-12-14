@@ -94,17 +94,26 @@ async fn m0_smoke_v2_streaming_timings_and_warming_503_inconclusive() {
         let _ = axum::serve(listener, sse_app).await;
     });
 
+    let mut profile = ExecutionProfile {
+        artifact_id: "art-qwen4".into(),
+        engine_name: "mlx-serve".into(),
+        engine_build: "26.12.4".into(),
+        backend: "metal".into(),
+        context_length: 8192,
+        ..ExecutionProfile::default()
+    };
+    profile.refresh_fingerprint();
     let req = SmokeCheckRequest {
         base_url: base,
         model_id: "qwen4-35b-a3b".into(),
         artifact_id: "art-qwen4".into(),
-        profile: ExecutionProfile::default_for_artifact("art-qwen4", "mlx-serve", "26.12.4", "metal", 8192),
+        profile,
         hardware_summary: "Apple M4 Max · 64 GB".into(),
         cold_load: false,
         timeout_secs: Some(5),
         run_json_fixture: false,
     };
-    let run = run_loopback_smoke_check(&req).await.unwrap();
+    let run = run_loopback_smoke_check(req.clone()).await.unwrap();
     assert_eq!(run.suite_version, "smoke-v2");
     assert_eq!(run.measurement_version, Some(MeasurementValidity::MonotonicStreamingV2));
     assert_eq!(run.effective_measurement_validity(), MeasurementValidity::MonotonicStreamingV2);
@@ -127,7 +136,7 @@ async fn m0_smoke_v2_streaming_timings_and_warming_503_inconclusive() {
     });
     let mut warming_req = req;
     warming_req.base_url = base2;
-    let warming_run = run_loopback_smoke_check(&warming_req).await.unwrap();
+    let warming_run = run_loopback_smoke_check(warming_req).await.unwrap();
     assert_eq!(warming_run.suite_version, "smoke-v2");
     assert!(
         warming_run.checks.iter().any(|c| c.outcome == CheckOutcome::Inconclusive),
@@ -177,10 +186,10 @@ fn m0_compound_tensor_encoding_detection_and_fp_v2_invalidation() {
     .unwrap();
     fs::write(oqh_dir.join("tokenizer.json"), "{}").unwrap();
     fs::write(oqh_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
-    let oqh_art = inspect_local_mlx_dir(&oqh_dir, 64 << 30, Some(100 << 30)).unwrap();
-    assert_eq!(oqh_art.container_format, ContainerFormat::SafetensorsDirectory);
+    let oqh_art = inspect_local_mlx_dir(&oqh_dir, true, 64 << 30, Some(100 << 30)).unwrap();
+    assert_eq!(oqh_art.container_format, Some(ContainerFormat::SafetensorsDirectory));
     assert!(
-        matches!(oqh_art.tensor_encoding, TensorEncoding::OqhTrellisV2 { .. }),
+        matches!(oqh_art.tensor_encoding, Some(TensorEncoding::OqhTrellisV2 { .. })),
         "expected OqhTrellisV2, got {:?}",
         oqh_art.tensor_encoding
     );
@@ -201,14 +210,14 @@ fn m0_compound_tensor_encoding_detection_and_fp_v2_invalidation() {
     fs::write(exl3_dir.join("q6_overlay.safetensors"), b"overlay-weights").unwrap();
     fs::write(exl3_dir.join("tokenizer.json"), "{}").unwrap();
     fs::write(exl3_dir.join("model-00001-of-00001.safetensors"), vec![0u8; 64]).unwrap();
-    let exl3_art = inspect_local_mlx_dir(&exl3_dir, 64 << 30, Some(100 << 30)).unwrap();
+    let exl3_art = inspect_local_mlx_dir(&exl3_dir, true, 64 << 30, Some(100 << 30)).unwrap();
     match &exl3_art.tensor_encoding {
-        TensorEncoding::Exl3MlxQ6Overlay {
+        Some(TensorEncoding::Exl3MlxQ6Overlay {
             avg_bpw_x100,
             overlay_sha256,
             overlay_tensor_count,
             total_tensor_count,
-        } => {
+        }) => {
             assert_eq!(*avg_bpw_x100, Some(265));
             assert_eq!(overlay_sha256.len(), 64);
             assert_eq!(*overlay_tensor_count, 160);
@@ -218,7 +227,7 @@ fn m0_compound_tensor_encoding_detection_and_fp_v2_invalidation() {
     }
 
     // 3. ExecutionProfile validation & fp-v2 invalidation
-    let mut prof = ExecutionProfile::default_for_artifact("art-1", "mlx-serve", "26.12.4", "metal", 32768);
+    let mut prof = ExecutionProfile::default_for_artifact(&oqh_art, "26.12.4", "metal");
     assert!(prof.fingerprint.starts_with("fp-v2:"));
     assert!(prof.validate().is_ok());
 
@@ -257,7 +266,8 @@ fn sm9_memory_governor_4state_cancel_holds_lease_until_quiescent_and_physical_bu
     // 15% of 64 GiB = 9.6 GiB > 4 GiB
     assert!(physical_usable_budget_bytes(ram_64g, Some(60u64 << 30)) < 55u64 << 30);
 
-    let gov = MemoryGovernor::new(16u64 << 30);
+    let gov = MemoryGovernor::new(None);
+    gov.set_memory_budget(16u64 << 30, 0, 0, 0);
     let t0 = Instant::now();
     let p1 = gov.acquire_heavy(HeavyModelKind::LocalChat, "qwen4", 12u64 << 30, t0);
     assert!(p1.blocked_by_in_flight.is_none());

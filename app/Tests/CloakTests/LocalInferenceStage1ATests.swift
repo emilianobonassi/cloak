@@ -39,8 +39,8 @@ struct LocalInferenceStage1ATests {
 
         #expect(trace.loadMs == 350)
         #expect(trace.prefillMs == 150)
-        #expect(trace.ttftMs == 180)
-        #expect(trace.firstVisibleMs == 260)
+        #expect(trace.firstGenTokenMs == 180)
+        #expect(trace.firstVisibleTokenMs == 260)
         #expect(trace.decodeMsExclPrefill == 500)
         #expect(trace.completionTokens == 25)
         #expect(trace.cancelAckNs == 2_690_000_000)
@@ -121,10 +121,20 @@ struct LocalInferenceStage1ATests {
         #expect(policy.contains("localhost:\(port)"))
         #expect(policy.contains("(deny file-write*)"))
         #expect(policy.contains("(literal \"/dev/null\")"))
-        #expect(policy.contains("/.ssh"))
-        #expect(policy.contains("/Library/Keychains"))
-        #expect(policy.contains("/Regents Cloak/wallet"))
-        #expect(policy.contains("/Regents Cloak/vault"))
+        for sensitive in [
+            "/Library/Application Support/Regents Cloak",
+            "/.ssh",
+            "/Library/Keychains",
+            "/.aws",
+            "/.gnupg",
+            "/.kube",
+            "/.netrc",
+        ] {
+            #expect(policy.contains(sensitive), "Seatbelt policy must deny \(sensitive)")
+        }
+        let denyIdx = try #require(policy.range(of: "/Library/Application Support/Regents Cloak")?.upperBound)
+        let allowIdx = try #require(policy.range(of: "(allow file-read*")?.lowerBound)
+        #expect(denyIdx < allowIdx, "narrow allow file-read* must follow wholesale Regents Cloak deny (Seatbelt last-match-wins)")
 
         let env = try MlxServeManagedRuntime.sanitizedEnvironment(tmpDirectory: tmpDir)
         #expect(env["HF_HUB_OFFLINE"] == "1")

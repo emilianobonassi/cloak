@@ -83,12 +83,16 @@ pub fn check_external_capability_guard(kind: &str, body: &Value) -> Result<(), L
     Ok(())
 }
 
-/// Rejects silent model substitution when a server echoes a different model ID than requested.
+/// Rejects silent model substitution or missing model echo under strict model-ID verification.
 pub fn verify_strict_model_echo(requested_model: &str, echoed_model: Option<&str>) -> Result<(), LocalServerError> {
     let req = requested_model.trim();
-    if let Some(echo) = echoed_model.map(str::trim).filter(|s| !s.is_empty())
-        && !echo.eq_ignore_ascii_case(req)
-    {
+    let Some(echo) = echoed_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(LocalServerError::ClientError {
+            status: 404,
+            message: format!("Server omitted echoed model ID for strict request '{req}' (enable --strict-model-ids on mlx-serve)."),
+        });
+    };
+    if !echo.eq_ignore_ascii_case(req) {
         return Err(LocalServerError::ClientError {
             status: 404,
             message: format!("Server answered with model '{echo}' instead of requested '{req}' (enable --strict-model-ids on mlx-serve)."),
@@ -588,6 +592,22 @@ async fn identify_server(http: &Client, base: &str, hint: &'static str, models: 
     }
 }
 
+fn classify_server_tag(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tensorfold" => Some("TensorFold"),
+        "mlx-serve" | "mlx_serve" => Some("mlx-serve"),
+        "omlx" => Some("oMLX"),
+        "mlx-exl3" | "mlx_exl3" | "exl3" => Some("mlx-exl3"),
+        _ => None,
+    }
+}
+
+fn identify_from_health(health: &HealthProbeInfo) -> Option<&'static str> {
+    let json = health.body_json.as_ref()?;
+    let tag = json.get("server").or_else(|| json.get("engine")).and_then(Value::as_str)?;
+    classify_server_tag(tag)
+}
+
 fn qualify_server_caveats(kind: &str, root: &Value, health: &HealthProbeInfo) -> (Option<String>, Vec<String>) {
     let mut caveats = vec!["External · Unverified".to_string()];
     let mut version = health.version.clone().or_else(|| {
@@ -623,19 +643,30 @@ fn qualify_server_caveats(kind: &str, root: &Value, health: &HealthProbeInfo) ->
             }
         }
         "oMLX" => {
-            let disk_cache = health.body_json.as_ref()
+            let hjson = health.body_json.as_ref();
+            let disk_cache = hjson
                 .and_then(|v| v.get("disk_cache").or_else(|| v.pointer("/prefix_cache/disk_cache")))
                 .and_then(Value::as_bool)
-                .or_else(|| root.get("disk_cache").and_then(Value::as_bool));
+                .or_else(|| root.get("disk_cache").and_then(Value::as_bool))
+                .or_else(|| {
+                    hjson
+                        .and_then(|v| v.get("kv_cache_mode").or_else(|| v.pointer("/prefix_cache/mode")))
+                        .and_then(Value::as_str)
+                        .and_then(|mode| match mode.trim().to_ascii_lowercase().as_str() {
+                            "ram_only" | "ram" | "memory" | "none" => Some(false),
+                            "disk" | "hybrid" | "ssd" => Some(true),
+                            _ => None,
+                        })
+                });
             match disk_cache {
-                Some(false) => caveats.push("RAM-Only Cache".into()),
+                Some(false) => caveats.push("RAM-Only KV".into()),
                 Some(true) => caveats.push("Disk KV spill enabled — disable disk prefix cache for private prompts".into()),
                 None => caveats.push("Prefix cache posture unverified".into()),
             }
         }
         "mlx-exl3" => {
             caveats.push("Preview · EXL3 Greedy Verifier (not exact distribution)".into());
-            caveats.push("Text only (no tools or response_format)".into());
+            caveats.push("Text-Only (no tools or response_format)".into());
         }
         _ => {}
     }
@@ -679,12 +710,17 @@ pub async fn discover_loopback_servers_with_custom(
             if !resp.status().is_success() { return None; }
             let bytes = read_response_bounded(resp, 2 * 1024 * 1024).await;
             let root = serde_json::from_slice::<Value>(&bytes).ok()?;
-            let (kind, props) = identify_server(&http, &base, hint, &root).await;
-            let health = if matches!(kind, "mlx-serve" | "oMLX" | "mlx-exl3") {
+            let (mut kind, props) = identify_server(&http, &base, hint, &root).await;
+            let health = if kind == GENERIC_SERVER || matches!(kind, "mlx-serve" | "oMLX" | "mlx-exl3") {
                 probe_server_health(&http, &base).await
             } else {
                 HealthProbeInfo::default()
             };
+            if kind == GENERIC_SERVER
+                && let Some(from_health) = identify_from_health(&health)
+            {
+                kind = from_health;
+            }
             let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let mut target_evidence = parse_target_evidence_from_models_list(kind, &base, &root, now_unix, 300);
             if target_evidence.is_empty() { return None; }
