@@ -101,6 +101,8 @@ final class IMDStore {
         let onRootList = path.count == 1 && (section == .workers || section == .activity)
         if available && protocolFailure == nil && failure == nil && onRootList {
             refresh()
+        } else if !available {
+            loadCachedSnapshot(for: route)
         }
     }
 
@@ -129,6 +131,8 @@ final class IMDStore {
             lastCompletedPath = path
         } else if available && protocolFailure == nil {
             refresh()
+        } else if !available {
+            loadCachedSnapshot(for: next)
         }
     }
 
@@ -154,7 +158,7 @@ final class IMDStore {
             let dataDir, securityProfile: String
             let route: IMDRoute
             let offlineSessionEnforced, viaTor: Bool
-            let torSocksProxy, previousSummary, requestId: String?
+            let torSocksProxy, requestId: String?
         }
         let req = InspectReq(
             dataDir: policy.dataDir,
@@ -163,7 +167,6 @@ final class IMDStore {
             offlineSessionEnforced: policy.offline,
             viaTor: policy.viaTor,
             torSocksProxy: policy.torProxy,
-            previousSummary: prevSummary,
             requestId: requestID
         )
         activeTask = Task {
@@ -186,9 +189,9 @@ final class IMDStore {
                 snapshots[target] = IMDSnapshot(
                     page: reply.page,
                     summary: reply.summary,
-                    previous: prevSummary == reply.summary ? nil : prevSummary,
+                    previous: reply.previousSummary ?? (prevSummary == reply.summary ? nil : prevSummary),
                     asOf: asOf,
-                    fromCache: false,
+                    fromCache: reply.fromCache,
                     draftFresh: reply.safeChatDraftFresh,
                     draftStale: reply.safeChatDraftStale
                 )
@@ -314,6 +317,40 @@ final class IMDStore {
             if let st: IMDWorkspaceState = try? await CloakFFI.invokeDetached("imd.state", params: req) {
                 capabilities = st.capabilities
                 watchlist = st.watchlist
+            }
+        }
+    }
+
+    private func loadCachedSnapshot(for target: IMDRoute) {
+        guard let policy else { return }
+        struct CacheReq: Encodable, Sendable {
+            let dataDir, securityProfile: String
+            let route: IMDRoute
+            let offlineSessionEnforced, viaTor: Bool
+            let torSocksProxy, requestId: String?
+        }
+        let req = CacheReq(
+            dataDir: policy.dataDir,
+            securityProfile: policy.securityProfile,
+            route: target,
+            offlineSessionEnforced: policy.offline,
+            viaTor: policy.viaTor,
+            torSocksProxy: policy.torProxy,
+            requestId: nil
+        )
+        Task {
+            if let reply: IMDInspectReply = try? await CloakFFI.invokeDetached("imd.inspect", params: req),
+               reply.fromCache {
+                let asOf = imdDate(reply.asOf) ?? imdDate(reply.receivedAt) ?? .now
+                snapshots[target] = IMDSnapshot(
+                    page: reply.page,
+                    summary: reply.summary,
+                    previous: reply.previousSummary,
+                    asOf: asOf,
+                    fromCache: true,
+                    draftFresh: reply.safeChatDraftFresh,
+                    draftStale: reply.safeChatDraftStale
+                )
             }
         }
     }

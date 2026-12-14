@@ -116,6 +116,31 @@ struct IMDTests {
         #expect(cleanWithCorpus.disclosureScan.passed)
         #expect(cleanWithCorpus.browserHandoffUrl == "https://explorer.imd.fun/requests/new")
         #expect(cleanWithCorpus.boundaryNotice.contains("1 local private document"))
+
+        // Quarantine strips dotfiles & flags ELF headers
+        struct QReq: Encodable {
+            let dataDir, jobId, fileName, bytesBase64: String
+            let expectedSha256: String?
+        }
+        struct QOut: Decodable {
+            struct Safety: Decodable { let flagged: Bool }
+            let quarantinedPath: String
+            let safety: Safety
+            let previewText: String?
+        }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "cloak-imd-q-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dot: QOut = try CloakFFI.invoke("imd.quarantine_preview", params: QReq(
+            dataDir: dir.path, jobId: "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
+            fileName: ".env", bytesBase64: Data("OK=1".utf8).base64EncodedString(), expectedSha256: nil))
+        #expect(dot.quarantinedPath.hasSuffix("/env"))
+
+        // MCP exposes strictly the 6 read/draft tools
+        let toolsData = try CloakFFI.invokeRawJSONData("imd.mcp_tools")
+        let root = try #require(try JSONSerialization.jsonObject(with: toolsData) as? [String: Any])
+        let tools = try #require(root["tools"] as? [[String: Any]])
+        #expect(Set(tools.compactMap { $0["name"] as? String }).count == 6)
     }
 
     @Test("IMD 5-state /break-ui catalog values remain injection-safe and bounded")

@@ -207,7 +207,9 @@ struct IMDInspectReply: Decodable, Equatable, Sendable {
     let route: IMDRoute
     let page: IMDPageView
     let summary: String
+    let previousSummary: String?
     let receivedAt, asOf: String
+    let fromCache: Bool
     let versionProtocol: UInt64
     let versionCommit: String?
     let capabilities: IMDCapabilityMatrix

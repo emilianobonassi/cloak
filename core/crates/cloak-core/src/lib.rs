@@ -115,6 +115,10 @@ pub use agents::{
     HarnessLaunchPlan, LocalToolDetector, PrimeModelCompat, PrimeModelProfile, TargetShell,
     ToolSpec, WireOutcome, WiringMode, build_harness_launch_plan,
 };
+pub use imd::{
+    ImdMcpContext, REMOTE_MCP_IMD_PROPOSE_TOOLS, REMOTE_MCP_IMD_READ_TOOLS,
+    dispatch_imd_mcp_tool, imd_mcp_tool_definitions,
+};
 pub use remote_mcp::{
     CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_CONTEXT_TOOLS,
     REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,

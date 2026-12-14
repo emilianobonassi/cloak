@@ -1930,8 +1930,8 @@ impl ImdPolicyParams {
 #[inline(never)]
 fn dispatch_imd(op: &str, params: Value) -> FfiResult {
     use cloak_core::imd::{
-        ImdController,
-        client::ImdNetworkPolicy,
+        ImdController, ImdMcpContext,
+        client::{ImdNetworkPolicy, quarantine_deliverable_bytes},
         models::{ImdRoute, parse_imd_lookup},
     };
     match op {
@@ -1945,10 +1945,9 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
                 params;
                 #[serde(flatten)] base: ImdPolicyParams,
                 route: ImdRoute,
-                #[serde(default)] previous_summary: Option<String>,
                 #[serde(default)] request_id: Option<String>,
             );
-            let (_, policy) = p.base.resolve();
+            let (dir, policy) = p.base.resolve();
             let tor_ready = policy.to_network_policy().tor_ready;
             let req_prof = p.base.security_profile.unwrap_or(SecurityProfile::LocalOnly);
             let (req_off, via_tor) = (p.base.offline_session_enforced, p.base.via_tor);
@@ -1957,8 +1956,8 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
                 ImdNetworkPolicy { profile: lp, offline: lo, via_tor, tor_ready }
             };
             let reply = ffi_runtime()
-                .block_on(ImdController::inspect_live(
-                    &p.route, &policy, live, p.previous_summary.as_deref(), p.request_id.as_deref(),
+                .block_on(ImdController::inspect_or_cached_live(
+                    &dir, &p.route, &policy, live, p.request_id.as_deref(),
                 ))
                 .map_err(imd_err)?;
             val(reply)
@@ -2000,6 +1999,44 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
             )
             .map_err(FfiError::invalid)?;
             val(res)
+        }
+        "imd.quarantine_preview" => {
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                job_id: Uuid, file_name: String, bytes_base64: String,
+                #[serde(default)] expected_sha256: Option<String>,
+            );
+            let bytes = b64_decode(&p.bytes_base64)?;
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let res = quarantine_deliverable_bytes(
+                &dir, p.job_id, &p.file_name, &bytes, p.expected_sha256.as_deref(),
+            )
+            .map_err(FfiError::invalid)?;
+            val(res)
+        }
+        "imd.mcp_tools" => Ok(json!({ "tools": cloak_core::imd_mcp_tool_definitions() })),
+        "imd.mcp_call" => {
+            let p = ffi_params!(
+                params;
+                #[serde(flatten)] base: ImdPolicyParams,
+                name: String,
+                #[serde(default)] arguments: Value,
+                #[serde(default)] private_terms: Vec<String>,
+                #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            let (dir, policy) = p.base.resolve();
+            let ctx = ImdMcpContext {
+                data_dir: &dir,
+                security_profile: policy.security_profile,
+                offline: policy.offline_session_enforced,
+                via_tor: policy.via_tor,
+                tor_proxy: policy.tor_socks_proxy.as_deref(),
+                private_terms: &p.private_terms,
+                private_corpus: &p.private_corpus,
+            };
+            ffi_runtime()
+                .block_on(cloak_core::dispatch_imd_mcp_tool(&p.name, &p.arguments, &ctx))
+                .map_err(|(_, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported imd op: {op}"))),
     }

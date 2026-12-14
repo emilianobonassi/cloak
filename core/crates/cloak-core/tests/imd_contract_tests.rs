@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use cloak_core::imd::client::{
     BoxFuture, ImdClientError, ImdHttpTransport, ImdNetworkPolicy, ImdRawResponse,
-    ReqwestImdTransport, fetch_imd_route, parse_clamped_retry_after,
+    ReqwestImdTransport, fetch_imd_route, parse_clamped_retry_after, quarantine_deliverable_bytes,
 };
+use cloak_core::imd::mcp::{ImdMcpContext, dispatch_imd_mcp_tool, imd_mcp_tool_definitions};
 use cloak_core::imd::models::{
     DeliveryTrack, ImdCapabilityMatrix, ImdRoute, MAX_RESPONSE_BODY_BYTES, WorkerState,
     parse_imd_lookup,
@@ -216,18 +217,32 @@ async fn worker_states_mid_flight_policy_abort_and_bounds() {
         via_tor: true,
         tor_socks_proxy: Some("/tmp/tor.sock".into()),
     };
+    let tmp = tempfile::tempdir().unwrap();
     let reply = ImdController::inspect_with_transport(
+        tmp.path(),
         &ImdRoute::Worker(17),
         &policy_in,
         &transport,
         allowed_policy,
-        None,
         Some("req-worker-17"),
     )
     .await
     .unwrap();
     assert_eq!(reply.page.worker_state, Some(WorkerState::Draining));
     assert!(reply.page.summary.starts_with("Finishing current work · 1 running"));
+
+    // Under LocalOnly / Offline, inspect_or_cached serves cached snapshot with ZERO outbound network
+    let offline_policy = ImdPolicyInput {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        via_tor: true,
+        tor_socks_proxy: None,
+    };
+    let cached = ImdController::inspect_or_cached(tmp.path(), &ImdRoute::Worker(17), &offline_policy, None)
+        .await
+        .unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached.summary, reply.summary);
 
     // 2. Outdated worker version (0.1.40 < 0.1.51) detected explicitly
     let outdated = MockTransport::from_json(vec![
@@ -356,6 +371,41 @@ fn watchlist_and_disclosure_firewall_corpus_scope_work_end_to_end() {
     )
     .unwrap();
     assert!(!blocked.disclosure_scan.passed);
+}
+
+#[tokio::test]
+async fn quarantine_dotfile_stripping_and_mcp_offline_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let job_id = Uuid::new_v4();
+
+    // Watchdog P1 #3c: strip leading dots so `.env` / `...` never write hidden dotfiles
+    let dot_env = quarantine_deliverable_bytes(tmp.path(), job_id, ".env", b"SAFE=1", None).unwrap();
+    assert_eq!(dot_env.quarantined_path.file_name().and_then(|s| s.to_str()), Some("env"));
+    let dots_only = quarantine_deliverable_bytes(tmp.path(), job_id, "...", b"SAFE=1", None).unwrap();
+    assert_eq!(dots_only.quarantined_path.file_name().and_then(|s| s.to_str()), Some("artifact.bin"));
+    let elf = quarantine_deliverable_bytes(tmp.path(), job_id, "../evil.sh", b"\x7fELF\x02\x01", None).unwrap();
+    assert!(elf.safety.flagged && elf.preview_text.is_none());
+
+    // MCP tool catalog exposes strictly the 6 read/draft tools
+    let defs = imd_mcp_tool_definitions();
+    let names: Vec<&str> = defs.iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
+    assert_eq!(names.len(), 6);
+    assert!(!names.iter().any(|n| n.contains("sign") || n.contains("pay") || n.contains("pause")));
+
+    // Watchdog P1 #3b: MCP offline flag fails closed with zero network when uncached
+    let offline_ctx = ImdMcpContext {
+        data_dir: tmp.path(),
+        security_profile: SecurityProfile::PrivateCloud,
+        offline: true,
+        via_tor: true,
+        tor_proxy: Some("/tmp/unused.sock"),
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    let err = dispatch_imd_mcp_tool("cloak_imd_list_workers", &json!({}), &offline_ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.1, "imd_blocked");
 }
 
 /// Regression test for Watchdog P0: `ReqwestImdTransport` must retain its

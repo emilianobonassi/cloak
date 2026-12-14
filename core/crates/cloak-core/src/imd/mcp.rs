@@ -1,0 +1,194 @@
+//! Narrowly scoped, PermissionCenter-gated `cloak_imd_*` MCP tools (PR 1–2:
+//! public/cached read inspection + local disclosure-checked request drafting only;
+//! zero signing, zero payment, zero owner-control authority).
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::imd::client::ImdClientError;
+use crate::imd::models::{ImdRoute, parse_imd_lookup};
+use crate::imd::{ImdController, ImdPolicyInput};
+use crate::security_profile::SecurityProfile;
+
+pub const REMOTE_MCP_IMD_READ_TOOLS: &[&str] = &[
+    "cloak_imd_status",
+    "cloak_imd_list_workers",
+    "cloak_imd_get_worker",
+    "cloak_imd_list_activity",
+    "cloak_imd_get_work_detail",
+];
+
+pub const REMOTE_MCP_IMD_PROPOSE_TOOLS: &[&str] = &["cloak_imd_draft_request"];
+
+pub fn imd_mcp_tool_definitions() -> Vec<Value> {
+    let lim = json!({
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } },
+        "additionalProperties": false
+    });
+    vec![
+        tool_def(
+            "cloak_imd_status",
+            "Read IMD capability posture, watchlist count, and cached snapshot summary.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool_def(
+            "cloak_imd_list_workers",
+            "Read cached or public IMD swarm worker summary (respects Offline/LocalOnly).",
+            lim.clone(),
+        ),
+        tool_def(
+            "cloak_imd_get_worker",
+            "Inspect one IMD worker seat by numeric seat ID (untrusted public status).",
+            json!({
+                "type": "object",
+                "required": ["seatId"],
+                "properties": { "seatId": { "type": "string" } },
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "cloak_imd_list_activity",
+            "Read cached or public recent IMD jobs summary (respects Offline/LocalOnly).",
+            lim,
+        ),
+        tool_def(
+            "cloak_imd_get_work_detail",
+            "Inspect one public IMD job or goal by UUID or canonical explorer.imd.fun URL.",
+            json!({
+                "type": "object",
+                "required": ["target"],
+                "properties": { "target": { "type": "string" } },
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "cloak_imd_draft_request",
+            "Run local Two-Way Disclosure Firewall on a candidate IMD brief. Cannot sign or spend.",
+            json!({
+                "type": "object",
+                "required": ["outputKind", "brief"],
+                "properties": {
+                    "outputKind": { "type": "string", "enum": ["report", "website", "research_goal"] },
+                    "brief": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                    "publicSourceUrl": { "type": "string", "maxLength": 512 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({ "name": name, "description": description, "inputSchema": input_schema })
+}
+
+pub struct ImdMcpContext<'a> {
+    pub data_dir: &'a Path,
+    pub security_profile: SecurityProfile,
+    pub offline: bool,
+    pub via_tor: bool,
+    pub tor_proxy: Option<&'a str>,
+    pub private_terms: &'a [String],
+    pub private_corpus: &'a [(String, String)],
+}
+
+async fn read_route(
+    route: &ImdRoute,
+    policy: &ImdPolicyInput,
+    ctx: &ImdMcpContext<'_>,
+    limit: Option<usize>,
+) -> Result<Value, (u16, &'static str, String)> {
+    let reply = ImdController::inspect_or_cached(ctx.data_dir, route, policy, None)
+        .await
+        .map_err(|e| {
+            let st = if matches!(e, ImdClientError::Blocked(_)) { 403 } else { 400 };
+            (st, e.code(), e.to_string())
+        })?;
+    let mut obj = json!({
+        "untrustedDataNotice": concat!(
+            "Untrusted public IMD data — ownership, admission, payment, ",
+            "and finality are not verified on public reads."
+        ),
+        "fromCache": reply.from_cache,
+        "asOf": reply.as_of,
+        "summary": reply.summary,
+        "page": reply.page,
+    });
+    if let Some(lim) = limit {
+        obj["limit"] = json!(lim);
+    }
+    Ok(obj)
+}
+
+pub async fn dispatch_imd_mcp_tool(
+    name: &str,
+    args: &Value,
+    ctx: &ImdMcpContext<'_>,
+) -> Result<Value, (u16, &'static str, String)> {
+    let policy = ImdPolicyInput {
+        security_profile: ctx.security_profile,
+        offline_session_enforced: ctx.offline,
+        via_tor: ctx.via_tor,
+        tor_socks_proxy: ctx.tor_proxy.map(str::to_string),
+    };
+    match name {
+        "cloak_imd_status" => {
+            let state = ImdController::load_state(ctx.data_dir, &policy);
+            Ok(json!({
+                "untrustedDataNotice": concat!(
+                    "Cached or public IMD posture only; no owner key, payer wallet, ",
+                    "or local worker is connected."
+                ),
+                "capabilities": state.capabilities,
+                "watchlistCount": state.watched_count,
+                "cachedRoutes": state.cached_routes,
+            }))
+        }
+        "cloak_imd_list_workers" => {
+            let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(25).clamp(1, 50) as usize;
+            read_route(&ImdRoute::Workers, &policy, ctx, Some(lim)).await
+        }
+        "cloak_imd_get_worker" => {
+            let raw = args.get("seatId").and_then(Value::as_str).unwrap_or("");
+            let Some(route @ ImdRoute::Worker(_)) = parse_imd_lookup(raw) else {
+                return Err((400, "invalid_seat_id", "Supply a valid numeric seatId.".into()));
+            };
+            read_route(&route, &policy, ctx, None).await
+        }
+        "cloak_imd_list_activity" => {
+            let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+            read_route(&ImdRoute::Activity, &policy, ctx, Some(lim)).await
+        }
+        "cloak_imd_get_work_detail" => {
+            let raw = args.get("target").and_then(Value::as_str).unwrap_or("");
+            let Some(route @ (ImdRoute::Job(_) | ImdRoute::Goal(_))) = parse_imd_lookup(raw) else {
+                return Err((400, "invalid_target", "Supply a valid IMD job/goal UUID or URL.".into()));
+            };
+            read_route(&route, &policy, ctx, None).await
+        }
+        "cloak_imd_draft_request" => {
+            let kind = args.get("outputKind").and_then(Value::as_str).unwrap_or("");
+            let brief = args.get("brief").and_then(Value::as_str).unwrap_or("");
+            let source = args.get("publicSourceUrl").and_then(Value::as_str);
+            let check = ImdController::check_draft_disclosure(
+                kind, brief, source, ctx.private_terms, ctx.private_corpus,
+            )
+            .map_err(|msg| (400, "invalid_draft", msg))?;
+            if !check.disclosure_scan.passed {
+                return Err((
+                    403,
+                    "disclosure_blocked",
+                    format!(
+                        "Blocked by Two-Way Disclosure Firewall ({} finding(s)): {}",
+                        check.disclosure_scan.findings.len(),
+                        check.disclosure_scan.findings.join("; ")
+                    ),
+                ));
+            }
+            Ok(json!({ "state": "draft_checked_only", "submitted": false, "signed": false, "check": check }))
+        }
+        _ => Err((404, "unknown_imd_tool", format!("Unknown IMD MCP tool '{name}'."))),
+    }
+}

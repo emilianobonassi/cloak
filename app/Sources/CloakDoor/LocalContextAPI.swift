@@ -345,6 +345,8 @@ enum LocalContextAPI {
                 outcome = await domainToolData(op: "notebooks.mcp_call", name: nb, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let imd where imd.hasPrefix("cloak_imd_"):
+                outcome = await domainToolData(op: "imd.mcp_call", name: imd, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
@@ -506,7 +508,7 @@ enum LocalContextAPI {
         let scope: AgentPermissionScope = switch name {
         case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_notebook_attach_file": .readLibraryFiles
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff": .writeDrafts
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request": .writeDrafts
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
@@ -520,6 +522,14 @@ enum LocalContextAPI {
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
                 if name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
                     let probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                }
+            } else if op == "imd.mcp_call" {
+                payload["viaTor"] = true
+                if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksProxy"] = sock }
+                if name == "cloak_imd_draft_request" {
+                    let probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
@@ -543,7 +553,7 @@ enum LocalContextAPI {
                     "legal_non_delegable", "approval_required", "remote_host_path_forbidden", "unsafe_path", "disclosure_blocked",
                     "secret_detected", "handoff_secret_detected", "handoff_tampered_or_stale", "handoff_unreadable_or_symlink",
                     "handoff_not_regular_file", "security_profile_blocked", "offline_session_blocked", "tor_only_clearnet_blocked",
-                    "remote_mcp_tool_forbidden", "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift",
+                    "remote_mcp_tool_forbidden", "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift", "imd_blocked",
                 ].contains(err.code)
                 return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
             }
@@ -565,7 +575,7 @@ enum LocalContextAPI {
         if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {
             list.append(contentsOf: localAI)
         }
-        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools", "agent_home.mcp_tools"] {
+        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools", "agent_home.mcp_tools", "imd.mcp_tools"] {
             if let data = try? CloakFFI.invokeRawJSONData(op),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let tools = obj["tools"] as? [[String: Any]] {

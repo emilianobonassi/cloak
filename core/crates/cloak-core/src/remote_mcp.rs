@@ -35,6 +35,8 @@ pub fn is_remote_mcp_safe_tool(name: &str) -> bool {
         || REMOTE_MCP_SCIENCE_PROPOSE_TOOLS.contains(&name)
         || REMOTE_MCP_NOTEBOOK_READ_TOOLS.contains(&name)
         || REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS.contains(&name)
+        || crate::imd::REMOTE_MCP_IMD_READ_TOOLS.contains(&name)
+        || crate::imd::REMOTE_MCP_IMD_PROPOSE_TOOLS.contains(&name)
 }
 fn default_ttl_minutes() -> u32 { 60 }
 fn default_true() -> bool { true }

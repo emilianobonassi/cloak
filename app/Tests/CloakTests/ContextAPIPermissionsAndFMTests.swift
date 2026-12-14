@@ -143,6 +143,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_notebook_interrupt", "cloak_notebook_get_outputs", "cloak_notebook_add_dependency",
             "cloak_notebook_attach_file", "cloak_notebook_export",
             "cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff",
+            "cloak_imd_status", "cloak_imd_list_workers", "cloak_imd_get_worker",
+            "cloak_imd_list_activity", "cloak_imd_get_work_detail", "cloak_imd_draft_request",
         ]
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!
@@ -156,6 +158,12 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(((try JSONSerialization.jsonObject(with: tmAbstractDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let tmDeadEndDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": ["name": "cloak_tm_record_dead_end", "arguments": ["scope": "csv", "title": "t", "avoidanceRule": "r"]]]))
         #expect(((try JSONSerialization.jsonObject(with: tmDeadEndDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
+        // Verify macOS Door enforces PermissionCenter on IMD MCP tools (.readProjects allowed, .writeDrafts denied with -32003).
+        let imdStatusRes = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": ["name": "cloak_imd_status", "arguments": [:]]]))
+        let imdStatusSC = try #require((((try JSONSerialization.jsonObject(with: imdStatusRes.data) as? [String: Any])?["result"] as? [String: Any])?["structuredContent"] as? [String: Any]))
+        #expect(imdStatusSC["watchlistCount"] as? Int == 0)
+        let imdDraftDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": ["name": "cloak_imd_draft_request", "arguments": ["outputKind": "report", "brief": "Public summary"]]]))
+        #expect(((try JSONSerialization.jsonObject(with: imdDraftDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))

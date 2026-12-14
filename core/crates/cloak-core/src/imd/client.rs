@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ use crate::imd::models::{
     normalize_status, parse_valid_epoch_ms, parse_valid_rfc3339,
 };
 use crate::security_profile::SecurityProfile;
+use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
+use crate::taskmarket::{BriefSafetyReport, scan_submission_bytes_for_safety, sha256_hex_bytes};
 use crate::taskmarket_tempo::TorSocksResolver;
 
 #[derive(Debug, Error)]
@@ -1007,5 +1010,66 @@ fn build_goal(
         ),
         sections,
         ..Default::default()
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImdQuarantinedPreview {
+    pub quarantined_path: PathBuf,
+    pub sha256_hex: String,
+    pub hash_matched: Option<bool>,
+    pub size_bytes: u64,
+    pub safety: BriefSafetyReport,
+    pub preview_text: Option<String>,
+    pub untrusted_notice: String,
+}
+
+pub fn quarantine_deliverable_bytes(
+    data_dir: &Path,
+    job_id: Uuid,
+    file_name: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<ImdQuarantinedPreview, String> {
+    if bytes.len() > MAX_RESPONSE_BODY_BYTES {
+        return Err("deliverable exceeds 4 MiB preview cap".into());
+    }
+    let sanitized: String = file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(96)
+        .collect();
+    // Strip leading dots so `.env`, `..hidden`, or `...` never create hidden dotfiles.
+    let trimmed = sanitized.trim_start_matches('.');
+    let leaf = if trimmed.is_empty() || trimmed.trim_matches('.').is_empty() {
+        "artifact.bin".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let dir = data_dir.join("imd").join("quarantine").join(job_id.hyphenated().to_string());
+    make_owner_only_dir(&dir).map_err(|e| format!("quarantine dir: {e}"))?;
+    let path = dir.join(leaf);
+    write_owner_only_atomically(&path, bytes).map_err(|e| format!("write quarantine: {e}"))?;
+    let sha256_hex = sha256_hex_bytes(bytes);
+    let hash_matched = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|exp| exp.trim_start_matches("0x").eq_ignore_ascii_case(&sha256_hex));
+    let safety = scan_submission_bytes_for_safety(bytes);
+    let preview_text = if safety.reasons.iter().any(|r| r.contains("executable binary")) {
+        None
+    } else {
+        std::str::from_utf8(bytes).ok().map(|s| s.chars().take(4_000).collect())
+    };
+    Ok(ImdQuarantinedPreview {
+        quarantined_path: path,
+        sha256_hex,
+        hash_matched,
+        size_bytes: bytes.len() as u64,
+        safety,
+        preview_text,
+        untrusted_notice:
+            "Untrusted IMD deliverable quarantined by Cloak. Review before copying or applying.".into(),
     })
 }

@@ -28,6 +28,17 @@ pub enum ImdRoute {
 }
 
 impl ImdRoute {
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Workers => "workers".into(),
+            Self::Wallet(a) => format!("wallet:{}", a.to_ascii_lowercase()),
+            Self::Worker(id) => format!("worker:{id}"),
+            Self::Activity => "activity".into(),
+            Self::Job(id) => format!("job:{}", id.hyphenated()),
+            Self::Goal(id) => format!("goal:{}", id.hyphenated()),
+        }
+    }
+
     pub const fn record_kind_label(&self) -> &'static str {
         match self {
             Self::Workers => "workers",
