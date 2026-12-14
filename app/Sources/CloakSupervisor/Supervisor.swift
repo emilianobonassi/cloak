@@ -407,9 +407,12 @@ public final class Supervisor {
         startStep = .checking; endLocal(.interrupted); await localEnding?.value
         do {
             var bootstrappedTor: Tor?
-            let needsTorFirstLinuxVM = !allowDirectCloud()
-                && manifest.pack(.linuxVM) != nil
-                && !(await runtimePacks.isVerifiedOnDisk(.linuxVM))
+            let needsTorFirstLinuxVM: Bool
+            if !allowDirectCloud(), manifest.pack(.linuxVM) != nil {
+                needsTorFirstLinuxVM = !(await runtimePacks.isVerifiedOnDisk(.linuxVM))
+            } else {
+                needsTorFirstLinuxVM = false
+            }
             try Task.checkCancellation()
             if needsTorFirstLinuxVM {
                 // Slim release in Anon only: verify bundled Tor/libevent pins and bootstrap Tor first,

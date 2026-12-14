@@ -164,7 +164,8 @@ struct VeniceDiemAccountingTests {
     func legacySpendLedgerMigration() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "cloak-legacy-spend-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appending(path: "spend-receipts.json"), now = Date(), df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        let file = folder.appending(path: "spend-receipts.json"), now = Date(), df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX"); df.timeZone = TimeZone(secondsFromGMT: 0); df.dateFormat = "yyyy-MM-dd"
         let todayKey = df.string(from: now), monthKey = String(todayKey.prefix(7)), ts = now.timeIntervalSinceReferenceDate
         let legacyJSON = #"{"receipts":[{"id":"22222222-2222-2222-2222-222222222222","idempotencyKey":"legacy-base-1","timestamp":\#(ts),"service":"Venice · llama-3.3-70b","provider":"venice","network":"base","chainID":8453,"asset":"USDC","authorizedMaxMicroUSD":50000,"actualChargeMicroUSD":12000,"status":"settled","leavesThisMac":"1 message"}],"dailyCommittedMicroUSD":{"\#(todayKey)":12000},"dailyCommittedByAppMicroUSD":{},"monthlyCommittedMicroUSD":{"\#(monthKey)":12000},"monthlyCommittedByAppMicroUSD":{}}"#
         try Data(legacyJSON.utf8).write(to: file)

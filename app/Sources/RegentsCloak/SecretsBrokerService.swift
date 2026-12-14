@@ -308,20 +308,15 @@ final class SecretsBrokerService {
                 do {
                     try proc.run(); self.tunnelProcess = proc; self.tunnelState = .running(host: host, id: id)
                     let readHandle = errPipe.fileHandleForReading
-                    let exitCode: Int32 = await Task.detached(priority: .utility) {
-                        let drainGroup = DispatchGroup()
-                        drainGroup.enter()
-                        DispatchQueue.global(qos: .utility).async {
-                            while let chunk = try? readHandle.read(upToCount: 4_096), !chunk.isEmpty {
-                                errTail.append(chunk)
+                    let exitCode: Int32 = await withTaskCancellationHandler {
+                        await withCheckedContinuation { continuation in
+                            DispatchQueue.global(qos: .utility).async {
+                                continuation.resume(returning: Self.waitForTunnelExit(proc, stderr: readHandle, into: errTail))
                             }
-                            drainGroup.leave()
                         }
-                        proc.waitUntilExit()
-                        _ = drainGroup.wait(timeout: .now() + .seconds(2))
-                        try? readHandle.close()
-                        return proc.terminationStatus
-                    }.value
+                    } onCancel: {
+                        if proc.isRunning { proc.terminate() }
+                    }
                     if Task.isCancelled || self.tunnelProcess !== proc { break }
                     self.tunnelProcess = nil
                     backoff = Date().timeIntervalSince(startTime) > 120 ? 5 : min(backoff * 2, 300)
@@ -361,6 +356,20 @@ final class SecretsBrokerService {
         return env
     }
     private nonisolated static func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    private nonisolated static func waitForTunnelExit(_ proc: Process, stderr readHandle: FileHandle, into errTail: BoundedStderrBuffer) -> Int32 {
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            while let chunk = try? readHandle.read(upToCount: 4_096), !chunk.isEmpty {
+                errTail.append(chunk)
+            }
+            drainGroup.leave()
+        }
+        proc.waitUntilExit()
+        _ = drainGroup.wait(timeout: .now() + .seconds(2))
+        try? readHandle.close()
+        return proc.terminationStatus
+    }
     private nonisolated static func runCommand(_ path: String, args: [String], env: [String: String]?) -> (code: Int32, stdout: String, stderr: String) {
         let p = Process(); p.executableURL = URL(filePath: path); p.arguments = args; if let env { p.environment = env }
         let out = Pipe(), err = Pipe(); p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
