@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Generate and verify Cloak's release-specific Capability Manifest.
+"""Generate and verify Cloak's release-specific, provenance-backed Capability Manifest.
 
-Separates normative requirements from observed, release-specific implementation
-status (`documented | source_observed | implemented | released | active | enforced`)
-so desktop docs, `regents.sh/cloak`, and coding agents read one machine-verified
-source of truth.
+Separates four distinct claims for every capability:
+  1. sourceImplementation       (static source inspection)
+  2. callerWiring               (per-platform live caller presence: rustCore/macos/windows/linux/ios/android)
+  3. behavioralVerification     (compiled/runtime test record bound to exact file-tree SHA-256 + platform)
+  4. releasedArtifactAvailability (explicit release artifact reference — never inferred from version strings)
+
+A capability reaches statusTier == "enforced" ONLY when source implementation, caller wiring,
+AND passing, non-stale behavioral verification evidence exist for its declared target platform(s).
+Missing, failed, stale, or wrong-platform evidence keeps statusTier honestly at "implemented".
 
 Usage:
   python3 scripts/generate_capability_manifest.py          # write reference/capability-manifest.v1.json
@@ -13,13 +18,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_PATH = ROOT / "reference/capability-manifest.v1.json"
+EVIDENCE_PATH = ROOT / "reference/verification-evidence.v1.json"
 
 
 def _read(rel: str) -> str:
@@ -27,15 +33,113 @@ def _read(rel: str) -> str:
     return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
+def compute_files_sha256(rel_paths: list[str], root: Path = ROOT) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(set(rel_paths)):
+        p = root / rel
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        if p.is_file():
+            h.update(p.read_bytes())
+        else:
+            h.update(b"<MISSING>")
+        h.update(b"\0")
+    return "sha256:" + h.hexdigest()
+
+
+def load_verification_evidence(evidence_path: Path = EVIDENCE_PATH) -> list[dict[str, object]]:
+    if not evidence_path.is_file():
+        return []
+    raw = json.loads(evidence_path.read_text(encoding="utf-8"))
+    records = raw.get("records", [])
+    return records if isinstance(records, list) else []
+
+
+def evaluate_behavioral_verification(
+    capability_id: str,
+    required_platforms: list[str],
+    tracked_files: list[str],
+    records: list[dict[str, object]],
+    root: Path = ROOT,
+) -> tuple[bool, dict[str, object]]:
+    live_sha = compute_files_sha256(tracked_files, root=root)
+    per_platform: dict[str, dict[str, object]] = {}
+    all_passed = True
+
+    for plat in required_platforms:
+        matching = [
+            r for r in records
+            if r.get("capabilityId") == capability_id and r.get("platform") == plat
+        ]
+        if not matching:
+            all_passed = False
+            per_platform[plat] = {
+                "status": "awaiting_behavioral_verification",
+                "expectedFilesSha256": live_sha,
+                "command": None,
+                "suite": None,
+                "configuration": None,
+                "candidateCommitSha": None,
+            }
+            continue
+
+        rec = matching[-1]
+        rec_status = str(rec.get("status", "not_run"))
+        rec_sha = str(rec.get("verifiedFilesSha256", ""))
+        rec_files = sorted(set(str(x) for x in rec.get("verifiedFiles", [])))
+        expected_files = sorted(set(tracked_files))
+        if rec_status != "passed":
+            all_passed = False
+            eff_status = "failed" if rec_status == "failed" else "awaiting_behavioral_verification"
+        elif rec_files != expected_files or rec_sha != live_sha:
+            all_passed = False
+            eff_status = "stale"
+        else:
+            eff_status = "passed"
+
+        per_platform[plat] = {
+            "status": eff_status,
+            "verifiedFilesSha256": rec_sha or None,
+            "expectedFilesSha256": live_sha,
+            "command": rec.get("command"),
+            "suite": rec.get("suite"),
+            "configuration": rec.get("configuration"),
+            "candidateCommitSha": rec.get("candidateCommitSha"),
+            "recordedAt": rec.get("recordedAt"),
+        }
+
+    overall = "passed" if (all_passed and required_platforms) else (
+        "failed"
+        if any(v["status"] == "failed" for v in per_platform.values())
+        else ("stale" if any(v["status"] == "stale" for v in per_platform.values()) else "awaiting_behavioral_verification")
+    )
+    return all_passed and bool(required_platforms), {
+        "overallStatus": overall,
+        "requiredPlatforms": required_platforms,
+        "trackedFiles": sorted(set(tracked_files)),
+        "liveFilesSha256": live_sha,
+        "platforms": per_platform,
+    }
+
+
 def _provider_group_key(entry: dict[str, object]) -> str:
     pid = str(entry.get("id", ""))
-    # Group multi-mode variants under their parent provider family.
     if pid.startswith("orbio_"):
         return "orbio"
     return pid
 
 
-def build_manifest() -> dict[str, object]:
+def _unreleased_artifact_note(note: str | None = None) -> dict[str, object]:
+    return {
+        "released": False,
+        "artifact": None,
+        "note": note
+        or "Not yet bound to a signed shipped release artifact; source-tree version strings do not establish release availability.",
+    }
+
+
+def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> dict[str, object]:
+    records = load_verification_evidence() if evidence_records is None else evidence_records
     mac_release = json.loads(_read("app/release.json"))
     tauri_conf = json.loads(_read("windows/src-tauri/tauri.conf.json"))
     catalog = json.loads(_read("reference/provider-catalog.v1.json"))
@@ -57,30 +161,39 @@ def build_manifest() -> dict[str, object]:
     mem_gov_rs = _read("core/crates/cloak-core/src/memory_governor.rs")
     handles_rs = _read("core/crates/cloak-ffi/src/handles.rs")
     supervisor_swift = _read("app/Sources/CloakSupervisor/Supervisor.swift")
+    mlx_serve_swift = _read("app/Sources/CloakSupervisor/MlxServeManagedRuntime.swift")
     darkbloom_swift = _read("app/Sources/CloakDarkbloom/DarkbloomMode.swift")
     colony_swift = _read("app/Sources/CloakAntseed/ColonyWorker.swift")
     malibu_store_swift = _read("app/Sources/RegentsCloak/LocalWork/MalibuStore.swift")
     app_delegate_swift = _read("app/Sources/RegentsCloak/App/AppDelegate.swift")
-    gov_unified_admission = "try_acquire_auxiliary" in mem_gov_rs and "try_acquire_work_lease" in mem_gov_rs
-    gov_work_hosts_enforced = (
+    gov_unified_admission = (
+        "try_acquire_auxiliary" in mem_gov_rs
+        and "try_acquire_work_lease" in mem_gov_rs
+        and "release_work_lease_with_token" in mem_gov_rs
+        and "abort_work_lease_preemption" in mem_gov_rs
+    )
+    gov_macos_wired = (
         gov_unified_admission
         and '"try_acquire_work_lease"' in handles_rs
+        and '"abort_work_lease_preemption"' in handles_rs
         and "try_acquire_auxiliary" in handles_rs
-        and "acquireWorkLease" in supervisor_swift
-        and "preemptWorkLeases" in supervisor_swift
-        and "acquireWorkLease" in darkbloom_swift
-        and "acquireWorkLease" in colony_swift
+        and "MemoryGovernorReadiness" in supervisor_swift
+        and "preemptWorkLeasesAndAwaitConfirmation" in supervisor_swift
+        and "memoryGovernorUnavailable" in mlx_serve_swift
+        and "stopAndConfirm" in darkbloom_swift
+        and "stopAndConfirm" in colony_swift
         and "acquireWorkLease" in malibu_store_swift
         and "registerWorkLeasePreemptionHandler" in app_delegate_swift
     )
 
     agent_home_rs = _read("core/crates/cloak-core/src/agent_home.rs")
+    approval_contract_rs = _read("core/crates/cloak-core/src/approval_contract.rs")
     has_jcs_policy_hash = "sha256_prefixed_jcs" in agent_home_rs
 
     personal_home_swift = _read("app/Sources/CloakControl/PersonalAgentHome.swift")
     agent_home_view_swift = _read("app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift")
     swift_consumes_authoritative = "AuthoritativePolicyHash" in personal_home_swift
-    authoritative_hash_enforced = (
+    authoritative_hash_wired = (
         has_jcs_policy_hash
         and swift_consumes_authoritative
         and "requireAuthoritativeHash" in personal_home_swift
@@ -89,16 +202,18 @@ def build_manifest() -> dict[str, object]:
 
     route_elig_exists = (ROOT / "core/crates/cloak-core/src/route_eligibility.rs").is_file()
     approval_v3_exists = (ROOT / "core/crates/cloak-core/src/approval_contract.rs").is_file()
-    approval_v3_enforced = (
+    approval_v3_wired = (
         approval_v3_exists
+        and "requires_approval_binding_v3" in approval_contract_rs
         and "verify_approval_binding_for_execution" in agent_home_rs
-        and "approval_binding_v3" in agent_home_rs
+        and "recover_handoff_commit" in agent_home_rs
+        and "upgrade_legacy_handoff_proposal" in agent_home_rs
+        and "isLegacyPreV3Proposal" in personal_home_swift
         and "validateBindingV3ForApproval" in agent_home_view_swift
     )
     obs_receipt_exists = (ROOT / "core/crates/cloak-core/src/observation_receipt.rs").is_file()
     pin_updates_exists = (ROOT / "core/crates/cloak-core/src/pin_updates.rs").is_file()
 
-    # Summarize attested / notable cloud routes directly from provider-catalog.v1.json
     notable_routes = []
     for p in providers:
         pm = p.get("privacyMatrix", {})
@@ -124,9 +239,62 @@ def build_manifest() -> dict[str, object]:
     mac_ver = str(mac_release["release"])
     tauri_ver = str(tauri_conf["version"])
 
-    # Honesty rule (spec A19): reserve "enforced" strictly for gates wired into active
-    # runtime execution paths. Standalone or partially-wired contract modules MUST stay
-    # "implemented" until runtime callers and live tests verify end-to-end enforcement.
+    def status_tier(impl_present: bool, wired: bool, behav_ok: bool) -> str:
+        if impl_present and wired and behav_ok:
+            return "enforced"
+        if impl_present:
+            return "implemented"
+        return "documented"
+
+    bench_ok, bench_behav = evaluate_behavioral_verification(
+        "memory_benchmark_live_gate",
+        ["cross_platform"],
+        ["scripts/bench_memory.py", "scripts/test_bench_memory.py"],
+        records,
+    )
+    auth_hash_ok, auth_hash_behav = evaluate_behavioral_verification(
+        "authoritative_policy_hash",
+        ["rust_core", "macos"],
+        [
+            "core/crates/cloak-core/src/agent_home.rs",
+            "app/Sources/CloakControl/PersonalAgentHome.swift",
+            "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
+        ],
+        records,
+    )
+    v3_ok, v3_behav = evaluate_behavioral_verification(
+        "exact_effect_approval_binding_v3",
+        ["rust_core", "macos"],
+        [
+            "core/crates/cloak-core/src/approval_contract.rs",
+            "core/crates/cloak-core/src/agent_home.rs",
+            "app/Sources/CloakControl/PersonalAgentHome.swift",
+            "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
+        ],
+        records,
+    )
+    gov_ok, gov_behav = evaluate_behavioral_verification(
+        "universal_memory_governor",
+        ["rust_core", "macos"],
+        [
+            "core/crates/cloak-core/src/memory_governor.rs",
+            "core/crates/cloak-ffi/src/handles.rs",
+            "app/Sources/CloakSupervisor/Supervisor.swift",
+            "app/Sources/CloakSupervisor/MlxServeManagedRuntime.swift",
+            "app/Sources/CloakDarkbloom/DarkbloomMode.swift",
+            "app/Sources/CloakAntseed/ColonyWorker.swift",
+            "app/Sources/RegentsCloak/LocalWork/MalibuStore.swift",
+            "app/Sources/RegentsCloak/App/AppDelegate.swift",
+        ],
+        records,
+    )
+    offline_ok, offline_behav = evaluate_behavioral_verification(
+        "strict_offline_pauses_updates",
+        ["macos"],
+        ["app/Sources/RegentsCloak/Updates.swift"],
+        records,
+    )
+
     capabilities = [
         {
             "id": "strict_offline_pauses_updates",
@@ -137,9 +305,13 @@ def build_manifest() -> dict[str, object]:
             "runtimePackDependency": None,
             "defaultState": "enabled_when_offline_session_active",
             "enforcementSite": "app/Sources/RegentsCloak/Updates.swift:profileAllowsClearnetUpdates",
+            "sourceImplementation": "present" if strict_offline_pauses_updates_beta else "absent",
+            "callerWiring": {"macos": "wired" if strict_offline_pauses_updates_beta else "absent"},
+            "behavioralVerification": offline_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["source_inspection", "scripts/test_capability_manifest.py"],
-            "statusTier": "enforced" if strict_offline_pauses_updates_beta else "documented",
-            "releaseDeltaNote": "0.10.x Stable README documented Strict Offline Session as separate from Sparkle updates; 0.11.0-beta explicitly pauses clearnet update checks while Strict Offline Session is enforced.",
+            "statusTier": status_tier(strict_offline_pauses_updates_beta, strict_offline_pauses_updates_beta, offline_ok),
+            "releaseDeltaNote": "0.10.x Stable README documented Strict Offline Session as separate from Sparkle updates; 0.11.0-beta source pauses clearnet update checks while Strict Offline Session is enforced (awaits compiled macOS behavioral record to graduate beyond implemented).",
         },
         {
             "id": "memory_benchmark_live_gate",
@@ -150,71 +322,116 @@ def build_manifest() -> dict[str, object]:
             "runtimePackDependency": None,
             "defaultState": "fail_closed_on_missing_sample",
             "enforcementSite": "scripts/bench_memory.py:sample_process",
+            "sourceImplementation": "present" if live_mem_fail_closed else "absent",
+            "callerWiring": {"cross_platform": "wired" if live_mem_fail_closed else "absent"},
+            "behavioralVerification": bench_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note("Developer/CI benchmark gate; not a shipped end-user binary."),
             "verificationEvidence": ["scripts/test_bench_memory.py"],
-            "statusTier": "enforced" if live_mem_fail_closed else "implemented",
-            "releaseDeltaNote": "Static source checks (--static-checks / --smoke) are explicitly separated from runtime memory sampling (--live-pid / --live-tree-pid), which fails closed on missing samples.",
+            "statusTier": status_tier(live_mem_fail_closed, live_mem_fail_closed, bench_ok),
+            "releaseDeltaNote": "Static source checks (--static-checks / --smoke) are explicitly separated from runtime memory sampling (--live-pid / --live-tree-pid), which fails closed on missing samples and is behaviorally verified by scripts/test_bench_memory.py.",
         },
         {
             "id": "authoritative_policy_hash",
             "pillar": "Personal Agent Home & Policy",
-            "platform": "cross_platform",
+            "platform": "macos_and_rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "rust_jcs_authoritative_enforced",
+            "defaultState": "rust_jcs_authoritative_wired_awaiting_compiled_verification",
             "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:PolicyDimensions::canonical_hash",
+            "sourceImplementation": "present" if (has_jcs_policy_hash and swift_consumes_authoritative) else "absent",
+            "callerWiring": {
+                "rustCore": "wired" if has_jcs_policy_hash else "absent",
+                "macos": "wired" if authoritative_hash_wired else "pending",
+                "windows": "pending",
+                "linux": "pending",
+                "ios": "pending",
+                "android": "pending",
+            },
+            "behavioralVerification": auth_hash_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": [
                 "core/crates/cloak-core/src/jcs.rs",
                 "reference/fixtures/jcs-policy-vectors.v1.json",
                 "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
             ],
-            "statusTier": "enforced" if authoritative_hash_enforced else ("implemented" if (has_jcs_policy_hash and swift_consumes_authoritative) else "documented"),
-            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative posture hashes; macOS AgentHomeView enforces requireAuthoritativeHash() before proposal approval and Rust verify_approval() rejects non-authoritative preview digests fail-closed.",
+            "statusTier": status_tier(has_jcs_policy_hash and swift_consumes_authoritative, authoritative_hash_wired, auth_hash_ok),
+            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative posture hashes and macOS AgentHomeView wires requireAuthoritativeHash(); Windows/Linux/mobile callers remain pending, and enforced promotion requires passing rust_core + macos compiled verification bound to the live source hash.",
         },
         {
             "id": "exact_effect_approval_binding_v3",
             "pillar": "Approvals & Mobile Companion",
-            "platform": "cross_platform",
+            "platform": "macos_and_rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "desktop_execution_revalidation_enforced",
+            "defaultState": "handoff_v3_required_and_recoverable_awaiting_compiled_verification",
             "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:Proposal::verify_approval_binding_v3",
+            "sourceImplementation": "present" if approval_v3_exists else "absent",
+            "callerWiring": {
+                "rustCore": "wired" if approval_v3_wired else "pending",
+                "macos": "wired" if approval_v3_wired else "pending",
+                "windows": "pending",
+                "linux": "pending",
+                "ios": "pending",
+                "android": "pending",
+            },
+            "behavioralVerification": v3_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": [
                 "core/crates/cloak-core/src/agent_home.rs#approval_binding_v3_enforcement_tests",
                 "core/crates/cloak-core/src/approval_contract.rs#tests",
                 "handoff/companion_v3_test.go",
                 "reference/fixtures/jcs-policy-vectors.v1.json",
             ],
-            "statusTier": "enforced" if approval_v3_enforced else ("implemented" if approval_v3_exists else "documented"),
-            "releaseDeltaNote": "Desktop Personal Agent Home attaches ApprovalBindingV3 on rehearsed handoff proposals and enforces execution-time revalidation (stage, epoch, posture hash, artifact SHA-256) in Rust agent_home.rs + macOS AgentHomeView; mobile iOS/Android auto-v3 dispatch follows after macOS Phase 2 + companion Area #8.",
+            "statusTier": status_tier(approval_v3_exists, approval_v3_wired, v3_ok),
+            "releaseDeltaNote": "Explicit V3 requirement enforced in Rust + macOS preflight for cloak_pack_save_handoff (legacy pre-V3 drafts preserved for re-rehearsal; recoverable durable handoff commits via JobJournal). Non-handoff domains (Taskmarket/Arkhai/Science/Mobile dispatch) remain separate follow-ups, and enforced promotion requires compiled rust_core + macos behavioral evidence.",
         },
         {
             "id": "universal_memory_governor",
             "pillar": "Local AI & Work Serving",
-            "platform": "cross_platform",
+            "platform": "macos_and_rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "heavy_auxiliary_and_macos_work_leases_enforced",
+            "defaultState": "acknowledged_preemption_and_fail_closed_readiness_wired_macos",
             "enforcementSite": "core/crates/cloak-ffi/src/handles.rs:MemoryGovernor",
+            "sourceImplementation": "present" if gov_unified_admission else "absent",
+            "callerWiring": {
+                "rustCore": "wired" if gov_unified_admission else "pending",
+                "macos": "wired" if gov_macos_wired else "pending",
+                "windows": "pending",
+                "linux": "pending",
+            },
+            "behavioralVerification": gov_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": [
                 "core/crates/cloak-core/src/memory_governor.rs#tests",
                 "core/crates/cloak-ffi/src/handles.rs#work_lease_tests",
                 "app/Sources/CloakSupervisor/Supervisor.swift",
             ],
-            "statusTier": "enforced" if gov_work_hosts_enforced else ("implemented" if gov_unified_admission else "documented"),
-            "releaseDeltaNote": "MemoryGovernor enforces auxiliary and heavy reacquire-resize admission over FFI and coordinates single active background GPU-serving Work leases on macOS via Supervisor: Darkbloom and Antseed Colony register checkpointable leases preempted by foreground local AI, while Malibu registers an honest nonPreemptible lease (mutual exclusion + budget accounting, with manual-stop advisory until Malibu CLI exposes automated pause/stop).",
+            "statusTier": status_tier(gov_unified_admission, gov_macos_wired, gov_ok),
+            "releaseDeltaNote": "MemoryGovernor retains preempted Work reservations until confirmed stop with monotonic lease tokens, fails closed when governor init/config/RPC is unavailable, auto-preempts Darkbloom and Antseed Colony on macOS, and tracks Malibu honestly as nonPreemptible. Windows/Linux Work leases and unmanaged auxiliaries (AgentBox VM/Voice/LoRA/Notebooks/Provers) remain pending, and enforced promotion requires compiled rust_core + macos verification.",
         },
         {
             "id": "property_matched_route_failover",
             "pillar": "Private Cloud & Cloak Incognito",
-            "platform": "cross_platform",
+            "platform": "rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
             "defaultState": "contract_implemented_pending_router_wiring",
             "enforcementSite": "core/crates/cloak-core/src/route_eligibility.rs",
+            "sourceImplementation": "present" if route_elig_exists else "absent",
+            "callerWiring": {"rustCore": "pending", "macos": "pending", "windows": "pending", "linux": "pending"},
+            "behavioralVerification": {
+                "overallStatus": "awaiting_caller_wiring",
+                "requiredPlatforms": ["rust_core"],
+                "trackedFiles": ["core/crates/cloak-core/src/route_eligibility.rs"],
+                "liveFilesSha256": compute_files_sha256(["core/crates/cloak-core/src/route_eligibility.rs"]),
+                "platforms": {},
+            },
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["reference/provider-catalog.v1.json", "core/crates/cloak-core/src/route_eligibility.rs#tests"],
             "statusTier": "implemented" if route_elig_exists else "documented",
             "releaseDeltaNote": "Two-stage property-matched eligibility & pre/post-accept retry engine implemented in cloak-core (preventing NEAR E2EE -> Phala gateway downgrade); runtime SmartPrivateRouter/cloak-door wiring is queued.",
@@ -222,25 +439,45 @@ def build_manifest() -> dict[str, object]:
         {
             "id": "bounded_observation_receipts_v2",
             "pillar": "Trust, Receipts & Research",
-            "platform": "cross_platform",
+            "platform": "macos_and_rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
             "defaultState": "cross_platform_bounds_implemented",
             "enforcementSite": "app/Sources/CloakChat/CloudReceiptBundle.swift",
+            "sourceImplementation": "present" if obs_receipt_exists else "absent",
+            "callerWiring": {"rustCore": "pending", "macos": "pending", "windows": "pending", "linux": "pending"},
+            "behavioralVerification": {
+                "overallStatus": "awaiting_caller_wiring",
+                "requiredPlatforms": ["rust_core", "macos"],
+                "trackedFiles": ["core/crates/cloak-core/src/observation_receipt.rs", "app/Sources/CloakChat/CloudReceiptBundle.swift"],
+                "liveFilesSha256": compute_files_sha256(["core/crates/cloak-core/src/observation_receipt.rs", "app/Sources/CloakChat/CloudReceiptBundle.swift"]),
+                "platforms": {},
+            },
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["core/crates/cloak-core/src/trust_bundle.rs", "core/crates/cloak-core/src/observation_receipt.rs"],
             "statusTier": "implemented" if obs_receipt_exists else "documented",
-            "releaseDeltaNote": "Added bounded ObservationBounds across Swift CloudReceiptBundle and Rust trust_bundle.rs plus standalone ObservationReceiptV2 / hardware-probe / sanitized-media schemas; awaiting compiled cross-platform verification.",
+            "releaseDeltaNote": "Added bounded ObservationBounds across Swift CloudReceiptBundle and Rust trust_bundle.rs plus standalone ObservationReceiptV2 / hardware-probe / sanitized-media schemas; awaiting caller wiring and compiled verification.",
         },
         {
             "id": "tuf_signed_attestation_pin_updates",
             "pillar": "Trust & Verification",
-            "platform": "cross_platform",
+            "platform": "rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
             "defaultState": "metadata_validator_implemented_pending_crypto_root_wiring",
             "enforcementSite": "core/crates/cloak-core/src/pin_updates.rs",
+            "sourceImplementation": "present" if pin_updates_exists else "absent",
+            "callerWiring": {"rustCore": "pending", "macos": "pending", "windows": "pending", "linux": "pending"},
+            "behavioralVerification": {
+                "overallStatus": "awaiting_caller_wiring",
+                "requiredPlatforms": ["rust_core"],
+                "trackedFiles": ["core/crates/cloak-core/src/pin_updates.rs"],
+                "liveFilesSha256": compute_files_sha256(["core/crates/cloak-core/src/pin_updates.rs"]),
+                "platforms": {},
+            },
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["core/crates/cloak-core/src/pin_updates.rs#tests"],
             "statusTier": "implemented" if pin_updates_exists else "documented",
             "releaseDeltaNote": "Metadata rollback, expiry/freshness, root-epoch rotation, min verifier version, and append-only measurement log validator implemented; cryptographic threshold signature verification awaits TUF root key provisioning.",
@@ -254,28 +491,49 @@ def build_manifest() -> dict[str, object]:
             "runtimePackDependency": None,
             "defaultState": "read_only_discovery",
             "enforcementSite": "app/Sources/CloakChat/LocalServerDiscovery.swift",
+            "sourceImplementation": "present",
+            "callerWiring": {"macos": "wired"},
+            "behavioralVerification": {
+                "overallStatus": "awaiting_behavioral_verification",
+                "requiredPlatforms": ["macos"],
+                "trackedFiles": ["app/Sources/CloakChat/LocalServerDiscovery.swift", "app/Sources/CloakChat/SecurityProfile.swift"],
+                "liveFilesSha256": compute_files_sha256(["app/Sources/CloakChat/LocalServerDiscovery.swift", "app/Sources/CloakChat/SecurityProfile.swift"]),
+                "platforms": {},
+            },
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["app/Sources/CloakChat/SecurityProfile.swift"],
-            "statusTier": "enforced",
+            "statusTier": "implemented",
             "releaseDeltaNote": "Probes 127.0.0.1 read-only by default; loopback binding does not prove an external local server keeps traffic on-device.",
         },
         {
             "id": "model_artifact_clone_reuse",
             "pillar": "Local AI & Work Serving",
-            "platform": "cross_platform",
+            "platform": "rust_core",
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
             "defaultState": "apfs_clone_or_reflink_with_copy_fallback",
             "enforcementSite": "core/crates/cloak-core/src/models.rs",
+            "sourceImplementation": "present",
+            "callerWiring": {"rustCore": "wired"},
+            "behavioralVerification": {
+                "overallStatus": "awaiting_behavioral_verification",
+                "requiredPlatforms": ["rust_core"],
+                "trackedFiles": ["core/crates/cloak-core/src/models.rs"],
+                "liveFilesSha256": compute_files_sha256(["core/crates/cloak-core/src/models.rs"]),
+                "platforms": {},
+            },
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
             "verificationEvidence": ["core/crates/cloak-core/src/models.rs#tests"],
-            "statusTier": "enforced",
+            "statusTier": "implemented",
             "releaseDeltaNote": "APFS clones / Linux reflinks share unmodified blocks on the same volume with SHA-256 verification; additional storage allocates on divergence and resident/GPU memory is not shared.",
         },
     ]
 
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "generatedBy": "scripts/generate_capability_manifest.py",
+        "evidenceSource": "reference/verification-evidence.v1.json",
         "releases": {
             "macos": {
                 "version": mac_ver,
@@ -307,27 +565,27 @@ def build_manifest() -> dict[str, object]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate or verify Cloak's release-specific Capability Manifest")
-    ap.add_argument("--check", action="store_true", help="Verify reference/capability-manifest.v1.json matches generated output")
+    ap = argparse.ArgumentParser(description="Generate or verify Cloak's provenance-backed Capability Manifest")
+    ap.add_argument("--check", action="store_true", help="Fail if reference/capability-manifest.v1.json is stale")
     ap.add_argument("--output", default=str(OUTPUT_PATH), help="Output JSON path")
     args = ap.parse_args()
 
+    manifest = build_manifest()
+    rendered = json.dumps(manifest, indent=2) + "\n"
     out_path = Path(args.output)
-    rendered = json.dumps(build_manifest(), indent=2, sort_keys=False) + "\n"
 
     if args.check:
         if not out_path.is_file():
-            print(f"CAPABILITY_MANIFEST_DRIFT: missing {out_path}", file=sys.stderr)
+            print(f"CAPABILITY_MANIFEST_MISSING: {out_path}", file=sys.stderr)
             return 1
         existing = out_path.read_text(encoding="utf-8")
         if existing != rendered:
             print(
-                f"CAPABILITY_MANIFEST_DRIFT: {out_path} is out of date. "
-                "Run `python3 scripts/generate_capability_manifest.py` to refresh.",
+                f"CAPABILITY_MANIFEST_DRIFT: {out_path} is out of date. Run: python3 scripts/generate_capability_manifest.py",
                 file=sys.stderr,
             )
             return 1
-        print(f"CAPABILITY_MANIFEST_OK: {out_path.relative_to(ROOT)} matches source revision.")
+        print(f"CAPABILITY_MANIFEST_OK: {out_path.relative_to(ROOT)} matches source revision and verification evidence.")
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
