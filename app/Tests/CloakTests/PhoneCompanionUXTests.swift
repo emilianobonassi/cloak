@@ -363,7 +363,7 @@ struct PhoneCompanionUXTests {
         // Whitespace-only message must fail closed.
         let blankJSON = Data("""
         {"id":"\(tid.uuidString)","threadID":"\(thread.uuidString)","title":"Blank","messages":[
-          {"id":"\(m1.uuidString)","role":"user","text":"   \n  "}
+          {"id":"\(m1.uuidString)","role":"user","text":"   \\n  "}
         ]}
         """.utf8)
         let blank = try JSONDecoder().decode(PhoneTranscript.self, from: blankJSON)
