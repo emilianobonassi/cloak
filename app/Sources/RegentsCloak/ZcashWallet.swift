@@ -100,15 +100,19 @@ final class ZcashWallet {
     func stopForQuit() { lock(); stopTor() }
     private func invalidateRouteAndLock() { routeEpoch = UUID().uuidString; pendingReview = nil; lock(); if !online { state = .offline } }
     private func stopTor() { torLauncher.stop(); torBootstrapping = false }
-    func lock() {
-        sessionGen += 1
-        idleSleepMonitor.cancelTimer()
+    private func cancelActiveTasks() {
         activeTask?.cancel()
         activeTask = nil
         activeTaskID = nil
         activeSendCancel?()
         activeSendCancel = nil
         activeSendID = nil
+    }
+    private var idleState: State { !pendingTxids.isEmpty ? .outcomeUnknown(txids: pendingTxids) : (online ? .ready : .offline) }
+    func lock() {
+        sessionGen += 1
+        idleSleepMonitor.cancelTimer()
+        cancelActiveTasks()
         proving = false
         busy = false
         pendingReview = nil
@@ -135,7 +139,7 @@ final class ZcashWallet {
     }
     func clearBroadcastNotice() { lastBroadcastNotice = nil }
     func generateFreshReceiveAddress() async {
-        guard let eng = engine else { return }; lastError = nil
+        guard let eng = engine else { return }; idleSleepMonitor.touchActivity(); lastError = nil
         do { let addr = try await eng.newReceiveAddress(); if addr.shieldedOnly { receiveAddress = addr } }
         catch { lastError = error.localizedDescription }
     }
@@ -199,14 +203,14 @@ final class ZcashWallet {
     func saveVerifiedNewWallet(mnemonic24: String, birthdayHeight: UInt64, useQsk: Bool = true) async throws {
         try await persistAndOpenNewWallet(
             record: try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: useQsk, birthdayHeight: birthdayHeight)),
-            birthdayHeight: birthdayHeight, useQsk: useQsk, clearClipboard: true, removeDataDirOnFailure: true)
+            birthdayHeight: birthdayHeight, useQsk: useQsk, clearClipboard: true)
     }
     func restoreWallet(mnemonic24: String, birthdayHeight: UInt64?, passphrase: String? = nil) async throws {
         try await persistAndOpenNewWallet(
             record: try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: true, birthdayHeight: birthdayHeight ?? 0), passphrase: passphrase),
-            birthdayHeight: birthdayHeight, useQsk: nil, clearClipboard: false, removeDataDirOnFailure: false)
+            birthdayHeight: birthdayHeight, useQsk: nil, clearClipboard: false)
     }
-    private func persistAndOpenNewWallet(record: ZcashSeedRecord, birthdayHeight: UInt64?, useQsk: Bool?, clearClipboard: Bool, removeDataDirOnFailure: Bool) async throws {
+    private func persistAndOpenNewWallet(record: ZcashSeedRecord, birthdayHeight: UInt64?, useQsk: Bool?, clearClipboard: Bool) async throws {
         if network == .mainnet && !ZcashNetwork.isMainnetEnabled { throw ZcashWalletError.mainnetDisabled }
         guard hasLocalHelperBinary else { throw ZcashWalletError.packNotInstalled }
         try vault.saveNewWallet(record: record, network: network); hasWallet = true
@@ -218,7 +222,7 @@ final class ZcashWallet {
             await eng.setWalletId(res.walletId); opened = res; applyPostOpenState(res); await refreshBalancesAndHistory()
         } catch {
             try? vault.delete(network: network)
-            if removeDataDirOnFailure { try? FileManager.default.removeItem(at: dataDirectory) }
+            try? FileManager.default.removeItem(at: dataDirectory)
             hasWallet = false; lock(); throw error
         }
     }
@@ -234,10 +238,11 @@ final class ZcashWallet {
         idleSleepMonitor.touchActivity()
         await refreshBalancesAndHistory()
     }
-    private func applyPostOpenState(_ res: ZcashWalletOpened) { pendingTxids = res.pendingTxids ?? []; state = !pendingTxids.isEmpty ? .outcomeUnknown(txids: pendingTxids) : (!online ? .offline : .ready) }
+    private func applyPostOpenState(_ res: ZcashWalletOpened) { pendingTxids = res.pendingTxids ?? []; state = idleState }
     func startSync() async {
         guard online else { lastError = ZcashWalletError.offline.localizedDescription; state = .offline; return }
         guard state != .locked else { return }
+        idleSleepMonitor.touchActivity()
         activeTask?.cancel()
         let taskID = UUID()
         let task = Task { [weak self] in
@@ -258,11 +263,11 @@ final class ZcashWallet {
                 self.state = !self.pendingTxids.isEmpty ? .outcomeUnknown(txids: self.pendingTxids) : ((self.balances?.pendingZatoshis ?? 0) > 0 ? .pendingIncoming : .ready)
             } catch is CancellationError {
                 guard self.state != .locked else { return }
-                self.state = !self.pendingTxids.isEmpty ? .outcomeUnknown(txids: self.pendingTxids) : (self.online ? .ready : .offline)
+                self.state = self.idleState
             } catch {
                 guard self.state != .locked else { return }
                 self.lastError = error.localizedDescription
-                self.state = !self.pendingTxids.isEmpty ? .outcomeUnknown(txids: self.pendingTxids) : (self.online ? .ready : .offline)
+                self.state = self.idleState
             }
         }
         activeTaskID = taskID
@@ -271,25 +276,29 @@ final class ZcashWallet {
     }
     func pauseSync() async {
         guard let eng = engine, state != .locked else { return }
+        idleSleepMonitor.touchActivity()
         let gen = sessionGen
         do {
             let st = try await eng.pauseSync()
             guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: sessionGen, isLocked: state == .locked) else { return }
             syncState = st
-            state = !pendingTxids.isEmpty ? .outcomeUnknown(txids: pendingTxids) : (online ? .ready : .offline)
+            state = idleState
         } catch {
             if sessionGen == gen, state != .locked { lastError = error.localizedDescription }
         }
     }
     func refreshBalancesAndHistory() async {
         guard let eng = engine else { return }
-        if let b = try? await eng.getBalances() { balances = b }; if let a = try? await eng.newReceiveAddress(), a.shieldedOnly { receiveAddress = a }
+        if let b = try? await eng.getBalances() { balances = b }; if receiveAddress == nil, let a = try? await eng.newReceiveAddress(), a.shieldedOnly { receiveAddress = a }
         if let h = try? await eng.getHistory(limit: 50) { history = h.items }; if let s = try? await eng.getSyncState() { syncState = s }
     }
     func prepareSend(recipient: String, amountText: String, memo: String?) async throws -> ZcashPreparedPayment {
-        guard online else { throw ZcashWalletError.offline }; guard let zats = ZcashZatoshis.parse(amountText), zats > 0 else { throw ZcashWalletError.invalidAmount }
-        let cleanMemo = memo?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let p = try await startEngine(online: true).preparePayment(recipient: recipient.trimmingCharacters(in: .whitespacesAndNewlines), amountZatoshis: zats, memo: cleanMemo?.isEmpty == true ? nil : cleanMemo, routeEpoch: routeEpoch)
+        guard online else { throw ZcashWalletError.offline }
+        let validatedRecipient = try ZcashPaymentInputValidator.validateRecipient(recipient, network: network)
+        guard let zats = ZcashZatoshis.parse(amountText), zats > 0 else { throw ZcashWalletError.invalidAmount }
+        let validatedMemo = try ZcashPaymentInputValidator.validateMemo(memo)
+        idleSleepMonitor.touchActivity()
+        let p = try await startEngine(online: true).preparePayment(recipient: validatedRecipient, amountZatoshis: zats, memo: validatedMemo, routeEpoch: routeEpoch)
         guard ZcashZatoshis.exactTotal(amount: p.amountZatoshis, fee: p.feeZatoshis) == p.totalZatoshis else { throw ZcashWalletError.unreadable }
         pendingReview = p; reviewSessionGen = sessionGen; reviewRouteEpoch = routeEpoch; return p
     }
@@ -298,6 +307,7 @@ final class ZcashWallet {
         guard online else { throw ZcashWalletError.offline }
         guard let r = pendingReview, r.reviewId == reviewId, reviewSessionGen == sessionGen, reviewRouteEpoch == routeEpoch else { pendingReview = nil; throw ZcashWalletError.staleReview }
         try await authenticateOwner(reason: "authorize Zcash shielded send of \(ZcashZatoshis.format(r.amountZatoshis)) (fee \(ZcashZatoshis.format(r.feeZatoshis)))")
+        idleSleepMonitor.touchActivity()
         guard Places.isWalletPreview || AppSettings.standard.anonFundsTermsAccepted else { pendingReview = nil; throw ZcashWalletError.staleReview }
         guard online else { pendingReview = nil; throw ZcashWalletError.offline }
         guard pendingReview?.reviewId == reviewId, reviewSessionGen == sessionGen, reviewRouteEpoch == routeEpoch else { throw ZcashWalletError.staleReview }
@@ -335,10 +345,8 @@ final class ZcashWallet {
                             self.lastBroadcastNotice = "Transaction persisted locally, but broadcast confirmation is unknown. Reconcile before retrying."
                         }
                         if self.state != .locked { self.state = .outcomeUnknown(txids: txids) }
-                    case .ready:
-                        if self.sessionGen == gen, self.state != .locked { self.state = .ready }
-                    case .offline:
-                        if self.sessionGen == gen, self.state != .locked { self.state = .offline }
+                    case .ready, .offline:
+                        if self.sessionGen == gen, self.state != .locked { self.state = outcome == .ready ? .ready : .offline }
                     }
                 }
                 throw error
@@ -358,12 +366,7 @@ final class ZcashWallet {
     }
     func cancelPreparedOrProving() {
         pendingReview = nil
-        activeTask?.cancel()
-        activeTask = nil
-        activeTaskID = nil
-        activeSendCancel?()
-        activeSendCancel = nil
-        activeSendID = nil
+        cancelActiveTasks()
         if proving {
             proving = false
             lock()
@@ -397,7 +400,9 @@ final class ZcashWallet {
     }
     func exportRecovery(passphrase: String) async throws -> ZcashRecoveryExport {
         guard passphrase.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12 else { throw ZcashWalletError.worker(code: "weak-passphrase", message: "Use a recovery passphrase of at least 12 non-whitespace characters.") }
-        try await authenticateOwner(reason: "export an encrypted Zcash recovery backup"); return try await startEngine(online: false).exportRecovery(passphrase: passphrase)
+        try await authenticateOwner(reason: "export an encrypted Zcash recovery backup")
+        idleSleepMonitor.touchActivity()
+        return try await startEngine(online: false).exportRecovery(passphrase: passphrase)
     }
     func forgetWallet() {
         lock(); lastError = nil

@@ -38,9 +38,14 @@ struct ShieldedWalletActionSheet: View {
                 Text(kind.title).font(.title2.weight(.semibold))
                 if wallet.network == .testChain { ShieldedWalletPill.testFunds }
             }.padding([.horizontal, .top], 24)
+            if isMainnetRailgunLocked && transactions.isEmpty {
+                InlineNoticeBanner("Mainnet RAILGUN signing is locked pending independent security audit. You can preview quotes here; live mainnet signing is blocked before Touch ID.", title: "Mainnet RAILGUN Locked (Preview Only)", tone: .off, symbol: "lock.fill")
+                    .padding(.horizontal, 24).padding(.top, 10)
+            }
             if !transactions.isEmpty { done } else if let review { reviewing(review) } else { form }
         }
         .frame(minWidth: 340, idealWidth: 560, minHeight: 420, idealHeight: kind == .deposit ? 520 : 640)
+        .textSelection(.enabled)
         .dismissOnSheetRequest { if sends == 0 && quotes == 0 && !allocatingFresh && !resolvingEns { dismiss() } }
         .modalEditingGuard(sends > 0 || quotes > 0 || allocatingFresh || resolvingEns || review != nil || !amount.isEmpty || !recipient.isEmpty)
         .onChange(of: wallet.network) {
@@ -246,11 +251,6 @@ struct ShieldedWalletActionSheet: View {
                     if mode == .selfEoa { LabeledContent("Network fee") { Text("Up to \(netVal.formattedCeiling)").monospacedDigit() } }
                     LabeledContent("Arrives") { Text(arrVal.formatted).monospacedDigit().tip(arrVal.isSubMicroDust ? "\(arrVal.entry) \(arrVal.symbol)" : "") }
                 } footer: { Text(kind.visibility(for: mode, on: chain)) }
-                if isMainnetRailgunLocked {
-                    Section {
-                        InlineNoticeBanner("Mainnet RAILGUN execution is disabled pending independent security audit. Quotes preview fees and privacy checks locally, but live mainnet signing is blocked before Touch ID.", title: "Mainnet RAILGUN Locked (Preview Only)", tone: .off, symbol: "lock.fill")
-                    }
-                }
                 if let problem { Section { ShieldedWalletProblemText(message: problem.message) } }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
             VStack(alignment: .leading, spacing: 10) {

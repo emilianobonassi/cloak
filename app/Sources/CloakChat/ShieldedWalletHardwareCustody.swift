@@ -5,7 +5,7 @@ import Security
 public enum ShieldedHardwareDisclosure {
     public static let custodyModel = "hardware_derived_software"
     public static let summary = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing. Physical USB signing has not yet been independently verified on real hardware."
-    public static let txSigningNotice = "On-device USB HID transaction (Ledger 0x04 / Trezor 452) and EIP-712 (Ledger 0x0C / Trezor 464) framing is bound to Cloak Clear-Signing review hashes and verified with mock USB HID unit tests. Physical USB Ledger and Trezor transaction signing has NOT yet been independently verified on real hardware devices."
+    public static let txSigningNotice = "On-device USB HID transaction and typed-data signing is bound to Cloak Clear-Signing review hashes and verified with mock USB HID unit tests. Physical USB Ledger and Trezor transaction signing has NOT yet been independently verified on real hardware devices."
     public static let detailedNotice = "Because RAILGUN Groth16 zero-knowledge proofs cannot yet execute inside Ledger or Trezor secure elements, Cloak uses your USB hardware wallet to sign a one-time domain-separated message and deterministically derive your 0zk keys. Your hardware wallet's root seed phrase never leaves the device, but derived 0zk spending happens in software on this Mac (protected at rest by Secure Enclave / Touch ID Keychain wrapping). Note: physical USB signing flows have not yet been verified on real Ledger/Trezor hardware."
     public static func challengeMessage(accountIndex: UInt32) -> String { "Cloak Shielded Wallet Key Derivation v1\nAccount: \(accountIndex)\nChain: RAILGUN 0zk\nOnly sign this message in Cloak to derive your shielded wallet viewing and spending keys." }
     public static func derivationPath(accountIndex: UInt32) -> String { "m/44'/60'/0'/0/\(accountIndex)" }
@@ -33,6 +33,15 @@ public enum ShieldedHardwarePolicy {
     public static let minTrezorSafe3 = HardwareSemVer(major: 2, minor: 7, patch: 0), minTrezorSafe5 = HardwareSemVer(major: 2, minor: 7, patch: 0)
     public static let ledgerUSBVendorID: Int = 0x2C97
     public static let trezorUSBVendorIDs: Set<Int> = [0x1209, 0x534C]
+    public static let trezorPidCodesProductIDs: Set<Int> = [0x53C0, 0x53C1, 0x53C2]
+    private static let ledgerModelBytes: [Int: String] = [0x00: "nano_s", 0x10: "nano_s", 0x40: "nano_x", 0x50: "nano_s_plus", 0x60: "stax", 0x70: "flex"]
+    public static func identifyUSBDevice(vendorID: Int, productID: Int, productName: String = "") -> (vendor: String, model: String)? {
+        if vendorID == ledgerUSBVendorID { return ("ledger", ledgerModelBytes[(productID >> 8) & 0xFF] ?? "unknown") }
+        let low = productName.lowercased()
+        if vendorID == 0x534C, productID == 0x0001 || low.contains("trezor") { return ("trezor", "trezor_one") }
+        guard vendorID == 0x1209, trezorPidCodesProductIDs.contains(productID) else { return nil }
+        return ("trezor", (low.contains("safe 5") || productID == 0x53C2) ? "trezor_safe_5" : (low.contains("safe 3") ? "trezor_safe_3" : "trezor_model_t"))
+    }
 
     public enum Decision: Equatable, Sendable {
         case allowed(vendor: String, model: String, firmware: HardwareSemVer, app: HardwareSemVer?), blocked(reason: String)
@@ -123,6 +132,55 @@ public struct HardwareCustodyMetadata: Codable, Hashable, Sendable {
         self.appVersion = appVersion; self.accountIndex = accountIndex; self.derivationPath = derivationPath; self.deviceAddress = deviceAddress; self.secureEnclaveWrapped = secureEnclaveWrapped
     }
     public var badgeLabel: String { "USB \(vendor.capitalized)-Derived · \(secureEnclaveWrapped ? "Secure Enclave" : "Touch ID Keychain")" }
+}
+
+public enum HardwareHIDUXState: Equatable, Sendable {
+    case ready, disconnected, deviceLocked, wrongApp, userRejected, blindSigningDisabled, wirelessBlocked, unknownFailure
+    public var userMessage: String {
+        switch self {
+        case .ready: "USB hardware wallet is ready."
+        case .disconnected: "Your USB hardware wallet was disconnected. Reconnect it directly by USB cable and click Rescan USB."
+        case .deviceLocked: "Your hardware wallet is locked. Enter your PIN on the device and try again."
+        case .wrongApp: "Open the Ethereum app on your Ledger device, then try again."
+        case .userRejected: "Signing was cancelled on your hardware wallet. Try again when ready."
+        case .blindSigningDisabled: "Enable blind signing or contract data in your Ledger Ethereum app settings, then retry."
+        case .wirelessBlocked: "Hardware custody requires a direct USB cable. Bluetooth and NFC connections are blocked."
+        case .unknownFailure: "Your USB hardware wallet couldn’t complete the request. Reconnect by USB and retry."
+        }
+    }
+    public static func classify(statusWord sw: UInt16) -> Self {
+        switch sw {
+        case 0x9000: .ready
+        case 0x6B0C, 0x5515, 0x6982: .deviceLocked
+        case 0x6985: .userRejected
+        case 0x6D00, 0x6E00, 0x6511, 0x6700: .wrongApp
+        case 0x6A80: .blindSigningDisabled
+        default: .unknownFailure
+        }
+    }
+    public static func classify(apduResponse response: Data?) -> Self {
+        guard let response, response.count >= 2 else { return .disconnected }
+        return classify(statusWord: (UInt16(response[response.count - 2]) << 8) | UInt16(response[response.count - 1]))
+    }
+    public static func friendlyMessage(for rawMessage: String) -> String {
+        let low = rawMessage.lowercased()
+        let hasApduContext = low.range(of: #"\b(?:apdu|status|sw|ledger|hid|error)\b"#, options: .regularExpression) != nil
+        if hasApduContext,
+           let r = low.range(of: #"\b0x[0-9a-f]{4}\b"#, options: .regularExpression),
+           let sw = UInt16(low[r].dropFirst(2), radix: 16) {
+            let state = classify(statusWord: sw)
+            if state != .unknownFailure && state != .ready { return state.userMessage }
+        }
+        let rules: [(String, Self)] = [
+            (#"\b(?:bluetooth|ble|nfc)\b"#, .wirelessBlocked),
+            (#"\blocked\b"#, .deviceLocked),
+            (#"\brejected\b|denied by user"#, .userRejected),
+            (#"wrong app"#, .wrongApp),
+            (#"blind signing"#, .blindSigningDisabled),
+            (#"\b(?:disconnect\w*|unplug\w*)\b|no such device"#, .disconnected),
+        ]
+        return rules.first { low.range(of: $0.0, options: .regularExpression) != nil }?.1.userMessage ?? rawMessage
+    }
 }
 
 public enum LedgerHIDFramer {

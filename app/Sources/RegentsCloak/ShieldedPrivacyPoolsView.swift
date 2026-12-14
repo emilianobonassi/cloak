@@ -39,7 +39,7 @@ struct ShieldedAnonFundsTermsGateView: View {
                         localFooter { Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).fixedSize() }
                     }
                 }
-            }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
+            }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         } else {
             VStack(spacing: 0) {
                 headerRow.padding(.horizontal, 22).padding(.vertical, 16)

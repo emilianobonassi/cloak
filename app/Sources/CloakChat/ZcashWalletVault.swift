@@ -40,6 +40,7 @@ public enum ZcashZatoshis {
 
 public enum ZcashWalletError: Error, LocalizedError, Equatable, Sendable {
     case mainnetDisabled, keychain, alreadySaved, noWallet, requires24WordSeed, unsupportedPassphrase, invalidEndpoint, invalidAmount, offline, torUnavailable, authenticationCancelled, packNotInstalled
+    case invalidRecipient(String), memoTooLong(bytes: Int), invalidBirthdayHeight(String)
     case pinVerificationFailed(String), cannotStart, stopped, unreadable, staleReview, worker(code: String, message: String)
     public var errorDescription: String? {
         switch self {
@@ -49,8 +50,10 @@ public enum ZcashWalletError: Error, LocalizedError, Equatable, Sendable {
         case .noWallet: "No Zcash wallet is saved for this network on this Mac."
         case .requires24WordSeed: "Cloak Zcash wallets require an independent 24-word BIP-39 seed (12-word EVM phrases are never compatible)."
         case .unsupportedPassphrase: "BIP-39 passphrases are not supported in Zcash Beta v1. Cloak refuses to derive silently with an empty passphrase."
-        case .invalidEndpoint: "Enter a valid TLS lightwalletd/Zaino host:port (port 443, 9067, or custom TLS port ≥1024)."
+        case .invalidEndpoint: "Enter a valid TLS Zcash server host:port (port 443, 9067, or custom TLS port ≥1024)."
         case .invalidAmount: "Enter a valid positive ZEC amount (up to 8 decimal places)."
+        case .invalidRecipient(let message), .invalidBirthdayHeight(let message): message
+        case .memoTooLong(let bytes): "Encrypted memo is \(bytes.formatted()) bytes (maximum is \(ZcashPaymentInputValidator.maxMemoBytes) UTF-8 bytes)."
         case .offline: "Local only blocks all network access. Saved Zcash state stays available offline."
         case .torUnavailable: "Cloak’s bundled Tor couldn’t start. Refusing clearnet fallback."
         case .authenticationCancelled: "Touch ID or Mac password confirmation was cancelled."
@@ -62,6 +65,43 @@ public enum ZcashWalletError: Error, LocalizedError, Equatable, Sendable {
         case .staleReview: "This payment review expired or was invalidated by a route/session change. Review again."
         case .worker(_, let message): message
         }
+    }
+}
+
+public enum ZcashPaymentInputValidator {
+    public static let maxMemoBytes = 512
+    public static let maxPlausibleBirthdayHeight: UInt64 = 50_000_000
+    private static let bech32Charset = Set("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
+    public static func validateRecipient(_ raw: String, network: ZcashNetwork) throws(ZcashWalletError) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = network == .testnet ? "utest1" : "u1"
+        let hint = "Enter a shielded Zcash Unified Address (\(expected)…)."
+        guard !trimmed.isEmpty else { throw .invalidRecipient(hint) }
+        let target = trimmed.lowercased().hasPrefix("zcash:") ? String(trimmed.dropFirst(6).split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "") : trimmed
+        let lower = target.lowercased()
+        if lower.hasPrefix("0x") { throw .invalidRecipient("That looks like an Ethereum address. \(hint)") }
+        if ["t1", "t3", "tm", "t2"].contains(where: lower.hasPrefix) { throw .invalidRecipient("Transparent Zcash addresses (t-addresses) are blocked. Cloak sends to shielded Unified Addresses only.") }
+        if lower.hasPrefix("zs1") || lower.hasPrefix("ztestsapling1") { throw .invalidRecipient("Legacy Sapling-only addresses are not accepted here. \(hint)") }
+        if lower.hasPrefix(network == .testnet ? "u1" : "utest1") {
+            throw .invalidRecipient(network == .testnet ? "That is a Zcash Mainnet address (u1…). Testnet Beta only sends to utest1… addresses." : "That is a Zcash Testnet address (utest1…). Mainnet requires a u1… address.")
+        }
+        guard target == lower || target == target.uppercased() else {
+            throw .invalidRecipient("Shielded Zcash Unified Addresses cannot mix uppercase and lowercase letters.")
+        }
+        guard lower.hasPrefix(expected), lower.count >= 60, lower.dropFirst(expected.count).utf8.allSatisfy(bech32Charset.contains) else { throw .invalidRecipient(hint) }
+        return trimmed
+    }
+    public static func validateMemo(_ raw: String?) throws(ZcashWalletError) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        guard trimmed.utf8.count <= maxMemoBytes else { throw .memoTooLong(bytes: trimmed.utf8.count) }
+        return trimmed
+    }
+    public static func parseBirthdayHeight(_ raw: String) throws(ZcashWalletError) -> UInt64? {
+        let cleaned = raw.filter { !$0.isWhitespace && $0 != "," }
+        if cleaned.isEmpty { return nil }
+        guard cleaned.utf8.allSatisfy({ (48...57).contains($0) }), let height = UInt64(cleaned) else { throw .invalidBirthdayHeight("Birthday height must be a whole non-negative block number (digits only).") }
+        guard height <= maxPlausibleBirthdayHeight else { throw .invalidBirthdayHeight("Birthday height looks too large. Enter a Zcash block number (for example, 2800000) or leave it blank.") }
+        return height
     }
 }
 

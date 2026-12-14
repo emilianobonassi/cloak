@@ -8,11 +8,7 @@ import SwiftUI
 enum ShieldedMacUSBHardwareScanner {
     static func scanUSBDevices() -> [HardwareDeviceInfo] {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let matching: [[String: Any]] = [
-            [kIOHIDVendorIDKey as String: ShieldedHardwarePolicy.ledgerUSBVendorID],
-            [kIOHIDVendorIDKey as String: 0x1209],
-            [kIOHIDVendorIDKey as String: 0x534C],
-        ]
+        let matching = ([ShieldedHardwarePolicy.ledgerUSBVendorID] + Array(ShieldedHardwarePolicy.trezorUSBVendorIDs)).map { [kIOHIDVendorIDKey as String: $0 as Any] }
         IOHIDManagerSetDeviceMatchingMultiple(manager, matching as CFArray)
         let opened = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
@@ -29,39 +25,18 @@ enum ShieldedMacUSBHardwareScanner {
             guard seen.insert(deviceId).inserted else { continue }
             let isUSB = transportRaw.caseInsensitiveCompare("USB") == .orderedSame
             let transport = isUSB ? "usb_hid" : transportRaw.lowercased()
-            let (vendor, model) = identifyModel(vendorID: vid, productID: pid, productName: productName)
+            guard let (vendor, model) = ShieldedHardwarePolicy.identifyUSBDevice(vendorID: vid, productID: pid, productName: productName) else { continue }
             let decision = ShieldedHardwarePolicy.evaluate(vendor: vendor, model: model, transport: transport, firmwareVersion: "0.0.0", appVersion: nil)
-            let isEolOrStaticBlock = vendor == "ledger" && model == "nano_s"
             let usbGuidance = vendor == "trezor"
                 ? "Unlock your Trezor over USB to verify firmware version."
                 : "Unlock your Ledger and open the Ethereum app over USB to verify firmware & app version."
-            let reason = isEolOrStaticBlock ? (decision.blockReason ?? "Legacy Ledger Nano S is end-of-life and blocked.") : (isUSB ? usbGuidance : (decision.blockReason ?? "Non-USB transport blocked."))
+            let reason = (isUSB && !(vendor == "ledger" && model == "nano_s")) ? usbGuidance : (decision.blockReason ?? "Non-USB transport blocked.")
             results.append(HardwareDeviceInfo(
                 deviceId: deviceId, vendor: vendor, model: model, transport: transport, firmwareVersion: "unverified",
                 appVersion: nil, versionAllowed: false, blockReason: reason
             ))
         }
         return results
-    }
-
-    private static func identifyModel(vendorID: Int, productID: Int, productName: String = "") -> (vendor: String, model: String) {
-        if vendorID == ShieldedHardwarePolicy.ledgerUSBVendorID {
-            let model = switch (productID >> 8) & 0xFF {
-            case 0x00, 0x10: "nano_s"; case 0x40: "nano_x"; case 0x50: "nano_s_plus"
-            case 0x60: "stax"; case 0x70: "flex"; default: "unknown"
-            }
-            return ("ledger", model)
-        }
-        if ShieldedHardwarePolicy.trezorUSBVendorIDs.contains(vendorID) {
-            let low = productName.lowercased()
-            let model: String = if low.contains("safe 5") || productID == 0x53C2 { "trezor_safe_5" }
-                else if low.contains("safe 3") { "trezor_safe_3" }
-                else if productID == 0x0001 || low.contains("one") { "trezor_one" }
-                else if productID == 0x53C1 { "trezor_model_t" }
-                else { "trezor_safe_3" }
-            return ("trezor", model)
-        }
-        return ("unknown", "unknown")
     }
 }
 
@@ -193,14 +168,14 @@ struct ShieldedWalletHardwareSheet: View {
                         Spacer(minLength: 6)
                         ShieldedCopyButton(text: challengeText, sensitive: false, label: "Copy").fixedSize()
                     }
-                    hexInputField("USB device Ethereum address", prompt: "0x… (EIP-55)", text: $deviceAddress, maxLength: 42, secure: false)
-                    hexInputField("USB personal_sign signature", prompt: "0x… (65-byte ECDSA)", text: $signatureHex, maxLength: 132, secure: true)
+                    hexInputField("USB device Ethereum address", prompt: "0x… (Ethereum address)", text: $deviceAddress, maxLength: 42, secure: false)
+                    hexInputField("Signed challenge from USB device", prompt: "0x… (132-character signature)", text: $signatureHex, maxLength: 132, secure: true)
                 } header: { Text("One-Time USB Signature Challenge") } footer: {
                     Text("Minimum versions enforced fail-closed: Ledger Eth App >= \(ShieldedHardwarePolicy.minLedgerEthereumApp.description), Nano X >= \(ShieldedHardwarePolicy.minLedgerNanoX.description), Trezor Safe 3/5 >= \(ShieldedHardwarePolicy.minTrezorSafe3.description).")
                 }
 
                 if let errorMessage { Section { ShieldedWalletProblemText(message: errorMessage) } }
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).textSelection(.enabled)
         } footer: {
             let reason = deriveDisabledReason
             let cancelBtn = Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(isDeriving).fixedSize()
@@ -252,7 +227,7 @@ struct ShieldedWalletHardwareSheet: View {
         if !EthereumAddressValidator.isValidAddress(addrTrim) { return "Enter a valid 42-character EIP-55 0x Ethereum address from your USB device." }
         let sigTrim = signatureHex.trimmingCharacters(in: .whitespacesAndNewlines)
         if !(sigTrim.hasPrefix("0x") && sigTrim.count == 132 && sigTrim.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }) {
-            return "Paste a valid 65-byte (132-character 0x…) hex personal_sign signature."
+            return "Paste the 132-character 0x… signature returned by your USB hardware wallet."
         }
         return nil
     }
@@ -312,8 +287,12 @@ struct ShieldedWalletHardwareSheet: View {
         } catch {
             guard scanSeq == seq else { return }
             usbDevices = hostDevices
-            errorMessage = "Engine device query failed: \(ShieldedWallet.message(for: error) ?? error.localizedDescription)"
+            errorMessage = "Couldn’t check connected USB hardware: \(displayError(error))"
         }
+    }
+
+    private func displayError(_ error: any Error) -> String {
+        HardwareHIDUXState.friendlyMessage(for: ShieldedWallet.message(for: error) ?? error.localizedDescription)
     }
 
     private func deriveAndSave() {
@@ -330,7 +309,7 @@ struct ShieldedWalletHardwareSheet: View {
         Task {
             defer { isDeriving = false }
             do { try await wallet.deriveAndSaveHardwareWallet(req); dismiss() }
-            catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription }
+            catch { errorMessage = displayError(error) }
         }
     }
 }
