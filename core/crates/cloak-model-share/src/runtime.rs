@@ -33,6 +33,9 @@ use crate::openface::{
 };
 use crate::pirateface::{PirateFacePackageRequest, fetch_pirateface_verified_package};
 use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
+use crate::storage_interop::{
+    CrossSeedIngestResult, CrossSeedMatchedFile, stage_cross_seed_package,
+};
 use crate::transport::{
     RqbitTransport, TorrentTransferStats, TransferMode, TransferSessionSpec, TransportCapabilities,
 };
@@ -489,6 +492,96 @@ impl ShareRuntimeManager {
             return Ok((synced_profile, synced_offline));
         }
         Ok((caller_profile, caller_offline))
+    }
+
+    /// Commits an opt-in D10-safe CoW-isolated cross-seed match (`clonefile`/`FICLONE`/atomic copy)
+    /// into Cloak's verified bundle store with zero network I/O and strict permissive-SPDX gating.
+    pub fn ingest_cross_seed_repo(
+        &self,
+        data_dir: &Path,
+        infohash_v2: &str,
+        matched_files: &[CrossSeedMatchedFile],
+    ) -> Result<CrossSeedIngestResult, OpenFaceError> {
+        let id = Uuid::new_v4();
+        let tmp_stage = data_dir
+            .join("model-share/staging")
+            .join(format!("crossseed-tmp-{}", id.simple()));
+        let staged = stage_cross_seed_package(data_dir, &tmp_stage, infohash_v2, matched_files);
+        let (pkg, cow_clones, atomic_copies) = match staged {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&tmp_stage);
+                return Err(err);
+            }
+        };
+
+        let commit_res = self.with_coordinator(data_dir, |coord| {
+            let plan = coord.plan_install(
+                &pkg.artifact,
+                &pkg.binding,
+                Some(&pkg.rights),
+                pkg.audited.trust_badge,
+                None,
+                true,
+            )?;
+            let avail = available_volume_bytes(data_dir)
+                .unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
+            let idem = format!("crossseed-{}-{}", pkg.audited.infohash_v1, id.simple());
+            let job = coord.start_install_job_with_id(
+                id,
+                &idem,
+                &plan,
+                ModelTransferSource::LocalImport,
+                avail,
+                true,
+                3600,
+            )?;
+            // Promote our isolated CoW staging tree into `job.staging_dir` on the same volume.
+            let _ = fs::remove_dir_all(&job.staging_dir);
+            if let Err(e) = fs::rename(&tmp_stage, &job.staging_dir) {
+                let _ = coord.cancel_job(&job.job_id);
+                let _ = coord.discard_staging(&job.job_id);
+                return Err(CoordinatorError::StorageIo(e.to_string()));
+            }
+            if let Err(e) = coord.store_share_permission(&pkg.artifact, &pkg.rights) {
+                let _ = coord.cancel_job(&job.job_id);
+                let _ = coord.discard_staging(&job.job_id);
+                return Err(e);
+            }
+            let inst = match coord.commit_staged_job(
+                &job.job_id,
+                &pkg.artifact,
+                &pkg.binding,
+                &pkg.torrent_bytes,
+                None,
+            ) {
+                Ok(inst) => inst,
+                Err(e) => {
+                    let _ = coord.cancel_job(&job.job_id);
+                    let _ = coord.discard_staging(&job.job_id);
+                    return Err(e);
+                }
+            };
+            coord.set_install_metadata(
+                &inst.install_id,
+                Some(pkg.audited.repo_id.clone()),
+                pkg.audited.license.clone(),
+            )?;
+            Ok(inst)
+        });
+        let _ = fs::remove_dir_all(&tmp_stage);
+        let inst = commit_res.map_err(|e| OpenFaceError::Transfer(e.to_string()))?;
+        Ok(CrossSeedIngestResult {
+            install_id: inst.install_id,
+            repo_id: pkg.audited.repo_id,
+            revision: pkg.audited.revision,
+            infohash_v1: pkg.audited.infohash_v1,
+            files_ingested: inst.files.len(),
+            total_bytes: inst.total_bytes,
+            cow_clones,
+            atomic_copies,
+            seeding_eligible: pkg.audited.seeding_eligible,
+        })
     }
 
     /// Starts a verified HTTPS (default) or opt-in confined P2P (`disable-upload`) download for an OpenFace repo.

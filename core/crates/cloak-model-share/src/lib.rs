@@ -7,10 +7,12 @@ pub mod coordinator;
 #[cfg(target_os = "linux")]
 pub mod linux_confine;
 pub mod openface;
+pub mod orgs;
 pub mod pirateface;
 pub mod runtime;
 pub mod sandbox;
 pub mod snapshot;
+pub mod storage_interop;
 pub mod transport;
 pub mod tuf_trust;
 pub mod worker_ipc;

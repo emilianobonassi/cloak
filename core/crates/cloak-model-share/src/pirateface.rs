@@ -163,6 +163,10 @@ pub struct PirateFaceSpotlight {
     pub size_bytes: u64,
     pub seeding_eligible: bool,
     pub openface_witness_verified: bool,
+    #[serde(default)]
+    pub is_official_org: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typosquat_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +194,10 @@ pub struct PirateFaceMakerModel {
     pub dht_seeders: u64,
     pub hf_backed: bool,
     pub openface_witness_verified: bool,
+    #[serde(default)]
+    pub is_official_org: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typosquat_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +280,10 @@ pub struct PirateFaceRepoLookup {
     pub python_warning_files: Vec<String>,
     pub seeding_eligible: bool,
     pub openface_witness_verified: bool,
+    #[serde(default)]
+    pub is_official_org: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typosquat_of: Option<String>,
     #[serde(default)]
     pub manifest_fingerprint: String,
     pub note: String,
@@ -467,6 +479,8 @@ pub async fn fetch_pirateface_home(
             let seeding_eligible = lic.as_deref().is_some_and(is_permissive_spdx_for_seeding);
             let openface_witness_verified =
                 snapshot_matches_spotlight(&openface_manifests, &s.repo_id, &s.infohash);
+            let is_official = crate::orgs::is_official_org(&s.repo_id);
+            let typosquat_of = crate::orgs::typosquat_target(&s.repo_id);
             PirateFaceSpotlight {
                 repo_id: s.repo_id,
                 infohash: s.infohash,
@@ -478,6 +492,8 @@ pub async fn fetch_pirateface_home(
                 size_bytes: s.size_bytes,
                 seeding_eligible,
                 openface_witness_verified,
+                is_official_org: is_official,
+                typosquat_of,
             }
         })
         .collect();
@@ -497,6 +513,8 @@ pub async fn fetch_pirateface_home(
         .map(|m| {
             let openface_witness_verified =
                 snapshot_matches_maker(&openface_manifests, &m.id, &m.revision);
+            let is_official = crate::orgs::is_official_org(&m.id);
+            let typosquat_of = crate::orgs::typosquat_target(&m.id);
             PirateFaceMakerModel {
                 repo_id: m.id,
                 author: m.author,
@@ -513,6 +531,8 @@ pub async fn fetch_pirateface_home(
                 dht_seeders: m.dht_seeders,
                 hf_backed: m.hf_backed,
                 openface_witness_verified,
+                is_official_org: is_official,
+                typosquat_of,
             }
         })
         .collect();
@@ -626,6 +646,8 @@ pub async fn lookup_pirateface_repo(
     let seeding_eligible = license.as_deref().is_some_and(is_permissive_spdx_for_seeding);
     let manifest_fingerprint =
         pirateface_manifest_fingerprint(&raw.repo_id, &raw.revision, &raw.infohash, &raw.files);
+    let is_official = crate::orgs::is_official_org(&raw.repo_id);
+    let typosquat_of = crate::orgs::typosquat_target(&raw.repo_id);
 
     Ok(PirateFaceRepoLookup {
         api_base: base,
@@ -648,6 +670,8 @@ pub async fn lookup_pirateface_repo(
         python_warning_files: audit.python_files,
         seeding_eligible,
         openface_witness_verified: openface_verified,
+        is_official_org: is_official,
+        typosquat_of,
         manifest_fingerprint,
         note: if openface_verified {
             "Listed on Pirate Face and cryptographically matched (revision, infohash, and file SHA-256s) against local OpenFace Ed25519 witness snapshot.".into()
@@ -1095,6 +1119,8 @@ pub fn build_pirateface_verified_package_from_parts(
         has_python_code: security.has_python_code,
         python_warning_files: security.python_files,
         verified_witness_labels: witness_labels,
+        is_official_org: crate::orgs::is_official_org(&lookup.repo_id),
+        typosquat_of: crate::orgs::typosquat_target(&lookup.repo_id),
         seeding_eligible,
         seeding_denial_reason: (!seeding_eligible).then(|| "License is not in Cloak's permissive seeding allowlist (download-only)".into()),
         summary: String::new(),

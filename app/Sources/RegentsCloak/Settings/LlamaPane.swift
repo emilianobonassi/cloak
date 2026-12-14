@@ -986,6 +986,8 @@ private struct PirateFaceHomeDTO: Decodable, Sendable {
         let sizeBytes: UInt64
         let seedingEligible: Bool
         let openfaceWitnessVerified: Bool
+        var isOfficialOrg: Bool? = nil
+        var typosquatOf: String? = nil
         var id: String { "\(repoId):\(infohash)" }
     }
     struct NeedsSeeder: Decodable, Identifiable, Sendable {
@@ -1009,6 +1011,8 @@ private struct PirateFaceHomeDTO: Decodable, Sendable {
         let dhtSeeders: UInt64
         let hfBacked: Bool
         let openfaceWitnessVerified: Bool
+        var isOfficialOrg: Bool? = nil
+        var typosquatOf: String? = nil
         var id: String { "\(repoId):\(revision)" }
     }
     let apiBase: String
@@ -1057,6 +1061,8 @@ private struct PirateFaceLookupDTO: Decodable, Sendable {
     let openfaceWitnessVerified: Bool
     let note: String
     var manifestFingerprint: String? = nil
+    var isOfficialOrg: Bool? = nil
+    var typosquatOf: String? = nil
 }
 
 private struct ModelShareStatusDTO: Decodable {
@@ -1102,6 +1108,8 @@ private struct OpenFaceBrowseDTO: Decodable, Sendable {
         var files: [File]?
         var downloadIssue: String?
         var validSignatureCount: Int?
+        var isOfficialOrg: Bool? = nil
+        var typosquatOf: String? = nil
         var id: String { selection?.id ?? "\(repoType):\(repoId):\(revision):\(infohashV1):\(torrentUrl)" }
         var issue: String? {
             if let downloadIssue { return downloadIssue }
@@ -1133,6 +1141,76 @@ private struct LocalTorrentInspectDTO: Decodable {
     struct Mag: Decodable { let infohashV1, trustBadge, note: String; let infohashV2, displayName: String?; let isHybridV2: Bool? }
     let kind: String; let torrent: Tor?; let magnet: Mag?
 }
+private struct HfCacheExportDTO: Decodable, Sendable {
+    let hubDir: String
+    let repoCacheDir: String
+    let blobsDir: String
+    let snapshotPath: String
+    let repoId: String
+    let revision: String
+    let filesWritten: Int
+    let totalBytes: UInt64
+    let cowClones: Int
+    let atomicCopies: Int
+    let refUpdated: Bool
+}
+private struct DiscoveredModelRootDTO: Decodable, Identifiable, Sendable {
+    let label: String
+    let path: String
+    var id: String { path }
+}
+private struct CrossSeedMatchedFileDTO: Codable, Identifiable, Sendable {
+    let manifestPath: String
+    let localPath: String
+    let sizeBytes: UInt64
+    let sha256: String
+    var id: String { "\(manifestPath):\(sha256)" }
+}
+private struct CrossSeedRepoMatchDTO: Decodable, Identifiable, Sendable {
+    let repoId: String
+    let repoType: String
+    let revision: String
+    let infohashV1: String
+    let infohashV2: String
+    let license: String?
+    let isOfficialOrg: Bool
+    let typosquatOf: String?
+    let seedingEligible: Bool
+    let seedingDenialReason: String?
+    let fullMatch: Bool
+    let alreadyInstalled: Bool
+    let matchedFiles: [CrossSeedMatchedFileDTO]
+    let matchedBytes: UInt64
+    let totalFiles: Int
+    let totalBytes: UInt64
+    var id: String { "\(infohashV2):\(revision)" }
+}
+private struct CrossSeedScanStatsDTO: Decodable, Sendable {
+    let filesVisited: Int
+    let sizeCandidates: Int
+    let filesHashed: Int
+    let cacheHits: Int
+    let bytesHashed: UInt64
+    let matchedRepos: Int
+    let fullRepos: Int
+    let matchedBytes: UInt64
+}
+private struct CrossSeedScanResultDTO: Decodable, Sendable {
+    let matches: [CrossSeedRepoMatchDTO]
+    let stats: CrossSeedScanStatsDTO
+    let scannedDirs: [String]
+}
+private struct CrossSeedIngestDTO: Decodable, Sendable {
+    let installId: String
+    let repoId: String
+    let revision: String
+    let infohashV1: String
+    let filesIngested: Int
+    let totalBytes: UInt64
+    let cowClones: Int
+    let atomicCopies: Int
+    let seedingEligible: Bool
+}
 
 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 enum BreakUIFixtureMode: String, CaseIterable, Identifiable {
@@ -1163,6 +1241,7 @@ struct ModelSharingSection: View {
     @State private var searchQuery = ""
     @State private var healthFilter = "all"
     @State private var safeOnly = true
+    @State private var officialOnly = false
     @State private var browseResult: OpenFaceBrowseDTO?
     @State private var browseState = SwarmBrowseState<OpenFaceBrowseDTO.Item>()
     @State private var installsLimit = 8
@@ -1192,6 +1271,17 @@ struct ModelSharingSection: View {
     @State private var pirateFaceError: String?
     @State private var pirateFaceState = SwarmPirateFaceLookupState<PirateFaceLookupDTO>()
     @State private var startingPirateFaceRepos = Set<String>()
+    @State private var exportingHfInstallIDs = Set<String>()
+    @State private var crossSeedExpanded = false
+    @State private var crossSeedRoots: [DiscoveredModelRootDTO] = []
+    @State private var crossSeedSelectedPaths = Set<String>()
+    @State private var crossSeedCustomDir = ""
+    @State private var crossSeedLoadingRoots = false
+    @State private var crossSeedScanning = false
+    @State private var crossSeedScanSeq = 0
+    @State private var crossSeedScanResult: CrossSeedScanResultDTO?
+    @State private var crossSeedIngestingV2 = Set<String>()
+    @State private var crossSeedError: String?
     @State private var confirmExternalURL: URL?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private let pinnedBreakUIMode: Bool
@@ -1269,8 +1359,17 @@ struct ModelSharingSection: View {
             offlineSnapshotOnly: offlineSnapshotOnly,
             searchQuery: searchQuery,
             healthFilter: healthFilter,
-            safeOnly: safeOnly
+            safeOnly: safeOnly,
+            officialOnly: officialOnly
         )
+    }
+    private var effectiveCrossSeedDirs: [String] {
+        var dirs = crossSeedRoots.map(\.path).filter { crossSeedSelectedPaths.contains($0) }
+        let custom = crossSeedCustomDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty && !dirs.contains(custom) {
+            dirs.append(custom)
+        }
+        return dirs
     }
     private var activePirateFaceLookup: PirateFaceLookupDTO? {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -1412,6 +1511,18 @@ struct ModelSharingSection: View {
     }
 
     @ViewBuilder
+    private func orgTrustBadges(isOfficial: Bool?, typosquatOf: String?) -> some View {
+        if isOfficial == true {
+            StatusPill("Official Org", .ready).fixedSize()
+                .help("Published under an official upstream organization allowlisted in OpenFace v0.4.0.")
+        }
+        if let target = typosquatOf?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            StatusPill("Caution: Looks like \(target)", .attention).fixedSize()
+                .help("Organization name closely resembles official org \(target). Verify the publisher before downloading or running.")
+        }
+    }
+
+    @ViewBuilder
     private func openFaceItemRow(_ item: OpenFaceBrowseDTO.Item) -> some View {
         let active = inProgress(item.infohashV1)
         let peerReason = item.locallyVerifiedWitnesses == 0 ? "P2P requires an approved OpenFace signature." : peerIssue
@@ -1485,6 +1596,7 @@ struct ModelSharingSection: View {
                 }.font(.caption)
             }
             TMFlowLayout(spacing: 6) {
+                orgTrustBadges(isOfficial: item.isOfficialOrg, typosquatOf: item.typosquatOf)
                 if cleanHealth.isEmpty { Text("Availability unknown").font(.caption2).foregroundStyle(.secondary).fixedSize() }
                 else { StatusPill(cleanHealth.capitalized, cleanHealth.lowercased() == "endangered" ? .attention : .ready).fixedSize() }
                 if !item.pickleWarningFiles.isEmpty { StatusPill("Caution: Pickle (\(item.pickleWarningFiles.count.formatted()))", .attention).fixedSize() }
@@ -1495,7 +1607,7 @@ struct ModelSharingSection: View {
                 Text(verbatim: "License: \(cleanLicense.isEmpty ? "Unspecified (download-only)" : cleanLicense)")
                     .font(.caption2).foregroundStyle(item.seedingEligible ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: plural(item.seederCount, "seeder", "seeders")).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                Text(verbatim: SwarmClientLogic.seederClarityLabel(item.seederCount)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 Group {
                     if item.locallyVerifiedWitnesses > 0 {
                         Text(verbatim: pluralInt(item.locallyVerifiedWitnesses, "approved witness", "approved witnesses"))
@@ -1640,6 +1752,7 @@ struct ModelSharingSection: View {
                                 ProgressView(value: Double(sp.progressPct), total: 100.0)
                                     .controlSize(.mini)
                                 TMFlowLayout(spacing: 6) {
+                                    orgTrustBadges(isOfficial: sp.isOfficialOrg, typosquatOf: sp.typosquatOf)
                                     Text(verbatim: "\(sp.seeders.formatted()) / \(sp.targetSeeders.formatted()) seeders (\(sp.progressPct)%)")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
@@ -1744,6 +1857,7 @@ struct ModelSharingSection: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             TMFlowLayout(spacing: 6) {
+                orgTrustBadges(isOfficial: lookup.isOfficialOrg, typosquatOf: lookup.typosquatOf)
                 StatusPill(
                     lookup.openfaceWitnessVerified ? "OpenFace Witnessed" : "Pirate Face · SHA-256 Verified",
                     lookup.openfaceWitnessVerified ? .ready : .off
@@ -1849,6 +1963,8 @@ struct ModelSharingSection: View {
                 }.labelsHidden().controlSize(.small).fixedSize()
                 Toggle("Hide pickle & Python code", isOn: $safeOnly).toggleStyle(.checkbox).controlSize(.small).fixedSize()
                     .help("Hide repositories with legacy Python pickle files (.bin/.pt/.pkl/.ckpt) or executable Python code (.py)")
+                Toggle("Official orgs only", isOn: $officialOnly).toggleStyle(.checkbox).controlSize(.small).fixedSize()
+                    .help("Filter to verified upstream model organizations (Qwen, Meta, DeepSeek, Mistral, Google, Hugging Face, etc.)")
             }
             TMFlowLayout(spacing: 6) {
                 Button("openface.co") {
@@ -1931,7 +2047,7 @@ struct ModelSharingSection: View {
                         .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if res.items.isEmpty {
-                    let hint = (safeOnly || healthFilter != "all") ? " Try showing pickle/Python files or switching health to All." : ""
+                    let hint = (safeOnly || officialOnly || healthFilter != "all") ? " Try turning off Official orgs only, showing pickle/Python files, or switching health to All." : ""
                     let q = searchQuery.trimmingCharacters(in: .whitespaces)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: "No listings on this page matched\(q.isEmpty ? "" : " \"\(q)\"").\(hint)")
@@ -2071,6 +2187,7 @@ struct ModelSharingSection: View {
                     let blockReason = blocks[inst.installId]?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let seedActive = isSeedActive(inst.installId)
                     let seedStarting = startingSeedIDs.contains(inst.installId)
+                    let exportingHf = exportingHfInstallIDs.contains(inst.installId)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: inst.identity).font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         TMFlowLayout(spacing: 6) {
@@ -2078,6 +2195,11 @@ struct ModelSharingSection: View {
                             Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: inst.runtimeViewDir) } label: {
                                 Label("Reveal", systemImage: "folder")
                             }.buttonStyle(.borderless).controlSize(.mini).fixedSize().help("Reveal verified runtime folder in Finder")
+                            Button(exportingHf ? "Exporting…" : "Export to HF Cache") {
+                                exportInstallToHfCache(installID: inst.installId)
+                            }
+                            .controlSize(.mini).fixedSize().disabled(exportingHf || !isLiveFixtureMode)
+                            .help("Export verified files into your Hugging Face cache (~/.cache/huggingface/hub) using zero-extra-space APFS clones so vllm, transformers, and mlx work offline.")
                             Button(seedStarting ? "Starting…" : (seedActive ? "Seeding" : "Seed (1 MiB/s)")) { pendingSeed = inst }
                                 .controlSize(.mini).fixedSize().disabled(!canSeed || seedActive || (blockReason != nil && !blockReason!.isEmpty))
                                 .accessibilityLabel("Seed \(inst.identity) at up to 1 MiB/s")
@@ -2090,6 +2212,103 @@ struct ModelSharingSection: View {
                 PagedListFooter(total: sorted.count, visible: $installsLimit, step: 12, noun: "bundles", style: .borderless)
             }
         }
+    }
+
+    @ViewBuilder
+    private var crossSeedBlock: some View {
+        DisclosureGroup("Cross-Seed Local Weights (Zero-Copy APFS)", isExpanded: $crossSeedExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Scan opt-in local AI caches (Hugging Face, Ollama, LM Studio, llama.cpp, ComfyUI, ModelScope, or an external drive) by exact SHA-256 against your local OpenFace snapshot. Complete permissive-license matches stage into Cloak using isolated APFS copy-on-write clones (0 extra disk blocks, never linked to writable caches). Seeding stays OFF until you start it.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if activeSnapshotInfo == nil {
+                    Text("Sync Local Snapshot above first so Cloak can match your local weights offline with zero network egress.")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                if crossSeedLoadingRoots {
+                    ProgressView("Discovering local AI model folders…").controlSize(.small)
+                } else if crossSeedRoots.isEmpty {
+                    Text("No standard local AI cache folders found yet. Enter a custom folder path below or click Refresh Folders.")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(crossSeedRoots) { root in
+                            Toggle(isOn: Binding(
+                                get: { crossSeedSelectedPaths.contains(root.path) },
+                                set: { checked in
+                                    if checked { crossSeedSelectedPaths.insert(root.path) }
+                                    else { crossSeedSelectedPaths.remove(root.path) }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: root.label).font(.caption.weight(.medium))
+                                    Text(verbatim: root.path).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.checkbox).controlSize(.small)
+                        }
+                    }
+                }
+                HStack(spacing: 6) {
+                    TextField("Extra folder", text: $crossSeedCustomDir, prompt: Text("Optional extra folder (e.g. /Volumes/Models)"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).font(.caption2.monospaced()).multilineTextAlignment(.leading)
+                    Button("Refresh Folders") { loadCrossSeedRoots() }
+                        .controlSize(.mini).fixedSize().disabled(crossSeedLoadingRoots || !isLiveFixtureMode)
+                    Button(crossSeedScanning ? "Scanning…" : "Scan Selected (Offline)") { scanCrossSeedDirs() }
+                        .controlSize(.mini).fixedSize()
+                        .disabled(crossSeedScanning || !isLiveFixtureMode || effectiveCrossSeedDirs.isEmpty)
+                }
+                if let err = crossSeedError {
+                    Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                if let res = crossSeedScanResult {
+                    Text(verbatim: "Scanned \(pluralInt(res.stats.filesVisited, "file", "files")) · \(res.stats.filesHashed.formatted()) hashed · \(res.stats.cacheHits.formatted()) cached · \(pluralInt(res.stats.fullRepos, "complete match", "complete matches"))")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if res.matches.isEmpty {
+                        Text("No verified OpenFace model weights matched in the selected folders.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(res.matches.prefix(15)) { m in
+                            let ingesting = crossSeedIngestingV2.contains(m.infohashV2)
+                            let cleanLic = m.license?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: m.repoId).font(.caption.weight(.semibold))
+                                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                TMFlowLayout(spacing: 6) {
+                                    orgTrustBadges(isOfficial: m.isOfficialOrg, typosquatOf: m.typosquatOf)
+                                    StatusPill(
+                                        m.fullMatch ? "Complete (\(m.matchedFiles.count)/\(m.totalFiles))" : "Partial (\(m.matchedFiles.count)/\(m.totalFiles))",
+                                        m.fullMatch ? .ready : .off
+                                    ).fixedSize()
+                                    Text(verbatim: "\(fmtBytes(m.matchedBytes)) · \(cleanLic.isEmpty ? "License unspecified" : cleanLic)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(m.seedingEligible ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                                        .fixedSize()
+                                    if m.alreadyInstalled {
+                                        StatusPill("In Cloak Bundles", .ready).fixedSize()
+                                    } else if m.fullMatch && m.seedingEligible {
+                                        Button(ingesting ? "Staging…" : "Stage CoW Copy") {
+                                            ingestCrossSeedMatch(m)
+                                        }
+                                        .controlSize(.mini).fixedSize().disabled(ingesting || !isLiveFixtureMode)
+                                        .help("Clone verified files into Cloak's isolated bundle store via APFS copy-on-write and verify exact SHA-256 & hybrid infohash.")
+                                    } else if !m.fullMatch {
+                                        Text("Partial match (complete repo required)").font(.caption2).foregroundStyle(.secondary)
+                                    } else {
+                                        Text(verbatim: m.seedingDenialReason ?? "Not eligible for seeding")
+                                            .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
+            .padding(.top, 4)
+        }
+        .font(.caption.weight(.medium))
     }
 
     @ViewBuilder
@@ -2245,11 +2464,12 @@ struct ModelSharingSection: View {
                 if (activeStatus?.liveTransfers ?? []).filter({ !dismissed.contains($0.id) }).isEmpty
                     && checking.isEmpty
                     && (activeStatus?.coordinator.installs ?? [:]).isEmpty {
-                    Text("No active transfers or verified local swarm bundles yet. Browse above or inspect a local .torrent below.")
+                    Text("No active transfers or verified local swarm bundles yet. Browse above, cross-seed existing local weights below, or inspect a local .torrent.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     activeAndCommittedBlock
                 }
+                crossSeedBlock
             } header: { Text("Transfers & Verified Local Bundles") }
             Section { inspectAndLinksBlock } header: { Text("Offline Inspect & Ecosystem") }
         } else {
@@ -2259,6 +2479,7 @@ struct ModelSharingSection: View {
                         postureAndSpotlightBlock
                         openFaceBrowserBlock
                         activeAndCommittedBlock
+                        crossSeedBlock
                         inspectAndLinksBlock
                     }.padding(.vertical, 4)
                 } label: {
@@ -2301,6 +2522,12 @@ struct ModelSharingSection: View {
                 .onChange(of: searchQuery) { invalidateBrowseIfQueryChanged() }
                 .onChange(of: healthFilter) { invalidateBrowseIfQueryChanged() }
                 .onChange(of: safeOnly) { invalidateBrowseIfQueryChanged() }
+                .onChange(of: officialOnly) { invalidateBrowseIfQueryChanged() }
+                .onChange(of: crossSeedExpanded) { _, isOpen in
+                    if isOpen && crossSeedRoots.isEmpty && !crossSeedLoadingRoots && isLiveFixtureMode {
+                        loadCrossSeedRoots()
+                    }
+                }
                 .onChange(of: inspectInput) {
                     inspectSeq += 1
                     inspectResult = nil
@@ -2428,7 +2655,8 @@ struct ModelSharingSection: View {
             offlineSnapshotOnly: offlineSnapshotOnly,
             searchQuery: searchQuery,
             healthFilter: health,
-            safeOnly: newSafeOnly ?? safeOnly
+            safeOnly: newSafeOnly ?? safeOnly,
+            officialOnly: officialOnly
         )
         if canBrowseCatalog {
             browseOpenFace(append: false, overrideQueryKey: targetKey)
@@ -2452,6 +2680,7 @@ struct ModelSharingSection: View {
             let query: String
             let health: String?
             let safeOnly: Bool
+            let officialOnly: Bool
             let limit: Int
             let offset: Int
             let securityProfile: String
@@ -2466,6 +2695,7 @@ struct ModelSharingSection: View {
             query: queryKey.searchQuery,
             health: queryKey.healthFilter == "all" ? nil : queryKey.healthFilter,
             safeOnly: queryKey.safeOnly,
+            officialOnly: queryKey.officialOnly,
             limit: requestWindow.limit,
             offset: requestWindow.offset,
             securityProfile: settings.securityProfile.rawValue,
@@ -2723,6 +2953,98 @@ struct ModelSharingSection: View {
         }
     }
 
+    private func exportInstallToHfCache(installID: String) {
+        guard !exportingHfInstallIDs.contains(installID) else { return }
+        actionError = nil; actionMessage = nil
+        exportingHfInstallIDs.insert(installID)
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let installId: String
+            let preserveExistingRef: Bool
+        }
+        let req = Req(dataDir: Launch.layout.support.path, installId: installID, preserveExistingRef: false)
+        invokeShareFFI("models.share_export_hf_cache", params: req) { (res: Result<HfCacheExportDTO, Error>) in
+            exportingHfInstallIDs.remove(installID)
+            switch res {
+            case .success(let exported):
+                let modeSummary = exported.cowClones > 0
+                    ? "\(pluralInt(exported.cowClones, "APFS clone", "APFS clones")) (0 extra blocks)"
+                    : pluralInt(exported.filesWritten, "file", "files")
+                actionMessage = "Exported \(exported.repoId) to HF cache (\(modeSummary)): \(exported.snapshotPath)"
+            case .failure(let err):
+                actionError = "HF cache export failed: \(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadCrossSeedRoots() {
+        crossSeedLoadingRoots = true
+        crossSeedError = nil
+        struct Req: Encodable, Sendable {}
+        invokeShareFFI("models.cross_seed_roots", params: Req(), priority: .utility) { (res: Result<[DiscoveredModelRootDTO], Error>) in
+            crossSeedLoadingRoots = false
+            switch res {
+            case .success(let roots):
+                crossSeedRoots = roots
+                if crossSeedSelectedPaths.isEmpty {
+                    crossSeedSelectedPaths = Set(roots.map(\.path))
+                }
+            case .failure(let err):
+                crossSeedError = err.localizedDescription
+            }
+        }
+    }
+
+    private func scanCrossSeedDirs() {
+        let dirs = effectiveCrossSeedDirs
+        guard !dirs.isEmpty else { return }
+        crossSeedScanSeq += 1
+        let seq = crossSeedScanSeq
+        crossSeedScanning = true
+        crossSeedError = nil
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let dirs: [String]
+        }
+        let req = Req(dataDir: Launch.layout.support.path, dirs: dirs)
+        invokeShareFFI("models.cross_seed_scan", params: req) { (res: Result<CrossSeedScanResultDTO, Error>) in
+            guard seq == crossSeedScanSeq else { return }
+            crossSeedScanning = false
+            switch res {
+            case .success(let result):
+                crossSeedScanResult = result
+            case .failure(let err):
+                crossSeedError = err.localizedDescription
+            }
+        }
+    }
+
+    private func ingestCrossSeedMatch(_ match: CrossSeedRepoMatchDTO) {
+        guard !crossSeedIngestingV2.contains(match.infohashV2) else { return }
+        crossSeedIngestingV2.insert(match.infohashV2)
+        crossSeedError = nil
+        actionError = nil
+        actionMessage = nil
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let infohashV2: String
+            let matchedFiles: [CrossSeedMatchedFileDTO]
+        }
+        let req = Req(dataDir: Launch.layout.support.path, infohashV2: match.infohashV2, matchedFiles: match.matchedFiles)
+        invokeShareFFI("models.cross_seed_ingest", params: req) { (res: Result<CrossSeedIngestDTO, Error>) in
+            crossSeedIngestingV2.remove(match.infohashV2)
+            switch res {
+            case .success(let ingested):
+                let mode = ingested.cowClones > 0 ? "\(pluralInt(ingested.cowClones, "APFS clone", "APFS clones"))" : pluralInt(ingested.filesIngested, "file", "files")
+                actionMessage = "Staged \(ingested.repoId) into Verified Local Bundles (\(mode)). Seeding stays off until you start it."
+                loadStatus()
+                scanCrossSeedDirs()
+            case .failure(let err):
+                crossSeedError = err.localizedDescription
+            }
+        }
+    }
+
     private func stopTransfer(id: String?) {
         if let id {
             guard !stoppingIDs.contains(id) else { return }
@@ -2821,7 +3143,8 @@ struct ModelSharingSection: View {
         seeders: UInt64, trackerSeeders: UInt64? = nil, files: Int = 1, witnesses: Int = 1,
         formats: [String] = ["gguf"], pickles: [String] = [], pythonFiles: [String] = [],
         witnessLabels: [String] = ["openface-witness-1"], seeding: Bool = true,
-        mirrorUrl: String = "https://openface.co", includeFileList: Bool = false
+        mirrorUrl: String = "https://openface.co", includeFileList: Bool = false,
+        isOfficialOrg: Bool? = nil, typosquatOf: String? = nil
     ) -> OpenFaceBrowseDTO.Item {
         let sel = includeFileList ? OpenFaceSelection(id: "sel-\(h1)", mirrorUrl: mirrorUrl, repoType: "model", repoId: repoId, revision: rev, subset: "", partIndex: 0, partTotal: 0, archiveOnly: true, trustPolicyVersion: "openface-witness-v2", infohashV1: h1, infohashV2: h2, manifestSha256: h2, signedPayloadSha256: h2) : nil
         let fileRows: [OpenFaceBrowseDTO.File]? = includeFileList ? (1...files).map { idx in
@@ -2835,7 +3158,7 @@ struct ModelSharingSection: View {
             let size = idx == 2 && formats.contains("gguf") ? max(1, bytes / UInt64(max(1, files))) * 2 : max(1, bytes / UInt64(max(1, files)))
             return .init(path: path, sha256: String(format: "%064x", idx), url: "\(upstream)/resolve/\(rev)/\(path)", size: size)
         } : nil
-        return .init(repoId: repoId, repoType: "model", revision: rev, upstreamUrl: upstream, infohashV1: h1, infohashV2: h2, health: health, trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: torrentUrl, license: license, seedingDenialReason: denial, totalSizeBytes: bytes, seederCount: seeders, trackerSeeders: trackerSeeders ?? seeders, fileCount: files, locallyVerifiedWitnesses: witnesses, formats: formats, pickleWarningFiles: pickles, hasTorrentBlob: true, seedingEligible: seeding, hasPythonCode: !pythonFiles.isEmpty, pythonWarningFiles: pythonFiles, verifiedWitnessLabels: witnesses > 0 ? witnessLabels : [], selection: sel, files: fileRows, downloadIssue: nil, validSignatureCount: witnesses > 0 ? witnesses : 1)
+        return .init(repoId: repoId, repoType: "model", revision: rev, upstreamUrl: upstream, infohashV1: h1, infohashV2: h2, health: health, trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: torrentUrl, license: license, seedingDenialReason: denial, totalSizeBytes: bytes, seederCount: seeders, trackerSeeders: trackerSeeders ?? seeders, fileCount: files, locallyVerifiedWitnesses: witnesses, formats: formats, pickleWarningFiles: pickles, hasTorrentBlob: true, seedingEligible: seeding, hasPythonCode: !pythonFiles.isEmpty, pythonWarningFiles: pythonFiles, verifiedWitnessLabels: witnesses > 0 ? witnessLabels : [], selection: sel, files: fileRows, downloadIssue: nil, validSignatureCount: witnesses > 0 ? witnesses : 1, isOfficialOrg: isOfficialOrg, typosquatOf: typosquatOf)
     }
     private static func syntheticBrowse(mode: BreakUIFixtureMode) -> OpenFaceBrowseDTO {
         let note = "Dev fixture (\(mode.rawValue)) — exercises /break-ui catalog states."
@@ -2850,12 +3173,12 @@ struct ModelSharingSection: View {
         case .demo:
             return OpenFaceBrowseDTO(mirrorUrl: "https://openface.co", note: "Demo fixture — OpenFace witnessed mirrors & Pirate Face Spotlight seeding campaigns.", total: 428, stats: .init(verified_repos: 428, endangered_count: 37, active_swarm_seeders: 1_842), items: [
                 syntheticItem(repoId: "LYSIOS/Inkling-2-Mini-OBLITERATED", rev: r40("4"), upstream: "https://huggingface.co/LYSIOS/Inkling-2-Mini-OBLITERATED", h1: r40("4"), h2: r64("4"), health: "healthy", torrentUrl: "https://openface.co/api/v1/torrents/4.torrent", license: "Apache-2.0", bytes: 6_140_000_000, seeders: 113, files: 5, witnesses: 2, formats: ["gguf", "safetensors"], witnessLabels: ["openface-witness-1", "openface-epyc-datasets"], includeFileList: true),
-                syntheticItem(repoId: "Qwen/Qwen3.5-4B-MLX-4bit", rev: r40("5"), upstream: "https://huggingface.co/Qwen/Qwen3.5-4B-MLX-4bit", h1: r40("5"), h2: r64("5"), health: "endangered", torrentUrl: "https://openface.co/api/v1/torrents/5.torrent", license: "Apache-2.0", bytes: 2_680_000_000, seeders: 2, files: 4, witnesses: 2, formats: ["safetensors"], includeFileList: true),
+                syntheticItem(repoId: "Qwen/Qwen3.5-4B-MLX-4bit", rev: r40("5"), upstream: "https://huggingface.co/Qwen/Qwen3.5-4B-MLX-4bit", h1: r40("5"), h2: r64("5"), health: "endangered", torrentUrl: "https://openface.co/api/v1/torrents/5.torrent", license: "Apache-2.0", bytes: 2_680_000_000, seeders: 0, files: 4, witnesses: 2, formats: ["safetensors"], includeFileList: true, isOfficialOrg: true),
             ])
         case .worst:
             return OpenFaceBrowseDTO(mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", note: note, total: 1_000_000, stats: .init(verified_repos: 1_000_000, endangered_count: 12_840, active_swarm_seeders: 999_999), items: [
-                syntheticItem(repoId: "northwind-ai-research-collective/Qwen3.8-235B-A22B-Instruct-Benachrichtigungseinstellungen-GGUF-Q4_K_M-FINAL-revised-v12", rev: r40("a"), upstream: "https://huggingface.co/example", h1: r40("a"), h2: r64("b"), health: "endangered", torrentUrl: "https://example.test/t.torrent", license: "   \t  ", denial: "missing", bytes: 498_474_749_563, seeders: 1_000_000, files: 60, witnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], pythonFiles: ["modeling_custom.py", "configuration_custom.py"], seeding: false, mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", includeFileList: true),
-                syntheticItem(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-model-<script>alert(1)</script>", rev: r40("c"), upstream: "https://huggingface.co/example2", h1: r40("c"), h2: r64("d"), health: "   ", torrentUrl: "https://example.test/t2.torrent", license: nil, bytes: 0, seeders: 1, trackerSeeders: 0, files: 1, witnesses: 2, formats: [], witnessLabels: ["openface-witness-1", "openface-epyc-datasets"], seeding: false, includeFileList: true),
+                syntheticItem(repoId: "qwen-official/Qwen3.8-235B-A22B-Instruct-Benachrichtigungseinstellungen-GGUF-Q4_K_M-FINAL-revised-v12", rev: r40("a"), upstream: "https://huggingface.co/example", h1: r40("a"), h2: r64("b"), health: "endangered", torrentUrl: "https://example.test/t.torrent", license: "   \t  ", denial: "missing", bytes: 498_474_749_563, seeders: 1_000_000, files: 60, witnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], pythonFiles: ["modeling_custom.py", "configuration_custom.py"], seeding: false, mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", includeFileList: true, isOfficialOrg: false, typosquatOf: "Qwen"),
+                syntheticItem(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-model-<script>alert(1)</script>", rev: r40("c"), upstream: "https://huggingface.co/example2", h1: r40("c"), h2: r64("d"), health: "   ", torrentUrl: "https://example.test/t2.torrent", license: nil, bytes: 0, seeders: 0, trackerSeeders: 0, files: 1, witnesses: 2, formats: [], witnessLabels: ["openface-witness-1", "openface-epyc-datasets"], seeding: false, includeFileList: true),
             ])
         case .many, .live:
             let rev40 = r40("f")
@@ -2935,7 +3258,7 @@ struct ModelSharingSection: View {
                 viaTor: true,
                 spotlights: [
                     .init(repoId: "OBLITERATUS/Inkling-2-Mini-OBLITERATED", infohash: String(repeating: "4", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "4", count: 40))", license: "Apache-2.0", seeders: 121, targetSeeders: 1_000, progressPct: 12, sizeBytes: 6_140_000_000, seedingEligible: true, openfaceWitnessVerified: true),
-                    .init(repoId: "Qwen/Qwen4-35B-A3B", infohash: String(repeating: "5", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "5", count: 40))", license: "Apache-2.0", seeders: 312, targetSeeders: 1_000, progressPct: 31, sizeBytes: 22_400_000_000, seedingEligible: true, openfaceWitnessVerified: false),
+                    .init(repoId: "Qwen/Qwen4-35B-A3B", infohash: String(repeating: "5", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "5", count: 40))", license: "Apache-2.0", seeders: 312, targetSeeders: 1_000, progressPct: 31, sizeBytes: 22_400_000_000, seedingEligible: true, openfaceWitnessVerified: false, isOfficialOrg: true),
                 ],
                 needsSeeders: [
                     .init(repoId: "Qwen/Qwen3.5-4B-MLX-4bit", requestCount: 19),
@@ -2949,7 +3272,7 @@ struct ModelSharingSection: View {
                 apiBase: "https://pirateface.co",
                 viaTor: true,
                 spotlights: [
-                    .init(repoId: "northwind-ai-research-collective/Inkling-2-Mini-Benachrichtigungseinstellungen-<script>alert(1)</script>", infohash: String(repeating: "a", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))", license: "   ", seeders: 999_999, targetSeeders: 1_000_000, progressPct: 99, sizeBytes: 498_474_749_563, seedingEligible: false, openfaceWitnessVerified: false),
+                    .init(repoId: "qwen-official/Inkling-2-Mini-Benachrichtigungseinstellungen-<script>alert(1)</script>", infohash: String(repeating: "a", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))", license: "   ", seeders: 999_999, targetSeeders: 1_000_000, progressPct: 99, sizeBytes: 498_474_749_563, seedingEligible: false, openfaceWitnessVerified: false, isOfficialOrg: false, typosquatOf: "Qwen"),
                     .init(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-👩🏽‍💻-OBLITERATED", infohash: String(repeating: "b", count: 40), magnet: "magnet:?xt=urn:btih:\(String(repeating: "b", count: 40))", license: "Apache-2.0", seeders: 2, targetSeeders: 100, progressPct: 2, sizeBytes: 0, seedingEligible: true, openfaceWitnessVerified: true),
                 ],
                 needsSeeders: [
@@ -2996,7 +3319,9 @@ struct ModelSharingSection: View {
             pythonWarningFiles: isWorst ? ["modeling_custom.py"] : [],
             seedingEligible: !isWorst,
             openfaceWitnessVerified: !isWorst,
-            note: isWorst ? "Worst-case Pirate Face quant inspection fixture." : "Listed on Pirate Face and cross-verified in local OpenFace Ed25519 witness snapshot."
+            note: isWorst ? "Worst-case Pirate Face quant inspection fixture." : "Listed on Pirate Face and cross-verified in local OpenFace Ed25519 witness snapshot.",
+            isOfficialOrg: false,
+            typosquatOf: isWorst ? "Qwen" : nil
         )
     }
 

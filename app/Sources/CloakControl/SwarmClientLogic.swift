@@ -65,6 +65,7 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
     public let searchQuery: String
     public let healthFilter: String
     public let safeOnly: Bool
+    public let officialOnly: Bool
 
     public init(
         mirrorURL: String,
@@ -72,7 +73,8 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
         offlineSnapshotOnly: Bool,
         searchQuery: String,
         healthFilter: String,
-        safeOnly: Bool
+        safeOnly: Bool,
+        officialOnly: Bool = false
     ) {
         self.mirrorURL = mirrorURL
         self.useTorControlPlane = useTorControlPlane
@@ -80,6 +82,7 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
         self.searchQuery = searchQuery
         self.healthFilter = healthFilter
         self.safeOnly = safeOnly
+        self.officialOnly = officialOnly
     }
 }
 
@@ -341,6 +344,15 @@ public enum SwarmClientLogic {
     /// Identifies FFI error codes indicating a Pirate Face listing drifted between inspection and download.
     public static func isPirateFaceCatalogChangedErrorCode(_ code: String?) -> Bool {
         code == "pirateface_catalog_changed"
+    }
+
+    /// OpenFace v0.4.0 Day-1 WebSeed clarity: never display `0 seeders` as if an archive were
+    /// unpullable when verified HTTPS WebSeeds remain available.
+    public static func seederClarityLabel(_ seederCount: UInt64) -> String {
+        if seederCount == 0 {
+            return "0 P2P · Verified HTTPS WebSeed active"
+        }
+        return "\(seederCount.formatted()) \(seederCount == 1 ? "seeder" : "seeders")"
     }
 
     /// Parses `<prefix>-NNNNN-of-MMMMM.gguf` (case-insensitive) while rejecting `mmproj`/`imatrix`
