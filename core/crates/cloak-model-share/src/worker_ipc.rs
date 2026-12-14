@@ -13,8 +13,7 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
-use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::process::Child;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
 use crate::sandbox::SandboxConfig;
@@ -116,7 +115,10 @@ pub struct WorkerLaunchConfig {
 }
 
 pub struct WorkerClientHandle {
+    #[cfg(unix)]
     child: Child,
+    #[cfg(windows)]
+    child: Option<cloak_win_sandbox::ConfinedWinChild>,
     nonce: String,
     job_id: String,
     pub worker_pid: u32,
@@ -126,6 +128,49 @@ pub struct WorkerClientHandle {
     stdin: ChildStdin,
     #[cfg(unix)]
     stdout: BufReader<ChildStdout>,
+    #[cfg(windows)]
+    stdin: Option<std::fs::File>,
+    #[cfg(windows)]
+    stdout: Option<std::io::BufReader<std::fs::File>>,
+}
+
+#[cfg(any(unix, windows))]
+async fn complete_worker_handshake(
+    mut handle: WorkerClientHandle,
+    nonce: String,
+    job_id: String,
+) -> Result<WorkerClientHandle, WorkerIpcError> {
+    let ack = match handle.send_request(&WorkerIpcRequest::Handshake { nonce: nonce.clone(), job_id }).await {
+        Ok(ack) => ack,
+        Err(e) => {
+            let _ = handle.force_stop().await;
+            return Err(e);
+        }
+    };
+    match ack {
+        WorkerIpcResponse::HandshakeAck { nonce: ack_n, job_id: ack_j, worker_pid, capabilities, sandbox } => {
+            if ack_n != nonce || ack_j != handle.job_id {
+                let _ = handle.force_stop().await;
+                return Err(WorkerIpcError::AuthFailed("handshake nonce/job mismatch".into()));
+            }
+            if !capabilities.disable_upload_compiled || !sandbox.sandbox_enforced {
+                let _ = handle.force_stop().await;
+                return Err(WorkerIpcError::SandboxUnavailable("worker failed capability or confinement check".into()));
+            }
+            handle.worker_pid = worker_pid;
+            handle.capabilities = capabilities;
+            handle.sandbox = sandbox;
+            Ok(handle)
+        }
+        WorkerIpcResponse::Error { code, message } => {
+            let _ = handle.force_stop().await;
+            Err(WorkerIpcError::AuthFailed(format!("{code}: {message}")))
+        }
+        _ => {
+            let _ = handle.force_stop().await;
+            Err(WorkerIpcError::Protocol("unexpected handshake response".into()))
+        }
+    }
 }
 
 /// Launches `cloak-share-worker` under OS confinement and completes the authenticated IPC handshake.
@@ -135,10 +180,66 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
     if !posture.p2p_allowed() {
         return Err(WorkerIpcError::SandboxUnavailable(posture.detail));
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cfg;
-        Err(WorkerIpcError::SandboxUnavailable("Windows AppContainer worker confinement is not yet implemented".into()))
+        Err(WorkerIpcError::SandboxUnavailable("OS worker confinement is not implemented on this platform".into()))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use cloak_win_sandbox::{
+            AppContainerProfileId, AppContainerSpawnSpec, NetworkCapabilityPolicy, StdioPolicy,
+            spawn_in_appcontainer, strip_verbatim_and_reject_unc,
+        };
+        if cfg.writable_staging_dir.is_some() && cfg.readonly_seed_dir.is_some() {
+            return Err(WorkerIpcError::Launch("worker cannot mount staging and seed dirs together".into()));
+        }
+        let seed_mode = cfg.readonly_seed_dir.is_some();
+        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let clean_dir = |p: &Path| -> Result<PathBuf, WorkerIpcError> {
+            let canon = std::fs::canonicalize(p).map_err(|e| WorkerIpcError::Launch(e.to_string()))?;
+            strip_verbatim_and_reject_unc(&canon).map_err(|e| WorkerIpcError::Launch(e.to_string()))
+        };
+        let mut args = vec![OsString::from("--job-id"), OsString::from(&cfg.job_id)];
+        let (mut ro_dirs, mut rw_dirs) = (Vec::new(), Vec::new());
+        if let Some(st) = &cfg.writable_staging_dir {
+            let clean = clean_dir(st)?;
+            args.extend([OsString::from("--staging-dir"), clean.as_os_str().to_os_string()]);
+            rw_dirs.push(clean);
+        }
+        if let Some(sd) = &cfg.readonly_seed_dir {
+            let clean = clean_dir(sd)?;
+            args.extend([OsString::from("--seed-dir"), clean.as_os_str().to_os_string()]);
+            ro_dirs.push(clean);
+        }
+        let working_dir = rw_dirs.first().or_else(|| ro_dirs.first()).cloned()
+            .or_else(|| cfg.worker_bin.parent().map(Path::to_path_buf))
+            .ok_or_else(|| WorkerIpcError::Launch("worker working directory unavailable".into()))?;
+        let mut child = spawn_in_appcontainer(&AppContainerSpawnSpec {
+            profile: if seed_mode { AppContainerProfileId::ModelShareSeed } else { AppContainerProfileId::ModelShareDownload },
+            network: if seed_mode { NetworkCapabilityPolicy::P2pClientAndServer } else { NetworkCapabilityPolicy::P2pOutboundOnly },
+            stdio: StdioPolicy::PipedStdioNullStderr,
+            executable: cfg.worker_bin,
+            args,
+            working_dir,
+            env: vec![(OsString::from("CLOAK_WORKER_NONCE"), OsString::from(&nonce))],
+            readonly_dirs: ro_dirs,
+            readwrite_dirs: rw_dirs,
+            max_active_processes: Some(1),
+            max_job_memory_bytes: None,
+            allow_dynamic_code: false,
+        }).map_err(|e| WorkerIpcError::Launch(format!("AppContainer spawn failed: {e}")))?;
+        let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+            let _ = child.kill();
+            return Err(WorkerIpcError::Launch("worker pipes unavailable".into()));
+        };
+        let handle = WorkerClientHandle {
+            worker_pid: child.pid(), child: Some(child), nonce: nonce.clone(), job_id: cfg.job_id.clone(),
+            capabilities: crate::transport::RqbitTransport::capabilities(), sandbox: posture,
+            stdin: Some(stdin), stdout: Some(std::io::BufReader::new(stdout)),
+        };
+        complete_worker_handshake(handle, nonce, cfg.job_id).await
     }
     #[cfg(unix)]
     {
@@ -186,7 +287,7 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
             let _ = child.kill().await;
             return Err(WorkerIpcError::Launch("worker pipes unavailable".into()));
         };
-        let mut handle = WorkerClientHandle {
+        let handle = WorkerClientHandle {
             worker_pid: child.id().unwrap_or(0),
             child,
             nonce: nonce.clone(),
@@ -196,37 +297,7 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
             stdin,
             stdout: BufReader::new(stdout),
         };
-        let ack = match handle.send_request(&WorkerIpcRequest::Handshake { nonce: nonce.clone(), job_id: cfg.job_id }).await {
-            Ok(ack) => ack,
-            Err(e) => {
-                let _ = handle.force_stop().await;
-                return Err(e);
-            }
-        };
-        match ack {
-            WorkerIpcResponse::HandshakeAck { nonce: ack_n, job_id: ack_j, worker_pid, capabilities, sandbox } => {
-                if ack_n != nonce || ack_j != handle.job_id {
-                    let _ = handle.force_stop().await;
-                    return Err(WorkerIpcError::AuthFailed("handshake nonce/job mismatch".into()));
-                }
-                if !capabilities.disable_upload_compiled || !sandbox.sandbox_enforced {
-                    let _ = handle.force_stop().await;
-                    return Err(WorkerIpcError::SandboxUnavailable("worker failed capability or confinement check".into()));
-                }
-                handle.worker_pid = worker_pid;
-                handle.capabilities = capabilities;
-                handle.sandbox = sandbox;
-                Ok(handle)
-            }
-            WorkerIpcResponse::Error { code, message } => {
-                let _ = handle.force_stop().await;
-                Err(WorkerIpcError::AuthFailed(format!("{code}: {message}")))
-            }
-            _ => {
-                let _ = handle.force_stop().await;
-                Err(WorkerIpcError::Protocol("unexpected handshake response".into()))
-            }
-        }
+        complete_worker_handshake(handle, nonce, cfg.job_id).await
     }
 }
 
@@ -234,30 +305,55 @@ impl WorkerClientHandle {
     pub fn nonce(&self) -> &str { &self.nonce }
     pub fn job_id(&self) -> &str { &self.job_id }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub async fn send_request(&mut self, req: &WorkerIpcRequest) -> Result<WorkerIpcResponse, WorkerIpcError> {
         let mut line = serde_json::to_vec(req).map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
         line.push(b'\n');
-        self.stdin.write_all(&line).await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
-        self.stdin.flush().await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
-        let mut resp_line = String::new();
         // `StartSession` opens/allocates files on slow external HFS+/exFAT/SMB volumes; allow 30s
         // while `unless_stopped` still abandons immediately on Stop or SecurityProfile revocation.
         let timeout_dur = match req {
             WorkerIpcRequest::StartSession { .. } => Duration::from_secs(30),
             _ => Duration::from_secs(10),
         };
-        let n = tokio::time::timeout(timeout_dur, self.stdout.read_line(&mut resp_line))
-            .await
-            .map_err(|_| WorkerIpcError::Protocol("IPC response timeout".into()))?
-            .map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
-        if n == 0 { return Err(WorkerIpcError::Protocol("worker closed IPC".into())); }
+        #[cfg(unix)]
+        let (n, resp_line) = {
+            self.stdin.write_all(&line).await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
+            self.stdin.flush().await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
+            let mut resp_line = String::new();
+            let n = tokio::time::timeout(timeout_dur, self.stdout.read_line(&mut resp_line))
+                .await
+                .map_err(|_| WorkerIpcError::Protocol("IPC response timeout".into()))?
+                .map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
+            (n, resp_line)
+        };
+        #[cfg(windows)]
+        let (n, resp_line) = {
+            use std::io::{BufRead as _, Write as _};
+            let stdin = self.stdin.as_mut().ok_or_else(|| WorkerIpcError::Protocol("worker stdin closed".into()))?;
+            stdin.write_all(&line).and_then(|()| stdin.flush()).map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
+            let mut stdout = self.stdout.take().ok_or_else(|| WorkerIpcError::Protocol("worker stdout closed".into()))?;
+            let read_task = tokio::task::spawn_blocking(move || {
+                let mut resp_line = String::new();
+                let res = stdout.read_line(&mut resp_line);
+                (stdout, resp_line, res)
+            });
+            let (stdout, resp_line, read_res) = match tokio::time::timeout(timeout_dur, read_task).await {
+                Ok(Ok(tuple)) => tuple,
+                Ok(Err(_)) => { self.force_stop().await; return Err(WorkerIpcError::Protocol("worker IPC reader failed".into())); }
+                Err(_) => { self.force_stop().await; return Err(WorkerIpcError::Protocol("IPC response timeout".into())); }
+            };
+            self.stdout = Some(stdout);
+            (read_res.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?, resp_line)
+        };
+        if n == 0 {
+            return Err(WorkerIpcError::Protocol("worker closed IPC".into()));
+        }
         serde_json::from_str(&resp_line).map_err(|e| WorkerIpcError::Protocol(e.to_string()))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub async fn send_request(&mut self, _req: &WorkerIpcRequest) -> Result<WorkerIpcResponse, WorkerIpcError> {
-        Err(WorkerIpcError::SandboxUnavailable("Windows AppContainer worker IPC pending qualification".into()))
+        Err(WorkerIpcError::SandboxUnavailable("OS worker IPC not supported on this platform".into()))
     }
 
     /// Graceful stop with a hard external kill, bounded to about 2.25 s even if the worker hangs (`NET-02`).
@@ -270,25 +366,68 @@ impl WorkerClientHandle {
         ).await;
         // Close stdin so the worker's dedicated EOF supervisor thread exits immediately if the async loop is blocked.
         #[cfg(unix)]
-        let _ = self.stdin.shutdown().await;
-        let exited = match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await {
-            Ok(Ok(_)) => true,
-            _ => matches!(tokio::time::timeout(Duration::from_millis(1000), self.child.kill()).await, Ok(Ok(()))),
+        let exited = {
+            let _ = self.stdin.shutdown().await;
+            match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await {
+                Ok(Ok(_)) => true,
+                _ => matches!(tokio::time::timeout(Duration::from_millis(1000), self.child.kill()).await, Ok(Ok(()))),
+            }
         };
+        #[cfg(windows)]
+        let exited = {
+            drop(self.stdin.take());
+            if let Some(mut child) = self.child.take() {
+                matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(1400),
+                        tokio::task::spawn_blocking(move || {
+                            if matches!(child.wait_timeout(Duration::from_millis(500)), Ok(Some(_))) {
+                                return true;
+                            }
+                            let _ = child.kill();
+                            matches!(child.try_wait(), Ok(Some(_)))
+                        }),
+                    ).await,
+                    Ok(Ok(true))
+                )
+            } else {
+                true
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let exited = true;
         if exited { Ok(t0.elapsed()) } else { Err(WorkerIpcError::StopTimeout) }
     }
 
     pub async fn force_stop(&mut self) -> Duration {
         let t0 = Instant::now();
-        let _ = self.child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+        #[cfg(unix)]
+        {
+            let _ = self.child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+        }
+        #[cfg(windows)]
+        {
+            drop(self.stdin.take());
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+            }
+        }
         t0.elapsed()
     }
 }
 
 impl Drop for WorkerClientHandle {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = self.child.start_kill();
+        #[cfg(windows)]
+        {
+            drop(self.stdin.take());
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+            }
+        }
     }
 }
 

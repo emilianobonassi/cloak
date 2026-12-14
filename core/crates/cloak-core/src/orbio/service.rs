@@ -106,12 +106,16 @@ impl OrbioService {
         let (node, script) = self.resolved_worker_paths();
         #[cfg(target_os = "windows")]
         let (worker_ready, worker_detail) = {
-            let _ = (node, script);
-            (
-                false,
-                "Orbio Incognito zero-network worker requires Windows AppContainer isolation (pending). Use Orbio Gateway on Windows."
-                    .into(),
-            )
+            let probe = cloak_win_sandbox::probe_appcontainer_support();
+            if !probe.supported {
+                (false, probe.detail)
+            } else {
+                match (node, script) {
+                    (Some(n), Some(s)) => (true, format!("Windows AppContainer (zero-network): Node ({}) + worker ({})", n.display(), s.display())),
+                    (None, _) => (false, "Install Orbio Incognito runtime pack (Node >=22.15) to run attested private text.".into()),
+                    (_, None) => (false, "Pinned Orbio Incognito worker script not installed yet.".into()),
+                }
+            }
         };
         #[cfg(not(target_os = "windows"))]
         let (worker_ready, worker_detail) = match (node, script) {
@@ -1106,21 +1110,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let Some(node_bin) = locate_incognito_worker(dir.path()).0 else { return; };
 
-        #[cfg(target_os = "windows")]
-        match SandboxedOrbioWorker::spawn(&node_bin, &worker_script, dir.path().join("orbio-sandbox-test.log")) {
-            Err(OrbioError::WorkerUnavailable(_)) => return,
-            Err(err) => panic!("expected WorkerUnavailable on Windows, got {err:?}"),
-            Ok(_) => panic!("Windows must fail closed until AppContainer isolation ships"),
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            #[cfg(target_os = "linux")]
-            if crate::linux_sandbox::probe_linux_sandbox_capabilities().unprivileged_userns_allowed != Some(true) { return; }
-            let mut worker = SandboxedOrbioWorker::spawn(&node_bin, &worker_script, dir.path().join("orbio-sandbox-test.log")).expect("sandboxed worker should spawn cleanly under zero-network sandbox");
-            let pong = worker.call(SecurityProfile::PrivateCloud, "ping", json!({}), &OrbioNetworkBroker::new(None), None, false, |_| {}).await.expect("sandboxed worker ping must succeed");
-            assert_eq!((&pong["ok"], &pong["fetchPatched"], &pong["packageVersion"]), (&json!(true), &json!(true), &json!("0.1.0-alpha.9")));
-        }
+        #[cfg(target_os = "linux")]
+        if crate::linux_sandbox::probe_linux_sandbox_capabilities().unprivileged_userns_allowed != Some(true) { return; }
+        let mut worker = SandboxedOrbioWorker::spawn(&node_bin, &worker_script, dir.path().join("orbio-sandbox-test.log")).expect("sandboxed worker should spawn cleanly under zero-network sandbox");
+        let pong = worker.call(SecurityProfile::PrivateCloud, "ping", json!({}), &OrbioNetworkBroker::new(None), None, false, |_| {}).await.expect("sandboxed worker ping must succeed");
+        assert_eq!((&pong["ok"], &pong["fetchPatched"], &pong["packageVersion"]), (&json!(true), &json!(true), &json!("0.1.0-alpha.9")));
     }
 
     #[tokio::test]

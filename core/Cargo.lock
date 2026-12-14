@@ -670,6 +670,7 @@ dependencies = [
  "cap-std",
  "chacha20poly1305",
  "chrono",
+ "cloak-win-sandbox",
  "cpio",
  "flate2",
  "hex",
@@ -763,6 +764,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloak-core",
+ "cloak-win-sandbox",
  "flate2",
  "hex",
  "landlock",
@@ -779,6 +781,14 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "cloak-win-sandbox"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
  "windows-sys 0.59.0",
 ]
 

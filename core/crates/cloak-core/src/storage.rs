@@ -822,7 +822,7 @@ mod windows_impl { use std::ffi::OsStr; use std::io; use std::os::windows::ffi::
 /// A process's program and arguments, as `Command` holds them.
 pub fn command_line(cmd: &std::process::Command) -> Vec<String> { std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|w| w.to_string_lossy().into_owned()).collect() }
 pub const fn worker_sandbox_posture_summary() -> &'static str {
-    #[cfg(windows)] { "Win32 Job Object (KILL_ON_JOB_CLOSE + DIE_ON_UNHANDLED_EXCEPTION + 8 UI/clipboard isolation limits) + AppContainer offline media worker" }
+    #[cfg(windows)] { "Win32 AppContainer (zero-network & scoped-P2P SID isolation) + Job Object (KILL_ON_JOB_CLOSE + 8 UI limits)" }
     #[cfg(target_os = "linux")] { "PR_SET_PDEATHSIG(SIGKILL) + PR_SET_NO_NEW_PRIVS + process-group teardown (+ bubblewrap/Landlock where enabled)" }
     #[cfg(all(not(windows), not(target_os = "linux")))] { "Explicit process supervision + kill-on-drop" } }
 #[cfg(target_os = "linux")] std::thread_local! { static IS_PERSISTENT_CHILD_SPAWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
