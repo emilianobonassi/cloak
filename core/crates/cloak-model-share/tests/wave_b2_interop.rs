@@ -251,7 +251,6 @@ fn b4_hf_cache_export_cow_layout_and_symlink_refusal() {
     assert_eq!(fs::read_to_string(&ref_main).unwrap(), rev);
 
     let weight_sha = hex::encode(Sha256::digest(&weight_bytes));
-    let cfg_sha = hex::encode(Sha256::digest(&sub_cfg_bytes));
     let blob_weight = repo_dir.join("blobs").join(&weight_sha);
     let snap_weight = repo_dir.join("snapshots").join(&rev).join("model.safetensors");
     let snap_cfg = repo_dir.join("snapshots").join(&rev).join("sub/config.json");
@@ -271,6 +270,7 @@ fn b4_hf_cache_export_cow_layout_and_symlink_refusal() {
             fs::read_link(&snap_weight).unwrap(),
             Path::new(&format!("../../blobs/{weight_sha}"))
         );
+        let cfg_sha = hex::encode(Sha256::digest(&sub_cfg_bytes));
         assert_eq!(
             fs::read_link(&snap_cfg).unwrap(),
             Path::new(&format!("../../../blobs/{cfg_sha}"))
