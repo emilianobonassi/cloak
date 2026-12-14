@@ -368,7 +368,10 @@ struct SealWorkspaceView: View {
                 }
                 HStack(spacing: 8) {
                     TextField("Expected seal SHA-256 (64 hex)", text: $expectedBinarySha256).textFieldStyle(.roundedBorder)
-                    Button("Verify SEAL Binary…") { session.stagePinnedBinary(expectedSha256: expectedBinarySha256) }.buttonStyle(.bordered)
+                    Button("Verify SEAL Binary…") {
+                        Task { await session.stagePinnedBinary(expectedSha256: expectedBinarySha256) }
+                    }
+                    .buttonStyle(.bordered)
                 }
                 if let bin = session.verifiedBinary {
                     Label("Verified binary (\(bin.sha256Hex.prefix(16))…)", systemImage: "checkmark.circle.fill")

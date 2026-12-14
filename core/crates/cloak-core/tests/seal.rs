@@ -16,8 +16,8 @@ use cloak_core::seal::{
     write_encrypted_backup_atomic,
 };
 use cloak_core::seal_exec::{
-    SealExecuteRequest, execute_confined, prepare_owner_only_dir, verify_backup_file,
-    verify_pinned_binary,
+    SealExecuteRequest, execute_confined, prepare_owner_only_dir, rpc_method_allowed,
+    verify_backup_file, verify_pinned_binary,
 };
 use cloak_core::security_profile::SecurityProfile;
 use serde_json::json;
@@ -973,4 +973,132 @@ async fn execute_confined_enforces_stdout_cap_memory_guard_and_words_validation(
     .await
     .unwrap_err();
     assert_eq!(bad_words.code, "seal_invalid_words");
+}
+
+#[test]
+fn rpc_method_allowlist_blocks_broadcast_on_read_only_and_offline_modes() {
+    // Offline export allows ONLY eth_chainId
+    assert!(rpc_method_allowed("eth_chainId", true, false));
+    assert!(!rpc_method_allowed("eth_call", true, false));
+    assert!(!rpc_method_allowed("eth_sendRawTransaction", true, false));
+    assert!(!rpc_method_allowed("eth_sendRawTransaction", true, true));
+
+    // Read-only / dry-run live Tor mode allows reads/estimates, NEVER eth_sendRawTransaction
+    for read_method in [
+        "eth_chainId",
+        "eth_getBlockByNumber",
+        "eth_getLogs",
+        "eth_call",
+        "eth_estimateGas",
+        "eth_getTransactionCount",
+        "eth_gasPrice",
+        "eth_getTransactionReceipt",
+    ] {
+        assert!(
+            rpc_method_allowed(read_method, false, false),
+            "{read_method}"
+        );
+        assert!(
+            rpc_method_allowed(read_method, false, true),
+            "{read_method}"
+        );
+    }
+    assert!(!rpc_method_allowed("eth_sendRawTransaction", false, false));
+    assert!(rpc_method_allowed("eth_sendRawTransaction", false, true));
+
+    // Arbitrary / dangerous JSON-RPC methods always blocked regardless of mode
+    for forbidden in [
+        "eth_accounts",
+        "personal_sign",
+        "debug_traceTransaction",
+        "admin_nodeInfo",
+    ] {
+        assert!(!rpc_method_allowed(forbidden, false, false));
+        assert!(!rpc_method_allowed(forbidden, false, true));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn execute_confined_blocks_eth_send_raw_tx_on_positions_and_dry_run_deposit() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = dir.path().join("work");
+
+    // Mock `seal` executable that tries to broadcast via eth_sendRawTransaction during read-only /
+    // dry-run actions and asserts the loopback bridge rejects it with HTTP 403 BEFORE dialing Tor.
+    let mock_script = r#"#!/usr/bin/env python3
+import json, sys, urllib.error, urllib.request
+args = sys.argv[1:]
+rpc_url = args[args.index("--rpc-url") + 1]
+is_positions = "positions" in args
+if is_positions:
+    assert "--key-file" not in args, "Positions must never receive --key-file"
+    assert "--db" not in args, "Positions must never receive --db"
+req = urllib.request.Request(
+    rpc_url,
+    data=json.dumps({"jsonrpc": "2.0", "id": 42, "method": "eth_sendRawTransaction", "params": ["0x02"]}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req, timeout=5)
+    raise SystemExit("expected HTTP 403 for eth_sendRawTransaction without --execute")
+except urllib.error.HTTPError as e:
+    assert e.code == 403, e.code
+    body = json.loads(e.read().decode())
+    assert "Touch ID --execute" in body["error"]["message"], body
+print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"blockedBroadcast": True}}))
+"#;
+    let mock_bin = dir.path().join("mock-seal-readonly");
+    fs::write(&mock_bin, mock_script).unwrap();
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let sha = hex::encode(Sha256::digest(mock_script.as_bytes()));
+
+    // 1. Read-only `Positions`: succeeds with signer_key_hex=None, omits --key-file, blocks broadcast 403
+    let pos_res = execute_confined(SealExecuteRequest {
+        action: SealAction::Positions,
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: None,
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("Positions read-only run must block eth_sendRawTransaction with 403");
+    assert_eq!(pos_res.data["blockedBroadcast"], true);
+
+    // 2. Dry-run `Deposit { execute: false }`: blocks eth_sendRawTransaction with 403
+    let dry_res = execute_confined(SealExecuteRequest {
+        action: SealAction::Deposit {
+            position: "eth".into(),
+            amount_atomic: "1000".into(),
+            min_shares: None,
+            execute: false,
+        },
+        binary_path: mock_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(format!("0x{}", "ef".repeat(32))),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("Dry-run Deposit must block eth_sendRawTransaction with 403");
+    assert_eq!(dry_res.data["blockedBroadcast"], true);
 }

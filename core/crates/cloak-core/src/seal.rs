@@ -1020,11 +1020,10 @@ pub fn build_cli_invocation(
         cfg,
         "--rpc-url".into(),
         rpc_url.trim().into(),
-        "--db".into(),
-        db,
-        "--key-file".into(),
-        kf,
     ];
+    if !matches!(action, SealAction::Positions) {
+        argv.extend(["--db".into(), db, "--key-file".into(), kf]);
+    }
     let mut disclosures = vec![SECURITY_DISCLOSURE.into()];
     let mut req_tid = false;
     let mut on_chain = false;

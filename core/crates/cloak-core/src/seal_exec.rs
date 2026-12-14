@@ -52,6 +52,15 @@ const ALLOWED_RPC_METHODS: &[&str] = &[
     "eth_getTransactionReceipt",
 ];
 
+/// Enforces the per-mode JSON-RPC method allowlist: offline export permits only `eth_chainId`,
+/// and `eth_sendRawTransaction` is permitted only when `allow_broadcast` (`--execute` + Touch ID).
+pub fn rpc_method_allowed(method: &str, offline_export: bool, allow_broadcast: bool) -> bool {
+    if offline_export {
+        return method == "eth_chainId";
+    }
+    ALLOWED_RPC_METHODS.contains(&method) && (allow_broadcast || method != "eth_sendRawTransaction")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SealVerifiedBinary {
@@ -437,6 +446,7 @@ enum RpcBridgeMode {
     TorPinnedSepolia {
         client: reqwest::Client,
         upstream_url: String,
+        allow_broadcast: bool,
     },
 }
 
@@ -590,7 +600,7 @@ async fn handle_rpc_conn(
     let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
     match mode {
         RpcBridgeMode::OfflineChainIdOnly => {
-            if rpc_method == "eth_chainId" {
+            if rpc_method_allowed(rpc_method, true, false) {
                 let resp = json!({"jsonrpc": "2.0", "id": id, "result": "0xaa36a7"}).to_string();
                 write_http_json(&mut stream, "200 OK", resp.as_bytes()).await;
             } else {
@@ -601,9 +611,17 @@ async fn handle_rpc_conn(
         RpcBridgeMode::TorPinnedSepolia {
             client,
             upstream_url,
+            allow_broadcast,
         } => {
-            if !ALLOWED_RPC_METHODS.contains(&rpc_method) {
-                let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not on SEAL allowlist"}}).to_string();
+            if !rpc_method_allowed(rpc_method, false, *allow_broadcast) {
+                let msg = if rpc_method == "eth_sendRawTransaction" && !*allow_broadcast {
+                    "eth_sendRawTransaction requires Touch ID --execute"
+                } else {
+                    "method not on SEAL allowlist"
+                };
+                let resp =
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": msg}})
+                        .to_string();
                 write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
                 return Ok(());
             }
@@ -672,6 +690,9 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         .map(|g| g.path.clone())
         .ok_or_else(|| SealError::new("seal_io_error", "Missing staged SEAL binary."))?;
 
+    // `Positions` requires no wallet DB or signer key; all other upstream `seal-cli` commands
+    // derive the `seal-wallet.json` AES-256-GCM key via HKDF(signer_key), while the loopback RPC
+    // bridge independently blocks `eth_sendRawTransaction` whenever `!invocation.executes_on_chain`.
     let mut guards: Vec<TempFileGuard> = Vec::new();
     let key_file_path = if matches!(req.action, SealAction::Positions) {
         work_dir.join(".cloak-seal-unused.key")
@@ -815,6 +836,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
             RpcBridgeMode::TorPinnedSepolia {
                 client,
                 upstream_url: req.rpc_url.trim().into(),
+                allow_broadcast: invocation.executes_on_chain,
             },
             Some(resolver),
         )
@@ -956,8 +978,7 @@ async fn run_sandboxed_process(
     });
     let (out_abort, err_abort) = (out_task.abort_handle(), err_task.abort_handle());
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-        let out = out_task.await.unwrap_or(Ok(Vec::new()));
-        if out.is_err() {
+        let Ok(stdout_bytes) = out_task.await.unwrap_or(Ok(Vec::new())) else {
             err_abort.abort();
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -965,13 +986,13 @@ async fn run_sandboxed_process(
                 "seal_output_too_large",
                 "SEAL worker output exceeded 1 MiB safety limit.",
             );
-        }
+        };
         let status = child.wait().await.map_err(|e| {
             SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
         })?;
         Ok((
             status.code().unwrap_or(-1),
-            out.unwrap(),
+            stdout_bytes,
             err_task.await.unwrap_or_default(),
         ))
     })

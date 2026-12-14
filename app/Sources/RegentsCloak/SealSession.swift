@@ -218,17 +218,17 @@ final class SealSession {
         NSError(domain: "SealSession", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func chooseFile(prompt: String, jsonOnly: Bool = false) -> URL? {
+    private func chooseFile(prompt: String, jsonOnly: Bool = false) async -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.prompt = prompt
         if jsonOnly { panel.allowedContentTypes = [.json] }
-        return panel.runModal() == .OK ? panel.url : nil
+        return await panel.presentAsync() == .OK ? panel.url : nil
     }
 
-    func stagePinnedBinary(expectedSha256: String) {
-        guard let url = chooseFile(prompt: "Verify Binary") else { return }
+    func stagePinnedBinary(expectedSha256: String) async {
+        guard let url = await chooseFile(prompt: "Verify Binary") else { return }
         do {
             let verified = try SealPinnedBinary.verify(at: url, expectedSha256Hex: expectedSha256)
             verifiedBinary = verified
@@ -642,7 +642,7 @@ final class SealSession {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "seal-sepolia-backup.json"
             panel.allowedContentTypes = [.json]
-            guard panel.runModal() == .OK, let dest = panel.url else { return }
+            guard await panel.presentAsync() == .OK, let dest = panel.url else { return }
             let res = try await runConfined(
                 action: Act(),
                 offlineAllowed: true,
@@ -664,7 +664,7 @@ final class SealSession {
 
     func verifyBackupFile() async {
         await performBusy {
-            guard let src = chooseFile(prompt: "Verify Backup", jsonOnly: true) else { return }
+            guard let src = await chooseFile(prompt: "Verify Backup", jsonOnly: true) else { return }
             struct Params: Encodable, Sendable { let backupPath: String }
             let receipt: SealBackupReceiptDTO = try await CloakFFI.invokeDetached(
                 "seal.verify_backup",
@@ -682,7 +682,7 @@ final class SealSession {
     func importEncryptedBackup() async {
         struct Act: Encodable, Sendable { let kind = "account_import_backup"; let input_path: String }
         await performBusy {
-            guard let src = chooseFile(prompt: "Import Backup", jsonOnly: true) else { return }
+            guard let src = await chooseFile(prompt: "Import Backup", jsonOnly: true) else { return }
             let res = try await runConfined(
                 action: Act(input_path: src.path),
                 touchIdReason: "import encrypted SEAL account backup"
