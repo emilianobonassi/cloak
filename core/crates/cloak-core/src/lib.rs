@@ -86,6 +86,8 @@ pub mod route_eligibility;
 pub mod library_archive;
 pub mod science;
 pub mod scrub_engine;
+#[cfg(feature = "dev-private-funds")]
+pub mod seal;
 pub mod secrets_broker;
 pub mod security_profile;
 pub mod sidecar_integrity;

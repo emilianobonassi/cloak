@@ -24,6 +24,9 @@ FORBIDDEN_FILENAME_EXACT = {
     "cloak-pq-frames",
     "cloak-lean-bench",
     "cloak-aztec-helper",
+    "cloak-seal-helper",
+    "seal",
+    "seal-cli",
     "bb",
     "bn254_g1.dat",
     "node",
@@ -50,6 +53,11 @@ FORBIDDEN_PATH_SUBSTRINGS = (
     "@aztec-foundation",
     "barretenberg",
     "aztec-pxe",
+    "cloak-seal-helper",
+    "anon_funds_seal",
+    "seal-cli",
+    "seal-mono-repo",
+    "sealpool.app",
 )
 
 FORBIDDEN_EXTENSIONS = {
@@ -66,7 +74,7 @@ FORBIDDEN_DYLIB_RE = re.compile(
 )
 
 FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
-    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited)",
+    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited|cloak_seal_helper|seal-cli-wallet|sealpool\.app|cloak_seal_mainnet_audited)",
     re.IGNORECASE,
 )
 DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}
