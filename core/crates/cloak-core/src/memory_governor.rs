@@ -224,9 +224,13 @@ impl AdmissionDenied {
         evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
     ) -> Self {
         Self {
-            requested_bytes, budget_bytes, in_use_non_preemptible_bytes,
-            reason: reason.into(), awaiting_work_preemption,
-            evict_model_reservations, evict_auxiliary_reservations,
+            requested_bytes,
+            budget_bytes,
+            in_use_non_preemptible_bytes,
+            reason: reason.into(),
+            awaiting_work_preemption,
+            evict_model_reservations,
+            evict_auxiliary_reservations,
         }
     }
 }
@@ -239,15 +243,24 @@ impl AcquireHeavyPlan {
         ea_res: Vec<EvictedAuxiliaryReservation>,
         preempt_tokens: Vec<WorkPreemptionTarget>,
     ) -> Self {
-        let evict_models = em_res.iter().map(|r| (r.kind, r.model_id.clone())).collect();
+        let evict_models = em_res
+            .iter()
+            .map(|r| (r.kind, r.model_id.clone()))
+            .collect();
         let evict_auxiliaries = ea_res.iter().map(|r| r.kind).collect();
         let preempt_work_leases = preempt_tokens.iter().map(|t| t.kind).collect();
         Self {
-            lease_id: 0, evict_previous: None, evict_previous_model_id: None,
-            evict_models, evict_auxiliaries,
-            evict_model_reservations: em_res, evict_auxiliary_reservations: ea_res,
-            preempt_work_leases, preempt_work_lease_tokens: preempt_tokens,
-            awaiting_work_preemption, blocked_by_in_flight,
+            lease_id: 0,
+            evict_previous: None,
+            evict_previous_model_id: None,
+            evict_models,
+            evict_auxiliaries,
+            evict_model_reservations: em_res,
+            evict_auxiliary_reservations: ea_res,
+            preempt_work_leases,
+            preempt_work_lease_tokens: preempt_tokens,
+            awaiting_work_preemption,
+            blocked_by_in_flight,
         }
     }
 }
@@ -270,24 +283,37 @@ pub struct EvictedAuxiliaryReservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcquireAuxiliaryPlan {
-    #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
-    #[serde(default)] pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
-    #[serde(default)] pub evict_model_reservations: Vec<EvictedModelReservation>,
-    #[serde(default)] pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
-    #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
-    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
+    #[serde(default)]
+    pub evict_models: Vec<(HeavyModelKind, String)>,
+    #[serde(default)]
+    pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
+    #[serde(default)]
+    pub evict_model_reservations: Vec<EvictedModelReservation>,
+    #[serde(default)]
+    pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
+    #[serde(default)]
+    pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)]
+    pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcquireWorkLeasePlan {
-    #[serde(default)] pub lease_id: u64,
-    #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
-    #[serde(default)] pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
-    #[serde(default)] pub evict_model_reservations: Vec<EvictedModelReservation>,
-    #[serde(default)] pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
-    #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
-    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
+    #[serde(default)]
+    pub lease_id: u64,
+    #[serde(default)]
+    pub evict_models: Vec<(HeavyModelKind, String)>,
+    #[serde(default)]
+    pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
+    #[serde(default)]
+    pub evict_model_reservations: Vec<EvictedModelReservation>,
+    #[serde(default)]
+    pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
+    #[serde(default)]
+    pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)]
+    pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,17 +330,25 @@ pub struct LoadedHeavySlotInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcquireHeavyPlan {
-    #[serde(default)] pub lease_id: u64,
+    #[serde(default)]
+    pub lease_id: u64,
     pub evict_previous: Option<HeavyModelKind>,
     pub evict_previous_model_id: Option<String>,
-    #[serde(default)] pub evict_models: Vec<(HeavyModelKind, String)>,
+    #[serde(default)]
+    pub evict_models: Vec<(HeavyModelKind, String)>,
     pub evict_auxiliaries: Vec<AuxiliaryRuntimeKind>,
-    #[serde(default)] pub evict_model_reservations: Vec<EvictedModelReservation>,
-    #[serde(default)] pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
-    #[serde(default)] pub preempt_work_leases: Vec<WorkLeaseKind>,
-    #[serde(default)] pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
-    #[serde(default)] pub awaiting_work_preemption: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub blocked_by_in_flight: Option<HeavyModelKind>,
+    #[serde(default)]
+    pub evict_model_reservations: Vec<EvictedModelReservation>,
+    #[serde(default)]
+    pub evict_auxiliary_reservations: Vec<EvictedAuxiliaryReservation>,
+    #[serde(default)]
+    pub preempt_work_leases: Vec<WorkLeaseKind>,
+    #[serde(default)]
+    pub preempt_work_lease_tokens: Vec<WorkPreemptionTarget>,
+    #[serde(default)]
+    pub awaiting_work_preemption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_in_flight: Option<HeavyModelKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +761,16 @@ impl MemoryGovernor {
                 g.evicted_in_flight_heavy.clear();
             }
         }
+    }
+
+    /// Removes only the specific `(kind, model_id)` heavy slot without disturbing any other
+    /// resident or newly admitted model of the same `HeavyModelKind`.
+    pub fn clear_heavy_model(&self, kind: HeavyModelKind, model_id: &str) {
+        let mut g = self.state.lock().expect("memory governor lock");
+        g.heavy_slots
+            .retain(|s| !(s.kind == kind && s.model_id == model_id));
+        g.evicted_in_flight_heavy
+            .retain(|(k, id), _| !(*k == kind && id == model_id));
     }
 
     /// Budget-enforced auxiliary admission (evicts idle lower-priority slots or rejects cleanly).
@@ -1414,5 +1458,24 @@ mod tests {
         assert!(blocked_by_prover.blocked_by_in_flight.is_some());
         assert!(!blocked_by_prover.awaiting_work_preemption);
         assert_eq!(gov.snapshot().active_work_leases.len(), 1);
+    }
+
+    #[test]
+    fn clear_heavy_model_preserves_other_resident_models() {
+        let gov = MemoryGovernor::new(Some(Duration::from_secs(120)));
+        let gib = 1_073_741_824u64;
+        gov.set_memory_budget(16 * gib, 0, 0, 0);
+        let t0 = Instant::now();
+        let a = gov.acquire_heavy(HeavyModelKind::LocalChat, "modelA", 4 * gib, t0);
+        assert!(a.lease_id > 0);
+        assert!(gov.release_heavy_with_token(HeavyModelKind::LocalChat, "modelA", a.lease_id, t0));
+        let b = gov.acquire_heavy(HeavyModelKind::LocalChat, "modelB", 4 * gib, t0 + Duration::from_secs(1));
+        assert!(b.lease_id > 0);
+
+        gov.clear_heavy_model(HeavyModelKind::LocalChat, "modelA");
+        let snap = gov.snapshot();
+        assert_eq!(snap.resident_heavy_slots.len(), 1);
+        assert_eq!(snap.resident_heavy_slots[0].model_id, "modelB");
+        assert_eq!(snap.resident_heavy_slots[0].in_flight, 1);
     }
 }

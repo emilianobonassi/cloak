@@ -212,7 +212,7 @@ public final class Supervisor {
             }
             await mlx.setAdmissionPlanObserver { [weak self] plan in
                 guard let self else { return false }
-                return await self.executeAdmissionPlan(plan)
+                return await self.executeAdmissionPlan(plan, excludingManagedMlxServe: true)
             }
         }
     }
@@ -246,24 +246,60 @@ public final class Supervisor {
     /// Unified admission-plan executor shared by Heavy, Work, and Auxiliary paths.
     /// Executes and confirms every planned model unload, auxiliary unload, and work preemption;
     /// retains conservative accounting in MemoryGovernor for any unconfirmed unload.
-    internal func executeAdmissionPlan(_ plan: MlxServeManagedRuntime.AdmissionEvictionPlan) async -> Bool {
+    ///
+    /// Pass `excludingManagedMlxServe: true` when called on behalf of `MlxServeManagedRuntime.start()`
+    /// (which executes inside `pendingStart.task` and already ran `stopActiveProcess()` before
+    /// `acquire_heavy`), avoiding a self-deadlock on `managedMlxServe.stop()`.
+    internal func executeAdmissionPlan(
+        _ plan: MlxServeManagedRuntime.AdmissionEvictionPlan,
+        excludingManagedMlxServe: Bool = false
+    ) async -> Bool {
         guard !plan.isEmpty else { return true }
         var unconfirmedHeavy: [MlxServeManagedRuntime.EvictedModelReservation] = []
         for model in plan.evictModels {
-            guard !Task.isCancelled else { unconfirmedHeavy.append(model); continue }
+            guard !Task.isCancelled else {
+                unconfirmedHeavy.append(model)
+                continue
+            }
             switch model.kind {
             case "localChat":
-                if managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting) {
-                    await managedMlxServe.stop()
-                    clearManagedMlxSnapshotLocally()
+                let evictedId = model.modelId
+                if !excludingManagedMlxServe {
+                    let activeId = managedMlxSnapshot?.modelID ?? (await managedMlxServe.activeModelID)
+                    let pendingId = await managedMlxServe.pendingModelID
+                    let mlxMatches = evictedId.isEmpty
+                        || activeId == evictedId
+                        || pendingId == evictedId
+                    if mlxMatches && (managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting)) {
+                        await managedMlxServe.stop()
+                        clearManagedMlxSnapshotLocally()
+                    }
                 }
-                if local != nil { endLocal(.interrupted) }
+                if let currentLocal = local, evictedId.isEmpty || currentLocal.model == evictedId {
+                    endLocal(.interrupted)
+                }
                 await localEnding?.value
-                let stillActive = local != nil || managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting)
-                if stillActive || Task.isCancelled { unconfirmedHeavy.append(model) }
+                let localStillMatches = local.map { evictedId.isEmpty || $0.model == evictedId } ?? false
+                let mlxStillMatches: Bool
+                if excludingManagedMlxServe {
+                    let activeId = await managedMlxServe.activeModelID
+                    mlxStillMatches = activeId.map { evictedId.isEmpty || $0 == evictedId } ?? false
+                } else {
+                    let activeId = managedMlxSnapshot?.modelID ?? (await managedMlxServe.activeModelID)
+                    let pendingId = await managedMlxServe.pendingModelID
+                    mlxStillMatches = (activeId.map { evictedId.isEmpty || $0 == evictedId } ?? false)
+                        || (pendingId.map { evictedId.isEmpty || $0 == evictedId } ?? false)
+                }
+                if localStillMatches || mlxStillMatches || Task.isCancelled {
+                    unconfirmedHeavy.append(model)
+                }
             case "rewriter":
-                if let relay = stack.relay { await relay.restNow() }
-                if stack.worker != nil || Task.isCancelled { unconfirmedHeavy.append(model) }
+                if let relay = stack.relay {
+                    await relay.restNow()
+                }
+                if stack.worker != nil || Task.isCancelled {
+                    unconfirmedHeavy.append(model)
+                }
             default:
                 unconfirmedHeavy.append(model)
             }
@@ -690,6 +726,23 @@ public final class Supervisor {
             clearManagedMlxSnapshotLocally()
             guard !Task.isCancelled else { throw .stopped }
         }
+        let acquiredLeaseId = try await acquireHeavyForegroundLease(
+            modelId: model.name,
+            estimatedBytes: model.memory
+        )
+        defer {
+            if let leaseId = acquiredLeaseId, let gov = memoryGovernor {
+                struct RelReq: Encodable {
+                    let kind, modelId: String
+                    let leaseId: UInt64
+                }
+                let _: [String: Bool]? = try? gov.call(
+                    "release_heavy",
+                    params: RelReq(kind: "localChat", modelId: model.name, leaseId: leaseId)
+                )
+            }
+        }
+        guard !Task.isCancelled else { throw .stopped }
         let (relay, ending): (Relay, Ending?) = (phase == .running && model.name == manifest.model && lora == nil)
             ? stack.relay.map { ($0, nil) } ?? openLocal(model, lora: lora)
             : openLocal(model, lora: lora)
@@ -698,16 +751,6 @@ public final class Supervisor {
             { @Sendable (chunk: Data) in
                 let t = String(decoding: chunk, as: UTF8.self)
                 if !t.isEmpty { h(t) }
-            }
-        }
-        let acquiredLeaseId = try await acquireHeavyForegroundLease(
-            modelId: model.name,
-            estimatedBytes: model.memory
-        )
-        defer {
-            if let leaseId = acquiredLeaseId, let gov = memoryGovernor {
-                struct RelReq: Encodable { let kind, modelId: String; let leaseId: UInt64 }
-                let _: [String: Bool]? = try? gov.call("release_heavy", params: RelReq(kind: "localChat", modelId: model.name, leaseId: leaseId))
             }
         }
         let raw = await relay.answer(
