@@ -3,6 +3,8 @@
 //! quarantine, and `cloak_imd_*` MCP tools cleanly on top of this module.
 
 pub mod client;
+pub mod eip712;
+pub mod journal;
 pub mod mcp;
 pub mod models;
 
