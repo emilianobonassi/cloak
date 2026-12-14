@@ -73,12 +73,25 @@ impl StrictSecretStoreProtector {
         let dir = key_dir.into();
         #[cfg(windows)] { let _ = (passphrase, secret_service_available); Ok(Self { store: SecretStore::new(dir) }) }
         #[cfg(not(windows))] {
-            let store = if secret_service_available { SecretStore::with_required_secret_service(dir) }
-                else if let Some(pass) = passphrase.filter(|p| !p.trim().is_empty()) { SecretStore::with_passphrase(dir, pass).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))? }
-                else { return Err(ZcashVaultError::PassphraseRequired); };
+            let store = if let Some(pass) = passphrase.filter(|p| !p.trim().is_empty()) {
+                SecretStore::with_passphrase(dir, pass).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?
+            } else if secret_service_available {
+                SecretStore::with_required_secret_service(dir)
+            } else {
+                return Err(ZcashVaultError::PassphraseRequired);
+            };
             if store.backing() == SecretBacking::LocalKeyFile { return Err(ZcashVaultError::LocalKeyFileForbidden); }
             Ok(Self { store })
         }
+    }
+    pub fn for_vault(vault: &ZcashWalletVault, key_dir: impl Into<PathBuf>, passphrase: Option<&str>, secret_service_available: bool) -> Result<Self, ZcashVaultError> {
+        #[cfg(not(windows))]
+        if vault.saved_backing() == Some(SecretBacking::PassphraseDerived) {
+            return Self::new_strict(key_dir, passphrase, false);
+        }
+        #[cfg(windows)]
+        let _ = vault;
+        Self::new_strict(key_dir, passphrase, secret_service_available)
     }
     #[cfg(all(test, not(windows)))] pub fn from_store_for_test(store: SecretStore) -> Self { Self { store } }
 }
@@ -95,9 +108,24 @@ impl ZcashWalletVault {
     pub fn network_dir(&self) -> PathBuf { self.data_dir.join(ZCASH_VAULT_FOLDER).join(self.network.as_str()) }
     pub fn seed_path(&self) -> PathBuf { self.network_dir().join(SEED_FILE_NAME) }
     pub fn dbkey_path(&self) -> PathBuf { self.network_dir().join(DBKEY_FILE_NAME) }
+    pub fn saved_backing(&self) -> Option<SecretBacking> {
+        if !matches!(check_regular_non_symlink(&self.seed_path()), RegularFileCheck::Present) { return None; }
+        serde_json::from_slice::<SealedZcashEnvelope>(&fs::read(self.seed_path()).ok()?).ok()
+            .filter(|e| e.version == ENVELOPE_VERSION && e.network == self.network)
+            .map(|e| e.backing)
+    }
     pub fn probe_secret_backing(secret_service_available: bool) -> ZcashSecretBackingDto {
         #[cfg(windows)] { let _ = secret_service_available; ZcashSecretBackingDto::from_backing(SecretBacking::WindowsDpapi, false) }
         #[cfg(not(windows))] { if secret_service_available { ZcashSecretBackingDto::from_backing(SecretBacking::SecretService, false) } else { ZcashSecretBackingDto::from_backing(SecretBacking::PassphraseDerived, true) } }
+    }
+    pub fn probe_secret_backing_for(&self, secret_service_available: bool) -> ZcashSecretBackingDto {
+        #[cfg(windows)] { let _ = secret_service_available; ZcashSecretBackingDto::from_backing(SecretBacking::WindowsDpapi, false) }
+        #[cfg(not(windows))] {
+            if self.saved_backing() == Some(SecretBacking::PassphraseDerived) {
+                return ZcashSecretBackingDto::from_backing(SecretBacking::PassphraseDerived, true);
+            }
+            Self::probe_secret_backing(secret_service_available)
+        }
     }
     pub fn prepare_dir(&self) -> Result<PathBuf, ZcashVaultError> {
         for d in [self.data_dir.join(ZCASH_VAULT_FOLDER), self.network_dir()] {
@@ -175,6 +203,12 @@ mod tests {
         #[cfg(not(windows))] assert_eq!(pass_prot.backing(), SecretBacking::PassphraseDerived);
         vault.save_new_wallet(&rec, &pass_prot).unwrap();
         assert!(vault.exists().unwrap() && matches!(vault.save_new_wallet(&rec, &pass_prot), Err(ZcashVaultError::AlreadySaved)) && vault.read_seed(&pass_prot).unwrap().unwrap() == rec && vault.read_db_key_hex(&pass_prot).unwrap().unwrap().len() == 64);
+        #[cfg(not(windows))] {
+            assert!(vault.probe_secret_backing_for(true).requires_passphrase);
+            assert!(matches!(StrictSecretStoreProtector::for_vault(&vault, dir.path(), None, true), Err(ZcashVaultError::PassphraseRequired)));
+            let pass_when_ss_up = StrictSecretStoreProtector::for_vault(&vault, dir.path(), Some("correct-horse-battery-staple-2026"), true).unwrap();
+            assert_eq!(vault.read_seed(&pass_when_ss_up).unwrap().unwrap(), rec);
+        }
         assert!(matches!(ZcashSeedRecord::normalized("abandon ability able about above absent absorb abstract absurd abuse access accident", meta.clone(), None), Err(ZcashVaultError::Requires24WordSeed)));
         assert!(matches!(ZcashSeedRecord::normalized(SEED_24, meta, Some("extra")), Err(ZcashVaultError::UnsupportedPassphrase)));
         let main_rec = ZcashSeedRecord::normalized(SEED_24, ZcashRecoveryMetadata { network: ZcashNetwork::Mainnet, use_qsk: true, birthday_height: 2_800_000, birthday_anchor: None, derivation_scheme: "zip32-nu7-ironwood".into(), account_index: 0 }, None).unwrap();

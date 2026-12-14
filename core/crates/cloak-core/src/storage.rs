@@ -184,7 +184,7 @@ impl<T: Clone + Serialize + DeserializeOwned> ReceiptHistory<T> {
     }
 }
 #[derive(Debug, Error)] pub enum StorageError { #[error("Cloak couldn't read or save a file. Check free space, then try again.")] Io(#[from] io::Error),
-    #[error("Cloak couldn't lock or unlock a saved secret. Try again.")] Crypto(String), #[error("Cloak couldn't keep a file private to your account. Try again.")]
+    #[error("Cloak couldn't lock or unlock a saved secret: {0}")] Crypto(String), #[error("Cloak couldn't keep a file private to your account. Try again.")]
     Permissions(String), }
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 fn env_path(var: &str) -> Option<PathBuf> { std::env::var(var).ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from) }
@@ -335,10 +335,8 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
         #[cfg(not(windows))] { Ok(Self::with_mode(key_dir, UnixSecretMode::Passphrase { passphrase: Zeroizing::new(pass), rounds })) } }
     pub fn is_secret_service_available() -> bool {
         #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
-        {
-            if linux_keyring_impl::probe_available() { return true; }
-        }
-        #[cfg(target_os = "linux")]
+        { linux_keyring_impl::probe_available() }
+        #[cfg(all(target_os = "linux", not(feature = "linux-keyring")))]
         { linux_secret_tool_impl::probe_available() }
         #[cfg(not(target_os = "linux"))]
         { false }
@@ -411,16 +409,16 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
                 if bytes.len() != 32 { return Err(StorageError::Crypto("local secret master key has invalid length".into())); } key.copy_from_slice(&bytes);
             } else { OsRng.fill_bytes(&mut key); write_owner_only_atomically(&path, &key)?; } Ok(key) }) }
     #[cfg(not(windows))]
-    fn load_or_create_secret_service_key(&self) -> Result<[u8; 32], StorageError> {
+    fn load_secret_service_key(&self, create: bool) -> Result<[u8; 32], StorageError> {
         #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
-        if linux_keyring_impl::probe_available() {
-            return linux_keyring_impl::load_or_create_master_key(&self.key_dir);
+        { linux_keyring_impl::load_master_key(&self.key_dir, create) }
+        #[cfg(all(target_os = "linux", not(feature = "linux-keyring")))]
+        { linux_secret_tool_impl::load_master_key(&self.key_dir, create) }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = create;
+            Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring, use a passphrase, or set CLOAK_ALLOW_PLAINTEXT_KEYFILE=1 explicitly.".into()))
         }
-        #[cfg(target_os = "linux")]
-        if linux_secret_tool_impl::probe_available() {
-            return linux_secret_tool_impl::load_or_create_master_key(&self.key_dir);
-        }
-        Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring, use a passphrase, or set CLOAK_ALLOW_PLAINTEXT_KEYFILE=1 explicitly.".into()))
     }
     #[cfg(not(windows))]
     fn load_or_create_macos_keychain_key(&self, create: bool) -> Result<[u8; 32], StorageError> {
@@ -444,13 +442,18 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
     #[cfg(not(windows))]
     fn unix_protect(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> { match &self.mode {
             UnixSecretMode::LocalKeyFile => Self::seal_envelope(Self::UNIX_MAGIC_LOCAL, &mut self.load_or_create_unix_key()?, plaintext, entropy),
-            UnixSecretMode::RequireSecretService => Self::seal_envelope(Self::UNIX_MAGIC_SECRET_SERVICE, &mut self.load_or_create_secret_service_key()?, plaintext, entropy),
+            UnixSecretMode::RequireSecretService => Self::seal_envelope(Self::UNIX_MAGIC_SECRET_SERVICE, &mut self.load_secret_service_key(true)?, plaintext, entropy),
             UnixSecretMode::Auto => {
                 if Self::is_macos_keychain_available_for(&self.key_dir) && let Ok(mut key) = self.load_or_create_macos_keychain_key(true) {
                     return Self::seal_envelope(Self::UNIX_MAGIC_MACOS_KEYCHAIN, &mut key, plaintext, entropy);
                 }
-                if Self::is_secret_service_available() && let Ok(mut key) = self.load_or_create_secret_service_key() {
-                    return Self::seal_envelope(Self::UNIX_MAGIC_SECRET_SERVICE, &mut key, plaintext, entropy);
+                #[cfg(target_os = "linux")]
+                if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+                    match self.load_secret_service_key(true) {
+                        Ok(mut key) => return Self::seal_envelope(Self::UNIX_MAGIC_SECRET_SERVICE, &mut key, plaintext, entropy),
+                        Err(err) if !self.allow_plaintext_keyfile_fallback() => return Err(err),
+                        Err(_) => {}
+                    }
                 }
                 if !self.allow_plaintext_keyfile_fallback() {
                     return Err(StorageError::Crypto(
@@ -478,20 +481,20 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
                         }
                         #[cfg(target_os = "linux")]
                         if Self::is_secret_service_available() {
-                            let _ = self.load_or_create_secret_service_key();
+                            let _ = self.load_secret_service_key(true);
                         }
                         k
                     } else if Self::is_macos_keychain_available_for(&self.key_dir) {
                         self.load_or_create_macos_keychain_key(false)?
                     } else if Self::is_secret_service_available() {
-                        self.load_or_create_secret_service_key()?
+                        self.load_secret_service_key(false)?
                     } else {
                         return Err(StorageError::Crypto("local secret master key not found".into()));
                     }
                 } else if m == Self::UNIX_MAGIC_MACOS_KEYCHAIN {
                     self.load_or_create_macos_keychain_key(false)?
                 } else {
-                    self.load_or_create_secret_service_key()?
+                    self.load_secret_service_key(false)?
                 };
                 Self::open_with_key(&mut key, &ciphertext[8..20], &ciphertext[20..], entropy) } m if m == Self::UNIX_MAGIC_PASSPHRASE => {
                 if ciphertext.len() < 72 { return Err(invalid()); } let UnixSecretMode::Passphrase { passphrase, .. } = &self.mode else {
@@ -640,46 +643,112 @@ fn scrub_and_remove_legacy_file(path: &Path) {
     }
     let _ = fs::remove_file(path);
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(all(target_os = "linux", not(feature = "linux-keyring")), test))]
+fn parse_gdbus_locked_property(stdout: &str) -> Option<bool> {
+    let lower = stdout.to_ascii_lowercase();
+    if lower.contains("false") { Some(false) } else if lower.contains("true") { Some(true) } else { None }
+}
+#[cfg(any(all(target_os = "linux", not(feature = "linux-keyring")), test))]
+fn classify_secret_tool_lookup(code: Option<i32>, stdout: &[u8], stderr: &str) -> Result<Option<[u8; 32]>, StorageError> {
+    if code == Some(0) {
+        if stdout.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+        return decode_secret_service_master_key(stdout).map(Some).ok_or_else(|| {
+            StorageError::Crypto("Linux Secret Service returned an unreadable Cloak master key; refusing to overwrite it.".into())
+        });
+    }
+    let err = stderr.trim();
+    if code == Some(1) && err.is_empty() { return Ok(None); }
+    Err(StorageError::Crypto(format!(
+        "Linux Secret Service lookup failed (keyring may be locked): {}",
+        if err.is_empty() { format!("exit {code:?}") } else { err.into() }
+    )))
+}
+#[cfg(all(target_os = "linux", not(feature = "linux-keyring")))]
 mod linux_secret_tool_impl {
-    use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio};
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
     use zeroize::{Zeroize, Zeroizing};
-    use super::{StorageError, cleanup_matching_legacy_key, decode_secret_service_master_key, key_dir_fingerprint, read_legacy_or_generate_key, scrub_and_remove_legacy_file};
+    use super::{
+        StorageError, classify_secret_tool_lookup, cleanup_matching_legacy_key, configure_child_death_signal,
+        key_dir_fingerprint, parse_gdbus_locked_property, read_legacy_or_generate_key, scrub_and_remove_legacy_file,
+    };
     const APP_ID: &str = "sh.regents.cloak";
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const OP_TIMEOUT: Duration = Duration::from_secs(15);
     fn secret_tool_bin() -> Option<PathBuf> {
         ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"].into_iter().map(PathBuf::from).find(|p| p.is_file())
+    }
+    fn run_bounded_cmd(mut cmd: Command, stdin_bytes: Option<&[u8]>, limit: Duration) -> Result<Output, StorageError> {
+        cmd.stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        configure_child_death_signal(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| StorageError::Crypto(format!("secret-tool spawn failed: {e}")))?;
+        if let Some(input) = stdin_bytes && let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).map_err(|e| StorageError::Crypto(format!("secret-tool stdin write: {e}")))?;
+        }
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            match child.try_wait().map_err(|e| StorageError::Crypto(format!("secret-tool wait: {e}")))? {
+                Some(st) => break st,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(StorageError::Crypto(
+                        "Linux Secret Service timed out; unlock your desktop keyring (GNOME Keyring / KWallet) and try again.".into(),
+                    ));
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        if let Some(mut out) = child.stdout.take() { let _ = out.read_to_end(&mut stdout); }
+        if let Some(mut err) = child.stderr.take() { let _ = err.read_to_end(&mut stderr); }
+        Ok(Output { status, stdout, stderr })
     }
     pub fn probe_available() -> bool {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() { return false; }
         let Some(bin) = secret_tool_bin() else { return false; };
-        let (prog, args): (&Path, &[&str]) = if Path::new("/usr/bin/gdbus").is_file() {
-            (Path::new("/usr/bin/gdbus"), &["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets", "--method", "org.freedesktop.DBus.Peer.Ping"])
-        } else {
-            (&bin, &["search", "application", APP_ID, "purpose", "__cloak_probe__"])
-        };
-        Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        if Path::new("/usr/bin/gdbus").is_file() {
+            let mut cmd = Command::new("/usr/bin/gdbus");
+            cmd.args(["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets/aliases/default", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Secret.Collection", "Locked"]);
+            return run_bounded_cmd(cmd, None, PROBE_TIMEOUT)
+                .is_ok_and(|o| o.status.success() && parse_gdbus_locked_property(&String::from_utf8_lossy(&o.stdout)) == Some(false));
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args(["search", "application", APP_ID, "purpose", "__cloak_probe__"]);
+        run_bounded_cmd(cmd, None, PROBE_TIMEOUT).is_ok_and(|o| o.status.success())
     }
-    fn lookup(bin: &Path, id: &str) -> Option<[u8; 32]> {
-        let out = Command::new(bin).args(["lookup", "application", APP_ID, "purpose", "master-key", "store_id", id]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then(|| decode_secret_service_master_key(&out.stdout)).flatten()
+    fn lookup(bin: &Path, id: &str) -> Result<Option<[u8; 32]>, StorageError> {
+        let mut cmd = Command::new(bin);
+        cmd.args(["lookup", "application", APP_ID, "purpose", "master-key", "store_id", id]);
+        let out = run_bounded_cmd(cmd, None, OP_TIMEOUT)?;
+        classify_secret_tool_lookup(out.status.code(), &out.stdout, &String::from_utf8_lossy(&out.stderr))
     }
     fn store(bin: &Path, id: &str, key: &[u8; 32]) -> Result<(), StorageError> {
         let key_hex = Zeroizing::new(hex::encode(key));
-        let mut child = Command::new(bin).args(["store", "--label=Regents Cloak Master Key", "application", APP_ID, "purpose", "master-key", "store_id", id])
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| StorageError::Crypto(format!("secret-tool spawn failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() { stdin.write_all(key_hex.as_bytes()).map_err(|e| StorageError::Crypto(format!("secret-tool stdin write: {e}")))?; }
-        let out = child.wait_with_output().map_err(|e| StorageError::Crypto(format!("secret-tool wait: {e}")))?;
+        let mut cmd = Command::new(bin);
+        cmd.args(["store", "--label=Regents Cloak Master Key", "application", APP_ID, "purpose", "master-key", "store_id", id]);
+        let out = run_bounded_cmd(cmd, Some(key_hex.as_bytes()), OP_TIMEOUT)?;
         if !out.status.success() { return Err(StorageError::Crypto(format!("secret-tool store failed: {}", String::from_utf8_lossy(&out.stderr).trim()))); }
         Ok(())
     }
-    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> {
-        let bin = secret_tool_bin().ok_or_else(|| StorageError::Crypto("secret-tool unavailable".into()))?;
+    pub fn load_master_key(key_dir: &Path, create: bool) -> Result<[u8; 32], StorageError> {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring or use a passphrase.".into()));
+        }
+        let bin = secret_tool_bin().ok_or_else(|| StorageError::Crypto("secret-tool unavailable; install libsecret-tools or use a passphrase.".into()))?;
         let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
-        if let Some(key) = lookup(&bin, &id) { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
+        if let Some(key) = lookup(&bin, &id)? { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
+        if !create {
+            return Err(StorageError::Crypto(
+                "Linux Secret Service master key not found in the unlocked keyring; unlock the keyring holding your Cloak master key or restore from a .cloakvault backup.".into(),
+            ));
+        }
         let (mut key, migrating) = read_legacy_or_generate_key(&legacy_path)?;
         store(&bin, &id, &key)?;
         if migrating {
-            if lookup(&bin, &id).filter(|rb| crate::state::constant_time_eq(rb, &key)).is_none() {
+            if lookup(&bin, &id)?.filter(|rb| crate::state::constant_time_eq(rb, &key)).is_none() {
                 key.zeroize();
                 return Err(StorageError::Crypto("Linux Secret Service migration readback verification failed".into()));
             }
@@ -690,33 +759,70 @@ mod linux_secret_tool_impl {
 }
 #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
 mod linux_keyring_impl {
-    use std::path::Path; use zeroize::{Zeroize, Zeroizing};
+    use std::path::Path;
+    use std::time::Duration;
+    use zeroize::{Zeroize, Zeroizing};
     use super::{StorageError, cleanup_matching_legacy_key, decode_secret_service_master_key, key_dir_fingerprint, read_legacy_or_generate_key, scrub_and_remove_legacy_file};
     const APP_ID: &str = "sh.regents.cloak";
-    fn run_async<T: Send + 'static, F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static>(fut: F) -> Result<T, StorageError> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const OP_TIMEOUT: Duration = Duration::from_secs(20);
+    fn run_async<T: Send + 'static, F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static>(limit: Duration, fut: F) -> Result<T, StorageError> {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| StorageError::Crypto(format!("keyring runtime failed: {e}")))?;
-            rt.block_on(fut)
+            rt.block_on(async move {
+                tokio::time::timeout(limit, fut).await.map_err(|_| {
+                    StorageError::Crypto("Freedesktop Secret Service timed out; unlock your desktop keyring (GNOME Keyring / KWallet) and try again.".into())
+                })?
+            })
         }).join().map_err(|_| StorageError::Crypto("keyring worker thread panicked".into()))?
     }
     async fn open_unlocked_keyring() -> Result<oo7::Keyring, StorageError> {
         let kr = oo7::Keyring::new().await.map_err(|e| StorageError::Crypto(format!("Secret Service unavailable: {e}")))?;
-        kr.unlock().await.map_err(|e| StorageError::Crypto(format!("Secret Service unlock failed: {e}")))?;
+        kr.unlock().await.map_err(|e| StorageError::Crypto(format!("Secret Service unlock failed (keyring may be locked or prompt dismissed): {e}")))?;
+        let locked = match &kr {
+            oo7::Keyring::DBus(col) => col.is_locked().await.unwrap_or(true),
+            oo7::Keyring::File(_) => false,
+        };
+        if locked {
+            return Err(StorageError::Crypto("Linux Secret Service keyring is locked; unlock GNOME Keyring or KWallet and try again.".into()));
+        }
         Ok(kr)
     }
-    pub fn probe_available() -> bool { std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && run_async(async { open_unlocked_keyring().await.map(|_| true) }).unwrap_or(false) }
-    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> {
+    pub fn probe_available() -> bool {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() { return false; }
+        run_async(PROBE_TIMEOUT, async {
+            let kr = oo7::Keyring::new().await.map_err(|e| StorageError::Crypto(e.to_string()))?;
+            let unlocked = match &kr {
+                oo7::Keyring::DBus(col) => !col.is_locked().await.unwrap_or(true),
+                oo7::Keyring::File(_) => true,
+            };
+            Ok(unlocked)
+        }).unwrap_or(false)
+    }
+    pub fn load_master_key(key_dir: &Path, create: bool) -> Result<[u8; 32], StorageError> {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring or use a passphrase.".into()));
+        }
         let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
-        run_async(async move {
+        run_async(OP_TIMEOUT, async move {
             let kr = open_unlocked_keyring().await?;
             let attrs: Vec<(String, String)> = vec![("application".into(), APP_ID.into()), ("purpose".into(), "master-key".into()), ("store_id".into(), id)];
-            for item in kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))? {
+            let items = kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))?;
+            for item in &items {
                 let secret = item.secret().await.map_err(|e| StorageError::Crypto(format!("Secret Service read failed: {e}")))?;
                 if let Some(key) = decode_secret_service_master_key(secret.as_bytes()) { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
             }
+            if !items.is_empty() {
+                return Err(StorageError::Crypto("Linux Secret Service contains an unreadable Cloak master key; refusing to overwrite it.".into()));
+            }
+            if !create {
+                return Err(StorageError::Crypto(
+                    "Linux Secret Service master key not found in the unlocked keyring; unlock the keyring holding your Cloak master key or restore from a .cloakvault backup.".into(),
+                ));
+            }
             let (mut key, migrating) = read_legacy_or_generate_key(&legacy_path)?;
             let key_hex = Zeroizing::new(hex::encode(key));
-            kr.create_item("Regents Cloak Master Key", &attrs, key_hex.as_bytes(), true).await.map_err(|e| StorageError::Crypto(format!("Secret Service write failed: {e}")))?;
+            kr.create_item("Regents Cloak Master Key", &attrs, key_hex.as_bytes(), false).await.map_err(|e| StorageError::Crypto(format!("Secret Service write failed: {e}")))?;
             if migrating {
                 let mut verified = false;
                 for item in kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))? {
@@ -948,6 +1054,20 @@ mod tests { use super::*;
         assert_eq!(decode_secret_service_master_key(&key), Some(key));
         assert_eq!(decode_secret_service_master_key(b"too-short"), None);
         assert_eq!(decode_secret_service_master_key(&[b'z'; 64]), None);
+    }
+    #[test]
+    fn storage_error_crypto_and_secret_tool_classifiers_preserve_fail_closed_diagnostics() {
+        let msg = StorageError::Crypto("Linux Secret Service keyring is locked".into()).to_string();
+        assert!(msg.contains("Linux Secret Service keyring is locked"), "unexpected display: {msg}");
+        assert_eq!(parse_gdbus_locked_property("(<false>,)\n"), Some(false));
+        assert_eq!(parse_gdbus_locked_property("(<true>,)\n"), Some(true));
+        assert_eq!(parse_gdbus_locked_property("unexpected"), None);
+        let key = [0xCDu8; 32];
+        let hex_out = format!("{}\n", hex::encode(key)).into_bytes();
+        assert_eq!(classify_secret_tool_lookup(Some(0), &hex_out, "").unwrap(), Some(key));
+        assert_eq!(classify_secret_tool_lookup(Some(1), b"", "").unwrap(), None);
+        assert!(classify_secret_tool_lookup(Some(1), b"", "Prompt dismissed or collection locked").is_err());
+        assert!(classify_secret_tool_lookup(Some(0), b"not-a-valid-key", "").is_err());
     }
     #[cfg(target_os = "macos")]
     #[test]

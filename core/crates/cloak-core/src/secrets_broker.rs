@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -83,7 +83,8 @@ impl ActiveApproval { fn seconds_left(&self, w: f64, m: f64) -> f64 { if w < sel
 pub struct SecretsBroker {
     pub base_dir: PathBuf, pub upstream_agent_path: String, pub user_ssh_config_path: PathBuf, pub user_ssh_known_hosts_path: PathBuf,
     pub max_audit_bytes: u64, approver: ApproverFn, op_read: OpReadFn, wall_clock: ClockFn, mono_clock: ClockFn,
-    on_state_change: Option<StateChangeFn>, prompt_lock: Mutex<()>, approvals: Mutex<HashMap<String, ActiveApproval>>, audit_lock: Mutex<()>, running: AtomicBool,
+    on_state_change: Option<StateChangeFn>, prompt_lock: Mutex<()>, approvals: Mutex<HashMap<String, ActiveApproval>>, audit_lock: Mutex<()>,
+    lifecycle_lock: Mutex<()>, active_gen: Mutex<Option<Arc<AtomicBool>>>, stop_epoch: AtomicU64, revoke_epoch: AtomicU64, running: AtomicBool,
 }
 impl SecretsBroker {
     pub fn default_base_dir(home: &Path) -> PathBuf { home.join(".local").join("share").join("op-broker") }
@@ -100,7 +101,8 @@ impl SecretsBroker {
             max_audit_bytes: DEFAULT_MAX_AUDIT_BYTES, approver, op_read: Arc::new(default_op_read),
             wall_clock: Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()),
             mono_clock: Arc::new(move || origin.elapsed().as_secs_f64()), on_state_change,
-            prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), running: AtomicBool::new(false),
+            prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()), active_gen: Mutex::new(None), stop_epoch: AtomicU64::new(0), revoke_epoch: AtomicU64::new(0), running: AtomicBool::new(false),
         }
     }
     pub fn with_op_read(mut self, op_read: OpReadFn) -> Self { self.op_read = op_read; self }
@@ -119,23 +121,45 @@ impl SecretsBroker {
         Ok(())
     }
     pub fn start(self: &Arc<Self>, starter_host_label: &str) -> Result<(), String> {
-        if self.running.load(Ordering::SeqCst) { return Ok(()); }
-        self.ensure_state_files(starter_host_label).map_err(|e| e.to_string())?;
-        let s_l = transport::bind_socket(&self.secrets_socket_path()).map_err(|e| format!("secrets.sock: {e}"))?;
-        let a_l = transport::bind_socket(&self.agent_socket_path()).map_err(|e| { let _ = fs::remove_file(self.secrets_socket_path()); format!("agent.sock: {e}") })?;
-        self.running.store(true, Ordering::SeqCst);
-        for (listener, is_agent) in [(s_l, false), (a_l, true)] {
-            let (this, cb) = (Arc::clone(self), Arc::clone(self));
-            std::thread::spawn(move || transport::accept_loop(listener, &this.running, move |s| { let b = Arc::clone(&cb); std::thread::spawn(move || if is_agent { b.handle_agent_stream(s) } else { b.handle_secrets_stream(s) }); }));
+        {
+            let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.running.load(Ordering::SeqCst) { return Ok(()); }
+            self.ensure_state_files(starter_host_label).map_err(|e| e.to_string())?;
+            let s_l = transport::bind_socket(&self.secrets_socket_path()).map_err(|e| format!("secrets.sock: {e}"))?;
+            let a_l = transport::bind_socket(&self.agent_socket_path()).map_err(|e| { let _ = fs::remove_file(self.secrets_socket_path()); format!("agent.sock: {e}") })?;
+            let gen_running = Arc::new(AtomicBool::new(true));
+            *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&gen_running));
+            self.running.store(true, Ordering::SeqCst);
+            for (listener, is_agent) in [(s_l, false), (a_l, true)] {
+                let (cb, gen_flag) = (Arc::clone(self), Arc::clone(&gen_running));
+                std::thread::spawn(move || {
+                    let serve_gen = Arc::clone(&gen_flag);
+                    transport::accept_loop(listener, &gen_flag, move |s| {
+                        let (b, cg) = (Arc::clone(&cb), Arc::clone(&serve_gen));
+                        std::thread::spawn(move || if is_agent { b.handle_agent_stream(s, &cg) } else { b.handle_secrets_stream(s, &cg) });
+                    });
+                });
+            }
         }
         self.notify(); Ok(())
     }
     pub fn stop(&self) {
-        let was = self.running.swap(false, Ordering::SeqCst);
-        let _ = fs::remove_file(self.secrets_socket_path()); let _ = fs::remove_file(self.agent_socket_path());
+        let was = {
+            let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let was = self.running.swap(false, Ordering::SeqCst);
+            if let Some(gen_flag) = self.active_gen.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                gen_flag.store(false, Ordering::SeqCst);
+            }
+            self.stop_epoch.fetch_add(1, Ordering::SeqCst);
+            self.revoke_epoch.fetch_add(1, Ordering::SeqCst);
+            let _ = fs::remove_file(self.secrets_socket_path());
+            let _ = fs::remove_file(self.agent_socket_path());
+            was
+        };
         self.revoke_all_approvals(); if was { self.notify(); }
     }
     pub fn revoke_all_approvals(&self) {
+        self.revoke_epoch.fetch_add(1, Ordering::SeqCst);
         let n = { let mut g = self.approvals.lock().unwrap_or_else(|e| e.into_inner()); let n = g.len(); g.clear(); n };
         if n > 0 { self.notify(); }
     }
@@ -303,28 +327,32 @@ impl SecretsBroker {
         self.write_audit(json!({ "kind": "ssh-approval", "host": host, "hosts": display_targets, "keys": selected_keys, "minutes": minutes, "decision": if ok { "approved" } else { "denied" }, "detail": detail, "approval": aid, "who": sanitize_who(req.get("who")), "why": why }));
         match aid { Some(id) => json!({ "ok": true, "id": id, "hosts": display_targets, "keys": selected_keys, "minutes": minutes }), None => json!({ "ok": false, "error": format!("not approved on this device ({detail})") }) }
     }
-    fn handle_secrets_stream(&self, mut s: transport::BrokerStream) {
+    fn handle_secrets_stream(&self, mut s: transport::BrokerStream, gen_running: &AtomicBool) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let (mut buf, mut ch) = (Vec::new(), [0u8; 4096]);
-        while buf.len() < 65_536 {
+        while buf.len() < 65_536 && gen_running.load(Ordering::SeqCst) {
             let cap = ch.len().min(65_536 - buf.len());
             match s.read(&mut ch[..cap]) { Ok(0) | Err(_) => break, Ok(n) => { buf.extend_from_slice(&ch[..n]); if buf.contains(&b'\n') { break; } } }
         }
+        if !gen_running.load(Ordering::SeqCst) { return; }
         let _ = s.set_read_timeout(None);
-        let is_gone = || transport::is_hung_up(&s);
+        let is_gone = || !gen_running.load(Ordering::SeqCst) || transport::is_hung_up(&s);
         let resp = if buf.len() >= 65_536 && !buf.contains(&b'\n') { json!({ "ok": false, "error": "request too large" }) } else {
             let sl = buf.iter().position(|&b| b == b'\n').map_or(&buf[..], |nl| &buf[..nl]);
             match serde_json::from_slice::<Value>(sl) { Ok(v) if v.is_object() => self.process_secrets_request(&v, &is_gone), _ => json!({ "ok": false, "error": "bad request: invalid JSON" }) }
         };
-        if let Ok(mut out) = serde_json::to_vec(&resp) { out.push(b'\n'); let _ = s.write_all(&out); let _ = s.flush(); }
+        if gen_running.load(Ordering::SeqCst) && let Ok(mut out) = serde_json::to_vec(&resp) { out.push(b'\n'); let _ = s.write_all(&out); let _ = s.flush(); }
     }
-    fn handle_agent_stream(&self, mut client: transport::BrokerStream) {
+    fn handle_agent_stream(&self, mut client: transport::BrokerStream, gen_running: &AtomicBool) {
         let (mut upstream, mut st) = (None::<transport::UpstreamAgent>, AgentConnState::default());
-        while let Some(msg) = recv_agent_msg(&mut client) {
-            let is_gone = || transport::is_hung_up(&client);
-            let mut up = |body: &[u8]| -> Option<Vec<u8>> { if upstream.is_none() { upstream = transport::connect_upstream(&self.upstream_agent_path); } let u = upstream.as_mut()?; send_agent_msg(u, body).ok()?; recv_agent_msg(u) };
+        loop {
+            let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+            let Some(msg) = recv_agent_msg_while(&mut client, gen_running) else { break };
+            if !gen_running.load(Ordering::SeqCst) { break; }
+            let is_gone = || !gen_running.load(Ordering::SeqCst) || transport::is_hung_up(&client);
+            let mut up = |body: &[u8]| -> Option<Vec<u8>> { if !gen_running.load(Ordering::SeqCst) { return None; } if upstream.is_none() { upstream = transport::connect_upstream(&self.upstream_agent_path); } let u = upstream.as_mut()?; send_agent_msg(u, body).ok()?; recv_agent_msg(u) };
             let reply = self.handle_agent_message(&msg, &mut st, &mut up, &is_gone);
-            if send_agent_msg(&mut client, &reply).is_err() { break; }
+            if !gen_running.load(Ordering::SeqCst) || send_agent_msg(&mut client, &reply).is_err() { break; }
         }
     }
     pub fn handle_agent_message(&self, msg: &[u8], st: &mut AgentConnState, up: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>, is_gone: &dyn Fn() -> bool) -> Vec<u8> {
@@ -384,9 +412,14 @@ impl SecretsBroker {
         self.prune_and_collect((self.wall_clock)(), (self.mono_clock)()).into_iter().find(|a| (if a.hosts.is_some() { policy.ssh_approval_max_minutes > 0 } else { secs > 0.0 }) && a.scopes.contains(s)).map(|a| a.id)
     }
     fn ask(&self, text: &str, policy: &SecretsBrokerPolicy, is_gone: &dyn Fn() -> bool) -> (bool, String) {
+        let (stop_ep, rev_ep) = (self.stop_epoch.load(Ordering::SeqCst), self.revoke_epoch.load(Ordering::SeqCst));
         if is_gone() { return (false, "requester gone".into()); }
         let (ok, d) = (self.approver)(text, policy.approval_timeout_seconds);
-        if !ok { (false, d) } else if is_gone() { (false, "requester gone".into()) } else { (true, "approved".into()) }
+        if !ok { (false, d) }
+        else if self.stop_epoch.load(Ordering::SeqCst) != stop_ep { (false, "broker stopped".into()) }
+        else if self.revoke_epoch.load(Ordering::SeqCst) != rev_ep { (false, "approvals revoked".into()) }
+        else if is_gone() { (false, "requester gone".into()) }
+        else { (true, "approved".into()) }
     }
     fn approve(&self, scope: Option<ApprovalScope>, text: &str, policy: &SecretsBrokerPolicy, secs: f64, is_gone: &dyn Fn() -> bool) -> (bool, String) {
         if let Some(id) = self.covering(&scope, policy, secs) { return (true, format!("covered by approval {id}")); }
@@ -537,6 +570,27 @@ fn recv_agent_msg(r: &mut impl Read) -> Option<Vec<u8>> {
     let mut hdr = [0u8; 4]; r.read_exact(&mut hdr).ok()?; let len = u32::from_be_bytes(hdr) as usize;
     if len == 0 || len > 256 * 1024 { return None; } let mut buf = vec![0u8; len]; r.read_exact(&mut buf).ok()?; Some(buf)
 }
+fn read_exact_while(r: &mut impl Read, mut buf: &mut [u8], running: &AtomicBool) -> bool {
+    while !buf.is_empty() {
+        if !running.load(Ordering::SeqCst) { return false; }
+        match r.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+fn recv_agent_msg_while(r: &mut impl Read, running: &AtomicBool) -> Option<Vec<u8>> {
+    let mut hdr = [0u8; 4];
+    if !read_exact_while(r, &mut hdr, running) { return None; }
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > 256 * 1024 { return None; }
+    let mut buf = vec![0u8; len];
+    if !read_exact_while(r, &mut buf, running) { return None; }
+    Some(buf)
+}
 fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(&(b.len() as u32).to_be_bytes())?; w.write_all(b)?; w.flush() }
 
 #[cfg(unix)] mod transport {
@@ -544,16 +598,25 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     pub type BrokerStream = UnixStream; pub type UpstreamAgent = UnixStream;
     pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(p) = parent { crate::storage::make_owner_only_dir(p)?; }
-        if fs::symlink_metadata(path).is_ok() {
-            if UnixStream::connect(path).is_ok() { return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active")); }
+        if let Some(p) = parent {
+            if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink broker socket directory"));
+            }
+            crate::storage::make_owner_only_dir(p)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active"));
+            }
             fs::remove_file(path)?;
         }
         if let Some(p) = parent && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) && let Ok(entries) = fs::read_dir(p) {
             let prefix = format!("{stem}.sock.tmp.");
             for entry in entries.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))) {
                 let p = entry.path();
-                if UnixStream::connect(&p).is_err() { let _ = fs::remove_file(&p); }
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) || UnixStream::connect(&p).is_err() {
+                    let _ = fs::remove_file(&p);
+                }
             }
         }
         let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
@@ -599,9 +662,30 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     use crate::storage::set_owner_only_file_permissions;
     pub type BrokerStream = Socket; pub type UpstreamAgent = File;
     pub fn bind_socket(path: &Path) -> io::Result<Socket> {
-        let _ = fs::remove_file(path);
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+            if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink broker socket directory"));
+            }
+            crate::storage::make_owner_only_dir(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink()
+                && let Ok(probe) = Socket::new(Domain::from(1), Type::STREAM, None)
+                && let Ok(addr) = SockAddr::unix(path)
+                && probe.connect(&addr).is_ok()
+            {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active"));
+            }
+            fs::remove_file(path)?;
+        }
         let sock = Socket::new(Domain::from(1), Type::STREAM, None)?;
-        sock.bind(&SockAddr::unix(path)?)?; let _ = set_owner_only_file_permissions(path); sock.listen(16)?; sock.set_nonblocking(true)?; Ok(sock)
+        sock.bind(&SockAddr::unix(path)?)?;
+        if let Err(e) = set_owner_only_file_permissions(path).and_then(|()| sock.listen(16)).and_then(|()| sock.set_nonblocking(true)) {
+            drop(sock);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(sock)
     }
     pub fn accept_loop(l: Socket, running: &AtomicBool, serve: impl Fn(BrokerStream)) {
         while running.load(Ordering::SeqCst) {
@@ -756,7 +840,7 @@ CMDS[sys.argv[1]](sys.argv[2:])
     #[test] fn policy_secrets_ssh_proxy_hostbound_git_signing_dual_clock_and_audit() {
         let dir = tempfile::tempdir().unwrap(); let (wall, mono, calls) = (Arc::new(Mutex::new(1000.0)), Arc::new(Mutex::new(100.0)), Arc::new(AtomicUsize::new(0)));
         let (c, w, m) = (Arc::clone(&calls), Arc::clone(&wall), Arc::clone(&mono));
-        let b = SecretsBroker { base_dir: dir.path().into(), upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(), user_ssh_config_path: dir.path().join("cfg"), user_ssh_known_hosts_path: dir.path().join("kh"), max_audit_bytes: 2048, approver: Arc::new(move |_, _| { c.fetch_add(1, Ordering::SeqCst); (true, "approved".into()) }), op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))), wall_clock: Arc::new(move || *w.lock().unwrap()), mono_clock: Arc::new(move || *m.lock().unwrap()), on_state_change: None, prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), running: AtomicBool::new(false) };
+        let b = SecretsBroker { base_dir: dir.path().into(), upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(), user_ssh_config_path: dir.path().join("cfg"), user_ssh_known_hosts_path: dir.path().join("kh"), max_audit_bytes: 2048, approver: Arc::new(move |_, _| { c.fetch_add(1, Ordering::SeqCst); (true, "approved".into()) }), op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))), wall_clock: Arc::new(move || *w.lock().unwrap()), mono_clock: Arc::new(move || *m.lock().unwrap()), on_state_change: None, prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), lifecycle_lock: Mutex::new(()), active_gen: Mutex::new(None), stop_epoch: AtomicU64::new(0), revoke_epoch: AtomicU64::new(0), running: AtomicBool::new(false) };
         fs::write(b.policy_path(), br#"{"allowed_vaults":[123],"ssh_approval_max_minutes":true}"#).unwrap();
         let bad = b.load_policy(); assert!(bad.error.is_some() && bad.allowed_vaults.is_empty() && bad.ssh_approval_max_minutes == 0);
         assert_eq!(b.process_secrets_request(&json!({"action":"read","refs":["op://Agents/A/k"]}), &|| false)["ok"], false);

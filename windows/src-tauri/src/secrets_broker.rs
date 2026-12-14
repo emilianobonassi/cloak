@@ -23,6 +23,8 @@ pub struct SecretsBrokerManager {
     remote_host: Mutex<String>,
     // Only the current attempt has a receiver. Replacing or dropping it cancels the old task.
     tunnel: Mutex<Option<watch::Receiver<TunnelStateDto>>>,
+    // Tracks the active ssh child PID so quit/stop/crash never orphans reverse tunnels on Windows or Linux.
+    tunnel_job: Arc<Mutex<Option<cloak_core::ProcessJobObject>>>,
 }
 impl SecretsBrokerManager {
     pub fn new(data_dir: &Path, home_dir: &Path) -> Self {
@@ -35,7 +37,7 @@ impl SecretsBrokerManager {
         });
         let state_path = data_dir.join("secrets-broker.json");
         let saved = platform_io::read_json::<Value>(&state_path).and_then(|v| v.get("remoteHost").and_then(Value::as_str).map(String::from)).unwrap_or_default();
-        Self { broker: Arc::new(SecretsBroker::new(home_dir, approver, None)), home_dir: home_dir.into(), state_path, app_handle, remote_host: Mutex::new(saved), tunnel: Mutex::new(None) }
+        Self { broker: Arc::new(SecretsBroker::new(home_dir, approver, None)), home_dir: home_dir.into(), state_path, app_handle, remote_host: Mutex::new(saved), tunnel: Mutex::new(None), tunnel_job: Arc::new(Mutex::new(None)) }
     }
     pub fn attach_app_handle(&self, app: AppHandle) { let _ = self.app_handle.set(app); }
     fn remote_host(&self) -> String { self.remote_host.lock().map(|g| g.clone()).unwrap_or_default() }
@@ -43,9 +45,12 @@ impl SecretsBrokerManager {
         let t = host.trim().to_string(); if let Ok(mut g) = self.remote_host.lock() { *g = t.clone(); }
         let _ = platform_io::write_json(&self.state_path, &json!({ "remoteHost": t }));
     }
-    pub fn on_profile_changed(&self, allows_cloud: bool) { if !allows_cloud { self.stop_tunnel(); } }
+    pub fn on_profile_changed(&self, allows_cloud: bool) { if !allows_cloud { self.stop_tunnel(); self.broker.revoke_all_approvals(); } }
     pub fn shutdown(&self) { self.stop_tunnel(); self.broker.stop(); }
-    pub fn stop_tunnel(&self) { if let Ok(mut tunnel) = self.tunnel.lock() { *tunnel = None; } }
+    pub fn stop_tunnel(&self) {
+        if let Ok(mut tunnel) = self.tunnel.lock() { *tunnel = None; }
+        if let Ok(mut job) = self.tunnel_job.lock() && let Some(j) = job.take() { j.terminate_all(); }
+    }
     fn local_bin_dir(&self) -> PathBuf { self.home_dir.join(".local").join("bin") }
     fn local_cli_installed(&self) -> bool { let b = self.local_bin_dir(); if cfg!(windows) { b.join("op-remote.cmd").is_file() && b.join("git-ssh-sign.cmd").is_file() } else { b.join("op-remote").is_file() && b.join("git-ssh-sign").is_file() } }
     fn auth_label(&self) -> &'static str {
@@ -91,19 +96,45 @@ impl SecretsBrokerManager {
             return Err(AppError::InvalidInput("Enter a valid SSH host alias from ~/.ssh/config first.".into()));
         }
         if !self.broker.is_running() { self.broker.start(&host).map_err(AppError::Runtime)?; self.link_local_compat(); }
+        self.stop_tunnel();
         let (tx, rx) = watch::channel(TunnelStateDto { state: "connecting".into(), host: Some(host.clone()), id: None, detail: None });
         *self.tunnel.lock().map_err(|_| AppError::Runtime("Tunnel status unavailable.".into()))? = Some(rx);
         let (s_sock, a_sock, up) = (self.broker.secrets_socket_path().to_string_lossy().into_owned(), self.broker.agent_socket_path().to_string_lossy().into_owned(), self.broker.upstream_agent_path.clone());
+        let tunnel_job = Arc::clone(&self.tunnel_job);
         tauri::async_runtime::spawn(async move {
             let (mut backoff, mut rdir) = (5u64, None::<String>);
             while !tx.is_closed() {
                 if rdir.is_none() {
                     let mut cmd = ssh_cmd(&up); cmd.args(SSH_SAFE_OPTS).arg(&host).arg(r#"mkdir -p "$HOME/.op-broker" && chmod 700 "$HOME/.op-broker" && printf "%s/.op-broker\n" "$HOME""#);
-                    cmd.kill_on_drop(true);
-                    let output = tokio::select! { _ = tx.closed() => break, result = cmd.output() => result };
+                    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+                    let output = match cmd.spawn() {
+                        Ok(mut child) => {
+                            attach_tunnel_job(&tunnel_job, child.id());
+                            if tx.is_closed() { let _ = child.kill().await; clear_tunnel_job(&tunnel_job); break; }
+                            let mut out_pipe = child.stdout.take();
+                            let waited = tokio::select! {
+                                _ = tx.closed() => { let _ = child.kill().await; None }
+                                r = tokio::time::timeout(Duration::from_secs(25), child.wait()) => Some(r),
+                            };
+                            if matches!(waited, Some(Err(_))) { let _ = child.kill().await; }
+                            clear_tunnel_job(&tunnel_job);
+                            match waited {
+                                Some(Ok(Ok(st))) if st.success() => {
+                                    let mut buf = Vec::new();
+                                    if let Some(mut p) = out_pipe.take() {
+                                        let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut buf).await;
+                                    }
+                                    Some(buf)
+                                }
+                                Some(_) => None,
+                                None => break,
+                            }
+                        }
+                        Err(_) => None,
+                    };
                     if tx.is_closed() { break; }
-                    if let Ok(o) = output && o.status.success() {
-                        let d = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if let Some(stdout) = output {
+                        let d = String::from_utf8_lossy(&stdout).trim().to_string();
                         if d.starts_with('/') && !d.contains(':') && !d.chars().any(char::is_whitespace) {
                             rdir = Some(d);
                         }
@@ -123,9 +154,12 @@ impl SecretsBrokerManager {
                 let started = Instant::now();
                 match cmd.spawn() {
                     Ok(mut child) => {
+                        attach_tunnel_job(&tunnel_job, child.id());
+                        if tx.is_closed() { let _ = child.kill().await; clear_tunnel_job(&tunnel_job); break; }
                         let mut err_pipe = child.stderr.take();
                         tx.send_replace(TunnelStateDto { state: "running".into(), host: Some(host.clone()), id: Some(id), detail: None });
                         let waited = tokio::select! { st = child.wait() => Some(st), _ = tx.closed() => { let _ = child.kill().await; None } };
+                        clear_tunnel_job(&tunnel_job);
                         let Some(res) = waited else { break }; if tx.is_closed() { break; }
                         backoff = if started.elapsed() > Duration::from_secs(120) { 5 } else { (backoff * 2).min(300) };
                         let mut err_buf = Vec::new(); if let Some(mut p) = err_pipe.take() { let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut err_buf).await; }
@@ -136,9 +170,18 @@ impl SecretsBrokerManager {
                     Err(e) => { tx.send_replace(TunnelStateDto { state: "error".into(), host: Some(host.clone()), id: None, detail: Some(format!("Failed to launch ssh: {e}")) }); break; }
                 }
             }
+            if let Ok(mut g) = tunnel_job.lock() && let Some(j) = g.take() { j.terminate_all(); }
         }); Ok(())
     }
 }
+fn attach_tunnel_job(slot: &Mutex<Option<cloak_core::ProcessJobObject>>, pid: Option<u32>) {
+    let job = pid.and_then(|p| cloak_core::ProcessJobObject::attach_pid(p).ok());
+    if let Ok(mut g) = slot.lock() && let Some(prev) = std::mem::replace(&mut *g, job) { prev.terminate_all(); }
+}
+fn clear_tunnel_job(slot: &Mutex<Option<cloak_core::ProcessJobObject>>) {
+    if let Ok(mut g) = slot.lock() && let Some(j) = g.take() { j.disarm(); }
+}
+
 fn require_remote_allowed(cfg: &cloak_core::CloakConfig, action: &str) -> Result<(), AppError> {
     if cfg.offline_session_enforced {
         return Err(AppError::SecurityProfileBlocked(format!("{action} is disabled while Offline Session is enabled.")));
@@ -178,7 +221,9 @@ pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle
             mgr.set_remote_host(&host);
             let script = format!("set -eu\nmkdir -p \"$HOME/.local/bin\" \"$HOME/.op-broker\"\nchmod 700 \"$HOME/.op-broker\"\nprintf '%s' '{}' | base64 -d > \"$HOME/.local/bin/op-remote\"\nprintf '%s' '{}' | base64 -d > \"$HOME/.local/bin/git-ssh-sign\"\nchmod 755 \"$HOME/.local/bin/op-remote\" \"$HOME/.local/bin/git-ssh-sign\"\nif [ ! -e \"$HOME/.local/bin/op\" ] || [ -L \"$HOME/.local/bin/op\" ]; then ln -sfn op-remote \"$HOME/.local/bin/op\"; fi\necho \"Installed op-remote & git-ssh-sign in $HOME/.local/bin\"\n", B64.encode(OP_REMOTE_SCRIPT), B64.encode(GIT_SSH_SIGN_SCRIPT));
             let mut cmd = ssh_cmd(&mgr.broker.upstream_agent_path); cmd.args(SSH_SAFE_OPTS).arg(&host).arg(script);
-            let out = cmd.output().await.map_err(|e| AppError::Runtime(format!("Failed to run ssh: {e}")))?;
+            let out = tokio::time::timeout(Duration::from_secs(45), cmd.output()).await
+                .map_err(|_| AppError::Runtime(format!("Remote install on {host} timed out after 45s.")))?
+                .map_err(|e| AppError::Runtime(format!("Failed to run ssh: {e}")))?;
             if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(AppError::Runtime(format!("Remote install on {host} failed: {}", if err.is_empty() { format!("ssh exit {:?}", out.status.code()) } else { err }))); }
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string(); msg = Some(if stdout.is_empty() { format!("Installed op-remote & git-ssh-sign on {host}.") } else { stdout });
         }
@@ -201,10 +246,12 @@ pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle
             };
             if !replace && mgr.broker.list_known_hosts().iter().any(|h| h.all_names.contains(&alias)) { return Err(AppError::InvalidInput(format!("'{alias}' is already pinned. Delete it first or enable Replace."))); }
             let mut cmd = tokio::process::Command::new(if cfg!(windows) { "ssh-keyscan.exe" } else { "ssh-keyscan" });
-            cmd.args(["-t", "ed25519"]);
+            cmd.args(["-T", "10", "-t", "ed25519"]);
             if let Some(p) = parsed_port { cmd.args(["-p", &p.to_string()]); }
             cmd.arg(&addr); platform_io::configure_hidden_tokio(&mut cmd);
-            let out = cmd.output().await.map_err(|e| AppError::Runtime(format!("Failed to run ssh-keyscan: {e}")))?;
+            let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await
+                .map_err(|_| AppError::Runtime(format!("Timed out scanning SSH host key from {addr}.")))?
+                .map_err(|e| AppError::Runtime(format!("Failed to run ssh-keyscan: {e}")))?;
             let Some((line, fp)) = String::from_utf8_lossy(&out.stdout).lines().find_map(|r| { let p: Vec<&str> = r.split_whitespace().collect(); if p.len() < 3 || p[0].starts_with('#') { return None; } Some((format!("{alias} {} {}", p[1], p[2..].join(" ")), secrets_broker::fingerprint(&B64.decode(p[2]).ok()?))) }) else { return Err(AppError::Runtime(format!("Could not fetch an ssh-ed25519 host key from {addr}."))); };
             mgr.broker.add_known_host_line(&alias, &line, replace).map_err(|e| AppError::Storage(e.to_string()))?; msg = Some(format!("Pinned {alias} ({fp}). Verify this fingerprint against the host."));
         }
