@@ -54,7 +54,6 @@ extension AppDelegate {
             showCommandWheel: { [unowned self] in self.presentCommandWheel() },
             checkForUpdates: { [unowned self] in self.showUpdatesInSettings() },
             refreshUpdateAvailability: { [unowned self] in self.updates.refreshAvailabilityIfAllowed() },
-            submitPrompt: { [unowned self] text in conversations.compose(text); showChat() },
             selectMode: { [unowned self] mode in
                 if conversations.isOpen { conversations.selectMode(mode) }
                 else if conversations.isModeAllowed(mode) { conversations.kind = mode }

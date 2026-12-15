@@ -50,3 +50,70 @@ public enum CloakMenuStatus {
         return Presentation(title: "Ready", tone: .ready)
     }
 }
+
+/// Shared presentation state for the macOS menu bar popover and classic status menu.
+public enum CloakMenuPanelPresentation {
+    public enum Tone: String, Sendable, Equatable { case ready, attention, working, off }
+    public enum DoorStatus: Sendable, Equatable { case open, closed, refused(String) }
+
+    public struct IncognitoHero: Sendable, Equatable {
+        public let isOn: Bool
+        public let statusLabel: String
+        public let tone: Tone
+        public let hostDisplay: String
+        public init(isOn: Bool, statusLabel: String, tone: Tone, hostDisplay: String) {
+            self.isOn = isOn; self.statusLabel = statusLabel; self.tone = tone; self.hostDisplay = hostDisplay
+        }
+    }
+
+    public enum LocalModelSlot: Sendable, Equatable {
+        case loading(name: String)
+        case loaded(name: String, detail: String)
+        case emptyNeedsFirstModel
+        case idleHidden
+    }
+
+    public static func incognitoHero(
+        doorPaused: Bool,
+        doorState: DoorStatus,
+        port: UInt16,
+        torRunning: Bool,
+        torStarting: Bool = false,
+        needsAttention: Bool = false
+    ) -> IncognitoHero {
+        let host = "localhost:\(port)"
+        if doorPaused { return IncognitoHero(isOn: false, statusLabel: "Paused", tone: .attention, hostDisplay: host) }
+        if case .refused(let detail) = doorState { return IncognitoHero(isOn: true, statusLabel: detail, tone: .attention, hostDisplay: host) }
+        if needsAttention { return IncognitoHero(isOn: true, statusLabel: "Needs attention", tone: .attention, hostDisplay: host) }
+        if torStarting { return IncognitoHero(isOn: true, statusLabel: "Starting Tor…", tone: .working, hostDisplay: host) }
+        if case .open = doorState { return IncognitoHero(isOn: true, statusLabel: torRunning ? "On · Tor" : "On", tone: .ready, hostDisplay: host) }
+        return IncognitoHero(isOn: true, statusLabel: "Off", tone: .off, hostDisplay: host)
+    }
+
+    public static func localModelSlot(
+        loadingModelName: String?,
+        loadedModelName: String?,
+        loadedMemoryDetail: String?,
+        knownLocalModelCount: Int,
+        installedLocalModelCount: Int,
+        hasActiveTransfer: Bool,
+        hasExternalLocalServer: Bool
+    ) -> LocalModelSlot {
+        if let loading = loadingModelName?.trimmingCharacters(in: .whitespacesAndNewlines), !loading.isEmpty {
+            return .loading(name: loading)
+        }
+        if let loaded = loadedModelName?.trimmingCharacters(in: .whitespacesAndNewlines), !loaded.isEmpty {
+            return .loaded(name: loaded, detail: loadedMemoryDetail ?? "Loaded in memory")
+        }
+        if knownLocalModelCount > 0 && installedLocalModelCount == 0 && !hasActiveTransfer && !hasExternalLocalServer {
+            return .emptyNeedsFirstModel
+        }
+        return .idleHidden
+    }
+
+    /// Never emits a duplicate "Paused" pill on External Apps; only surfaces active grants when running.
+    public static func externalAppsPill(doorPaused: Bool, liveGrantCount: Int) -> (String, Tone)? {
+        guard !doorPaused, liveGrantCount > 0 else { return nil }
+        return ("\(liveGrantCount) \(liveGrantCount == 1 ? "grant" : "grants")", .ready)
+    }
+}

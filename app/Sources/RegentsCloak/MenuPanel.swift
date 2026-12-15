@@ -14,7 +14,7 @@ final class MenuPanelController: NSObject {
         let showChat, showLocalWork, showConnectedApps, showLocalWorkspace, showShieldedWallet: () -> Void
         let inspectDoorRequest: (UUID) -> Void
         let showFunds, showTour, showDetails, showSettings, showCommandWheel, checkForUpdates, refreshUpdateAvailability: () -> Void
-        let submitPrompt: (String) -> Void; let selectMode: (Chat.Kind) -> Void; let activeMode: () -> Chat.Kind
+        let selectMode: (Chat.Kind) -> Void; let activeMode: () -> Chat.Kind
         let lastChat: () -> Date?; let continueLastChat: () -> Void; let fundsBadge: () -> String?
         let cloudCreditGlance: () -> CloudCreditGlance?; let menuStatusSnapshot: () -> CloakMenuStatus.Snapshot
         #if DARKBLOOM
@@ -73,12 +73,13 @@ final class MenuPanelController: NSObject {
     }
     private func startResizeObserver() {
         resizeTask?.cancel()
-        resizeTask = Task { [weak self, supervisor, download, door, indicator, state] in
+        resizeTask = Task { [weak self, supervisor, download, door, indicator, settings, state] in
             for await _ in Observations({
                 (supervisor.phase, supervisor.startStep, supervisor.loadedLocalModel, supervisor.loadingLocalModel,
                  supervisor.runtimePacks.activeDownload?.state, download.state, door.isPaused, door.state,
                  door.apps.filter(\.policy.pinnedToMenuBar).count, door.apps.count, indicator.isDarkbloomServing,
-                 indicator.modelTransfer?.title, state.choosingCloudFor, state.showEndpoints)
+                 indicator.modelTransfer?.title, indicator.modelDownloads.map(\.state), settings.externalLocalSelection != nil,
+                 state.choosingCloudFor, state.showEndpoints)
             }) {
                 guard let self, self.isShowing else { break }; await Task.yield(); guard self.isShowing else { break }; self.updateHeightPinnedToTop()
             }
@@ -165,33 +166,36 @@ struct MenuPanelView: View {
     let supervisor: Supervisor; let download: ModelDownload; @Bindable var settings: AppSettings
     let door: Door; let indicator: MenuBarIndicator; let updateAvailability: UpdateAvailability; let state: MenuPanelController.PanelState
     let actions: MenuPanelController.Actions; let dismiss: () -> Void
-    @State private var draft = ""; @State private var cloudSaveError: String?; @State private var hoveringHero = false; @State private var copiedTarget: String?
+    @State private var cloudSaveError: String?; @State private var copiedTarget: String?
     @ScaledMetric(relativeTo: .caption) private var chipWidth: CGFloat = 14
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorSchemeContrast) private var contrast
-    private var fieldFill: Color { reduceTransparency ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.06) }
-    private var fieldStroke: Color { contrast == .increased ? Color(nsColor: .labelColor).opacity(0.35) : Color.primary.opacity(0.10) }
-    private var fieldShape: ConcentricRectangle { ConcentricRectangle(corners: .concentric(minimum: .fixed(10)), isUniform: true) }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var connectedAppsSpendLine: String? {
         let snap = door.spendSnapshot, spent = snap.spentTodayMicroUSD, pending = snap.reservedMicroUSD; guard spent > 0 || pending > 0 else { return nil }
         let policy = AppSettings.spendPolicy(in: .standard), spentText = Self.usd(spent), pendingSuffix = pending > 0 ? " · \(Self.usd(pending)) pending" : ""
         return (policy.enabled && policy.dailyLimitMicroUSD > 0) ? "Today: \(spentText) of \(Self.usd(policy.dailyLimitMicroUSD))\(pendingSuffix)" : "Today: \(spentText)\(pendingSuffix)"
     }
     private static func usd(_ microUSD: UInt64) -> String { String(format: "$%.2f", Double(microUSD) / 1_000_000.0) }
-    private var gatewayStatus: (label: String, color: Color) {
-        let status = door.state.menuStatus(paused: settings.doorPaused)
-        switch status.tone {
-        case .ready: return (supervisor.torSocket != nil ? "Running · Tor" : "Running", .green)
-        case .off: return ("Incognito Off", .secondary)
-        default: return (settings.doorPaused ? "Apps Paused" : status.label, status.tone.color)
-        }
+    private var incognitoHero: CloakMenuPanelPresentation.IncognitoHero {
+        CloakMenuPanelPresentation.incognitoHero(
+            doorPaused: settings.doorPaused,
+            doorState: door.state.menuDoorStatus,
+            port: door.port,
+            torRunning: supervisor.torSocket != nil,
+            torStarting: supervisor.phase.state == .preparing,
+            needsAttention: supervisor.phase.state == .needsAttention
+        )
     }
-    private var incognitoAddress: String { "127.0.0.1:\(door.port) · \(supervisor.torSocket != nil ? "Tor" : "Local")" }
-    private var incognitoState: (String, Tone) { settings.doorPaused ? ("Paused", .attention) : (door.state == .open ? ("On", .ready) : ("Off", .off)) }
-    private var modelState: (name: String, pill: (String, Tone)) {
-        if let loading = supervisor.loadingLocalModel { return (loading, ("Loading", .working)) }
-        if let loaded = supervisor.loadedLocalModel { return (loaded.label, ("Ready", .ready)) }
-        return ("", ("Off", .off))
+    private var localModelSlot: CloakMenuPanelPresentation.LocalModelSlot {
+        CloakMenuPanelPresentation.localModelSlot(
+            loadingModelName: supervisor.loadingLocalModel,
+            loadedModelName: supervisor.loadedLocalModel?.label,
+            loadedMemoryDetail: supervisor.loadedLocalModel.map { "~\(Memory.text($0.estimatedMemoryBytes)) in memory" },
+            knownLocalModelCount: indicator.modelDownloads.count,
+            installedLocalModelCount: indicator.modelDownloads.count(where: { $0.state == .installed }),
+            hasActiveTransfer: indicator.modelTransfer != nil,
+            hasExternalLocalServer: settings.externalLocalSelection != nil
+        )
     }
     private func copyWithFlash(_ key: String, text: String) {
         Clipboard.copy(text); copiedTarget = key
@@ -207,8 +211,8 @@ struct MenuPanelView: View {
         VStack(alignment: .leading, spacing: 8) {
             gatewayHeroSection
             if state.showEndpoints { endpointsDrawer }
-            Divider().opacity(0.45); versionInfoSection; Divider().opacity(0.45)
-            if door.apps.contains(where: \.policy.pinnedToMenuBar) { pinnedCloudApps; Divider().opacity(0.45) }
+            localModelSlotSection
+            if door.apps.contains(where: \.policy.pinnedToMenuBar) { Divider().opacity(0.45); pinnedCloudApps }
             if supervisor.phase.state == .preparing { StartupProgressView(supervisor: supervisor).padding(.vertical, 2) }
             else if case .needsAttention(let reason) = supervisor.phase { attentionBanner(reason: reason) }
             if supervisor.phase.state != .preparing, let activePack = supervisor.runtimePacks.activeDownload { runtimePackProgressRow(pack: activePack.pack, state: activePack.state) }
@@ -218,15 +222,8 @@ struct MenuPanelView: View {
             if download.state != .installed && (download.isUnderWay || settings.effectiveSecurityProfile.allowsAnyCloud) {
                 MenuActionRow(title: download.isUnderWay ? "Downloading \(download.model.label)…" : "Download \(download.model.label)", subtitle: "Prompt rewriter for Tor · \(DownloadSection.text(download.total))", symbol: "arrow.down.circle.fill", symbolTint: .accentColor) { dismiss(); actions.showDetails() }.accessibilityHint("Opens download details in Status")
             }
-            HStack(spacing: 6) {
-                QuickDraftField(draft: $draft, fill: fieldFill, stroke: fieldStroke, shape: fieldShape, submit: submitDraft)
-                Button { dismiss(); actions.showCommandWheel() } label: { Image(systemName: "circle.grid.cross").font(.caption.weight(.medium)).frame(width: 28, height: 28) }
-                    .buttonStyle(.tactile(RoundedRectangle(cornerRadius: 8, style: .continuous), pressScale: 0.94, hoverOpacity: 0.10))
-                    .background(fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(fieldStroke, lineWidth: 1))
-                    .accessibilityLabel("Command Wheel").tip("Open Cloak Command Wheel (⌥⇧Space or right-click menu bar icon).")
-            }
+            Divider().opacity(0.45)
             primaryActionsSection
-            if supervisor.loadingLocalModel == nil, let loaded = supervisor.loadedLocalModel { Divider().opacity(0.45); localMemoryRow(loaded: loaded) }
             if state.isVisible && settings.effectiveSecurityProfile.allowsAnyCloud { TimelineView(.everyMinute) { _ in if let glance = actions.cloudCreditGlance() { Divider().opacity(0.45); cloudCreditGlanceRow(glance) } } }
             if let spendLine = connectedAppsSpendLine { Text(spendLine).font(.caption.monospacedDigit()).foregroundStyle(.secondary).padding(.horizontal, 8) }
             #if DARKBLOOM
@@ -237,33 +234,62 @@ struct MenuPanelView: View {
     }
 
     private var gatewayHeroSection: some View {
-        let status = gatewayStatus
-        return HStack(spacing: 8) {
-            Button { withAnimation(reduceMotion ? nil : Motion.quick) { state.showEndpoints.toggle() } } label: {
-                HStack(spacing: 10) {
-                    Group {
-                        if let icon = NSApp?.applicationIconImage { Image(nsImage: icon).resizable().interpolation(.high) }
-                        else { Image(systemName: "shield.lefthalf.filled").font(.title3).foregroundStyle(.tint) }
-                    }.frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous)).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Cloak").font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                        HStack(spacing: 5) {
-                            Circle().fill(status.color).frame(width: 7, height: 7).accessibilityHidden(true)
-                            Text(status.label).font(.caption).foregroundStyle(settings.doorPaused ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
+        let hero = incognitoHero, copiedHost = copiedTarget == "local-url"
+        return VStack(spacing: 7) {
+            HStack(spacing: 8) {
+                Button { withAnimation(reduceMotion ? nil : Motion.quick) { state.showEndpoints.toggle() } } label: {
+                    HStack(spacing: 9) {
+                        Group {
+                            if let icon = NSApp?.applicationIconImage { Image(nsImage: icon).resizable().interpolation(.high) }
+                            else { Image(systemName: "shield.lefthalf.filled").font(.title3).foregroundStyle(.tint) }
+                        }.frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous)).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text("Cloak Incognito").font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                                Text("v\(supervisor.manifest.release)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
+                            }
+                            HStack(spacing: 5) {
+                                Circle().fill(hero.tone.menuTone.color).frame(width: 7, height: 7).accessibilityHidden(true)
+                                Text(hero.statusLabel).font(.caption).foregroundStyle(hero.tone == .attention ? .orange : .secondary).lineLimit(1)
+                            }
                         }
-                    }
-                    Spacer(minLength: 4)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).tip("Show Cloak Incognito endpoints, or pause Connected Apps.")
-            torQuickToggleButton
-            Button { withAnimation(reduceMotion ? nil : Motion.quick) { state.showEndpoints.toggle() } } label: {
-                Image(systemName: state.showEndpoints ? "chevron.down" : "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 20, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(state.showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints")
+                        Spacer(minLength: 4)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).tip("Show Cloak Incognito endpoints and app configuration.")
+                Toggle("Cloak Incognito", isOn: Binding(get: { !settings.doorPaused }, set: { settings.doorPaused = !$0 }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .accessibilityLabel("Cloak Incognito")
+                    .tip(settings.doorPaused ? "Turn Cloak Incognito back on for external apps." : "Pause Cloak Incognito for external apps (local chat stays unaffected).")
+            }
+            Divider().opacity(0.35)
+            HStack(spacing: 5) {
+                Button { copyWithFlash("local-url", text: door.baseURL) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: copiedHost ? "checkmark" : "doc.on.doc").font(.caption2.weight(.medium)).foregroundStyle(copiedHost ? .green : .secondary)
+                        Text(copiedHost ? "Copied" : hero.hostDisplay).font(.caption.monospaced()).foregroundStyle(copiedHost ? .green : .primary).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }.padding(.horizontal, 6).padding(.vertical, 3).contentShape(.rect)
+                }
+                .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.97, hoverOpacity: 0.08))
+                .tip("Copy \(door.baseURL)")
+                .accessibilityLabel("Copy Cloak Incognito address \(hero.hostDisplay)")
+                Spacer(minLength: 4)
+                torQuickToggleButton
+                Button { dismiss(); actions.showCommandWheel() } label: {
+                    Image(systemName: "circle.grid.cross").font(.caption.weight(.medium)).foregroundStyle(.secondary).frame(width: 24, height: 24).contentShape(Circle())
+                }
+                .buttonStyle(.tactile(Circle(), pressScale: 0.93, hoverOpacity: 0.08))
+                .accessibilityLabel("Command Wheel").tip("Open Cloak Command Wheel (⌥⇧Space or right-click menu bar icon).")
+                Button { withAnimation(reduceMotion ? nil : Motion.quick) { state.showEndpoints.toggle() } } label: {
+                    Image(systemName: state.showEndpoints ? "chevron.down" : "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 22, height: 24).contentShape(Circle())
+                }
+                .buttonStyle(.tactile(Circle(), pressScale: 0.93, hoverOpacity: 0.08))
+                .accessibilityLabel(state.showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints")
+                .tip("Show local endpoints and configure external apps.")
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background((state.showEndpoints ? Color.accentColor.opacity(hoveringHero ? 0.18 : 0.12) : Color.primary.opacity(hoveringHero ? 0.10 : 0.06)), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(state.showEndpoints ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.08), lineWidth: 0.75))
-        .onHover { hoveringHero = $0 }
+        .background((state.showEndpoints ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(state.showEndpoints ? Color.accentColor.opacity(0.30) : Color.primary.opacity(0.08), lineWidth: 0.75))
     }
 
     private var torQuickToggleButton: some View {
@@ -281,27 +307,29 @@ struct MenuPanelView: View {
                 Circle().fill(isOn ? purple.opacity(0.24) : Color.primary.opacity(0.07))
                 Circle().strokeBorder(isOn ? purple.opacity(0.58) : Color.primary.opacity(0.14), lineWidth: 0.9)
                 if isBusy { ProgressView().controlSize(.mini) }
-                else { TorOnionMark().stroke(isOn ? purple : Color.secondary, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)).frame(width: 14, height: 14) }
-            }.frame(width: 26, height: 26).contentShape(Circle())
+                else { TorOnionMark().stroke(isOn ? purple : Color.secondary, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)).frame(width: 13, height: 13) }
+            }.frame(width: 24, height: 24).contentShape(Circle())
         }
         .buttonStyle(.tactile(Circle(), pressScale: 0.93, hoverOpacity: 0.08)).disabled(disabled).opacity(disabled ? 0.42 : 1)
         .tip(tip).accessibilityLabel("Toggle Tor").accessibilityValue(isOn ? "On" : (isBusy ? "Starting" : "Off"))
     }
 
     private var endpointsDrawer: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let copiedAll = copiedTarget == "versions"
+        let allInfoCopy = "Cloak v\(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)"
+        let appCount = door.apps.count
+        return VStack(alignment: .leading, spacing: 4) {
             endpointCopyRow(id: "openai", label: "OpenAI", value: door.address)
             endpointCopyRow(id: "anthropic", label: "Anthropic", value: door.baseURL)
             endpointCopyRow(id: "mcp", label: "Context MCP", value: door.contextMCPURL)
             Divider().opacity(0.35).padding(.vertical, 2)
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Connected Apps Proxy").font(.caption.weight(.medium))
-                    Text(settings.doorPaused ? "All app requests blocked" : "\(door.apps.count) connected · local chat unaffected").font(.caption2).foregroundStyle(.secondary)
-                }
+            HStack(spacing: 6) {
+                Text(settings.doorPaused ? "External app requests blocked" : "\(appCount) \(appCount == 1 ? "app" : "apps") connected").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
-                Button(settings.doorPaused ? "Resume" : "Pause") { settings.doorPaused.toggle() }.controlSize(.mini)
-                    .tip(settings.doorPaused ? "Allows Connected Apps to send requests through Cloak Incognito again." : "Blocks Connected Apps requests through Cloak Incognito and cancels queued ones.")
+                Button(copiedAll ? "Copied" : "Copy All") { copyWithFlash("versions", text: allInfoCopy) }.controlSize(.mini)
+                    .tip("Copy Cloak version and all local Incognito endpoints.")
+                Button("Configure…") { dismiss(); actions.showConnectedApps() }.controlSize(.mini)
+                    .tip("Set up coding agents and manage external apps.")
             }.padding(.horizontal, 6).padding(.vertical, 2)
         }.padding(8).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
     }
@@ -318,30 +346,45 @@ struct MenuPanelView: View {
         }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.99, hoverOpacity: 0.08)).tip("Copy \(value)")
     }
 
-    private var versionInfoSection: some View {
-        let copied = copiedTarget == "versions", model = modelState
-        let copyText = "Cloak \(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)"
-        return VStack(alignment: .leading, spacing: 2) {
-            statusRow("Cloak", supervisor.manifest.release) {
-                Button { copyWithFlash("versions", text: copyText) } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption).foregroundStyle(copied ? .green : .secondary).frame(width: 22, height: 22) }
-                    .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.94, hoverOpacity: 0.08)).accessibilityLabel("Copy Cloak version and Incognito endpoints").tip("Copy version and Cloak Incognito endpoints.")
+    @ViewBuilder
+    private var localModelSlotSection: some View {
+        switch localModelSlot {
+        case .loading(let name):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini).frame(width: chipWidth)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                    Text("Loading into memory…").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
             }
-            statusRow("Model", model.name) { StatusPill(model.pill.0, model.pill.1) }.tip(model.name.isEmpty ? "A model loads on your next local prompt." : "\(model.name) · \(model.pill.0)")
-            statusRow("Cloak Incognito", incognitoAddress) { StatusPill(incognitoState.0, incognitoState.1) }
-        }.padding(.horizontal, 8).padding(.vertical, 2)
-    }
-
-    private func statusRow(_ label: String, _ value: String, @ViewBuilder trailing: () -> some View) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 88, alignment: .leading)
-            Text(value).font(.caption.monospacedDigit()).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 4)
-            trailing()
-        }.frame(height: 22).accessibilityElement(children: .combine)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        case .loaded(let name, let detail):
+            HStack(spacing: 8) {
+                Image(systemName: "memorychip").font(.caption.weight(.semibold)).foregroundStyle(.green).frame(width: chipWidth).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                    Text(detail).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 6)
+                Button("Unload") { supervisor.unloadLocalModels() }.buttonStyle(.glass).controlSize(.mini).tip("Free this model's unified memory right now. It loads automatically on your next local prompt.")
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+        case .emptyNeedsFirstModel:
+            MenuActionRow(title: "Download your first local model", subtitle: "Runs offline on this device", symbol: "arrow.down.circle.fill", symbolTint: .accentColor) {
+                dismiss(); indicator.showDownloads()
+            }.accessibilityHint("Opens Local Models to download a local model")
+        case .idleHidden:
+            EmptyView()
+        }
     }
 
     private var primaryActionsSection: some View {
-        let liveGrants = settings.doorPaused ? 0 : door.liveActiveGrants.count
+        let appsPill = CloakMenuPanelPresentation.externalAppsPill(doorPaused: settings.doorPaused, liveGrantCount: door.liveActiveGrants.count).map { ($0.0, $0.1.menuTone) }
         return VStack(spacing: 2) {
             if let last = state.lastChat { MenuActionRow(title: "Continue Chat", symbol: "arrow.uturn.forward", trailingText: last.formatted(.relative(presentation: .named))) { dismiss(); actions.continueLastChat() } }
             MenuActionRow(title: "Open Chat", symbol: "bubble.left") { dismiss(); actions.showChat() }
@@ -349,7 +392,7 @@ struct MenuPanelView: View {
             MenuActionRow(title: "Work", symbol: "briefcase") { dismiss(); actions.showLocalWork() }
             MenuActionRow(title: "Cloud", symbol: "cloud", trailingText: settings.effectiveSecurityProfile.allowsAnyCloud ? actions.fundsBadge() : nil, trailingTint: .green) { dismiss(); actions.showFunds() }
             if ShieldedWalletView.isAvailable { MenuActionRow(title: "Private Funds Wallet", symbol: "lock.shield") { dismiss(); actions.showShieldedWallet() } }
-            MenuActionRow(title: "External Apps", symbol: "cable.connector", pill: settings.doorPaused ? ("Paused", .attention) : (liveGrants > 0 ? ("\(liveGrants) \(liveGrants == 1 ? "grant" : "grants")", .ready) : nil)) { dismiss(); actions.showConnectedApps() }
+            MenuActionRow(title: "External Apps", symbol: "cable.connector", pill: appsPill) { dismiss(); actions.showConnectedApps() }
         }
     }
 
@@ -360,18 +403,6 @@ struct MenuPanelView: View {
             MenuActionRow(title: "Settings…", symbol: "gearshape", trailingText: "⌘,", trailingTint: .secondary) { dismiss(); actions.showSettings() }
             MenuActionRow(title: "Quit Cloak", symbol: "power", trailingText: "⌘Q", trailingTint: .secondary) { dismiss(); NSApp.terminate(nil) }
         }
-    }
-
-    private func localMemoryRow(loaded: Supervisor.LoadedLocalModel) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "memorychip").font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: chipWidth).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(loaded.label).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
-                Text("~\(Memory.text(loaded.estimatedMemoryBytes)) in memory").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 6)
-            Button("Unload") { supervisor.unloadLocalModels() }.buttonStyle(.glass).controlSize(.mini).tip("Free this model's unified memory right now. It loads automatically on your next local prompt.")
-        }.padding(.horizontal, 6).padding(.vertical, 2)
     }
 
     private func cloudCreditGlanceRow(_ glance: CloudCreditGlance) -> some View {
@@ -440,7 +471,6 @@ struct MenuPanelView: View {
         }
     }
     private func saveCloudChoice(for app: AgentApp, _ change: (inout AgentAppPolicy) -> Void) { cloudSaveError = door.updateAppPolicy(app.id, change) ? nil : "Couldn't save the cloud setting for \(app.name)." }
-    private func submitDraft() { let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return }; draft = ""; dismiss(); actions.submitPrompt(trimmed) }
 }
 
 private struct MenuActionRow: View {
@@ -464,27 +494,6 @@ private struct MenuActionRow: View {
                 }
             }.padding(.horizontal, 8).padding(.vertical, 5)
         }.buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.985, hoverOpacity: 0.08)).onHover { hovering = $0 }
-    }
-}
-
-private struct QuickDraftField: View {
-    @Binding var draft: String; let fill, stroke: Color; let shape: ConcentricRectangle; let submit: () -> Void
-    @ScaledMetric(relativeTo: .callout) private var sendSize: CGFloat = 18; @ScaledMetric(relativeTo: .callout) private var sendSide: CGFloat = 22
-    private var hasDraft: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
-            ZStack(alignment: .leading) {
-                if draft.isEmpty { Text("Ask Cloak…").font(.callout).foregroundStyle(.secondary).allowsHitTesting(false).accessibilityHidden(true) }
-                TextField("", text: $draft).textFieldStyle(.plain).focusEffectDisabled().font(.callout).onSubmit(submit).accessibilityLabel("Ask Cloak")
-            }.frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
-            ZStack {
-                if hasDraft {
-                    Button(action: submit) { Image(systemName: "arrow.up.circle.fill").font(.system(size: sendSize)).foregroundStyle(Color.accentColor).frame(width: sendSide, height: sendSide) }
-                        .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0.10)).accessibilityLabel("Open Draft in Chat")
-                } else { Text("↵").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true) }
-            }.frame(width: sendSide, height: sendSide)
-        }.padding(.horizontal, 10).padding(.vertical, 7).background(fill, in: shape).overlay(shape.stroke(stroke, lineWidth: 1))
     }
 }
 
