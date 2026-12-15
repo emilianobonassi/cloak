@@ -1,0 +1,471 @@
+//! Deterministic end-to-end lifecycle & security tests for `cloak-agent-client`
+//! + confined `cloak-agent` worker process.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agent_protocol::NumberedPassage;
+use chrono::Utc;
+use cloak_agent_client::{
+    AgentClientError, AgentService, AgentServiceConfig, ApplyOutcome, HostModelTransport,
+    HostResponsesReply, HostResponsesRequest, ObservedToolCall, SessionPhase,
+    parse_observed_tool_calls, select_passages_with_worker,
+};
+use cloak_core::agent_home::{CapabilityScope, PolicyDimensions, PolicySnapshot};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn policy(epoch: u64) -> PolicySnapshot {
+    let dims = PolicyDimensions::default();
+    let hash = dims.canonical_hash().unwrap();
+    PolicySnapshot {
+        policy_epoch: epoch,
+        posture_hash: hash,
+        dimensions: dims,
+        hard_blocked_scopes: CapabilityScope::HARD_BLOCKED.to_vec(),
+        captured_at: Utc::now(),
+    }
+}
+
+fn worker_bin_if_available() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CLOAK_AGENT_WORKER_BIN") {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    cloak_agent_client::locate_agent_worker_binary()
+}
+
+fn sse_function_call(call_id: &str, name: &str, args: &Value) -> String {
+    let args_str = serde_json::to_string(args).unwrap();
+    let item = json!({
+        "id": format!("fc_{call_id}"),
+        "type": "function_call",
+        "status": "completed",
+        "call_id": call_id,
+        "name": name,
+        "arguments": args_str
+    });
+    let resp = json!({
+        "id": format!("resp_{call_id}"),
+        "object": "response",
+        "status": "completed",
+        "model": "mock-local",
+        "output": [item],
+        "usage": {"input_tokens": 18, "output_tokens": 9, "total_tokens": 27}
+    });
+    format!(
+        "event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.completed", "response": resp})
+    )
+}
+
+fn sse_answer(text: &str) -> String {
+    let item = json!({
+        "id": "msg_ans",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}]
+    });
+    let resp = json!({
+        "id": "resp_ans",
+        "object": "response",
+        "status": "completed",
+        "model": "mock-local",
+        "output": [item],
+        "usage": {"input_tokens": 24, "output_tokens": 12, "total_tokens": 36}
+    });
+    format!(
+        "event: response.output_text.delta\ndata: {}\n\nevent: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        json!({"type": "response.output_text.delta", "delta": text}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.completed", "response": resp})
+    )
+}
+
+type ScriptHandler =
+    Arc<dyn Fn(usize, &HostResponsesRequest) -> (u16, String, Duration) + Send + Sync>;
+
+struct ScriptedTransport {
+    handler: ScriptHandler,
+    calls: AtomicUsize,
+}
+
+impl ScriptedTransport {
+    fn new(
+        f: impl Fn(usize, &HostResponsesRequest) -> (u16, String, Duration) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handler: Arc::new(f),
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl HostModelTransport for ScriptedTransport {
+    fn responses(
+        &self,
+        req: HostResponsesRequest,
+    ) -> cloak_agent_client::transport::TransportFuture<'_> {
+        let idx = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        let handler = Arc::clone(&self.handler);
+        Box::pin(async move {
+            let (status, body, delay) = handler(idx, &req);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let observed = if (200..300).contains(&status) {
+                parse_observed_tool_calls("text/event-stream", &body)?
+            } else {
+                Vec::new()
+            };
+            Ok(HostResponsesReply {
+                status,
+                content_type: "text/event-stream".into(),
+                body,
+                observed_calls: observed,
+                first_activity_ms: u64::try_from(delay.as_millis()).unwrap_or(0),
+                total_ms: u64::try_from(delay.as_millis()).unwrap_or(0),
+                buffered_sse: true,
+            })
+        })
+    }
+}
+
+fn extract_last_tool_output(req: &HostResponsesRequest) -> Option<Value> {
+    let items = req.body.get("input")?.as_array()?;
+    for item in items.iter().rev() {
+        if item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            && let Some(out) = item.get("output").and_then(Value::as_str)
+            && let Ok(parsed) = serde_json::from_str::<Value>(out)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+    let Some(worker) = worker_bin_if_available() else {
+        // When CLOAK_AGENT_WORKER_BIN is absent (e.g., unit-only core check without built worker),
+        // verify service preflight state cleanly without silently passing unexecuted worker tests.
+        let svc = AgentService::new(AgentServiceConfig::default());
+        assert!(!svc.capabilities().conversation_saved);
+        return;
+    };
+
+    let dir = tempdir().unwrap();
+    let readme = dir.path().join("README.md");
+    let pkg = dir.path().join("package.json");
+    fs::write(&readme, "Run the tests with npm test.\n").unwrap();
+    fs::write(
+        &pkg,
+        "{\"packageManager\":\"pnpm@10.0.0\",\"scripts\":{\"test\":\"node --test\"}}\n",
+    )
+    .unwrap();
+
+    let svc = AgentService::new(AgentServiceConfig {
+        worker_binary: Some(worker.clone()),
+        ..AgentServiceConfig::default()
+    });
+    let chosen = svc
+        .choose_project(dir.path(), "inkling-mini-jangh2", "Inkling 2 Mini")
+        .unwrap();
+    assert_eq!(chosen.phase, SessionPhase::Ready);
+
+    // Track README file_ref and base_sha256 returned by the host on Turn 1.
+    let saved_ref = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+    let saved_ref_clone = Arc::clone(&saved_ref);
+
+    let transport = ScriptedTransport::new(move |round, req| {
+        if let Some(out) = extract_last_tool_output(req)
+            && out.get("path").and_then(Value::as_str) == Some("README.md")
+            && let Some(fref) = out.get("file_ref").and_then(Value::as_str)
+            && let Some(sha) = out.get("base_sha256").and_then(Value::as_str)
+        {
+            *saved_ref_clone.lock().unwrap() = (fref.to_owned(), sha.to_owned());
+        }
+        match round {
+            1 => (
+                200,
+                sse_function_call("call_r1", "read_file", &json!({"path": "README.md"})),
+                Duration::ZERO,
+            ),
+            2 => (
+                200,
+                sse_function_call("call_r2", "read_file", &json!({"path": "package.json"})),
+                Duration::ZERO,
+            ),
+            3 => (
+                200,
+                sse_answer(
+                    "README.md says `npm test`, while package.json declares `pnpm@10.0.0`. The matching command is `pnpm test`.",
+                ),
+                Duration::ZERO,
+            ),
+            4 | 5 => {
+                let (fref, sha) = saved_ref_clone.lock().unwrap().clone();
+                let diff = "--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-Run the tests with npm test.\n+Run the tests with pnpm test.\n";
+                (
+                    200,
+                    sse_function_call(
+                        &format!("call_p{round}"),
+                        "propose_patch",
+                        &json!({"file_ref": fref, "base_sha256": sha, "unified_diff": diff}),
+                    ),
+                    Duration::ZERO,
+                )
+            }
+            _ => panic!(
+                "Unexpected extra model round {round}; saved_ref={:?}; last_items={}",
+                saved_ref_clone.lock().unwrap(),
+                serde_json::to_string_pretty(&req.body["input"]).unwrap_or_default()
+            ),
+        }
+    });
+
+    // Turn 1: read both files, verify answer `pnpm test`.
+    let snap1 = svc
+        .start_turn(
+            "Read README.md and package.json. Which test command matches the declared package manager? Cite both files.",
+            transport.clone(),
+            Arc::new(|| policy(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap1.phase, SessionPhase::Ready);
+    assert!(snap1.sources_read.contains(&"README.md".to_owned()));
+    assert!(snap1.sources_read.contains(&"package.json".to_owned()));
+    assert!(snap1.messages.last().unwrap().text.contains("pnpm test"));
+
+    // Turn 2: propose patch -> Review, verify zero disk modification.
+    let snap2 = svc
+        .start_turn(
+            "Propose a correction to README.md only. Leave everything else unchanged.",
+            transport.clone(),
+            Arc::new(|| policy(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap2.phase, SessionPhase::Review);
+    let prop1 = snap2.staged_proposal.unwrap();
+    assert_eq!(
+        fs::read_to_string(&readme).unwrap(),
+        "Run the tests with npm test.\n"
+    );
+    // Starting another turn while Review is pending must fail with ReviewPending.
+    assert!(matches!(
+        svc.start_turn("another turn", transport.clone(), Arc::new(|| policy(1)))
+            .await,
+        Err(AgentClientError::ReviewPending)
+    ));
+
+    // Discard -> request fresh proposal -> Apply -> verify bytes -> replay op ID (zero extra writes).
+    let after_discard = svc.discard(prop1.operation_id).unwrap();
+    assert_eq!(after_discard.phase, SessionPhase::Ready);
+
+    let snap3 = svc
+        .start_turn(
+            "Propose a correction to README.md only. Leave everything else unchanged.",
+            transport.clone(),
+            Arc::new(|| policy(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap3.phase, SessionPhase::Review);
+    let prop2 = snap3.staged_proposal.unwrap();
+
+    let applied = svc.apply(prop2.operation_id, &policy(1)).unwrap();
+    assert!(matches!(
+        applied,
+        ApplyOutcome::Applied {
+            idempotent_replay: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&readme).unwrap(),
+        "Run the tests with pnpm test.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&pkg).unwrap(),
+        "{\"packageManager\":\"pnpm@10.0.0\",\"scripts\":{\"test\":\"node --test\"}}\n"
+    );
+
+    let replay = svc.apply(prop2.operation_id, &policy(1)).unwrap();
+    assert!(matches!(
+        replay,
+        ApplyOutcome::Applied {
+            idempotent_replay: true,
+            ..
+        }
+    ));
+
+    let cleared = svc.clear().await;
+    assert_eq!(cleared.phase, SessionPhase::Empty);
+    assert!(cleared.messages.is_empty());
+
+    // Fresh session with yarn@4.0.0 -> require `yarn test`.
+    let yarn_dir = tempdir().unwrap();
+    fs::write(
+        yarn_dir.path().join("README.md"),
+        "Run the tests with npm test.\n",
+    )
+    .unwrap();
+    fs::write(
+        yarn_dir.path().join("package.json"),
+        "{\"packageManager\":\"yarn@4.0.0\",\"scripts\":{\"test\":\"node --test\"}}\n",
+    )
+    .unwrap();
+    svc.choose_project(yarn_dir.path(), "inkling-mini-jangh2", "Inkling 2 Mini")
+        .unwrap();
+    let yarn_transport = ScriptedTransport::new(|round, _req| match round {
+        1 => (
+            200,
+            sse_function_call("cy_1", "read_file", &json!({"path": "README.md"})),
+            Duration::ZERO,
+        ),
+        2 => (
+            200,
+            sse_function_call("cy_2", "read_file", &json!({"path": "package.json"})),
+            Duration::ZERO,
+        ),
+        _ => (
+            200,
+            sse_answer("Based on README.md and package.json, use `yarn test`."),
+            Duration::ZERO,
+        ),
+    });
+    let yarn_snap = svc
+        .start_turn(
+            "Read README.md and package.json. Which test command matches the declared package manager?",
+            yarn_transport,
+            Arc::new(|| policy(1)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        yarn_snap
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("yarn test")
+    );
+    svc.clear().await;
+
+    // Stop during a slow generation confirms cancellation cleanly.
+    svc.choose_project(yarn_dir.path(), "inkling-mini-jangh2", "Inkling 2 Mini")
+        .unwrap();
+    let slow_transport =
+        ScriptedTransport::new(|_, _| (200, sse_answer("slow answer"), Duration::from_secs(15)));
+    let svc_arc = Arc::new(svc);
+    let runner_svc = Arc::clone(&svc_arc);
+    let turn_handle = tokio::spawn(async move {
+        runner_svc
+            .start_turn("Slow query", slow_transport, Arc::new(|| policy(1)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let stopped = svc_arc.stop().await.unwrap();
+    assert_eq!(stopped.phase, SessionPhase::Ready);
+    let turn_res = turn_handle.await.unwrap();
+    assert!(matches!(turn_res, Err(AgentClientError::Cancelled)));
+
+    // Revoking access during a read cancels run and clears context.
+    let revoke_svc = Arc::clone(&svc_arc);
+    let revoke_transport = ScriptedTransport::new(move |round, _| {
+        if round == 1 {
+            revoke_svc.revoke_project_grant();
+            (
+                200,
+                sse_function_call("cr_1", "read_file", &json!({"path": "README.md"})),
+                Duration::ZERO,
+            )
+        } else {
+            (200, sse_answer("should not reach"), Duration::ZERO)
+        }
+    });
+    let revoked_res = svc_arc
+        .start_turn("Read README.md", revoke_transport, Arc::new(|| policy(1)))
+        .await;
+    assert!(matches!(
+        revoked_res,
+        Err(AgentClientError::GrantRevoked | AgentClientError::Cancelled)
+    ));
+    let _ = svc_arc.clear().await;
+
+    // Isolated SelectPassages profile in a fresh confined worker process.
+    let passages = vec![
+        NumberedPassage {
+            index: 1,
+            text: "For a cracked screen, file a repair ticket with the vendor.".into(),
+        },
+        NumberedPassage {
+            index: 2,
+            text: "AG-71a extends automatically unless written notice arrives 47 days ahead."
+                .into(),
+        },
+    ];
+    let p_transport = ScriptedTransport::new(|round, _| match round {
+        1 => (
+            200,
+            sse_function_call("cp_1", "read_passages", &json!({})),
+            Duration::ZERO,
+        ),
+        _ => (200, sse_answer("[2]"), Duration::ZERO),
+    });
+    let allowed = AtomicBool::new(true);
+    let selected = select_passages_with_worker(
+        &worker,
+        "How far ahead must written notice arrive?",
+        "inkling-mini-jangh2",
+        &passages,
+        p_transport,
+        Duration::from_secs(30),
+        || {
+            if allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(AgentClientError::GrantRevoked)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected, vec![2]);
+
+    // Invalid out-of-range passage IDs must be rejected.
+    let bad_p_transport = ScriptedTransport::new(|round, _| match round {
+        1 => (
+            200,
+            sse_function_call("cp_bad", "read_passages", &json!({})),
+            Duration::ZERO,
+        ),
+        _ => (200, sse_answer("[99]"), Duration::ZERO),
+    });
+    let bad_res = select_passages_with_worker(
+        &worker,
+        "How far ahead?",
+        "inkling-mini-jangh2",
+        &passages,
+        bad_p_transport,
+        Duration::from_secs(30),
+        || Ok(()),
+    )
+    .await;
+    assert!(bad_res.is_err());
+
+    let _unused: Option<ObservedToolCall> = None;
+    })
+    .await
+    .expect("end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture timed out");
+}

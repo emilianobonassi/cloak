@@ -326,7 +326,7 @@ public final class Door {
         enum WireFormat: Sendable { case chatCompletions, legacyCompletions(model: String), anthropic(model: String), responses(model: String) }
         let app: UUID, sessionKey: SessionKey, listed: AgentRequest.ID, body: Data, identity: String, streaming: Bool, wire: WireFormat
         let reservationID, permissionHoldID: UUID?, estimatedMaxMicroUSD: UInt64, pricing: ModelPricing?, restoreMap: RedactionMap?, degradedPrivacyReason: String?, way: Way
-        let declaredTools: [String], scanSecretsOnHeal: Bool
+        let declaredTools: [String], scanSecretsOnHeal: Bool, strictProjectAgent: Bool
         let taskID, appName: String?
         let economyDecision, economyReason: String?
     }
@@ -532,6 +532,10 @@ public final class Door {
         guard let raw = headers["x-cloak-task-id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         let clean = String(raw.unicodeScalars.filter { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }.prefix(96))
         return clean.isEmpty ? nil : clean
+    }
+
+    private static func requestsProjectAgentPolicy(headers: [String: String]) -> Bool {
+        headers["x-cloak-agent-policy"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "project_agent"
     }
 
     private static func requestsLocalOnly(headers: [String: String], model: String) -> Bool {
@@ -859,7 +863,7 @@ public final class Door {
             if candidateRoutes(primary: route, for: app, from: side).allSatisfy({ parts.routeAllowed($0) != nil }) {
                 let isCompletion = request.method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" || path == "/v1/responses")
                 let peekModel = isCompletion ? ((try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])?["model"] as? String ?? "") : ""
-                let allowLocalOrEconomy = isCompletion && parts.routeAllowed(.local) == nil && (Self.requestsLocalOnly(headers: request.headers, model: peekModel) || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
+                let allowLocalOrEconomy = isCompletion && parts.routeAllowed(.local) == nil && (Self.requestsProjectAgentPolicy(headers: request.headers) || Self.requestsLocalOnly(headers: request.headers, model: peekModel) || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
                 if !allowLocalOrEconomy {
                     throw Failure(403, "security_profile_blocked", parts.routeAllowed(route) ?? "Route is blocked by Allowed connections.")
                 }
@@ -928,8 +932,24 @@ public final class Door {
         if route != .local { modelsCache[route] = (fresh, .now) }; return fresh
     }
 
-    private func resolveModel(route: MacRoute, askedModel: String, ordered: [String], forced: String?, side: Side, anthropic: Bool) throws(Failure) -> String {
+    private func resolveModel(
+        route: MacRoute,
+        askedModel: String,
+        ordered: [String],
+        forced: String?,
+        side: Side,
+        anthropic: Bool,
+        strictExactModel: Bool = false
+    ) throws(Failure) -> String {
         let ids = Set(ordered)
+        if strictExactModel {
+            if ids.contains(askedModel) { return askedModel }
+            throw Failure(
+                404,
+                "local_model_not_found",
+                "Selected local model '\(askedModel)' is unavailable. Choose an installed model in Settings → Local Models."
+            )
+        }
         switch route {
         case .pearl:
             if let forced, ids.contains(forced) { return forced }
@@ -982,7 +1002,8 @@ public final class Door {
         note(listed) { $0.model = clientModel; $0.projectName = projectName }
 
         var effectivePrimary = primaryRoute, scrubbedCount = 0, reroutedLocal = false
-        let forceLocalAux = Self.requestsLocalOnly(headers: request.headers, model: clientModel)
+        let strictProjectAgent = Self.requestsProjectAgentPolicy(headers: request.headers)
+        let forceLocalAux = strictProjectAgent || Self.requestsLocalOnly(headers: request.headers, model: clientModel)
         let wantsEconomy = !forceLocalAux && Self.requestsEconomyAuto(headers: request.headers, model: clientModel)
         let sessionKey = SessionKey(app: app, session: Self.sanitizedSessionID(from: request.headers))
         let taskID = Self.sanitizedTaskID(from: request.headers)
@@ -1041,16 +1062,32 @@ public final class Door {
         }
         let appForced = appRecord?.policy.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), globalForced = parts.forcedModel()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawForced = (appForced?.isEmpty == false ? appForced : nil) ?? (globalForced?.isEmpty == false ? globalForced : nil)
-        let forced = ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local) ? nil : rawForced
+        let forced = (strictProjectAgent || ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local)) ? nil : rawForced
         let effectiveModel: String
         do throws(Failure) {
-            effectiveModel = try resolveModel(route: route, askedModel: asked.model, ordered: resolved.ordered, forced: forced, side: side, anthropic: wire == .anthropic)
+            effectiveModel = try resolveModel(
+                route: route,
+                askedModel: asked.model,
+                ordered: resolved.ordered,
+                forced: forced,
+                side: side,
+                anthropic: wire == .anthropic,
+                strictExactModel: strictProjectAgent
+            )
         } catch let firstErr where route == .pearl && firstErr.status == 404 {
             invalidateModelsCache(route: .pearl)
             let refreshedList = try await models(route: .pearl)
             guard let refreshedIDs = Self.orderedIDs(refreshedList) else { throw Self.unreadable }
             resolved = (route: .pearl, modelList: refreshedList, ordered: refreshedIDs)
-            effectiveModel = try resolveModel(route: .pearl, askedModel: asked.model, ordered: refreshedIDs, forced: forced, side: side, anthropic: wire == .anthropic)
+            effectiveModel = try resolveModel(
+                route: .pearl,
+                askedModel: asked.model,
+                ordered: refreshedIDs,
+                forced: forced,
+                side: side,
+                anthropic: wire == .anthropic,
+                strictExactModel: strictProjectAgent
+            )
         }
         let destination = "\(route.providerName) · \(effectiveModel.split(separator: "/").last.map(String.init) ?? effectiveModel)"
         note(listed) { $0.destination = destination; if effectiveModel != clientModel { $0.model = "\(clientModel) → \(effectiveModel)" } }
@@ -1192,7 +1229,7 @@ public final class Door {
         }
         return Ready(app: app, sessionKey: sessionKey, listed: listed, body: outboundBody, identity: identity, streaming: asked.streaming, wire: readyWire, reservationID: resID, permissionHoldID: holdID,
                      estimatedMaxMicroUSD: estMax, pricing: pricing, restoreMap: restoreMap, degradedPrivacyReason: degradedReason, way: way,
-                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets, taskID: taskID, appName: appRecord?.name,
+                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets, strictProjectAgent: strictProjectAgent, taskID: taskID, appName: appRecord?.name,
                      economyDecision: economyDecisionHeader, economyReason: economyReasonHeader)
     }
 
@@ -1374,7 +1411,7 @@ public final class Door {
                 catch { logger.error("door \(r.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .private)"); throw Failure(502, "provider_failed", error.localizedDescription) }
             }
             providerResponded = true; var completionData = completion
-            if ready.way.route == .local, !ready.declaredTools.isEmpty,
+            if ready.way.route == .local, !ready.strictProjectAgent, !ready.declaredTools.isEmpty,
                let compStr = String(data: completionData, encoding: .utf8),
                let healed = try? CloakFFI.healLocalToolCalls(completionJSON: compStr, declaredTools: ready.declaredTools, scanSecrets: ready.scanSecretsOnHeal),
                healed.healedCount > 0 || healed.strippedMarkupCount > 0 {

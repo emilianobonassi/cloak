@@ -340,6 +340,86 @@ async fn responses_api_local_4xx_passthrough_and_guest_profile_gate() {
     srv.shutdown().await;
     lh.abort();
 }
+
+#[tokio::test]
+async fn project_agent_policy_pins_local_model_and_rejects_repaired_tool_calls() {
+    let local_app = Router::new()
+        .route("/v1/models", get(|| async { axum::Json(json!({"object": "list", "data": [{"id": "qwen3-local"}]})) }))
+        .route("/v1/chat/completions", post(|body: bytes::Bytes| async move {
+            let p: Value = serde_json::from_slice(&body).unwrap();
+            let text = p["messages"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()).unwrap_or("");
+            if text.contains("PROSE_TOOL") {
+                return axum::Json(json!({
+                    "id": "c-prose", "object": "chat.completion", "model": "qwen3-local",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                        "role": "assistant",
+                        "content": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>"
+                    }}]
+                })).into_response();
+            }
+            axum::Json(json!({
+                "id": "c-real", "object": "chat.completion", "model": "qwen3-local",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}}]
+                }}]
+            })).into_response()
+        }));
+    let (lp, lh) = spawn_local_router(local_app).await;
+    let cfg = CloakConfig { default_route: DoorRoute::Local, ..CloakConfig::default() };
+    let state = DoorState::new(cfg, SpendLedger::in_memory(), Arc::new(LoopbackUpstreamAdapter::new(Some(format!("http://127.0.0.1:{lp}"))).unwrap()));
+    let key = state.create_app("Agent").one_time_api_key;
+    let srv = DoorServer::bind(state, 0).await.unwrap();
+    let client = no_proxy_client();
+    let strict = [("x-cloak-agent-policy", "project_agent")];
+    let tools = json!([{"type": "function", "name": "read_file", "description": "Read", "parameters": {"type": "object"}}]);
+
+    // 1. Missing pinned model must return 404 local_model_not_found (no substitution).
+    let missing = post_door(
+        &client,
+        &srv,
+        &key,
+        "/v1/responses",
+        &strict,
+        json!({"model": "removed-model", "input": "hi", "tools": tools}).to_string(),
+    )
+    .await;
+    assert_eq!(missing.status(), 404);
+    assert!(missing.text().await.unwrap().contains("local_model_not_found"));
+
+    // 2. Prose mimicking a tool call must NOT be healed/repaired under project_agent policy.
+    let prose = post_door(
+        &client,
+        &srv,
+        &key,
+        "/v1/responses",
+        &strict,
+        json!({"model": "qwen3-local", "input": "PROSE_TOOL", "tools": tools}).to_string(),
+    )
+    .await;
+    assert_eq!(prose.status(), 200);
+    let pj: Value = prose.json().await.unwrap();
+    let has_fc = pj["output"].as_array().unwrap().iter().any(|i| i["type"] == "function_call");
+    assert!(!has_fc, "project_agent policy must never repair prose into a tool call");
+
+    // 3. Genuine structured tool_calls pass through to /v1/responses SSE cleanly.
+    let real = post_door(
+        &client,
+        &srv,
+        &key,
+        "/v1/responses",
+        &strict,
+        json!({"model": "qwen3-local", "input": "REAL_TOOL", "stream": true, "tools": tools}).to_string(),
+    )
+    .await;
+    assert_eq!(real.status(), 200);
+    let sse = real.text().await.unwrap();
+    assert!(sse.contains("\"type\":\"function_call\""));
+    assert!(sse.contains("\"call_id\":\"call_1\""));
+
+    srv.shutdown().await;
+    lh.abort();
+}
 #[tokio::test]
 async fn door_serves_decisions_systemone_and_local_embeddings_with_tripwire() {
     let local_app = Router::new()

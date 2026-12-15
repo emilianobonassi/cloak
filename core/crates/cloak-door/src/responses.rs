@@ -212,7 +212,10 @@ fn translate_input_item(item: &Value, messages: &mut Vec<Value>) -> Result<(), D
         return Err(DoorFailure::invalid(format!("Unsupported input role: {role}.")));
     }
     let content = translate_content(obj.get("content"))?;
-    messages.push(json!({"role": role, "content": content}));
+    // Normalize OpenAI Responses `developer` messages to `system` so local Jinja
+    // chat templates (Inkling 2 Mini, Qwen, vMLX) accept Pi system prompts cleanly.
+    let wire_role = if role == "developer" { "system" } else { role };
+    messages.push(json!({"role": wire_role, "content": content}));
     Ok(())
 }
 
@@ -335,5 +338,98 @@ mod tests {
         assert!(stext.contains("event: response.output_text.delta"));
         assert!(stext.contains("event: response.function_call_arguments.done"));
         assert!(stext.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn normalizes_developer_role_and_round_trips_project_agent_tools_json_and_sse() {
+        let req = serde_json::to_vec(&json!({
+            "model": "inkling-mini-jangh2",
+            "stream": true,
+            "parallel_tool_calls": false,
+            "input": [
+                {"role": "developer", "content": "You are Cloak Agent running offline."},
+                {"role": "user", "content": [{"type": "input_text", "text": "Read README.md"}]},
+                {
+                    "type": "function_call",
+                    "id": "fc_0",
+                    "call_id": "call_readme",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"README.md\"}",
+                    "status": "completed"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_readme",
+                    "output": "{\"file_ref\":\"fref_1\",\"content\":\"Run the tests with npm test.\\n\"}"
+                }
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a project text file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": false
+                },
+                "strict": false
+            }],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        let tr = ResponsesBridge::translate_request(&req).unwrap();
+        assert_eq!(tr.requested_model, "inkling-mini-jangh2");
+        assert!(tr.streaming);
+        let oai: Value = serde_json::from_slice(&tr.openai_bytes).unwrap();
+        assert_eq!(oai["messages"][0]["role"], "system");
+        assert_eq!(oai["parallel_tool_calls"], false);
+        assert_eq!(oai["tools"][0]["type"], "function");
+        assert_eq!(oai["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(oai["messages"][2]["role"], "assistant");
+        assert_eq!(oai["messages"][2]["tool_calls"][0]["id"], "call_readme");
+        assert_eq!(oai["messages"][3]["role"], "tool");
+        assert_eq!(oai["messages"][3]["tool_call_id"], "call_readme");
+
+        let completion = serde_json::to_vec(&json!({
+            "id": "chatcmpl-agent-1",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_pkg",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"package.json\"}"
+                        }
+                    }]
+                }
+            }],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 12}
+        }))
+        .unwrap();
+        let (ct, json_body) =
+            ResponsesBridge::translate_response(&completion, "inkling-mini-jangh2", false).unwrap();
+        assert_eq!(ct, "application/json");
+        let parsed: Value = serde_json::from_slice(&json_body).unwrap();
+        assert_eq!(parsed["output"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["output"][0]["type"], "function_call");
+        assert_eq!(parsed["output"][0]["call_id"], "call_pkg");
+        assert_eq!(parsed["output"][0]["name"], "read_file");
+        assert_eq!(parsed["output"][0]["arguments"], "{\"path\":\"package.json\"}");
+
+        let (sct, sse_body) =
+            ResponsesBridge::translate_response(&completion, "inkling-mini-jangh2", true).unwrap();
+        assert_eq!(sct, "text/event-stream");
+        let sse = String::from_utf8(sse_body).unwrap();
+        assert!(sse.contains("\"type\":\"function_call\""));
+        assert!(sse.contains("\"call_id\":\"call_pkg\""));
+        assert!(sse.contains("event: response.output_item.done"));
+        assert!(sse.contains("event: response.completed"));
     }
 }
