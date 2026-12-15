@@ -1,0 +1,676 @@
+//! Comprehensive §1, §5, §6, and §7 acceptance tests for `cloak-desktop-service`.
+//! Covers every interruption point + double restart, competing windows, idempotency conflicts,
+//! grant revocation, partial two-tx outcomes, revert-with-fees, reorg, fork reset, RPC disconnect
+//! races, MemoryGovernor quiescence, bounded queue resnapshot, and strict audience redaction.
+
+use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::{
+    DesktopService, DispatchFaultInjector, HostInterruptionPoint, LifecycleEvent, PresenceEvidence,
+    ServiceError, ServiceEventKind, WorkerDispatchBehavior, WorkerPrepBehavior,
+};
+use std::collections::BTreeSet;
+use tempfile::TempDir;
+use wallet_clear_sign_core::{
+    DecisionRequest, OwnerChoice, TxStatus, U256, fixtures,
+    types::{GLOBAL_INBOX_WALLET_SUMMARY, UNCERTAIN_DISPATCH_MESSAGE},
+};
+
+fn make_confirm_req(
+    proj: &wallet_clear_sign_core::OwnerReviewProjection,
+    live_generation: u64,
+    choice: OwnerChoice,
+    include_acks: bool,
+) -> DecisionRequest {
+    let acks = if include_acks {
+        proj.plan.required_ack_ids()
+    } else {
+        BTreeSet::new()
+    };
+    DecisionRequest {
+        proposal_id: proj.plan.proposal_id.clone(),
+        expected_revision: proj.plan.revision,
+        expected_generation: live_generation,
+        plan_digest_sha256: proj.plan_digest_sha256.clone(),
+        challenge_nonce: proj.challenge_nonce.clone(),
+        choice,
+        acknowledged_risk_ids: acks,
+    }
+}
+
+fn demo_usd_position(svc: &DesktopService) -> wallet_clear_sign_core::Position {
+    svc.snapshot()
+        .unwrap()
+        .positions
+        .into_iter()
+        .find(|p| p.observed.display_symbol.as_deref() == Some("Demo USD"))
+        .expect("Demo USD position")
+}
+
+fn demo_eth_position(svc: &DesktopService) -> wallet_clear_sign_core::Position {
+    svc.snapshot()
+        .unwrap()
+        .positions
+        .into_iter()
+        .find(|p| p.observed.display_symbol.as_deref() == Some("Demo ETH"))
+        .expect("Demo ETH position")
+}
+
+#[test]
+fn idempotency_same_input_returns_same_id_and_changed_input_conflicts() {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    let p1 = fixtures::fixture_p1_rev7();
+    let dup = svc
+        .admit_proposal("agent.pilot.fixture-1", "idem-p1-r7", p1, "req-p1-dup")
+        .expect("identical key + canonical input must return existing id");
+    assert_eq!(dup.proposal_id, "p1");
+    assert_eq!(dup.summary_label, GLOBAL_INBOX_WALLET_SUMMARY);
+
+    // Same key with changed canonical input MUST return IdempotencyConflict.
+    let changed = fixtures::fixture_p1_rev8_amount();
+    let err = svc
+        .admit_proposal("agent.pilot.fixture-1", "idem-p1-r7", changed, "req-p1-bad")
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::IdempotencyConflict(ref id) if id == "p1"));
+}
+
+#[test]
+fn competing_windows_grant_revocation_and_mid_review_mutation() {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // 1. Mid-review mutation on p1 rev 7 -> rev 8 (+1 atomic unit -> 25.000001).
+    let r7_view = svc.open_owner_review("p1").unwrap();
+    assert!(!r7_view.can_execute);
+    let r7_decline = make_confirm_req(
+        &r7_view,
+        r7_view.plan.service_generation,
+        OwnerChoice::Decline,
+        false,
+    );
+
+    let r8_view = svc
+        .mutate_proposal("p1", fixtures::fixture_p1_rev8_amount())
+        .unwrap();
+    assert_eq!(r8_view.plan.revision, 8);
+    assert!(
+        r8_view
+            .diff_from_previous
+            .iter()
+            .any(|d| d.field == "Amount" && d.after.contains("25.000001"))
+    );
+
+    // Late callback for rev 7 MUST be rejected and logged as redacted stale.
+    let stale_err = svc
+        .submit_owner_decision(
+            &r7_decline,
+            "win-1",
+            &PresenceEvidence::simulated_verified(r7_view.plan.service_generation),
+            &DispatchFaultInjector::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        ServiceError::StaleRevisionOrGeneration { .. }
+    ));
+    assert!(
+        svc.snapshot()
+            .unwrap()
+            .recent_audit
+            .iter()
+            .any(|e| e.event_kind == "stale_callback_ignored")
+    );
+
+    // 2. Competing windows both attempting to confirm p3 rev 1: exactly one wins!
+    let p3_view = svc.open_owner_review("p3").unwrap();
+    assert!(p3_view.can_execute);
+
+    // Missing required risk ack is rejected before any decision is recorded.
+    let no_ack_req = make_confirm_req(
+        &p3_view,
+        p3_view.plan.service_generation,
+        OwnerChoice::Confirm,
+        false,
+    );
+    assert!(matches!(
+        svc.submit_owner_decision(
+            &no_ack_req,
+            "win-A",
+            &PresenceEvidence::simulated_verified(p3_view.plan.service_generation),
+            &DispatchFaultInjector::default(),
+        ),
+        Err(ServiceError::MissingRiskAcknowledgments(_))
+    ));
+
+    let req = make_confirm_req(
+        &p3_view,
+        p3_view.plan.service_generation,
+        OwnerChoice::Confirm,
+        true,
+    );
+    let pres = PresenceEvidence::simulated_verified(p3_view.plan.service_generation);
+    let policy_before = svc.snapshot().unwrap().policy_epoch;
+    let acct_before = svc.snapshot().unwrap().accounting_revision;
+
+    let win_a = svc
+        .submit_owner_decision(&req, "win-A", &pres, &DispatchFaultInjector::default())
+        .expect("window A wins CAS");
+    assert_eq!(
+        win_a.operation.as_ref().unwrap().execution_stage,
+        "confirmed"
+    );
+    // Verify policy_epoch did NOT drift merely from reserving our own attempt's spend,
+    // while accounting_revision DID increment cleanly (§5 Accounting rules).
+    let snap_after = svc.snapshot().unwrap();
+    assert_eq!(snap_after.policy_epoch, policy_before);
+    assert_eq!(snap_after.accounting_revision, acct_before + 1);
+
+    let win_b = svc.submit_owner_decision(&req, "win-B", &pres, &DispatchFaultInjector::default());
+    assert!(matches!(win_b, Err(ServiceError::DecisionAlreadyRecorded)));
+    assert_eq!(svc.worker_broadcast_count(), 1);
+
+    // 3. Grant revoked while prompt is open rejects subsequent decision.
+    let r8_now = svc.open_owner_review("p1").unwrap();
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::RevokeGrant {
+            grant_id: "grant-fixture-readonly-1".into(),
+        })
+        .unwrap();
+    let dec_after_revoke = make_confirm_req(
+        &r8_now,
+        r8_now.plan.service_generation,
+        OwnerChoice::Decline,
+        false,
+    );
+    assert!(matches!(
+        svc.submit_owner_decision(
+            &dec_after_revoke,
+            "win-A",
+            &PresenceEvidence::simulated_verified(r8_now.plan.service_generation),
+            &DispatchFaultInjector::default(),
+        ),
+        Err(ServiceError::GrantRevoked)
+    ));
+}
+
+#[test]
+fn interruption_at_every_step_and_double_restart_preserves_holds_with_zero_duplicates() {
+    // Case 1: Interrupt before host decision commit -> 0 attempts, 0 broadcasts, 0 holds.
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            host_interrupt: Some(HostInterruptionPoint::BeforeHostDecisionCommit),
+            ..Default::default()
+        };
+        assert!(matches!(
+            svc.submit_owner_decision(&req, "w1", &pres, &faults),
+            Err(ServiceError::InjectedHostInterruption(_))
+        ));
+        drop(svc);
+        let r1 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        assert_eq!(r1.worker_broadcast_count(), 0);
+        assert_eq!(demo_usd_position(&r1).holds.len(), 0);
+        drop(r1);
+        let r2 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        assert_eq!(r2.worker_broadcast_count(), 0);
+        assert_eq!(demo_usd_position(&r2).holds.len(), 0);
+    }
+
+    // Case 2: Interrupt after host commit before worker prep -> holds retained across 2 restarts, 0 sends.
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            host_interrupt: Some(HostInterruptionPoint::AfterHostDecisionCommitBeforeWorkerPrep),
+            ..Default::default()
+        };
+        assert!(
+            svc.submit_owner_decision(&req, "w1", &pres, &faults)
+                .is_err()
+        );
+        let holds_after_crash = demo_usd_position(&svc).total_unresolved_holds().unwrap();
+        assert_eq!(holds_after_crash, U256::from_u64(12_500_000));
+        drop(svc);
+
+        let r1 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        assert_eq!(r1.worker_broadcast_count(), 0);
+        assert_eq!(
+            demo_usd_position(&r1).total_unresolved_holds().unwrap(),
+            holds_after_crash
+        );
+        drop(r1);
+
+        let r2 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        assert_eq!(r2.worker_broadcast_count(), 0);
+        assert_eq!(
+            demo_usd_position(&r2).total_unresolved_holds().unwrap(),
+            holds_after_crash
+        );
+    }
+
+    // Case 3: Worker persists preparation, then reply is lost -> startup recovers prepared ref by attempt_id, 0 sends!
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            worker_prep: WorkerPrepBehavior::PersistThenDropReply,
+            ..Default::default()
+        };
+        assert!(
+            svc.submit_owner_decision(&req, "w1", &pres, &faults)
+                .is_err()
+        );
+        let holds_before = demo_usd_position(&svc).total_unresolved_holds().unwrap();
+        drop(svc);
+
+        let r1 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let op1 = r1.open_owner_review("p3").unwrap().operation.unwrap();
+        assert_eq!(op1.execution_stage, "prepared_not_sent_recovered");
+        assert_eq!(r1.worker_broadcast_count(), 0);
+        assert_eq!(
+            demo_usd_position(&r1).total_unresolved_holds().unwrap(),
+            holds_before
+        );
+        drop(r1);
+
+        let r2 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        assert_eq!(r2.worker_broadcast_count(), 0);
+        assert_eq!(
+            demo_usd_position(&r2).total_unresolved_holds().unwrap(),
+            holds_before
+        );
+    }
+
+    // Case 4: Worker sends on fake network, then reply is lost -> host marks outcome_unknown,
+    // restarts TWICE -> reconciles to EXACTLY ONE confirmed result, 1 broadcast total, 0 duplicate deductions!
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            worker_dispatch: WorkerDispatchBehavior::SendThenDropReply,
+            ..Default::default()
+        };
+        let proj = svc
+            .submit_owner_decision(&req, "w1", &pres, &faults)
+            .unwrap();
+        let op = proj.operation.unwrap();
+        assert_eq!(op.execution_stage, "outcome_unknown");
+        assert_eq!(op.status_summary, UNCERTAIN_DISPATCH_MESSAGE);
+        assert_eq!(
+            demo_usd_position(&svc).total_unresolved_holds().unwrap(),
+            U256::from_u64(12_500_000)
+        );
+        drop(svc);
+
+        // First restart reconciles against worker store by attempt_id -> confirmed once!
+        let r1 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let op1 = r1.open_owner_review("p3").unwrap().operation.unwrap();
+        assert_eq!(op1.execution_stage, "confirmed");
+        assert_eq!(r1.worker_broadcast_count(), 1);
+        let usd_r1 = demo_usd_position(&r1);
+        assert_eq!(
+            usd_r1.observed.atomic_u256().unwrap(),
+            U256::from_u64(237_500_000)
+        );
+        assert_eq!(usd_r1.holds.len(), 0);
+        drop(r1);
+
+        // Second restart is strictly idempotent: identical balance, zero extra broadcasts!
+        let r2 = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let op2 = r2.open_owner_review("p3").unwrap().operation.unwrap();
+        assert_eq!(op2.execution_stage, "confirmed");
+        assert_eq!(r2.worker_broadcast_count(), 1);
+        let usd_r2 = demo_usd_position(&r2);
+        assert_eq!(
+            usd_r2.observed.atomic_u256().unwrap(),
+            U256::from_u64(237_500_000)
+        );
+        assert_eq!(usd_r2.holds.len(), 0);
+    }
+}
+
+#[test]
+fn revert_with_fees_reorg_fork_reset_and_partial_two_tx_outcomes() {
+    // 1. Revert with fees: principal NOT deducted, actual fee IS deducted!
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let eth_before = demo_eth_position(&svc).observed.atomic_u256().unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            worker_dispatch: WorkerDispatchBehavior::RevertedWithFees {
+                actual_fee_wei: "15000000000000".into(),
+            },
+            ..Default::default()
+        };
+        let proj = svc
+            .submit_owner_decision(&req, "w1", &pres, &faults)
+            .unwrap();
+        assert_eq!(
+            proj.operation.unwrap().execution_stage,
+            "reverted_with_fees"
+        );
+        assert_eq!(
+            demo_usd_position(&svc).observed.atomic_u256().unwrap(),
+            U256::from_u64(250_000_000)
+        );
+        assert_eq!(
+            demo_eth_position(&svc).observed.atomic_u256().unwrap(),
+            eth_before.saturating_sub(U256::from_u64(15_000_000_000_000))
+        );
+    }
+
+    // 2. Reorg after confirmation: receipt disappears -> holds restored safely!
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let faults = DispatchFaultInjector {
+            worker_dispatch: WorkerDispatchBehavior::ReorgAfterConfirm,
+            ..Default::default()
+        };
+        let proj = svc
+            .submit_owner_decision(&req, "w1", &pres, &faults)
+            .unwrap();
+        let att_id = proj.operation.unwrap().attempt_id.unwrap();
+        assert_eq!(demo_usd_position(&svc).holds.len(), 0);
+
+        let reorged = svc.check_attempt_status(&att_id).unwrap();
+        let op = reorged.operation.unwrap();
+        assert_eq!(op.execution_stage, "reorged_missing");
+        assert_eq!(op.transactions[0].status, TxStatus::ReorgedMissing);
+        assert_eq!(
+            demo_usd_position(&svc).total_unresolved_holds().unwrap(),
+            U256::from_u64(12_500_000)
+        );
+    }
+
+    // 3. Fork reset with same chain ID (`eip155:31337`) -> new instance_generation detected!
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p3 = svc.open_owner_review("p3").unwrap();
+        let req = make_confirm_req(&p3, p3.plan.service_generation, OwnerChoice::Confirm, true);
+        let pres = PresenceEvidence::simulated_verified(p3.plan.service_generation);
+        let proj = svc
+            .submit_owner_decision(&req, "w1", &pres, &DispatchFaultInjector::default())
+            .unwrap();
+        let att_id = proj.operation.unwrap().attempt_id.unwrap();
+
+        let _ = svc
+            .handle_lifecycle_event(LifecycleEvent::ForkReset {
+                new_instance_gen: "fixture-local-anvil-gen-2".into(),
+            })
+            .unwrap();
+        let checked = svc.check_attempt_status(&att_id).unwrap();
+        let op = checked.operation.unwrap();
+        assert_eq!(op.chain_instance_generation, "fixture-local-anvil-gen-2");
+        assert_eq!(op.execution_stage, "outcome_unknown");
+    }
+
+    // 4. Two-ID private fixture p2 tracks Tx 1 Submitted & Tx 2 OutcomeUnknown independently.
+    {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let p2 = svc.open_owner_review("p2").unwrap();
+        let op = p2.operation.unwrap();
+        assert_eq!(op.transactions.len(), 2);
+        assert_eq!(op.transactions[0].status, TxStatus::Submitted);
+        assert_eq!(op.transactions[1].status, TxStatus::OutcomeUnknown);
+        assert_eq!(
+            op.transactions[1].status_message,
+            UNCERTAIN_DISPATCH_MESSAGE
+        );
+    }
+}
+
+#[test]
+fn lifecycle_teardown_rpc_disconnect_tor_block_memory_governor_and_queue_resync() {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // 1. Expected OS auth foreground loss does NOT hard-lock; stale OS auth gen is discarded.
+    let gen0 = svc.snapshot().unwrap().service_generation;
+    let ack_os = svc
+        .handle_lifecycle_event(LifecycleEvent::ForegroundLossForOsAuth)
+        .unwrap();
+    assert!(!ack_os.hard_locked);
+    assert!(svc.snapshot().unwrap().os_auth_in_progress);
+    assert!(svc.open_owner_review("p1").is_ok());
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::OsAuthCompleted {
+            auth_generation: gen0.saturating_sub(1),
+            succeeded: true,
+        })
+        .unwrap();
+    assert!(
+        svc.snapshot()
+            .unwrap()
+            .recent_audit
+            .iter()
+            .any(|e| e.event_kind == "stale_os_auth_discarded")
+    );
+
+    // 2. Hard lock on SystemSleep clears owned clipboard, bumps generation & policy_epoch,
+    //    and blocks owner review until UnlockWithFreshPresence.
+    svc.set_owned_clipboard_secret(Some("copied-addr-token".into()))
+        .unwrap();
+    let sleep_ack = svc
+        .handle_lifecycle_event(LifecycleEvent::SystemSleep)
+        .unwrap();
+    assert!(sleep_ack.hard_locked);
+    assert!(sleep_ack.clipboard_cleared);
+    assert!(matches!(
+        svc.open_owner_review("p1"),
+        Err(ServiceError::Locked(_))
+    ));
+
+    // Stale progress from prior generation is ignored!
+    assert!(!svc.publish_progress("p3", 50, gen0));
+
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+        .unwrap();
+    assert!(svc.open_owner_review("p1").is_ok());
+
+    // 3. Tor unavailable blocks dispatch without silent fallback.
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::TorAvailabilityChanged(false))
+        .unwrap();
+    let p3 = svc.open_owner_review("p3").unwrap();
+    let live_gen = svc.snapshot().unwrap().service_generation;
+    let req_tor = make_confirm_req(&p3, live_gen, OwnerChoice::Confirm, true);
+    let pres_tor = PresenceEvidence::simulated_verified(live_gen);
+    assert!(matches!(
+        svc.submit_owner_decision(&req_tor, "w1", &pres_tor, &DispatchFaultInjector::default()),
+        Err(ServiceError::Worker(_))
+    ));
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    // 4. RPC caller disconnect BEFORE dispatch claim cancels cleanly without sending!
+    let dir_rpc = TempDir::new().unwrap();
+    let svc_rpc = DesktopService::open_fixture_pilot(dir_rpc.path()).unwrap();
+    let p3_rpc = svc_rpc.open_owner_review("p3").unwrap();
+    let req_rpc = make_confirm_req(
+        &p3_rpc,
+        p3_rpc.plan.service_generation,
+        OwnerChoice::Confirm,
+        true,
+    );
+    let pres_rpc = PresenceEvidence::simulated_verified(p3_rpc.plan.service_generation);
+    let err_disc = svc_rpc.submit_owner_decision(
+        &req_rpc,
+        "w1",
+        &pres_rpc,
+        &DispatchFaultInjector {
+            disconnect_rpc_before_claim: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_disc,
+        Err(ServiceError::CallerDisconnectedBeforeDispatch)
+    ));
+    assert_eq!(svc_rpc.worker_broadcast_count(), 0);
+    assert_eq!(demo_usd_position(&svc_rpc).holds.len(), 0);
+
+    // 5. MemoryGovernor: max 1 prover job, stop pending until matching quiescence ack,
+    //    delayed stale ack after next job starts MUST NOT release newer job!
+    let lease1 = svc
+        .acquire_prover_lease("prove-1", 512 * 1024 * 1024)
+        .unwrap();
+    assert!(matches!(
+        svc.acquire_prover_lease("prove-2", 512 * 1024 * 1024),
+        Err(ServiceError::ProverBusy(_))
+    ));
+    assert!(svc.request_prover_stop(lease1.lease_id));
+    // Still blocked until quiescence ack arrives (no timeout release!).
+    assert!(matches!(
+        svc.acquire_prover_lease("prove-2", 512 * 1024 * 1024),
+        Err(ServiceError::ProverBusy(_))
+    ));
+    assert!(svc.acknowledge_prover_quiescence(lease1.lease_id));
+    let lease2 = svc
+        .acquire_prover_lease("prove-2", 512 * 1024 * 1024)
+        .unwrap();
+    // Delayed stale ack for lease1 MUST be ignored and leave lease2 intact!
+    assert!(!svc.acknowledge_prover_quiescence(lease1.lease_id));
+    assert_eq!(svc.active_prover_lease().unwrap().lease_id, lease2.lease_id);
+
+    // 6. Full UI queue triggers SnapshotResync while high-rate progress coalesces independently.
+    let sub = svc.subscribe(2);
+    let cur_gen = svc.snapshot().unwrap().service_generation;
+    for pct in 0..=100u8 {
+        assert!(svc.publish_progress("p3", pct, cur_gen));
+    }
+    let drained_prog = sub.lock().unwrap().drain(|| svc.snapshot().unwrap());
+    // Coalesced down to 1 single latest progress event (100%) without overflowing queue!
+    assert_eq!(drained_prog.len(), 1);
+    assert!(matches!(
+        drained_prog[0].kind,
+        ServiceEventKind::ProgressCoalesced { percent: 100, .. }
+    ));
+
+    // Overflow durable queue (capacity = 2) with 4 durable lifecycle events -> SnapshotResync!
+    for paused in [true, false, true, false] {
+        let _ = svc
+            .handle_lifecycle_event(LifecycleEvent::DoorPaused(paused))
+            .unwrap();
+    }
+    assert!(sub.lock().unwrap().needs_resync());
+    let resynced = sub.lock().unwrap().drain(|| svc.snapshot().unwrap());
+    assert_eq!(resynced.len(), 1);
+    assert!(matches!(
+        resynced[0].kind,
+        ServiceEventKind::SnapshotResync { .. }
+    ));
+
+    // 7. Caller isolation: caller B cannot inspect caller A's proposal.
+    assert!(
+        svc.get_caller_status("agent.pilot.fixture-2", "p1")
+            .unwrap()
+            .is_none()
+    );
+    let own_p1 = svc
+        .get_caller_status("agent.pilot.fixture-1", "p1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(own_p1.proposal_id, "p1");
+
+    // 8. Pause state persists across restart (§6 Quit, update or crash).
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::DoorPaused(true))
+        .unwrap();
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::AnonCloud,
+        ))
+        .unwrap();
+    drop(svc);
+    let restarted = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let snap = restarted.snapshot().unwrap();
+    assert!(snap.apps_paused);
+    assert_eq!(snap.security_profile, SecurityProfile::AnonCloud);
+}
+
+#[test]
+fn chat_stream_appends_each_chunk_once_across_rollover_and_sends() {
+    use cloak_desktop_service::service::STREAM_CHUNKS;
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // Baseline: initial history has 96 static messages + 1 active streaming reply (id 200).
+    let base_prefix = "Live replay stream initialized. ";
+    let mut expected_joined = String::from(base_prefix);
+
+    // Run 60 ticks (crosses 4,096-byte rollover boundary around chunk 49!).
+    for idx in 0..60usize {
+        let state = svc.tick_chat_stream();
+        expected_joined.push_str(STREAM_CHUNKS[idx % STREAM_CHUNKS.len()]);
+        let active_streaming = state.messages.iter().filter(|m| m.streaming).count();
+        assert_eq!(
+            active_streaming, 1,
+            "expected exactly 1 streaming reply at tick {idx}"
+        );
+    }
+
+    // First user Send switches to a fresh streaming reply and finishes the previous one.
+    let s1 = svc.append_chat_user_message("first send");
+    assert_eq!(s1.messages.iter().filter(|m| m.streaming).count(), 1);
+    expected_joined.push_str("Offline fixture reply to \"first send\": ");
+
+    // Run 20 more ticks into reply #1.
+    for idx in 60..80usize {
+        let state = svc.tick_chat_stream();
+        expected_joined.push_str(STREAM_CHUNKS[idx % STREAM_CHUNKS.len()]);
+        assert_eq!(state.messages.iter().filter(|m| m.streaming).count(), 1);
+    }
+
+    // Second user Send finishes reply #1 and starts reply #2.
+    let s2 = svc.append_chat_user_message("second send");
+    assert_eq!(s2.messages.iter().filter(|m| m.streaming).count(), 1);
+    expected_joined.push_str("Offline fixture reply to \"second send\": ");
+
+    // Run final 20 ticks (total 100 ticks + 2 Sends).
+    let mut final_state = s2;
+    for idx in 80..100usize {
+        final_state = svc.tick_chat_stream();
+        expected_joined.push_str(STREAM_CHUNKS[idx % STREAM_CHUNKS.len()]);
+        assert_eq!(
+            final_state.messages.iter().filter(|m| m.streaming).count(),
+            1
+        );
+    }
+
+    assert_eq!(final_state.total_chunks_emitted, 100);
+    // Join all assistant messages starting from the initial live stream message (id >= 200).
+    let actual_joined: String = final_state
+        .messages
+        .iter()
+        .filter(|m| m.id >= 200 && m.role == "assistant")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        actual_joined, expected_joined,
+        "joined streamed text must match source chunks byte-for-byte with zero duplication"
+    );
+}

@@ -1,0 +1,319 @@
+//! Deterministic GPUI Kit 1.0 UI & accessibility acceptance suite for Changes A–C.
+
+extern crate gpui_kit as gpui;
+
+use cloak_desktop::{CloakSphere, WorkspaceWindow};
+use cloak_desktop_service::{DesktopService, LifecycleEvent};
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, Window};
+use tempfile::TempDir;
+use wallet_clear_sign_core::{DecimalParseError, U256, types::GLOBAL_INBOX_WALLET_SUMMARY};
+
+fn open_test_workspace(
+    cx: &mut TestAppContext,
+    svc: DesktopService,
+) -> (VisualTestContext, Entity<WorkspaceWindow>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let mut view_holder: Option<Entity<WorkspaceWindow>> = None;
+    let window = cx.add_window(|window: &mut Window, cx| {
+        let view = cx.new(|cx| WorkspaceWindow::new(svc, "test-win-1", window, cx));
+        view_holder = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    (visual_cx, view_holder.expect("view initialized"))
+}
+
+#[gpui_kit::test]
+fn decision_demo_mutation_ack_clearing_safe_focus_and_restart_survival(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+    // 1. Global Agent Home inbox shows strictly redacted rows ("Wallet review requested").
+    let inbox = vcx.read(|cx| view.read(cx).inbox_items(cx));
+    assert_eq!(inbox.len(), 4);
+    assert!(
+        inbox
+            .iter()
+            .all(|i| i.summary_label == GLOBAL_INBOX_WALLET_SUMMARY)
+    );
+
+    // 2. Open p1 (rev 7) preview-only: NO confirm execution button exists!
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wallet-review-confirm").is_none());
+        assert!(window.find("wallet-review-decline").visible());
+        assert_eq!(
+            window.find("wallet-review-decline").role(),
+            Some(gpui_kit::Role::Button)
+        );
+    });
+
+    // 3. Mutate p1 rev 7 -> rev 8 (+1 atomic unit -> 25.000001): diff displayed, acks cleared!
+    vcx.update(|window, cx| {
+        window.click("wallet-mutate-p1-amount", cx);
+        window.render_frame(cx);
+        // Late rev-7 callback ignored without creating an attempt.
+        window.click("wallet-stale-rev7-callback", cx);
+        window.render_frame(cx);
+    });
+    let r8 = vcx.read(|cx| view.read(cx).active_review().unwrap().clone());
+    assert_eq!(r8.revision, 8);
+    assert!(
+        r8.projection
+            .diff_from_previous
+            .iter()
+            .any(|d| d.field == "Amount" && d.after.contains("25.000001"))
+    );
+    assert!(r8.checked_acks.is_empty());
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    // 4. Decline p1 rev 8 cleanly -> zero effect, decline button becomes disabled & clicking it is a no-op!
+    vcx.update(|window, cx| {
+        window.click("wallet-review-decline", cx);
+        window.render_frame(cx);
+        let decline_snap = window.find("wallet-review-decline");
+        assert_eq!(decline_snap.disabled(), Some(true));
+        // Exercise the disabled control directly (§3 Accessibility requirement).
+        window.click("wallet-review-decline", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    // 5. Open p3 (Simulated Test Transfer):
+    //    - Safe initial focus: pressing Enter MUST NOT confirm!
+    //    - Confirm button is DISABLED before risk ack checkbox; clicking it does NOTHING!
+    //    - Esc closes review WITHOUT approving!
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p3", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    vcx.update(|window, cx| {
+        let confirm_before = window.find("wallet-review-confirm");
+        assert_eq!(confirm_before.disabled(), Some(true));
+        assert_eq!(confirm_before.role(), Some(gpui_kit::Role::Button));
+        // Exercise disabled confirm control -> must NOT execute!
+        window.click("wallet-review-confirm", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    // Esc closes review safely without approving.
+    vcx.update(|window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    });
+    assert!(vcx.read(|cx| view.read(cx).active_review().is_none()));
+    assert_eq!(svc.worker_broadcast_count(), 0);
+
+    // Reopen p3, check required ack checkbox via real UI click, then click Confirm test transfer!
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p3", cx);
+        window.render_frame(cx);
+        let ack_box = window.find("wallet-ack-ack_sim_test_transfer_p3");
+        assert_eq!(ack_box.checked(), Some(false));
+        window.click("wallet-ack-ack_sim_test_transfer_p3", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("wallet-ack-ack_sim_test_transfer_p3").checked(),
+            Some(true)
+        );
+        assert_ne!(window.find("wallet-review-confirm").disabled(), Some(true));
+        window.click("wallet-review-confirm", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| {
+            view.read(cx)
+                .active_review()
+                .unwrap()
+                .projection
+                .operation
+                .as_ref()
+                .unwrap()
+                .execution_stage
+                .clone()
+        }),
+        "confirmed"
+    );
+    assert_eq!(svc.worker_broadcast_count(), 1);
+
+    // 6. Verify p2 private two-tx fixture renders status + "Check status" with ZERO retry/confirm!
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p2", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wallet-review-confirm").is_none());
+        assert!(window.find("wallet-check-status").visible());
+    });
+
+    // 7. Chat streams smoothly while reviews open and draft text is preserved across sphere switches!
+    vcx.update(|window, cx| {
+        window.click("sphere-chat", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.chat_input_entity()
+                .update(cx, |inp, cx| inp.set_value("keep my draft", window, cx));
+            v.poll_service_and_chat(cx);
+        });
+        window.click("sphere-apps", cx);
+        window.render_frame(cx);
+        window.click("sphere-chat", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).chat_input_value(cx)),
+        "keep my draft"
+    );
+    assert!(vcx.read(|cx| view.read(cx).chat_chunks(cx)) >= 1);
+
+    // 8. Drop window & service, restart fresh on the SAME temp SQLite directory:
+    //    exactly ONE confirmed result survives restart with zero duplicate sends!
+    drop(vcx);
+    drop(svc);
+    let restarted_svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx2, view2) = open_test_workspace(cx, restarted_svc.clone());
+    vcx2.update(|window, cx| {
+        window.click("inbox-row-p3", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wallet-review-confirm").is_none());
+    });
+    let op = vcx2
+        .read(|cx| {
+            view2
+                .read(cx)
+                .active_review()
+                .unwrap()
+                .projection
+                .operation
+                .clone()
+        })
+        .unwrap();
+    assert_eq!(op.execution_stage, "confirmed");
+    assert_eq!(restarted_svc.worker_broadcast_count(), 1);
+}
+
+#[gpui_kit::test]
+fn checked_decimal_text_input_and_private_funds_teardown(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+    // Open p1 and exercise exact checked decimal text parsing via InputState (NO NumberInput f64!).
+    // First type live keyboard characters into the focused GPUI Input ("25" -> "25.000001")!
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p1", cx);
+        window.render_frame(cx);
+        window.click("wallet-amount-input", cx);
+        window.input(".000001", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view
+            .read(cx)
+            .active_review()
+            .unwrap()
+            .amount_check_result
+            .clone()),
+        Ok(U256::from_u64(25_000_001))
+    );
+
+    // Incomplete edit preserved cleanly without silent rewrite.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_amount_text_and_validate("25.", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view
+            .read(cx)
+            .active_review()
+            .unwrap()
+            .amount_check_result
+            .clone()),
+        Err(DecimalParseError::IncompleteEdit)
+    );
+
+    // Ambiguous comma separator rejected.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_amount_text_and_validate("1,000", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view
+            .read(cx)
+            .active_review()
+            .unwrap()
+            .amount_check_result
+            .clone()),
+        Err(DecimalParseError::AmbiguousSeparator)
+    );
+
+    // Excess fractional digits (> 6 decimals) rejected without silent rounding!
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_amount_text_and_validate("25.0000001", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view
+            .read(cx)
+            .active_review()
+            .unwrap()
+            .amount_check_result
+            .clone()),
+        Err(DecimalParseError::ExcessPrecision {
+            max_decimals: 6,
+            got: 7
+        })
+    );
+
+    // Navigate to Private Funds -> leaving Private Funds locks surface & clears owned clipboard!
+    svc.set_owned_clipboard_secret(Some("fixture-secret-addr".into()))
+        .unwrap();
+    vcx.update(|window, cx| {
+        window.click("sphere-private-funds", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::PrivateFunds);
+        window.click("sphere-apps", cx);
+        window.render_frame(cx);
+        assert!(window.find("wallet-unlock-btn").visible());
+    });
+    assert!(svc.snapshot().unwrap().locked);
+    assert!(!svc.snapshot().unwrap().clipboard_has_owned_secret);
+
+    // Unlock restores fresh authorized access cleanly.
+    vcx.update(|window, cx| {
+        window.click("wallet-unlock-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("wallet-unlock-btn").is_none());
+    });
+    assert!(!svc.snapshot().unwrap().locked);
+
+    // Sleep hard-lock closes any open review immediately.
+    vcx.update(|window, cx| {
+        window.click("inbox-row-p1", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).active_review().is_some());
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SystemSleep);
+        view.update(cx, |v, cx| v.poll_service_and_chat(cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).active_review().is_none());
+        assert!(window.find("wallet-unlock-btn").visible());
+    });
+}
