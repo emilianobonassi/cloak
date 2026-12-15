@@ -1,13 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import type { GgufCatalogSnapshotDto, GgufModelStatusDto, ManagedLlamaStatusDto, ModelDownloadProgressEvent } from "../types/cloak";
+import type { GgufCatalogSnapshotDto, ManagedLlamaStatusDto, ModelDownloadProgressEvent } from "../types/cloak";
 import { cloakIpc } from "./ipc";
 import { useTauriEvent } from "./hooks";
+import { isGgufRunnable } from "./modelCandidates";
+
+export {
+  LOCAL_MODEL_CATEGORIES,
+  externalDecisionLaunchCommands,
+  isCatalogVisibleOnDesktop,
+  isExternalDecisionModel,
+  isFeatured32GbModel,
+  isGgufRunnable,
+  resolveLocalModelCategory,
+  type LocalModelCategoryMeta,
+} from "./modelCandidates";
 
 const ACTIVE_PHASES = new Set(["downloading", "verifying"]);
 const TERMINAL_PHASES = new Set(["complete", "failed", "cancelled", "paused"]);
-
-export const isGgufRunnable = (m: Pick<GgufModelStatusDto, "filename">): boolean => m.filename.toLowerCase().endsWith(".gguf");
-export const isFeatured32GbModel = (m: Pick<GgufModelStatusDto, "id">): boolean => m.id === "qwen4-35b-a3b-ud-q3";
 
 function syncActiveDownloadsFromCatalog(prev: Record<string, ModelDownloadProgressEvent>, catalog: GgufCatalogSnapshotDto) {
   const activeIds = new Set(catalog.activeDownloads ?? []), next: Record<string, ModelDownloadProgressEvent> = {};
@@ -48,6 +57,6 @@ let startingAnswer: Promise<unknown> | null = null;
 export async function startAnswerModel(): Promise<void> {
   const [managed, catalog, state] = await Promise.all([cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog(), cloakIpc.getAppState()]);
   if (state.localServerUrl !== null || managed.running) return;
-  const installed = catalog.models.filter((m) => m.installed), model = installed.find((m) => m.name === state.defaultModel) ?? installed[0];
+  const installed = catalog.models.filter((m) => m.installed && isGgufRunnable(m)), model = installed.find((m) => m.name === state.defaultModel) ?? installed[0];
   if (model) await (startingAnswer ??= cloakIpc.startManagedLlama(model.id).finally(() => { startingAnswer = null; }));
 }

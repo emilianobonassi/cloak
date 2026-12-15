@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BookOpen, CheckCircle2, Copy, Download, FileCode2, FolderOpen, FolderPlus, Gauge, HardDrive, Hash, Link2, MessageSquare, Pause, Pin, Play, Search, Server, ShieldAlert, ShieldCheck, Square, Trash2, X } from "lucide-react";
-import { FREE_MEMORY_OPTS, RESPONSE_EFFORT_META, formatRelativeTime, type AppStateSnapshot, type CrossSeedRepoMatchDto, type CrossSeedScanResultDto, type DiscoveredLocalServerDto, type DiscoveredModelRootDto, type EncryptedKvCacheStatusDto, type EvaluatedMatrixModelDto, type ExtendedEvalSummaryDto, type FreeMemory, type GgufCatalogSnapshotDto, type GgufModelStatusDto, type HfRepoInspectionDto, type HfSearchResponseDto, type LiveModelShareTransferDto, type LocalTorrentInspectDto, type ManagedLlamaStatusDto, type ModelArtifactDto, type ModelShareStatusDto, type ModelUpdateInfoDto, type OfflineReadinessReportDto, type OpenFaceBrowseResponseDto, type OpenFaceSelectionDto, type OpenFaceSnapshotSyncDto, type PinnedArtifactStoreDto, type PirateFaceHomeDto, type PirateFaceLookupDto, type PlatformIsolationPostureDto, type ProfileComparisonReportDto, type RagFolderDto, type RagHitDto, type RagIndexSize, type ResponseEffort, type RewordingModelDto, type Sha256ProvenanceResponseDto, type UnfilteredAdapterDto, type UserModelOverridesReportDto } from "../types/cloak";
+import { FREE_MEMORY_OPTS, RESPONSE_EFFORT_META, formatRelativeTime, type AppStateSnapshot, type CrossSeedRepoMatchDto, type CrossSeedScanResultDto, type DiscoveredLocalServerDto, type DiscoveredModelRootDto, type EncryptedKvCacheStatusDto, type EvaluatedMatrixModelDto, type ExtendedEvalSummaryDto, type FreeMemory, type GgufCatalogSnapshotDto, type GgufModelStatusDto, type HfRepoInspectionDto, type HfSearchResponseDto, type LiveModelShareTransferDto, type LocalModelCategory, type LocalTorrentInspectDto, type ManagedLlamaStatusDto, type ModelArtifactDto, type ModelShareStatusDto, type ModelUpdateInfoDto, type OfflineReadinessReportDto, type OpenFaceBrowseResponseDto, type OpenFaceSelectionDto, type OpenFaceSnapshotSyncDto, type PinnedArtifactStoreDto, type PirateFaceHomeDto, type PirateFaceLookupDto, type PlatformIsolationPostureDto, type ProfileComparisonReportDto, type RagFolderDto, type RagHitDto, type RagIndexSize, type ResponseEffort, type RewordingModelDto, type Sha256ProvenanceResponseDto, type UnfilteredAdapterDto, type UserModelOverridesReportDto } from "../types/cloak";
 import { downloadWord, errText, formatBytes, formatGbValue, formatGib, formatInt } from "../lib/format";
 export { downloadWord, formatBytesProgress } from "../lib/format";
 import { useKeyedAsync, usePolling, useSeqGuard } from "../lib/hooks";
 import { cloakIpc, isTauriRuntime, pickFolderDialog, pickLocalFile, plural } from "../lib/ipc";
-import { isFeatured32GbModel, isGgufRunnable, startManagedLlamaChecked, useModelDownloads } from "../lib/localModels";
+import { LOCAL_MODEL_CATEGORIES, externalDecisionLaunchCommands, isCatalogVisibleOnDesktop, isExternalDecisionModel, isFeatured32GbModel, isGgufRunnable, resolveLocalModelCategory, startManagedLlamaChecked, useModelDownloads } from "../lib/localModels";
+import { moveRovingFocus } from "../lib/navigation";
 import { fileManagerLabel } from "../lib/platform";
-import { MODEL_CANDIDATES, candidateResources } from "../lib/modelCandidates";
+import { NON_SCIENTIFIC_CANDIDATES, SCIENTIFIC_CANDIDATES, candidateResources } from "../lib/modelCandidates";
 import { checkDownloadDiskSpace, checkSimpleModelDiskSpace, endangeredRescueHint, evaluateSwarmPosture, formatSmokeRunSummary, friendlySwarmError, groupGgufQuantOptions, seederClarityLabel, selectedDownloadBytes, type SwarmQuantOption } from "../lib/swarmClient";
-import { ConfirmModal, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
+import { ConfirmModal, CopySnippet, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
 import { AlertBanner, CollapsiblePills, ConfirmActionBar, CopyablePathRow, FormRow, ItemRow, ModelProgressStrip, PaginatedList, ProgressBar, RefreshButton, SectionCard, SettingRow, StatusNote, SubtlePanel, ToggleRow } from "../components/primitives";
 
-const STANDARD_SERVERS = ["Ollama", "LM Studio", "llama-server", "Splash", "Jan"];
+const STANDARD_SERVERS = ["Ollama", "LM Studio", "llama-server", "vLLM", "SGLang", "Splash", "Jan"];
 const ROLE_LABELS: Record<string, string> = { everyday: "Everyday", fastSmall: "Fast & small", codingTools: "Coding & tools", specialist: "Specialist" };
 const GGUF_BADGE: Record<string, string> = { vision: "Vision", audio: "Audio", embeddings: "Embeddings", decision: "Decision", speculative: "Speculative", moe: "MoE" };
 const CHECK_OUTCOME: Record<string, string> = { passed: "Passed", failed: "Failed", skipped: "Skipped", inconclusive: "Inconclusive" };
@@ -47,7 +48,8 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
   state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[]; onRefreshServers: () => Promise<DiscoveredLocalServerDto[]>;
   onStateUpdated: (next: AppStateSnapshot) => void; onOpenLocalChat: () => void; onAnnounce: (msg: string) => void; embedded?: boolean;
 }) {
-  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null), [disc, setDisc] = useState({ more: false, candidates: false, advanced: false });
+  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null), [disc, setDisc] = useState({ candidates: false, advanced: false });
+  const [selectedCategory, setSelectedCategory] = useState<LocalModelCategory>("everydayAgentic");
   const [catalog, setCatalog] = useState<GgufCatalogSnapshotDto | null>(null), [loading, setLoading] = useState(true), [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null);
   const [cancelling, setCancelling] = useState<{ id: string; name: string } | null>(null), [rewording, setRewording] = useState<RewordingModelDto | null>(null), [updates, setUpdates] = useState<Record<string, ModelUpdateInfoDto>>({});
   const [updateState, setUpdateState] = useState(""), checkSeq = useSeqGuard();
@@ -66,13 +68,20 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
   useEffect(() => { void Promise.all([onRefreshServers(), refreshCatalog(), refreshRewording()]).then(() => setLastScannedAt(new Date().toLocaleTimeString()), (e) => srvOp.setError(errText(e))); }, [onRefreshServers, refreshCatalog, refreshRewording]);
   const { downloads: progress } = useModelDownloads(catalog, () => { void refreshRewording(); void refreshCatalog(); });
 
-  const allModels = (catalog?.models ?? []).filter((m) => m.installed || m.isUserOverride || isGgufRunnable(m));
+  const allModels = (catalog?.models ?? []).filter(isCatalogVisibleOnDesktop);
   const pinSet = new Set(meta.pin), recSet = new Set(meta.rec), isPinned = (m: GgufModelStatusDto) => Boolean(m.pinned || pinSet.has(m.id));
   const fitsMem = (m: GgufModelStatusDto) => catalog?.memoryGb == null || catalog.memoryGb >= m.needsMemoryGb;
-  const sortAvailable = (list: GgufModelStatusDto[]) => [...list].sort((a, b) => Number(isFeatured32GbModel(b) && fitsMem(b)) - Number(isFeatured32GbModel(a) && fitsMem(a)));
+  const sortAvailable = (list: GgufModelStatusDto[]) => [...list].sort((a, b) => Number(isPinned(b)) - Number(isPinned(a)) || Number(isFeatured32GbModel(b) && fitsMem(b)) - Number(isFeatured32GbModel(a) && fitsMem(a)));
   const installedModels = allModels.filter((m) => m.installed), availableAll = allModels.filter((m) => !m.installed);
-  const availableMain = sortAvailable(availableAll.filter((m) => m.role !== "specialist" || isPinned(m)));
-  const specialistModels = availableAll.filter((m) => m.role === "specialist" && !isPinned(m));
+  const availableByCategory: Record<LocalModelCategory, GgufModelStatusDto[]> = {
+    fastDecisions: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "fastDecisions")),
+    everydayAgentic: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "everydayAgentic")),
+    smarterSlower: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "smarterSlower")),
+    scientific: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "scientific")),
+  };
+  const categoryCount = (cat: LocalModelCategory) => cat === "scientific" ? availableByCategory.scientific.length + SCIENTIFIC_CANDIDATES.length : availableByCategory[cat].length;
+  const activeCategoryMeta = LOCAL_MODEL_CATEGORIES.find((c) => c.id === selectedCategory) ?? LOCAL_MODEL_CATEGORIES[1];
+  const visibleAvailable = availableByCategory[selectedCategory];
   const canCheckUpdates = state.securityProfile === "privateCloud" && !state.offlineSessionEnforced;
   const installedIds = installedModels.filter(m => !m.isUserOverride).map(m => m.id).sort().join("\n");
   useEffect(() => { setUpdates({}); setUpdateState(""); return checkSeq.invalidate; }, [canCheckUpdates, installedIds, checkSeq]);
@@ -106,7 +115,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
   });
   const isDownloading = (id: string) => id in progress || catOp.isBusy(`dl:${id}`);
   const anyDownloading = allModels.some((m) => isDownloading(m.id)), unfilteredModel = allModels.find((m) => m.unfiltered) ?? null;
-  const builtInToStart = allModels.find((m) => m.recommended && m.installed) ?? allModels.find((m) => m.installed) ?? null, canUseBuiltIn = Boolean(llama?.running) || builtInToStart !== null;
+  const builtInToStart = allModels.find((m) => m.recommended && m.installed && isGgufRunnable(m)) ?? allModels.find((m) => m.installed && isGgufRunnable(m)) ?? null, canUseBuiltIn = Boolean(llama?.running) || builtInToStart !== null;
   const llamaBusy = catOp.isBusy("llama"), kvBusy = catOp.isBusy("kv"), adapterBusy = catOp.isBusy("adapter");
   const llamaStop = llama?.stop ?? null, repairModel = llamaStop?.fix === "repair" && !catOp.isBusy(`dl:${llamaStop.modelId}`) ? (allModels.find((m) => m.id === llamaStop.modelId) ?? null) : null;
 
@@ -147,6 +156,8 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
     const deleteModel = () => void catOp.run(`del:${model.id}`, async () => { await cloakIpc.deleteGgufModel(model.id); await refreshCatalog(); onAnnounce(`Deleted ${model.name} from this PC`); });
     const chatWithModel = () => void catOp.run(`chat:${model.id}`, async () => { onStateUpdated(await cloakIpc.setLocalServer(null, model.name)); onAnnounce(`Using built-in model ${model.name}`); onOpenLocalChat(); });
     const runnable = Boolean(catalog?.llamaServerAvailable) && isGgufRunnable(model);
+    const externalDecision = isExternalDecisionModel(model);
+    const launchCmds = externalDecision ? externalDecisionLaunchCommands(model, catalog?.modelsDir) : null;
     const diskCheck = !model.installed ? checkSimpleModelDiskSpace(model.totalBytes, model.downloadedBytes, catalog?.freeDiskBytes ?? null) : null;
     const diskBlocked = diskCheck?.status === "insufficient";
     return (
@@ -155,16 +166,24 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">{ROLE_LABELS[model.role] ?? model.role}</span><span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]" title={metaTip}>{model.name}</span>
-              {(model.recommended || model.hardwareRecommended || recSet.has(model.id)) && <span className="text-[11px] font-medium text-ok">Recommended</span>}{model.isUserOverride && <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-sec" title="From custom model list">Custom</span>}
+              {!externalDecision && (model.recommended || model.hardwareRecommended || recSet.has(model.id)) && <span className="text-[11px] font-medium text-ok">Recommended</span>}{model.isUserOverride && <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-sec" title="From custom model list">Custom</span>}
               {update?.updateAvailable && <StatusPill tone="amber">Update available{update.deltaBytes > 0 && " · " + formatBytes(update.deltaBytes)}</StatusPill>}{!fitsMem(model) && <span className="inline-flex" title="Needs more memory than this PC has"><StatusPill tone="amber">Needs {formatGbValue(model.needsMemoryGb)} RAM</StatusPill></span>}{running && <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Running</StatusPill>}
             </div>
             {!model.isUserOverride && <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]" title={metaTip}><HfLink repo={model.repo} label={`View ${model.name} on Hugging Face`} /></p>}
+            {externalDecision && (
+              <p className="text-[11.5px] font-medium text-sec [overflow-wrap:anywhere]">
+                {model.externalRuntimeNote ?? "NVIDIA Blackwell GPU · vLLM / SGLang · /v1/systemone"} — not runnable in built-in llama.cpp; Cloak auto-discovers loopback /v1/systemone & /v1/decisions servers.
+              </p>
+            )}
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <button type="button" disabled={catOp.isBusy(`pin:${model.id}`)} aria-label={`${pinned ? "Unpin" : "Pin"} ${model.name}`} title={pinned ? "Unpin favorite" : "Pin to top"} onClick={() => void catOp.run(`pin:${model.id}`, async () => { const next = await cloakIpc.togglePinLocalModel(model.id); setMeta((p) => ({ ...p, pin: next })); onAnnounce(`${next.includes(model.id) ? "Pinned" : "Unpinned"} ${model.name}`); await refreshCatalog(); })} className={`cloak-btn-secondary inline-flex items-center gap-1 ${pinned ? "border-strong text-ink" : ""}`}><Pin aria-hidden="true" className="h-3 w-3" />{pinned ? "Pinned" : "Pin"}</button>
             {model.installed ? <>
-              <button type="button" aria-label={`Chat with ${model.name}`} disabled={!runnable || catOp.isBusy(`chat:${model.id}`)} title={catalog?.llamaServerAvailable ? `Select ${model.name} and start a Local Chat.` : "Engine unavailable"} onClick={chatWithModel} className="cloak-btn-primary inline-flex items-center gap-1"><MessageSquare aria-hidden="true" className="h-3 w-3" />Chat</button>
-              {running ? <button type="button" disabled={llamaBusy} onClick={stopLlama} className="cloak-btn-secondary inline-flex items-center gap-1"><Square aria-hidden="true" className="h-3 w-3" />Stop</button> : <button type="button" aria-label={`Start ${model.name}`} disabled={llamaBusy || !runnable} title={catalog?.llamaServerAvailable ? "Start this model in the background" : "Engine unavailable"} onClick={() => startLlama(model)} className="cloak-btn-secondary inline-flex items-center gap-1"><Play aria-hidden="true" className="h-3 w-3" />Start</button>}
+              {!externalDecision && <>
+                <button type="button" aria-label={`Chat with ${model.name}`} disabled={!runnable || catOp.isBusy(`chat:${model.id}`)} title={catalog?.llamaServerAvailable ? `Select ${model.name} and start a Local Chat.` : "Engine unavailable"} onClick={chatWithModel} className="cloak-btn-primary inline-flex items-center gap-1"><MessageSquare aria-hidden="true" className="h-3 w-3" />Chat</button>
+                {running ? <button type="button" disabled={llamaBusy} onClick={stopLlama} className="cloak-btn-secondary inline-flex items-center gap-1"><Square aria-hidden="true" className="h-3 w-3" />Stop</button> : <button type="button" aria-label={`Start ${model.name}`} disabled={llamaBusy || !runnable} title={catalog?.llamaServerAvailable ? "Start this model in the background" : "Engine unavailable"} onClick={() => startLlama(model)} className="cloak-btn-secondary inline-flex items-center gap-1"><Play aria-hidden="true" className="h-3 w-3" />Start</button>}
+              </>}
+              {externalDecision && <span className="text-[11.5px] font-medium text-ok px-1">Staged on disk</span>}
               <button type="button" disabled={deleting || running} aria-label={`Delete ${model.name}`} title={running ? "Stop the model before deleting it" : "Delete from this PC"} onClick={deleteModel} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{deleting ? "Deleting…" : "Delete"}</button>
             </> : downloading ? <PauseCancel name={model.name} onPause={() => pauseById(model.id, model.name, catOp.setError)} onCancel={() => setCancelling(model)} /> : <>
               <DownloadBtn label={paused || model.downloadedBytes > 0 ? "Continue" : "Download"} name={model.name} disabled={anyDownloading || diskBlocked} onClick={() => downloadModel(model)} />
@@ -176,12 +195,18 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
           <p className="text-[11.5px] tabular-nums text-warn">Not enough free disk space: needs {formatBytes(diskCheck.requiredBytes)} (including verification headroom), only {formatBytes(diskCheck.availableBytes)} free.</p>
         )}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px]">
-          {!model.installed && (downloading || paused) ? <div className="min-w-0 w-full sm:min-w-[200px] flex-1"><ModelProgressStrip phase={phase} downloadedBytes={bytes} totalBytes={model.totalBytes} label={`${word} ${model.name}`} /></div> : <div className="flex flex-wrap items-center gap-4 tabular-nums text-sec"><span className="inline-flex items-center gap-1"><HardDrive aria-hidden="true" className="h-3.5 w-3.5" />Download: <strong>{formatGbValue(model.downloadGb)}</strong></span><span>Memory: <strong>{formatGbValue(model.workingMemoryGb)}</strong>{model.downloadGb > model.workingMemoryGb * 2 && " (SSD-streamed Engram)"}</span><span>Tested context: <strong>{model.testedContext}</strong></span></div>}
+          {!model.installed && (downloading || paused) ? <div className="min-w-0 w-full sm:min-w-[200px] flex-1"><ModelProgressStrip phase={phase} downloadedBytes={bytes} totalBytes={model.totalBytes} label={`${word} ${model.name}`} /></div> : <div className="flex flex-wrap items-center gap-4 tabular-nums text-sec"><span className="inline-flex items-center gap-1"><HardDrive aria-hidden="true" className="h-3.5 w-3.5" />Download: <strong>{formatGbValue(model.downloadGb)}</strong></span><span>{externalDecision ? "VRAM:" : "Memory:"} <strong>{formatGbValue(model.workingMemoryGb)}</strong>{model.downloadGb > model.workingMemoryGb * 2 && " (SSD-streamed Engram)"}</span><span>Tested context: <strong>{model.testedContext}</strong></span></div>}
           <div className="flex flex-wrap items-center gap-1.5">
             {ggufBadges.map((c) => <span key={`gguf-${c}`} className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${c === "vision" || c === "audio" ? "bg-ok-bg text-ok" : "bg-subtle border border-hairline text-ink"}`}>{GGUF_BADGE[c]}</span>)}
             <CollapsiblePills items={model.capabilities.filter((c) => !shownCaps.has(c.trim().toLowerCase()))} limit={4} className="flex flex-wrap items-center gap-1.5" pillClassName="max-w-[200px] truncate rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-sec" />
           </div>
         </div>
+        {launchCmds && (
+          <div className="space-y-1.5 pt-1 border-t border-hairline">
+            <CopySnippet value={launchCmds.vllm} label="vLLM launch command" onCopied={onAnnounce} />
+            <p className="text-[11px] text-muted [overflow-wrap:anywhere]">Or with SGLang: <code className="font-mono-cloak select-all">{launchCmds.sglang}</code></p>
+          </div>
+        )}
       </div>
     );
   };
@@ -220,14 +245,42 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
               <hr className="border-hairline" />
             </div>
           )}
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted">Available to Install ({formatInt(availableMain.length)})</p>
+              <p className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted">Available to Install ({formatInt(availableAll.length + SCIENTIFIC_CANDIDATES.length)})</p>
               <div className="flex flex-wrap items-center gap-2">
                 {matrixMsg && <span className="text-[11.5px] font-medium text-sec">{matrixMsg}</span>}
                 <RefreshButton busy={catOp.isBusy("matrix")} label="Refresh List" busyLabel="Refreshing…" onClick={refreshMatrixList} className="cloak-btn-secondary py-0.5 px-2 text-[11.5px]" />
               </div>
             </div>
+            <div
+              role="tablist"
+              aria-label="Available local model categories"
+              onKeyDown={(e) => moveRovingFocus(e, "tab", (idx) => { const next = LOCAL_MODEL_CATEGORIES[idx]; if (next) setSelectedCategory(next.id); })}
+              className="flex flex-wrap gap-1.5"
+            >
+              {LOCAL_MODEL_CATEGORIES.map((cat) => {
+                const active = selectedCategory === cat.id;
+                const count = categoryCount(cat.id);
+                return (
+                  <button
+                    key={cat.id}
+                    id={`local-models-tab-${cat.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    aria-controls={`local-models-panel-${cat.id}`}
+                    tabIndex={active ? 0 : -1}
+                    onClick={() => setSelectedCategory(cat.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1.5 text-[12px] font-medium cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 ${active ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-subtle text-sec border border-hairline hover:text-ink"}`}
+                  >
+                    <span>{cat.label}</span>
+                    <span className={`tabular-nums rounded-full px-1.5 py-0.25 text-[10.5px] font-semibold ${active ? "bg-cta-text/15 text-cta-text" : "bg-hover text-muted"}`}>{formatInt(count)}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[12px] text-sec">{activeCategoryMeta.description}</p>
             {matrixAdded.map((item) => (
               <div key={`new-${item.model.id}`} className="rounded-[8px] border border-info/50 bg-info-bg/40 p-3 space-y-1">
                 <ItemRow className="" primary={<span className="text-[13px] font-semibold">{item.model.displayName}</span>}
@@ -236,9 +289,36 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
                 <p className="text-[12px] text-sec">{item.model.summary}</p>
               </div>
             ))}
-            {availableMain.map(renderModelCard)}
+            <div
+              id={`local-models-panel-${selectedCategory}`}
+              role="tabpanel"
+              aria-labelledby={`local-models-tab-${selectedCategory}`}
+              className="space-y-2.5"
+            >
+              {visibleAvailable.map(renderModelCard)}
+              {selectedCategory === "scientific" && SCIENTIFIC_CANDIDATES.map((m) => {
+                const fits = catalog?.memoryGb == null || catalog.memoryGb >= m.needsMemoryGb;
+                return (
+                  <div key={m.id} className={`rounded-[8px] border border-hairline bg-card p-3.5 space-y-1.5 ${fits ? "" : "opacity-80"}`}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]">{m.name}</span>
+                          {!fits && <span className="text-[11px] font-medium text-warn">Needs ≥{formatGbValue(m.needsMemoryGb)} RAM</span>}
+                        </div>
+                        <p className="text-[11.5px] tabular-nums text-sec">{candidateResources(m)} · {m.engine}</p>
+                      </div>
+                      <HfLink repo={m.repo} label={`View ${m.repo} on Hugging Face`} className="text-[11.5px] shrink-0" />
+                    </div>
+                    <p className="text-[12px] text-muted">{m.evidence}</p>
+                  </div>
+                );
+              })}
+              {visibleAvailable.length === 0 && selectedCategory !== "scientific" && (
+                <p className="text-[12.5px] text-sec">All built-in {activeCategoryMeta.label} models are already installed above.</p>
+              )}
+            </div>
           </div>
-          {specialistModels.length > 0 && <Disclosure title="More models" subtitle={plural(specialistModels.length, "model", "models")} open={disc.more} onToggle={() => setDisc((p) => ({ ...p, more: !p.more }))}><div className="space-y-2.5">{specialistModels.map(renderModelCard)}</div></Disclosure>}
           <Disclosure title="Advanced · Custom Models & Memory Cache" subtitle={meta.ovr?.diagnostics.length ? plural(meta.ovr.diagnostics.length, "issue", "issues") : "Custom list & encrypted cache"} open={disc.advanced} onToggle={() => setDisc((p) => ({ ...p, advanced: !p.advanced }))}>
             <div className="space-y-3.5">
               <SubtlePanel className="space-y-2.5">
@@ -258,8 +338,8 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
               )}
             </div>
           </Disclosure>
-          <Disclosure title="Candidates" subtitle={plural(MODEL_CANDIDATES.length, "model", "models")} open={disc.candidates} onToggle={() => setDisc((p) => ({ ...p, candidates: !p.candidates }))}>
-            <ul className="space-y-3">{MODEL_CANDIDATES.map((m) => {
+          <Disclosure title="Candidates" subtitle={plural(NON_SCIENTIFIC_CANDIDATES.length, "model", "models")} open={disc.candidates} onToggle={() => setDisc((p) => ({ ...p, candidates: !p.candidates }))}>
+            <ul className="space-y-3">{NON_SCIENTIFIC_CANDIDATES.map((m) => {
               const fits = catalog?.memoryGb == null || catalog.memoryGb >= m.needsMemoryGb;
               return (
                 <li key={m.id} className={`space-y-0.5 ${fits ? "" : "opacity-78"}`}>

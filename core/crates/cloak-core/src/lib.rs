@@ -372,7 +372,7 @@ pub use memory_governor::{
     moe_offload_override_arg, physical_usable_budget_bytes, probe_linux_memory_pressure,
 };
 pub use models::{
-    AdapterSpec, AdapterStatus, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome,
+    AdapterSpec, AdapterStatus, CatalogCategory, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome,
     DownloadOutcome, DownloadResumeToken, DrafterSpec, GpuBackend, InstalledModelStatus,
     ModelDownloadProgress, ModelError, ModelEvictionOwnershipRegistry, ModelFileSpec,
     ModelOwnerKind, ModelRole, ModelUpdateInfo,

@@ -366,7 +366,8 @@ fn build_custom_override_model_dto(ov: &UserModelOverride, path: &Path, pinned: 
     let filename = path.file_name().map_or_else(|| format!("{}.gguf", ov.id), |n| n.to_string_lossy().into_owned());
     GgufModelStatusDto {
         id: ov.id.clone(), name: ov.display_name.clone().or_else(|| meta.and_then(|m| m.name)).unwrap_or_else(|| ov.id.clone()),
-        role: "specialist".into(), quant: "Custom GGUF".into(), repo: "local/models.user.toml".into(), filename, download_gb,
+        role: "specialist".into(), catalog_category: "everydayAgentic".into(), engine: "llama.cpp".into(), external_runtime_note: None,
+        quant: "Custom GGUF".into(), repo: "local/models.user.toml".into(), filename, download_gb,
         working_memory_gb, needs_memory_gb: (working_memory_gb + 6.0).ceil() as u64, tested_context: format!("{}k", (ctx / 1024).max(1)),
         capabilities: vec!["Custom override".into()], has_vision_mmproj: gguf_capabilities.iter().any(|c| c == "vision"),
         recommended: false, installed, downloaded_bytes: if installed { total_bytes } else { 0 }, total_bytes, has_partials: false,
@@ -4548,6 +4549,14 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
     let user_ov = runtime.user_model_overrides_internal().overrides.into_iter().find(|o| o.id == trimmed_id);
     let (resolved_id, display_name, weights_path, mmproj_path, lora_path, spec_ctx, est_bytes, drafter_path, drafter_spec_type, engram_ssd) =
         if let Ok(spec) = find_curated_model(trimmed_id, None) {
+            if !spec.is_gguf {
+                return Err(AppError::Model(format!(
+                    "{} uses {} weights and cannot run inside Cloak's built-in llama.cpp engine. \
+                     Serve it via vLLM or SGLang on an NVIDIA Blackwell GPU (/v1/systemone) \
+                     and Cloak will detect it under Local Servers.",
+                    spec.display_name, spec.engine
+                )));
+            }
             let inspected = inspect_model_on_disk(&models_dir, spec.clone());
             let wp = match (inspected.installed, inspected.weights_path) {
                 (true, Some(p)) => p,
@@ -5962,8 +5971,11 @@ mod tests {
         let (_tmp, rt) = test_rt("gguf");
         let cat = rt.list_gguf_catalog_internal().unwrap();
         let ids: Vec<&str> = cat.models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (11, 8, 3));
-        for id in ["qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"] { assert!(ids.contains(&id)); }
+        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (12, 9, 3));
+        for id in ["nvidia-nemotron-3.5-decision-8b-nvfp4", "qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"] { assert!(ids.contains(&id)); }
+        let nemotron = cat.models.iter().find(|m| m.id == "nvidia-nemotron-3.5-decision-8b-nvfp4").unwrap();
+        assert_eq!((nemotron.catalog_category.as_str(), nemotron.engine.as_str()), ("fastDecisions", "vllm/sglang"));
+        assert!(nemotron.external_runtime_note.as_deref().is_some_and(|n| n.contains("Blackwell") && n.contains("/v1/systemone")));
         let dsv4 = cat.models.iter().find(|m| m.id == "deepseek-v41-flash-1214-iq1s").unwrap();
         assert_eq!(dsv4.needs_memory_gb, 64);
         assert!(dsv4.capabilities.iter().any(|c| c == "Thinking depth") && !dsv4.capabilities.iter().any(|c| c == "Cybersecurity"));

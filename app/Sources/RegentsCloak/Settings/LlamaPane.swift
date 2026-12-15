@@ -28,6 +28,8 @@ struct LlamaPane: View {
     @State private var customEndpointDraft = ""
     @State private var customEndpointError: String?
     @State private var showMoreModels = false
+    @State private var selectedCategory: LocalModelCategory = .everydayAgentic
+    @State private var confirmExternalURL: URL?
     @State private var ggufBadges: [String: [String]] = [:]
     @State private var updatesByModel: [String: PublisherChange] = [:]
     @State private var updateCheck: Task<Void, Never>?
@@ -198,12 +200,86 @@ struct LlamaPane: View {
                 }
             }.onChange(of: installedIDs) { clearPublisherCheck() }
 
-            if !availableModels.isEmpty || !extraMatrixModels.isEmpty {
+            let scientificRecords = LocalModelCatalog.records(for: .scientific)
+            let externalDecision = LocalModelCatalog.externalDecisionRecord
+            let extraDecisionCount = externalDecision != nil ? 1 : 0
+            let totalAvailableCount = availableModels.count
+                + extraMatrixModels.count
+                + scientificRecords.count
+                + extraDecisionCount
+            if totalAvailableCount > 0 {
                 let newlyAddedDownloads = effNewIDs.compactMap { id in availableModels.first { $0.model.name == id } }
-                let pinnedAvailable = availableModels.filter { !newSet.contains($0.model.name) && pinnedSet.contains($0.model.name) }
-                let otherAvailable = availableModels.filter { !newSet.contains($0.model.name) && !pinnedSet.contains($0.model.name) }
+                let categoryAvailable = availableModels.filter {
+                    !newSet.contains($0.model.name) && LocalModelCatalog.category(forBuiltInModelName: $0.model.name) == selectedCategory
+                }
+                let pinnedAvailable = categoryAvailable.filter { pinnedSet.contains($0.model.name) }
+                let otherAvailable = categoryAvailable.filter { !pinnedSet.contains($0.model.name) }
+                let countFor: (LocalModelCategory) -> Int = { cat in
+                    let builtInCount = availableModels.count { LocalModelCatalog.category(forBuiltInModelName: $0.model.name) == cat }
+                    return switch cat {
+                    case .fastDecisions: builtInCount + (externalDecision != nil ? 1 : 0)
+                    case .scientific: builtInCount + scientificRecords.count
+                    case .everydayAgentic, .smarterSlower: builtInCount
+                    }
+                }
                 Section {
                     downloadModeBar(for: .available)
+                    VStack(alignment: .leading, spacing: 6) {
+                        TMFlowLayout(spacing: 6) {
+                            ForEach(LocalModelCategory.allCases) { category in
+                                let active = selectedCategory == category
+                                let count = countFor(category)
+                                Button {
+                                    if reduceMotion { selectedCategory = category }
+                                    else { withAnimation(Motion.settle) { selectedCategory = category } }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: category.symbol).font(.caption2).accessibilityHidden(true)
+                                        Text(category.title).font(.caption.weight(.medium))
+                                        Text("\(count)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background(active ? Color.white.opacity(0.22) : Color.primary.opacity(0.08), in: Capsule())
+                                    }
+                                    .foregroundStyle(active ? Color.white : Color.primary)
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(
+                                        active ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                                        in: RoundedRectangle(cornerRadius: 7)
+                                    )
+                                    .overlay {
+                                        if !active {
+                                            RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                                .accessibilityLabel("\(category.title), \(count) \(count == 1 ? "model" : "models")")
+                            }
+                        }
+                        Text(selectedCategory.subtitle)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if selectedCategory != .fastDecisions,
+                           StagedDecisionModelController.shared.isDownloading,
+                           let nemotron = externalDecision {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.mini)
+                                Text(verbatim: "Downloading \(nemotron.name)…")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Button("Show") { selectedCategory = .fastDecisions }
+                                    .buttonStyle(.borderless).font(.caption).fixedSize()
+                                Button("Cancel") { StagedDecisionModelController.shared.cancel() }
+                                    .buttonStyle(.borderless).font(.caption).fixedSize()
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .padding(.vertical, 2)
                     let rowTransition: AnyTransition = reduceMotion ? .identity : .asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity)
                     ForEach(extraMatrixModels) { entry in
                         NewMatrixModelRow(entry: entry).transition(rowTransition)
@@ -212,12 +288,80 @@ struct LlamaPane: View {
                         modelRow(download, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: pinnedSet.contains(download.model.name), isNew: true)
                             .transition(rowTransition)
                     }
-                    if (!extraMatrixModels.isEmpty || !newlyAddedDownloads.isEmpty) && (!pinnedAvailable.isEmpty || !otherAvailable.isEmpty) { Divider().opacity(0.45) }
+                    let hasTopEntries = !extraMatrixModels.isEmpty || !newlyAddedDownloads.isEmpty
+                    let hasCategoryBody = !pinnedAvailable.isEmpty
+                        || !otherAvailable.isEmpty
+                        || (selectedCategory == .fastDecisions && externalDecision != nil)
+                        || (selectedCategory == .scientific && !scientificRecords.isEmpty)
+                    if hasTopEntries && hasCategoryBody {
+                        Divider().opacity(0.45)
+                    }
                     ForEach(pinnedAvailable, id: \.model.name) { modelRow($0, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: true, isNew: false) }
                     if !pinnedAvailable.isEmpty && !otherAvailable.isEmpty { Divider().opacity(0.45) }
                     ForEach(otherAvailable, id: \.model.name) { modelRow($0, anchor: .available, chosenBuiltIn: chosenBuiltIn, externalSelection: externalSelection, best: best, pinned: false, isNew: false) }
+                    if selectedCategory == .fastDecisions, let nemotron = externalDecision {
+                        if !pinnedAvailable.isEmpty || !otherAvailable.isEmpty { Divider().opacity(0.45) }
+                        StagedDecisionModelRow(
+                            record: nemotron,
+                            settings: settings,
+                            onGuardDownload: { label, action in guardDownload(label: label, anchor: .available, action: action) }
+                        )
+                    }
+                    if selectedCategory == .scientific {
+                        ForEach(scientificRecords) { rec in
+                            let fits = rec.fits(memoryGiB: hardware.memoryGiB)
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: rec.role.symbol)
+                                    .foregroundStyle(fits ? .secondary : .tertiary)
+                                    .frame(width: roleSymbolWidth)
+                                    .padding(.top, 2)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    TMFlowLayout(spacing: 6) {
+                                        Text(rec.name).font(.callout.weight(.medium))
+                                        if let badge = rec.highlightBadge {
+                                            Text(verbatim: badge)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.tint)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(.tint.opacity(0.14), in: Capsule())
+                                                .fixedSize()
+                                        }
+                                        if !fits { StatusPill("Needs \(rec.minMacRAMGiB) GB", .off) }
+                                    }
+                                    Text("\(rec.resourceSummary) · \(rec.engine)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(rec.evidence)
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 6)
+                                if let url = rec.repositoryURL {
+                                    SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") {
+                                        confirmExternalURL = url
+                                    }
+                                    .overhanging()
+                                    .help("View \(rec.repo) on Hugging Face")
+                                }
+                            }
+                            .opacity(fits ? 1.0 : 0.78).padding(.vertical, 3)
+                        }
+                    }
+                    if pinnedAvailable.isEmpty && otherAvailable.isEmpty
+                        && !(selectedCategory == .fastDecisions && externalDecision != nil)
+                        && !(selectedCategory == .scientific && !scientificRecords.isEmpty) {
+                        Text("All built-in \(selectedCategory.title) models are already installed above.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 } header: {
-                    let countBadge = Text("\(availableModels.count + extraMatrixModels.count)").font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(.secondary)
+                    let countBadge = Text("\(totalAvailableCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule()).fixedSize()
                     let refreshBtn = Button { refreshAvailableList() } label: {
                         HStack(spacing: 4) {
@@ -331,6 +475,19 @@ struct LlamaPane: View {
                 refreshListTask?.cancel(); refreshListTask = nil; refreshingList = false
             }
         }
+        .onChange(of: settings.effectiveSecurityProfile) { _, profile in
+            StagedDecisionModelController.shared.enforcePolicy(
+                effectiveProfile: profile,
+                offlineSessionEnforced: settings.offlineSessionEnforced
+            )
+        }
+        .onChange(of: settings.offlineSessionEnforced) { _, offline in
+            StagedDecisionModelController.shared.enforcePolicy(
+                effectiveProfile: settings.effectiveSecurityProfile,
+                offlineSessionEnforced: offline
+            )
+        }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .onChange(of: downloads.map(\.state)) { refresh(); inspectInstalledGGUFs() }
         .onChange(of: Launch.supervisor.runtimePacks.state(for: .vmlx).isBusy, initial: true) { _, busy in if busy { trackedVmlxDownload = true } }
     }
@@ -576,7 +733,9 @@ struct LlamaPane: View {
     }
 
     private func testingSection(hardware: MacHardwareProfile, chipTier: LocalChipTier) -> some View {
-        let catalogExtras = LocalModelCatalog.records.filter { $0.builtInModelName == nil }
+        let catalogExtras = LocalModelCatalog.records.filter {
+            $0.builtInModelName == nil && $0.catalogCategory != .scientific && !$0.isExternalDecisionRuntime
+        }
         return Section {
             DisclosureHeader(title: "More Models", isExpanded: $showMoreModels) {
                 Text("\(catalogExtras.count) models").font(.caption).foregroundStyle(.secondary).monospacedDigit()

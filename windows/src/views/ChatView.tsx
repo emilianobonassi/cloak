@@ -321,7 +321,7 @@ export function ChatView({
   const picker = useMemo((): ModelPicker => {
     if (route !== "local") return CLOUD_ROUTES[route].picker(lists, { allTiers: state.veniceAllTiers, filter: surplusFilter, nearFailed });
     if (looking && !builtIns.length && !localServers.length) return { rows: [], red: [], status: "Looking for models on this PC…", note: null };
-    const offered = builtIns.filter((m) => m.installed || isGgufRunnable(m));
+    const offered = builtIns.filter((m) => isGgufRunnable(m));
     const kept = offered.filter((m) => isRecModel(m) || m.installed || hasProgress(m) || (managed?.running && managed.modelId === m.id));
     const rows: ModelChoice[] = [
       ...(kept.length ? kept : offered).map((m) => { const detail = [m.installed ? "Ready" : (m.id in dlProgress) ? "Downloading…" : "Download needed", ...(m.hasVisionMmproj ? ["Vision"] : []), ...(m.capabilities.includes("Coding tools") ? ["Tools"] : [])].join(" · "); return { key: `builtin::${m.id}`, label: `${m.name} · ${detail}`, detail, model: m.name, builtInId: m.id, effort: m.capabilities.includes("Thinking depth") }; }),
@@ -333,7 +333,7 @@ export function ChatView({
   const { primaryRec, onboardingModel, altRecs } = useMemo(() => {
     const fitting = builtIns.filter((m) => isGgufRunnable(m) && (catalogMemGb == null || catalogMemGb >= m.needsMemoryGb));
     const primary = fitting.find((m) => m.recommended) ?? fitting.find((m) => m.hardwareRecommended) ?? fitting[0] ?? null;
-    const ready = builtIns.some((m) => m.installed) || localServers.some((s) => s.models.length > 0);
+    const ready = builtIns.some((m) => m.installed && isGgufRunnable(m)) || localServers.some((s) => s.models.length > 0);
     const onboarding = route !== "local" || ready ? null : (builtIns.find((m) => !m.installed && hasProgress(m)) ?? primary);
     return { primaryRec: primary, onboardingModel: onboarding, altRecs: !onboarding || hasProgress(onboarding) ? [] : fitting.filter((m) => m.id !== onboarding.id && !m.installed && isRecModel(m)) };
   }, [route, builtIns, localServers, dlProgress, catalogMemGb]);

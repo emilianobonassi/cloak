@@ -155,8 +155,10 @@ export interface ChainBalanceSummaryDto { totalFormattedUsd: string; totalEthTex
 export interface BridgeQuoteDto extends BridgeAmounts { etaSeconds: number; gaslessPermit: boolean; depositAddress: string; privacyNotice: string; circleNote: string | null; }
 export interface BridgeTransferRecordDto extends BridgeAmounts { status: string; txHash: string | null; summary: string; createdAt: string; updatedAt: string; }
 export interface UnfilteredAdapterDto { id: string; repo: string; totalBytes: number; downloadedBytes: number; installed: boolean; }
+export type LocalModelCategory = "fastDecisions" | "everydayAgentic" | "smarterSlower" | "scientific";
 export interface GgufModelStatusDto {
-  id: string; name: string; role: string; quant: string; repo: string; filename: string; downloadGb: number; workingMemoryGb: number; needsMemoryGb: number;
+  id: string; name: string; role: string; catalogCategory?: LocalModelCategory; engine?: string; externalRuntimeNote?: string | null;
+  quant: string; repo: string; filename: string; downloadGb: number; workingMemoryGb: number; needsMemoryGb: number;
   testedContext: string; capabilities: string[]; hasVisionMmproj: boolean; recommended: boolean; installed: boolean; downloadedBytes: number; totalBytes: number; hasPartials?: boolean;
   sha256Prefix: string | null; unfiltered: UnfilteredAdapterDto | null; ggufCapabilities?: string[]; pinned?: boolean; hardwareRecommended?: boolean; isUserOverride?: boolean;
 }
