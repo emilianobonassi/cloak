@@ -147,6 +147,7 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff",
             "cloak_imd_status", "cloak_imd_list_workers", "cloak_imd_get_worker",
             "cloak_imd_list_activity", "cloak_imd_get_work_detail", "cloak_imd_draft_request",
+            "cloak_imd_propose_request", "cloak_imd_reconcile_order",
             "cloak_arkhai_compare_quotes", "cloak_arkhai_route_intent", "cloak_arkhai_propose_deal",
             "cloak_arkhai_verify_hardware", "cloak_arkhai_deal_status", "cloak_arkhai_fetch_live_listings",
             "cloak_pearl_status", "cloak_pearl_list_models", "cloak_pearl_validate_json",

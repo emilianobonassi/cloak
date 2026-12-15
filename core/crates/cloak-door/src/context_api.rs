@@ -476,43 +476,50 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     }
                 }
                 n if n.starts_with("cloak_imd_") => {
-                    let required_scope = if n == "cloak_imd_draft_request" {
-                        ContextPermissionScope::WriteDrafts
+                    let is_remote = allowed_tools.is_some();
+                    let offline = backend.offline_session_enforced();
+                    let rt = backend.taskmarket_runtime_context();
+                    let eff_profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, eff_profile, offline) {
+                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
                     } else {
-                        ContextPermissionScope::ReadProjects
-                    };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                        Ok(_) => {
-                            let mut private_corpus: Vec<(String, String)> = Vec::new();
-                            if n == "cloak_imd_draft_request" {
-                                for p in backend.read_projects() {
-                                    let body = p.local_notes.trim().to_string();
-                                    if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
+                        let required_scope = if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
+                            ContextPermissionScope::WriteDrafts
+                        } else {
+                            ContextPermissionScope::ReadProjects
+                        };
+                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                            Ok(_) => {
+                                let mut private_corpus: Vec<(String, String)> = Vec::new();
+                                if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
+                                    for p in backend.read_projects() {
+                                        let body = p.local_notes.trim().to_string();
+                                        if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
+                                    }
+                                    let mem = backend.read_memory();
+                                    if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
+                                    if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
                                 }
-                                let mem = backend.read_memory();
-                                if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
-                                if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
+                                let (profile, tor_port, tor_unix) =
+                                    rt.unwrap_or((SecurityProfile::LocalOnly, None, None));
+                                let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
+                                let private_terms = backend.private_terms();
+                                let via_tor = profile.enforces_tor_and_cover() || backend.route_via_tor();
+                                let ctx = ImdMcpContext {
+                                    data_dir: &backend.taskmarket_data_dir(),
+                                    security_profile: profile,
+                                    offline,
+                                    via_tor,
+                                    tor_proxy: tor_proxy.as_deref(),
+                                    private_terms: &private_terms,
+                                    private_corpus: &private_corpus,
+                                };
+                                dispatch_imd_mcp_tool(n, &args, &ctx)
+                                    .await
+                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
                             }
-                            let (profile, tor_port, tor_unix) = backend
-                                .taskmarket_runtime_context()
-                                .unwrap_or((SecurityProfile::LocalOnly, None, None));
-                            let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
-                            let private_terms = backend.private_terms();
-                            let via_tor = profile.enforces_tor_and_cover() || backend.route_via_tor();
-                            let ctx = ImdMcpContext {
-                                data_dir: &backend.taskmarket_data_dir(),
-                                security_profile: profile,
-                                offline: backend.offline_session_enforced(),
-                                via_tor,
-                                tor_proxy: tor_proxy.as_deref(),
-                                private_terms: &private_terms,
-                                private_corpus: &private_corpus,
-                            };
-                            dispatch_imd_mcp_tool(n, &args, &ctx)
-                                .await
-                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 }
                 n if n.starts_with("cloak_tm_") => {

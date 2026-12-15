@@ -390,11 +390,17 @@ impl EncryptedCredentialStore {
             .iter()
             .map(|w| VaultEntry::new(w.kind, w.address.clone(), w.private_key_hex.clone()))
             .collect();
-        if let Some(dir) = self.path.parent()
-            && let Ok(Some(tm)) = crate::taskmarket::TaskmarketController::export_wallet_entry_in(dir)
-            && !entries.iter().any(|e| e.kind == WalletKind::Taskmarket && e.address.eq_ignore_ascii_case(&tm.address))
-        {
-            entries.push(tm);
+        if let Some(dir) = self.path.parent() {
+            if let Ok(Some(tm)) = crate::taskmarket::TaskmarketController::export_wallet_entry_in(dir)
+                && !entries.iter().any(|e| e.kind == WalletKind::Taskmarket && e.address.eq_ignore_ascii_case(&tm.address))
+            {
+                entries.push(tm);
+            }
+            if let Ok(Some(imd)) = crate::imd::wallet::ImdWalletCustody::export_wallet_entry_in(dir)
+                && !entries.iter().any(|e| e.kind == WalletKind::Imd && e.address.eq_ignore_ascii_case(&imd.address))
+            {
+                entries.push(imd);
+            }
         }
         if let Some(dir) = self.path.parent()
             && let Ok(Some(poidh)) = crate::poidh::export_poidh_wallet_entry(dir)
@@ -445,6 +451,9 @@ impl EncryptedCredentialStore {
             }
             if entry.kind == WalletKind::Poidh && let Some(dir) = self.path.parent() {
                 let _ = crate::poidh::import_poidh_wallet_entry(dir, entry);
+            }
+            if entry.kind == WalletKind::Imd && let Some(dir) = self.path.parent() {
+                let _ = crate::imd::wallet::ImdWalletCustody::import_wallet_entry_in(dir, entry);
             }
             if !existing.insert((entry.kind, entry.address.to_lowercase())) {
                 skipped_duplicates += 1;

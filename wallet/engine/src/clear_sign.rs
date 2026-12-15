@@ -521,6 +521,10 @@ const KNOWN_CONTRACTS: &[(Address, &str)] = &[
         "Uniswap Permit2",
     ),
     (
+        address!("0x402085c248EeA27D92E8b30b2C58ed07f9E20001"),
+        "x402 Exact Permit2 Proxy",
+    ),
+    (
         address!("0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD"),
         "Uniswap Universal Router",
     ),
@@ -548,6 +552,10 @@ pub fn token_meta(chain_id: u64, addr: Address) -> Option<(&'static str, u8)> {
             (LIDO_STETH, "stETH"),
             (LIDO_WSTETH, "wstETH"),
             (ROCKET_RETH, "rETH"),
+            (
+                address!("0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7"),
+                "IMD",
+            ),
         ]
         .iter()
         .find(|&&(a, _)| a == addr)

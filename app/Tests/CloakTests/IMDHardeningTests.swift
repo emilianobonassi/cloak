@@ -713,5 +713,163 @@ struct IMDHardeningTests {
         #expect(cleanDraft["state"] as? String == "draft_checked_only")
         #expect(cleanDraft["submitted"] as? Bool == false)
         #expect(cleanDraft["signed"] as? Bool == false)
+
+        // Phase 2C: cloak_imd_propose_request stages a local proposal (never signed/submitted),
+        // surfaces in app_platform.pending_proposals, and blocks leaked private terms.
+        let blockedProp = try await callMCPRaw(
+            name: "cloak_imd_propose_request",
+            arguments: [
+                "outputKind": "research_goal",
+                "brief": "Investigate ProjectHelios internal pipeline.",
+                "requestedGoalSteps": 4,
+            ],
+            snapshot: directSnap
+        )
+        let propErr = try #require(blockedProp["error"] as? [String: Any])
+        #expect(propErr["code"] as? Int == -32003)
+
+        let cleanProp = try await callMCP(
+            name: "cloak_imd_propose_request",
+            arguments: [
+                "outputKind": "research_goal",
+                "brief": "Summarize public EIP-7702 adoption metrics on Ethereum mainnet.",
+                "requestedGoalSteps": 5,
+            ],
+            snapshot: directSnap
+        )
+        #expect(cleanProp["state"] as? String == "proposed_for_human_approval")
+        #expect(cleanProp["submitted"] as? Bool == false)
+        #expect(cleanProp["signed"] as? Bool == false)
+        let propObj = try #require(cleanProp["proposal"] as? [String: Any])
+        let propID = try #require(propObj["proposalId"] as? String)
+
+        struct PendingReq: Encodable {
+            let dataDir, securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
+        struct PendingOut: Decodable {
+            struct Item: Decodable { let id, domainId, sphere, tabId: String }
+            let pendingCount: Int
+            let items: [Item]
+        }
+        let pending: PendingOut = try CloakFFI.invoke(
+            "app_platform.pending_proposals",
+            params: PendingReq(dataDir: dir.path, securityProfile: "privateCloud", offlineSessionEnforced: false)
+        )
+        #expect(pending.pendingCount >= 1)
+        #expect(pending.items.contains { $0.id == propID && $0.domainId == "imd" && $0.tabId == "imd" })
+    }
+
+    @Test("IMD dedicated wallet FFI, .cloakvault WalletKind.imd round-trip, and spend policy caps (Phase 2C)")
+    func imdWalletVaultRoundTripAndPolicyFFI() throws {
+        let dir1 = try tempDir("wallet-a")
+        let dir2 = try tempDir("wallet-b")
+        defer {
+            try? FileManager.default.removeItem(at: dir1)
+            try? FileManager.default.removeItem(at: dir2)
+        }
+        struct DirReq: Encodable { let dataDir: String }
+        struct BackingOut: Decodable {
+            let backing, label, description: String
+            let isOsManaged, degradedFallback: Bool
+            let warning: String?
+        }
+        struct WalletOut: Decodable {
+            let configured: Bool
+            let address: String?
+            let backing: BackingOut
+        }
+
+        let before: WalletOut = try CloakFFI.invoke("imd.wallet_status", params: DirReq(dataDir: dir1.path))
+        #expect(!before.configured)
+
+        let created: WalletOut = try CloakFFI.invoke("imd.wallet_create", params: DirReq(dataDir: dir1.path))
+        #expect(created.configured)
+        let addr = try #require(created.address)
+
+        // Export into encrypted .cloakvault v1 and restore into fresh dir2
+        let entry = try #require(WalletRecoveryVault.exportImdEntry(dataDir: dir1.path))
+        #expect(entry.kind == .imd)
+        #expect(entry.chainID == 1)
+        #expect(entry.address.lowercased() == addr.lowercased())
+
+        let sealed = try WalletRecoveryVault.seal(
+            entries: [entry], passphrase: "correct-horse-battery-staple", rounds: 100_000
+        )
+        let opened = try WalletRecoveryVault.open(data: sealed, passphrase: "correct-horse-battery-staple")
+        #expect(opened.entries.count == 1)
+        #expect(opened.entries[0].kind == .imd)
+
+        try WalletRecoveryVault.importImdWallet(privateKeyHex: opened.entries[0].privateKeyHex, dataDir: dir2.path)
+        let restored: WalletOut = try CloakFFI.invoke("imd.wallet_status", params: DirReq(dataDir: dir2.path))
+        #expect(restored.configured)
+        #expect(restored.address?.lowercased() == addr.lowercased())
+
+        // Spend policy caps and journal_state FFI round-trip
+        struct PolicySetReq: Encodable {
+            let dataDir: String
+            let allowedRecipients: [String]
+            let perRequestCapAtomic, cumulativeCapAtomic: String
+            let mainnetOptInRequired: Bool
+        }
+        struct PolicyOut: Decodable {
+            let allowedRecipients: [String]
+            let mainnetOptInRequired: Bool
+        }
+        let pol: PolicyOut = try CloakFFI.invoke(
+            "imd.policy_set",
+            params: PolicySetReq(
+                dataDir: dir2.path,
+                allowedRecipients: ["0x4e0fa57bde726079356537e2f34d671e9f41adbc"],
+                perRequestCapAtomic: "5000000000000000000",
+                cumulativeCapAtomic: "25000000000000000000",
+                mainnetOptInRequired: true
+            )
+        )
+        #expect(pol.allowedRecipients.count == 1)
+        #expect(pol.mainnetOptInRequired)
+
+        // Watchdog P1 #4: FFI `imd.mcp_call` rejects remote `cloak_imd_reconcile_order` with
+        // `remote_mcp_tool_forbidden` and gates remote reads when offline/localOnly.
+        struct RemoteMcpReq: Encodable {
+            let dataDir, securityProfile: String
+            let offlineSessionEnforced, viaTor, isRemote: Bool
+            let name: String
+            let arguments: CloakFFIRawValue
+        }
+        do {
+            _ = try CloakFFI.invokeRawJSONData(
+                "imd.mcp_call",
+                params: RemoteMcpReq(
+                    dataDir: dir2.path,
+                    securityProfile: "privateCloud",
+                    offlineSessionEnforced: false,
+                    viaTor: false,
+                    isRemote: true,
+                    name: "cloak_imd_reconcile_order",
+                    arguments: CloakFFIRawValue(#"{"operationId":"op-1"}"#)
+                )
+            )
+            Issue.record("Expected remote cloak_imd_reconcile_order to be forbidden on Rust FFI boundary")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "remote_mcp_tool_forbidden")
+        }
+        do {
+            _ = try CloakFFI.invokeRawJSONData(
+                "imd.mcp_call",
+                params: RemoteMcpReq(
+                    dataDir: dir2.path,
+                    securityProfile: "localOnly",
+                    offlineSessionEnforced: true,
+                    viaTor: false,
+                    isRemote: true,
+                    name: "cloak_imd_status",
+                    arguments: CloakFFIRawValue("{}")
+                )
+            )
+            Issue.record("Expected remote cloak_imd_status under localOnly to hit network_gate_blocked")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "network_gate_blocked")
+        }
     }
 }

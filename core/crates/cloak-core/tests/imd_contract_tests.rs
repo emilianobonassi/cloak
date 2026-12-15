@@ -388,11 +388,33 @@ async fn quarantine_dotfile_stripping_and_mcp_offline_boundary() {
     let elf = quarantine_deliverable_bytes(tmp.path(), job_id, "../evil.sh", b"\x7fELF\x02\x01", None).unwrap();
     assert!(elf.safety.flagged && elf.preview_text.is_none());
 
-    // MCP tool catalog exposes strictly the 6 read/draft tools
+    // MCP tool catalog exposes strictly the 8 read/draft/propose/reconcile tools (zero sign/pay/pause),
+    // and `cloak_imd_reconcile_order` stays strictly local-only (forbidden over Remote MCP Bridge).
     let defs = imd_mcp_tool_definitions();
     let names: Vec<&str> = defs.iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 8);
+    assert!(names.contains(&"cloak_imd_propose_request"));
+    assert!(names.contains(&"cloak_imd_reconcile_order"));
     assert!(!names.iter().any(|n| n.contains("sign") || n.contains("pay") || n.contains("pause")));
+    assert!(!cloak_core::REMOTE_MCP_IMD_READ_TOOLS.contains(&"cloak_imd_reconcile_order"));
+    assert!(
+        cloak_core::validate_remote_domain_mcp_call(
+            "cloak_imd_reconcile_order",
+            false,
+            Some(SecurityProfile::PrivateCloud),
+            false,
+        )
+        .is_ok()
+    );
+    let remote_err = cloak_core::validate_remote_domain_mcp_call(
+        "cloak_imd_reconcile_order",
+        true,
+        Some(SecurityProfile::PrivateCloud),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(remote_err.0, 403);
+    assert_eq!(remote_err.1, "remote_mcp_tool_forbidden");
 
     // Watchdog P1 #3b: MCP offline flag fails closed with zero network when uncached
     let offline_ctx = ImdMcpContext {

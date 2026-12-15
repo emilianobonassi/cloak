@@ -34,6 +34,7 @@ use crate::storage::{
 use crate::surplus::decimal_uint256_from_bytes;
 use crate::taskmarket::{EvmSecp256k1Signer, PaymentSigner as _, encode_signed_eip1559_tx};
 use crate::taskmarket_tempo::TorSocksResolver;
+use crate::vault::{VaultEntry, WalletKind};
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 pub const IMD_WALLET_AAD: &[u8] = b"cloak-imd-wallet-v1";
@@ -217,6 +218,41 @@ impl ImdWalletCustody {
             Self::load_signing_key(data_dir, store)?.map(|(a, _)| a),
             store,
         ))
+    }
+
+    /// Exports `<data_dir>/imd/wallet.seal` as a `.cloakvault` `WalletKind::Imd` entry when present.
+    pub fn export_wallet_entry_in(data_dir: &Path) -> Result<Option<VaultEntry>, ImdWalletError> {
+        if !Self::wallet_seal_path(data_dir).is_file() {
+            return Ok(None);
+        }
+        let store = SecretStore::new(data_dir);
+        let Some((address, key)) = Self::load_signing_key(data_dir, &store)? else {
+            return Ok(None);
+        };
+        let pk = format!(
+            "0x{}",
+            key.trim().trim_start_matches("0x").trim_start_matches("0X")
+        );
+        Ok(Some(VaultEntry {
+            kind: WalletKind::Imd,
+            address,
+            private_key_hex: pk,
+            chain_id: IMD_MAINNET_CHAIN_ID,
+        }))
+    }
+
+    /// Restores a `.cloakvault` `WalletKind::Imd` entry without overwriting an existing sealed wallet.
+    pub fn import_wallet_entry_in(
+        data_dir: &Path,
+        entry: &VaultEntry,
+    ) -> Result<ImdLocalWalletStatus, ImdWalletError> {
+        if entry.kind != WalletKind::Imd {
+            return Err(ImdWalletError::InvalidPrivateKey(
+                "vault entry kind is not imd".into(),
+            ));
+        }
+        let store = SecretStore::new(data_dir);
+        Self::import_dedicated_wallet(data_dir, &store, &entry.private_key_hex, false)
     }
 }
 
@@ -561,7 +597,15 @@ where
     check_live_policy(initial_policy, &live_policy)?;
     ImdOperationJournal::ensure_permit2_change_allowed(data_dir)?;
     let state = ImdOperationJournal::load_state(data_dir)?;
-    if params.chain_id == IMD_MAINNET_CHAIN_ID
+    let token = to_eip55_checksum(&parse_nonzero_address(&params.token_address)?);
+    let expected_payer = to_eip55_checksum(&parse_nonzero_address(&params.expected_payer)?);
+    let amount_word = parse_u256_be(&params.amount_atomic)?;
+    let amount_canon = canonicalize_u256_decimal(&params.amount_atomic)?;
+    let is_revoke = u256_is_zero(&amount_word);
+    // Revoking Permit2 allowance to 0 strictly reduces spend exposure, so only non-zero
+    // Ethereum Mainnet approvals require the explicit spend opt-in toggle.
+    if !is_revoke
+        && params.chain_id == IMD_MAINNET_CHAIN_ID
         && state.policy.mainnet_opt_in_required
         && !params.mainnet_opt_in
     {
@@ -570,12 +614,6 @@ where
     if !state.policy.allowed_chains.contains(&params.chain_id) {
         return Err(ImdJournalError::DisallowedChain(params.chain_id).into());
     }
-
-    let token = to_eip55_checksum(&parse_nonzero_address(&params.token_address)?);
-    let expected_payer = to_eip55_checksum(&parse_nonzero_address(&params.expected_payer)?);
-    let amount_word = parse_u256_be(&params.amount_atomic)?;
-    let amount_canon = canonicalize_u256_decimal(&params.amount_atomic)?;
-    let is_revoke = u256_is_zero(&amount_word);
     let calldata = encode_bounded_permit2_approve_calldata(&amount_canon)?;
 
     if !is_revoke {
