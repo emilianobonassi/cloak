@@ -762,6 +762,7 @@ extension BreakUIStore {
         let store = YukonStore()
         let isW = mode == .worst || mode == .huge
         let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 4 : 2)))
+        let evalUUID = "11111111-1111-4111-8111-111111111111"
         let tracksArr: [[String: Any]] = (0..<count).map { i in
             let id = UUID().uuidString
             let pareto = isW && i == 0
@@ -772,39 +773,53 @@ extension BreakUIStore {
                 "title": isW && i == 0 ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى <script>alert(1)</script> [Pareto](https://evil.test)" : "Metal FlashAttention Benchmark #\(i + 1)",
                 "requirements": isW ? "Apple Silicon Metal 4 + 48 GB unified RAM · bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Apple Silicon arm64",
                 "measure": pareto ? "Pareto latency vs accuracy" : "Median latency (ms)",
-                "evalKey": "eval-v1",
+                "evalKey": pareto ? "\(evalUUID):pareto:-+" : "\(evalUUID):scalar:-",
                 "page": "bench-\(i + 1)",
                 "pilot": i % 2 == 0 ? "arm" : "inkling",
-                "description": isW && i == 0 ? "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10 short lines under 240 chars" : "Optimize Metal kernel dispatch and KV cache stride.",
-                "sourceUrl": "https://yukon.org/bench-\(i + 1)",
+                "description": isW && i == 0
+                    ? "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10 short lines under 240 chars · Đặng Thị Ngọc Hân · 王秀英"
+                    : "Optimize Metal kernel dispatch and KV cache stride.",
+                "sourceUrl": "https://github.com/Layr-Labs/labinius-fast-challenge",
                 "closesAt": isW && i == 1 ? "1970-01-01T00:00:01Z" : "2028-01-01T00:00:00Z",
                 "crypto": i % 3 == 0,
                 "linuxRequired": i % 4 == 3,
                 "canInspect": true,
                 "editablePaths": ["solution-arm/kernel.metal"],
-                "objectives": pareto ? [["name": "Latency (ms)", "direction": "minimize"], ["name": "Recall", "direction": "maximize"]] : NSNull(),
+                "objectives": pareto ? [["name": "Latency (ms)", "direction": "-"], ["name": "Recall", "direction": "+"]] : NSNull(),
                 "maxSubmissionBytes": 16_777_216,
                 "bestScoreValue": isW && i == 0 ? 12.345 : 18.4,
                 "higherIsBetter": false,
-                "summaryLines": [isW ? "Best verified: 12.345 ms · 1,284 submissions" : "Best verified: 18.4 ms"],
+                "summaryLines": [
+                    isW
+                        ? "Best verified: 12.345 ms · 1,284 submissions · Paramètres de confidentialité"
+                        : "Best verified: 18.4 ms",
+                ],
                 "ruleLines": [["text": "Deterministic output required.", "mono": false]],
             ]
         }
         let tracks: [YukonTrack] = Self.decodeWork(tracksArr) ?? []
         var byTrack: [UUID: YukonTrackState] = [:]
+        var stagedOps: [YukonSubmissionOpDTO] = []
+        var unsavedReceipt: YukonReceipt?
         if let first = tracks.first {
             let subCount = mode == .huge ? 1_000 : (mode == .one ? 1 : (isW ? 12 : 3))
             let subsArr: [[String: Any]] = (0..<subCount).map { i in
                 let subID = UUID().uuidString
                 return [
                     "id": subID, "benchmarkId": first.id.uuidString,
-                    "solver": isW && i == 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com · 👩🏽‍💻 Priya" : "solver-\(i + 1)",
-                    "decision": i == 0 ? "accepted" : "pending",
+                    "solver": isW && i == 0
+                        ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com · 👩🏽‍💻 Priya"
+                        : (isW && i == 1 ? "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن" : "solver-\(i + 1)"),
+                    "decision": i == 0 ? "Accepted" : (i == 1 ? "Rejected" : "Pending"),
                     "createdAt": "2026-12-14T08:00:00Z",
                     "promotionStatus": i == 0 ? "promoted" : NSNull(),
-                    "score": isW && i == 1 ? NSNull() : "\(12 + i).4 ms",
+                    "score": isW && i == 1 ? NSNull() : "\(12 + i).4",
                     "scoreValue": isW && i == 1 ? NSNull() : Double(12 + i) + 0.4,
+                    "claimedScoreText": isW && i == 0 ? "11.98 ms" : NSNull(),
                     "isAccepted": i == 0,
+                    "submittedRev": i == 0 ? "abcdef0123456789" : NSNull(),
+                    "evaluatedRev": i == 0 ? "fedcba9876543210" : NSNull(),
+                    "promotedRev": i == 0 ? "1122334455667788" : NSNull(),
                     "details": [["text": "commit abcdef0123456789", "mono": true]],
                 ]
             }
@@ -814,7 +829,16 @@ extension BreakUIStore {
                 return YukonFrontierPoint(id: r.id, solver: r.solver, createdAt: r.createdAt, scoreText: r.score ?? "—", scoreValue: v, isRecord: idx == 0, promoted: idx == 0)
             }
             let pareto: [YukonParetoPoint] = isW ? [
-                YukonParetoPoint(id: subs.first?.id ?? UUID(), solver: "northwind-extreme", x: 1e100, y: -1e100, onFrontier: true, promoted: true),
+                YukonParetoPoint(
+                    id: subs.first?.id ?? UUID(),
+                    solver: "northwind-extreme · نور الهدى",
+                    x: 12.3, y: 0.994, onFrontier: true, promoted: true
+                ),
+                YukonParetoPoint(
+                    id: subs.dropFirst().first?.id ?? UUID(),
+                    solver: "王秀英 · extreme",
+                    x: 1e100, y: -1e100, onFrontier: true, promoted: false
+                ),
             ] : []
             let board = YukonLeaderboard(leaderIds: subs.prefix(3).map(\.id), evalKey: first.evalKey, frontier: frontier, paretoPoints: pareto)
             let expCount = mode == .one ? 1 : (isW ? 25 : 2)
@@ -827,8 +851,9 @@ extension BreakUIStore {
                     trialsMs: mode == .one ? [18.4] : [18.4, 18.1, 18.2, 18.0, 18.3],
                     observedModel: "qwen3.5-4b",
                     observedRoute: "Local",
+                    recordedBy: i == 0 ? "Claude Code" : nil,
                     observedSpendMicroUSD: isW ? 12_345_678_900 : 0,
-                    status: i == 0 ? .win : .planned
+                    status: i == 0 ? .win : (i == 1 ? .deadEnd : .planned)
                 )
             }
             let findingCount = mode == .one ? 1 : (isW ? 30 : 0)
@@ -837,19 +862,87 @@ extension BreakUIStore {
             }
             let candObj: [String: Any] = [
                 "date": Date.now.timeIntervalSinceReferenceDate,
-                "files": [["id": "solution-arm/kernel.metal", "digest": String(repeating: "f", count: 64), "bytes": 4_096, "binary": false, "executable": false]],
+                "files": [[
+                    "id": "solution-arm/kernel.metal",
+                    "digest": String(repeating: "f", count: 64),
+                    "bytes": isW ? 18_000_000 : 4_096,
+                    "binary": false,
+                    "executable": false,
+                ]],
                 "manifest": YukonCandidate.supportedManifest,
                 "folder": "solution-arm",
                 "preflightFindings": findings,
                 "manifestVerified": true,
             ]
             let cands: [YukonCandidate] = (Self.decodeWork(candObj) as YukonCandidate?).map { [$0] } ?? []
+            var savedReceipt: YukonPinnedReceipt?
+            if isW, let firstSub = subs.first {
+                let pinnedObj: [String: Any] = [
+                    "receipt": [
+                        "id": firstSub.id.uuidString, "benchmarkId": first.id.uuidString,
+                        "solver": firstSub.solver, "decision": "Pending", "score": "13.0", "details": [] as [[String: Any]],
+                    ],
+                    "savedAt": Date.now.addingTimeInterval(-3600).timeIntervalSinceReferenceDate,
+                    "lastSeenAt": Date.now.addingTimeInterval(-600).timeIntervalSinceReferenceDate,
+                ]
+                savedReceipt = Self.decodeWork(pinnedObj)
+                unsavedReceipt = subs.dropFirst().first
+            }
             byTrack[first.id] = YukonTrackState(
                 candidates: cands,
                 history: YukonHistory(submissions: subs, leaderboard: board),
                 resultsDate: .now,
+                savedReceipt: savedReceipt,
                 experiments: exps
             )
+            let opPhases: [(String, String?, String?, Bool)] = mode == .one
+                ? [("staged", nil, nil, false)]
+                : isW
+                ? [
+                    ("needsAttention", "org-enterprise/deepseek-r1-benachrichtigungseinstellungen", "claude-code", false),
+                    ("approved", "claude-sonnet-4", "claude", true),
+                    ("pendingOwnerApproval", "qwen3.5-35b-a3b · نور الهدى", "codex", false),
+                    ("staged", nil, nil, false),
+                    ("checkingSubmission", "claude-sonnet-4", "claude", false),
+                    ("promoted", "claude-sonnet-4", "claude", false),
+                ] + (mode == .huge ? (0..<8).map { _ in ("staged", nil, nil, false) } : [])
+                : [("pendingOwnerApproval", "claude-sonnet-4", "claude", false), ("approved", "claude-sonnet-4", "claude", false)]
+            let opsArr: [[String: Any]] = opPhases.enumerated().map { idx, spec in
+                let expISO = spec.3 ? "2024-01-01T00:00:00Z" : Date.now.addingTimeInterval(240).ISO8601Format()
+                var o: [String: Any] = [
+                    "opId": UUID().uuidString,
+                    "createdAt": "2026-12-14T08:00:00Z", "updatedAt": "2026-12-14T08:05:00Z",
+                    "phase": spec.0,
+                    "proposedBy": isW && idx == 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code",
+                    "trackId": first.id.uuidString, "trackName": first.name, "trackTitle": first.title,
+                    "scopeLabel": isW && idx == 0 ? "solution-arm/benachrichtigungseinstellungen-v12/kernel.metal" : "solution-arm",
+                    "manifestVerified": true, "totalBytes": 4_096 * (idx + 1),
+                    "files": [[
+                        "id": "solution-arm/kernel.metal",
+                        "digest": String(repeating: "a", count: 64),
+                        "bytes": 4_096,
+                        "binary": false,
+                        "executable": false,
+                    ]],
+                    "publicNote": "Local benchmark note",
+                    "candidateSha256": "sha256:" + String(repeating: "c", count: 64),
+                    "dispatchCount": ["needsAttention", "checkingSubmission", "promoted"].contains(spec.0) ? 1 : 0,
+                    "statusNote": spec.3
+                        ? "Local approval expired — re-open for fresh review."
+                        : (spec.0 == "needsAttention"
+                            ? "No conclusive receipt found in public history. Verify on Yukon without re-sending."
+                            : "Frozen locally."),
+                    "nativeCliSubmitEnabled": false,
+                ]
+                if let m = spec.1 { o["model"] = m }
+                if let h = spec.2 { o["harness"] = h }
+                if spec.0 == "approved" {
+                    o["approval"] = ["expiresAtRfc3339": expISO]
+                    o["approvalDigest"] = "sha256:" + String(repeating: "d", count: 64)
+                }
+                return o
+            }
+            stagedOps = Self.decodeWork(opsArr) ?? []
         }
         let file = YukonCacheFile(
             tracks: tracks,
@@ -859,9 +952,14 @@ extension BreakUIStore {
         )
         store.applyBreakUIFixture(
             cache: file,
-            notice: isW ? "1 secrets blocked in solution-arm/kernel.metal — bartholomew.fitzgerald@northwind-industries-holdings.example.com" : nil,
+            notice: isW
+                ? "1 secret blocked in solution-arm/kernel.metal — "
+                    + "bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+                : nil,
             retryAfter: isW ? Date.now.addingTimeInterval(90) : nil,
-            cacheNeedsSave: isW
+            cacheNeedsSave: isW,
+            stagedOps: stagedOps,
+            unsavedReceipt: unsavedReceipt
         )
         cache.yukon = store
         return store

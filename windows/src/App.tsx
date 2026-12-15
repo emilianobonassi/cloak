@@ -362,6 +362,15 @@ function MainShell() {
             {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} rail={privateFundsRail} onSelectRail={selectPrivateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
             {sphere === "localWork" && <LocalWorkView state={state} phase3Status={phase3Status} requestedTab={tabReqs.localWork} chatAvailable={!history.busy} setTab={(localWorkTab: LocalWorkTab) => navigateTo("localWork", { localWorkTab })}
               onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" } })}
+              onOpenApps={() => navigateTo("apps", {
+                appsTab: "apps", returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" },
+              })}
+              onOpenModels={() => navigateTo("local", {
+                localPage: "models", returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" },
+              })}
+              onOpenCloud={() => navigateTo("cloud", {
+                cloudTab: "wallets", returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" },
+              })}
               onOpenInChat={(text: string, source?: "taskmarket") => {
                 const workTab = tabReqs.localWork?.tab;
                 const returnTo: ReturnLink | undefined = workTab === "arkhai"

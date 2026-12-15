@@ -1568,22 +1568,35 @@ pub fn collect_pending_proposals(
     }
 
     if let Some(journal) = load_proposal_json::<crate::yukon_ops::YukonOpsJournal>(&data_dir.join("yukon").join("ops.json")) {
-        for op in journal.ops.into_iter().filter(|o| o.phase.is_pending_review()) {
-            let expired = op.closes_at.as_deref().is_some_and(|s| is_rfc3339_expired(s, now, false));
-            let (status, stale_reason) = status_from_stale(if expired {
-                Some("Yukon track deadline has passed.".into())
-            } else if private_cloud_blocked && op.phase != crate::yukon_ops::YukonOpPhase::Staged {
+        use crate::yukon_ops::YukonOpPhase as YP;
+        let epoch_drifted = |op: &crate::yukon_ops::YukonSubmissionOp| {
+            op.phase == YP::Approved
+                && op.approval.as_ref().is_some_and(|b| {
+                    effective_ah_epoch > 0 && b.policy_epoch > 0 && b.policy_epoch != effective_ah_epoch
+                })
+        };
+        for op in journal.ops.into_iter().filter(|o| o.phase.is_pending_review() || o.is_approval_expired(now) || epoch_drifted(o)) {
+            let reason = if let Some(r) = op.deadline_block_reason(now) {
+                Some(r.into())
+            } else if op.is_approval_expired(now) {
+                Some("Local approval expired — re-open in Yukon Submissions for fresh owner review.".into())
+            } else if epoch_drifted(&op) {
+                Some("Security posture changed after approval — re-open in Yukon Submissions.".into())
+            } else if private_cloud_blocked && op.phase != YP::Staged {
                 Some("Yukon submission review requires All modes (PrivateCloud) with Offline Session off.".into())
             } else {
                 None
-            });
+            };
+            let (status, stale_reason) = status_from_stale(reason);
             let title = match op.phase {
-                crate::yukon_ops::YukonOpPhase::NeedsAttention => format!("Reconcile Yukon attempt · {}", op.track_title),
-                crate::yukon_ops::YukonOpPhase::PendingOwnerApproval => format!("Review Yukon proposal · {}", op.track_title),
+                YP::NeedsAttention => format!("Reconcile Yukon attempt · {}", op.track_title),
+                YP::PendingOwnerApproval => format!("Review Yukon proposal · {}", op.track_title),
+                YP::Approved => format!("Re-open expired Yukon approval · {}", op.track_title),
                 _ => format!("Staged Yukon candidate · {}", op.track_title),
             };
+            let word = if op.files.len() == 1 { "file" } else { "files" };
             let effect = format!(
-                "{} · {} files ({} B) · {}",
+                "{} · {} {word} ({} B) · {}",
                 op.scope_label, op.files.len(), op.total_bytes,
                 op.candidate_sha256.chars().take(19).collect::<String>()
             );

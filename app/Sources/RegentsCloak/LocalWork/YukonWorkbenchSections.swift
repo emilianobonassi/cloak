@@ -3,12 +3,58 @@ import CloakChat
 import CloakDoor
 import SwiftUI
 
+/// Native virtualized scroll container for nested DisclosureGroup lists (bounded above `threshold`).
+struct YukonBoundedList<Content: View>: View {
+    let count: Int
+    let threshold: Int
+    let height: CGFloat
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if count > threshold {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: spacing, content: content).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: height)
+        } else {
+            VStack(alignment: .leading, spacing: spacing, content: content)
+        }
+    }
+}
+
+/// Compact inline filter bar for native virtualized Yukon lists (mirrors `PoidhInlineFilterBar`).
+struct YukonInlineFilterBar: View {
+    let prompt: String
+    @Binding var query: String
+    let shownCount: Int
+    let totalCount: Int
+    var alwaysVisible = false
+    var ltr = false
+    @Environment(\.layoutDirection) private var dir
+    var body: some View {
+        let active = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if alwaysVisible || totalCount > 5 || active {
+            AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
+                TextField(prompt, text: clamped($query, 256)).textFieldStyle(.roundedBorder).controlSize(.small)
+                    .environment(\.layoutDirection, ltr ? .leftToRight : dir)
+            } trailing: {
+                if active {
+                    HStack(spacing: 6) {
+                        Text("\(shownCount.formatted()) of \(totalCount.formatted())")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Button("Clear") { query = "" }.controlSize(.small).fixedSize()
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Editable-scope byte budget gauge, delta summary, and offline Privacy Shield leak pre-flight.
 struct YukonScopePreflightCard: View {
     let current: YukonCandidate
     let previous: YukonCandidate?
     let maxBytes: UInt64?
-    @State private var findingLimit = 25
+    @State private var findingQuery = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -23,28 +69,48 @@ struct YukonScopePreflightCard: View {
                     Text(verbatim: "\(current.totalBytes.formatted()) / \(limit.formatted()) bytes")
                         .font(.caption.monospacedDigit()).foregroundStyle(over ? .red : .secondary)
                 }
-                ProgressView(value: ratio)
-                    .tint(over ? .red : (ratio > 0.8 ? .orange : .accentColor))
+                ProgressView(value: ratio).tint(over ? .red : (ratio > 0.8 ? .orange : .accentColor))
                     .accessibilityLabel("Upload byte budget").accessibilityValue("\(Int(ratio * 100)) percent used")
             }
             if let previous {
                 let d = YukonCandidate.diffSummary(current: current, previous: previous)
-                Text(verbatim: "Delta vs prior inspection · +\(d.added.formatted()) added · ~\(d.changed.formatted()) changed · -\(d.removed.formatted()) removed · \(d.byteDelta >= 0 ? "+" : "")\(d.byteDelta.formatted()) bytes")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                let sign = d.byteDelta >= 0 ? "+" : ""
+                let msg = "Delta · +\(d.added.formatted()) added · ~\(d.changed.formatted()) changed · "
+                    + "-\(d.removed.formatted()) removed · \(sign)\(d.byteDelta.formatted()) B"
+                Text(verbatim: msg).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let findings = current.preflightFindings {
                 if findings.isEmpty {
                     Label("Privacy Shield pre-flight: 0 secrets detected in editable text files.", systemImage: "checkmark.shield")
                         .font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                 } else {
+                    let fq = findingQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shown = findings.filter {
+                        fq.isEmpty || $0.path.localizedCaseInsensitiveContains(fq) || $0.kind.localizedCaseInsensitiveContains(fq)
+                    }
+                    let secretWord = findings.count == 1 ? "potential secret" : "potential secrets"
                     DisclosureGroup {
-                        ForEach(findings.prefix(findingLimit)) { hit in
-                            Text(verbatim: "\(hit.path):\(hit.line) · \(hit.kind)").font(.caption.monospaced()).foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+                        YukonInlineFilterBar(
+                            prompt: "Filter findings by path or rule", query: $findingQuery,
+                            shownCount: shown.count, totalCount: findings.count
+                        )
+                        if shown.isEmpty {
+                            Text("No findings match this filter.").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            YukonBoundedList(count: shown.count, threshold: 6, height: 220, spacing: 4) {
+                                ForEach(Array(shown.enumerated()), id: \.offset) { _, hit in
+                                    Text(verbatim: "\(hit.path):\(hit.line) · \(hit.kind)")
+                                        .font(.caption.monospaced()).foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+                                }
+                            }
                         }
-                        PagedListFooter(total: findings.count, visible: $findingLimit, step: 25, noun: "findings")
                     } label: {
-                        Label { Text(verbatim: "Privacy Shield flagged \(findings.count.formatted()) potential secret\(findings.count == 1 ? "" : "s") before submission").font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.shield") }.foregroundStyle(.orange)
+                        Label {
+                            Text(verbatim: "Privacy Shield flagged \(findings.count.formatted()) \(secretWord) before submission")
+                                .font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                        } icon: { Image(systemName: "exclamationmark.shield") }.foregroundStyle(.orange)
                     }
                 }
             } else {
@@ -73,38 +139,46 @@ struct YukonExperimentLedgerSection: View {
     @State private var targetFile = ""
     @State private var baselineText = ""
     @State private var trialInputs: [UUID: String] = [:]
-    @State private var experimentLimit = 20
+    @State private var searchQuery = ""
 
     private var filteredList: [YukonExperiment] {
-        store.trackState.experiments.filter { exp in
-            switch filter {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.trackState.experiments.filter { exp in
+            let statusOk: Bool = switch filter {
             case .all: true
             case .active: exp.status == .planned || exp.status == .running
             case .deadEnd: exp.status == .deadEnd
             case .wins: exp.status == .win || exp.status == .promoted
             }
+            guard statusOk else { return false }
+            if q.isEmpty { return true }
+            return exp.hypothesis.localizedCaseInsensitiveContains(q)
+                || exp.targetFile.localizedCaseInsensitiveContains(q)
+                || exp.notes.localizedCaseInsensitiveContains(q)
+                || (exp.recordedBy?.localizedCaseInsensitiveContains(q) == true)
         }
     }
 
     var body: some View {
         let unit = track.labinius ? " ms" : ""
         Section("Research ledger & local trials") {
-            YukonTrialStripView(
-                trialsMs: store.bestLocalExperiment?.trialsMs ?? [],
-                officialBest: track.bestScoreValue,
-                higherWins: track.higherIsBetter == true,
-                unitSuffix: unit
-            )
+            YukonTrialStripView(trialsMs: store.bestLocalExperiment?.trialsMs ?? [], officialBest: track.bestScoreValue,
+                                higherWins: track.higherIsBetter == true, unitSuffix: unit)
             AdaptiveSplitRow {
                 AdaptiveSegmentedPicker(title: "Show", selection: $filter) { ForEach(LedgerFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
             } trailing: {
                 Button("Copy Track Brief") {
-                    Task { @MainActor in await copyOrDraftYukonExport(store: store, kind: .trackBrief, track: track, attribution: attribution, settings: settings) }
+                    Task { @MainActor in
+                        await copyOrDraftYukonExport(
+                            store: store, kind: .trackBrief, track: track, attribution: attribution, settings: settings
+                        )
+                    }
                 }.controlSize(.small).fixedSize()
-            }.onChange(of: filter) { _, _ in experimentLimit = 20 }
+            }
             Picker("Lens", selection: $lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
             VStack(alignment: .trailing, spacing: 2) {
-                TextField("Hypothesis", text: clamped($hypothesis, 240), prompt: Text("One falsifiable mechanism or optimization")).textFieldStyle(.roundedBorder)
+                TextField("Hypothesis", text: clamped($hypothesis, 240), prompt: Text("One falsifiable mechanism or optimization"))
+                    .textFieldStyle(.roundedBorder)
                 Text(verbatim: "\(hypothesis.count.formatted()) / 240").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
             AdaptiveSplitRow(minSpacer: nil) {
@@ -115,28 +189,33 @@ struct YukonExperimentLedgerSection: View {
                 }
             } trailing: {
                 HStack(spacing: 8) {
-                    TextField("Baseline (ms)", text: clamped($baselineText, 32), prompt: Text("Optional")).textFieldStyle(.roundedBorder).frame(minWidth: 80, maxWidth: 130)
+                    TextField("Baseline (ms)", text: clamped($baselineText, 32), prompt: Text("Optional"))
+                        .textFieldStyle(.roundedBorder).frame(minWidth: 80, maxWidth: 130)
                     Button("Add") {
                         store.addExperiment(lens: lens, hypothesis: hypothesis, targetFile: targetFile, baselineMs: Double(baselineText))
-                        hypothesis = ""; targetFile = ""; baselineText = ""
+                        hypothesis = ""
+                        targetFile = ""
+                        baselineText = ""
                     }.disabled(hypothesis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).fixedSize()
                 }
             }
             let list = filteredList
+            YukonInlineFilterBar(prompt: "Filter experiments by hypothesis, path, or note", query: $searchQuery,
+                                 shownCount: list.count, totalCount: store.trackState.experiments.count)
             if list.isEmpty {
                 Text(store.trackState.experiments.isEmpty
                     ? "Log hypotheses, local 5-trial timings, and dead ends here so parallel runs don’t repeat failed ideas."
                     : "No experiments match this filter.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(list.prefix(experimentLimit)) { exp in
+                ForEach(list) { exp in
                     YukonExperimentRow(
                         exp: exp, unitSuffix: unit,
                         trialText: Binding(get: { trialInputs[exp.id] ?? "" }, set: { trialInputs[exp.id] = String($0.prefix(32)) }),
                         notesBinding: Binding(get: { exp.notes }, set: { store.updateExperimentNotes(String($0.prefix(600)), for: exp.id) }),
                         chatAvailable: chatAvailable,
-                        onRecordTrial: { raw in
-                            if let val = Double(raw), val.isFinite, val > 0 {
+                        onRecordTrial: {
+                            if let val = Double($0), val.isFinite, val > 0 {
                                 store.recordTrial(val, for: exp.id)
                                 trialInputs[exp.id] = ""
                             }
@@ -153,7 +232,6 @@ struct YukonExperimentLedgerSection: View {
                         onDelete: { store.deleteExperiment(exp.id) }
                     )
                 }
-                PagedListFooter(total: list.count, visible: $experimentLimit, step: 20, noun: "experiments")
             }
         }
     }
@@ -204,6 +282,9 @@ private struct YukonExperimentRow: View {
                 Text(verbatim: "Local p50 · \(med.formatted(.number.precision(.fractionLength(2))))\(unitSuffix) (\(n == 1 ? "1 trial" : "\(n.formatted()) trials") · unverified)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
+            if let by = exp.recordedBy, !by.isEmpty {
+                Text(verbatim: "Recorded by \(by)").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let model = exp.observedModel {
                 Text(verbatim: "Observed · \(model) · \(exp.observedRoute ?? "Incognito") · \(ArcUSDC(microUnits: exp.observedSpendMicroUSD).formattedUSD)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -229,6 +310,29 @@ private struct YukonExperimentRow: View {
     }
 }
 
+/// Single source of truth for Yukon's live Cloak Incognito + funding readiness across Action Graph & Stack cards.
+struct YukonIncognitoReadiness {
+    private static let stealthRoutes: Set<Door.MacRoute> = [
+        .phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified, .venice, .surplus, .zkapi,
+    ]
+    let singleApp: AgentApp?
+    let route: Door.MacRoute?
+    let stealthReady: Bool
+    let privateFundsReady: Bool
+    let gatewayOpen: Bool
+    let dailyCap: ArcUSDC?
+
+    @MainActor init(door: Door, settings: AppSettings, agentName: String) {
+        let apps = door.apps.filter { $0.name.caseInsensitiveCompare(agentName) == .orderedSame }
+        singleApp = apps.count == 1 ? apps.first : nil
+        route = singleApp.map { door.effectiveRoute(for: $0) }
+        stealthReady = route.map { Self.stealthRoutes.contains($0) || $0 == .local } ?? false
+        privateFundsReady = ShieldedWallet.ifInitialized != nil || ZcashWallet.ifInitialized != nil
+        gatewayOpen = door.state == .open && !door.isPaused && !settings.doorPaused
+        dailyCap = settings.spendGuardEnabled ? ArcUSDC.parseUSD(settings.spendDailyLimitUSD) : nil
+    }
+}
+
 /// Cross-Cloak fabric: Observed Incognito attribution, guardrails, Local AI / Private Cloud / Private Money / Regents cards, and Copy-Only Agent Command.
 struct YukonCrossCloakStackSection: View {
     @Bindable var store: YukonStore
@@ -238,23 +342,15 @@ struct YukonCrossCloakStackSection: View {
     let attribution: YukonObservedAttribution
     let door: Door
 
-    private static let stealthRoutes: Set<Door.MacRoute> = [
-        .phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified, .venice, .surplus, .zkapi,
-    ]
-
     private func planBinding<T>(_ keyPath: WritableKeyPath<YukonCampaignPlan, T>) -> Binding<T> {
         Binding(get: { store.cache.campaign[keyPath: keyPath] }, set: { val in store.updateCampaign { $0[keyPath: keyPath] = val } })
     }
 
     var body: some View {
         let campaign = store.cache.campaign
-        let apps = door.apps.filter { $0.name.caseInsensitiveCompare(agentName) == .orderedSame }
-        let singleApp = apps.count == 1 ? apps.first : nil
-        let route = singleApp.map { door.effectiveRoute(for: $0) }
-        let stealthReady = route.map { Self.stealthRoutes.contains($0) || $0 == .local } ?? false
-        let privateFundsReady = ShieldedWallet.ifInitialized != nil || ZcashWallet.ifInitialized != nil
-        let gatewayOpen = door.state == .open && !door.isPaused && !settings.doorPaused
-        let dailyCap = settings.spendGuardEnabled ? ArcUSDC.parseUSD(settings.spendDailyLimitUSD) : nil
+        let ready = YukonIncognitoReadiness(door: door, settings: settings, agentName: agentName)
+        let singleApp = ready.singleApp, route = ready.route, stealthReady = ready.stealthReady
+        let privateFundsReady = ready.privateFundsReady, gatewayOpen = ready.gatewayOpen, dailyCap = ready.dailyCap
 
         Section("Cloak Incognito & observed attribution") {
             LabeledContent("Preferred agent", value: agentName)
@@ -413,104 +509,143 @@ struct YukonProposalsSection: View {
     @State private var noteDrafts: [UUID: String] = [:]
     @State private var remoteIdDrafts: [UUID: String] = [:]
     @State private var resolutionNoteDrafts: [UUID: String] = [:]
+    @State private var opQuery = ""
 
     private func draftBinding(_ map: Binding<[UUID: String]>, id: UUID, max: Int) -> Binding<String> {
         Binding(get: { map.wrappedValue[id] ?? "" }, set: { map.wrappedValue[id] = String($0.prefix(max)) })
     }
 
+    private func clearDrafts(_ id: UUID) {
+        modelDrafts.removeValue(forKey: id)
+        harnessDrafts.removeValue(forKey: id)
+        noteDrafts.removeValue(forKey: id)
+        remoteIdDrafts.removeValue(forKey: id)
+        resolutionNoteDrafts.removeValue(forKey: id)
+    }
+
+    private func opMono(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func opField(_ title: String, _ map: Binding<[UUID: String]>, id: UUID, max: Int) -> some View {
+        TextField(title, text: draftBinding(map, id: id, max: max)).textFieldStyle(.roundedBorder).font(.caption)
+    }
+
+    private func withdrawBtn(_ id: UUID, busy: Bool, clear: Bool = false) -> some View {
+        Button("Withdraw", role: .destructive) {
+            Task { @MainActor in
+                await store.withdrawProposal(opId: id)
+                if clear { clearDrafts(id) }
+            }
+        }.controlSize(.small).disabled(busy)
+    }
+
+    private func reconcileBtn(_ id: UUID, busy: Bool) -> some View {
+        Button("Reconcile with history") {
+            Task { @MainActor in await store.reconcileSubmission(opId: id) }
+        }.controlSize(.small).disabled(busy)
+    }
+
+    private func resolveBtn(_ title: String, opId: UUID, remote: UUID?, role: ButtonRole? = nil, disabled: Bool) -> some View {
+        Button(title, role: role) {
+            let note = resolutionNoteDrafts[opId] ?? ""
+            Task { @MainActor in
+                let ok = await store.resolveNeedsAttention(opId: opId, remoteSubmissionId: remote, resolutionNote: note)
+                if ok != nil { clearDrafts(opId) }
+            }
+        }.controlSize(.small).disabled(disabled)
+    }
+
     var body: some View {
         let ops = store.stagedOps.filter { $0.trackId == track.id && $0.phase != "withdrawn" }
+        let oq = opQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shownOps = ops.filter { op in
+            oq.isEmpty || op.scopeLabel.localizedCaseInsensitiveContains(oq) || op.phaseLabel.localizedCaseInsensitiveContains(oq)
+                || op.candidateSha256.localizedCaseInsensitiveContains(oq) || (op.model?.localizedCaseInsensitiveContains(oq) == true)
+                || (op.harness?.localizedCaseInsensitiveContains(oq) == true) || op.proposedBy.localizedCaseInsensitiveContains(oq)
+        }
         if !ops.isEmpty {
             Section("Staged candidates & frozen review") {
-                ForEach(ops.prefix(10)) { op in
+                YukonInlineFilterBar(
+                    prompt: "Filter candidates by scope, phase, model, or digest",
+                    query: $opQuery, shownCount: shownOps.count, totalCount: ops.count
+                )
+                if shownOps.isEmpty { Text("No candidates match this filter.").font(.callout).foregroundStyle(.secondary) }
+                ForEach(shownOps) { op in
                     let busy = store.busyOpIDs.contains(op.opId)
                     let expired = op.isApprovalExpired(at: now)
+                    let fileCountText = op.files.count == 1 ? "1 file" : "\(op.files.count.formatted()) files"
+                    let sizeText = ByteCountFormatter.string(fromByteCount: Int64(op.totalBytes), countStyle: .file)
+                    let statusTone: Tone = expired || op.phase == "needsAttention" ? .attention
+                        : (op.phase == "approved" || op.phase == "promoted" ? .ready : .off)
                     VStack(alignment: .leading, spacing: 6) {
                         AdaptiveSplitRow(spacing: 6) {
-                            Text(verbatim: "\(op.scopeLabel) · \(op.files.count.formatted()) files · \(ByteCountFormatter.string(fromByteCount: Int64(op.totalBytes), countStyle: .file))")
-                                .font(.subheadline.weight(.semibold))
-                        } trailing: {
-                            StatusPill(
-                                expired ? "Approval expired" : op.phaseLabel,
-                                expired || op.phase == "needsAttention" ? .attention : (op.phase == "approved" || op.phase == "promoted" ? .ready : .off)
-                            )
-                        }
-                        Text(verbatim: "Digest · \(op.candidateSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(verbatim: "\(op.scopeLabel) · \(fileCountText) · \(sizeText)")
+                                .font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                        } trailing: { CalmStatusLabel(expired ? "Approval expired" : op.phaseLabel, statusTone, truncatable: false) }
+                        opMono("Digest · \(op.candidateSha256)")
                         if let m = op.model, let h = op.harness {
-                            Text(verbatim: "Attribution · \(m) via \(h) · Proposed by \(op.proposedBy)").font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: "Attribution · \(m) via \(h) · Proposed by \(op.proposedBy)")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        if let note = op.statusNote { Text(verbatim: note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                        if let note = op.statusNote {
+                            Text(verbatim: note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                         if op.phase == "staged" {
-                            TextField("Model (explicit, never guessed)", text: draftBinding($modelDrafts, id: op.opId, max: 128)).textFieldStyle(.roundedBorder).font(.caption)
-                            TextField("Harness", text: draftBinding($harnessDrafts, id: op.opId, max: 128)).textFieldStyle(.roundedBorder).font(.caption)
-                            TextField("Public note (Privacy Shield checked)", text: draftBinding($noteDrafts, id: op.opId, max: 600)).textFieldStyle(.roundedBorder).font(.caption)
+                            opField("Model (explicit, never guessed)", $modelDrafts, id: op.opId, max: 128)
+                            opField("Harness", $harnessDrafts, id: op.opId, max: 128)
+                            opField("Public note (Privacy Shield checked)", $noteDrafts, id: op.opId, max: 600)
                             TMFlowLayout(spacing: 8) {
                                 Button("Prepare for review") {
-                                    let rawModel = modelDrafts[op.opId] ?? ""
-                                    let rawHarness = harnessDrafts[op.opId] ?? ""
-                                    let rawNote = noteDrafts[op.opId] ?? ""
-                                    let m = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (observedModel ?? "") : rawModel
-                                    let h = rawHarness.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHarness : rawHarness
+                                    let rawM = modelDrafts[op.opId] ?? ""
+                                    let rawH = harnessDrafts[op.opId] ?? ""
+                                    let rawN = noteDrafts[op.opId] ?? ""
+                                    let m = rawM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (observedModel ?? "") : rawM
+                                    let h = rawH.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHarness : rawH
                                     Task { @MainActor in
-                                        if await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: rawNote, privateTerms: privateTerms) != nil {
-                                            modelDrafts.removeValue(forKey: op.opId)
-                                            harnessDrafts.removeValue(forKey: op.opId)
-                                            noteDrafts.removeValue(forKey: op.opId)
-                                        }
+                                        let ok = await store.proposeSubmission(
+                                            opId: op.opId, model: m, harness: h, publicNote: rawN, privateTerms: privateTerms
+                                        )
+                                        if ok != nil { clearDrafts(op.opId) }
                                     }
                                 }.controlSize(.small).disabled(busy)
-                                Button("Withdraw", role: .destructive) {
-                                    Task { @MainActor in
-                                        await store.withdrawProposal(opId: op.opId)
-                                        modelDrafts.removeValue(forKey: op.opId)
-                                        harnessDrafts.removeValue(forKey: op.opId)
-                                        noteDrafts.removeValue(forKey: op.opId)
-                                    }
-                                }.controlSize(.small).disabled(busy)
+                                withdrawBtn(op.opId, busy: busy, clear: true)
                             }
                         } else if op.phase == "pendingOwnerApproval" {
                             TMFlowLayout(spacing: 8) {
-                                Button("Approve frozen plan") { Task { @MainActor in _ = await store.approveSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
-                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small).disabled(busy)
+                                Button("Approve frozen plan") { Task { @MainActor in _ = await store.approveSubmission(opId: op.opId) } }
+                                    .controlSize(.small).disabled(busy)
+                                withdrawBtn(op.opId, busy: busy)
                             }
                         } else if op.phase == "approved" {
-                            if let d = op.approvalDigest { Text(verbatim: "ApprovalBindingV3 · \(d)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                            if let d = op.approvalDigest { opMono("ApprovalBindingV3 · \(d)") }
                             TMFlowLayout(spacing: 8) {
                                 if expired, let m = op.model, let h = op.harness {
                                     Button("Re-open for review") {
-                                        Task { @MainActor in _ = await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: op.publicNote, privateTerms: privateTerms) }
+                                        Task { @MainActor in
+                                            _ = await store.proposeSubmission(
+                                                opId: op.opId, model: m, harness: h,
+                                                publicNote: op.publicNote, privateTerms: privateTerms
+                                            )
+                                        }
                                     }.controlSize(.small).disabled(busy)
                                 }
-                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small).disabled(busy)
+                                withdrawBtn(op.opId, busy: busy)
                             }
                         } else if op.phase == "needsAttention" {
                             let parsedRemote = UUID(uuidString: (remoteIdDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
-                            TextField("Remote submission UUID (if found on Yukon)", text: draftBinding($remoteIdDrafts, id: op.opId, max: 64)).textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
-                            TextField("Manual resolution note (optional)", text: draftBinding($resolutionNoteDrafts, id: op.opId, max: 240)).textFieldStyle(.roundedBorder).font(.caption)
+                            opField("Remote submission UUID (if found on Yukon)", $remoteIdDrafts, id: op.opId, max: 64)
+                                .environment(\.layoutDirection, .leftToRight)
+                            opField("Manual resolution note (optional)", $resolutionNoteDrafts, id: op.opId, max: 240)
                             TMFlowLayout(spacing: 8) {
-                                Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
-                                Button("Link remote ID") {
-                                    guard let rid = parsedRemote else { return }
-                                    let note = resolutionNoteDrafts[op.opId] ?? ""
-                                    Task { @MainActor in
-                                        if await store.resolveNeedsAttention(opId: op.opId, remoteSubmissionId: rid, resolutionNote: note) != nil {
-                                            remoteIdDrafts.removeValue(forKey: op.opId)
-                                            resolutionNoteDrafts.removeValue(forKey: op.opId)
-                                        }
-                                    }
-                                }.controlSize(.small).disabled(busy || parsedRemote == nil)
-                                Button("Mark not submitted", role: .destructive) {
-                                    let note = resolutionNoteDrafts[op.opId] ?? ""
-                                    Task { @MainActor in
-                                        if await store.resolveNeedsAttention(opId: op.opId, remoteSubmissionId: nil, resolutionNote: note) != nil {
-                                            remoteIdDrafts.removeValue(forKey: op.opId)
-                                            resolutionNoteDrafts.removeValue(forKey: op.opId)
-                                        }
-                                    }
-                                }.controlSize(.small).disabled(busy)
+                                reconcileBtn(op.opId, busy: busy)
+                                resolveBtn("Link remote ID", opId: op.opId, remote: parsedRemote, disabled: busy || parsedRemote == nil)
+                                resolveBtn("Mark not submitted", opId: op.opId, remote: nil, role: .destructive, disabled: busy)
                             }
                         } else if ["dispatched", "checkingSubmission"].contains(op.phase) {
-                            Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
+                            reconcileBtn(op.opId, busy: busy)
                         }
                     }.padding(.vertical, 3)
                 }
@@ -519,7 +654,52 @@ struct YukonProposalsSection: View {
     }
 }
 
-private func clamped(_ b: Binding<String>, _ max: Int) -> Binding<String> { Binding(get: { b.wrappedValue }, set: { b.wrappedValue = String($0.prefix(max)) }) }
+/// Calm, zero-badge-soup action-graph readiness checklist with direct 1-click unblock CTAs.
+struct YukonActionGraphSection: View {
+    let steps: [YukonActionStep]
+    let onAction: (YukonActionStep.Target) -> Void
+    @State private var expandedOverride: Bool?
+
+    private func badge(_ s: YukonActionStep.State) -> (String, Tone) {
+        switch s {
+        case .ready: ("Ready", .ready)
+        case .needsAction: ("Next step", .attention)
+        case .blocked: ("Blocked", .attention)
+        case .unavailable: ("Manual only", .off)
+        }
+    }
+
+    var body: some View {
+        let attn = steps.filter { $0.state == .blocked || $0.state == .needsAction }.count
+        let summary = attn == 0 ? "Readiness · Ready for browsing & local pre-flight"
+            : "Readiness · \(attn == 1 ? "1 item needs action" : "\(attn.formatted()) items need action")"
+        Section {
+            DisclosureGroup(isExpanded: Binding(get: { expandedOverride ?? (attn > 0) }, set: { expandedOverride = $0 })) {
+                ForEach(steps) { step in
+                    let b = badge(step.state)
+                    AdaptiveSplitRow(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            TMFlowLayout(spacing: 6) {
+                                Text(verbatim: step.title).font(.callout.weight(.medium))
+                                CalmStatusLabel(b.0, b.1, truncatable: false, sep: true)
+                            }
+                            Text(verbatim: step.detail)
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } trailing: {
+                        if let cta = step.ctaLabel, let target = step.ctaTarget {
+                            Button(cta) { onAction(target) }.controlSize(.small).fixedSize()
+                        }
+                    }
+                }
+            } label: { Text(verbatim: summary).font(.subheadline.weight(.medium)).monospacedDigit() }
+        }
+    }
+}
+
+private func clamped(_ b: Binding<String>, _ max: Int) -> Binding<String> {
+    Binding(get: { b.wrappedValue }, set: { b.wrappedValue = String($0.prefix(max)) })
+}
 private func yukonKV(_ label: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 2) {
         Text(verbatim: label).font(.caption).foregroundStyle(.secondary)

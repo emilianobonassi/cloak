@@ -5,11 +5,14 @@ import { errText, formatBytes, formatDateTime } from "../lib/format";
 import { useCopyText } from "../lib/hooks";
 import {
   YUKON_CACHE_KEY, YUKON_LENSES, YUKON_STATUSES, buildDraftText, buildGuardedAgentCommand,
-  diffInspections, emptyCache, emptyTrackState, medianMs, readYukonCache, receiptMatches,
-  summarizeDoorAttribution, trackMatches, trackStateLabel, validTrials, writeYukonCache,
-  type YukonCache, type YukonCheckoutInspectReply, type YukonExperiment, type YukonExperimentStatus, type YukonFrontierPoint,
-  type YukonLens, type YukonParetoPoint, type YukonPreflightReply, type YukonReceipt,
-  type YukonReply, type YukonSubmissionOp, type YukonTrack, type YukonTrackState,
+  diffInspections, emptyCache, emptyTrackState, evaluateYukonActionGraph, isApprovalExpired,
+  medianMs, mergeSharedLedger, nextYukonBoundaryMs, patchExperimentList, readYukonCache,
+  receiptMatches, summarizeDoorAttribution, toSharedLedgerEntry, trackMatches, trackStateLabel,
+  validTrials, writeYukonCache, yukonOpPhaseLabel,
+  type YukonActionTarget, type YukonCache, type YukonCheckoutInspectReply, type YukonExperiment,
+  type YukonExperimentStatus, type YukonFrontierPoint, type YukonLens, type YukonParetoPoint,
+  type YukonPreflightReply, type YukonReceipt, type YukonReply, type YukonSharedLedgerEntry,
+  type YukonSubmissionOp, type YukonTrack, type YukonTrackState,
 } from "../lib/yukon";
 import type { ActivityEntryDto, AppStateSnapshot, Phase3RuntimeStatusDto } from "../types/cloak";
 import { ChoicePills, Disclosure, ExternalBrowserConfirmModal, StatusPill } from "../components/Controls";
@@ -19,13 +22,82 @@ import { AlertBanner, CopyButton, InlineConfirmButton, ProgressBar, RefreshButto
 type SubTab = "challenges" | "runs" | "submissions" | "settings";
 type LedgerFilter = "all" | "active" | "deadEnd" | "wins";
 interface Props {
-  state: AppStateSnapshot; phase3Status: Phase3RuntimeStatusDto | null; chatAvailable: boolean;
-  onOpenGeneral: () => void; onStartTor: () => void; onOpenInChat: (draft: string) => void; onAnnounce: (msg: string) => void;
+  state: AppStateSnapshot;
+  phase3Status: Phase3RuntimeStatusDto | null;
+  chatAvailable: boolean;
+  onOpenGeneral: () => void;
+  onStartTor: () => void;
+  onOpenInChat: (draft: string) => void;
+  onAnnounce: (msg: string) => void;
+  onOpenApps?: () => void;
+  onOpenModels?: () => void;
+  onOpenCloud?: () => void;
+  onOpenFunds?: () => void;
 }
 interface PlotDot { id: string; x: number; y: number; promoted: boolean; primary: boolean; summary: string; }
 
 const CHART_W = 560, CHART_H = 136;
-const SUB_TABS: ReadonlyArray<{ value: SubTab; label: string }> = [{ value: "challenges", label: "Challenges" }, { value: "runs", label: "Runs" }, { value: "submissions", label: "Submissions" }, { value: "settings", label: "Settings" }];
+const SUB_TABS: ReadonlyArray<{ value: SubTab; label: string }> = [
+  { value: "challenges", label: "Challenges" },
+  { value: "runs", label: "Runs" },
+  { value: "submissions", label: "Submissions" },
+  { value: "settings", label: "Settings" },
+];
+
+function YukonInlineFilter({
+  placeholder, ariaLabel, value, onChange, shown, total, alwaysVisible = false,
+}: {
+  placeholder: string;
+  ariaLabel: string;
+  value: string;
+  onChange: (next: string) => void;
+  shown: number;
+  total: number;
+  alwaysVisible?: boolean;
+}) {
+  const active = value.trim().length > 0;
+  if (!alwaysVisible && total <= 5 && !active) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <input value={value} maxLength={256} onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder} aria-label={ariaLabel} className="cloak-input flex-1 min-w-[180px] text-[12px]" />
+      {active && (
+        <div className="flex items-center gap-1.5 text-[11.5px] text-sec tabular-nums">
+          <span>{shown.toLocaleString()} of {total.toLocaleString()}</span>
+          <button type="button" className="cloak-btn-secondary px-2 py-0.5 text-[11px]" onClick={() => onChange("")}>Clear</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function YukonFilteredDisclosure({
+  title, open, onToggle, badge, placeholder, ariaLabel, query, onQuery, shown, total, emptyText, children,
+}: {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  badge?: ReactNode;
+  placeholder: string;
+  ariaLabel: string;
+  query: string;
+  onQuery: (next: string) => void;
+  shown: number;
+  total: number;
+  emptyText: string;
+  children: ReactNode;
+}) {
+  return (
+    <Disclosure title={title} open={open} onToggle={onToggle} badge={badge}>
+      <div className="space-y-1.5">
+        <YukonInlineFilter placeholder={placeholder} ariaLabel={ariaLabel} value={query} onChange={onQuery} shown={shown} total={total} />
+        <div className="space-y-1 max-h-56 overflow-auto">
+          {shown === 0 ? <p className="text-[11.5px] text-sec">{emptyText}</p> : children}
+        </div>
+      </div>
+    </Disclosure>
+  );
+}
 
 function YukonSvgPlot({ title, summary, ariaLabel, dots, pathD, pathWidth = 2, extraSvg, legend, navLabel, onSelectReceipt }: {
   title: string; summary: string; ariaLabel: string; dots: PlotDot[]; pathD: string; pathWidth?: number; extraSvg?: ReactNode; legend?: ReactNode; navLabel: string; onSelectReceipt: (id: string) => void;
@@ -93,21 +165,51 @@ function ParetoSvgChart({ points, objectives, onSelectReceipt }: { points: Yukon
   );
 }
 
-export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, onStartTor, onOpenInChat, onAnnounce }: Props) {
+export function YukonView({
+  state, phase3Status, chatAvailable, onOpenGeneral, onStartTor, onOpenInChat, onAnnounce,
+  onOpenApps, onOpenModels, onOpenCloud, onOpenFunds,
+}: Props) {
   const [cache, setCache] = useState<YukonCache>(() => readYukonCache());
+  const cacheRef = useRef<YukonCache>(cache);
+  cacheRef.current = cache;
   const [subTab, setSubTab] = useState<SubTab>("challenges");
-  const [query, setQuery] = useState(""), [cryptoOnly, setCryptoOnly] = useState(false), [statusFilter, setStatusFilter] = useState<"All" | "Open" | "Closed">("All");
-  const [resultQuery, setResultQuery] = useState(""), [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
-  const [busyLabel, setBusyLabel] = useState<string | null>(null), [notice, setNotice] = useState<string | null>(null), [saveError, setSaveError] = useState(false);
-  const [retryUntil, setRetryUntil] = useState<number | null>(null), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
-  const [lens, setLens] = useState<YukonLens>("profiler"), [agentCli, setAgentCli] = useState("claude");
-  const [draft, setDraft] = useState({ hyp: "", target: "", base: "" }), [trialDrafts, setTrialDrafts] = useState<Record<string, string>>({});
+  const [query, setQuery] = useState("");
+  const [cryptoOnly, setCryptoOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<"All" | "Open" | "Closed">("All");
+  const [resultQuery, setResultQuery] = useState("");
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
+  const [findingQuery, setFindingQuery] = useState("");
+  const [fileQuery, setFileQuery] = useState("");
+  const [expQuery, setExpQuery] = useState("");
+  const [opQuery, setOpQuery] = useState("");
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState(false);
+  const [retryUntil, setRetryUntil] = useState<number | null>(null);
+  const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
+  const [lens, setLens] = useState<YukonLens>("profiler");
+  const [agentCli, setAgentCli] = useState("claude");
+  const [draft, setDraft] = useState({ hyp: "", target: "", base: "" });
+  const [trialDrafts, setTrialDrafts] = useState<Record<string, string>>({});
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({});
-  const [activity, setActivity] = useState<ActivityEntryDto[]>([]), [stagedOps, setStagedOps] = useState<YukonSubmissionOp[]>([]);
-  const [opDrafts, setOpDrafts] = useState<Record<string, { model: string; harness: string; note: string; remoteId: string; resolutionNote: string }>>({});
+  const [activity, setActivity] = useState<ActivityEntryDto[]>([]);
+  const [stagedOps, setStagedOps] = useState<YukonSubmissionOp[]>([]);
+  const [opDrafts, setOpDrafts] = useState<
+    Record<string, { model: string; harness: string; note: string; remoteId: string; resolutionNote: string }>
+  >({});
   const [busyOps, setBusyOps] = useState<Record<string, boolean>>({});
   const [pickingFolder, setPickingFolder] = useState(false);
-  const activeReqId = useRef<string | null>(null), opToken = useRef(0), opsToken = useRef(0), draftToken = useRef(0), pickingRef = useRef(false), mountedRef = useRef(true);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const activeReqId = useRef<string | null>(null);
+  const opToken = useRef(0);
+  const opsToken = useRef(0);
+  const draftToken = useRef(0);
+  const ledgerToken = useRef(0);
+  const pendingLedger = useRef(0);
+  const ledgerChain = useRef<Promise<void>>(Promise.resolve());
+  const deletedLedgerIds = useRef<Set<string>>(new Set());
+  const pickingRef = useRef(false);
+  const mountedRef = useRef(true);
   const { copy } = useCopyText(onAnnounce);
 
   const effectiveProfile = state.offlineSessionEnforced ? "localOnly" : state.securityProfile;
@@ -115,8 +217,14 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const blockedReason = state.offlineSessionEnforced ? "Offline Session is on. Yukon reads are paused."
     : effectiveProfile !== "privateCloud" ? "Public Yukon reads require All modes in Settings → Preferences." : null;
   const needsTor = !blockedReason && viaTor && !torRunning, online = !blockedReason && !needsTor;
-  const rateLimited = retryUntil !== null && retryUntil > Date.now();
-  const privateTerms = useMemo(() => (state.privateWords ?? "").split(/[,\n\r;]+/).map((s) => s.trim()).filter((s) => s.length >= 2), [state.privateWords]);
+  const rateLimited = retryUntil !== null && retryUntil > nowMs;
+  const activeProjectTerms = state.projectProfiles?.find((p) => p.id === state.activeProjectId)?.privateTerms ?? "";
+  const privateTerms = useMemo(
+    () => Array.from(new Set(
+      `${state.privateWords ?? ""}\n${activeProjectTerms}`.split(/[,\n\r;]+/).map((s) => s.trim()).filter((s) => s.length >= 2),
+    )),
+    [state.privateWords, activeProjectTerms],
+  );
 
   const cancelInFlight = (msg?: string) => {
     const reqId = activeReqId.current;
@@ -139,18 +247,41 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
     }
   }, [online, viaTor, torRunning, effectiveProfile, state.offlineSessionEnforced]);
   useEffect(() => {
-    if (retryUntil === null) return;
-    const ms = retryUntil - Date.now();
-    if (ms <= 0) { setRetryUntil(null); return; }
-    const timer = window.setTimeout(() => setRetryUntil(null), ms + 50);
-    return () => window.clearTimeout(timer);
-  }, [retryUntil]);
+    if (retryUntil !== null && retryUntil <= nowMs) setRetryUntil(null);
+  }, [retryUntil, nowMs]);
 
-  const updateCache = (fn: (prev: YukonCache) => YukonCache) => setCache((prev) => { const next = fn(prev); setSaveError(!writeYukonCache(next)); return next; });
+  const commitCache = (next: YukonCache) => {
+    cacheRef.current = next;
+    setCache(next);
+    setSaveError(!writeYukonCache(next));
+  };
+  const updateCache = (fn: (prev: YukonCache) => YukonCache) => commitCache(fn(cacheRef.current));
   const mutateTrackState = (trackId: string, fn: (cur: YukonTrackState) => YukonTrackState) =>
     updateCache((prev) => ({ ...prev, byTrack: { ...prev.byTrack, [trackId]: fn(prev.byTrack[trackId] ?? emptyTrackState()) } }));
-  const patchExperiment = (trackId: string, expId: string, fn: (e: YukonExperiment) => YukonExperiment | null) =>
-    mutateTrackState(trackId, (cur) => ({ ...cur, experiments: cur.experiments.flatMap((x) => x.id === expId ? (fn(x) ? [fn(x)!] : []) : [x]) }));
+  const queueLedgerWrite = (action: "ledger_upsert" | "ledger_delete", payload: Record<string, unknown>) => {
+    ledgerToken.current += 1;
+    pendingLedger.current += 1;
+    ledgerChain.current = ledgerChain.current
+      .then(() => cloakIpc.yukonOps(action, payload).then(() => {}, () => {}))
+      .finally(() => { pendingLedger.current = Math.max(0, pendingLedger.current - 1); });
+  };
+  const patchExperiment = (trackId: string, expId: string, fn: (e: YukonExperiment) => YukonExperiment | null) => {
+    const cur = cacheRef.current.byTrack[trackId] ?? emptyTrackState();
+    const { next, updated, removed } = patchExperimentList(cur.experiments, expId, fn);
+    commitCache({ ...cacheRef.current, byTrack: { ...cacheRef.current.byTrack, [trackId]: { ...cur, experiments: next } } });
+    if (removed) {
+      deletedLedgerIds.current.add(expId);
+      queueLedgerWrite("ledger_delete", { entryId: expId });
+    } else if (updated) {
+      queueLedgerWrite("ledger_upsert", toSharedLedgerEntry(updated, trackId) as unknown as Record<string, unknown>);
+    }
+  };
+  const resetInlineFilters = () => {
+    setFindingQuery("");
+    setFileQuery("");
+    setExpQuery("");
+    setOpQuery("");
+  };
   const toggleOpen = (key: string) => setOpenMap((p) => ({ ...p, [key]: !p[key] }));
 
   const selectedTrack = cache.tracks.find((t) => t.id === cache.selectedId) ?? null;
@@ -181,14 +312,55 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
     return () => { cancelled = true; };
   }, [agentCli, subTab]);
 
-  const refreshOps = async (trackId?: string) => {
+  const refreshOps = async (trackId?: string): Promise<boolean> => {
     const token = ++opsToken.current;
     try {
       const res = await cloakIpc.yukonOps<{ ops: YukonSubmissionOp[] }>("list", trackId ? { trackId } : {});
-      if (!mountedRef.current || opsToken.current !== token || selectedTrackIdRef.current !== trackId) return;
+      if (!mountedRef.current || opsToken.current !== token || selectedTrackIdRef.current !== trackId) return false;
       if (Array.isArray(res?.ops)) setStagedOps(res.ops);
-    } catch { /* desktop-only */ }
+      if (trackId) {
+        await ledgerChain.current;
+        const lToken = ledgerToken.current;
+        if (!mountedRef.current || opsToken.current !== token || selectedTrackIdRef.current !== trackId) return false;
+        const ledger = await cloakIpc.yukonOps<{ entries: YukonSharedLedgerEntry[] }>("ledger_list", { trackId }).catch(() => null);
+        if (
+          !mountedRef.current || opsToken.current !== token || ledgerToken.current !== lToken ||
+          pendingLedger.current > 0 || selectedTrackIdRef.current !== trackId
+        ) return true;
+        if (Array.isArray(ledger?.entries) && ledger.entries.length > 0) {
+          mutateTrackState(trackId, (cur) => ({
+            ...cur, experiments: mergeSharedLedger(cur.experiments, ledger.entries, deletedLedgerIds.current),
+          }));
+        }
+      }
+      return true;
+    } catch { return false; }
   };
+
+  useEffect(() => {
+    const onPresetReset = () => {
+      resetInlineFilters();
+      deletedLedgerIds.current.clear();
+      ledgerToken.current += 1;
+      const loaded = readYukonCache();
+      cacheRef.current = loaded;
+      setCache(loaded);
+      setNowMs(Date.now());
+      if (selectedTrackIdRef.current) void refreshOps(selectedTrackIdRef.current);
+    };
+    window.addEventListener("cloak-break-ui-preset-changed", onPresetReset);
+    return () => window.removeEventListener("cloak-break-ui-preset-changed", onPresetReset);
+  }, []);
+
+  useEffect(() => {
+    const next = nextYukonBoundaryMs({
+      nowMs, retryUntil, catalogDate: cache.catalogDate, resultsDate: trackState.resultsDate,
+      tracks: cache.tracks, ops: stagedOps,
+    });
+    if (next === null) return;
+    const id = window.setTimeout(() => setNowMs(Date.now()), Math.min(Math.max(next - Date.now() + 50, 50), 2_147_000_000));
+    return () => window.clearTimeout(id);
+  }, [nowMs, retryUntil, cache.catalogDate, trackState.resultsDate, cache.tracks, stagedOps]);
 
   useEffect(() => {
     if (selectedTrack) void refreshOps(selectedTrack.id);
@@ -197,18 +369,17 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
 
   const runOpsAction = async (busyKey: string, action: string, payload: Record<string, unknown>, okMsg: string): Promise<boolean> => {
     if (busyOps[busyKey]) return false;
-    const expectedTrackId = selectedTrackIdRef.current;
+    const expectedTrackId = selectedTrackIdRef.current, token = opsToken.current;
     setBusyOps((p) => ({ ...p, [busyKey]: true }));
     try {
       await cloakIpc.yukonOps<{ op: YukonSubmissionOp }>(action, payload);
-      if (!mountedRef.current) return false;
+      if (!mountedRef.current || opsToken.current !== token) return false;
       if (expectedTrackId && selectedTrackIdRef.current === expectedTrackId) {
-        await refreshOps(expectedTrackId);
-        setNotice(okMsg);
+        if (await refreshOps(expectedTrackId)) setNotice(okMsg);
       }
       return true;
     } catch (e) {
-      if (mountedRef.current) setNotice(errText(e));
+      if (mountedRef.current && opsToken.current === token && selectedTrackIdRef.current === expectedTrackId) setNotice(errText(e));
       return false;
     } finally {
       if (mountedRef.current) {
@@ -296,13 +467,51 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
     } catch { if (mountedRef.current && draftToken.current === token) setNotice("Privacy Shield couldn't scrub this draft. Retry before copying."); }
   };
 
-  const nowMs = Date.now();
-  const matchedTracks = cache.tracks.filter((t) => (!cryptoOnly || t.crypto) && (statusFilter === "All" || trackStateLabel(t, nowMs) === statusFilter) && trackMatches(t, query));
-  const savedReceiptChanged = Boolean(trackState.savedReceipt && trackState.history?.submissions.some((s) => s.id === trackState.savedReceipt!.receipt.id && JSON.stringify(s) !== JSON.stringify(trackState.savedReceipt!.receipt)));
-  const filteredExperiments = trackState.experiments.filter((e) =>
-    ledgerFilter === "active" ? (e.status === "Planned" || e.status === "Running")
+  const matchedTracks = cache.tracks.filter(
+    (t) => (!cryptoOnly || t.crypto) && (statusFilter === "All" || trackStateLabel(t, nowMs) === statusFilter) && trackMatches(t, query),
+  );
+  const savedReceiptChanged = Boolean(
+    trackState.savedReceipt && trackState.history?.submissions.some(
+      (s) => s.id === trackState.savedReceipt!.receipt.id && JSON.stringify(s) !== JSON.stringify(trackState.savedReceipt!.receipt),
+    ),
+  );
+  const eq = expQuery.trim().toLowerCase();
+  const filteredExperiments = trackState.experiments.filter((e) => {
+    const statusOk = ledgerFilter === "active" ? (e.status === "Planned" || e.status === "Running")
       : ledgerFilter === "deadEnd" ? e.status === "Dead end"
-      : ledgerFilter === "wins" ? (e.status === "Frontier win" || e.status === "Promoted") : true);
+      : ledgerFilter === "wins" ? (e.status === "Frontier win" || e.status === "Promoted") : true;
+    if (!statusOk) return false;
+    return !eq || e.hypothesis.toLowerCase().includes(eq) || e.targetFile.toLowerCase().includes(eq) ||
+      e.notes.toLowerCase().includes(eq) || Boolean(e.recordedBy?.toLowerCase().includes(eq));
+  });
+  const actionSteps = useMemo(() => evaluateYukonActionGraph({
+    online, needsTor, blockedReason, hasCatalog: cache.tracks.length > 0, selectedTrack, evaluationIssue,
+    currentInspection: trackState.inspections[0], stagedOps,
+    gatewayOpen: state.door?.state === "open" && !state.doorPaused,
+    spendCapSet: Boolean(state.spendPolicy?.enabled && (state.spendPolicy?.dailyLimitMicroUsd ?? 0) > 0),
+    spendCorrupt: Boolean(state.spendSnapshot?.corruptLedgerReason),
+    privateMaskOn: state.firewallSnapshot?.blockSecrets !== false,
+    hasLocalModel: Boolean(state.localServerUrl || state.defaultRoute === "local"), nowMs,
+  }), [
+    online, needsTor, blockedReason, cache.tracks.length, selectedTrack, evaluationIssue, trackState.inspections, stagedOps,
+    state.door?.state, state.doorPaused, state.spendPolicy, state.spendSnapshot?.corruptLedgerReason,
+    state.firewallSnapshot?.blockSecrets, state.localServerUrl, state.defaultRoute, nowMs,
+  ]);
+  const activeOps = stagedOps.filter((o) => o.phase !== "withdrawn"), oq = opQuery.trim().toLowerCase();
+  const shownOps = activeOps.filter((o) =>
+    !oq || o.scopeLabel.toLowerCase().includes(oq) || yukonOpPhaseLabel(o.phase).toLowerCase().includes(oq) ||
+      o.candidateSha256.toLowerCase().includes(oq) || Boolean(o.model?.toLowerCase().includes(oq)) ||
+      Boolean(o.harness?.toLowerCase().includes(oq)) || o.proposedBy.toLowerCase().includes(oq));
+  const matchedSubs = trackState.history?.submissions.filter((r) => receiptMatches(r, resultQuery)) ?? [];
+  const handleActionTarget = (target: YukonActionTarget) => ({
+    openGeneral: onOpenGeneral, startTor: onStartTor, refreshCatalog: () => void runRead("catalog"),
+    refreshResults: () => void runRead("history"), openChallenges: () => switchSubTab("challenges"),
+    openRuns: () => switchSubTab("runs"), openSubmissions: () => switchSubTab("submissions"),
+    openApps: onOpenApps ?? onOpenGeneral, openModels: onOpenModels ?? onOpenGeneral,
+    openCloud: onOpenCloud ?? onOpenGeneral, openFunds: onOpenFunds ?? onOpenGeneral,
+    openYukonSetup: () => setConfirmUrl("https://www.yukon.org/"),
+  })[target]();
+  const attentionSteps = actionSteps.filter((s) => s.state === "blocked" || s.state === "needsAction").length;
 
   const extBtn = (label: string, url: string) => <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={!online} onClick={() => setConfirmUrl(url)}>{label}<ArrowUpRight aria-hidden="true" size={12} /></button>;
   const selectReceipt = (id: string) => { setResultQuery(id); switchSubTab("submissions"); };
@@ -323,23 +532,68 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
         {busyLabel && <AlertBanner tone="info" actions={<button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => cancelInFlight("Cancelled. Previous results are unchanged.")}>Cancel</button>}>{busyLabel}</AlertBanner>}
         {notice && !busyLabel && <AlertBanner tone="neutral" actions={<button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setNotice(null)}><X size={12} /></button>}>{notice}</AlertBanner>}
         {saveError && <AlertBanner tone="warn" actions={<button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setSaveError(!writeYukonCache(cache))}>Retry saving</button>}>Offline storage couldn't save recent Yukon changes.</AlertBanner>}
+        {subTab !== "settings" && (
+          <Disclosure
+            title={attentionSteps === 0 ? "Readiness · Ready for browsing & local pre-flight"
+              : `Readiness · ${plural(attentionSteps, "item needs", "items need")} action`}
+            open={openMap.readiness ?? attentionSteps > 0}
+            onToggle={() => setOpenMap((p) => ({ ...p, readiness: !(p.readiness ?? attentionSteps > 0) }))}
+          >
+            <div className="space-y-2 pt-1">
+              {actionSteps.map((s) => {
+                const tc = s.state === "ready" ? "text-ok" : s.state === "unavailable" ? "text-sec" : "text-warn";
+                const lbl = { ready: "Ready", blocked: "Blocked", needsAction: "Next step", unavailable: "Manual only" }[s.state];
+                return (
+                  <div key={s.id} className="flex flex-wrap items-start justify-between gap-2 text-[12px]">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span dir="auto" className="font-medium">{s.title}</span>
+                        <span className={`text-[11px] font-medium ${tc}`}>{lbl}</span>
+                      </div>
+                      <p dir="auto" className="text-[11.5px] text-sec break-words">{s.detail}</p>
+                    </div>
+                    {s.ctaLabel && s.ctaTarget && (
+                      <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]"
+                        onClick={() => handleActionTarget(s.ctaTarget!)}>{s.ctaLabel}</button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </Disclosure>
+        )}
       </SectionCard>
 
       {subTab === "challenges" && (
         <SectionCard title="Challenges" subtitle={cache.catalogDate ? `Saved ${formatDateTime(cache.catalogDate)}` : "Refresh challenges when online to load public tracks."}
           actions={<div className="flex flex-wrap items-center gap-2"><RefreshButton className="cloak-btn-primary text-[12px]" label="Refresh challenges" disabled={!online || Boolean(busyLabel) || rateLimited} onClick={() => void runRead("catalog")} />{extBtn("Yukon Points", "https://www.yukon.org/leaderboard")}</div>}>
           <div className="flex flex-wrap items-center gap-2">
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Name, ID, or https://www.yukon.org/..." aria-label="Find a Yukon track" className="cloak-input flex-1 min-w-[200px]" />
+            <input value={query} maxLength={512} onChange={(e) => setQuery(e.target.value)} aria-label="Find a Yukon track"
+              placeholder="Name, ID, or https://www.yukon.org/..." className="cloak-input flex-1 min-w-[200px]" />
             <label className="inline-flex items-center gap-1.5 text-[12px]"><input type="checkbox" checked={cryptoOnly} onChange={(e) => setCryptoOnly(e.target.checked)} />Cryptography</label>
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as "All" | "Open" | "Closed")} aria-label="Track status filter" className="cloak-input w-auto">
               <option value="All">All</option><option value="Open">Open</option><option value="Closed">Closed</option>
             </select>
           </div>
+          {cache.tracks.length > 0 && matchedTracks.length !== cache.tracks.length && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sec tabular-nums">
+              <span>{matchedTracks.length.toLocaleString()} of {cache.tracks.length.toLocaleString()} tracks</span>
+              <button
+                type="button"
+                className="cloak-btn-secondary px-2 py-0.5 text-[11px]"
+                onClick={() => {
+                  setQuery("");
+                  setCryptoOnly(false);
+                  setStatusFilter("All");
+                }}
+              >Clear filters</button>
+            </div>
+          )}
           {matchedTracks.length === 0 ? (
             <p className="text-[12.5px] text-sec">{cache.tracks.length === 0 ? "No saved catalog yet. Click Refresh challenges when online." : "No matching tracks. Try clearing filters."}</p>
           ) : (
-            <div className="space-y-2">
-              {matchedTracks.slice(0, 50).map((t) => {
+            <div className="space-y-2 max-h-[540px] overflow-auto pr-0.5">
+              {matchedTracks.map((t) => {
                 const isSel = selectedTrack?.id === t.id;
                 return (
                   <SubtlePanel key={t.id} className={isSel ? "ring-1 ring-cta/50 space-y-2.5" : "space-y-1"}>
@@ -349,19 +603,24 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                         if (activeReqId.current || busyLabel) cancelInFlight("Previous operation stopped when changing tracks.");
                         opsToken.current += 1;
                         setStagedOps([]);
+                        resetInlineFilters();
                       }
                       setResultQuery("");
                       updateCache((prev) => ({ ...prev, selectedId: t.id }));
                     }}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-[13px]">{t.title}</span>
-                        <span className="text-[11.5px] text-sec">{trackStateLabel(t, nowMs)} · {t.linuxRequired ? "Linux required" : "Check requirements"} · {t.measure}</span>
+                        <span dir="auto" className="min-w-0 font-semibold text-[13px] break-words">{t.title}</span>
+                        <span className="text-[11.5px] text-sec">
+                          {trackStateLabel(t, nowMs)} · {t.linuxRequired ? "Linux required" : "Check requirements"} · {t.measure}
+                        </span>
                       </div>
                     </button>
                     {isSel && (
                       <div className="space-y-2 pt-1 border-t border-hairline">
-                        <p className="text-[12px]">{t.requirements}</p>
-                        {t.summaryLines.map((line, i) => <p key={i} className="text-[12px] text-sec tabular-nums">{line}</p>)}
+                        <p dir="auto" className="text-[12px] break-words">{t.requirements}</p>
+                        {t.summaryLines.map((line, i) => (
+                          <p key={i} className="text-[12px] text-sec tabular-nums break-words">{line}</p>
+                        ))}
                         {renderChart(t)}
                         <div className="flex flex-wrap gap-2">
                           <button type="button" className="cloak-btn-primary text-[12px]" onClick={() => switchSubTab("submissions")}>Leaderboard & results</button>
@@ -399,7 +658,9 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center gap-2 text-[12px]">
                         <StatusPill tone={curr.manifestVerified ? "green" : "amber"}>{curr.manifestVerified ? "Pinned manifest verified" : "Unpinned local pre-flight · revision unverified"}</StatusPill>
-                        <span className="font-mono-cloak text-sec">{curr.scopeLabel} · {curr.files.length} files · {formatBytes(curr.totalBytes)}</span>
+                        <span className="min-w-0 font-mono-cloak text-sec break-all">
+                          {curr.scopeLabel} · {plural(curr.files.length, "file", "files")} · {formatBytes(curr.totalBytes)}
+                        </span>
                       </div>
                       {ratio !== null && limit !== null && (
                         <div className="space-y-1">
@@ -409,20 +670,70 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       )}
                       {diff && <p className="text-[11.5px] text-sec tabular-nums">Delta vs prior · +{diff.added} added · ~{diff.changed} changed · -{diff.removed} removed · {diff.byteDelta >= 0 ? "+" : ""}{diff.byteDelta.toLocaleString()} bytes</p>}
                       {curr.preflightFindings.length === 0 ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="inline-flex items-center gap-1.5 text-[12px] text-ok"><ShieldCheck size={14} />Privacy Shield pre-flight: 0 secrets detected in editable text files.</p>
-                          <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={Boolean(busyLabel) || pickingFolder || Boolean(busyOps.stage)} onClick={() => void runOpsAction("stage", "stage", { trackId: selectedTrack.id, trackName: selectedTrack.name, trackTitle: selectedTrack.title, evaluationId: evalPrefixMatch?.[1]?.toLowerCase() ?? undefined, closesAt: selectedTrack.closesAt ?? undefined, maxSubmissionBytes: selectedTrack.maxSubmissionBytes ?? undefined, inspection: curr }, "Candidate frozen. Review and approve in Submissions.")}>Freeze candidate for review</button>
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="inline-flex items-center gap-1.5 text-[12px] text-ok">
+                              <ShieldCheck size={14} />Privacy Shield pre-flight: 0 secrets detected in editable text files.
+                            </p>
+                            {limit !== null && curr.totalBytes > limit ? (
+                              <span className="text-[11.5px] text-err">
+                                Exceeds upload budget by {(curr.totalBytes - limit).toLocaleString()} B
+                              </span>
+                            ) : (
+                              <button type="button" className="cloak-btn-secondary text-[11.5px]"
+                                disabled={Boolean(busyLabel) || pickingFolder || Boolean(busyOps.stage)}
+                                onClick={() => void runOpsAction("stage", "stage", {
+                                  trackId: selectedTrack.id, trackName: selectedTrack.name, trackTitle: selectedTrack.title,
+                                  evaluationId: evalPrefixMatch?.[1]?.toLowerCase(), closesAt: selectedTrack.closesAt ?? undefined,
+                                  maxSubmissionBytes: selectedTrack.maxSubmissionBytes ?? undefined, inspection: curr,
+                                }, "Candidate frozen. Review and approve in Submissions.")}>Freeze candidate for review</button>
+                            )}
+                          </div>
+                          {trackStateLabel(selectedTrack, nowMs) === "Closed" && (
+                            <p className="text-[11.5px] text-sec">Track deadline passed. Local archive only; approval is blocked.</p>
+                          )}
                         </div>
-                      ) : (
-                        <Disclosure title={`Privacy Shield flagged ${plural(curr.preflightFindings.length, "potential secret", "potential secrets")}`} open={Boolean(openMap.findings)} onToggle={() => toggleOpen("findings")} badge={<span className="text-[11.5px] font-medium text-warn">Review</span>}>
-                          {curr.preflightFindings.slice(0, 25).map((f, i) => <p key={i} className="font-mono-cloak text-[11.5px] text-warn">{f.path}:{f.line} · {f.kind}</p>)}
-                        </Disclosure>
-                      )}
-                      <Disclosure title="File list and SHA-256" open={Boolean(openMap.files)} onToggle={() => toggleOpen("files")}>
-                        <div className="space-y-1.5 max-h-56 overflow-auto">
-                          {curr.files.slice(0, 60).map((f) => <div key={f.id} className="text-[11.5px] font-mono-cloak"><div>{f.id} · {f.bytes.toLocaleString()} B{f.binary ? " · Binary" : ""}{f.executable ? " · Exec" : ""}</div><div className="text-sec truncate">{f.digest}</div></div>)}
-                        </div>
-                      </Disclosure>
+                      ) : (() => {
+                        const fq = findingQuery.trim().toLowerCase(), n = curr.preflightFindings.length;
+                        const shown = curr.preflightFindings.filter(
+                          (f) => !fq || f.path.toLowerCase().includes(fq) || f.kind.toLowerCase().includes(fq),
+                        );
+                        return (
+                          <YukonFilteredDisclosure title={`Privacy Shield flagged ${plural(n, "potential secret", "potential secrets")}`}
+                            open={Boolean(openMap.findings)} onToggle={() => toggleOpen("findings")}
+                            badge={<span className="text-[11.5px] font-medium text-warn">Review</span>}
+                            placeholder="Filter findings by path or rule" ariaLabel="Filter secret findings"
+                            query={findingQuery} onQuery={setFindingQuery} shown={shown.length} total={n}
+                            emptyText="No findings match this filter.">
+                            {shown.map((f, i) => (
+                              <p key={`${f.path}:${f.line}:${f.kind}:${i}`} className="font-mono-cloak text-[11.5px] text-warn break-all">
+                                {f.path}:{f.line} · {f.kind}
+                              </p>
+                            ))}
+                          </YukonFilteredDisclosure>
+                        );
+                      })()}
+                      {(() => {
+                        const flq = fileQuery.trim().toLowerCase();
+                        const shownFiles = curr.files.filter(
+                          (f) => !flq || f.id.toLowerCase().includes(flq) || f.digest.toLowerCase().includes(flq),
+                        );
+                        return (
+                          <YukonFilteredDisclosure title="File list and SHA-256" open={Boolean(openMap.files)}
+                            onToggle={() => toggleOpen("files")} placeholder="Filter files by path or SHA-256"
+                            ariaLabel="Filter inspected files" query={fileQuery} onQuery={setFileQuery}
+                            shown={shownFiles.length} total={curr.files.length} emptyText="No files match this filter.">
+                            {shownFiles.map((f) => (
+                              <div key={f.id} className="text-[11.5px] font-mono-cloak">
+                                <div className="break-all">
+                                  {f.id} · {f.bytes.toLocaleString()} B{f.binary ? " · Binary" : ""}{f.executable ? " · Exec" : ""}
+                                </div>
+                                <div className="text-sec truncate">{f.digest}</div>
+                              </div>
+                            ))}
+                          </YukonFilteredDisclosure>
+                        );
+                      })()}
                     </div>
                   );
                 })()}
@@ -432,37 +743,66 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                 actions={<div className="flex flex-wrap gap-1.5"><select value={ledgerFilter} onChange={(e) => setLedgerFilter(e.target.value as LedgerFilter)} aria-label="Filter experiments" className="cloak-input w-auto text-[12px]"><option value="all">All</option><option value="active">Active</option><option value="deadEnd">Dead ends</option><option value="wins">Wins</option></select><button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => void copyScrubbedDraft("Track research brief", selectedTrack)}>Copy Track Brief</button></div>}>
                 <div className="grid gap-2 sm:grid-cols-[150px_1fr_140px_90px_auto]">
                   <select value={lens} onChange={(e) => setLens(e.target.value as YukonLens)} aria-label="Research lens" className="cloak-input text-[12px]">{YUKON_LENSES.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}</select>
-                  <input value={draft.hyp} onChange={(e) => setDraft((p) => ({ ...p, hyp: e.target.value }))} placeholder="One falsifiable mechanism or optimization" aria-label="Hypothesis" className="cloak-input text-[12px]" />
-                  <input value={draft.target} onChange={(e) => setDraft((p) => ({ ...p, target: e.target.value }))} placeholder={selectedTrack.editablePaths?.[0] ?? "solution/"} aria-label="Target path" className="cloak-input text-[12px]" />
-                  <input value={draft.base} onChange={(e) => setDraft((p) => ({ ...p, base: e.target.value }))} placeholder="Base ms" aria-label="Baseline ms" className="cloak-input text-[12px]" />
+                  <input value={draft.hyp} maxLength={240} onChange={(e) => setDraft((p) => ({ ...p, hyp: e.target.value }))}
+                    placeholder="One falsifiable mechanism or optimization" aria-label="Hypothesis" className="cloak-input text-[12px]" />
+                  <input value={draft.target} maxLength={160} onChange={(e) => setDraft((p) => ({ ...p, target: e.target.value }))}
+                    placeholder={selectedTrack.editablePaths?.[0] ?? "solution/"} aria-label="Target path"
+                    className="cloak-input text-[12px]" />
+                  <input value={draft.base} maxLength={32} onChange={(e) => setDraft((p) => ({ ...p, base: e.target.value }))}
+                    placeholder="Base ms" aria-label="Baseline ms" className="cloak-input text-[12px]" />
                   <button type="button" className="cloak-btn-primary text-[12px]" disabled={!draft.hyp.trim()} onClick={() => {
                     const base = Number(draft.base);
-                    const exp: YukonExperiment = { id: crypto.randomUUID(), createdAt: new Date().toISOString(), lens, hypothesis: draft.hyp.trim().slice(0, 240), targetFile: draft.target.trim().slice(0, 160), baselineMs: Number.isFinite(base) && base > 0 ? base : null, trialsMs: [], status: "Planned", notes: "" };
+                    const exp: YukonExperiment = {
+                      id: crypto.randomUUID(), createdAt: new Date().toISOString(), lens,
+                      hypothesis: draft.hyp.trim().slice(0, 240), targetFile: draft.target.trim().slice(0, 160),
+                      baselineMs: Number.isFinite(base) && base > 0 ? base : null, trialsMs: [], status: "Planned", notes: "",
+                    };
                     mutateTrackState(selectedTrack.id, (cur) => ({ ...cur, experiments: [exp, ...cur.experiments].slice(0, 100) }));
+                    queueLedgerWrite("ledger_upsert", toSharedLedgerEntry(exp, selectedTrack.id) as unknown as Record<string, unknown>);
                     setDraft({ hyp: "", target: "", base: "" });
                   }}>Add</button>
                 </div>
+                <YukonInlineFilter placeholder="Filter experiments by hypothesis, path, or note" ariaLabel="Filter research experiments"
+                  value={expQuery} onChange={setExpQuery} shown={filteredExperiments.length} total={trackState.experiments.length} />
                 {filteredExperiments.length === 0 ? (
-                  <p className="text-[12px] text-sec">Log hypotheses, local 5-trial timings, and dead ends here so parallel runs avoid repeating failed ideas.</p>
+                  <p className="text-[12px] text-sec">
+                    {trackState.experiments.length === 0
+                      ? "Log hypotheses, local 5-trial timings, and dead ends here so parallel runs avoid repeating failed ideas."
+                      : "No experiments match this filter."}
+                  </p>
                 ) : (
-                  <div className="space-y-2">
-                    {filteredExperiments.slice(0, 20).map((exp) => {
-                      const med = medianMs(exp.trialsMs), validCount = validTrials(exp.trialsMs).length, tDraft = trialDrafts[exp.id] ?? "", parsedTrial = Number(tDraft);
+                  <div className="space-y-2 max-h-[460px] overflow-auto pr-0.5">
+                    {filteredExperiments.map((exp) => {
+                      const med = medianMs(exp.trialsMs), validCount = validTrials(exp.trialsMs).length;
+                      const tDraft = trialDrafts[exp.id] ?? "", parsedTrial = Number(tDraft);
+                      const lensLbl = YUKON_LENSES.find((l) => l.id === exp.lens)?.label ?? exp.lens;
                       return (
                         <SubtlePanel key={exp.id} className="space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[11.5px] font-medium text-sec">{YUKON_LENSES.find((l) => l.id === exp.lens)?.label ?? exp.lens}</span>
+                            <span className="text-[11.5px] font-medium text-sec">
+                              {lensLbl}{exp.recordedBy ? ` · Recorded by ${exp.recordedBy}` : ""}
+                            </span>
                             <div className="flex items-center gap-1.5">
                               <select value={exp.status} aria-label="Experiment status" className="cloak-input w-auto text-[11.5px]" onChange={(e) => patchExperiment(selectedTrack.id, exp.id, (x) => ({ ...x, status: e.target.value as YukonExperimentStatus }))}>{YUKON_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}</select>
                               <button type="button" className="cloak-btn-secondary p-1 text-err" aria-label="Delete experiment" onClick={() => patchExperiment(selectedTrack.id, exp.id, () => null)}><Trash2 size={12} /></button>
                             </div>
                           </div>
-                          <p className="text-[13px]">{exp.hypothesis}</p>
-                          {exp.targetFile && <p className="font-mono-cloak text-[11.5px] text-sec">{exp.targetFile}</p>}
-                          {med !== null && <p className="text-[12px] text-warn tabular-nums">Local p50 · {med.toFixed(2)}{unitSuffix} ({validCount} trials · unverified)</p>}
-                          <input value={exp.notes} onChange={(e) => patchExperiment(selectedTrack.id, exp.id, (x) => ({ ...x, notes: e.target.value.slice(0, 600) }))} placeholder="Notes / dead-end takeaway (scrubbed before export)" aria-label="Experiment notes" className="cloak-input w-full text-[11.5px]" />
+                          <p dir="auto" className="text-[13px] break-words">{exp.hypothesis}</p>
+                          {exp.targetFile && <p className="font-mono-cloak text-[11.5px] text-sec break-all">{exp.targetFile}</p>}
+                          {med !== null && (
+                            <p className="text-[12px] text-warn tabular-nums">
+                              Local p50 · {med.toFixed(2)}{unitSuffix} ({plural(validCount, "trial", "trials")} · unverified)
+                            </p>
+                          )}
+                          <input value={exp.notes} maxLength={600} aria-label="Experiment notes"
+                            onChange={(e) =>
+                              patchExperiment(selectedTrack.id, exp.id, (x) => ({ ...x, notes: e.target.value.slice(0, 600) }))
+                            }
+                            placeholder="Notes / dead-end takeaway (scrubbed before export)" className="cloak-input w-full text-[11.5px]" />
                           <div className="flex flex-wrap items-center gap-2">
-                            <input value={tDraft} onChange={(e) => setTrialDrafts((p) => ({ ...p, [exp.id]: e.target.value }))} placeholder="Trial ms" aria-label="Trial duration" className="cloak-input w-24 text-[12px]" />
+                            <input value={tDraft} maxLength={32}
+                              onChange={(e) => setTrialDrafts((p) => ({ ...p, [exp.id]: e.target.value }))}
+                              placeholder="Trial ms" aria-label="Trial duration" className="cloak-input w-24 text-[12px]" />
                             <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={!Number.isFinite(parsedTrial) || parsedTrial <= 0} onClick={() => { patchExperiment(selectedTrack.id, exp.id, (x) => ({ ...x, trialsMs: [...x.trialsMs.slice(-19), parsedTrial] })); setTrialDrafts((p) => ({ ...p, [exp.id]: "" })); }}>+ Trial</button>
                             <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void copyScrubbedDraft("GitHub Discussion draft", selectedTrack, exp)}>Copy Discussion</button>
                             <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={!chatAvailable} onClick={() => void copyScrubbedDraft("GitHub Discussion draft", selectedTrack, exp, undefined, true)}>Draft in Chat</button>
@@ -498,82 +838,138 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
           actions={selectedTrack && <RefreshButton className="cloak-btn-primary text-[12px]" label="Refresh results" disabled={!online || Boolean(busyLabel) || rateLimited} onClick={() => void runRead("history")} />}>
           {!selectedTrack ? chooseTrackBtn : (
             <div className="space-y-3">
-              {stagedOps.filter((o) => o.phase !== "withdrawn").length > 0 && (
+              {activeOps.length > 0 && (
                 <div className="space-y-2">
                   <h3 className="text-[12.5px] font-semibold">Staged candidates & frozen review</h3>
-                  {stagedOps.filter((o) => o.phase !== "withdrawn").slice(0, 10).map((op) => {
-                    const emptyDraft = { model: "", harness: "", note: "", remoteId: "", resolutionNote: "" };
-                    const draft = opDrafts[op.opId] ?? emptyDraft;
-                    const setDraft = (field: keyof typeof emptyDraft, value: string) =>
-                      setOpDrafts((prev) => ({
-                        ...prev,
-                        [op.opId]: { ...(prev[op.opId] ?? emptyDraft), [field]: value },
-                      }));
-                    const clearDraft = () =>
-                      setOpDrafts((prev) => {
-                        const next = { ...prev };
-                        delete next[op.opId];
-                        return next;
-                      });
-                    const trimmedRemoteId = draft.remoteId.trim();
-                    const validRemoteUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedRemoteId);
-                    const opBusy = Boolean(busyOps[op.opId]);
-                    const approvalExpMs = op.approval?.expiresAtRfc3339 ? Date.parse(op.approval.expiresAtRfc3339) : NaN;
-                    const approvalExpired = op.phase === "approved" && Number.isFinite(approvalExpMs) && approvalExpMs <= nowMs;
-                    return (
-                    <SubtlePanel key={op.opId} className="space-y-2 text-[12px]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold">{op.scopeLabel} · {op.files.length} files · {formatBytes(op.totalBytes)}</span>
-                        <StatusPill tone={approvalExpired || op.phase === "needsAttention" ? "amber" : op.phase === "approved" || op.phase === "promoted" ? "green" : "neutral"}>{approvalExpired ? "Approval expired" : op.phase}</StatusPill>
-                      </div>
-                      <p className="font-mono-cloak text-[11px] text-sec break-all select-all">Digest · {op.candidateSha256}</p>
-                      {op.model && op.harness && <p className="text-[11.5px] text-sec">Attribution · {op.model} via {op.harness} · Proposed by {op.proposedBy}</p>}
-                      {op.statusNote && <p className="text-[11.5px] text-sec">{op.statusNote}</p>}
-                      {op.phase === "staged" && (
-                        <div className="space-y-1.5">
-                          <div className="grid gap-1.5 sm:grid-cols-2">
-                            <input value={draft.model} onChange={(e) => setDraft("model", e.target.value)} placeholder={observedAttribution.models[0] || "Explicit model ID"} aria-label="Submission model" className="cloak-input text-[11.5px]" />
-                            <input value={draft.harness} onChange={(e) => setDraft("harness", e.target.value)} placeholder={agentCli} aria-label="Submission harness" className="cloak-input text-[11.5px]" />
-                          </div>
-                          <input value={draft.note} onChange={(e) => setDraft("note", e.target.value)} placeholder="Public note (Privacy Shield checked)" aria-label="Public submission note" className="cloak-input w-full text-[11.5px]" />
-                          <div className="flex flex-wrap gap-1.5">
-                            <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "propose", { opId: op.opId, model: draft.model.trim() || observedAttribution.models[0] || "", harness: draft.harness.trim() || agentCli, publicNote: draft.note }, "Proposal ready for owner review.").then((ok) => { if (ok) clearDraft(); })}>Prepare for review</button>
-                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "withdraw", { opId: op.opId }, "Proposal withdrawn.").then((ok) => { if (ok) clearDraft(); })}>Withdraw</button>
-                          </div>
-                        </div>
-                      )}
-                      {op.phase === "pendingOwnerApproval" && (
-                        <div className="flex flex-wrap gap-1.5">
-                          <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "approve", { opId: op.opId, approvingDeviceId: `cloak-${state.platform}-owner`, ttlSecs: 300 }, "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit disabled until verified.")}>Approve frozen plan</button>
-                          <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
-                        </div>
-                      )}
-                      {op.phase === "approved" && (
-                        <div className="space-y-1">
-                          {op.approvalDigest && <p className="font-mono-cloak text-[11px] text-sec break-all select-all">ApprovalBindingV3 · {op.approvalDigest}</p>}
-                          <div className="flex flex-wrap gap-1.5">
-                            {approvalExpired && op.model && op.harness && <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "propose", { opId: op.opId, model: op.model, harness: op.harness, publicNote: op.publicNote }, "Expired approval reopened for fresh owner review.")}>Re-open for review</button>}
-                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "withdraw", { opId: op.opId }, "Proposal withdrawn.")}>Withdraw</button>
-                          </div>
-                        </div>
-                      )}
-                      {op.phase === "needsAttention" && (
-                        <div className="space-y-1.5">
-                          <input value={draft.remoteId} onChange={(e) => setDraft("remoteId", e.target.value.slice(0, 64))} placeholder="Remote submission UUID (if found on Yukon)" aria-label="Remote submission UUID" className="cloak-input w-full font-mono-cloak text-[11.5px]" />
-                          <input value={draft.resolutionNote} onChange={(e) => setDraft("resolutionNote", e.target.value.slice(0, 240))} placeholder="Manual resolution note (optional)" aria-label="Manual resolution note" className="cloak-input w-full text-[11.5px]" />
-                          <div className="flex flex-wrap gap-1.5">
-                            <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
-                            <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy || !validRemoteUuid} onClick={() => void runOpsAction(op.opId, "resolve", { opId: op.opId, remoteSubmissionId: trimmedRemoteId, resolutionNote: draft.resolutionNote }, "Linked remote submission ID; refresh history to reconcile.").then((ok) => { if (ok) clearDraft(); })}>Link remote ID</button>
-                            <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "resolve", { opId: op.opId, resolutionNote: draft.resolutionNote }, "Resolved manually as not submitted.").then((ok) => { if (ok) clearDraft(); })}>Mark not submitted</button>
-                          </div>
-                        </div>
-                      )}
-                      {(op.phase === "dispatched" || op.phase === "checkingSubmission") && (
-                        <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={opBusy} onClick={() => void runOpsAction(op.opId, "reconcile", { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>Reconcile with history</button>
-                      )}
-                    </SubtlePanel>
-                    );
-                  })}
+                  <YukonInlineFilter
+                    placeholder="Filter candidates by scope, phase, model, or digest" ariaLabel="Filter staged candidates"
+                    value={opQuery} onChange={setOpQuery} shown={shownOps.length} total={activeOps.length}
+                  />
+                  {shownOps.length === 0 ? <p className="text-[12px] text-sec">No candidates match this filter.</p> : (
+                    <div className="space-y-2 max-h-[420px] overflow-auto pr-0.5">
+                      {shownOps.map((op) => {
+                        const emptyDraft = { model: "", harness: "", note: "", remoteId: "", resolutionNote: "" };
+                        const opDraft = opDrafts[op.opId] ?? emptyDraft;
+                        const setDraftField = (field: keyof typeof emptyDraft, value: string) =>
+                          setOpDrafts((prev) => ({ ...prev, [op.opId]: { ...(prev[op.opId] ?? emptyDraft), [field]: value } }));
+                        const clearDraft = () =>
+                          setOpDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[op.opId];
+                            return next;
+                          });
+                        const trimmedRemoteId = opDraft.remoteId.trim(), opBusy = Boolean(busyOps[op.opId]);
+                        const validRemoteUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedRemoteId);
+                        const approvalExpired = isApprovalExpired(op, nowMs);
+                        const tone = approvalExpired || op.phase === "needsAttention" ? "amber"
+                          : op.phase === "approved" || op.phase === "promoted" ? "green" : "neutral";
+                        const withdrawBtn = (clear = false) => (
+                          <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy}
+                            onClick={() => void runOpsAction(op.opId, "withdraw", { opId: op.opId }, "Proposal withdrawn.")
+                              .then((ok) => { if (ok && clear) clearDraft(); })}>Withdraw</button>
+                        );
+                        const reconcileBtn = (
+                          <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={opBusy}
+                            onClick={() => void runOpsAction(op.opId, "reconcile",
+                              { opId: op.opId, receipts: trackState.history?.submissions ?? [] }, "Reconciliation refreshed.")}>
+                            Reconcile with history
+                          </button>
+                        );
+                        const opInput = (
+                          field: keyof typeof emptyDraft, max: number, placeholder: string, aria: string,
+                          cls = "cloak-input w-full text-[11.5px]",
+                        ) => (
+                          <input value={opDraft[field]} maxLength={max} onChange={(e) => setDraftField(field, e.target.value.slice(0, max))}
+                            placeholder={placeholder} aria-label={aria} className={cls} />
+                        );
+                        const modelPh = observedAttribution.models[0] || "Explicit model ID";
+                        const approveMsg =
+                          "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit disabled until verified.";
+                        return (
+                          <SubtlePanel key={op.opId} className="space-y-2 text-[12px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span dir="auto" className="min-w-0 font-semibold break-words">
+                                {op.scopeLabel} · {plural(op.files.length, "file", "files")} · {formatBytes(op.totalBytes)}
+                              </span>
+                              <StatusPill tone={tone}>{approvalExpired ? "Approval expired" : yukonOpPhaseLabel(op.phase)}</StatusPill>
+                            </div>
+                            <p className="font-mono-cloak text-[11px] text-sec break-all select-all">Digest · {op.candidateSha256}</p>
+                            {op.model && op.harness && (
+                              <p dir="auto" className="text-[11.5px] text-sec break-words">
+                                Attribution · {op.model} via {op.harness} · Proposed by {op.proposedBy}
+                              </p>
+                            )}
+                            {op.statusNote && <p dir="auto" className="text-[11.5px] text-sec break-words">{op.statusNote}</p>}
+                            {op.phase === "staged" && (
+                              <div className="space-y-1.5">
+                                <div className="grid gap-1.5 sm:grid-cols-2">
+                                  {opInput("model", 128, modelPh, "Submission model", "cloak-input text-[11.5px]")}
+                                  {opInput("harness", 128, agentCli, "Submission harness", "cloak-input text-[11.5px]")}
+                                </div>
+                                {opInput("note", 600, "Public note (Privacy Shield checked)", "Public submission note")}
+                                <div className="flex flex-wrap gap-1.5">
+                                  <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy}
+                                    onClick={() => void runOpsAction(op.opId, "propose", {
+                                      opId: op.opId, model: opDraft.model.trim() || observedAttribution.models[0] || "",
+                                      harness: opDraft.harness.trim() || agentCli, publicNote: opDraft.note,
+                                    }, "Proposal ready for review.").then((ok) => { if (ok) clearDraft(); })}>Prepare for review</button>
+                                  {withdrawBtn(true)}
+                                </div>
+                              </div>
+                            )}
+                            {op.phase === "pendingOwnerApproval" && (
+                              <div className="flex flex-wrap gap-1.5">
+                                <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy}
+                                  onClick={() => void runOpsAction(op.opId, "approve",
+                                    { opId: op.opId, approvingDeviceId: `cloak-${state.platform}-owner`, ttlSecs: 300 },
+                                    approveMsg)}>Approve frozen plan</button>
+                                {withdrawBtn()}
+                              </div>
+                            )}
+                            {op.phase === "approved" && (
+                              <div className="space-y-1">
+                                {op.approvalDigest && (
+                                  <p className="font-mono-cloak text-[11px] text-sec break-all select-all">
+                                    ApprovalBindingV3 · {op.approvalDigest}
+                                  </p>
+                                )}
+                                <div className="flex flex-wrap gap-1.5">
+                                  {approvalExpired && op.model && op.harness && (
+                                    <button type="button" className="cloak-btn-secondary text-[11.5px]" disabled={opBusy}
+                                      onClick={() => void runOpsAction(op.opId, "propose",
+                                        { opId: op.opId, model: op.model, harness: op.harness, publicNote: op.publicNote },
+                                        "Expired approval reopened for fresh owner review.")}>Re-open for review</button>
+                                  )}
+                                  {withdrawBtn()}
+                                </div>
+                              </div>
+                            )}
+                            {op.phase === "needsAttention" && (
+                              <div className="space-y-1.5">
+                                {opInput(
+                                  "remoteId", 64, "Remote submission UUID (if found on Yukon)", "Remote submission UUID",
+                                  "cloak-input w-full font-mono-cloak text-[11.5px]",
+                                )}
+                                {opInput("resolutionNote", 240, "Manual resolution note (optional)", "Manual resolution note")}
+                                <div className="flex flex-wrap gap-1.5">
+                                  {reconcileBtn}
+                                  <button type="button" className="cloak-btn-primary text-[11.5px]" disabled={opBusy || !validRemoteUuid}
+                                    onClick={() => void runOpsAction(op.opId, "resolve",
+                                      { opId: op.opId, remoteSubmissionId: trimmedRemoteId, resolutionNote: opDraft.resolutionNote },
+                                      "Linked remote ID; refresh history.").then((ok) => { if (ok) clearDraft(); })}>Link remote ID</button>
+                                  <button type="button" className="cloak-btn-secondary text-err text-[11.5px]" disabled={opBusy}
+                                    onClick={() => void runOpsAction(op.opId, "resolve",
+                                      { opId: op.opId, resolutionNote: opDraft.resolutionNote },
+                                      "Resolved as not submitted.").then((ok) => { if (ok) clearDraft(); })}>Mark not submitted</button>
+                                </div>
+                              </div>
+                            )}
+                            {(op.phase === "dispatched" || op.phase === "checkingSubmission") && reconcileBtn}
+                          </SubtlePanel>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
               {trackState.savedReceipt && (
@@ -596,11 +992,20 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       })}
                     </div>
                   )}
-                  <input value={resultQuery} onChange={(e) => setResultQuery(e.target.value)} placeholder="Filter by solver or receipt ID" aria-label="Search submissions" className="cloak-input w-full text-[12px]" />
-                  <div className="space-y-2 max-h-[380px] overflow-auto">
-                    {trackState.history.submissions.filter((r) => receiptMatches(r, resultQuery)).slice(0, 30).map((row) => (
+                  <YukonInlineFilter
+                    placeholder="Filter by solver or receipt ID" ariaLabel="Search submissions"
+                    value={resultQuery} onChange={setResultQuery}
+                    shown={matchedSubs.length} total={trackState.history.submissions.length} alwaysVisible
+                  />
+                  <div className="space-y-2 max-h-[380px] overflow-auto pr-0.5">
+                    {matchedSubs.map((row) => (
                       <SubtlePanel key={row.id} className="space-y-1.5 text-[12px]">
-                        <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold">{row.solver} · {row.decision}</span><span className="tabular-nums text-sec">{row.score ?? "Unavailable"}{unitSuffix} · {row.promotionStatus ?? "Unreported"}</span></div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span dir="auto" className="min-w-0 font-semibold break-words">{row.solver} · {row.decision}</span>
+                          <span className="tabular-nums text-sec">
+                            {row.score ?? "Unavailable"}{unitSuffix} · {row.promotionStatus ?? "Unreported"}
+                          </span>
+                        </div>
                         <p className="text-[11px] font-mono-cloak text-sec">Submitted {row.submittedRev ? row.submittedRev.slice(0, 8) : "—"} → Evaluated {row.evaluatedRev ? row.evaluatedRev.slice(0, 8) : "—"} → {row.decision}{row.promotedRev ? ` (${row.promotedRev.slice(0, 8)})` : ""}</p>
                         {row.claimedScoreText && <p className="text-[11.5px] text-sec tabular-nums">Claimed {row.claimedScoreText} vs Official {row.score ?? "Unavailable"}</p>}
                         <div className="flex flex-wrap gap-2">
@@ -626,13 +1031,29 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
             </Disclosure>
             <div className="flex flex-wrap gap-2 pt-1">{extBtn("Yukon website", "https://www.yukon.org/")}{extBtn("Regents Yukon guide", "https://regents.sh/keyfleet/skills/yukon/SKILL.md")}</div>
             <div className="pt-2 border-t border-hairline flex flex-wrap items-center gap-2">
-              <InlineConfirmButton label="Clear saved Yukon data…" confirmLabel="Confirm clear" className="cloak-btn-secondary text-err text-[12px]" onConfirm={() => {
-                cancelInFlight("Saved Yukon data cleared. Active submission recovery records, if any, are preserved.");
-                opsToken.current += 1; draftToken.current += 1;
-                localStorage.removeItem(YUKON_CACHE_KEY);
-                setCache(emptyCache()); setSaveError(false); setStagedOps([]); setOpDrafts({}); setTrialDrafts({}); setDraft({ hyp: "", target: "", base: "" });
-                void cloakIpc.yukonOps("clear_local", {}).catch(() => {});
-              }} />
+              <InlineConfirmButton
+                label="Clear saved Yukon data…"
+                confirmLabel="Confirm clear"
+                className="cloak-btn-secondary text-err text-[12px]"
+                onConfirm={() => {
+                  cancelInFlight("Saved Yukon data cleared. Active submission recovery records, if any, are preserved.");
+                  opsToken.current += 1;
+                  draftToken.current += 1;
+                  ledgerToken.current += 1;
+                  deletedLedgerIds.current.clear();
+                  resetInlineFilters();
+                  localStorage.removeItem(YUKON_CACHE_KEY);
+                  const cleared = emptyCache();
+                  cacheRef.current = cleared;
+                  setCache(cleared);
+                  setSaveError(false);
+                  setStagedOps([]);
+                  setOpDrafts({});
+                  setTrialDrafts({});
+                  setDraft({ hyp: "", target: "", base: "" });
+                  void cloakIpc.yukonOps("clear_local", {}).catch(() => {});
+                }}
+              />
             </div>
           </div>
         </SectionCard>

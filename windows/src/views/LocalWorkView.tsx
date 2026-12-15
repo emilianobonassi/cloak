@@ -173,10 +173,17 @@ const LabeledInput = ({ label, value, placeholder, testId, cls = "", type = "tex
   );
 };
 
-export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatAvailable, onOpenGeneral, onOpenFunds, onOpenInChat, onStartTor, onAnnounce }: {
-  state: AppStateSnapshot; phase3Status: Phase3RuntimeStatusDto | null; requestedTab?: { tab: LocalWorkTab; seq: number } | null;
+export function LocalWorkView({
+  state, phase3Status, requestedTab, setTab, chatAvailable, onOpenGeneral, onOpenFunds,
+  onOpenApps, onOpenModels, onOpenCloud, onOpenInChat, onStartTor, onAnnounce,
+}: {
+  state: AppStateSnapshot; phase3Status: Phase3RuntimeStatusDto | null;
+  requestedTab?: { tab: LocalWorkTab; seq: number } | null;
   setTab: (tab: LocalWorkTab) => void; chatAvailable: boolean;
-  onOpenGeneral: () => void; onOpenFunds: () => void; onOpenInChat: (promptSeed: string, source?: "taskmarket") => void; onStartTor: () => void; onAnnounce: (msg: string) => void;
+  onOpenGeneral: () => void; onOpenFunds: () => void;
+  onOpenApps?: () => void; onOpenModels?: () => void; onOpenCloud?: () => void;
+  onOpenInChat: (promptSeed: string, source?: "taskmarket") => void;
+  onStartTor: () => void; onAnnounce: (msg: string) => void;
 }) {
   const tab = requestedTab?.tab ?? "taskmarket";
   const [subTab, setSubTab] = useState<TmSubTab>("earn");
@@ -871,7 +878,12 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       )}
 
       {tab === "yukon" && (
-        <YukonView state={state} phase3Status={phase3Status} chatAvailable={chatAvailable} onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onOpenInChat={(draft) => onOpenInChat(draft)} onAnnounce={onAnnounce} />
+        <YukonView
+          state={state} phase3Status={phase3Status} chatAvailable={chatAvailable}
+          onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onOpenFunds={onOpenFunds}
+          onOpenApps={onOpenApps} onOpenModels={onOpenModels} onOpenCloud={onOpenCloud}
+          onOpenInChat={(draft) => onOpenInChat(draft)} onAnnounce={onAnnounce}
+        />
       )}
 
       {tab === "pearl" && (

@@ -6,10 +6,204 @@ import {
   getPreviewConfig,
   previewRpc as basePreviewRpc,
   setPreviewConfig,
+  type BreakDataset,
   type PreviewConfig,
   type PreviewOs,
 } from "./breakUiFixtures";
 import { buildTaskmarketFixtureBundle } from "./taskmarketBreakUiFixtures";
+import {
+  YUKON_CACHE_KEY,
+  type YukonCache,
+  type YukonCheckoutInspectReply,
+  type YukonReceipt,
+  type YukonSharedLedgerEntry,
+  type YukonSubmissionOp,
+  type YukonTrack,
+} from "../../src/lib/yukon";
+
+interface YukonPreviewBundle {
+  tracks: YukonTrack[];
+  cache: YukonCache;
+  ops: YukonSubmissionOp[];
+  ledger: YukonSharedLedgerEntry[];
+  inspection: YukonCheckoutInspectReply;
+}
+
+function buildYukonFixtureBundle(dataset: BreakDataset): YukonPreviewBundle {
+  const isW = dataset === "worst" || dataset === "huge";
+  const count = dataset === "empty" ? 0 : dataset === "one" ? 1 : dataset === "huge" ? 1_000 : isW ? 4 : 2;
+  const evalUuid = "11111111-1111-4111-8111-111111111111";
+  const nowIso = new Date().toISOString();
+  const tracks: YukonTrack[] = Array.from({ length: count }, (_, i) => {
+    const id = `7fad96f1-b6aa-4799-9fa9-${String(i + 1).padStart(12, "0")}`;
+    const pareto = isW && i === 0;
+    return {
+      id, name: isW && i === 0 ? "northwind/benachrichtigungseinstellungen-pareto-v12" : `regents/kernel-bench-${i + 1}`,
+      status: i === 2 ? "paused" : "open",
+      title: isW && i === 0
+        ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى <script>alert(1)</script> [Pareto]"
+        : `labinius.fast Benchmark #${i + 1}`,
+      requirements: isW
+        ? "Ubuntu 24.04 x86_64 AVX-512 · bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+        : "Ubuntu 24.04 x86_64",
+      measure: pareto ? "Multiple objectives · Pareto" : "Median of five trials · ms · lower wins",
+      evalKey: pareto ? `${evalUuid}:pareto:-+` : `${evalUuid}:scalar:-`,
+      page: `bench-${i + 1}`, pilot: i % 2 === 0 ? "x86" : "inkling",
+      description: isW ? "Đặng Thị Ngọc Hân · 王秀英 · Paramètres de confidentialité et de sécurité." : "Minimize median prover wall time.",
+      sourceUrl: "https://github.com/Layr-Labs/labinius-fast-challenge",
+      closesAt: isW && i === 1 ? "2024-01-01T00:00:00Z" : "2028-01-01T00:00:00Z",
+      crypto: i % 3 === 0, linuxRequired: i % 2 === 0, canInspect: true,
+      editablePaths: ["solution/src/lib.rs"],
+      objectives: pareto ? [{ name: "Latency (ms)", direction: "-" }, { name: "Recall", direction: "+" }] : null,
+      maxSubmissionBytes: 16_777_216, bestScoreValue: isW && i === 0 ? 12.345 : 18.4, higherIsBetter: false,
+      summaryLines: [isW ? "Catalog best · 12.345 ms · 1,284 submissions" : "Catalog best · 18.4 ms"],
+      ruleLines: [{ text: "Deterministic output required.", mono: false }],
+    };
+  });
+  const first = tracks[0];
+  const fileCount = dataset === "one" ? 1 : isW ? 80 : 3;
+  const inspection: YukonCheckoutInspectReply = {
+    inspectedAt: nowIso, scopeLabel: isW ? "solution/benachrichtigungseinstellungen-v12" : "solution",
+    manifestSha256: "626ddcd8618c9b691a783655fd26c6a99abe8d63ea79d318229ad2627d7c900a", manifestVerified: true,
+    totalBytes: isW ? 18_000_000 : 4_096 * fileCount,
+    files: Array.from({ length: fileCount }, (_, i) => ({
+      id: `solution/src/kernel_${i}.rs`, digest: "a".repeat(64), bytes: 4_096, binary: false, executable: false,
+    })),
+    preflightFindings: dataset === "one"
+      ? [{ path: "solution/src/kernel_0.rs", line: 12, kind: "API Key" }]
+      : isW
+        ? Array.from({ length: 30 }, (_, i) => ({
+            path: `solution/src/secret_${i}.rs`,
+            line: i + 1,
+            kind: "Stripe Restricted Key",
+          }))
+        : [],
+  };
+  const byTrack: YukonCache["byTrack"] = {};
+  const ops: YukonSubmissionOp[] = [];
+  const ledger: YukonSharedLedgerEntry[] = [];
+  if (first) {
+    const subCount = dataset === "huge" ? 1_000 : dataset === "one" ? 1 : isW ? 40 : 4;
+    const submissions: YukonReceipt[] = Array.from({ length: subCount }, (_, i) => ({
+      id: `20000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, benchmarkId: first.id,
+      solver: isW && i === 0
+        ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com · 👩🏽‍💻 Priya"
+        : isW && i === 1
+          ? "Đặng Thị Ngọc Hân · نور الهدى"
+          : `solver-${i + 1}`,
+      decision: i === 0 ? "Accepted" : i === 1 ? "Rejected" : "Pending", createdAt: "2026-12-14T08:00:00Z",
+      promotionStatus: i === 0 ? "promoted" : null, score: isW && i === 1 ? null : `${12 + i}.4`,
+      scoreValue: isW && i === 1 ? null : 12 + i + 0.4, claimedScoreText: i === 0 ? "11.98" : null,
+      isAccepted: i === 0,
+      submittedRev: "abcdef0123456789",
+      evaluatedRev: "fedcba9876543210",
+      promotedRev: i === 0 ? "1122334455667788" : null,
+      details: [],
+    }));
+    const frontier = submissions.slice(0, 6).filter((r) => r.scoreValue != null).map((r, idx) => ({
+      id: r.id,
+      solver: r.solver,
+      createdAt: r.createdAt,
+      scoreText: r.score ?? "—",
+      scoreValue: r.scoreValue!,
+      isRecord: idx === 0,
+      promoted: idx === 0,
+    }));
+    const paretoPoints = isW ? [
+      { id: submissions[0].id, solver: "northwind-extreme · نور الهدى", x: 12.3, y: 0.994, onFrontier: true, promoted: true },
+      { id: submissions[1]?.id ?? submissions[0].id, solver: "王秀英 · second", x: 18.2, y: 0.97, onFrontier: true, promoted: false },
+    ] : [];
+    const expCount = dataset === "one" ? 1 : isW ? 28 : 2;
+    const experiments = Array.from({ length: expCount }, (_, i) => ({
+      id: `30000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, createdAt: nowIso,
+      lens: (["profiler", "transfer", "systems", "contrarian"] as const)[i % 4],
+      hypothesis: isW && i === 0
+        ? "Benachrichtigungseinstellungen — <script>alert(1)</script> نور الهدى · fuse AVX-512 kernel"
+        : `Experiment #${i + 1}: reduce allocation churn`,
+      targetFile: "solution/src/lib.rs", baselineMs: 24.0, trialsMs: dataset === "one" ? [18.4] : [18.4, 18.1, 18.2, 18.0, 18.3],
+      status: (
+        i === 0 ? "Frontier win" : i === 1 ? "Dead end" : "Planned"
+      ) as YukonCache["byTrack"][string]["experiments"][number]["status"],
+      notes: isW && i === 0 ? "Observed via Cloak Incognito · Đặng Thị Ngọc Hân" : "", recordedBy: i === 0 ? "Claude Code" : null,
+    }));
+    ledger.push({
+      id: "40000000-0000-4000-8000-000000000001", trackId: first.id, createdAt: nowIso, lens: "systems",
+      hypothesis: "Agent-logged MCP hypothesis: hoist scratch buffer out of hot loop", targetFile: "solution/src/lib.rs",
+      baselineMs: 21.0, trialsMs: [17.9, 18.0, 17.8], status: "running", notes: "Logged via cloak_yukon_ledger", recordedBy: "Claude Code",
+    });
+    byTrack[first.id] = {
+      history: {
+        submissions,
+        leaderboard: {
+          leaderIds: submissions.slice(0, 3).map((s) => s.id),
+          evalKey: first.evalKey,
+          frontier,
+          paretoPoints,
+        },
+      },
+      resultsDate: nowIso,
+      savedReceipt: isW
+        ? {
+            receipt: { ...submissions[0], decision: "Pending", score: "13.0" },
+            savedAt: nowIso,
+            lastSeenAt: nowIso,
+            missingSince: null,
+          }
+        : undefined,
+      inspections: [inspection], experiments,
+    };
+    const hugeStaged: Array<[string, string | null, string | null, boolean]> =
+      dataset === "huge" ? Array.from({ length: 8 }, () => ["staged", null, null, false]) : [];
+    const phaseSpecs: Array<[string, string | null, string | null, boolean]> = dataset === "one"
+      ? [["staged", null, null, false]]
+      : isW
+        ? [
+            ["needsAttention", "org-enterprise/deepseek-r1-benachrichtigungseinstellungen", "claude-code", false],
+            ["approved", "claude-sonnet-4", "claude", true],
+            ["pendingOwnerApproval", "qwen3.5-35b-a3b · نور الهدى", "codex", false],
+            ["staged", null, null, false],
+            ["checkingSubmission", "claude-sonnet-4", "claude", false],
+            ["promoted", "claude-sonnet-4", "claude", false],
+            ...hugeStaged,
+          ]
+        : [
+            ["pendingOwnerApproval", "claude-sonnet-4", "claude", false],
+            ["approved", "claude-sonnet-4", "claude", false],
+          ];
+    phaseSpecs.forEach(([phase, model, harness, expired], idx) => {
+      const approvalExpiry = expired ? "2024-01-01T00:00:00Z" : new Date(Date.now() + 240_000).toISOString();
+      const statusNote = expired
+        ? "Local approval expired — re-open for fresh review."
+        : phase === "needsAttention"
+          ? "No conclusive receipt found in public history. Verify on Yukon without re-sending."
+          : "Frozen locally.";
+      ops.push({
+        opId: `50000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+        createdAt: nowIso, updatedAt: nowIso, phase,
+        proposedBy: isW && idx === 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code",
+        trackId: first.id, trackName: first.name, trackTitle: first.title,
+        scopeLabel: isW && idx === 0 ? "solution/benachrichtigungseinstellungen-v12/lib.rs" : "solution",
+        manifestVerified: true, totalBytes: 4_096 * (idx + 1),
+        files: [{ id: "solution/src/lib.rs", digest: "a".repeat(64), bytes: 4_096, binary: false, executable: false }],
+        model, harness, publicNote: "Preview benchmark note", candidateSha256: `sha256:${"c".repeat(64)}`,
+        approval: phase === "approved" ? { expiresAtRfc3339: approvalExpiry } : null,
+        approvalDigest: phase === "approved" ? `sha256:${"d".repeat(64)}` : null,
+        dispatchCount: ["needsAttention", "checkingSubmission", "promoted"].includes(phase) ? 1 : 0,
+        statusNote,
+        nativeCliSubmitEnabled: false,
+      });
+    });
+  }
+  return {
+    tracks, ops, ledger, inspection,
+    cache: { tracks, catalogDate: dataset === "empty" ? undefined : nowIso, selectedId: first?.id, byTrack },
+  };
+}
+
+function seedYukonPreviewStorage(bundle: YukonPreviewBundle) {
+  if (typeof localStorage === "undefined") return;
+  try { localStorage.setItem(YUKON_CACHE_KEY, JSON.stringify(bundle.cache)); } catch { /* ignore */ }
+}
 
 export {
   getPreviewConfig as getUnifiedPreviewConfig,
@@ -23,6 +217,8 @@ export {
 
 const initial = getPreviewConfig();
 let tmBundle = buildTaskmarketFixtureBundle(initial.dataset, initial.os);
+let yukonBundle = buildYukonFixtureBundle(initial.dataset);
+seedYukonPreviewStorage(yukonBundle);
 
 export function setUnifiedPreviewConfig(patch: Partial<PreviewConfig> & { platform?: PreviewOs }): PreviewConfig {
   const current = getPreviewConfig();
@@ -33,6 +229,8 @@ export function setUnifiedPreviewConfig(patch: Partial<PreviewConfig> & { platfo
   };
   setPreviewConfig(next);
   tmBundle = buildTaskmarketFixtureBundle(next.dataset, next.os);
+  yukonBundle = buildYukonFixtureBundle(next.dataset);
+  seedYukonPreviewStorage(yukonBundle);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("cloak-break-ui-preset-changed", {
       detail: { dataset: next.dataset === "huge" ? "1000" : next.dataset, platform: next.os, dir: next.dir },
@@ -249,10 +447,95 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
   return wrap(deals[0] ?? { cleared: true });
 }
 
+function handleYukon(cmd: string, args: Record<string, unknown> = {}): unknown {
+  const nowIso = new Date().toISOString();
+  if (cmd === "open_yukon_url") return undefined;
+  if (cmd === "yukon_preflight_scan") {
+    const req = (args.request ?? {}) as { notes?: string };
+    return { findings: [], scrubbedNotes: req.notes ?? null, scrubbedCount: 0 };
+  }
+  if (cmd === "yukon_inspect_checkout") return structuredClone(yukonBundle.inspection);
+  if (cmd === "yukon_read") {
+    const req = (args.request ?? {}) as { op?: string; trackId?: string };
+    if (req.op === "cancel") return { kind: "cancelled" };
+    if (req.op === "catalog") return { kind: "catalog", tracks: structuredClone(yukonBundle.tracks), fetchedAt: nowIso };
+    if (req.op === "history") {
+      const ts = req.trackId ? yukonBundle.cache.byTrack[req.trackId] : undefined;
+      return {
+        kind: "history", trackId: req.trackId ?? "", fetchedAt: nowIso,
+        submissions: structuredClone(ts?.history?.submissions ?? []),
+        leaderboard: structuredClone(ts?.history?.leaderboard ?? { leaderIds: [], evalKey: "", frontier: [], paretoPoints: [] }),
+      };
+    }
+    return { kind: "cancelled" };
+  }
+  if (cmd === "yukon_ops") {
+    const action = String(args.action ?? ""), p = (args.payload ?? {}) as Record<string, unknown>;
+    if (action === "list") {
+      const tid = typeof p.trackId === "string" ? p.trackId : null;
+      return { ops: structuredClone(tid ? yukonBundle.ops.filter((o) => o.trackId === tid) : yukonBundle.ops) };
+    }
+    if (action === "ledger_list") {
+      const tid = typeof p.trackId === "string" ? p.trackId.toLowerCase() : null;
+      return { entries: structuredClone(tid ? yukonBundle.ledger.filter((e) => e.trackId.toLowerCase() === tid) : yukonBundle.ledger) };
+    }
+    if (action === "ledger_upsert") {
+      const entry = p as unknown as YukonSharedLedgerEntry;
+      const idx = yukonBundle.ledger.findIndex((e) => e.id === entry.id);
+      if (idx >= 0) yukonBundle.ledger[idx] = structuredClone(entry); else yukonBundle.ledger.unshift(structuredClone(entry));
+      return { entry: structuredClone(entry) };
+    }
+    if (action === "ledger_delete") {
+      const eid = String(p.entryId ?? "");
+      const before = yukonBundle.ledger.length;
+      yukonBundle.ledger = yukonBundle.ledger.filter((e) => e.id !== eid);
+      return { deleted: yukonBundle.ledger.length < before };
+    }
+    if (action === "stage") {
+      const insp = (p.inspection ?? yukonBundle.inspection) as YukonCheckoutInspectReply;
+      const op: YukonSubmissionOp = {
+        opId: crypto.randomUUID(), createdAt: nowIso, updatedAt: nowIso, phase: "staged", proposedBy: "Owner",
+        trackId: String(p.trackId ?? ""), trackName: String(p.trackName ?? ""), trackTitle: String(p.trackTitle ?? "Track"),
+        scopeLabel: insp.scopeLabel, manifestVerified: insp.manifestVerified, totalBytes: insp.totalBytes, files: insp.files,
+        publicNote: "", candidateSha256: `sha256:${"e".repeat(64)}`, dispatchCount: 0, nativeCliSubmitEnabled: false,
+        statusNote: "Frozen locally in preview.",
+      };
+      yukonBundle.ops.unshift(op);
+      return { op: structuredClone(op) };
+    }
+    if (action === "clear_local") {
+      const before = yukonBundle.ops.length;
+      yukonBundle.ops = yukonBundle.ops.filter((o) => o.dispatchCount > 0);
+      yukonBundle.ledger = [];
+      return { cleared: before - yukonBundle.ops.length };
+    }
+    const target = yukonBundle.ops.find((o) => o.opId === p.opId);
+    if (!target) throw new Error("Proposal not found in preview.");
+    if (action === "propose") {
+      target.model = String(p.model ?? ""); target.harness = String(p.harness ?? ""); target.publicNote = String(p.publicNote ?? "");
+      target.phase = "pendingOwnerApproval"; target.approval = null; target.approvalDigest = null;
+    } else if (action === "approve") {
+      target.phase = "approved"; target.approval = { expiresAtRfc3339: new Date(Date.now() + 300_000).toISOString() };
+      target.approvalDigest = `sha256:${"f".repeat(64)}`;
+    } else if (action === "withdraw") {
+      target.phase = "withdrawn";
+    } else if (action === "resolve") {
+      target.phase = p.remoteSubmissionId ? "checkingSubmission" : "cancelled";
+      if (typeof p.remoteSubmissionId === "string") target.remoteSubmissionId = p.remoteSubmissionId;
+    }
+    target.updatedAt = nowIso;
+    return { op: structuredClone(target) };
+  }
+  throw new Error(`Unsupported Yukon preview command: ${cmd}`);
+}
+
 export function previewRpc<TRes>(cmd: string, args?: Record<string, unknown>): TRes {
   if (cmd === "regents_companion") return "idle" as TRes;
   if (cmd === "regents_work" || cmd === "regents_agent" || cmd === "open_regents_url") throw new Error("Open Regents in the Cloak desktop app.");
-  if (cmd === "yukon_read" || cmd === "yukon_preflight_scan" || cmd === "yukon_inspect_checkout" || cmd === "yukon_ops" || cmd === "open_yukon_url") throw new Error("Open Yukon in the Cloak desktop app.");
+  const yukonCmds = ["yukon_read", "yukon_preflight_scan", "yukon_inspect_checkout", "yukon_ops", "open_yukon_url"];
+  if (yukonCmds.includes(cmd)) {
+    return handleYukon(cmd, args) as TRes;
+  }
   if (cmd === "taskmarket_action") {
     const cfg = getPreviewConfig();
     const appState = basePreviewRpc<T.AppStateSnapshot>("get_app_state");

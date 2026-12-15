@@ -190,7 +190,7 @@ public struct YukonExperiment: Codable, Identifiable, Equatable, Sendable {
     public var hypothesis, targetFile, notes: String
     public var baselineMs: Double?
     public var trialsMs: [Double]
-    public var observedModel, observedRoute: String?
+    public var observedModel, observedRoute, recordedBy: String?
     public var observedSpendMicroUSD: UInt64
     public var status: Status
 
@@ -198,7 +198,7 @@ public struct YukonExperiment: Codable, Identifiable, Equatable, Sendable {
         id: UUID = UUID(), createdAt: Date = .now, lens: YukonLens = .profiler,
         hypothesis: String, targetFile: String = "", baselineMs: Double? = nil,
         trialsMs: [Double] = [], observedModel: String? = nil, observedRoute: String? = nil,
-        observedSpendMicroUSD: UInt64 = 0, status: Status = .planned, notes: String = ""
+        recordedBy: String? = nil, observedSpendMicroUSD: UInt64 = 0, status: Status = .planned, notes: String = ""
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -209,6 +209,7 @@ public struct YukonExperiment: Codable, Identifiable, Equatable, Sendable {
         self.trialsMs = trialsMs
         self.observedModel = observedModel
         self.observedRoute = observedRoute
+        self.recordedBy = recordedBy
         self.observedSpendMicroUSD = observedSpendMicroUSD
         self.status = status
         self.notes = notes
@@ -316,21 +317,222 @@ public struct YukonSubmissionOpDTO: Codable, Identifiable, Equatable, Sendable {
         guard phase == "approved", let raw = approval?.expiresAtRfc3339, let exp = yukonDate(raw) else { return false }
         return exp <= now
     }
-    public var phaseLabel: String {
-        switch phase {
-        case "staged": "Staged"
-        case "pendingOwnerApproval": "Awaiting review"
-        case "approved": "Approved locally"
-        case "dispatched": "Dispatched"
-        case "checkingSubmission": "Checking receipt"
-        case "needsAttention": "Needs attention"
-        case "accepted": "Accepted"
-        case "rejected": "Rejected"
-        case "promoted": "Promoted"
-        case "cancelled": "Cancelled"
-        case "withdrawn": "Withdrawn"
-        default: "Unknown"
+    private static let phaseLabels: [String: String] = [
+        "staged": "Staged", "pendingOwnerApproval": "Awaiting review", "approved": "Approved locally",
+        "dispatched": "Dispatched", "checkingSubmission": "Checking receipt", "needsAttention": "Needs attention",
+        "accepted": "Accepted", "rejected": "Rejected", "promoted": "Promoted", "cancelled": "Cancelled", "withdrawn": "Withdrawn",
+    ]
+    public var phaseLabel: String { Self.phaseLabels[phase] ?? "Unknown" }
+}
+
+public struct YukonSharedLedgerEntryDTO: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let trackId: String
+    public let createdAt: String
+    public let lens: String
+    public let hypothesis: String
+    public let targetFile: String
+    public let status: String
+    public let notes: String
+    public let baselineMs: Double?
+    public let trialsMs: [Double]
+    public let recordedBy: String?
+    private static let statusPairs: [(YukonExperiment.Status, String)] = [
+        (.planned, "planned"),
+        (.running, "running"),
+        (.deadEnd, "deadEnd"),
+        (.win, "win"),
+        (.promoted, "promoted"),
+    ]
+    public init(from exp: YukonExperiment, trackID: UUID) {
+        self.id = exp.id
+        self.trackId = trackID.uuidString.lowercased()
+        self.createdAt = exp.createdAt.ISO8601Format()
+        self.lens = exp.lens.rawValue
+        self.hypothesis = exp.hypothesis
+        self.targetFile = exp.targetFile
+        self.baselineMs = exp.baselineMs
+        self.trialsMs = exp.validTrialsMs
+        self.notes = exp.notes
+        self.recordedBy = exp.recordedBy
+        self.status = Self.statusPairs.first { $0.0 == exp.status }?.1 ?? "planned"
+    }
+    public func toExperiment() -> YukonExperiment {
+        YukonExperiment(
+            id: id,
+            createdAt: yukonDate(createdAt) ?? .now,
+            lens: YukonLens(rawValue: lens) ?? .profiler,
+            hypothesis: hypothesis,
+            targetFile: targetFile,
+            baselineMs: baselineMs,
+            trialsMs: trialsMs,
+            recordedBy: recordedBy,
+            status: Self.statusPairs.first { $0.1 == status }?.0 ?? .planned,
+            notes: notes
+        )
+    }
+}
+
+public struct YukonActionStep: Identifiable, Equatable, Sendable {
+    public enum State: String, Equatable, Sendable {
+        case ready
+        case needsAction
+        case blocked
+        case unavailable
+    }
+    public enum Target: Equatable, Sendable {
+        case openGeneral
+        case refreshCatalog
+        case refreshResults
+        case openChallenges
+        case openRuns
+        case openSubmissions
+        case openConnectedApps
+        case openLocalModels
+        case openCloudAI
+        case openPrivateFunds
+        case openYukonSetup
+    }
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let state: State
+    public let ctaLabel: String?
+    public let ctaTarget: Target?
+}
+
+public enum YukonActionGraph {
+    public struct Context: Sendable {
+        public var online = false
+        public var needsTor = false
+        public var hasCatalog = false
+        public var selectedInCatalog = false
+        public var canPreflightInspect = false
+        public var blockedMessage: String?
+        public var evaluationIssue: String?
+        public var yukonCLIPath: String?
+        public var selectedTrack: YukonTrack?
+        public var currentCandidate: YukonCandidate?
+        public var stagedOps: [YukonSubmissionOpDTO] = []
+        public var gatewayOpen = false
+        public var preferredAppRegistered = false
+        public var preferredAppPaused = false
+        public var spendCapSet = false
+        public var spendCorrupt = false
+        public var privateMaskOn = true
+        public var stealthWanted = false
+        public var stealthRouteReady = false
+        public var privateFundsReady = false
+        public var now: Date = .now
+        public init() {}
+    }
+
+    public static func evaluate(_ c: Context) -> [YukonActionStep] {
+        func mk(
+            _ id: String, _ title: String, _ detail: String,
+            _ st: YukonActionStep.State, _ cta: String? = nil, _ tgt: YukonActionStep.Target? = nil
+        ) -> YukonActionStep { .init(id: id, title: title, detail: detail, state: st, ctaLabel: cta, ctaTarget: tgt) }
+        func pl(_ n: Int, _ s: String, _ p: String) -> String { n == 1 ? "1 \(s)" : "\(n.formatted()) \(p)" }
+
+        let access: YukonActionStep = if let blocked = c.blockedMessage {
+            mk("access", "Public catalog & results", "\(blocked) Offline pre-flight and ledger still work.",
+               .blocked, "Open Settings…", .openGeneral)
+        } else if c.needsTor {
+            mk("access", "Public catalog & results", "Start Tor to read public Yukon data (no account or funds needed).",
+               .blocked, "Open Settings…", .openGeneral)
+        } else if !c.hasCatalog {
+            mk("access", "Public catalog & results", "No catalog saved yet. Refresh challenges (no account or funds needed).",
+               .needsAction, "Refresh challenges", .refreshCatalog)
+        } else {
+            mk("access", "Public catalog & results", "Ready — browsing and offline pre-flight need no account or funds.", .ready)
         }
+        let trackStep: YukonActionStep = {
+            guard let t = c.selectedTrack else {
+                return mk("track", "Choose a benchmark track", "Pick a track in Challenges for pre-flight, ledger, and rankings.",
+                          .needsAction, "Choose track", .openChallenges)
+            }
+            if !c.selectedInCatalog {
+                return mk("track", "Selected track", "Track missing from current catalog. Refresh challenges first.",
+                          .blocked, "Refresh challenges", .refreshCatalog)
+            }
+            if let issue = c.evaluationIssue {
+                return mk("track", "Track rankings", issue, .needsAction, "Refresh results", .refreshResults)
+            }
+            let closed = t.state(at: c.now) == "Closed"
+            if let cand = c.currentCandidate {
+                guard let hits = cand.preflightFindings else {
+                    return mk("preflight", "Local pre-flight", "Older inventory lacks a Privacy Shield scan. Re-inspect to freeze.",
+                              .needsAction, "Open Runs", .openRuns)
+                }
+                if !hits.isEmpty {
+                    let msg = "Blocked by \(pl(hits.count, "flagged secret", "flagged secrets")). Remove secrets and re-inspect."
+                    return mk("preflight", "Local pre-flight", msg, .blocked, "Open Runs", .openRuns)
+                }
+                if let maxB = t.maxSubmissionBytes, UInt64(cand.totalBytes) > maxB {
+                    let over = (UInt64(cand.totalBytes) - maxB).formatted()
+                    return mk("preflight", "Upload byte budget", "Over track upload limit by \(over) bytes. Trim files and re-inspect.",
+                              .blocked, "Open Runs", .openRuns)
+                }
+                if closed {
+                    return mk("preflight", "Track deadline passed", "Local archive is clean, but approval is blocked on closed tracks.",
+                              .blocked, "Choose track", .openChallenges)
+                }
+                return mk("preflight", "Local pre-flight", "Clean inventory within upload budget — ready to freeze for review.", .ready)
+            }
+            if c.canPreflightInspect {
+                let d = closed ? "Track is closed; you can still inspect locally for archival research."
+                    : "Inspect your local checkout to hash files, check byte budget, and scan for secrets offline."
+                return mk("preflight", "Local pre-flight", d, .needsAction, "Open Runs", .openRuns)
+            }
+            return mk("preflight", "Local pre-flight", "Track declared no editablePaths for local pre-flight.", .unavailable)
+        }()
+        let agentReasons = [
+            (!c.gatewayOpen, "gateway closed or paused"), (!c.preferredAppRegistered, "agent not uniquely connected"),
+            (c.preferredAppPaused, "agent paused"), (!c.spendCapSet, "daily spend cap off"),
+            (c.spendCorrupt, "spend ledger needs attention"), (!c.privateMaskOn, "Private Data Mask off"),
+        ].compactMap { $0.0 ? $0.1 : nil }
+        let agentStep: YukonActionStep = if !agentReasons.isEmpty {
+            mk("agent", "Coding agent & Incognito",
+               "Needs setup before agent runs: \(agentReasons.joined(separator: ", ")). Local Models run at $0 offline.",
+               .needsAction, "Connected Apps", .openConnectedApps)
+        } else if c.stealthWanted && !c.stealthRouteReady {
+            mk("agent", "Stealth cloud route", "Stealth cloud is on, but route is not TEE/ZDR or Local.",
+               .needsAction, "Cloud AI", .openCloudAI)
+        } else {
+            mk("agent", "Coding agent & inference",
+               c.privateFundsReady ? "Cloak Incognito, guardrails, and Private Funds ready."
+                   : "Cloak Incognito ready. Local Models run at $0 or open Private Funds for cloud R&D.",
+               .ready, c.privateFundsReady ? nil : "Local Models", c.privateFundsReady ? nil : .openLocalModels)
+        }
+        let attention = c.stagedOps.filter { $0.phase == "needsAttention" }.count
+        let expired = c.stagedOps.filter { $0.isApprovalExpired(at: c.now) }.count
+        let pending = c.stagedOps.filter { $0.phase == "pendingOwnerApproval" }.count
+        let staged = c.stagedOps.filter { $0.phase == "staged" }.count
+        let opsStep: YukonActionStep = if attention > 0 {
+            mk("ops", "Submission recovery",
+               "\(pl(attention, "attempt needs", "attempts need")) manual reconciliation against Yukon history (never auto-retrying).",
+               .blocked, "Review submissions", .openSubmissions)
+        } else if expired > 0 {
+            mk("ops", "Expired local approval",
+               "\(pl(expired, "local approval expired", "local approvals expired")). Re-open in Submissions for fresh review.",
+               .needsAction, "Review submissions", .openSubmissions)
+        } else if pending > 0 {
+            mk("ops", "Owner review waiting",
+               "\(pl(pending, "proposal awaits", "proposals await")) your explicit approval in Submissions.",
+               .needsAction, "Review submissions", .openSubmissions)
+        } else if staged > 0 {
+            mk("ops", "Staged candidate",
+               "\(pl(staged, "frozen candidate needs", "frozen candidates need")) explicit model/harness attribution before review.",
+               .needsAction, "Review submissions", .openSubmissions)
+        } else if c.yukonCLIPath == nil {
+            mk("ops", "External Yukon submission",
+               "Yukon CLI not detected. Browsing & pre-flight work without it; set up yukon.org when ready to submit.",
+               .unavailable, c.online ? "Yukon setup" : nil, c.online ? .openYukonSetup : nil)
+        } else {
+            mk("ops", "Managed CLI submit",
+               "Unavailable until trace capture can be verified off. Freeze & review locally in Cloak, then submit manually.", .unavailable)
+        }
+        return [access, trackStep, agentStep, opsStep]
     }
 }
 
