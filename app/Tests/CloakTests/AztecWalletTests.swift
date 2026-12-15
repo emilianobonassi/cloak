@@ -979,12 +979,20 @@ struct AztecWalletTests {
         #expect(pl.classIdHex == "0x" + String(repeating: "bb", count: 32))
         #expect(pl.fallbackKeyHashHex == "0x" + String(repeating: "cc", count: 32))
 
-        // Funding quote caps (< $2,500 early-launch, <= $5,000 policy limit, USDC auto-swap disclosure)
+        // Funding quote caps (strict < $2,500 early-launch, <= $5,000 policy limit, USDC auto-swap disclosure)
         let smallUSDC = try #require(ZkMoneyFundingQuote.evaluate(asset: .usdc, amountDecimal: "250.50"))
         #expect(smallUSDC.amountAtomic == "250500000")
         #expect(smallUSDC.withinEarlyLaunchCap)
         #expect(smallUSDC.withinPolicyLimit)
         #expect(smallUSDC.disclosure.contains("Curve 3Pool"))
+
+        let justUnderCapDAI = try #require(ZkMoneyFundingQuote.evaluate(asset: .dai, amountDecimal: "2499.50"))
+        #expect(justUnderCapDAI.withinEarlyLaunchCap)
+        #expect(justUnderCapDAI.withinPolicyLimit)
+
+        let exactCapDAI = try #require(ZkMoneyFundingQuote.evaluate(asset: .dai, amountDecimal: "2500"))
+        #expect(!exactCapDAI.withinEarlyLaunchCap)
+        #expect(exactCapDAI.withinPolicyLimit)
 
         let mediumDAI = try #require(ZkMoneyFundingQuote.evaluate(asset: .dai, amountDecimal: "3000"))
         #expect(!mediumDAI.withinEarlyLaunchCap)
@@ -993,9 +1001,37 @@ struct AztecWalletTests {
         let overLimitDAI = try #require(ZkMoneyFundingQuote.evaluate(asset: .dai, amountDecimal: "5500"))
         #expect(!overLimitDAI.withinEarlyLaunchCap)
         #expect(!overLimitDAI.withinPolicyLimit)
+
+        // P0-1 & P0-2: Testnet/Sandbox L2 addresses never leak into Mainnet v3 links and cross-network sends are blocked
+        let fakeTestnetAddr = "0x" + String(repeating: "ab", count: 32)
+        #expect(ZkMoneyLinkCodec.safeMainnetRequesterAddress(accountAddress: fakeTestnetAddr, activeNetwork: .testnet, mainnetEnabled: true) == nil)
+        #expect(ZkMoneyLinkCodec.safeMainnetRequesterAddress(accountAddress: fakeTestnetAddr, activeNetwork: .sandbox, mainnetEnabled: true) == nil)
+        #expect(ZkMoneyLinkCodec.safeMainnetRequesterAddress(accountAddress: fakeTestnetAddr, activeNetwork: .mainnet, mainnetEnabled: false) == nil)
+        #expect(ZkMoneyLinkCodec.safeMainnetRequesterAddress(accountAddress: fakeTestnetAddr, activeNetwork: .mainnet, mainnetEnabled: true) == fakeTestnetAddr)
+
+        let safeLink = try #require(ZkMoneyLinkCodec.encodeV3RequestLink(
+            requesterTag: "alice.zk.money",
+            amountAtomic: "1000000000000000000",
+            requesterAddress: ZkMoneyLinkCodec.safeMainnetRequesterAddress(accountAddress: fakeTestnetAddr, activeNetwork: .testnet)
+        ))
+        if case .request(let safeDecoded) = ZkMoneyLinkCodec.inspect(urlString: safeLink) {
+            #expect(safeDecoded.requesterAddress == nil)
+        } else {
+            Issue.record("Expected decoded .request for safe v3 link")
+        }
+
+        #expect(!ZkMoneyLinkCodec.isTargetNetworkCompatible(requestNetworkId: "mainnet", activeNetwork: .testnet, mainnetEnabled: false))
+        #expect(!ZkMoneyLinkCodec.isTargetNetworkCompatible(requestNetworkId: "mainnet", activeNetwork: .sandbox, mainnetEnabled: true))
+        #expect(!ZkMoneyLinkCodec.isTargetNetworkCompatible(requestNetworkId: "mainnet", activeNetwork: .mainnet, mainnetEnabled: false))
+        #expect(ZkMoneyLinkCodec.isTargetNetworkCompatible(requestNetworkId: "mainnet", activeNetwork: .mainnet, mainnetEnabled: true))
+        #expect(ZkMoneyLinkCodec.isTargetNetworkCompatible(requestNetworkId: "testnet", activeNetwork: .testnet, mainnetEnabled: false))
+        #expect(!ZkMoneyLinkCodec.isHandleSendCompatible(activeNetwork: .testnet, mainnetEnabled: true))
+        #expect(!ZkMoneyLinkCodec.isHandleSendCompatible(activeNetwork: .sandbox, mainnetEnabled: true))
+        #expect(!ZkMoneyLinkCodec.isHandleSendCompatible(activeNetwork: .mainnet, mainnetEnabled: false))
+        #expect(ZkMoneyLinkCodec.isHandleSendCompatible(activeNetwork: .mainnet, mainnetEnabled: true))
     }
 
-    @Test("ZkMoneyL1Client verifies Oxide TeeRegistry PCR0_HASH and resolves NameRegistry handles over JSON-RPC")
+    @Test("ZkMoneyL1Client verifies Oxide TeeRegistry PCR0_HASH, resolves available handles, and marks owned-without-metadata as non-available")
     func zkMoneyL1ClientOxideAndHandleResolution() async throws {
         // 1. Verify Oxide TeeRegistry.PCR0_HASH() matching pinned expectedPCR0HashHex
         let pcrHex = ZkMoneyProfile.expectedPCR0HashHex
@@ -1024,6 +1060,25 @@ struct AztecWalletTests {
         } else {
             Issue.record("Expected .available handle lookup")
         }
+
+        // 3. P1-1: Verify non-zero ownerOf + false hasUserRecord returns .registeredPendingMetadata (NEVER .available)
+        let ownerWord = "0x00000000000000000000000011223344556677889900aabbccddeeff11223344"
+        let seqResponses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"\(ownerWord)\"}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"\(zeroWord)\"}",
+        ]
+        let ownedServer = try LoopbackHTTPFixtureServer(responses: seqResponses)
+        defer { ownedServer.stop() }
+        let ownedURL = try #require(URL(string: "http://127.0.0.1:\(ownedServer.port)"))
+        let ownedLookup = try await ZkMoneyL1Client.resolveHandle("taken.zk.money", rpcURL: ownedURL, session: session)
+        if case .registeredPendingMetadata(let bare, let handle, let l1Owner, let nh) = ownedLookup {
+            #expect(bare == "taken")
+            #expect(handle == "taken.zk.money")
+            #expect(l1Owner == "0x11223344556677889900aabbccddeeff11223344")
+            #expect(nh.count == 66)
+        } else {
+            Issue.record("Expected .registeredPendingMetadata for owned handle without metadata")
+        }
     }
 }
 
@@ -1031,7 +1086,11 @@ private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
     let port: UInt16
     private let state = OSAllocatedUnfairLock<(stopped: Bool, hits: Int)>(initialState: (false, 0))
 
-    init(response: String) throws {
+    convenience init(response: String) throws {
+        try self.init(responses: [response])
+    }
+
+    init(responses: [String]) throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AztecWalletError.stopped }
         var reuse: Int32 = 1
@@ -1063,7 +1122,7 @@ private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
         }
         self.port = UInt16(bigEndian: bound.sin_port)
         let sharedState = self.state
-        let responseBytes = Array(response.utf8)
+        let responseList = responses.map { Array($0.utf8) }
         DispatchQueue(label: "sh.regents.cloak.aztec.test.http.\(self.port)").async {
             defer { Darwin.close(fd) }
             while !sharedState.withLock({ $0.stopped }) {
@@ -1072,12 +1131,17 @@ private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
                 if pr <= 0 { continue }
                 let clientFD = Darwin.accept(fd, nil, nil)
                 if clientFD < 0 { continue }
-                sharedState.withLock { $0.hits += 1 }
+                let idx = sharedState.withLock { s -> Int in
+                    let cur = s.hits
+                    s.hits += 1
+                    return cur
+                }
                 var reqBuf = [UInt8](repeating: 0, count: 4096)
                 var rpfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
                 if Darwin.poll(&rpfd, 1, 500) > 0 {
                     _ = Darwin.read(clientFD, &reqBuf, reqBuf.count)
                 }
+                let responseBytes = responseList[min(idx, max(0, responseList.count - 1))]
                 _ = responseBytes.withUnsafeBytes { raw in
                     if let base = raw.baseAddress {
                         return Darwin.write(clientFD, base, raw.count)

@@ -42,7 +42,7 @@ public enum ZkMoneyProfile {
     public static let unprocessedDepositRefundVerifier = "0xf15780eb45c49a7cb4fb0bf178d3daf0f1d68c8a"
 
     // Published caps (early-launch guidance < $2,500; contract/policy cap $5,000; max note 5,166 OXDAI)
-    public static let earlyLaunchCapUSD: UInt64 = 2_499
+    public static let earlyLaunchCapUSD: UInt64 = 2_500
     public static let publicTxLimitUSD: UInt64 = 5_000
     public static let maxTagLength = 31
 
@@ -334,6 +334,37 @@ public enum ZkMoneyLinkCodec {
         )
     }
 
+    /// Guards CBOR field 11 (`requesterAddress`) so non-Mainnet L2 addresses never leak into Mainnet links.
+    public static func safeMainnetRequesterAddress(
+        accountAddress: String?,
+        activeNetwork: AztecNetwork,
+        mainnetEnabled: Bool = AztecNetwork.isMainnetEnabled
+    ) -> String? {
+        guard activeNetwork == .mainnet, mainnetEnabled else { return nil }
+        return accountAddress
+    }
+
+    /// Verifies that a decoded `zk.money` request target network matches the active Aztec wallet network.
+    public static func isTargetNetworkCompatible(
+        requestNetworkId: String,
+        activeNetwork: AztecNetwork,
+        mainnetEnabled: Bool = AztecNetwork.isMainnetEnabled
+    ) -> Bool {
+        let normalized = requestNetworkId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "mainnet" {
+            return activeNetwork == .mainnet && mainnetEnabled
+        }
+        return normalized == activeNetwork.rawValue
+    }
+
+    /// `zk.money` L1 NameRegistry handles resolve to Aztec v6 Mainnet L2 addresses only.
+    public static func isHandleSendCompatible(
+        activeNetwork: AztecNetwork,
+        mainnetEnabled: Bool = AztecNetwork.isMainnetEnabled
+    ) -> Bool {
+        activeNetwork == .mainnet && mainnetEnabled
+    }
+
     /// Encodes a spec-compliant v3 `https://wallet.zk.money/request#<b64url>` link.
     public static func encodeV3RequestLink(
         requesterTag: String,
@@ -352,7 +383,8 @@ public enum ZkMoneyLinkCodec {
         var reqId = requestIdBytes32 ?? Data(count: 32)
         if requestIdBytes32 == nil {
             var bytes = [UInt8](repeating: 0, count: 32)
-            _ = SecRandomCopyBytes(kSecRandomDefault, 32, &bytes)
+            defer { Places.zeroize(&bytes) }
+            guard SecRandomCopyBytes(kSecRandomDefault, 32, &bytes) == errSecSuccess else { return nil }
             bytes[0] &= 0x1F // Guarantee < BN254 Fr modulus (~2^254)
             reqId = Data(bytes)
         }
@@ -380,18 +412,31 @@ public enum ZkMoneyLinkCodec {
     public static func decodePaylinkFragment(_ fragment: String) -> ZkMoneyPaylinkInspection? {
         guard var raw = base64UrlDecode(fragment), !raw.isEmpty, raw.count <= maxPaylinkBytes else { return nil }
         defer { Places.zeroize(&raw) }
-        guard let map = decodeIntMap(raw),
-              case .uint(2) = map[1],
+        guard var map = decodeIntMap(raw) else { return nil }
+        var secretBuf = Data()
+        var tagSecBuf = Data()
+        var seedBuf = Data()
+        defer {
+            Places.zeroize(&secretBuf)
+            Places.zeroize(&tagSecBuf)
+            Places.zeroize(&seedBuf)
+        }
+        let allowed: Set<Int> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        guard map.keys.allSatisfy({ allowed.contains($0) }) else { return nil }
+        if case .bytes(let b) = map.removeValue(forKey: 3) { secretBuf = b }
+        let hasTagSec = map[6] != nil
+        if case .bytes(let b) = map.removeValue(forKey: 6) { tagSecBuf = b }
+        let hasSeed = map[9] != nil
+        if case .bytes(let b) = map.removeValue(forKey: 9) { seedBuf = b }
+        guard case .uint(2) = map[1],
               case .uint(let typeInt) = map[2], typeInt <= 1,
-              case .bytes(let secretBytes) = map[3], secretBytes.count == 32,
+              secretBuf.count == 32,
               case .bytes(let classBytes) = map[4], classBytes.count == 32,
               case .uint(let chainId) = map[5], chainId > 0,
               case .bytes(let fallbackBytes) = map[7], fallbackBytes.count == 32,
               case .uint(let rollupVersion) = map[8], rollupVersion > 0 else { return nil }
-        let allowed: Set<Int> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        guard map.keys.allSatisfy({ allowed.contains($0) }) else { return nil }
-        if let tagSec = map[6] { guard case .bytes(let b) = tagSec, b.count == 64 else { return nil } }
-        if let seed = map[9] { guard case .bytes(let b) = seed, b.count == 16 else { return nil } }
+        if hasTagSec { guard tagSecBuf.count == 64 else { return nil } }
+        if hasSeed { guard seedBuf.count == 16 else { return nil } }
         if let terms = map[10] { guard case .bytes(let b) = terms, b.count == 32 else { return nil } }
         return ZkMoneyPaylinkInspection(
             paylinkType: typeInt == 0 ? "paylinkDirect" : "paylinkEmail",
@@ -399,9 +444,9 @@ public enum ZkMoneyLinkCodec {
             chainId: chainId,
             rollupVersion: rollupVersion,
             fallbackKeyHashHex: "0x" + ZkMoneyHex.encode(fallbackBytes),
-            hasEscrowTagSecret: map[6] != nil,
+            hasEscrowTagSecret: hasTagSec,
             hasTerms: map[10] != nil,
-            hasSeed: map[9] != nil,
+            hasSeed: hasSeed,
             rollupMatchesV6: chainId == ZkMoneyProfile.l1ChainId && rollupVersion == ZkMoneyProfile.rollupVersion
         )
     }
@@ -576,7 +621,7 @@ public struct ZkMoneyFundingQuote: Equatable, Sendable {
     ) -> Self? {
         guard let atomic = AztecAmountFormatter.parseDecimalToAtomic(amountDecimal, decimals: asset.decimals) else { return nil }
         let scale = String(repeating: "0", count: asset.decimals)
-        let withinEarly = compareUnsignedDecimal(atomic, "\(ZkMoneyProfile.earlyLaunchCapUSD)\(scale)") <= 0
+        let withinEarly = compareUnsignedDecimal(atomic, "\(ZkMoneyProfile.earlyLaunchCapUSD)\(scale)") < 0
         let withinPolicy = compareUnsignedDecimal(atomic, "\(ZkMoneyProfile.publicTxLimitUSD)\(scale)") <= 0
         let withinPortal: Bool?
         if let cap = portalTxCapAtomic, asset == .dai {
@@ -611,6 +656,12 @@ public struct ZkMoneyFundingQuote: Equatable, Sendable {
 
 public enum ZkMoneyHandleLookup: Equatable, Sendable {
     case available(bareTag: String, handle: String, nameHashHex: String)
+    case registeredPendingMetadata(
+        bareTag: String,
+        handle: String,
+        l1OxideAccount: String,
+        nameHashHex: String
+    )
     case resolved(
         bareTag: String,
         handle: String,
@@ -680,7 +731,12 @@ public enum ZkMoneyL1Client {
             session: session
         )
         guard hasRaw.count >= 32, hasRaw[31] != 0 else {
-            return .available(bareTag: bare, handle: handle, nameHashHex: nameHashHex)
+            return .registeredPendingMetadata(
+                bareTag: bare,
+                handle: handle,
+                l1OxideAccount: ownerHex,
+                nameHashHex: nameHashHex
+            )
         }
         let recRaw = try await ethCall(
             to: ZkMoneyProfile.accountMetadataRegistry,

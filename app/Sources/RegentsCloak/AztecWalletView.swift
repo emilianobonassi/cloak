@@ -440,6 +440,21 @@ struct AztecWalletView: View {
                         .controlSize(.small)
                         .fixedSize()
                     }
+                case .registeredPendingMetadata(_, let handle, let l1Acct, let nameHashHex):
+                    LabeledContent("Status") {
+                        Text(verbatim: "\(handle) is already registered")
+                            .foregroundStyle(.orange)
+                    }
+                    LabeledContent("Oxide L1 Owner") {
+                        ShieldedWalletAddress(address: l1Acct, sensitive: false, copyLabel: "Copy L1 owner")
+                    }
+                    LabeledContent("ENS NameHash") {
+                        ShieldedWalletAddress(address: nameHashHex, sensitive: false, copyLabel: "Copy nameHash")
+                    }
+                    Text("Owned on L1 NameRegistry; Aztec v6 L2 account metadata has not been published yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 case .resolved(_, let handle, let l1Acct, let l2Addr, let rollupVer, let hasSipa, let current):
                     LabeledContent("Handle") { Text(verbatim: handle).font(.callout.weight(.medium)) }
                     LabeledContent("Aztec L2 Address") {
@@ -453,7 +468,7 @@ struct AztecWalletView: View {
                     LabeledContent("Oxide L1 Account") {
                         ShieldedWalletAddress(address: l1Acct, sensitive: false, copyLabel: "Copy L1 account")
                     }
-                    if unlocked && current {
+                    if unlocked && current && ZkMoneyLinkCodec.isHandleSendCompatible(activeNetwork: wallet.network) {
                         Button("Send to \(handle)…") {
                             resetDrafts()
                             syncDefaultTokenTags()
@@ -464,6 +479,11 @@ struct AztecWalletView: View {
                         }
                         .controlSize(.small)
                         .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing)
+                    } else if unlocked && current {
+                        Text("Mainnet zk.money handle sends stay locked off while on \(wallet.network.title).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -498,7 +518,10 @@ struct AztecWalletView: View {
                     if let sipa = req.sipaAddress {
                         LabeledContent("L1 SIPA Deposit") { ShieldedWalletAddress(address: sipa, sensitive: false) }
                     }
-                    if unlocked {
+                    if unlocked && ZkMoneyLinkCodec.isTargetNetworkCompatible(
+                        requestNetworkId: req.networkId,
+                        activeNetwork: wallet.network
+                    ) {
                         Button("Pay Request…") {
                             resetDrafts()
                             syncDefaultTokenTags()
@@ -518,6 +541,11 @@ struct AztecWalletView: View {
                         }
                         .controlSize(.small)
                         .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing)
+                    } else if unlocked {
+                        Text("This request targets Aztec \(req.networkId); cross-network sends from \(wallet.network.title) are blocked.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 case .paylink(let pl):
                     InlineNoticeBanner(
