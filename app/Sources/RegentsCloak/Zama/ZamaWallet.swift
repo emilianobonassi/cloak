@@ -649,7 +649,7 @@ final class ZamaWallet {
             )
             await refreshStatus()
             if reply.verificationStatus == "revoked" {
-                lastError = "Registry reports wrapper for \(asset.underlyingSymbol) is revoked — blocked fail-closed."
+                lastError = "Registry reports wrapper for \(asset.underlyingSymbol) is revoked — action blocked."
             } else {
                 lastAttentionNotice = "Checked \(asset.confidentialSymbol) wrapper against official Zama registry."
             }

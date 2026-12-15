@@ -108,7 +108,7 @@ struct SecretsBrokerPane: View {
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let err = service.policy.error {
-                Label { Text(verbatim: "Failing closed (0 vaults / 0 keys): \(err)") } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                Label { Text(verbatim: "Access blocked (0 vaults / 0 keys): \(err)") } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let busy = service.busyMessage {

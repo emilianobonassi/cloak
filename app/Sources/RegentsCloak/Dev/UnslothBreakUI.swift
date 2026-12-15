@@ -658,7 +658,7 @@ final class BreakUIStore {
             $0 == 0 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com-ed25519-prod-signing-key" : "agent-ssh-key-benachrichtigungseinstellungen-\($0)"
         } : ["devbox-ssh", "git-signing-key"]))
         if let firstKey = policy.sshKeys.first { policy.keySettings[firstKey] = .init(cacheSeconds: 900, gitSigningOnly: true) }
-        policy.error = isW ? "policy.json line 14: unknown key `allow_all_untrusted_hosts` (<script>alert(1)</script>) — failing closed." : nil
+        policy.error = isW ? "policy.json line 14: unknown key `allow_all_untrusted_hosts` (<script>alert(1)</script>) — access blocked." : nil
         let hosts: [SecretsBrokerKnownHost] = (0..<min(n, 40)).map { i in
             Self.decodeZ(SecretsBrokerKnownHost.self, [
                 "alias": i == 0 && isW ? "gpu-cluster-benachrichtigungseinstellungen-eu-central-01.northwind-industries.example.com" : "devbox-\(i)",
