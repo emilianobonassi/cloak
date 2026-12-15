@@ -1,13 +1,13 @@
 # Cloud Audit 2026-12-14 §3 — Parser & Import Resource Limits + Host Worker Isolation
 
 - **Audit Question (`cloak_audit_2026-12-14.md` §3):** *"Are large or malformed PDFs, local files, model metadata, and imported artifacts bounded and cancellable, with the intended worker isolation on each host?"*
-- **Base Commit:** `origin/main` @ `5e2dd7fc`
+- **Base Commit:** `origin/main` @ `e07b2599`
 - **Audit Branch:** `audit/parser-import-resource-limits`
 - **Scope:** All macOS Swift (`CloakChat`, `RegentsCloak`), Rust shared core (`cloak-core`, `cloak-model-share`, `cloak-win-sandbox`), and Windows/Linux Tauri (`windows/src-tauri`) parsers, importers, metadata inspectors, archive extractors, and confined worker launchers.
 
 > [!NOTE]
-> **Verification Status (Phase 2 Compiled & Runtime Tested):**
-> All 23 P1 fixes and 14 regression tests have been **compiled and runtime-verified** across Rust (`cloak-core` 362/362, `cloak-model-share` `bencode` + `wave_b2_interop` + `worker_confinement` 7/7, `windows/src-tauri --lib` 101/101), FFI (`build_cloak_ffi.sh debug`), macOS Swift PROD + DEV builds, and macOS `swift test` (75/75 across 7 suites), with **zero compiler warnings** and `NO_BUILD_DIRS_OK`. Note: full `cloak-model-share --lib` passed 27/28 with 1 pre-existing unrelated failure on `origin/main @ 5e2dd7fc` (`coordinator::tests::unchanged_policy_keeps_the_epoch` in untouched `coordinator.rs`).
+> **Verification Status (Phase 2 Compiled & Runtime Tested — Rebased on `origin/main @ e07b2599`):**
+> All 23 P1 fixes and 14 regression tests have been **compiled and runtime-verified** across Rust (`cloak-core` 362/362, `cloak-model-share` 59/59 including `strip_top_level_nodes_field`, `windows/src-tauri --lib` 101/101), FFI (`build_cloak_ffi.sh debug`), macOS Swift PROD + DEV builds, and macOS `swift test` (75/75 across 7 suites), with **zero compiler warnings** and `NO_BUILD_DIRS_OK`.
 
 ---
 
@@ -100,13 +100,13 @@
 | Gate | Command | Result |
 |---|---|---|
 | Rust `cloak-core` Unit + Integration | `cargo test --manifest-path core/Cargo.toml -p cloak-core` | **PASS (`362 passed, 0 failed, 1 ignored`; 0 warnings)** |
-| Rust `cloak-model-share` Scope | `cargo test --manifest-path core/Cargo.toml -p cloak-model-share --lib -- bencode` + `--test wave_b2_interop --test worker_confinement` | **PASS (`7/7 passed`; full `--lib` 27/28 with 1 pre-existing untouched `coordinator::tests::unchanged_policy_keeps_the_epoch` failure on `5e2dd7fc`)** |
+| Rust `cloak-model-share` Full Suite | `cargo test --manifest-path core/Cargo.toml -p cloak-model-share` (rebased on `e07b2599`) | **PASS (`59 passed, 0 failed`: 28 lib + 5 `openface_wave_a` + 6 `state_machine_audit` + 1 `volume_space` + 13 `wave_b1_pirateface` + 4 `wave_b2_interop` + 2 `worker_confinement`; 0 warnings)** |
 | Rust `windows/src-tauri` Lib | `cargo test --manifest-path windows/src-tauri/Cargo.toml --lib` | **PASS (`101 passed, 0 failed, 1 ignored`; 0 warnings)** |
 | Rust → Swift FFI Static Library | `./scripts/build_cloak_ffi.sh debug` | **PASS** |
 | macOS Swift Build (PROD) | `swift build --package-path app --target RegentsCloak` | **PASS (`Build complete!`, 0 warnings)** |
 | macOS Swift Build (DEV) | `swift build --package-path app --target RegentsCloak -Xswiftc -DCLOAK_DEV_PRIVATE_FUNDS` | **PASS (`Build complete!`, 0 warnings)** |
 | macOS Swift Testing Suites | `swift test --package-path app --filter "ParserImportResourceLimitTests\|StateMachineTests\|LocalCapabilitiesPhase1Tests\|LocalLibraryTests\|HardeningV090Tests\|WatchdogPolishTests\|MacOSAuditRegressionTests"` | **PASS (`75/75 passed across 7 suites`, 0 warnings)** |
-| LOC & Formal Budget Gate | `python3 scripts/check_budgets.py` | **PASS (`BUDGET_GATE_OK`: `305,068 / <= 315,000` prod LOC, `+9,932` headroom)** |
+| LOC & Formal Budget Gate | `python3 scripts/check_budgets.py` | **PASS (`BUDGET_GATE_OK`: `312,769 / <= 315,000` prod LOC, `+2,231` headroom)** |
 | Memory Static Invariants | `python3 scripts/bench_memory.py --smoke` | **PASS (13/13 `[OK]`)** |
 | Release Readiness CI | `python3 scripts/check_release_readiness.py --ci` | **PASS (`RELEASE_READINESS_OK`)** |
 | Diff & Clean-Dir Hygiene | `git diff --check` + no `core/target`, `wallet/target`, `app/.build`, `windows/src-tauri/target`, `windows/dist` | **PASS (`GIT_DIFF_CLEAN`, `NO_BUILD_DIRS_OK`)** |

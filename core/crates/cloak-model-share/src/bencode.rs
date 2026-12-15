@@ -163,6 +163,7 @@ enum BVal<'a> {
 
 struct BDecoder<'a> { raw: &'a [u8], pos: usize, nodes: usize }
 impl<'a> BDecoder<'a> {
+    fn new(raw: &'a [u8]) -> Self { Self { raw, pos: 0, nodes: 0 } }
     fn parse(&mut self, depth: usize) -> Result<BVal<'a>, BencodeError> {
         if depth > MAX_BENCODE_DEPTH { return Err(BencodeError::Malformed("nesting depth exceeded".into())); }
         self.nodes += 1;
@@ -244,7 +245,7 @@ fn as_u64(v: &BVal<'_>) -> Result<u64, BencodeError> {
 pub fn strip_top_level_nodes_field(raw: &[u8]) -> Result<Vec<u8>, BencodeError> {
     if raw.is_empty() { return Err(BencodeError::Malformed("empty metainfo".into())); }
     if raw.len() > MAX_METAINFO_BYTES { return Err(BencodeError::MetainfoTooLarge); }
-    let mut dec = BDecoder { raw, pos: 0 };
+    let mut dec = BDecoder::new(raw);
     let root = dec.parse(0)?;
     if dec.pos != raw.len() { return Err(BencodeError::Malformed("trailing bytes after root dict".into())); }
     let BVal::Dict(root_entries) = root else { return Err(BencodeError::Malformed("root is not a dict".into())); };
@@ -270,7 +271,7 @@ pub fn strip_top_level_nodes_field(raw: &[u8]) -> Result<Vec<u8>, BencodeError> 
 pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeError> {
     if raw.is_empty() { return Err(BencodeError::Malformed("empty metainfo".into())); }
     if raw.len() > MAX_METAINFO_BYTES { return Err(BencodeError::MetainfoTooLarge); }
-    let mut dec = BDecoder { raw, pos: 0, nodes: 0 };
+    let mut dec = BDecoder::new(raw);
     let root = dec.parse(0)?;
     if dec.pos != raw.len() { return Err(BencodeError::Malformed("trailing bytes after root dict".into())); }
     let BVal::Dict(root_entries) = root else { return Err(BencodeError::Malformed("root is not a dict".into())); };
