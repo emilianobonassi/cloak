@@ -20,6 +20,8 @@ final class PearlStore {
     ]
 
     var profile = PearlConnectionProfileDTO()
+    var residencyDraft: PearlResidency = .global
+    var customBaseURLDraft = ""
     var hasAPIKey = false
     var keyDraft = ""
     var savingKey = false
@@ -27,6 +29,8 @@ final class PearlStore {
     var catalogState: PearlCatalogState = .idle
     var streamState: PearlStreamState = .idle
     var receipts: [PearlUsageReceiptDTO] = []
+    var dailySpend = PearlDailySpendLedgerDTO()
+    var inFlightReservedMicroUSD: UInt64 = 0
     var toolApprovals: [PearlToolApprovalItem] = []
     var lastValidation: PearlSchemaValidationResultDTO?
     var quarantinedNotice: String?
@@ -47,6 +51,7 @@ final class PearlStore {
     var visionPreviewImage: NSImage?
     var dailyCapDraft = "25.00"
     var perReqCapDraft = "2.00"
+    var concurrencyDraft = 4
     var repairNotice: String?
     var jsonCandidateDraft = #"{"summary": "Ready", "confidence": 0.92}"#
     var jsonSchemaDraft = #"{"type":"object","required":["summary","confidence"],"properties":{"summary":{"type":"string","minLength":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"additionalProperties":false}"#
@@ -58,11 +63,9 @@ final class PearlStore {
     var statusNotice: String?
     var errorNotice: String?
 
-    @ObservationIgnored private var probeGen: UInt64 = 0
-    @ObservationIgnored private var catalogGen: UInt64 = 0
-    @ObservationIgnored private var sendGen: UInt64 = 0
+    @ObservationIgnored private var generations = PearlGenerationTracker()
     @ObservationIgnored private var activeSendTask: Task<Void, Never>?
-    @ObservationIgnored private var activeTaskIDs: Set<UInt64> = []
+    @ObservationIgnored private var hasLoadedInitial = false
 
     private var dataDir: String { Launch.layout.support.path }
     var effectiveModels: [PearlModelRecordDTO] { catalogState.snapshot?.models ?? [] }
@@ -71,15 +74,16 @@ final class PearlStore {
         return effectiveModels.first { $0.id == mid }
     }
 
+    var settledTodayMicroUSD: UInt64 {
+        PearlFormatting.effectiveDailySpentMicroUSD(ledger: dailySpend, receipts: receipts, inFlightReserved: 0)
+    }
+
     var spentTodayMicroUSD: UInt64 {
-        let today = Calendar.current.startOfDay(for: .now)
-        return receipts
-            .filter { $0.timestamp >= today }
-            .compactMap(\.estimatedMicroUsd)
-            .reduce(0) { acc, next in
-                let (sum, ov) = acc.addingReportingOverflow(next)
-                return ov ? .max : sum
-            }
+        PearlFormatting.effectiveDailySpentMicroUSD(
+            ledger: dailySpend,
+            receipts: receipts,
+            inFlightReserved: inFlightReservedMicroUSD
+        )
     }
 
     func loadInitial(settings: AppSettings) async {
@@ -89,8 +93,11 @@ final class PearlStore {
                 params: CloakFFIDataDirParams(dataDir: dataDir)
             )
             profile = state.profile
+            hasLoadedInitial = true
+            syncResidencyDraftFromProfile()
             syncCapDraftsFromProfile()
             receipts = state.recentReceipts
+            dailySpend = state.dailySpend ?? PearlDailySpendLedgerDTO()
             quarantinedNotice = state.quarantinedCorruptPath.map {
                 "Previous Pearl state file was corrupt and quarantined to \($0)."
             }
@@ -99,8 +106,60 @@ final class PearlStore {
         } catch {
             errorNotice = error.localizedDescription
         }
+        await refreshSpendSummary()
         await refreshKeyStatus(settings: settings)
         await refreshWiringStatuses()
+    }
+
+    func handlePolicyChange(settings: AppSettings) async {
+        if !hasLoadedInitial {
+            await loadInitial(settings: settings)
+        }
+        if settings.offlineSessionEnforced || !settings.effectiveSecurityProfile.allowsTokenInference {
+            invalidateInFlightWork()
+            if case .streaming(let c, let r, _) = streamState {
+                streamState = .clientStopped(content: c, reasoning: r)
+            } else if case .preparing = streamState {
+                let msg = settings.offlineSessionEnforced
+                    ? "Strict Offline Session is active — Pearl cloud requests are paused."
+                    : settings.effectiveSecurityProfile.refusalMessage(for: "Pearl")
+                streamState = .failed(code: settings.offlineSessionEnforced ? "offline_session_enforced" : "pearl_profile_blocked", message: msg, preCharge: true)
+            }
+        }
+        await refreshKeyStatus(settings: settings)
+        await refreshSpendSummary()
+    }
+
+    static func syncViaTor(_ viaTor: Bool) {
+        let dir = Launch.layout.support.path
+        Task.detached(priority: .utility) {
+            struct Params: Encodable, Sendable { let dataDir: String; let viaTor: Bool }
+            let _: PearlPersistedStateDTO? = try? await CloakFFI.invokeDetached(
+                "pearl.set_via_tor",
+                params: Params(dataDir: dir, viaTor: viaTor)
+            )
+        }
+    }
+
+    func refreshSpendSummary() async {
+        if let summary: PearlSpendSummaryDTO = try? await CloakFFI.invokeDetached(
+            "pearl.spend_summary",
+            params: CloakFFIDataDirParams(dataDir: dataDir)
+        ) {
+            dailySpend = summary.dailySpend
+            inFlightReservedMicroUSD = summary.inFlightReservedMicroUsd
+        }
+    }
+
+    private func syncResidencyDraftFromProfile() {
+        residencyDraft = profile.residency
+        customBaseURLDraft = profile.customBaseUrl ?? ""
+    }
+
+    private func invalidateInFlightWork() {
+        generations.invalidateAll()
+        activeSendTask?.cancel()
+        activeSendTask = nil
     }
 
     func refreshKeyStatus(settings: AppSettings) async {
@@ -126,22 +185,38 @@ final class PearlStore {
     func saveAPIKey(settings: AppSettings) async {
         let trimmed = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !savingKey else { return }
+        invalidateInFlightWork()
+        var saved = false
         await mutateKeychain {
             try await ProviderKeychain.pearl.store(trimmed)
+            let _: PearlPersistedStateDTO? = try? await CloakFFI.invokeDetached(
+                "pearl.clear_catalog",
+                params: CloakFFIDataDirParams(dataDir: dataDir)
+            )
             keyDraft = ""
             hasAPIKey = true
+            catalogState = .idle
             statusNotice = "Saved Pearl API key in macOS Keychain."
+            saved = true
+        }
+        if saved {
             await testConnectionAndRefreshCatalog(settings: settings)
         }
     }
 
     func removeAPIKey(settings: AppSettings) async {
         guard !savingKey else { return }
+        invalidateInFlightWork()
         await mutateKeychain {
             try await ProviderKeychain.pearl.remove()
+            let _: PearlPersistedStateDTO? = try? await CloakFFI.invokeDetached(
+                "pearl.clear_catalog",
+                params: CloakFFIDataDirParams(dataDir: dataDir)
+            )
             hasAPIKey = false
             connectionState = .unconfigured
             catalogState = .idle
+            streamState = .idle
             statusNotice = "Removed Pearl API key from macOS Keychain."
         }
     }
@@ -159,23 +234,83 @@ final class PearlStore {
         }
     }
 
-    func saveProfile(settings: AppSettings) async {
+    func handleResidencyDraftChange(_ next: PearlResidency, settings: AppSettings) async {
+        residencyDraft = next
         errorNotice = nil
         statusNotice = nil
-        if profile.residency == .enterpriseCustom,
-           let err = PearlFormatting.validateCustomHTTPSURL(profile.customBaseUrl ?? "") {
-            connectionState = .residencyBlocked(err)
+        if next == .enterpriseCustom {
+            let trimmed = customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return
+            }
+            if PearlFormatting.validateCustomHTTPSURL(trimmed) != nil {
+                return
+            }
+            await applyResidencyDraft(settings: settings)
+            return
+        }
+        var nextProfile = profile
+        nextProfile.residency = next
+        await persistProfile(nextProfile, settings: settings)
+    }
+
+    func applyResidencyDraft(settings: AppSettings) async {
+        errorNotice = nil
+        statusNotice = nil
+        var nextProfile = profile
+        nextProfile.residency = residencyDraft
+        if residencyDraft == .enterpriseCustom {
+            let trimmed = customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err = PearlFormatting.validateCustomHTTPSURL(trimmed) {
+                errorNotice = err
+                return
+            }
+            nextProfile.customBaseUrl = trimmed
+        }
+        await persistProfile(nextProfile, settings: settings)
+    }
+
+    func setStorePrompts(_ next: PearlStorePromptsPosture, settings: AppSettings) async {
+        guard next != profile.storePrompts else { return }
+        var nextProfile = profile
+        nextProfile.storePrompts = next
+        await persistProfile(nextProfile, settings: settings)
+    }
+
+    func setViaTor(_ next: Bool, settings: AppSettings) async {
+        guard next != profile.viaTor else { return }
+        var nextProfile = profile
+        nextProfile.viaTor = next
+        await persistProfile(nextProfile, settings: settings)
+    }
+
+    func saveProfile(settings: AppSettings) async {
+        await persistProfile(profile, settings: settings)
+    }
+
+    private func persistProfile(_ candidate: PearlConnectionProfileDTO, settings: AppSettings) async {
+        errorNotice = nil
+        statusNotice = nil
+        if candidate.residency == .enterpriseCustom,
+           let err = PearlFormatting.validateCustomHTTPSURL(candidate.customBaseUrl ?? "") {
             errorNotice = err
             return
+        }
+        let endpointChanged = candidate.residency != profile.residency
+            || candidate.customBaseUrl != profile.customBaseUrl
+        if endpointChanged {
+            invalidateInFlightWork()
         }
         struct Params: Encodable, Sendable { let dataDir: String; let profile: PearlConnectionProfileDTO }
         do {
             let updated: PearlPersistedStateDTO = try await CloakFFI.invokeDetached(
                 "pearl.save_profile",
-                params: Params(dataDir: dataDir, profile: profile)
+                params: Params(dataDir: dataDir, profile: candidate)
             )
             profile = updated.profile
+            syncResidencyDraftFromProfile()
             syncCapDraftsFromProfile()
+            if let ds = updated.dailySpend { dailySpend = ds }
             if updated.cachedCatalog == nil { catalogState = .idle }
             syncSettingsFromProfile(settings)
             AppDelegate.current?.door.invalidateModelsCache(route: .pearl)
@@ -187,14 +322,15 @@ final class PearlStore {
     }
 
     func selectModel(_ modelID: String, settings: AppSettings) async {
-        profile.selectedModelId = modelID
+        var nextProfile = profile
+        nextProfile.selectedModelId = modelID
         settings.setCompatModel(modelID, for: .pearl)
         if let rec = effectiveModels.first(where: { $0.id == modelID }) {
             if !rec.supportsTopK { topKDraft = ""; samplingControls.topK = nil }
             if !rec.supportsMinP { minPDraft = ""; samplingControls.minP = nil }
             if !rec.supportsReasoning { samplingControls.reasoningEffort = .defaultEffort }
         }
-        await saveProfile(settings: settings)
+        await persistProfile(nextProfile, settings: settings)
     }
 
     func saveSpendAndConcurrencyPolicy(settings: AppSettings) async {
@@ -207,20 +343,26 @@ final class PearlStore {
             errorNotice = "Per-request spend cap must be a valid non-negative USD amount (use 0 to disable)."
             return
         }
-        profile.dailySpendCapMicroUsd = daily
-        profile.perRequestCapMicroUsd = perReq
-        profile.maxConcurrency = min(16, max(1, profile.maxConcurrency))
-        await saveProfile(settings: settings)
+        var nextProfile = profile
+        nextProfile.dailySpendCapMicroUsd = daily
+        nextProfile.perRequestCapMicroUsd = perReq
+        nextProfile.maxConcurrency = UInt8(min(16, max(1, concurrencyDraft)))
+        await persistProfile(nextProfile, settings: settings)
     }
 
     func clearReceipts() async {
         errorNotice = nil
         statusNotice = nil
-        struct Out: Decodable, Sendable { let cleared: Bool; let removedCount: Int }
+        struct Out: Decodable, Sendable {
+            let cleared: Bool
+            let removedCount: Int
+            let dailySpend: PearlDailySpendLedgerDTO?
+        }
         do {
             let res: Out = try await CloakFFI.invokeDetached("pearl.clear_receipts", params: CloakFFIDataDirParams(dataDir: dataDir))
             receipts = []
-            statusNotice = "Cleared \(PearlFormatting.formatCount(res.removedCount, singular: "receipt", plural: "receipts"))."
+            if let ds = res.dailySpend { dailySpend = ds }
+            statusNotice = "Cleared \(PearlFormatting.formatCount(res.removedCount, singular: "receipt", plural: "receipts")) (today’s spend total preserved)."
         } catch {
             errorNotice = error.localizedDescription
         }
@@ -341,35 +483,39 @@ final class PearlStore {
             connectionState = .residencyBlocked(err)
             return
         }
-        probeGen &+= 1
-        catalogGen &+= 1
-        let (myProbe, myCatalog) = (probeGen, catalogGen)
+        let (myProbe, myCatalog) = generations.beginProbe()
         connectionState = .probing(generation: myProbe)
         catalogState = .loading(generation: myCatalog)
         let started = ContinuousClock.now
         let residency = profile.residency
+        let expectedCustomURL = profile.customBaseUrl
         let endpointOrigin = URL(string: profile.resolvedEndpointDisplay)?.host() ?? profile.resolvedEndpointDisplay
+        let initialKeyFP = Self.currentKeyFingerprint()
         struct ParseParams: Encodable, Sendable {
             let dataDir, bodyBase64, endpointOrigin, keyFingerprint: String
             let residency: PearlResidency
+            let expectedCustomBaseUrl: String?
+            let currentKeyFingerprint: String?
         }
         do {
             let raw = try await AppDelegate.compatDoorHTTP(route: .pearl, suffix: "/models", method: "GET", body: nil)
-            guard myProbe == probeGen else { return }
+            guard generations.isCurrentProbe(myProbe) else { return }
             let elapsed = started.duration(to: .now)
             let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
-            let fp = (try? ProviderKeychain.pearl.key()).map { key in
-                Data(SHA256.hash(data: Data(key.trimmingCharacters(in: .whitespacesAndNewlines).utf8)))
-                    .prefix(6).map { String(format: "%02x", $0) }.joined()
-            } ?? ""
+            let currentKeyFP = Self.currentKeyFingerprint()
+            guard currentKeyFP == initialKeyFP,
+                  profile.residency == residency,
+                  profile.customBaseUrl == expectedCustomURL else { return }
             let snap: PearlCatalogSnapshotDTO = try await CloakFFI.invokeDetached(
                 "pearl.parse_models",
                 params: ParseParams(
                     dataDir: dataDir, bodyBase64: raw.base64EncodedString(),
-                    endpointOrigin: endpointOrigin, keyFingerprint: fp, residency: residency
+                    endpointOrigin: endpointOrigin, keyFingerprint: initialKeyFP, residency: residency,
+                    expectedCustomBaseUrl: expectedCustomURL,
+                    currentKeyFingerprint: currentKeyFP
                 )
             )
-            guard myCatalog == catalogGen else { return }
+            guard generations.isCurrentCatalog(myCatalog) else { return }
             let rawCreated: [String: Date] = {
                 guard let root = try? JSONSerialization.jsonObject(with: raw),
                       let arr = ((root as? [String: Any])?["data"] as? [[String: Any]]) ?? (root as? [[String: Any]]) else { return [:] }
@@ -390,14 +536,23 @@ final class PearlStore {
             if let selected = profile.selectedModelId, !snap.models.contains(where: { $0.id == selected }) {
                 statusNotice = "Previously selected model '\(selected)' is no longer in Pearl's live catalog. Choose an available model explicitly."
             }
+        } catch let f as CloakFFIError where f.code == "pearl_stale_catalog" {
+            return
         } catch let f as CloakDoor.Failure {
-            guard myProbe == probeGen else { return }
+            guard generations.isCurrentProbe(myProbe) else { return }
             applyFailureToState(code: f.code, status: f.status, message: f.message)
         } catch {
-            guard myProbe == probeGen else { return }
+            guard generations.isCurrentProbe(myProbe) else { return }
             connectionState = .networkError(error.localizedDescription)
             catalogState = catalogState.snapshot.map { .stale($0, reason: error.localizedDescription) } ?? .failed(error.localizedDescription)
         }
+    }
+
+    private static func currentKeyFingerprint() -> String {
+        (try? ProviderKeychain.pearl.key()).map { key in
+            Data(SHA256.hash(data: Data(key.trimmingCharacters(in: .whitespacesAndNewlines).utf8)))
+                .prefix(6).map { String(format: "%02x", $0) }.joined()
+        } ?? ""
     }
 
     func sendPrompt(settings: AppSettings) async {
@@ -426,15 +581,6 @@ final class PearlStore {
             return
         }
         let modelID = modelRecord.id
-        let maxConc = Int(max(1, min(16, profile.maxConcurrency)))
-        if activeSendTask == nil && activeTaskIDs.count >= maxConc {
-            streamState = .failed(
-                code: "pearl_concurrency_limit",
-                message: "Pearl max concurrency limit (\(maxConc)) reached. Wait for in-flight requests to finish or raise concurrency.",
-                preCharge: true
-            )
-            return
-        }
         let trimmedVision = visionDataURIDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if let visionErr = PearlFormatting.validateInlineVisionDataURI(trimmedVision) {
             streamState = .failed(code: "pearl_bad_request", message: visionErr, preCharge: true)
@@ -489,21 +635,34 @@ final class PearlStore {
         }
         let estPromptTokens = max(1, (prompt.utf8.count + effectiveSys.utf8.count + 3) / 4)
         let estTurnMicroUSD = estimateMicroUSD(modelID: modelID, prompt: estPromptTokens, completion: 1_024) ?? 50_000
-        if let capErr = PearlFormatting.checkLocalSpendCap(
-            profile: profile,
-            spentTodayMicroUSD: spentTodayMicroUSD,
-            estimatedTurnMicroUSD: estTurnMicroUSD
-        ) {
-            streamState = .failed(code: "pearl_spend_cap_exceeded", message: capErr, preCharge: true)
-            return
-        }
 
         activeSendTask?.cancel()
-        activeTaskIDs.remove(sendGen)
-        sendGen &+= 1
-        let myGen = sendGen
+        let myGen = generations.beginSend()
         streamState = .preparing
         lastValidation = nil
+
+        let reservationHandle: PearlReservationHandle
+        do {
+            let (handle, res) = try await PearlReservationHandle.reserve(dataDir: dataDir, estimatedMicroUSD: estTurnMicroUSD)
+            inFlightReservedMicroUSD = res.inFlightReservedMicroUsd
+            reservationHandle = handle
+        } catch let ffiErr as CloakFFIError {
+            if generations.isCurrentSend(myGen) {
+                streamState = .failed(code: ffiErr.code, message: ffiErr.message, preCharge: true)
+            }
+            return
+        } catch {
+            if generations.isCurrentSend(myGen) {
+                streamState = .failed(code: "pearl_spend_cap_exceeded", message: error.localizedDescription, preCharge: true)
+            }
+            return
+        }
+        guard generations.isCurrentSend(myGen),
+              !settings.offlineSessionEnforced,
+              settings.effectiveSecurityProfile.allowsTokenInference else {
+            await finishTurnSettlement(handle: reservationHandle, receipt: nil, sentToUpstream: false)
+            return
+        }
 
         let turnCtx = SendTurnContext(
             modelID: modelID, residency: profile.residency,
@@ -517,23 +676,27 @@ final class PearlStore {
         let redactionMap = protected.map
 
         activeSendTask = Task { [weak self] in
-            guard let self else { return }
-            self.activeTaskIDs.insert(myGen)
+            let handle = reservationHandle
             defer {
-                self.activeTaskIDs.remove(myGen)
-                if self.sendGen == myGen { self.activeSendTask = nil }
+                if let self, self.generations.isCurrentSend(myGen) { self.activeSendTask = nil }
+            }
+            guard let self else {
+                _ = await handle.settle(receipt: nil, sentToUpstream: false)
+                return
             }
 
-            let firstOutcome = await self.runStreamingTurn(reqData: reqData, redactionMap: redactionMap, gen: myGen)
-            guard self.sendGen == myGen else { return }
+            let firstOutcome = await self.runStreamingTurn(reqData: reqData, redactionMap: redactionMap, gen: myGen, handle: handle)
+            let isCurrent = self.generations.isCurrentSend(myGen)
             switch firstOutcome {
             case .completed(let r):
-                await self.recordTurnReceipt(r, ctx: turnCtx, status: "completed", summary: "Completed via Pearl \(turnCtx.residency.shortBadge) (\(turnCtx.outputMode.title))")
+                let receipt = self.makeTurnReceipt(r, ctx: turnCtx, status: "completed", summary: "Completed via Pearl \(turnCtx.residency.shortBadge) (\(turnCtx.outputMode.title))")
+                await self.finishTurnSettlement(handle: handle, receipt: receipt, sentToUpstream: true)
+                guard isCurrent && self.generations.isCurrentSend(myGen) else { return }
                 if turnCtx.outputMode == .validatedJson {
                     let candidate = PearlFormatting.extractJSONCandidate(from: r.content)
                     self.jsonCandidateDraft = candidate
                     let validation = await self.runLocalSchemaValidation(candidate: candidate, schemaJSON: turnCtx.schemaText)
-                    guard self.sendGen == myGen else { return }
+                    guard self.generations.isCurrentSend(myGen) else { return }
                     self.lastValidation = validation
                     if !validation.valid && turnCtx.autoRepair,
                        await self.attemptBoundedJSONRepair(ctx: turnCtx, priorOutput: r.content, errors: validation.errors) {
@@ -542,14 +705,19 @@ final class PearlStore {
                 }
                 self.streamState = .completed(content: r.content, reasoning: r.reasoning, promptTokens: r.promptTokens, completionTokens: r.completionTokens, cachedTokens: r.cachedTokens)
             case .partial(let r, let reason):
+                let receipt = self.makeTurnReceipt(r, ctx: turnCtx, status: "partial_stream", partial: true, summary: "Partial stream via Pearl \(turnCtx.residency.shortBadge): \(reason)")
+                await self.finishTurnSettlement(handle: handle, receipt: receipt, sentToUpstream: true)
+                guard isCurrent && self.generations.isCurrentSend(myGen) else { return }
                 self.streamState = .partialStream(content: r.content, reasoning: r.reasoning, reason: reason)
-                await self.recordTurnReceipt(r, ctx: turnCtx, status: "partial_stream", partial: true, summary: "Partial stream via Pearl \(turnCtx.residency.shortBadge): \(reason)")
-            case .stopped(let r):
+            case .stopped(let r, let dispatched):
+                let hadOutput = !r.content.isEmpty || !r.reasoning.isEmpty || r.requestID != nil
+                let receipt = (dispatched || hadOutput) ? self.makeTurnReceipt(r, ctx: turnCtx, status: "client_stopped", stopped: true, summary: "Client stream stopped via Pearl \(turnCtx.residency.shortBadge)") : nil
+                await self.finishTurnSettlement(handle: handle, receipt: receipt, sentToUpstream: dispatched || hadOutput)
+                guard isCurrent && self.generations.isCurrentSend(myGen) else { return }
                 self.streamState = .clientStopped(content: r.content, reasoning: r.reasoning)
-                if !r.content.isEmpty || !r.reasoning.isEmpty {
-                    await self.recordTurnReceipt(r, ctx: turnCtx, status: "client_stopped", stopped: true, summary: "Client stream stopped via Pearl \(turnCtx.residency.shortBadge)")
-                }
             case .failed(let code, let status, let message, let preCharge):
+                await self.finishTurnSettlement(handle: handle, receipt: nil, sentToUpstream: !preCharge)
+                guard isCurrent && self.generations.isCurrentSend(myGen) else { return }
                 self.streamState = .failed(code: code, message: message, preCharge: preCharge)
                 if status == 402 { self.connectionState = .creditExhausted(message) }
                 else if status == 401 { self.connectionState = .authFailed(message) }
@@ -585,7 +753,7 @@ final class PearlStore {
     private enum StreamTurnOutcome: Sendable {
         case completed(StreamTurnResult)
         case partial(StreamTurnResult, reason: String)
-        case stopped(StreamTurnResult)
+        case stopped(StreamTurnResult, dispatched: Bool)
         case failed(code: String, status: Int, message: String, preCharge: Bool)
     }
 
@@ -605,7 +773,7 @@ final class PearlStore {
         }
 
         func consume(line: String, store: PearlStore, gen: UInt64) {
-            guard store.sendGen == gen else { return }
+            guard store.generations.isCurrentSend(gen) else { return }
             for ev in parser.pushLine(line) {
                 switch ev {
                 case .delta(let dc, let dr, let rid):
@@ -630,45 +798,54 @@ final class PearlStore {
         }
     }
 
-    private func runStreamingTurn(reqData: Data, redactionMap: RedactionMap, gen: UInt64) async -> StreamTurnOutcome {
+    private func runStreamingTurn(reqData: Data, redactionMap: RedactionMap, gen: UInt64, handle: PearlReservationHandle) async -> StreamTurnOutcome {
+        var mayHaveCharged = false
         for attempt in 0...2 {
-            if Task.isCancelled || sendGen != gen {
-                return .stopped(StreamTurnResult(content: "", reasoning: "", requestID: nil, promptTokens: nil, completionTokens: nil, cachedTokens: nil, reasoningTokens: nil))
+            if Task.isCancelled || !generations.isCurrentSend(gen) {
+                return .stopped(StreamTurnResult(content: "", reasoning: "", requestID: nil, promptTokens: nil, completionTokens: nil, cachedTokens: nil, reasoningTokens: nil), dispatched: mayHaveCharged)
             }
             let acc = StreamAccumulator(redactionMap: redactionMap)
+            var attemptDispatched = false
             do {
+                attemptDispatched = true
+                handle.markSent()
                 try await AppDelegate.compatDoorStream(route: .pearl, suffix: "/chat/completions", body: reqData) { @MainActor line in
                     acc.consume(line: line, store: self, gen: gen)
                 }
                 let snap = acc.flushAndSnapshot()
-                if Task.isCancelled || sendGen != gen { return .stopped(snap) }
+                if Task.isCancelled || !generations.isCurrentSend(gen) { return .stopped(snap, dispatched: true) }
                 if let errMsg = acc.streamErrorMessage {
+                    mayHaveCharged = true
                     return acc.emittedAnyToken ? .partial(snap, reason: errMsg) : .failed(code: "pearl_upstream_error", status: 502, message: errMsg, preCharge: false)
                 }
                 if acc.parser.completedCleanly { return .completed(snap) }
+                mayHaveCharged = true
                 if acc.emittedAnyToken {
                     return .partial(snap, reason: "Stream ended unexpectedly before [DONE] (partial output preserved; not replayed).")
                 }
                 if let delayMs = PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_network_error", retryAfterSecs: nil, attempt: attempt, emittedAnyToken: false) {
-                    try await Task.sleep(for: .milliseconds(delayMs)); continue
+                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap, dispatched: mayHaveCharged) }
                 }
                 return .failed(code: "pearl_network_error", status: 503, message: "Pearl closed the stream before emitting any tokens.", preCharge: false)
             } catch is CancellationError {
-                return .stopped(acc.flushAndSnapshot())
+                return .stopped(acc.flushAndSnapshot(), dispatched: mayHaveCharged || attemptDispatched)
             } catch let urlErr as URLError where urlErr.code == .cancelled {
-                return .stopped(acc.flushAndSnapshot())
+                return .stopped(acc.flushAndSnapshot(), dispatched: mayHaveCharged || attemptDispatched)
             } catch let sf as CompatStreamFailure {
                 let snap = acc.flushAndSnapshot()
+                let isPreCharge = Door.isDefinitePreChargeCode(sf.failure.code, status: sf.failure.status)
+                if !isPreCharge { mayHaveCharged = true }
                 if acc.emittedAnyToken { return .partial(snap, reason: sf.failure.message) }
                 if let delayMs = PearlRetryPolicy.retryDelayMs(status: sf.failure.status, code: sf.failure.code, retryAfterSecs: sf.retryAfterSecs, attempt: attempt, emittedAnyToken: false) {
-                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap) }
+                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap, dispatched: mayHaveCharged) }
                 }
-                return .failed(code: sf.failure.code, status: sf.failure.status, message: sf.failure.message, preCharge: Door.isDefinitePreChargeCode(sf.failure.code, status: sf.failure.status))
+                return .failed(code: sf.failure.code, status: sf.failure.status, message: sf.failure.message, preCharge: isPreCharge && !mayHaveCharged)
             } catch {
                 let snap = acc.flushAndSnapshot()
+                mayHaveCharged = true
                 if acc.emittedAnyToken { return .partial(snap, reason: error.localizedDescription) }
                 if let delayMs = PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_network_error", retryAfterSecs: nil, attempt: attempt, emittedAnyToken: false) {
-                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap) }
+                    do { try await Task.sleep(for: .milliseconds(delayMs)); continue } catch { return .stopped(snap, dispatched: mayHaveCharged) }
                 }
                 return .failed(code: "pearl_network_error", status: 503, message: error.localizedDescription, preCharge: false)
             }
@@ -676,11 +853,11 @@ final class PearlStore {
         return .failed(code: "pearl_network_error", status: 503, message: "Pearl request failed after bounded retries.", preCharge: false)
     }
 
-    private func recordTurnReceipt(
+    private func makeTurnReceipt(
         _ r: StreamTurnResult, ctx: SendTurnContext, status: String,
         partial: Bool = false, stopped: Bool = false, summary: String
-    ) async {
-        await recordReceipt(PearlUsageReceiptDTO(
+    ) -> PearlUsageReceiptDTO {
+        PearlUsageReceiptDTO(
             residency: ctx.residency, endpointHost: ctx.host, modelId: ctx.modelID, upstreamRequestId: r.requestID,
             promptTokens: r.promptTokens.map { UInt64(max(0, $0)) },
             completionTokens: r.completionTokens.map { UInt64(max(0, $0)) },
@@ -689,16 +866,46 @@ final class PearlStore {
             estimatedMicroUsd: estimateMicroUSD(modelID: ctx.modelID, prompt: r.promptTokens, completion: r.completionTokens),
             status: status, partialStream: partial, clientStopped: stopped,
             storePromptsPosture: ctx.posture, redactedSummary: summary
-        ))
+        )
+    }
+
+    @discardableResult
+    private func finishTurnSettlement(
+        handle: PearlReservationHandle,
+        receipt: PearlUsageReceiptDTO?,
+        sentToUpstream: Bool
+    ) async -> PearlTurnSettlementDTO? {
+        guard let res = await handle.settle(receipt: receipt, sentToUpstream: sentToUpstream) else {
+            return nil
+        }
+        dailySpend = res.dailySpend
+        inFlightReservedMicroUSD = res.inFlightReservedMicroUsd
+        if !res.alreadySettled, sentToUpstream, var r = receipt {
+            if r.estimatedMicroUsd == nil && res.chargedMicroUsd > 0 {
+                r = PearlUsageReceiptDTO(
+                    id: r.id, timestamp: r.timestamp, residency: r.residency,
+                    endpointHost: r.endpointHost, modelId: r.modelId, upstreamRequestId: r.upstreamRequestId,
+                    promptTokens: r.promptTokens, completionTokens: r.completionTokens,
+                    cachedPromptTokens: r.cachedPromptTokens, reasoningTokens: r.reasoningTokens,
+                    estimatedMicroUsd: res.chargedMicroUsd, status: r.status,
+                    partialStream: r.partialStream, clientStopped: r.clientStopped,
+                    storePromptsPosture: r.storePromptsPosture, redactedSummary: r.redactedSummary
+                )
+            }
+            receipts.insert(r, at: 0)
+            if receipts.count > 1_000 { receipts.removeLast(receipts.count - 1_000) }
+        }
+        return res
     }
 
     private func attemptBoundedJSONRepair(ctx: SendTurnContext, priorOutput: String, errors: [PearlSchemaValidationErrorDTO]) async -> Bool {
-        let estRepairTokens = max(1, (priorOutput.utf8.count + ctx.schemaText.utf8.count + 200) / 4)
-        let estRepairMicroUSD = estimateMicroUSD(modelID: ctx.modelID, prompt: estRepairTokens, completion: 1_024) ?? 50_000
-        if let capErr = PearlFormatting.checkLocalSpendCap(profile: profile, spentTodayMicroUSD: spentTodayMicroUSD, estimatedTurnMicroUSD: estRepairMicroUSD) {
-            repairNotice = "Auto-repair skipped (spend cap): \(capErr)"
+        guard !AppSettings.standard.offlineSessionEnforced,
+              AppSettings.standard.effectiveSecurityProfile.allowsTokenInference else {
+            repairNotice = "Auto-repair skipped (Offline Session or Security Profile blocks Pearl)."
             return false
         }
+        let estRepairTokens = max(1, (priorOutput.utf8.count + ctx.schemaText.utf8.count + 200) / 4)
+        let estRepairMicroUSD = estimateMicroUSD(modelID: ctx.modelID, prompt: estRepairTokens, completion: 1_024) ?? 50_000
         let errSummary = errors.prefix(6).map { "\($0.path): \($0.message)" }.joined(separator: "; ")
         let repairMessages: [[String: Any]] = [
             ["role": "assistant", "content": priorOutput],
@@ -716,34 +923,57 @@ final class PearlStore {
             repairNotice = "Auto-repair blocked by Privacy Shield: \(error.message)"
             return false
         }
+        let repairHandle: PearlReservationHandle
+        do {
+            let (handle, res) = try await PearlReservationHandle.reserve(dataDir: dataDir, estimatedMicroUSD: estRepairMicroUSD)
+            inFlightReservedMicroUSD = res.inFlightReservedMicroUsd
+            repairHandle = handle
+        } catch {
+            repairNotice = "Auto-repair skipped (spend cap): \(error.localizedDescription)"
+            return false
+        }
+        guard generations.isCurrentSend(ctx.gen),
+              !AppSettings.standard.offlineSessionEnforced,
+              AppSettings.standard.effectiveSecurityProfile.allowsTokenInference else {
+            await finishTurnSettlement(handle: repairHandle, receipt: nil, sentToUpstream: false)
+            return true
+        }
         repairNotice = "Schema mismatch detected — running 1 bounded repair turn…"
-        let repairOutcome = await runStreamingTurn(reqData: protectedRepair.data, redactionMap: protectedRepair.map, gen: ctx.gen)
-        guard sendGen == ctx.gen else { return true }
+        let repairOutcome = await runStreamingTurn(reqData: protectedRepair.data, redactionMap: protectedRepair.map, gen: ctx.gen, handle: repairHandle)
+        let isCurrent = generations.isCurrentSend(ctx.gen)
         switch repairOutcome {
         case .completed(let r):
+            let receipt = makeTurnReceipt(r, ctx: ctx, status: "completed", summary: "1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
+            await finishTurnSettlement(handle: repairHandle, receipt: receipt, sentToUpstream: true)
+            guard isCurrent && generations.isCurrentSend(ctx.gen) else { return true }
             let cand = PearlFormatting.extractJSONCandidate(from: r.content)
             jsonCandidateDraft = cand
             let reval = await runLocalSchemaValidation(candidate: cand, schemaJSON: ctx.schemaText)
+            guard generations.isCurrentSend(ctx.gen) else { return true }
             lastValidation = reval
             repairNotice = reval.valid
                 ? "Validated by Cloak · 1-step repair succeeded."
                 : "Validated by Cloak · still invalid after 1 bounded repair turn."
             streamState = .completed(content: r.content, reasoning: r.reasoning, promptTokens: r.promptTokens, completionTokens: r.completionTokens, cachedTokens: r.cachedTokens)
-            await recordTurnReceipt(r, ctx: ctx, status: "completed", summary: "1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
             return true
         case .partial(let r, let reason):
+            let receipt = makeTurnReceipt(r, ctx: ctx, status: "partial_stream", partial: true, summary: "Partial 1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
+            await finishTurnSettlement(handle: repairHandle, receipt: receipt, sentToUpstream: true)
+            guard isCurrent && generations.isCurrentSend(ctx.gen) else { return true }
             streamState = .partialStream(content: r.content, reasoning: r.reasoning, reason: "Repair turn partial stream: \(reason)")
             repairNotice = "1-step repair ended as partial stream (not replayed)."
-            await recordTurnReceipt(r, ctx: ctx, status: "partial_stream", partial: true, summary: "Partial 1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
             return true
-        case .stopped(let r):
+        case .stopped(let r, let dispatched):
+            let hadOutput = !r.content.isEmpty || !r.reasoning.isEmpty || r.requestID != nil
+            let receipt = (dispatched || hadOutput) ? makeTurnReceipt(r, ctx: ctx, status: "client_stopped", stopped: true, summary: "Stopped 1-step JSON repair via Pearl \(ctx.residency.shortBadge)") : nil
+            await finishTurnSettlement(handle: repairHandle, receipt: receipt, sentToUpstream: dispatched || hadOutput)
+            guard isCurrent && generations.isCurrentSend(ctx.gen) else { return true }
             streamState = .clientStopped(content: r.content, reasoning: r.reasoning)
             repairNotice = "1-step repair cancelled by user."
-            if !r.content.isEmpty || !r.reasoning.isEmpty {
-                await recordTurnReceipt(r, ctx: ctx, status: "client_stopped", stopped: true, summary: "Stopped 1-step JSON repair via Pearl \(ctx.residency.shortBadge)")
-            }
             return true
-        case .failed(_, _, let msg, _):
+        case .failed(_, _, let msg, let preCharge):
+            await finishTurnSettlement(handle: repairHandle, receipt: nil, sentToUpstream: !preCharge)
+            guard isCurrent && generations.isCurrentSend(ctx.gen) else { return true }
             repairNotice = "1-step repair failed: \(msg)"
             return false
         }
@@ -808,9 +1038,11 @@ final class PearlStore {
     private func syncCapDraftsFromProfile() {
         dailyCapDraft = PearlFormatting.formatMicroUSDPlain(profile.dailySpendCapMicroUsd)
         perReqCapDraft = PearlFormatting.formatMicroUSDPlain(profile.perRequestCapMicroUsd)
+        concurrencyDraft = Int(max(1, min(16, profile.maxConcurrency)))
     }
 
     func stopActiveRequest() {
+        generations.invalidateSend()
         activeSendTask?.cancel()
         activeSendTask = nil
         if case .streaming(let c, let r, _) = streamState { streamState = .clientStopped(content: c, reasoning: r) }
@@ -927,14 +1159,6 @@ final class PearlStore {
         }
     }
 
-    private func recordReceipt(_ receipt: PearlUsageReceiptDTO) async {
-        receipts.insert(receipt, at: 0)
-        if receipts.count > 1_000 { receipts.removeLast(receipts.count - 1_000) }
-        struct Params: Encodable, Sendable { let dataDir: String; let receipt: PearlUsageReceiptDTO }
-        struct Out: Decodable, Sendable { let recorded: Bool }
-        _ = try? await CloakFFI.invokeDetached("pearl.record_receipt", params: Params(dataDir: dataDir, receipt: receipt)) as Out
-    }
-
     private func estimateMicroUSD(modelID: String, prompt: Int?, completion: Int?) -> UInt64? {
         guard let model = effectiveModels.first(where: { $0.id == modelID }),
               let inRate = model.inputUsdPerMtok, let outRate = model.outputUsdPerMtok else { return nil }
@@ -962,5 +1186,78 @@ final class PearlStore {
         default: connectionState = .networkError(message)
         }
         catalogState = catalogState.snapshot.map { .stale($0, reason: message) } ?? .failed(message)
+    }
+}
+
+/// Owned, lock-protected reservation handle that settles `pearl.settle_turn` by value
+/// even if the owning SwiftUI store or view deallocates mid-stream (SM-3).
+final class PearlReservationHandle: @unchecked Sendable {
+    let dataDir: String
+    let reservationID: UInt64
+    private let lock = NSLock()
+    private var sentToUpstream = false
+    private var settled = false
+
+    private init(dataDir: String, reservationID: UInt64) {
+        self.dataDir = dataDir
+        self.reservationID = reservationID
+    }
+
+    static func reserve(dataDir: String, estimatedMicroUSD: UInt64) async throws -> (PearlReservationHandle, PearlTurnReservationDTO) {
+        struct Params: Encodable, Sendable { let dataDir: String; let estimatedMicroUsd: UInt64 }
+        let res: PearlTurnReservationDTO = try await CloakFFI.invokeDetached(
+            "pearl.reserve_turn",
+            params: Params(dataDir: dataDir, estimatedMicroUsd: estimatedMicroUSD)
+        )
+        return (PearlReservationHandle(dataDir: dataDir, reservationID: res.reservationId), res)
+    }
+
+    func markSent() {
+        lock.withLock { sentToUpstream = true }
+    }
+
+    func settle(receipt: PearlUsageReceiptDTO?, sentToUpstream: Bool) async -> PearlTurnSettlementDTO? {
+        let shouldSettle: Bool = lock.withLock {
+            guard !settled else { return false }
+            settled = true
+            self.sentToUpstream = sentToUpstream
+            return true
+        }
+        guard shouldSettle else { return nil }
+        return await Self.invokeSettle(dataDir: dataDir, reservationID: reservationID, receipt: receipt, sentToUpstream: sentToUpstream)
+    }
+
+    deinit {
+        let pending: (Bool, Bool) = lock.withLock {
+            guard !settled else { return (false, false) }
+            settled = true
+            return (true, sentToUpstream)
+        }
+        if pending.0 {
+            let dir = dataDir
+            let resID = reservationID
+            let wasSent = pending.1
+            Task.detached(priority: .utility) {
+                _ = await Self.invokeSettle(dataDir: dir, reservationID: resID, receipt: nil, sentToUpstream: wasSent)
+            }
+        }
+    }
+
+    private static func invokeSettle(
+        dataDir: String,
+        reservationID: UInt64,
+        receipt: PearlUsageReceiptDTO?,
+        sentToUpstream: Bool
+    ) async -> PearlTurnSettlementDTO? {
+        struct Params: Encodable, Sendable {
+            let dataDir: String
+            let reservationId: UInt64
+            let sentToUpstream: Bool
+            let receipt: PearlUsageReceiptDTO?
+        }
+        return try? await CloakFFI.invokeDetached(
+            "pearl.settle_turn",
+            params: Params(dataDir: dataDir, reservationId: reservationID, sentToUpstream: sentToUpstream, receipt: receipt)
+        )
     }
 }

@@ -758,7 +758,9 @@ struct TitlebarModePill: View {
                 case .near: chat.settings.nearTor = tor
                 case .orbioIncognito, .orbioGateway: chat.settings.orbioTor = tor
                 case .primeInference: chat.settings.primeTor = tor
-                case .pearl: chat.settings.pearlTor = tor
+                case .pearl:
+                    chat.settings.pearlTor = tor
+                    PearlStore.syncViaTor(tor)
                 default: chat.settings.tokenTor = tor
                 }
             }

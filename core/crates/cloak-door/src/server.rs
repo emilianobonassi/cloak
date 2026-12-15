@@ -1375,6 +1375,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let tm_data_dir: Option<PathBuf> = header_task_id.as_ref().map(|_| state.taskmarket_data_dir());
     let pricing = Pricing::in_list(&list, &model);
     let mut reservation_id = None;
+    let mut held_micro_usd_est: u64 = 50_000;
     let mut open_hold: Option<OpenHold> = None;
     let mut perm_hold: Option<OpenPermissionHold> = None;
     let reject_before_send = |reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>, err: DoorFailure, note: Option<String>| {
@@ -1384,7 +1385,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         err.into_http_response(anthropic)
     };
     if route == DoorRoute::Pearl
-        && let Ok(snap) = cloak_core::parse_models_response(&list, cloak_core::PearlResidency::Global, String::new(), String::new(), Utc::now())
+        && let Ok(snap) = cloak_core::parse_models_response(&list, state.config().pearl_residency, String::new(), String::new(), Utc::now())
         && let Ok(rec) = cloak_core::resolve_model_strict(&snap, &model)
         && let Ok(req_val) = serde_json::from_slice::<Value>(&outbound_bytes)
         && let Err(e) = cloak_core::validate_pearl_request_capabilities(rec, &req_val)
@@ -1463,6 +1464,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         };
         match decision {
             SpendDecision::Approved { reservation_id: id } => {
+                held_micro_usd_est = held_micro_usd.max(1);
                 if let (Some(app_id), Some(backend)) = (admitted.app_id(), state.context_backend.get()) {
                     match backend.reserve_inference_budget(app_id, held_micro_usd) {
                         Ok(Some(hold_id)) => {
@@ -1495,19 +1497,43 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     if route == DoorRoute::OrbioIncognito && streaming {
         return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
     }
+    let pearl_data_dir = (route == DoorRoute::Pearl).then(|| state.taskmarket_data_dir());
+    let mut pearl_guard = if let Some(ref pdir) = pearl_data_dir {
+        match cloak_core::PearlReservationGuard::reserve(pdir, held_micro_usd_est) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                return reject_before_send(
+                    reservation_id,
+                    &mut perm_hold,
+                    DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::PAYMENT_REQUIRED), e.code(), e.to_string()),
+                    None,
+                );
+            }
+        }
+    } else {
+        None
+    };
     let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::Surplus | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
+        if let Some(ref mut g) = pearl_guard { g.mark_sent(); }
         let mut rx = match state.upstream.complete_stream(route, outbound_bytes, &identity, map).await {
             Ok(rx) => rx,
-            Err(err) => return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await,
+            Err(err) => {
+                if let Some(ref pdir) = pearl_data_dir {
+                    settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false, hold::nothing_charged(&err), &format!("Door Pearl stream error ({}): {}", err.code, err.message));
+                }
+                return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await;
+            }
         };
         let (tx, body_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
         let (st, m_id, m_lbl, ep, sk) = (state.clone(), model.clone(), model_label.clone(), endpoint.to_string(), session_key.clone());
         tokio::spawn(async move {
             let _hold = open_hold;
             let mut ph = perm_hold;
+            let mut pguard = pearl_guard;
             let (mut settled, mut saw_output, mut uncharged_err, mut client_disconnected) = (false, false, false, false);
+            let (mut p_host, mut p_req_id, mut p_usage): (Option<String>, Option<String>, Option<cloak_core::NormalizedTokenUsage>) = (None, None, None);
             while let Some(ev) = {
                 tokio::select! {
                     biased;
@@ -1517,8 +1543,13 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             } {
                 match &ev {
                     // Keep partial arguments internal until the entire batch has finished.
+                    StreamEvent::Started { upstream_request_id, served_host, .. } => {
+                        if !served_host.is_empty() { p_host = Some(served_host.clone()); }
+                        if upstream_request_id.is_some() { p_req_id = upstream_request_id.clone(); }
+                    }
                     StreamEvent::ToolCallDelta { .. } => { saw_output = true; continue; }
                     StreamEvent::TextDelta { .. } | StreamEvent::ReasoningDelta { .. } => { saw_output = true; }
+                    StreamEvent::UsageUpdate { usage, .. } => { p_usage = Some(usage.clone()); }
                     StreamEvent::Failed { code, .. } => {
                         if !saw_output && hold::is_uncharged_stream_error_code(code) { uncharged_err = true; }
                         st.record_outcome(route, Some(&m_id), Some(code), is_accepted_paid_work_uncertain(code, reservation_id.is_some()));
@@ -1527,6 +1558,8 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                     _ => {}
                 }
                 if let StreamEvent::Completed { ref usage, cost, .. } = ev {
+                    let mut p_cost: Option<u64> = None;
+                    if let Some(u) = usage { p_usage = Some(u.clone()); }
                     if let Some(res_id) = reservation_id {
                         let outcome = if let Some(vc) = cost && let Some(compute_micro_usd) = vc.total_compute_micro_usd() {
                             hold::ChargeOutcome::Reported { compute_micro_usd, diem_micro_usd: vc.diem_micro_units(), usd_micro_usd: vc.usd_micro_units() }
@@ -1534,7 +1567,14 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                             let synth = serde_json::to_vec(&json!({"usage": usage.as_ref().map(|u| json!({"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens}))})).unwrap_or_default();
                             hold::charge_detailed(&synth, pricing, route)
                         };
+                        p_cost = match outcome {
+                            hold::ChargeOutcome::Reported { compute_micro_usd, .. } | hold::ChargeOutcome::Estimated { compute_micro_usd } if compute_micro_usd > 0 => Some(compute_micro_usd),
+                            _ => None,
+                        };
                         settle_charge_outcome(&st, res_id, outcome, &mut ph, None, header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
+                    }
+                    if let Some(ref pdir) = pearl_data_dir {
+                        settle_pearl_door_guard(&mut pguard, pdir, &m_id, p_host.as_deref(), p_req_id.as_deref(), p_usage.as_ref(), p_cost, "completed", false, false, false, &format!("Connected App ({}) streamed via Pearl", admitted.name));
                     }
                     st.record_outcome(route, Some(&m_id), None, false);
                     let cache_note = format_cache_note(usage.as_ref());
@@ -1549,6 +1589,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             }
             if !settled {
                 finalize_unsettled_holds(&st, reservation_id, &mut ph, uncharged_err, true, true);
+                if let Some(ref pdir) = pearl_data_dir {
+                    let p_status = if client_disconnected { "client_stopped" } else if saw_output { "partial_stream" } else { "failed" };
+                    settle_pearl_door_guard(&mut pguard, pdir, &m_id, p_host.as_deref(), p_req_id.as_deref(), p_usage.as_ref(), None, p_status, saw_output && !client_disconnected, client_disconnected, uncharged_err, &format!("Connected App ({}) Pearl stream {p_status}", admitted.name));
+                }
                 // SM-02: Always record an ActivityEntryDto on non-completed streams (client stop / partial stream).
                 let (stage, err_code, summary) = if client_disconnected {
                     ("cancelled", "client_stream_stopped", format!("Client stream stopped on {} ({}).", route.provider_name(), if uncharged_err { "released" } else { "upstream charge ambiguous" }))
@@ -1572,9 +1616,15 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         return resp;
     }
     let raw_completion = {
+        if let Some(ref mut g) = pearl_guard { g.mark_sent(); }
         let raw = match state.upstream.complete(route, outbound_bytes, &identity).await {
             Ok(b) => b,
-            Err(err) => return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await,
+            Err(err) => {
+                if let Some(ref pdir) = pearl_data_dir {
+                    settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false, hold::nothing_charged(&err), &format!("Door Pearl error ({}): {}", err.code, err.message));
+                }
+                return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await;
+            }
         };
         let mut out = if route == DoorRoute::Local && !declared_tools.is_empty() {
             let healed = cloak_core::heal_local_completion_tool_calls(&raw, &declared_tools, shield_policy.block_secrets);
@@ -1610,8 +1660,15 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     };
     match answered {
         Ok((content_type, response_body, restored_count)) => {
+            let p_cost = settlement.as_ref().and_then(|(_, outcome)| match outcome {
+                hold::ChargeOutcome::Reported { compute_micro_usd, .. } | hold::ChargeOutcome::Estimated { compute_micro_usd } if *compute_micro_usd > 0 => Some(*compute_micro_usd),
+                _ => None,
+            });
             if let Some((res_id, outcome)) = settlement {
                 settle_charge_outcome(&state, res_id, outcome, &mut perm_hold, admitted.app_id(), header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
+            }
+            if let Some(ref pdir) = pearl_data_dir {
+                settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, parsed_usage.as_ref(), p_cost, "completed", false, false, false, &format!("Connected App ({}) completed via Pearl", admitted.name));
             }
             state.record_outcome(route, Some(&model), None, false);
             let deg = if degraded_reason.is_some() { " [regex-only fallback]" } else { "" };
@@ -1628,10 +1685,46 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         }
         Err(err) => {
             finalize_unsettled_holds(&state, settlement.map(|(id, _)| id), &mut perm_hold, false, false, false);
+            if let Some(ref pdir) = pearl_data_dir {
+                settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, parsed_usage.as_ref(), None, "failed", false, false, false, &format!("Connected App ({}) Pearl response error: {}", admitted.name, err.message));
+            }
             log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), err.message.clone(), started);
             err.into_http_response(anthropic)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_pearl_door_guard(
+    guard: &mut Option<cloak_core::PearlReservationGuard>,
+    data_dir: &Path,
+    model_id: &str,
+    served_host: Option<&str>,
+    upstream_request_id: Option<&str>,
+    usage: Option<&cloak_core::NormalizedTokenUsage>,
+    estimated_micro_usd: Option<u64>,
+    status: &str,
+    partial_stream: bool,
+    client_stopped: bool,
+    pre_charge: bool,
+    raw_summary: &str,
+) {
+    let Some(mut active) = guard.take() else { return; };
+    if pre_charge {
+        let _ = active.release_pre_charge();
+        return;
+    }
+    let st = cloak_core::load_pearl_state(data_dir);
+    let fallback_host = st.profile.resolved_base_url().ok().and_then(|u| reqwest::Url::parse(&u).ok().and_then(|p| p.host_str().map(str::to_string))).unwrap_or_else(|| "inference.pearlresearch.ai".into());
+    let endpoint_host = served_host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback_host.as_str());
+    let receipt = cloak_core::PearlUsageReceipt::new_redacted(
+        &st.profile,
+        cloak_core::PearlReceiptInput {
+            endpoint_host, model_id, upstream_request_id, usage, estimated_micro_usd,
+            status, partial_stream, client_stopped, raw_summary,
+        },
+    );
+    let _ = active.settle_with_receipt(receipt);
 }
 
 fn finalize_unsettled_holds(

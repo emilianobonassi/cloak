@@ -433,7 +433,7 @@ struct PrivateCloudPane: View {
             Section {
                 LabeledContent("Residency") { Text(verbatim: residency.title).foregroundStyle(.secondary) }
                 LabeledContent("Data Posture") { Text(verbatim: posture.pickerTitle).foregroundStyle(.secondary) }
-                LabeledContent("Tor Routing") { Text(settings.pearlTor ? "Fail-closed via Tor" : "Direct HTTPS").foregroundStyle(.secondary) }
+                LabeledContent("Tor Routing") { Text(settings.pearlTor ? "Via Tor (blocks if Tor is stopped)" : "Direct HTTPS").foregroundStyle(.secondary) }
                 TMFlowLayout(spacing: 8) {
                     Button("Configure in Pearl Workspace…") {
                         AppDelegate.current?.mainSelection.localWorkTab = .pearl

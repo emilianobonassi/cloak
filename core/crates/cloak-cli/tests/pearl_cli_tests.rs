@@ -101,6 +101,7 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
             ],
         }),
         recent_receipts: vec![receipt],
+        daily_spend: Default::default(),
         quarantined_corrupt_path: None,
     };
     save_pearl_state(dir.path(), &state).unwrap();

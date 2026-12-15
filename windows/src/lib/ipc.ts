@@ -159,7 +159,7 @@ export const cloakIpc = {
   }),
   ...bindSig({
     onAppsChanged: "cloak://apps-changed", onActivityChanged: "cloak://activity-changed", onTorChanged: "cloak://tor-changed", onCoverLogChanged: "cloak://cover-log-changed",
-    onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal",
+    onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal", onPearlStateUpdated: "cloak://pearl-state-updated",
   }),
   probeConnectedApp: (appId?: string | null, toolId?: string | null): Promise<T.DoorConnectionCheck> => rpc("probe_connected_app", { appId: appId ?? null, toolId: toolId ?? null }),
   setDefaultRoute: (route: T.DoorRoute, smartAutoFailover?: boolean): Promise<T.AppStateSnapshot> => rpc("set_default_route", { route, smartAutoFailover }),
@@ -225,5 +225,6 @@ export const cloakIpc = {
   agentHomeAction: actionRpc("agent_home_action"),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
+  pearlAction: actionRpc("pearl_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
 };

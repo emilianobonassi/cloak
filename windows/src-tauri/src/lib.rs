@@ -63,7 +63,7 @@ macro_rules! rt_cmds {
 mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
-mod offline_data; mod orbio; mod parity_070; mod phone_companion; mod pins; mod platform_io;
+mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
@@ -816,6 +816,11 @@ impl CloakRuntime {
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
             chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
+            pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cloak_core::load_pearl_state(&self.data_dir).profile.store_prompts {
+                cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
+                cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
+                cloak_core::StorePromptsPosture::DeclaredOn => "declaredOn".into(),
+            }, pearl_tor: cfg.pearl_tor,
             config_load_error: cfg.config_load_error,
             quarantined_config_path: cfg.quarantined_config_path.map(|p| p.to_string_lossy().into_owned()),
             secret_backing,
@@ -1784,7 +1789,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     }
     if let Some(shortcut) = patch.quick_bar_shortcut { choose_quick_bar_shortcut(&app, &runtime, shortcut)?; }
     if let Some(fm) = patch.free_memory { runtime.memory_governor.set_heavy_idle_timeout(fm.after()); }
-    let (notify_expiry, check_updates) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true));
+    let (notify_expiry, check_updates, pearl_tor_patch) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true), patch.pearl_tor);
     let was_offline = runtime.door_state.config().offline_session_enforced;
     let now_iso = || Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let (now_terms, now_anon) = ((patch.accept_wallet_terms == Some(true)).then(now_iso), (patch.accept_anon_funds_terms == Some(true)).then(now_iso));
@@ -1798,7 +1803,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             surplus_require_zdr, surplus_trusted_only, surplus_route_objective, surplus_min_discount_pct,
             surplus_max_turn_micro_usd, surplus_prefer_permit2_upto, prime_tor, prime_show_gateway_models,
             openrouter_require_zdr, openrouter_allowed_hosts, openrouter_attribution,
-            engy_require_zdr, engy_allowed_regions, engy_request_toploc, chutes_e2ee_enabled, offline_session_enforced, orbio_tor
+            engy_require_zdr, engy_allowed_regions, engy_request_toploc, chutes_e2ee_enabled, offline_session_enforced, orbio_tor, pearl_tor
         );
         if let Some(m) = patch.door_model { cfg.door_model = m.trim().into(); }
         if let Some(at) = now_terms { cfg.wallet_terms_version = cloak_core::CURRENT_WALLET_TERMS_VERSION; cfg.wallet_terms_accepted_at = Some(at); }
@@ -1808,6 +1813,10 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if let Some(p) = patch.surplus_provider_pin { cfg.surplus_provider_pin = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
         if let Some(t) = patch.prime_team_id { cfg.prime_team_id = t.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
     })?;
+    if let Some(via_tor) = pearl_tor_patch {
+        crate::pearl::sync_pearl_tor_setting(&runtime.data_dir, via_tor)?;
+        runtime.door_state.invalidate_models_cache(Some(DoorRoute::Pearl));
+    }
     if notify_expiry { runtime.expiry_nudge.notify_one(); }
     if check_updates { tauri::async_runtime::spawn(look_for_update(app.clone())); }
     if patch.offline_session_enforced.is_some() {
@@ -2523,39 +2532,125 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
             if route == DoorRoute::Malibu { base.push("Apple Silicon pool · weight hashes only (no compute proof)"); }
+            if route == DoorRoute::Pearl {
+                base.push(cfg.pearl_residency.label());
+                base.push(cloak_core::load_pearl_state(&rt.data_dir).profile.store_prompts.honesty_label());
+            }
             let g = ctx.chips(&base);
             match key {
                 None if lock_state(&rt.credentials)?.is_locked() => ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked"),
                 None => ctx.not_sent(&if route == DoorRoute::OrbioGateway { "Connect your Orbio account in Private Cloud → Orbio.".into() } else { format!("Add your {} API key in Private Cloud.", route.display_name()) }, g, &format!("No {} key", route.display_name())),
                 Some(_) if via_tor && rt.vm_sender().is_none() => ctx.not_sent(START_CLOAK_WORDS, g, "Cloak isn't running"),
-                Some(key) => match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
-                    Err(_) => ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name())),
-                    Ok(tr) => {
-                        let settings = CloudRouteSettings::from_config(cfg);
-                        match unless_stopped(ctx.stopped, async {
-                            ctx.announce();
-                            let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
-                            let (mut text, mut tokens) = (String::new(), None);
-                            while let Some(ev) = rx.recv().await {
-                                match ev {
-                                    cloak_door::StreamEvent::TextDelta { text: d } => { text.push_str(&d); let _ = on_reply.send(d); }
-                                    cloak_door::StreamEvent::Completed { usage, .. } => { tokens = usage.and_then(|u| Some(Tokens { input: u.prompt_tokens?, output: u.completion_tokens? })); }
-                                    cloak_door::StreamEvent::Failed { code, message } => return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "provider_stream_failed", format!("{code}: {message}"))),
-                                    _ => {}
+                Some(key) => {
+                    let mut pearl_guard = if route == DoorRoute::Pearl {
+                        match crate::pearl::reserve_pearl_chat_turn(&rt.data_dir, model, ctx.body.len()) {
+                            Ok(guard) => Some(guard),
+                            Err(reason) => return Ok(ctx.not_sent(&reason, g, "Pearl spend cap reached")),
+                        }
+                    } else {
+                        None
+                    };
+                    match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
+                        Err(_) => {
+                            crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
+                            ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name()))
+                        }
+                        Ok(tr) => {
+                            let settings = CloudRouteSettings::from_config(cfg);
+                            if let Some(ref mut guard) = pearl_guard { guard.mark_sent(); }
+                            let pearl_progress = std::sync::Mutex::new((
+                                String::new(),
+                                Option::<String>::None,
+                                Option::<String>::None,
+                                Option::<cloak_core::NormalizedTokenUsage>::None,
+                            ));
+                            let emit_pearl_update = || {
+                                if let Some(app) = rt.app_handle.get() {
+                                    let _ = app.emit("cloak://pearl-state-updated", ());
                                 }
-                            }
-                            Ok((text, tokens))
-                        }).await {
-                            None => ctx.stopped(route.display_name(), g),
-                            Some(Ok((ans, tokens))) => CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) },
-                            Some(Err(err)) => {
-                                note_failure(pid, &err);
-                                let f = if matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured") { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
-                                CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
+                            };
+                            match unless_stopped(ctx.stopped, async {
+                                ctx.announce();
+                                let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
+                                let (mut text, mut tokens, mut served_host, mut request_id, mut norm_usage) = (String::new(), None, None, None, None);
+                                while let Some(ev) = rx.recv().await {
+                                    match ev {
+                                        cloak_door::StreamEvent::Started { upstream_request_id, served_host: h, .. } => {
+                                            if !h.is_empty() { served_host = Some(h.clone()); }
+                                            if upstream_request_id.is_some() { request_id = upstream_request_id.clone(); }
+                                            if let Ok(mut g) = pearl_progress.lock() {
+                                                if !h.is_empty() { g.1 = Some(h); }
+                                                if upstream_request_id.is_some() { g.2 = upstream_request_id; }
+                                            }
+                                        }
+                                        cloak_door::StreamEvent::TextDelta { text: d } => {
+                                            text.push_str(&d);
+                                            if let Ok(mut g) = pearl_progress.lock() { g.0.push_str(&d); }
+                                            let _ = on_reply.send(d);
+                                        }
+                                        cloak_door::StreamEvent::UsageUpdate { usage, .. } => {
+                                            tokens = usage.prompt_tokens.zip(usage.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                            if let Ok(mut g) = pearl_progress.lock() { g.3 = Some(usage.clone()); }
+                                            norm_usage = Some(usage);
+                                        }
+                                        cloak_door::StreamEvent::Completed { usage: Some(u), .. } => {
+                                            tokens = u.prompt_tokens.zip(u.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                            if let Ok(mut g) = pearl_progress.lock() { g.3 = Some(u.clone()); }
+                                            norm_usage = Some(u);
+                                        }
+                                        cloak_door::StreamEvent::Failed { code, message } => {
+                                            if route == DoorRoute::Pearl && !text.is_empty() {
+                                                crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "partial_stream", true, false, &format!("Partial stream via Pearl: {message}"));
+                                            }
+                                            return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "provider_stream_failed", format!("{code}: {message}")));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Ok((text, tokens, served_host, request_id, norm_usage))
+                            }).await {
+                                None => {
+                                    if route == DoorRoute::Pearl {
+                                        let (partial_txt, s_host, req_id, u) = pearl_progress.lock().map(|g| g.clone()).unwrap_or_default();
+                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, s_host.as_deref(), req_id.as_deref(), u.as_ref(), "client_stopped", !partial_txt.is_empty(), true, "Client stream stopped via Pearl");
+                                        emit_pearl_update();
+                                    }
+                                    ctx.stopped(route.display_name(), g)
+                                }
+                                Some(Ok((ans, tokens, served_host, request_id, norm_usage))) => {
+                                    if route == DoorRoute::Pearl {
+                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "completed", false, false, &format!("Completed via Pearl {}", cfg.pearl_residency.label()));
+                                        emit_pearl_update();
+                                    }
+                                    CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) }
+                                }
+                                Some(Err(err)) => {
+                                    note_failure(pid, &err);
+                                    let (partial_txt, s_host, req_id, u) = pearl_progress.lock().map(|g| g.clone()).unwrap_or_default();
+                                    let had_partial = !partial_txt.is_empty();
+                                    let pre_charge = !had_partial
+                                        && (matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
+                                            || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code)));
+                                    if route == DoorRoute::Pearl {
+                                        if pre_charge {
+                                            crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
+                                        } else {
+                                            crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, s_host.as_deref(), req_id.as_deref(), u.as_ref(), if had_partial { "partial_stream" } else { "failed" }, had_partial, false, &format!("Ambiguous Pearl failure: {}", err.message));
+                                        }
+                                        emit_pearl_update();
+                                    }
+                                    let f = if pre_charge { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
+                                    let summary_msg = if had_partial {
+                                        format!("{} stream ended early after emitting partial output. {}", route.display_name(), err.message)
+                                    } else {
+                                        format!("{} stopped before it answered. {}", route.display_name(), err.message)
+                                    };
+                                    CloudReply::failed(f, summary_msg, g, if had_partial { format!("{} stream ended early", route.display_name()) } else { format!("{} didn't answer", route.display_name()) })
+                                }
                             }
                         }
                     }
-                },
+                }
             }
         }
         route @ (DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified) => {
@@ -3197,6 +3292,9 @@ rt_cmds! { async
     set_provider_api_key(provider_id: String, api_key: Option<String>) -> ProviderCredentialsStatusDto, |rt| {
         let pid = cloak_core::ProviderId::parse(&provider_id);
         lock_state(&rt.credentials)?.set_provider_api_key(pid.as_str(), api_key).map_err(|e| AppError::Vault(e.to_string()))?;
+        if pid == cloak_core::ProviderId::Pearl {
+            let _ = cloak_core::clear_pearl_cached_catalog(&rt.data_dir);
+        }
         rt.door_state.invalidate_models_cache(pid.door_route());
         rt.provider_credentials_status()
     };
@@ -5207,7 +5305,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

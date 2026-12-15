@@ -1,5 +1,6 @@
 import CloakChat
 import CloakDoor
+import CloakFFI
 import Foundation
 import os
 
@@ -190,10 +191,53 @@ extension Chat {
                 let rail = provider.macRoute.title
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: provider, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
+                    var pearlHandle: PearlReservationHandle?
+                    let pearlResidency = PearlResidency(rawValue: self.settings.pearlResidency) ?? .global
+                    let pearlPosture = PearlStorePromptsPosture(rawValue: self.settings.pearlStorePrompts) ?? .unknownUserDeclared
+                    let pearlHost: String = {
+                        switch pearlResidency {
+                        case .global: return "inference.pearlresearch.ai"
+                        case .enterpriseEu: return "inference-eu.pearlresearch.ai"
+                        case .enterpriseCustom:
+                            return URL(string: self.settings.pearlCustomBaseURL)?.host() ?? "custom.pearl"
+                        }
+                    }()
+                    let makePearlReceipt: (Tokens?, Int?, UInt64?, String, Bool, String) -> PearlUsageReceiptDTO = { toks, cached, cost, status, stopped, summary in
+                        PearlUsageReceiptDTO(
+                            residency: pearlResidency, endpointHost: pearlHost, modelId: modelID,
+                            promptTokens: toks.map { UInt64(max(0, $0.input)) },
+                            completionTokens: toks.map { UInt64(max(0, $0.output)) },
+                            cachedPromptTokens: cached.map { UInt64(max(0, $0)) },
+                            estimatedMicroUsd: cost, status: status, clientStopped: stopped,
+                            storePromptsPosture: pearlPosture, redactedSummary: summary
+                        )
+                    }
                     do {
                         let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
+                        if provider == .pearl {
+                            let estPrompt = max(1, (reqData.count + 3) / 4)
+                            let meta = self.compatModels[.pearl]?.first { $0.id == modelID }
+                            let estMicro: UInt64 = {
+                                guard let inD = meta?.inputPerMillion, let outD = meta?.outputPerMillion else { return 50_000 }
+                                let inCost = Door.safeMicroUSD(tokens: estPrompt, ratePerMillion: NSDecimalNumber(decimal: inD).doubleValue)
+                                let outCost = Door.safeMicroUSD(tokens: 1_024, ratePerMillion: NSDecimalNumber(decimal: outD).doubleValue)
+                                let (sum, ov) = inCost.addingReportingOverflow(outCost)
+                                return ov ? .max : max(1, sum)
+                            }()
+                            do {
+                                let (handle, _) = try await PearlReservationHandle.reserve(dataDir: Launch.layout.support.path, estimatedMicroUSD: estMicro)
+                                pearlHandle = handle
+                            } catch {
+                                self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: error.localizedDescription, sent: false)))
+                                return
+                            }
+                            pearlHandle?.markSent()
+                        }
                         let (resData, evidenceNote) = try await AppDelegate.compatDoorHTTPWithEvidence(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
                         guard !Task.isCancelled else {
+                            if let handle = pearlHandle {
+                                _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
+                            }
                             self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
                         }
@@ -204,6 +248,9 @@ extension Chat {
                         }
                         let (rawText, tokens, cachedTokens) = Self.parseCompatCompletion(resData)
                         guard !rawText.isEmpty else {
+                            if let handle = pearlHandle {
+                                _ = await handle.settle(receipt: makePearlReceipt(tokens, cachedTokens, nil, "failed", false, "Pearl returned an empty response"), sentToUpstream: true)
+                            }
                             let unresolved = CloudUsageReceipt.unresolvedProvider(rail: rail, fundingKind: fk, reason: "empty_response")
                             self.applyUsageReceipt(unresolved, for: turn)
                             self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true)), cloudUsage: unresolved)
@@ -219,16 +266,29 @@ extension Chat {
                             inputPerMillionUSD: meta?.inputPerMillion,
                             outputPerMillionUSD: meta?.outputPerMillion
                         )
+                        if let handle = pearlHandle {
+                            _ = await handle.settle(receipt: makePearlReceipt(tokens, cachedTokens, usage.computeValueMicroUSD, "completed", false, "Completed Chat turn via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
+                        }
                         self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens, usage: usage)
                     } catch is CancellationError {
+                        if let handle = pearlHandle {
+                            _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
+                        }
                         self.sent(turn, in: id, answer: nil, tokens: nil)
                     } catch {
                         if Task.isCancelled {
+                            if let handle = pearlHandle {
+                                _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
+                            }
                             self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
                         }
                         let doorErr = error as? CloakDoor.Failure
                         let sent = doorErr.map { !Door.isDefinitePreChargeFailure($0) } ?? false
+                        if let handle = pearlHandle {
+                            let failReceipt = sent ? makePearlReceipt(nil, nil, nil, "failed", false, "Pearl Chat failure: \(doorErr?.message ?? error.localizedDescription)") : nil
+                            _ = await handle.settle(receipt: failReceipt, sentToUpstream: sent)
+                        }
                         let unresolved: CloudUsageReceipt? = sent ? .unresolvedProvider(rail: rail, fundingKind: fk, reason: doorErr?.code ?? "request_failed") : nil
                         if let unresolved { self.applyUsageReceipt(unresolved, for: turn) }
                         let msg = doorErr?.message ?? error.localizedDescription

@@ -2467,28 +2467,46 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
     let dir = params.get("dataDir").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(default_data_dir);
     match op {
         "pearl.load_state" => val(cloak_core::load_pearl_state(&dir)),
+        "pearl.spend_summary" => val(cloak_core::pearl_active_spend_summary(&dir, Utc::now())),
         "pearl.save_profile" => {
             let mut profile: cloak_core::PearlConnectionProfile = parse_params(params.get("profile").cloned().unwrap_or(params))?;
             profile.max_concurrency = profile.effective_concurrency();
             if profile.residency == cloak_core::PearlResidency::EnterpriseCustom {
                 let _ = profile.resolved_base_url().map_err(pearl_err)?;
             }
-            let mut st = cloak_core::load_pearl_state(&dir);
-            let residency_changed = st.profile.residency != profile.residency || st.profile.custom_base_url != profile.custom_base_url;
-            st.profile = profile;
-            if residency_changed {
-                st.cached_catalog = None;
-            }
-            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            let st = cloak_core::mutate_pearl_state(&dir, |st| {
+                let residency_changed = st.profile.residency != profile.residency || st.profile.custom_base_url != profile.custom_base_url;
+                st.profile = profile;
+                if residency_changed {
+                    st.cached_catalog = None;
+                }
+                Ok(st.clone())
+            }).map_err(pearl_err)?;
             val(st)
         }
         "pearl.parse_models" => {
-            let p = ffi_params!(params; body_base64: String, residency: cloak_core::PearlResidency, endpoint_origin: String, #[serde(default)] key_fingerprint: String);
+            let p = ffi_params!(
+                params;
+                body_base64: String,
+                residency: cloak_core::PearlResidency,
+                endpoint_origin: String,
+                #[serde(default)] key_fingerprint: String,
+                #[serde(default)] expected_custom_base_url: Option<String>,
+                #[serde(default)] current_key_fingerprint: Option<String>,
+            );
             let raw = b64_decode(&p.body_base64)?;
-            let snap = cloak_core::parse_models_response(&raw, p.residency, p.endpoint_origin, p.key_fingerprint, Utc::now()).map_err(pearl_err)?;
-            let mut st = cloak_core::load_pearl_state(&dir);
-            st.cached_catalog = Some(snap.clone());
-            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
+            let snap = cloak_core::parse_models_response(&raw, p.residency, p.endpoint_origin, p.key_fingerprint.clone(), Utc::now()).map_err(pearl_err)?;
+            let committed = cloak_core::commit_pearl_catalog_if_matching(
+                &dir,
+                p.residency,
+                p.expected_custom_base_url.as_deref(),
+                &p.key_fingerprint,
+                p.current_key_fingerprint.as_deref(),
+                snap.clone(),
+            ).map_err(pearl_err)?;
+            if committed.stale {
+                return Err(FfiError::new("pearl_stale_catalog", committed.reason.unwrap_or_else(|| "Discarded stale Pearl catalog refresh.".into())));
+            }
             val(snap)
         }
         "pearl.validate_json" => {
@@ -2504,21 +2522,48 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
             let args = params.get("arguments").and_then(Value::as_str).unwrap_or("{}");
             val(cloak_core::canonicalize_and_gate_tool_call(name, args, params.get("schema")))
         }
+        "pearl.reserve_turn" => {
+            let p = ffi_params!(params; estimated_micro_usd: u64);
+            val(cloak_core::pearl_reserve_turn(&dir, p.estimated_micro_usd, Utc::now()).map_err(pearl_err)?)
+        }
+        "pearl.settle_turn" => {
+            let reservation_id = params.get("reservationId").and_then(Value::as_u64)
+                .ok_or_else(|| FfiError::invalid("missing reservationId"))?;
+            let sent_to_upstream = params.get("sentToUpstream").and_then(Value::as_bool).unwrap_or(false);
+            let receipt: Option<cloak_core::PearlUsageReceipt> = match params.get("receipt") {
+                Some(v) if !v.is_null() => Some(parse_params(v.clone())?),
+                _ => None,
+            };
+            val(cloak_core::pearl_settle_turn(&dir, reservation_id, receipt, sent_to_upstream, Utc::now()).map_err(pearl_err)?)
+        }
         "pearl.record_receipt" => {
-            let mut receipt: cloak_core::PearlUsageReceipt = parse_params(params.get("receipt").cloned().unwrap_or(params))?;
-            receipt.redacted_summary = cloak_core::redact_diagnostic_text(&receipt.redacted_summary);
-            receipt.upstream_request_id = receipt.upstream_request_id.map(|s| cloak_core::redact_diagnostic_text(&s));
-            let mut st = cloak_core::load_pearl_state(&dir);
-            st.recent_receipts.insert(0, receipt);
-            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
-            Ok(json!({ "recorded": true, "count": st.recent_receipts.len() }))
+            let fallback = params.get("conservativeFallbackMicroUsd").and_then(Value::as_u64).unwrap_or(0);
+            let receipt: cloak_core::PearlUsageReceipt = parse_params(params.get("receipt").cloned().unwrap_or(params))?;
+            let st = cloak_core::record_pearl_receipt_durable(&dir, receipt, fallback, Utc::now()).map_err(pearl_err)?;
+            Ok(json!({
+                "recorded": true,
+                "count": st.recent_receipts.len(),
+                "spentTodayMicroUsd": st.settled_today_micro_usd(Utc::now()),
+                "dailySpend": st.daily_spend,
+            }))
+        }
+        "pearl.clear_catalog" => val(cloak_core::clear_pearl_cached_catalog(&dir).map_err(pearl_err)?),
+        "pearl.set_via_tor" => {
+            let p = ffi_params!(params; via_tor: bool);
+            let st = cloak_core::mutate_pearl_state(&dir, |st| {
+                st.profile.via_tor = p.via_tor;
+                Ok(st.clone())
+            }).map_err(pearl_err)?;
+            val(st)
         }
         "pearl.clear_receipts" => {
-            let mut st = cloak_core::load_pearl_state(&dir);
-            let removed = st.recent_receipts.len();
-            st.recent_receipts.clear();
-            cloak_core::save_pearl_state(&dir, &st).map_err(pearl_err)?;
-            Ok(json!({ "cleared": true, "removedCount": removed }))
+            let (removed, st) = cloak_core::clear_pearl_receipts_preserving_spend(&dir, Utc::now()).map_err(pearl_err)?;
+            Ok(json!({
+                "cleared": true,
+                "removedCount": removed,
+                "spentTodayMicroUsd": st.settled_today_micro_usd(Utc::now()),
+                "dailySpend": st.daily_spend,
+            }))
         }
         "pearl.mcp_tools" => Ok(json!({ "tools": cloak_core::pearl_mcp_tool_definitions() })),
         "pearl.mcp_dispatch" => {

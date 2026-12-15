@@ -70,7 +70,7 @@ struct PearlWorkspaceView: View {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive { return }
             #endif
-            await store.loadInitial(settings: settings)
+            await store.handlePolicyChange(settings: settings)
         }
         .sheet(item: Binding<PearlExternalURL?>(
             get: { pendingExternalURL.map(PearlExternalURL.init) },
@@ -124,7 +124,7 @@ struct PearlWorkspaceView: View {
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.pearl.topUpButton")
                     Button { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } } label: { Label("Refresh Models", systemImage: "arrow.clockwise") }
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                        .disabled(!activeHasKey || !settings.effectiveSecurityProfile.allowsTokenInference)
+                        .disabled(!activeHasKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
                         .accessibilityIdentifier("cloak.pearl.refreshModels")
                 }
             }
@@ -155,7 +155,7 @@ struct PearlWorkspaceView: View {
                 } trailing: {
                     TMFlowLayout(spacing: 8) {
                         Button("Test /models") { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } }
-                            .controlSize(.small).fixedSize().disabled(store.savingKey || !settings.effectiveSecurityProfile.allowsTokenInference)
+                            .controlSize(.small).fixedSize().disabled(store.savingKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
                         Button("Remove", role: .destructive) { Task { await store.removeAPIKey(settings: settings) } }
                             .controlSize(.small).fixedSize().disabled(store.savingKey)
                     }
@@ -183,31 +183,42 @@ struct PearlWorkspaceView: View {
                 }
             }
 
-            Picker("Residency Endpoint", selection: $store.profile.residency) {
+            Picker("Residency Endpoint", selection: Binding(
+                get: { store.residencyDraft },
+                set: { next in Task { await store.handleResidencyDraftChange(next, settings: settings) } }
+            )) {
                 ForEach(PearlResidency.allCases) { Text($0.title).tag($0) }
-            }.onChange(of: store.profile.residency) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            }
 
-            if store.profile.residency == .enterpriseCustom {
+            if store.residencyDraft == .enterpriseCustom {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     Text("Enterprise HTTPS Base URL")
                 } trailing: {
                     HStack(spacing: 6) {
-                        TextField("", text: Binding(get: { store.profile.customBaseUrl ?? "" }, set: { store.profile.customBaseUrl = $0 }), prompt: Text("https://inference.example.com/v1"))
+                        TextField("", text: $store.customBaseURLDraft, prompt: Text("https://inference.example.com/v1"))
                             .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 280).environment(\.layoutDirection, .leftToRight)
-                        Button("Apply") { Task { await store.saveProfile(settings: settings) } }.controlSize(.small).fixedSize()
+                        Button("Apply") { Task { await store.applyResidencyDraft(settings: settings) } }.controlSize(.small).fixedSize()
                     }
                 }
-                if let urlErr = PearlFormatting.validateCustomHTTPSURL(store.profile.customBaseUrl ?? "") {
+                if let urlErr = PearlFormatting.validateCustomHTTPSURL(store.customBaseURLDraft) {
                     Text(verbatim: urlErr).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } else if store.profile.residency != .enterpriseCustom || store.profile.customBaseUrl != store.customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    Text("Click Apply to activate this custom HTTPS endpoint (prior working configuration stays active until saved).")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Picker("Store Prompts Declaration", selection: $store.profile.storePrompts) {
+            Picker("Store Prompts Declaration", selection: Binding(
+                get: { store.profile.storePrompts },
+                set: { next in Task { await store.setStorePrompts(next, settings: settings) } }
+            )) {
                 ForEach(PearlStorePromptsPosture.allCases) { Text($0.pickerTitle).tag($0) }
-            }.onChange(of: store.profile.storePrompts) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            }
 
-            Toggle("Route Pearl requests through Tor (fail-closed if Tor stopped)", isOn: $store.profile.viaTor)
-                .onChange(of: store.profile.viaTor) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            Toggle("Route Pearl requests through Tor (blocks requests if Tor is stopped)", isOn: Binding(
+                get: { store.profile.viaTor },
+                set: { next in Task { await store.setViaTor(next, settings: settings) } }
+            ))
         } header: {
             Text("Connection, Residency & Data Posture")
         } footer: {
@@ -356,7 +367,7 @@ struct PearlWorkspaceView: View {
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityLabel("Send prompt via Pearl").accessibilityIdentifier("cloak.pearl.sendButton")
-                        .disabled(activeStream.isInFlight || !settings.effectiveSecurityProfile.allowsTokenInference || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(activeStream.isInFlight || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil) || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if activeStream.isInFlight {
                         Button("Stop", role: .destructive) { store.stopActiveRequest() }
                             .controlSize(.small).fixedSize().keyboardShortcut(.escape, modifiers: [])
@@ -566,7 +577,7 @@ struct PearlWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 6) { toolField; argsField; checkBtn }
             }
             if activeApprovals.isEmpty {
-                Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked fail-closed.")
+                Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked automatically.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 LazyVStack(alignment: .leading, spacing: 8) {
@@ -653,9 +664,12 @@ struct PearlWorkspaceView: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                     Text("Estimated Today").font(.callout.weight(.medium))
                 } trailing: {
+                    let inFlightSuffix = (breakSnapshot == nil && store.inFlightReservedMicroUSD > 0)
+                        ? " (incl. \(PearlFormatting.formatMicroUSD(store.inFlightReservedMicroUSD)) in-flight)"
+                        : ""
                     let spentLabel = cap == 0
-                        ? "\(PearlFormatting.formatMicroUSD(spent)) spent today · No local cap"
-                        : "\(PearlFormatting.formatMicroUSD(spent)) / \(PearlFormatting.formatMicroUSD(cap))"
+                        ? "\(PearlFormatting.formatMicroUSD(spent)) spent today\(inFlightSuffix) · No local cap"
+                        : "\(PearlFormatting.formatMicroUSD(spent)) / \(PearlFormatting.formatMicroUSD(cap))\(inFlightSuffix)"
                     Text(verbatim: spentLabel).font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
                 }
                 if cap > 0 { ProgressView(value: progress).tint(progress >= 0.8 ? .orange : .accentColor) }
@@ -740,7 +754,7 @@ struct PearlWorkspaceView: View {
                     .frame(minWidth: 68 * scale, maxWidth: 104 * scale)
                     .accessibilityLabel("Per-request spend cap in USD").accessibilityIdentifier("cloak.pearl.perReqCapField")
             }
-            let conc = Binding(get: { Int(max(1, min(16, store.profile.maxConcurrency))) }, set: { store.profile.maxConcurrency = UInt8(max(1, min(16, $0))) })
+            let conc = Binding(get: { max(1, min(16, store.concurrencyDraft)) }, set: { store.concurrencyDraft = max(1, min(16, $0)) })
             Stepper(value: conc, in: 1...16) { Text("Concurrency: \(conc.wrappedValue)").font(.caption.monospacedDigit()) }
                 .controlSize(.small).accessibilityIdentifier("cloak.pearl.concurrencyStepper")
         }

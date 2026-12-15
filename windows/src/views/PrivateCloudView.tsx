@@ -43,8 +43,9 @@ const VeniceTopUpModal = lazyPick(() => loadFunds().then((m) => m.VeniceTopUpMod
 const WalletQrModal = lazyPick(() => loadFunds().then((m) => m.WalletQrModal));
 const ZkApiFundsSection = lazyPick(() => loadFunds().then((m) => m.ZkApiFundsSection));
 
-type CompatTab = "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "malibu" | "chutes";
+type CompatTab = "pearl" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "malibu" | "chutes";
 const COMPAT_SUMMARIES: Record<CompatTab, string> = {
+  pearl: "Prepaid USD cloud inference with Global or Enterprise EU residency, live GET /models discovery, zero silent fallback, and local JSON Schema & tool-call gates.",
   prime_inference: "Prime Hosted and third-party Gateway models are kept strictly separate. Spending limits are enforced on this device.",
   openrouter: "Zero-data-retention providers only when enabled — no fallback to logging hosts. Plugins and app headers stay off by default, with honest safety-retention disclosure.",
   engy: "Zero-data-retention, region, and optional execution receipt settings are independent. Requests stop if no eligible host is available; execution receipts are not verified locally.",
@@ -165,12 +166,12 @@ function VaultModals({ modal, platform, initialKind, initialLabel, onClose, onCr
 
 export function PrivateCloudView({
   state, chats, phase3Status, requestedTab, onStateUpdated, onPhase3StatusUpdated, onCredentialsUpdated,
-  onUpdateRule, onSetVeniceAllTiers, onSetProofFreshness, onSelectProfile, onOpenGeneral, onOpenSecretsBroker, onOpenChat, onAnnounce,
+  onUpdateRule, onSetVeniceAllTiers, onSetProofFreshness, onSelectProfile, onOpenGeneral, onOpenSecretsBroker, onOpenPearlWorkspace, onOpenChat, onAnnounce,
 }: {
   state: AppStateSnapshot; chats: Chat[]; phase3Status: Phase3RuntimeStatusDto | null; requestedTab?: { tab: CloudProviderTab; seq: number } | null;
   onStateUpdated: (next: AppStateSnapshot) => void; onPhase3StatusUpdated: (next: Phase3RuntimeStatusDto) => void; onCredentialsUpdated: (next: ProviderCredentialsStatusDto) => void;
   onUpdateRule: (patch: FirewallRulePatch) => Promise<void>; onSetVeniceAllTiers: (on: boolean) => Promise<void>; onSetProofFreshness: (freshness: ProofFreshness) => Promise<void>; onSelectProfile: (profile: SecurityProfile) => Promise<void>;
-  onOpenGeneral: () => void; onOpenSecretsBroker?: () => void; onOpenChat: (chatId: string) => void; onAnnounce: (msg: string) => void;
+  onOpenGeneral: () => void; onOpenSecretsBroker?: () => void; onOpenPearlWorkspace?: () => void; onOpenChat: (chatId: string) => void; onAnnounce: (msg: string) => void;
 }) {
   const [selectedTab, setSelectedTab] = useState<CloudProviderTab>(requestedTab?.tab ?? "wallets");
   useEffect(() => { if (requestedTab) setSelectedTab(requestedTab.tab); }, [requestedTab]);
@@ -286,9 +287,10 @@ export function PrivateCloudView({
     venice: { rail: state.venicePays === "key" ? "Venice account — DIEM / USD credits" : "Pays in USDC on Base", status: state.venicePays === "key" ? (creds?.hasVeniceKey ? pill("green", "Key saved") : pill("amber", "Key missing")) : veniceCredit?.walletCreditUsd ? pill("green", `${dollarsToCents(veniceCredit.walletCreditUsd)} credit`) : mutedNote("Base USDC") },
     near: { rail: "Verified private enclave · API key", status: creds?.hasNearKey ? pill("green", "Key saved") : mutedNote("Not set") },
     phala: { rail: "Verified gateway · API key", status: creds?.configuredProviders?.includes("phala") ? pill("green", "Key saved") : mutedNote("Not set") },
-    chutes: { rail: state.chutesE2eeEnabled ? "End-to-end encryption required (currently blocked)" : "Standard HTTPS · API key", status: state.chutesE2eeEnabled ? pill("amber", "Blocked", { title: "Fail-closed HTTP 501 until encrypted sessions are supported." }) : compatStatus("chutes") },
+    chutes: { rail: state.chutesE2eeEnabled ? "End-to-end encryption required (currently blocked)" : "Standard HTTPS · API key", status: state.chutesE2eeEnabled ? pill("amber", "Blocked", { title: "Blocked (HTTP 501) until encrypted sessions are supported." }) : compatStatus("chutes") },
     orbio: { rail: "Attested private AI · 737-model gateway · tools", status: mutedNote("OAuth Suite") },
     opengradient: { rail: "Oblivious relay & Base $OPG", status: creds?.configuredProviders?.includes("opengradient_private") || wallets.some((w) => w.kind === "opengradient") ? pill("green", "Configured") : mutedNote("Not set") },
+    pearl: { rail: "Prepaid USD · Dynamic /models · Global/EU", status: compatStatus("pearl") },
     prime_inference: { rail: "Prime Hosted & Gateway · API key", status: compatStatus("prime_inference") },
     openrouter: { rail: state.openrouterRequireZdr ? "Zero-retention only · API key" : "Multi-host router · API key", status: compatStatus("openrouter") },
     engy: { rail: (state.engyRequireZdr ?? true) ? "Certified zero-retention · API key" : "Worker pool · API key", status: compatStatus("engy") },
@@ -507,13 +509,23 @@ export function PrivateCloudView({
 
           {isCompatTab(activeTab) && (() => {
             const def = Array.isArray(providerDefs) ? providerDefs.find((d) => d.id === activeTab) : undefined, hasKey = Boolean(creds?.configuredProviders?.includes(activeTab));
-            const compatTor = activeTab === "prime_inference" ? Boolean(state.primeTor) : fw.tokenTor, displayName = def?.displayName ?? activeTab;
+            const compatTor = activeTab === "prime_inference" ? Boolean(state.primeTor) : activeTab === "pearl" ? Boolean(state.pearlTor) : fw.tokenTor, displayName = def?.displayName ?? activeTab;
             const disclaimer = activeTab === "prime_inference" ? "This cap is enforced locally by Regents Cloak. Prime Inference API keys do not expose an automatic remote spend cap; review billing in your Prime Intellect account."
               : activeTab === "chutes" ? (state.chutesE2eeEnabled ? "End-to-end encryption is required: Chutes chat stays blocked until encrypted sessions are supported. Cloak never falls back to standard HTTPS." : `Standard HTTPS only — picking an enclave model here does not add client-side encryption.${state.platform === "windows" ? " End-to-end encryption for Chutes is unavailable on Windows." : ""}`) : null;
             const rawRegions = engyRegionsDraft.split(",").map((s) => s.trim()).filter(Boolean), badRegions = rawRegions.filter((r) => !/^[a-z]{2}(-[a-z0-9]+)*$/i.test(r));
             return (
               <ProviderCard logoId={activeTab} title={displayName} rail={def?.baseUrl ? <span className="inline-flex flex-wrap items-center gap-1.5"><span className="font-mono-cloak text-[11.5px] break-all">{def.baseUrl}</span><CopyButton value={def.baseUrl} label="Copy" ariaLabel={`Copy ${def.displayName} base URL`} announceMsg={`Copied ${def.displayName} base URL`} onAnnounce={onAnnounce} size="xs" /></span> : ""} summary={COMPAT_SUMMARIES[activeTab]} status={<div className="flex items-center gap-2">{activeTab === "chutes" && state.chutesE2eeEnabled && pill("amber", "Blocked", { title: "Blocked (HTTP 501) until live ML-KEM-768 negotiation is available." })}{keyStatus(hasKey)}<OutsideLink href={CLOUD_PROVIDER_URLS[activeTab]} label="Website" name={`Open ${displayName} website`} /></div>} advancedOpen={Boolean(openAdv[activeTab])} onToggleAdvanced={() => toggleAdv(activeTab)} advancedContent={
                 <div className="space-y-3">
+                  {activeTab === "pearl" && (
+                    <div className="space-y-2.5 text-[12px] text-sec">
+                      <ToggleRow title="Route Pearl through Tor (blocks requests if Tor is stopped)" checked={Boolean(state.pearlTor)} onChange={(pearlTor) => void cloakIpc.updateSettings({ pearlTor }).then((next) => { onStateUpdated(next); setCompatNote(null); }).catch((e) => setCompatNote(errText(e)))} />
+                      <p>Residency: <strong className="text-ink">{state.pearlResidency === "enterpriseEu" ? "Enterprise EU" : state.pearlResidency === "enterpriseCustom" ? "Enterprise Custom HTTPS" : "Global (US / Global)"}</strong> · Store prompts: <strong className="text-ink">{state.pearlStorePrompts === "declaredOff" ? "User declared Off" : state.pearlStorePrompts === "declaredOn" ? "User declared On" : "Unknown / user declared"}</strong></p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onOpenPearlWorkspace && <button type="button" onClick={onOpenPearlWorkspace} className="cloak-btn-primary">Configure in Pearl Workspace…</button>}
+                        <OutsideLink href={CLOUD_PROVIDER_URLS.pearl} label="Top Up Credits" name="Open Pearl dashboard to top up USD credits" />
+                      </div>
+                    </div>
+                  )}
                   {activeTab === "prime_inference" && <>
                     {boolRow("primeShowGatewayModels", "Show Prime Gateway models", "Shows third-party gateway models alongside Prime Hosted models (labeled separately).", state.primeShowGatewayModels ?? true)}
                     {boolRow("primeTor", "Route Prime through Tor (experimental)", "Off by default. Hides your IP via Tor.", state.primeTor ?? false, { bordered: true, disabled: profile !== "privateCloud" })}
@@ -530,7 +542,7 @@ export function PrivateCloudView({
                     </div>
                   </>}
                   {activeTab === "engy" && <>
-                    {boolRow("engyRequireZdr", "Zero-data-retention providers only", <span title="Sends provider.zdr = true and fails closed with HTTP 503 if unavailable.">Zero-data-retention providers only — stops the request if no eligible host is available.</span>, state.engyRequireZdr ?? true)}
+                    {boolRow("engyRequireZdr", "Zero-data-retention providers only", <span title="Sends provider.zdr = true and blocks with HTTP 503 if unavailable.">Zero-data-retention providers only — stops the request if no eligible host is available.</span>, state.engyRequireZdr ?? true)}
                     {boolRow("engyRequestToploc", "Request execution receipt (unverified)", <span title="Requests TOPLOC proof metadata.">Asks Engy for an execution receipt. Cloak cannot verify these receipts locally yet.</span>, state.engyRequestToploc ?? false, { bordered: true })}
                     <InlineSaveRow value={engyRegionsDraft} onChange={setEngyRegionsDraft} placeholder="Allowed regions (comma-separated, e.g. eu-west, us-east)" buttonLabel="Save Regions" onSubmit={() => { if (badRegions.length) return setCompatNote(`Invalid region code(s): ${badRegions.join(", ")}. Use comma-separated codes like eu-west, us-east.`); setCompatNote(null); patchSettings({ engyAllowedRegions: rawRegions }); }} />
                     {badRegions.length > 0 && <p role="alert" className="text-[11px] text-warn">Invalid region code(s): {badRegions.join(", ")}. Use comma-separated region codes like eu-west, us-east.</p>}

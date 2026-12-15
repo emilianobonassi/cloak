@@ -291,11 +291,129 @@ public struct PearlUsageReceiptDTO: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct PearlDailySpendLedgerDTO: Codable, Equatable, Sendable {
+    public var utcDay: String
+    public var settledMicroUsd: UInt64
+    public var settledTurns: UInt64
+    public var conservativeFallbackTurns: UInt64
+
+    public init(
+        utcDay: String = "",
+        settledMicroUsd: UInt64 = 0,
+        settledTurns: UInt64 = 0,
+        conservativeFallbackTurns: UInt64 = 0
+    ) {
+        self.utcDay = utcDay
+        self.settledMicroUsd = settledMicroUsd
+        self.settledTurns = settledTurns
+        self.conservativeFallbackTurns = conservativeFallbackTurns
+    }
+}
+
+public struct PearlSpendSummaryDTO: Codable, Equatable, Sendable {
+    public let utcDay: String
+    public let settledTodayMicroUsd: UInt64
+    public let inFlightReservedMicroUsd: UInt64
+    public let effectiveTodayMicroUsd: UInt64
+    public let activeTurns: Int
+    public let dailySpend: PearlDailySpendLedgerDTO
+}
+
+public struct PearlTurnReservationDTO: Codable, Equatable, Sendable {
+    public let reservationId: UInt64
+    public let utcDay: String
+    public let reservedMicroUsd: UInt64
+    public let settledTodayMicroUsd: UInt64
+    public let inFlightReservedMicroUsd: UInt64
+    public let activeTurns: Int
+}
+
+public struct PearlTurnSettlementDTO: Codable, Equatable, Sendable {
+    public let reservationId: UInt64
+    public let alreadySettled: Bool
+    public let chargedMicroUsd: UInt64
+    public let usedConservativeFallback: Bool
+    public let settledTodayMicroUsd: UInt64
+    public let inFlightReservedMicroUsd: UInt64
+    public let activeTurns: Int
+    public let dailySpend: PearlDailySpendLedgerDTO
+    public let receiptCount: Int
+}
+
 public struct PearlPersistedStateDTO: Codable, Equatable, Sendable {
     public var profile: PearlConnectionProfileDTO
     public var cachedCatalog: PearlCatalogSnapshotDTO?
     public var recentReceipts: [PearlUsageReceiptDTO]
+    public var dailySpend: PearlDailySpendLedgerDTO?
     public var quarantinedCorruptPath: String?
+}
+
+/// Tracks monotonic generations for catalog probes and streaming sends so key changes,
+/// residency/profile changes, explicit stops, or newer sends can never attach late responses
+/// to the wrong generation.
+public struct PearlGenerationTracker: Equatable, Sendable {
+    public private(set) var probeGen: UInt64 = 0
+    public private(set) var catalogGen: UInt64 = 0
+    public private(set) var sendGen: UInt64 = 0
+
+    public init() {}
+
+    public mutating func beginProbe() -> (probe: UInt64, catalog: UInt64) {
+        probeGen &+= 1
+        catalogGen &+= 1
+        return (probeGen, catalogGen)
+    }
+
+    public mutating func beginSend() -> UInt64 {
+        sendGen &+= 1
+        return sendGen
+    }
+
+    public mutating func invalidateSend() {
+        sendGen &+= 1
+    }
+
+    public mutating func invalidateAll() {
+        probeGen &+= 1
+        catalogGen &+= 1
+        sendGen &+= 1
+    }
+
+    public func isCurrentProbe(_ gen: UInt64) -> Bool { probeGen == gen }
+    public func isCurrentCatalog(_ gen: UInt64) -> Bool { catalogGen == gen }
+    public func isCurrentSend(_ gen: UInt64) -> Bool { sendGen == gen }
+}
+
+/// Pure exactly-once turn reconciliation guard ensuring every reserved Pearl turn settles
+/// at most once, releases on definite pre-charge errors, and falls back conservatively to the
+/// reserved upper bound when upstream usage is missing.
+public struct PearlTurnReconciler: Equatable, Sendable {
+    public let reservationId: UInt64
+    public let reservedMicroUsd: UInt64
+    public private(set) var sentToUpstream = false
+    public private(set) var settled = false
+
+    public init(reservationId: UInt64, reservedMicroUsd: UInt64) {
+        self.reservationId = reservationId
+        self.reservedMicroUsd = reservedMicroUsd
+    }
+
+    public mutating func markSent() {
+        sentToUpstream = true
+    }
+
+    /// Returns `(chargeMicroUsd, usedConservativeFallback)` on first settlement, or `nil` if already settled.
+    public mutating func settle(actualMicroUsd: UInt64?, preChargeFailure: Bool) -> (chargeMicroUsd: UInt64, usedFallback: Bool)? {
+        guard !settled else { return nil }
+        settled = true
+        if preChargeFailure && !sentToUpstream {
+            return (0, false)
+        }
+        if let actual = actualMicroUsd, actual > 0 {
+            return (actual, false)
+        }
+        return (reservedMicroUsd, reservedMicroUsd > 0)
+    }
 }
 
 public struct PearlSchemaValidationErrorDTO: Codable, Equatable, Identifiable, Sendable {
@@ -623,6 +741,42 @@ public enum PearlFormatting {
             return "Inline vision image exceeds the 2 MiB size bound."
         }
         return nil
+    }
+
+    /// Formats a UTC calendar day string (`YYYY-MM-DD`) matching Rust `pearl_utc_day`.
+    public static func utcDayString(for date: Date = .now) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let c = cal.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 1970, c.month ?? 1, c.day ?? 1)
+    }
+
+    /// Computes authoritative daily Pearl spend from the durable UTC-day ledger (with legacy
+    /// receipt migration only when `ledger.utcDay` is empty) plus outstanding in-flight reservations.
+    /// Clearing or truncating `receipts` never reduces the settled total.
+    public static func effectiveDailySpentMicroUSD(
+        ledger: PearlDailySpendLedgerDTO,
+        receipts: [PearlUsageReceiptDTO],
+        inFlightReserved: UInt64 = 0,
+        now: Date = .now
+    ) -> UInt64 {
+        let today = utcDayString(for: now)
+        let settled: UInt64
+        if ledger.utcDay == today {
+            settled = ledger.settledMicroUsd
+        } else if ledger.utcDay.isEmpty {
+            settled = receipts
+                .filter { utcDayString(for: $0.timestamp) == today }
+                .compactMap(\.estimatedMicroUsd)
+                .reduce(0) { acc, next in
+                    let (sum, ov) = acc.addingReportingOverflow(next)
+                    return ov ? .max : sum
+                }
+        } else {
+            settled = 0
+        }
+        let (total, ov) = settled.addingReportingOverflow(inFlightReserved)
+        return ov ? .max : total
     }
 
     /// Enforces Pearl's local per-request and daily spend caps before dispatching a request (mirrors Rust `check_pearl_spend_cap`).

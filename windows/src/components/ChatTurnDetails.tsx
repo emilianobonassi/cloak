@@ -29,6 +29,7 @@ const PRE_SEND_RATES: Record<string, [number, number, string]> = {
 const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   near: "Encrypted to sealed, verified hardware. Uses your NEAR key.",
   phala: "Verified hardware. Phala promises not to keep your messages. Uses your Phala key.",
+  pearl: "Prepaid USD cloud inference (Global or Enterprise EU residency; Store prompts verified in Pearl dashboard).",
   venice: "No-logging provider. Uses your Venice key or Base USDC wallet.",
   surplus: "Discounted no-logging routing across 500+ models via Base USDC or Surplus API key.",
   tempo: "Paid from your Boundless wallet.",
@@ -40,7 +41,6 @@ const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
   malibu: "Malibu Client — Apple Silicon inference pool with your API key (1M free tokens/day; hosts see plaintext, no compute proofs).",
   chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
-  pearl: "Pearl Inference Platform — prepaid USD API key (full desktop workspace integration pending).",
   orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
   orbio_gateway: "Standard Orbio cloud models (streaming, tools, and vision — not privately verified).",
   opengradient_private: "OpenGradient Account/Key — verified proxy with local signature checks (no wallet); upstream providers receive plaintext.",
