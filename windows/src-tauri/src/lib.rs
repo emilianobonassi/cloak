@@ -4062,7 +4062,7 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
     runtime.set_model_stop(None);
     let (trimmed_id, models_dir) = (model_id.trim(), default_models_dir(&runtime.data_dir));
     let user_ov = runtime.user_model_overrides_internal().overrides.into_iter().find(|o| o.id == trimmed_id);
-    let (resolved_id, display_name, weights_path, mmproj_path, lora_path, spec_ctx, est_bytes, drafter_path, drafter_spec_type) =
+    let (resolved_id, display_name, weights_path, mmproj_path, lora_path, spec_ctx, est_bytes, drafter_path, drafter_spec_type, engram_ssd) =
         if let Ok(spec) = find_curated_model(trimmed_id, None) {
             let inspected = inspect_model_on_disk(&models_dir, spec.clone());
             let wp = match (inspected.installed, inspected.weights_path) {
@@ -4076,14 +4076,17 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
                 .inspect_err(|err| if matches!(err, ModelError::ModifiedModel(_)) { runtime.set_model_stop(Some(ModelStopDto::changed(&spec.id, &spec.display_name))); })
                 .and_then(|a| a).map_err(logged("model", AppError::Model))?;
             let (dp, dst) = spec.drafters.first().and_then(|d| { let p = cloak_core::models::installed_model_dir(&models_dir, &spec).join(&d.path); p.is_file().then(|| (p, d.spec_type.clone())) }).map_or((None, None), |(p, t)| (Some(p), t));
-            (spec.id, spec.display_name, wp, inspected.mmproj_path, lora, spec.context_tokens, (spec.memory_gib.max(1.0) * 1_073_741_824.0) as u64, dp, dst)
+            let engram = spec.requires_engram_ssd_streaming();
+            (spec.id, spec.display_name, wp, inspected.mmproj_path, lora, spec.context_tokens, (spec.memory_gib.max(1.0) * 1_073_741_824.0) as u64, dp, dst, engram)
         } else if let Some(ov) = user_ov.as_ref() && let Some(custom_path) = ov.gguf_path.clone() {
             if !custom_path.is_file() { return Err(AppError::Model(format!("Custom model file not found at {}.", custom_path.display()))); }
             let file_bytes = fs::metadata(&custom_path).map(|m| m.len()).unwrap_or(2 << 30);
-            (ov.id.clone(), ov.display_name.clone().unwrap_or_else(|| ov.id.clone()), custom_path, None, None, ov.ctx_size.unwrap_or(8_192), file_bytes.max(1 << 30), None, None)
+            (ov.id.clone(), ov.display_name.clone().unwrap_or_else(|| ov.id.clone()), custom_path, None, None, ov.ctx_size.unwrap_or(8_192), file_bytes.max(1 << 30), None, None, false)
         } else { return Err(AppError::Model(format!("Unknown local model '{trimmed_id}'."))); };
     let worker = pins::checked(pins::WORKER, locate_llama_server()).await.map_err(|(r, d)| { session_log::note("model", d); AppError::Model(r.to_string()) })?;
     let mut cfg = ManagedLlamaConfig::new(&resolved_id, &display_name, weights_path.clone());
+    cfg.engram_ssd_streaming = engram_ssd;
+    if engram_ssd { cfg.startup_timeout = Duration::from_secs(180); }
     cfg.binary_override = Some(maybe_wrap_llama_with_bwrap(&worker, &models_dir, &weights_path));
     cfg.mmproj_path = load_vision_mmproj.then_some(mmproj_path).flatten();
     cfg.lora_path = lora_path;
@@ -5475,8 +5478,11 @@ mod tests {
         let (_tmp, rt) = test_rt("gguf");
         let cat = rt.list_gguf_catalog_internal().unwrap();
         let ids: Vec<&str> = cat.models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (9, 7, 2));
-        for id in ["qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k"] { assert!(ids.contains(&id)); }
+        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (11, 8, 3));
+        for id in ["qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"] { assert!(ids.contains(&id)); }
+        let dsv4 = cat.models.iter().find(|m| m.id == "deepseek-v41-flash-1214-iq1s").unwrap();
+        assert_eq!(dsv4.needs_memory_gb, 64);
+        assert!(dsv4.capabilities.iter().any(|c| c == "Thinking depth") && !dsv4.capabilities.iter().any(|c| c == "Cybersecurity"));
         assert!(!rt.snapshot().orbio_tor, "Orbio must default to direct HTTPS (orbio_tor = false)");
         let cj = serde_json::to_value(&cat).unwrap();
         assert!(cj["gpuBackend"].is_string() && cj["modelsDir"].is_string() && cj["llamaServerAvailable"].is_boolean());

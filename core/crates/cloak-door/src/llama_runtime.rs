@@ -80,6 +80,7 @@ pub struct ManagedLlamaConfig {
     pub draft_max: Option<u32>,
     pub spec_type: Option<String>,
     pub tensor_override: Option<String>,
+    pub engram_ssd_streaming: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +110,7 @@ impl ManagedLlamaConfig {
             draft_max: None,
             spec_type: None,
             tensor_override: None,
+            engram_ssd_streaming: false,
         }
     }
 }
@@ -138,6 +140,16 @@ pub fn build_llama_server_args(cfg: &ManagedLlamaConfig, port: u16, gpu_backend:
     if let Some(dmax) = cfg.draft_max { args.extend(["--draft-max".into(), dmax.max(1).to_string()]); }
     if let Some(spec) = &cfg.spec_type { args.extend(["--spec-type".into(), spec.clone()]); }
     if let Some(ot) = &cfg.tensor_override { args.extend(["-ot".into(), ot.clone()]); }
+    if cfg.engram_ssd_streaming {
+        args.extend([
+            "--load-mode".into(), "mmap".into(),
+            "--lazy-mode".into(), "on".into(),
+            "--override-tensor".into(), "per_layer_token_embd.weight=CPU".into(),
+            "--temp".into(), "1.0".into(), "--top-p".into(), "1.0".into(), "--top-k".into(), "0".into(), "--min-p".into(), "0.0".into(),
+        ]);
+        if cfg.chat_template.is_none() { args.extend(["--chat-template-kwargs".into(), r#"{"reasoning_effort":75}"#.into()]); }
+        if !gpu_backend.is_gpu_accelerated() { args.push("--no-repack".into()); }
+    }
     if let Some(idle) = cfg.sleep_idle { args.extend(["--sleep-idle-seconds".into(), idle.as_secs().max(1).to_string()]); }
     if let Some(t) = &cfg.chat_template {
         args.extend([
@@ -492,6 +504,28 @@ mod tests {
         assert_eq!(parse_listed_device("Available devices:\n  HIP0: AMD MI300X\n", GpuBackend::Rocm).as_deref(), Some("HIP0"));
         assert_eq!(parse_listed_device("  Vulkan0: llvmpipe\n  Vulkan1: lavapipe\n", GpuBackend::Vulkan), None);
         assert_eq!(parse_listed_device("  Vulkan0: llvmpipe\n  Vulkan1: AMD RX 7800 XT\n", GpuBackend::Vulkan).as_deref(), Some("Vulkan1"));
+    }
+    #[test]
+    fn builds_engram_ssd_streaming_args_for_gpu_and_cpu() {
+        let mut cfg = ManagedLlamaConfig::new("deepseek-v41-flash-1214-iq1m", "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)", "/tmp/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf");
+        cfg.engram_ssd_streaming = true;
+        let has_pair = |args: &[String], k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        let gpu_args = build_llama_server_args(&cfg, 18082, GpuBackend::Cuda);
+        for (k, v) in [
+            ("--load-mode", "mmap"), ("--lazy-mode", "on"), ("--override-tensor", "per_layer_token_embd.weight=CPU"),
+            ("--temp", "1.0"), ("--top-p", "1.0"), ("--top-k", "0"), ("--min-p", "0.0"),
+            ("--chat-template-kwargs", r#"{"reasoning_effort":75}"#),
+        ] {
+            assert!(has_pair(&gpu_args, k, v), "missing {k} {v}");
+        }
+        assert!(!gpu_args.iter().any(|a| a == "--no-repack"));
+        for cpu in [GpuBackend::CpuAvx2, GpuBackend::CpuArm64] {
+            let cpu_args = build_llama_server_args(&cfg, 18082, cpu);
+            assert!(has_pair(&cpu_args, "--load-mode", "mmap") && has_pair(&cpu_args, "--lazy-mode", "on"));
+            assert!(has_pair(&cpu_args, "--override-tensor", "per_layer_token_embd.weight=CPU"));
+            assert!(has_pair(&cpu_args, "--chat-template-kwargs", r#"{"reasoning_effort":75}"#));
+            assert!(cpu_args.iter().any(|a| a == "--no-repack"));
+        }
     }
     #[tokio::test]
     async fn fails_closed_when_weights_missing() {

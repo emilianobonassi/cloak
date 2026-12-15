@@ -287,6 +287,26 @@
     "evidence": "Native NVFP4-Q8_0 GGUF preserving native NVFP4 experts without double-quantization loss on ≥32 GB Macs."
   },
   {
+    "id": "deepseek-v41-flash-1214-iq1m",
+    "builtInModelName": "deepseek-v41-flash-1214-iq1m",
+    "name": "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)",
+    "role": "codingTools",
+    "usedFor": "Opt-in 64 GB+ RAM / ~250 GB SSD frontier reasoning and coding GGUF (Unsloth Dynamic 3.0 1-bit UD-IQ1_M, MIT, SSD-streamed Engram n-gram table)",
+    "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "license": "MIT",
+    "engine": "llama.cpp (b12858 · deepseek41 Engram mmap)",
+    "status": "evaluationCandidate",
+    "downloadGB": 250.4,
+    "workingMemoryGB": 48.0,
+    "testedContextTokens": 32768,
+    "minMacRAMGiB": 64,
+    "recommendedMinChipTier": 0,
+    "capabilities": {"images": false, "tools": false, "streaming": true, "reasoningEffort": true},
+    "highlightBadge": "64 GB+ · 1-bit MoE",
+    "evidence": "Unsloth Dynamic 3.0 1-bit UD-IQ1_M (~91.2% accuracy retention vs 515 GB BF16, 250.4 GB across 5 shards with 110.6 GB SSD-streamed Engram n-gram table, MIT license, 61.1 Terminal-Bench 4.1 / 83.3 OSWorld V2.1 upstream). Opt-in 64 GB+ RAM / ~255 GB SSD model pinned with verified Hugging Face SHA-256s for llama.cpp b12858 lazy mmap Engram streaming; awaiting live 64 GB+ Apple Silicon runtime verification."
+  },
+  {
     "id": "qwen3.6-35b-a3b",
     "builtInModelName": null,
     "name": "Qwen3.6-35B-A3B (Fast MoE)",
@@ -381,6 +401,25 @@
     "recommendedMinChipTier": 0,
     "capabilities": {"images": true, "tools": false, "streaming": true, "reasoningEffort": true},
     "evidence": "Higher-precision Q6_K tier (24.70 GB Q6_K + 639 MB F16 mmproj) sharing the exact same 20 spliced Q8_0 attention matrices as IQ4_NL with higher-precision MoE experts on Cloak's bundled sandboxed llama.cpp b12858 + libmtmd worker."
+  },
+  {
+    "id": "deepseek-v41-flash-1214-iq1s",
+    "builtInModelName": "deepseek-v41-flash-1214-iq1s",
+    "name": "DeepSeek V4.1 Flash 1214 Compact (64 GB+ · 1-bit)",
+    "role": "specialist",
+    "usedFor": "Opt-in tight-SSD 64 GB+ RAM 1-bit GGUF variant (Unsloth Dynamic 3.0 UD-IQ1_S, MIT, 233.0 GB with SSD-streamed Engram n-gram table)",
+    "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "license": "MIT",
+    "engine": "llama.cpp (b12858 · deepseek41 Engram mmap)",
+    "status": "evaluationCandidate",
+    "downloadGB": 233.0,
+    "workingMemoryGB": 46.0,
+    "testedContextTokens": 32768,
+    "minMacRAMGiB": 64,
+    "recommendedMinChipTier": 0,
+    "capabilities": {"images": false, "tools": false, "streaming": true, "reasoningEffort": true},
+    "evidence": "Compact Unsloth Dynamic 3.0 1-bit UD-IQ1_S (233.0 GB across 5 shards with 110.6 GB SSD-streamed Engram n-gram table, MIT license) for tighter 64 GB+ SSD budgets. Opt-in model pinned with verified Hugging Face SHA-256s for llama.cpp b12858 lazy mmap Engram streaming; awaiting live 64 GB+ Apple Silicon runtime verification."
   },
   {
     "id": "inkling-mini-unbound",

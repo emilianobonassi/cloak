@@ -47,7 +47,7 @@ pub fn normalize_bridge_status(raw: &str) -> String {
 }
 pub fn takes_response_effort(model: &str) -> bool {
     let name: String = model.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
-    ["inkling", "qwen4", "qwen3", "deepseek-r1", "daisyrose", "gpt-oss"].iter().any(|f| name.contains(f))
+    ["inkling", "qwen4", "qwen3", "deepseek-r1", "deepseek-v4", "deepseekv4", "daisyrose", "gpt-oss"].iter().any(|f| name.contains(f))
 }
 
 camel_enum!(tagged_copy "state" pub enum DoorStateDto { Closed, Open { port: u16 }, Refused { refusal: DoorRefusalDto } });
@@ -403,13 +403,13 @@ impl From<&InstalledModelStatus> for GgufModelStatusDto {
         let primary = spec.files.iter().find(|f| f.is_weights_gguf()).or_else(|| spec.files.first());
         let mut capabilities = Vec::new();
         if spec.has_mmproj { capabilities.push("Photos".into()); }
-        match spec.id.as_str() { "smollm2-360m-instruct" => capabilities.push("Text chat".into()), "qwen3-4b" => capabilities.extend(["Text chat".into(), "Library sources".into()]), "qwen35-4b" | "qwen38-27b" => capabilities.push("Coding tools".into()), "qwen4-35b-a3b-ud-q3" => capabilities.extend(["Text chat".into(), "Coding tools".into(), "MoE".into()]), _ => {} }
-        if spec.role == ModelRole::MoreModels { capabilities.push("Cybersecurity".into()); }
+        match spec.id.as_str() { "smollm2-360m-instruct" => capabilities.push("Text chat".into()), "qwen3-4b" => capabilities.extend(["Text chat".into(), "Library sources".into()]), "qwen35-4b" | "qwen38-27b" => capabilities.push("Coding tools".into()), "qwen4-35b-a3b-ud-q3" => capabilities.extend(["Text chat".into(), "Coding tools".into(), "MoE".into()]), "deepseek-v41-flash-1214-iq1m" | "deepseek-v41-flash-1214-iq1s" => capabilities.extend(["1-bit MoE".into(), "SSD-streamed Engram".into()]), _ => {} }
+        if spec.role == ModelRole::MoreModels && spec.id.contains("cyber") { capabilities.push("Cybersecurity".into()); }
         if takes_response_effort(&spec.display_name) { capabilities.push("Thinking depth".into()); }
         Self {
             id: spec.id.clone(), name: spec.display_name.clone(), role: role.into(), quant: spec.summary.clone(), repo: spec.repo.clone(),
             filename: primary.map(|f| f.path.clone()).unwrap_or_default(), download_gb: ((spec.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0,
-            working_memory_gb: spec.memory_gib, needs_memory_gb: (spec.memory_gib + 6.0).ceil() as u64, tested_context: format!("{}k", (spec.context_tokens / 1024).max(1)),
+            working_memory_gb: spec.memory_gib, needs_memory_gb: if spec.requires_engram_ssd_streaming() { 64 } else { (spec.memory_gib + 6.0).ceil() as u64 }, tested_context: format!("{}k", (spec.context_tokens / 1024).max(1)),
             capabilities, has_vision_mmproj: spec.has_mmproj, recommended: spec.id == "inkling-2-mini-2.6", installed: status.installed,
             downloaded_bytes: status.installed_bytes.saturating_add(status.partial_bytes), total_bytes: spec.total_bytes, has_partials: status.has_partials,
             local_path: status.weights_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
