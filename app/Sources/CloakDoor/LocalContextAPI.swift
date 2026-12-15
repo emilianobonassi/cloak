@@ -373,7 +373,7 @@ enum LocalContextAPI {
                 )
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_"):
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_") || sci.hasPrefix("cloak_swarm_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -629,16 +629,16 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_")) {
+        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_") || name.hasPrefix("cloak_swarm_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
         case "cloak_mol_stage_upload": [(isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles]
-        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout": [.readLibraryFiles]
+        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout", "cloak_swarm_dedupe_scan": [.readLibraryFiles]
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
+        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot", "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache": [.writeDrafts]
         case "cloak_zama_propose_payment": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]

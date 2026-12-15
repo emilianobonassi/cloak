@@ -143,9 +143,10 @@ async fn serve(args: Args) -> ExitCode {
                             TransferMode::ReadOnlySeed => args.seed_dir.as_deref(),
                         };
                         let target_ok = allowed_dir.is_some_and(|d| {
-                            let dc = std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
-                            let tc = std::fs::canonicalize(&spec.target_dir).unwrap_or_else(|_| spec.target_dir.clone());
-                            dc == tc
+                            matches!(
+                                (std::fs::canonicalize(d), std::fs::canonicalize(&spec.target_dir)),
+                                (Ok(dc), Ok(tc)) if dc == tc
+                            )
                         });
                         if !target_ok {
                             (WorkerIpcResponse::Error { code: "mode_mismatch".into(), message: "session mode/target_dir does not match confined worker launch scope".into() }, false)

@@ -515,4 +515,53 @@ struct OpenFaceSwarmHardeningTests {
         #expect(pf.lookup == nil)
         #expect(pf.licenseHint == nil)
     }
+
+    @Test("Sprint 1-3 HardwareFit, recommendedQuantID, speed formatting, preview allowlist, and SwarmDetailPreviewState races")
+    func sprint10xHubHelpersAndPreviewStateMachine() {
+        let ram16: UInt64 = 16 * 1_073_741_824
+        #expect(SwarmClientLogic.hardwareFitVerdict(sizeBytes: 0, hostRamBytes: ram16) == .unknown)
+        #expect(SwarmClientLogic.hardwareFitVerdict(sizeBytes: 6_000_000_000, hostRamBytes: ram16) == .comfortable(label: "Fits 16 GB Mac"))
+        #expect(SwarmClientLogic.hardwareFitVerdict(sizeBytes: 11_000_000_000, hostRamBytes: ram16) == .tight(label: "Tight on 16 GB"))
+        #expect(SwarmClientLogic.hardwareFitVerdict(sizeBytes: 20_000_000_000, hostRamBytes: ram16) == .tooLarge(label: "Exceeds 16 GB RAM"))
+
+        let quants = SwarmClientLogic.groupGGUFQuantOptions([
+            SwarmQuantFileInput(path: "Model-Q2_K.gguf", sizeBytes: 3_000_000_000),
+            SwarmQuantFileInput(path: "Model-Q4_K_M.gguf", sizeBytes: 5_000_000_000),
+            SwarmQuantFileInput(path: "Model-Q8_0.gguf", sizeBytes: 12_000_000_000),
+        ])
+        #expect(SwarmClientLogic.recommendedQuantID(options: quants, hostRamBytes: ram16) == "Model-Q4_K_M.gguf")
+        #expect(SwarmClientLogic.formatSpeedBps(0) == "—")
+        #expect(SwarmClientLogic.formatSpeedBps(12_500_000) == "12.5 MB/s")
+        #expect(SwarmClientLogic.isPreviewablePath("README.md"))
+        #expect(SwarmClientLogic.isPreviewablePath("modeling_custom.py"))
+        #expect(!SwarmClientLogic.isPreviewablePath("../etc/passwd"))
+        #expect(!SwarmClientLogic.isPreviewablePath("index.html"))
+        #expect(!SwarmClientLogic.isPreviewablePath("model.gguf"))
+
+        // SwarmDetailPreviewState rejects stale responses after rapid file switching or sheet dismiss
+        var preview = SwarmDetailPreviewState<String>()
+        let seq1 = preview.begin(path: "README.md")
+        let seq2 = preview.begin(path: "modeling.py")
+        let staleApplied = preview.complete(seq: seq1, value: "stale readme")
+        #expect(!staleApplied)
+        let freshApplied = preview.complete(seq: seq2, value: "print('ok')")
+        #expect(freshApplied)
+        #expect(preview.preview == "print('ok')")
+
+        let seq3 = preview.begin(path: "config.json")
+        preview.reset()
+        let lateComplete = preview.complete(seq: seq3, value: "late response after dismiss")
+        let lateFail = preview.fail(seq: seq3, message: "late error after dismiss")
+        #expect(!lateComplete)
+        #expect(!lateFail)
+        #expect(preview.preview == nil && preview.lastError == nil && !preview.isLoading)
+
+        // Extended SwarmBrowseQueryKey invalidates on category/sort/fitsMachineOnly transitions
+        var browse = SwarmBrowseState<MockBrowseItem>()
+        let k1 = SwarmBrowseQueryKey(mirrorURL: "https://openface.co", useTorControlPlane: false, offlineSnapshotOnly: true, searchQuery: "", healthFilter: "all", safeOnly: true, officialOnly: false, categoryFilter: "chat", sortBy: "recommended", fitsMachineOnly: false)
+        let k2 = SwarmBrowseQueryKey(mirrorURL: "https://openface.co", useTorControlPlane: false, offlineSnapshotOnly: true, searchQuery: "", healthFilter: "all", safeOnly: true, officialOnly: false, categoryFilter: "coding", sortBy: "smallest", fitsMachineOnly: true)
+        _ = browse.beginInitialLoad(for: k1)
+        let invalidated = browse.invalidateIfQueryChanged(current: k2)
+        #expect(invalidated)
+    }
 }

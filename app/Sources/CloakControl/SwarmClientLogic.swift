@@ -41,6 +41,9 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
     public let healthFilter: String
     public let safeOnly: Bool
     public let officialOnly: Bool
+    public let categoryFilter: String
+    public let sortBy: String
+    public let fitsMachineOnly: Bool
 
     public init(
         mirrorURL: String,
@@ -49,7 +52,10 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
         searchQuery: String,
         healthFilter: String,
         safeOnly: Bool,
-        officialOnly: Bool = false
+        officialOnly: Bool = false,
+        categoryFilter: String = "all",
+        sortBy: String = "recommended",
+        fitsMachineOnly: Bool = false
     ) {
         self.mirrorURL = mirrorURL
         self.useTorControlPlane = useTorControlPlane
@@ -58,6 +64,9 @@ public struct SwarmBrowseQueryKey: Equatable, Sendable {
         self.healthFilter = healthFilter
         self.safeOnly = safeOnly
         self.officialOnly = officialOnly
+        self.categoryFilter = categoryFilter
+        self.sortBy = sortBy
+        self.fitsMachineOnly = fitsMachineOnly
     }
 }
 
@@ -731,5 +740,116 @@ public enum SwarmClientLogic {
             }
             return .onlineMatchesFound
         }
+    }
+
+    /// Honest RAM fit classification for a model archive or GGUF quant on the local machine.
+    public enum HardwareFit: Equatable, Sendable {
+        case unknown
+        case comfortable(label: String)
+        case tight(label: String)
+        case tooLarge(label: String)
+
+        public var label: String {
+            switch self {
+            case .unknown: "Size unknown"
+            case .comfortable(let s), .tight(let s), .tooLarge(let s): s
+            }
+        }
+    }
+
+    public static func hardwareFitVerdict(sizeBytes: UInt64, hostRamBytes: UInt64) -> HardwareFit {
+        guard sizeBytes > 0, hostRamBytes > 0 else { return .unknown }
+        let ramGiB = max(1, Int((Double(hostRamBytes) / 1_073_741_824.0).rounded()))
+        let ratio = Double(sizeBytes) / Double(hostRamBytes)
+        if ratio <= 0.55 {
+            return .comfortable(label: "Fits \(ramGiB) GB Mac")
+        }
+        if ratio <= 0.78 {
+            return .tight(label: "Tight on \(ramGiB) GB")
+        }
+        return .tooLarge(label: "Exceeds \(ramGiB) GB RAM")
+    }
+
+    /// Selects the highest-quality complete GGUF quant that fits comfortably in host RAM
+    /// (preferring Q4_K_M / Q5_K_M / Q6_K / Q8_0 over extreme tiny quants when headroom exists).
+    public static func recommendedQuantID(options: [SwarmQuantOption], hostRamBytes: UInt64) -> String? {
+        guard hostRamBytes > 0 else { return options.first(where: \.isComplete)?.id }
+        let budget = UInt64(Double(hostRamBytes) * 0.60)
+        let complete = options.filter(\.isComplete)
+        guard !complete.isEmpty else { return nil }
+        let fitting = complete.filter { $0.totalBytes > 0 && $0.totalBytes <= budget }
+        if !fitting.isEmpty {
+            let preferredTags = ["q4_k_m", "q5_k_m", "q6_k", "q8_0", "iq4_xs", "q4_k_s"]
+            for tag in preferredTags {
+                if let match = fitting.first(where: { $0.displayName.lowercased().contains(tag) }) {
+                    return match.id
+                }
+            }
+            return fitting.max(by: { $0.totalBytes < $1.totalBytes })?.id
+        }
+        return complete.min(by: { $0.totalBytes < $1.totalBytes })?.id
+    }
+
+    public static func formatSpeedBps(_ bps: UInt64) -> String {
+        guard bps > 0 else { return "—" }
+        let d = Double(bps)
+        if d >= 1_000_000 { return String(format: "%.1f MB/s", d / 1_000_000.0) }
+        if d >= 1_000 { return String(format: "%.0f KB/s", d / 1_000.0) }
+        return "\(bps) B/s"
+    }
+
+    public static func isPreviewablePath(_ relPath: String) -> Bool {
+        let trimmed = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("..") else { return false }
+        let base = (trimmed.split(separator: "/").last.map(String.init) ?? trimmed).lowercased()
+        if ["readme", "license", "notice", ".gitattributes"].contains(base) { return true }
+        guard let dot = base.lastIndex(of: ".") else { return false }
+        let ext = String(base[base.index(after: dot)...])
+        return ["md", "txt", "json", "py", "yaml", "yml", "jinja", "cfg", "toml", "ini", "sh", "rst", "csv"].contains(ext)
+    }
+}
+
+/// Sequence-guarded state machine for verified file previews inside the Model Detail Sheet.
+public struct SwarmDetailPreviewState<Preview: Sendable>: Sendable {
+    public private(set) var seq: Int = 0
+    public private(set) var activePath: String?
+    public private(set) var isLoading: Bool = false
+    public private(set) var preview: Preview?
+    public private(set) var lastError: String?
+
+    public init() {}
+
+    public mutating func begin(path: String) -> Int {
+        seq += 1
+        activePath = path
+        isLoading = true
+        preview = nil
+        lastError = nil
+        return seq
+    }
+
+    public mutating func reset() {
+        seq += 1
+        activePath = nil
+        isLoading = false
+        preview = nil
+        lastError = nil
+    }
+
+    @discardableResult
+    public mutating func complete(seq responseSeq: Int, value: Preview) -> Bool {
+        guard responseSeq == seq else { return false }
+        isLoading = false
+        preview = value
+        lastError = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func fail(seq responseSeq: Int, message: String) -> Bool {
+        guard responseSeq == seq else { return false }
+        isLoading = false
+        lastError = message
+        return true
     }
 }

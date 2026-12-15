@@ -69,8 +69,14 @@ pub fn build_macos_seatbelt_profile(cfg: &SandboxConfig) -> String {
         let s = sbpl_escape(seed);
         rules.push_str(&format!("(allow file-read* (subpath \"{s}\"))\n"));
     }
-    // Network sockets (TCP/UDP for P2P).
-    rules.push_str("(allow network-outbound)\n(allow network-inbound)\n(allow network-bind)\n(allow system-socket)\n");
+    // Network sockets: download-only mode forbids inbound connections and TCP binds
+    // (matching Linux Landlock/seccomp and Windows AppContainer P2pOutboundOnly).
+    rules.push_str("(allow network-outbound)\n(allow system-socket)\n");
+    if cfg.readonly_seed_dir.is_some() {
+        rules.push_str("(allow network-inbound)\n(allow network-bind)\n");
+    } else {
+        rules.push_str("(allow network-bind (local udp \"*:*\"))\n");
+    }
     rules
 }
 

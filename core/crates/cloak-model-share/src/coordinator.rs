@@ -503,8 +503,12 @@ impl ModelDistributionCoordinator {
             if let Some(tx) = self.journal.pending_txs.remove(&tx_id) {
                 changed = true;
                 if !self.journal.installs.contains_key(&tx.install_id) {
-                    // Clean up any partial runtime view created by the aborted tx, keep staging quarantined for inspection/discard.
+                    // Clean up any partial runtime view AND unreferenced promoted payload dir from the aborted tx.
                     if tx.runtime_view_dir.exists() { let _ = fs::remove_dir_all(&tx.runtime_view_dir); }
+                    let payload_referenced = self.journal.installs.values().any(|i| i.payload_dir == tx.payload_dir);
+                    if !payload_referenced && tx.payload_dir.exists() {
+                        let _ = fs::remove_dir_all(&tx.payload_dir);
+                    }
                     if let Some(job) = self.journal.jobs.get_mut(&tx.job_id) {
                         job.phase = TransferJobPhase::Failed;
                         job.failure_code = Some("InterruptedCommit".into());
@@ -555,6 +559,11 @@ impl ModelDistributionCoordinator {
                 job.updated_at = Utc::now();
                 revoked_jobs.push(jid.clone());
             }
+        }
+        // Release active-job leases for jobs paused here so retry / discard_staging are not wedged
+        // until restart (unconfirmed-stop jobs are already in `Failed` and keep their lease).
+        for jid in &revoked_jobs {
+            self.journal.leases.remove(&format!("lease-job-{jid}"));
         }
 
         let mut revoked_shares = Vec::new();

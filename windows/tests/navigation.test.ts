@@ -35,9 +35,10 @@ test("operational rail spheres match the seven sections and bottom Settings layo
 test("Local pillars and sub-pages map cleanly without nested sidebars", () => {
   assert.deepEqual(
     LOCAL_PILLARS.map((p) => p.label),
-    ["Models", "Files", "Voice & Media", "Inbox & Profile", "Secrets & SSH", "Offline Packs"],
+    ["Models", "Swarm", "Files", "Voice & Media", "Inbox & Profile", "Secrets & SSH", "Offline Packs"],
   );
   assert.equal(pillarForLocalPage("models"), "models");
+  assert.equal(pillarForLocalPage("swarm"), "swarm");
   assert.equal(pillarForLocalPage("library"), "files");
   assert.equal(pillarForLocalPage("websites"), "files");
   assert.equal(pillarForLocalPage("voice"), "voiceMedia");
@@ -81,6 +82,7 @@ test("resolveScreenRoute maps both canonical and legacy tray/IPC routes", () => 
   assert.deepEqual(resolveScreenRoute("trust-proofs"), { sphere: "settings", settingsTab: "status", openTrustProofs: true });
   assert.deepEqual(resolveScreenRoute("library"), { sphere: "local", localPage: "library" });
   assert.deepEqual(resolveScreenRoute("local"), { sphere: "local", localPage: "models" });
+  assert.deepEqual(resolveScreenRoute("swarm"), { sphere: "local", localPage: "swarm" });
   assert.deepEqual(resolveScreenRoute("voice"), { sphere: "local", localPage: "voice" });
   assert.deepEqual(resolveScreenRoute("secrets-broker"), { sphere: "local", localPage: "secretsBroker" });
   assert.deepEqual(resolveScreenRoute("activity"), { sphere: "apps", appsTab: "activity" });

@@ -744,6 +744,28 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "model_swarm",
+        display_name: "OpenFace Swarm",
+        sphere: "local",
+        tab_id: "swarm",
+        posture_support: "localFirst",
+        prefixes: &["cloak_swarm_"],
+        read_tools: &[
+            "cloak_swarm_search",
+            "cloak_swarm_status",
+            "cloak_swarm_inspect_sha256",
+            "cloak_swarm_dedupe_scan",
+        ],
+        propose_tools: &[
+            "cloak_swarm_propose_download",
+            "cloak_swarm_export_hf_cache",
+        ],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: false,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -788,7 +810,75 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::zama::zama_mcp_tool_definitions());
     out.extend(crate::darkbloom_mcp::darkbloom_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
+    out.extend(swarm_mcp_tool_definitions());
     out
+}
+
+pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        mcp_tool_def(
+            "cloak_swarm_search",
+            "Search the locally cached, Ed25519-witness-verified OpenFace model catalog using SQLite FTS5 (zero network egress).",
+            json!({
+                "query": { "type": "string", "description": "Search keywords (model family, org, quant, task)." },
+                "category": { "type": "string", "enum": ["all", "chat", "coding", "vision", "audio", "embeddings", "image", "dataset"] },
+                "sortBy": { "type": "string", "enum": ["recommended", "most_seeded", "endangered", "smallest", "newest"] },
+                "maxSizeBytes": { "type": "integer", "minimum": 1 },
+                "safeOnly": { "type": "boolean" },
+                "officialOnly": { "type": "boolean" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            }),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_swarm_status",
+            "Read-only status of Cloak OpenFace & ModelTorrent Swarm: verified local bundles, active transfers, seeding policy preset, and sandbox posture.",
+            json!({}),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_swarm_inspect_sha256",
+            "Offline reverse SHA-256 provenance lookup against the verified OpenFace catalog snapshot (zero network egress).",
+            json!({
+                "sha256": { "type": "string", "description": "64-character lowercase hex SHA-256 digest of a local weight file." }
+            }),
+            &["sha256"],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_swarm_propose_download",
+            "Create a pending owner-review proposal in Cloak's Proposals inbox to download a verified OpenFace model or quant (never downloads without owner approval).",
+            json!({
+                "repoId": { "type": "string", "description": "OpenFace repository org/name (e.g. Qwen/Qwen3-8B-GGUF)." },
+                "infohashV2": { "type": "string", "description": "Optional 64-hex BEP-52 infohash_v2 pin." },
+                "includePatterns": { "type": "array", "items": { "type": "string" }, "description": "Optional selective quant patterns (e.g. [\"*Q4_K_M*.gguf\"])." },
+                "rationale": { "type": "string", "description": "Short reason shown to the owner in Cloak's Proposals inbox." }
+            }),
+            &["repoId"],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_swarm_export_hf_cache",
+            "Export an already-committed, SHA-256-verified Cloak Swarm bundle into the standard Hugging Face Hub cache using Copy-on-Write clones.",
+            json!({
+                "installId": { "type": "string", "description": "Committed installId from cloak_swarm_status." },
+                "preserveExistingRef": { "type": "boolean" }
+            }),
+            &["installId"],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_swarm_dedupe_scan",
+            "Dry-run scan of opt-in local AI model caches (Hugging Face, Ollama, LM Studio, llama.cpp, ComfyUI) to report byte-identical duplicate weights and reclaimable GB (never mutates files).",
+            json!({
+                "dirs": { "type": "array", "items": { "type": "string" }, "description": "Optional directory overrides; omits to scan standard AI cache roots." }
+            }),
+            &[],
+            true,
+        ),
+    ]
 }
 
 /// Shared JSON-Schema builder for domain MCP tool definitions (`strict_additional = true` sets `additionalProperties: false`).
@@ -1557,6 +1647,38 @@ pub fn collect_pending_proposals(
                 op.created_at_utc,
                 None,
                 stale_reason,
+            ));
+        }
+    }
+
+    let swarm_props_path = data_dir.join("model-share").join("openface-cache").join("swarm-proposals.json");
+    if let Ok(Some(rows)) = read_bounded_json::<Vec<Value>>(&swarm_props_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for row in rows {
+            if row.get("status").and_then(Value::as_str) != Some("pending") {
+                continue;
+            }
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("swarm-prop").to_string();
+            let repo = row.get("repoId").and_then(Value::as_str).unwrap_or("OpenFace model");
+            let quant = row.get("includePatterns").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let title = if quant.is_empty() {
+                format!("Download {repo}")
+            } else {
+                format!("Download {repo} ({quant})")
+            };
+            let effect = row.get("rationale").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+                .unwrap_or("Review verified OpenFace manifest & SHA-256 pins before starting download.");
+            let by = row.get("proposedBy").and_then(Value::as_str).unwrap_or("Connected Agent");
+            let created = row.get("createdAt").and_then(Value::as_str).unwrap_or("");
+            let (status, stale_reason) = if private_cloud_blocked {
+                (PendingProposalStatus::Stale, Some("Requires Cloud Allowed (All modes) with Offline Session off to download.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(proposal_item(
+                id, ("model_swarm", "OpenFace Swarm", "local", "swarm"), Some(repo.to_string()),
+                title, effect, by, status, created, None, stale_reason,
             ));
         }
     }

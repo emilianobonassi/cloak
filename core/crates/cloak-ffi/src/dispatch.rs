@@ -648,6 +648,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 mirror_url: Option<String>,
                 #[serde(default)] query: String,
                 repo_type: Option<String>,
+                category: Option<String>,
                 health: Option<String>,
                 sort_by: Option<String>,
                 limit: Option<u32>,
@@ -662,7 +663,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_snapshot_only: bool
             );
             let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-                mirror_url: p.mirror_url.clone(), query: p.query, repo_type: p.repo_type, health: p.health,
+                mirror_url: p.mirror_url.clone(), query: p.query, repo_type: p.repo_type, category: p.category, health: p.health,
                 sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes,
                 safe_only: p.safe_only, official_only: p.official_only,
             };
@@ -859,6 +860,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 expected_infohash: Option<String>,
                 expected_manifest_fingerprint: Option<String>,
                 #[serde(default)] use_p2p: bool,
+                transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
                 #[serde(default)] allow_dht: bool,
                 tor_socks_proxy: Option<String>,
                 #[serde(default)] via_tor: bool,
@@ -869,7 +871,8 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
             let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
             let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            let wants_p2p = p.use_p2p || matches!(p.transport_mode, Some(cloak_model_share::runtime::DownloadTransportMode::P2pConfined | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid));
+            let src = if wants_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
             cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "Pirate Face model download")
                 .map_err(|e| FfiError::new("pirateface_download_error", e))?;
             cloak_model_share::openface::check_control_plane_policy(
@@ -889,6 +892,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     expected_infohash: p.expected_infohash,
                     expected_manifest_fingerprint: p.expected_manifest_fingerprint,
                     use_p2p: p.use_p2p,
+                    transport_mode: p.transport_mode,
                     allow_dht: p.allow_dht,
                     tor_socks_proxy: p.tor_socks_proxy,
                     via_tor: p.via_tor,
@@ -913,6 +917,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 selection: cloak_model_share::openface::OpenFaceSelection,
                 #[serde(default)] include_patterns: Vec<String>,
                 #[serde(default)] use_p2p: bool,
+                transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
                 #[serde(default)] allow_dht: bool,
                 tor_socks_proxy: Option<String>,
                 #[serde(default)] via_tor: bool,
@@ -923,7 +928,8 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
             let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
             let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            let wants_p2p = p.use_p2p || matches!(p.transport_mode, Some(cloak_model_share::runtime::DownloadTransportMode::P2pConfined | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid));
+            let src = if wants_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
             cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "OpenFace model download")
                 .map_err(|e| FfiError::new("openface_download_error", e))?;
             let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&p.selection.mirror_url));
@@ -938,6 +944,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     selection: p.selection,
                     include_patterns: p.include_patterns,
                     use_p2p: p.use_p2p,
+                    transport_mode: p.transport_mode,
                     allow_dht: p.allow_dht,
                     tor_socks_proxy: p.tor_socks_proxy,
                     via_tor: tor_routed,
@@ -1009,6 +1016,145 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 p.hub_dir.as_deref(),
                 p.preserve_existing_ref,
             ).map_err(|e| FfiError::failed("hf_cache_export_error", e))?)
+        }
+        "models.openface_preview_file" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                mirror_url: Option<String>,
+                repo_type: Option<String>,
+                repo_id: String,
+                revision: String,
+                subset: Option<String>,
+                path: String,
+                expected_sha256: String,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let eff_prof = if synced.synced { synced.security_profile } else { p.security_profile.unwrap_or(synced.security_profile) };
+            let eff_off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+            let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
+            let ctx = cloak_model_share::openface::ControlPlaneContext {
+                tor_socks_proxy: p.tor_socks_proxy.as_deref(),
+                via_tor: tor_routed,
+                profile: eff_prof,
+                offline_session_enforced: eff_off,
+            };
+            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_verified_file_preview(
+                Some(&dir),
+                p.mirror_url.as_deref(),
+                p.repo_type.as_deref().unwrap_or("model"),
+                &p.repo_id,
+                &p.revision,
+                p.subset.as_deref().unwrap_or(""),
+                &p.path,
+                &p.expected_sha256,
+                ctx,
+            )).map_err(|e| FfiError::failed("openface_preview_error", e))?)
+        }
+        "models.openface_endangered_slim" => {
+            let p = ffi_params!(default params;
+                mirror_url: Option<String>,
+                limit: Option<u32>,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
+            let (prof, off) = resolve_control_plane_policy(
+                &synced, p.security_profile, p.offline_session_enforced, tor_routed,
+                "OpenFace endangered swarm feed", "openface_endangered_error",
+            )?;
+            let ctx = cloak_model_share::openface::ControlPlaneContext {
+                tor_socks_proxy: p.tor_socks_proxy.as_deref(),
+                via_tor: tor_routed,
+                profile: prof,
+                offline_session_enforced: off,
+            };
+            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_openface_endangered_slim(
+                p.mirror_url.as_deref(), p.limit, ctx,
+            )).map_err(|e| FfiError::failed("openface_endangered_error", e))?)
+        }
+        "models.openface_verify_serverless" => {
+            let p = ffi_params!(params;
+                payload_json: String,
+                expected_repo_type: Option<String>,
+                expected_repo_id: Option<String>,
+                expected_subset: Option<String>
+            );
+            let expected = p.expected_repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|id| {
+                (
+                    p.expected_repo_type.as_deref().unwrap_or("model"),
+                    id,
+                    p.expected_subset.as_deref().unwrap_or(""),
+                )
+            });
+            val(cloak_model_share::serverless::verify_serverless_pointer_json(&p.payload_json, expected)
+                .map_err(|e| FfiError::failed("openface_serverless_error", e))?)
+        }
+        "models.share_adopt_for_chat" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                install_id: String,
+                host_ram_bytes: Option<u64>,
+                host_free_disk_bytes: Option<u64>,
+                #[serde(default = "default_true")] set_active: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_model_share::runtime::adopt_install_for_local_chat(
+                &dir,
+                &p.install_id,
+                default_host_ram_bytes(p.host_ram_bytes),
+                p.host_free_disk_bytes,
+                p.set_active,
+            ).map_err(|e| FfiError::new("share_adopt_error", e))?)
+        }
+        "models.share_seeding_policy" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                policy: Option<cloak_model_share::runtime::SeedingPolicyConfig>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            match p.policy {
+                Some(cfg) => val(cloak_model_share::runtime::save_seeding_policy(&dir, cfg)
+                    .map_err(|e| FfiError::new("share_policy_error", e))?),
+                None => val(cloak_model_share::runtime::load_seeding_policy(&dir)),
+            }
+        }
+        "models.share_dedupe_weights" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                #[serde(default)] dirs: Vec<PathBuf>,
+                #[serde(default)] apply_cow: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_model_share::storage_interop::scan_and_dedupe_local_weights(
+                &dir, &p.dirs, p.apply_cow,
+            ).map_err(|e| FfiError::failed("share_dedupe_error", e))?)
+        }
+        "models.share_export_ollama" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                install_id: String,
+                model_name: Option<String>,
+                #[serde(default)] invoke_cli: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_model_share::storage_interop::export_install_to_ollama(
+                &dir, &p.install_id, p.model_name.as_deref(), p.invoke_cli,
+            ).map_err(|e| FfiError::failed("ollama_export_error", e))?)
+        }
+        "models.share_resolve_proposal" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, proposal_id: String, status: String);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let updated = cloak_model_share::mcp::resolve_swarm_proposal(&dir, &p.proposal_id, &p.status)
+                .map_err(|e| FfiError::new("share_proposal_error", e))?;
+            Ok(json!({ "updated": updated }))
         }
         "models.cross_seed_roots" => {
             val(cloak_model_share::storage_interop::discover_default_model_dirs())
@@ -2673,6 +2819,19 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 };
                 return ffi_runtime()
                     .block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(&dir, &p.name, &p.arguments, &ctx))
+                    .map_err(|(_st, code, msg)| FfiError::new(code, msg));
+            }
+            if p.name.starts_with("cloak_swarm_") {
+                let ctx = cloak_core::DomainMcpCallContext {
+                    caller_label: p.caller_label,
+                    is_remote: p.is_remote,
+                    security_profile: eff_sp,
+                    offline_session_enforced: eff_off,
+                    tor_socks_port: p.tor_socks_port,
+                    tor_socks_unix_path: p.tor_socks_unix_path,
+                    private_corpus: corpus,
+                };
+                return cloak_model_share::mcp::dispatch_swarm_mcp_tool(&dir, &home, &p.name, &p.arguments, &ctx)
                     .map_err(|(_st, code, msg)| FfiError::new(code, msg));
             }
             let ctx = cloak_core::DomainMcpCallContext {

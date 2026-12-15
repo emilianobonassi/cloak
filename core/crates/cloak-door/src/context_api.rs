@@ -110,6 +110,9 @@ pub trait ContextBackend: Send + Sync {
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
     fn private_terms(&self) -> Vec<String> { Vec::new() }
     fn route_via_tor(&self) -> bool { false }
+    fn dispatch_swarm_mcp_tool(&self, name: &str, _args: &Value, _ctx: &DomainMcpCallContext) -> Result<Value, (u16, &'static str, String)> {
+        Err((501, "swarm_mcp_unavailable", format!("OpenFace Swarm MCP tool '{name}' is not attached to this backend.")))
+    }
 }
 
 pub async fn authorize_scope_grant(
@@ -621,7 +624,43 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         }
                     }
                 }
-                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh")) => {
+                n if n.starts_with("cloak_swarm_") => {
+                    let is_remote = allowed_tools.is_some();
+                    let offline = backend.offline_session_enforced();
+                    let rt = backend.taskmarket_runtime_context();
+                    let profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, profile, offline) {
+                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
+                    } else {
+                        let required_scope = match n {
+                            "cloak_swarm_dedupe_scan" => ContextPermissionScope::ReadLibraryFiles,
+                            "cloak_swarm_propose_download" | "cloak_swarm_export_hf_cache" => ContextPermissionScope::WriteDrafts,
+                            _ => ContextPermissionScope::ReadProjects,
+                        };
+                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                            Ok(_) => {
+                                let ctx = DomainMcpCallContext {
+                                    caller_label: Some(app_name.to_string()),
+                                    is_remote,
+                                    security_profile: profile,
+                                    offline_session_enforced: offline,
+                                    tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
+                                    tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
+                                    private_corpus: Vec::new(),
+                                };
+                                let backend_c = Arc::clone(backend);
+                                let tool_name = n.to_string();
+                                let args_owned = args.clone();
+                                tokio::task::spawn_blocking(move || backend_c.dispatch_swarm_mcp_tool(&tool_name, &args_owned, &ctx))
+                                    .await
+                                    .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "swarm_mcp_join", e.to_string()))
+                                    .and_then(|r| r.map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg)))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm")) => {
                     let is_remote = allowed_tools.is_some();
                     let action = args.get("action").and_then(Value::as_str);
                     let required_scopes: &[ContextPermissionScope] = match n {

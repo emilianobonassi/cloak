@@ -1234,7 +1234,7 @@ fn run_models(action: ModelsAction) -> CliRes {
         ModelsAction::OpenfaceSearch { query, health, mirror, max_gb, safe_only, limit, config, json } => {
             let cfg = CloakConfig::load_or_default(&config.unwrap_or_else(CloakConfig::default_path));
             let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-                mirror_url: mirror, query, repo_type: Some("model".into()), health,
+                mirror_url: mirror, query, repo_type: Some("model".into()), category: None, health,
                 sort_by: Some("seeders_desc".into()), limit: Some(limit), offset: None,
                 max_size_bytes: max_gb.map(|g| g.saturating_mul(1_000_000_000)), safe_only,
                 official_only: false,

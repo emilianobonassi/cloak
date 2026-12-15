@@ -163,6 +163,10 @@ pub struct BenchModel {
     pub adapter_name: Option<String>,
     #[serde(default)]
     pub draft_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openface_infohash_v2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openface_repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +589,8 @@ impl BenchModel {
             weights_sha256: weights_sha256.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             adapter_name: adapter_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             draft_model: draft_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            openface_infohash_v2: None,
+            openface_repo_id: None,
         }
     }
 }
@@ -2327,6 +2333,8 @@ mod tests {
                 weights_sha256: None,
                 adapter_name: None,
                 draft_model: Some("Splash + RadixArk".into()),
+                openface_infohash_v2: None,
+                openface_repo_id: None,
             },
             runtime: BenchRuntime {
                 engine: "MLX".into(),

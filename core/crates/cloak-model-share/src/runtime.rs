@@ -13,7 +13,11 @@ use chrono::{DateTime, Utc};
 use cloak_core::{
     ComputeArbiterInput, DEFAULT_MODEL_SEEDING_UPLOAD_BPS, MemoryPressureLevel,
     ModelTransferSource, SecurityProfile, check_model_transfer_allowed,
-    download_files_verified_with_cancel, evaluate_compute_arbitration, local_weight_search_roots,
+    evaluate_compute_arbitration, local_weight_search_roots,
+    local_models_studio::{
+        ExecutionProfile, ModelArtifact, PinnedArtifactStore, PinnedArtifactStoreData,
+        inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host,
+    },
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
@@ -24,6 +28,8 @@ use crate::coordinator::{
     ActiveShareRecord, CommittedInstallRecord, CoordinatorError, CoordinatorJournal, DataDirFsProbe,
     ModelDistributionCoordinator, REVOKED_BY_POLICY, SharingState,
 };
+use crate::fastfetch::{FastFetchProgress, download_files_fastfetch};
+use crate::mcp::{SwarmDownloadProposal, list_swarm_proposals};
 use crate::openface::{
     ControlPlaneContext, OPENFACE_DEFAULT_TRACKERS, OpenFaceCatalogEntry, OpenFaceError,
     OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceSelection, OpenFaceSourceRecord,
@@ -33,6 +39,7 @@ use crate::openface::{
 };
 use crate::pirateface::{PirateFacePackageRequest, fetch_pirateface_verified_package};
 use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
+use crate::snapshot::{SnapshotSyncResult, snapshot_local_status};
 use crate::storage_interop::{
     CrossSeedIngestResult, CrossSeedMatchedFile, stage_cross_seed_package,
 };
@@ -46,9 +53,260 @@ use crate::worker_ipc::{
 
 const MAX_RETAINED_TERMINAL_STATUSES: usize = 24;
 
-// Defaults until the app asks the user: a sharing session ends after 24 hours or 10 GiB uploaded.
+// Conservative preset baseline (1 MiB/s, 10 GiB, 24 h); default Polite preset is 5 MiB/s, 25 GiB, 72 h.
 const SHARE_TTL_HOURS: u64 = 24;
 const SHARE_BYTE_BUDGET: u64 = 10 << 30;
+const HYBRID_P2P_WARMUP_SECS: u64 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadTransportMode {
+    #[default]
+    HttpsOnly,
+    P2pConfined,
+    AutoHybrid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SeedingPolicyPreset {
+    Conservative,
+    Polite,
+    Contributor,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedingPolicyConfig {
+    pub preset: SeedingPolicyPreset,
+    pub upload_cap_bps: u64,
+    pub byte_budget: u64,
+    pub ttl_hours: u64,
+    #[serde(default = "default_true_flag")]
+    pub pause_on_battery: bool,
+    #[serde(default = "default_true_flag")]
+    pub pause_when_active: bool,
+    #[serde(default)]
+    pub auto_rescue_endangered: bool,
+    #[serde(default = "default_storage_budget")]
+    pub storage_budget_bytes: u64,
+}
+
+fn default_true_flag() -> bool { true }
+fn default_storage_budget() -> u64 { 50 << 30 }
+
+impl Default for SeedingPolicyConfig {
+    fn default() -> Self {
+        Self::for_preset(SeedingPolicyPreset::Polite)
+    }
+}
+
+impl SeedingPolicyConfig {
+    pub fn for_preset(preset: SeedingPolicyPreset) -> Self {
+        match preset {
+            SeedingPolicyPreset::Conservative => Self {
+                preset,
+                upload_cap_bps: 1 << 20,
+                byte_budget: SHARE_BYTE_BUDGET,
+                ttl_hours: SHARE_TTL_HOURS,
+                pause_on_battery: true,
+                pause_when_active: true,
+                auto_rescue_endangered: false,
+                storage_budget_bytes: 25 << 30,
+            },
+            SeedingPolicyPreset::Polite => Self {
+                preset,
+                upload_cap_bps: 5 << 20,
+                byte_budget: 25 << 30,
+                ttl_hours: 72,
+                pause_on_battery: true,
+                pause_when_active: true,
+                auto_rescue_endangered: false,
+                storage_budget_bytes: 50 << 30,
+            },
+            SeedingPolicyPreset::Contributor => Self {
+                preset,
+                upload_cap_bps: 20 << 20,
+                byte_budget: 100 << 30,
+                ttl_hours: 168,
+                pause_on_battery: true,
+                pause_when_active: false,
+                auto_rescue_endangered: false,
+                storage_budget_bytes: 150 << 30,
+            },
+            SeedingPolicyPreset::Custom => Self {
+                preset,
+                upload_cap_bps: DEFAULT_MODEL_SEEDING_UPLOAD_BPS,
+                byte_budget: 25 << 30,
+                ttl_hours: 72,
+                pause_on_battery: true,
+                pause_when_active: true,
+                auto_rescue_endangered: false,
+                storage_budget_bytes: 50 << 30,
+            },
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        if self.preset != SeedingPolicyPreset::Custom {
+            let base = Self::for_preset(self.preset);
+            self.upload_cap_bps = base.upload_cap_bps;
+            self.byte_budget = base.byte_budget;
+            self.ttl_hours = base.ttl_hours;
+        }
+        self.upload_cap_bps = self.upload_cap_bps.clamp(64 * 1024, 256 * 1024 * 1024);
+        self.byte_budget = self.byte_budget.clamp(512 << 20, 2 << 40);
+        self.ttl_hours = self.ttl_hours.clamp(1, 24 * 30);
+        self.storage_budget_bytes = self.storage_budget_bytes.clamp(1 << 30, 8 << 40);
+        self
+    }
+}
+
+fn seeding_policy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("model-share/seeding-policy.json")
+}
+
+pub fn load_seeding_policy(data_dir: &Path) -> SeedingPolicyConfig {
+    let path = seeding_policy_path(data_dir);
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SeedingPolicyConfig>(&b).ok())
+        .map(SeedingPolicyConfig::normalized)
+        .unwrap_or_default()
+}
+
+pub fn save_seeding_policy(data_dir: &Path, cfg: SeedingPolicyConfig) -> Result<SeedingPolicyConfig, String> {
+    let clean = cfg.normalized();
+    let path = seeding_policy_path(data_dir);
+    if let Some(parent) = path.parent() {
+        cloak_core::storage::make_owner_only_dir(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+    cloak_core::storage::write_owner_only_atomically(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(clean)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptInstallForChatResult {
+    pub install_id: String,
+    pub format: String,
+    pub runtime_path: String,
+    pub activated: bool,
+    pub artifact: ModelArtifact,
+    pub store: PinnedArtifactStoreData,
+}
+
+/// 1-click Adopt & Run: inspects a committed, SHA-256-verified Cloak Swarm bundle inside
+/// `runtime-views/<install_id>/` (GGUF or MLX), pins it into Cloak's `PinnedArtifactStore` with
+/// verified provenance, and optionally sets it active for Local Chat & `:8742` coding agents.
+pub fn adopt_install_for_local_chat(
+    data_dir: &Path,
+    install_id: &str,
+    host_ram_bytes: u64,
+    host_free_disk_bytes: Option<u64>,
+    set_active: bool,
+) -> Result<AdoptInstallForChatResult, String> {
+    let journal = ModelDistributionCoordinator::read_journal(data_dir).map_err(|e| e.to_string())?;
+    let inst = journal
+        .installs
+        .get(install_id.trim())
+        .ok_or_else(|| format!("Committed bundle '{install_id}' was not found on this device."))?;
+    let view_dir = &inst.runtime_view_dir;
+    if !view_dir.is_dir() {
+        return Err("Bundle runtime directory is missing. Re-install the bundle to restore it.".into());
+    }
+
+    let mut ggufs: Vec<(PathBuf, u64, String)> = Vec::new();
+    let mut has_config_json = false;
+    let mut has_safetensors = false;
+    for f in &inst.files {
+        let lower = f.path.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let full = view_dir.join(&f.path);
+        let Ok(meta) = fs::symlink_metadata(&full) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != f.size_bytes {
+            continue;
+        }
+        if base == "config.json" {
+            has_config_json = true;
+        }
+        if lower.ends_with(".safetensors") {
+            has_safetensors = true;
+        }
+        if lower.ends_with(".gguf") && !base.starts_with("mmproj") && !base.contains("imatrix") {
+            ggufs.push((full, f.size_bytes, f.path.clone()));
+        }
+    }
+
+    // Filter out incomplete split GGUF families so we never pin/activate a broken multi-shard model.
+    let mut split_counts: BTreeMap<(String, usize), BTreeSet<usize>> = BTreeMap::new();
+    for (_, _, rel) in &ggufs {
+        if let Some((stem, idx, total)) = crate::openface::parse_gguf_shard_family(rel) {
+            split_counts.entry((stem, total)).or_default().insert(idx);
+        }
+    }
+    let complete_ggufs: Vec<(PathBuf, u64, String)> = ggufs
+        .into_iter()
+        .filter(|(_, _, rel)| match crate::openface::parse_gguf_shard_family(rel) {
+            Some((stem, _, total)) => {
+                total > 0
+                    && split_counts
+                        .get(&(stem, total))
+                        .is_some_and(|s| s.len() == total && (1..=total).all(|i| s.contains(&i)))
+            }
+            None => true,
+        })
+        .collect();
+
+    let (mut artifact, format, runtime_path) = if !complete_ggufs.is_empty() {
+        let mut sorted = complete_ggufs;
+        // Prefer shard 00001-of-NNNNN if split GGUF, otherwise largest runnable GGUF weight.
+        sorted.sort_by(|a, b| {
+            let a_first = crate::openface::parse_gguf_shard_family(&a.2).is_some_and(|(_, i, _)| i == 1);
+            let b_first = crate::openface::parse_gguf_shard_family(&b.2).is_some_and(|(_, i, _)| i == 1);
+            b_first.cmp(&a_first).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
+        });
+        let target = sorted[0].0.clone();
+        let art = inspect_local_gguf_file(&target, host_ram_bytes, host_free_disk_bytes)
+            .map_err(|e| e.to_string())?;
+        (art, "gguf".to_string(), target.to_string_lossy().into_owned())
+    } else if has_config_json && has_safetensors {
+        let art = inspect_local_mlx_dir(view_dir, is_apple_silicon_host(), host_ram_bytes, host_free_disk_bytes)
+            .map_err(|e| e.to_string())?;
+        (art, "mlx".to_string(), view_dir.to_string_lossy().into_owned())
+    } else {
+        return Err("This bundle does not contain a runnable GGUF file or MLX safetensors snapshot for local chat.".into());
+    };
+
+    if let Some(repo) = inst.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        artifact.display_name = repo.to_string();
+    }
+    artifact.files_verified = true;
+
+    let mut store = PinnedArtifactStore::open(data_dir);
+    let backend = cloak_core::model_matrix::backend_wire_name(cloak_core::models::detect_gpu_backend());
+    let profile = ExecutionProfile::default_for_artifact(&artifact, "openface-swarm", backend);
+    store
+        .pin_side_by_side(artifact.clone(), profile)
+        .map_err(|e| e.to_string())?;
+    let mut activated = false;
+    if set_active {
+        store
+            .set_active(Some(artifact.artifact_id.clone()))
+            .map_err(|e| e.to_string())?;
+        activated = true;
+    }
+    Ok(AdoptInstallForChatResult {
+        install_id: inst.install_id.clone(),
+        format,
+        runtime_path,
+        activated,
+        artifact,
+        store: store.data,
+    })
+}
 
 /// How long a stop waits, across all its targets, for each task to confirm its worker exited.
 const STOP_CONFIRM_BOUND: Duration = Duration::from_secs(3);
@@ -146,6 +404,11 @@ pub struct ShareRuntimeSnapshot {
     pub seed_blocks: BTreeMap<String, &'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_probe: Option<DataDirFsProbe>,
+    pub seeding_policy: SeedingPolicyConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_info: Option<SnapshotSyncResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_proposals: Vec<SwarmDownloadProposal>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +427,7 @@ pub struct OpenFaceDownloadRequest {
     pub selection: OpenFaceSelection,
     pub include_patterns: Vec<String>,
     pub use_p2p: bool,
+    pub transport_mode: Option<DownloadTransportMode>,
     pub allow_dht: bool,
     pub tor_socks_proxy: Option<String>,
     pub via_tor: bool,
@@ -185,6 +449,7 @@ pub struct PirateFaceDownloadRequest {
     pub expected_infohash: Option<String>,
     pub expected_manifest_fingerprint: Option<String>,
     pub use_p2p: bool,
+    pub transport_mode: Option<DownloadTransportMode>,
     pub allow_dht: bool,
     pub tor_socks_proxy: Option<String>,
     pub via_tor: bool,
@@ -309,25 +574,97 @@ pub fn available_volume_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-fn default_idle_arbiter(upload_cap_bps: Option<u64>) -> cloak_core::ComputeArbiterDecision {
+/// Best-effort cross-platform AC-power probe (`Some(false)` = running on battery, `Some(true)` = AC/desktop, `None` = unknown).
+fn host_on_ac_power() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/pmset").args(["-g", "batt"]).output().ok()?;
+        if !out.status.success() { return None; }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if txt.contains("Battery Power") { Some(false) } else if txt.contains("AC Power") { Some(true) } else { None }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+        let mut saw_battery = false;
+        let mut saw_ac_online = false;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let ty = fs::read_to_string(p.join("type")).unwrap_or_default();
+            let kind = ty.trim();
+            if kind.eq_ignore_ascii_case("Mains") || kind.eq_ignore_ascii_case("USB") {
+                if fs::read_to_string(p.join("online")).unwrap_or_default().trim() == "1" {
+                    saw_ac_online = true;
+                }
+            } else if kind.eq_ignore_ascii_case("Battery") {
+                saw_battery = true;
+            }
+        }
+        if saw_ac_online { Some(true) } else if saw_battery { Some(false) } else { Some(true) }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
+            return None;
+        }
+        match sps.ACLineStatus {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+fn seeding_arbiter_for_policy(
+    policy: &SeedingPolicyConfig,
+    upload_cap_bps: Option<u64>,
+    active_model_install: bool,
+) -> cloak_core::ComputeArbiterDecision {
+    let on_ac_power = if policy.pause_on_battery {
+        host_on_ac_power().unwrap_or(true)
+    } else {
+        true
+    };
+    let foreground_human_active = policy.pause_when_active && active_model_install;
     evaluate_compute_arbitration(&ComputeArbiterInput {
         host_ram_bytes: 32 << 30,
         free_ram_bytes: 16 << 30,
         memory_pressure: MemoryPressureLevel::Normal,
-        foreground_human_active: false,
+        foreground_human_active,
         active_coding_turns: 0,
         active_paid_commitments: 0,
         nearest_commitment_deadline_secs: None,
         darkbloom_serving_active: false,
         yukon_sprint_active: false,
-        on_ac_power: true,
+        on_ac_power,
         thermal_nominal: true,
         user_idle_secs: 300,
         min_idle_secs_for_yield: 180,
         metered_or_unknown_network: false,
         disk_pressure_high: false,
         requested_upload_cap_bps: upload_cap_bps,
-        active_model_install: false,
+        active_model_install,
+    })
+}
+
+fn has_conflicting_active_download(
+    map: &BTreeMap<String, LiveTransferStatus>,
+    repo_id: &str,
+    infohash_v1: &str,
+    include_patterns: &[String],
+) -> bool {
+    let ih = infohash_v1.trim();
+    map.values().any(|s| {
+        s.kind != "seed"
+            && is_active_phase(&s.phase)
+            && ((!ih.is_empty() && s.infohash_v1.eq_ignore_ascii_case(ih))
+                || (s.repo_id.eq_ignore_ascii_case(repo_id) && s.include_patterns == include_patterns))
     })
 }
 
@@ -394,6 +731,7 @@ impl ShareRuntimeManager {
             match st.kind.as_str() {
                 "download-https" => https = true,
                 "download-p2p" => p2p_dl = true,
+                "download-hybrid" => { https = true; p2p_dl = true; }
                 "seed" => p2p_seed = true,
                 _ => {}
             }
@@ -441,6 +779,13 @@ impl ShareRuntimeManager {
         }
         let fs_probe = self.coordinators.try_lock().ok().and_then(|o| o.get(data_dir).map(|c| c.fs_probe().clone()));
         let worker_binary_available = resolve_share_worker_binary(std::env::current_exe().ok().as_deref()).is_some();
+        let seeding_policy = load_seeding_policy(data_dir);
+        let snapshot_info = snapshot_local_status(data_dir);
+        let pending_proposals: Vec<SwarmDownloadProposal> = list_swarm_proposals(data_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .collect();
         Ok(ShareRuntimeSnapshot {
             posture: probe_worker_sandbox_posture(),
             capabilities: RqbitTransport::capabilities(),
@@ -449,6 +794,9 @@ impl ShareRuntimeManager {
             worker_binary_available,
             seed_blocks,
             fs_probe,
+            seeding_policy,
+            snapshot_info,
+            pending_proposals,
         })
     }
 
@@ -601,6 +949,7 @@ impl ShareRuntimeManager {
             selection,
             include_patterns: Vec::new(),
             use_p2p,
+            transport_mode: None,
             allow_dht,
             tor_socks_proxy: None,
             via_tor: false,
@@ -617,7 +966,13 @@ impl ShareRuntimeManager {
         self: &Arc<Self>,
         req: OpenFaceDownloadRequest,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        let source = if req.use_p2p {
+        let mode = req.transport_mode.unwrap_or(if req.use_p2p {
+            DownloadTransportMode::P2pConfined
+        } else {
+            DownloadTransportMode::HttpsOnly
+        });
+        let wants_p2p = matches!(mode, DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid);
+        let source = if wants_p2p {
             ModelTransferSource::P2pDownload
         } else {
             ModelTransferSource::HttpsProvisioning
@@ -632,18 +987,27 @@ impl ShareRuntimeManager {
             .map_err(OpenFaceError::PolicyDenied)?;
         let tor_routed = req.via_tor || mirror_url_is_tor_onion(Some(&req.selection.mirror_url));
         check_control_plane_policy(eff_profile, eff_offline, tor_routed, "OpenFace catalog & package access")?;
-        if req.use_p2p && !req.explicit_p2p_consent {
+        if wants_p2p && !req.explicit_p2p_consent {
             return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
         }
         let posture = probe_worker_sandbox_posture();
-        if req.use_p2p && !posture.p2p_allowed() {
-            return Err(OpenFaceError::PolicyDenied(posture.detail));
-        }
+        let effective_mode = match mode {
+            DownloadTransportMode::P2pConfined if !posture.p2p_allowed() => {
+                return Err(OpenFaceError::PolicyDenied(posture.detail));
+            }
+            DownloadTransportMode::AutoHybrid if !posture.p2p_allowed() => DownloadTransportMode::HttpsOnly,
+            other => other,
+        };
 
         let id = Uuid::new_v4();
+        let kind_str = match effective_mode {
+            DownloadTransportMode::HttpsOnly => "download-https",
+            DownloadTransportMode::P2pConfined => "download-p2p",
+            DownloadTransportMode::AutoHybrid => "download-hybrid",
+        };
         let mut status = LiveTransferStatus::new(
             format!("job-{id}"),
-            if req.use_p2p { "download-p2p" } else { "download-https" },
+            kind_str,
             req.selection.repo_id.clone(),
             "checking",
         );
@@ -654,7 +1018,7 @@ impl ShareRuntimeManager {
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.infohash_v1 == req.selection.infohash_v1) {
+            if has_conflicting_active_download(&map, &req.selection.repo_id, &req.selection.infohash_v1, &req.include_patterns) {
                 return Err(OpenFaceError::Transfer(format!("A download for '{}' is already in progress.", req.selection.repo_id)));
             }
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
@@ -672,7 +1036,7 @@ impl ShareRuntimeManager {
             data_dir: &req.data_dir,
             id,
             prefix: "openface",
-            use_p2p: req.use_p2p,
+            use_p2p: !matches!(effective_mode, DownloadTransportMode::HttpsOnly),
             source,
             profile: eff_profile,
             offline_session_enforced: eff_offline,
@@ -684,7 +1048,7 @@ impl ShareRuntimeManager {
                 let job = self.prepare_download_job(&prep_ctx, &pkg, &signals.stop)?;
                 Ok((pkg, Some(record), job))
             });
-        self.launch_prepared_download(req.data_dir, status, prepared, signals, req.use_p2p, req.allow_dht)
+        self.launch_prepared_download(req.data_dir, status, prepared, signals, effective_mode, true, req.allow_dht)
     }
 
     /// Starts a verified HTTPS or opt-in confined P2P download for a Pirate Face Spotlight / repo
@@ -693,7 +1057,13 @@ impl ShareRuntimeManager {
         self: &Arc<Self>,
         req: PirateFaceDownloadRequest,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        let source = if req.use_p2p {
+        let mode = req.transport_mode.unwrap_or(if req.use_p2p {
+            DownloadTransportMode::P2pConfined
+        } else {
+            DownloadTransportMode::HttpsOnly
+        });
+        let wants_p2p = matches!(mode, DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid);
+        let source = if wants_p2p {
             ModelTransferSource::P2pDownload
         } else {
             ModelTransferSource::HttpsProvisioning
@@ -707,18 +1077,27 @@ impl ShareRuntimeManager {
             )
             .map_err(OpenFaceError::PolicyDenied)?;
         check_control_plane_policy(eff_profile, eff_offline, req.via_tor, "Pirate Face repo lookup")?;
-        if req.use_p2p && !req.explicit_p2p_consent {
+        if wants_p2p && !req.explicit_p2p_consent {
             return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
         }
         let posture = probe_worker_sandbox_posture();
-        if req.use_p2p && !posture.p2p_allowed() {
-            return Err(OpenFaceError::PolicyDenied(posture.detail));
-        }
+        let effective_mode = match mode {
+            DownloadTransportMode::P2pConfined if !posture.p2p_allowed() => {
+                return Err(OpenFaceError::PolicyDenied(posture.detail));
+            }
+            DownloadTransportMode::AutoHybrid if !posture.p2p_allowed() => DownloadTransportMode::HttpsOnly,
+            other => other,
+        };
 
         let id = Uuid::new_v4();
+        let kind_str = match effective_mode {
+            DownloadTransportMode::HttpsOnly => "download-https",
+            DownloadTransportMode::P2pConfined => "download-p2p",
+            DownloadTransportMode::AutoHybrid => "download-hybrid",
+        };
         let mut status = LiveTransferStatus::new(
             format!("job-{id}"),
-            if req.use_p2p { "download-p2p" } else { "download-https" },
+            kind_str,
             req.repo_id.clone(),
             "checking",
         );
@@ -729,7 +1108,7 @@ impl ShareRuntimeManager {
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.repo_id == req.repo_id) {
+            if has_conflicting_active_download(&map, &req.repo_id, &status.infohash_v1, &req.include_patterns) {
                 return Err(OpenFaceError::Transfer(format!("A download for '{}' is already in progress.", req.repo_id)));
             }
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
@@ -758,16 +1137,18 @@ impl ShareRuntimeManager {
             data_dir: &req.data_dir,
             id,
             prefix: "pirateface",
-            use_p2p: req.use_p2p,
+            use_p2p: !matches!(effective_mode, DownloadTransportMode::HttpsOnly),
             source,
             profile: eff_profile,
             offline_session_enforced: eff_offline,
             sandbox_enforced: posture.p2p_allowed(),
         };
+        let mut hf_backed_out = true;
         let prepared = unless_stopped(&mut signals.stop, lookup).await
             .unwrap_or(Err(OpenFaceError::Stopped))
             .and_then(|(pkg, hf_backed)| {
-                if !req.use_p2p && !hf_backed {
+                hf_backed_out = hf_backed;
+                if matches!(effective_mode, DownloadTransportMode::HttpsOnly) && !hf_backed {
                     return Err(OpenFaceError::Transfer(
                         "This Pirate Face listing is not hosted on Hugging Face; use confined P2P download.".into(),
                     ));
@@ -775,7 +1156,7 @@ impl ShareRuntimeManager {
                 let job = self.prepare_download_job(&prep_ctx, &pkg, &signals.stop)?;
                 Ok((pkg, None, job))
             });
-        self.launch_prepared_download(req.data_dir, status, prepared, signals, req.use_p2p, req.allow_dht)
+        self.launch_prepared_download(req.data_dir, status, prepared, signals, effective_mode, hf_backed_out, req.allow_dht)
     }
 
     fn prepare_download_job(
@@ -798,13 +1179,15 @@ impl ShareRuntimeManager {
         .map_err(|e| OpenFaceError::Transfer(e.to_string()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_prepared_download(
         self: &Arc<Self>,
         data_dir: PathBuf,
         mut status: LiveTransferStatus,
         prepared: Result<(OpenFaceVerifiedPackage, Option<OpenFaceSourceRecord>, crate::coordinator::TransferJobRecord), OpenFaceError>,
         signals: TaskSignals,
-        use_p2p: bool,
+        mode: DownloadTransportMode,
+        hf_backed: bool,
         allow_dht: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
         let (pkg, record, job) = match prepared {
@@ -839,10 +1222,54 @@ impl ShareRuntimeManager {
             let mut worker = None;
             let transfer = if *stop.borrow() {
                 Err(STOPPED_REASON.into())
-            } else if use_p2p {
-                mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, allow_dht, &mut stop, &mut worker).await
             } else {
-                mgr.run_https_download_task(&data_dir, &job_id, &staging_dir, &pkg, &mut stop).await
+                match mode {
+                    DownloadTransportMode::HttpsOnly => {
+                        mgr.run_https_download_task(&data_dir, &job_id, &staging_dir, &pkg, &mut stop).await
+                    }
+                    DownloadTransportMode::P2pConfined => {
+                        mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, allow_dht, None, &mut stop, &mut worker).await
+                    }
+                    DownloadTransportMode::AutoHybrid => {
+                        let p2p_try = if pkg.audited.seeder_count > 0 || !hf_backed {
+                            let warmup = hf_backed.then(|| Duration::from_secs(HYBRID_P2P_WARMUP_SECS));
+                            mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, allow_dht, warmup, &mut stop, &mut worker).await
+                        } else {
+                            Err("no active seeders reported; switching to parallel HTTPS WebSeed".into())
+                        };
+                        match p2p_try {
+                            Ok(()) => Ok(()),
+                            Err(e) if *stop.borrow() || !hf_backed => Err(e),
+                            Err(_) => {
+                                // Cleanly confirm P2P worker exit before falling back to multi-socket fastfetch HTTPS.
+                                if let Some(w) = worker.take() {
+                                    if w.stop_bounded().await.is_err() {
+                                        return {
+                                            let _ = exited.send(false);
+                                            let owned = mgr.release_handle(&job_id);
+                                            let _ = mgr.with_coordinator(&data_dir, |c| c.record_job_stop(&job_id, false, UNCONFIRMED_STOP));
+                                            if owned {
+                                                mgr.update_status(&job_id, |s| {
+                                                    s.phase = "failed".into();
+                                                    s.error = Some(UNCONFIRMED_STOP.into());
+                                                    s.download_speed_bps = 0;
+                                                    s.live_peers = 0;
+                                                });
+                                            }
+                                        };
+                                    }
+                                }
+                                mgr.update_status(&job_id, |s| {
+                                    s.kind = "download-https".into();
+                                    s.downloaded_bytes = 0;
+                                    s.live_peers = 0;
+                                    s.download_speed_bps = 0;
+                                });
+                                mgr.run_https_download_task(&data_dir, &job_id, &staging_dir, &pkg, &mut stop).await
+                            }
+                        }
+                    }
+                }
             };
             let confirmed = match worker {
                 Some(w) => w.stop_bounded().await.is_ok(),
@@ -893,8 +1320,9 @@ impl ShareRuntimeManager {
         Ok(status)
     }
 
-    /// Downloads every file over verified HTTPS into the job's staging directory. A stop drops the
-    /// download at once, which aborts its in-flight requests.
+    /// Downloads every file over multi-socket parallel Range HTTPS (`fastfetch`) into the job's
+    /// staging directory with live EWMA speed reporting, resumable `.part` + bitmap tracking,
+    /// instant cancellation, and mandatory SHA-256 verification.
     async fn run_https_download_task(
         self: &Arc<Self>,
         data_dir: &Path,
@@ -912,30 +1340,30 @@ impl ShareRuntimeManager {
             .filter(|f| selected_paths.contains(f.path.as_str()))
             .map(|f| manifest.file_spec(f))
             .collect();
-        let staging_parent = staging_dir.parent().ok_or_else(|| "invalid staging path".to_string())?;
-        let staging_leaf = staging_dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| "invalid staging leaf".to_string())?;
         let reuse = local_weight_search_roots(&data_dir.join("models"));
         let job_id_owned = job_id.to_string();
         let mgr_ref = self.clone();
-        let download = download_files_verified_with_cancel(
-            staging_parent,
-            staging_leaf,
+        download_files_fastfetch(
+            staging_dir,
             &specs,
             base_url,
+            &[],
             &reuse,
-            cloak_core::models::PARALLEL_DOWNLOAD_THRESHOLD_BYTES,
-            None,
-            move |p: cloak_core::ModelDownloadProgress| {
+            stop,
+            false,
+            move |p: FastFetchProgress| {
                 mgr_ref.update_status(&job_id_owned, |s| {
-                    s.downloaded_bytes = p.overall_bytes_downloaded;
-                    s.total_bytes = p.overall_total_bytes.max(s.total_bytes);
+                    s.downloaded_bytes = p.downloaded_bytes;
+                    s.total_bytes = p.total_bytes.max(s.total_bytes);
+                    s.download_speed_bps = p.speed_bps;
                 });
             },
-        );
-        match unless_stopped(stop, download).await {
-            Some(receipt) => receipt.map(|_| ()).map_err(|e| e.to_string()),
-            None => Err("download cancelled".into()),
-        }
+        )
+        .await
+        .map_err(|e| match e {
+            OpenFaceError::Stopped => "download cancelled".into(),
+            other => other.to_string(),
+        })
     }
 
     /// Downloads through a confined worker (`disable-upload`). The worker goes into `worker` the moment it
@@ -947,6 +1375,7 @@ impl ShareRuntimeManager {
         staging_dir: &Path,
         pkg: &OpenFaceVerifiedPackage,
         allow_dht: bool,
+        hybrid_warmup_timeout: Option<Duration>,
         stop: &mut watch::Receiver<bool>,
         worker: &mut Option<WorkerClientHandle>,
     ) -> Result<(), String> {
@@ -977,6 +1406,7 @@ impl ShareRuntimeManager {
         start_worker_session(handle, job_id, spec, stop, "download cancelled", "unexpected worker response starting download").await?;
 
         let stats = WorkerIpcRequest::Stats { nonce: handle.nonce().to_string(), job_id: job_id.to_string() };
+        let started_at = tokio::time::Instant::now();
         loop {
             match poll_worker_stats(handle, &stats, Duration::from_millis(500), stop).await {
                 WorkerPoll::Stopped => return Err("download cancelled".into()),
@@ -990,6 +1420,13 @@ impl ShareRuntimeManager {
                         s.download_speed_bps = st.download_speed_bps;
                     });
                     if st.finished { return Ok(()); }
+                    if let Some(limit) = hybrid_warmup_timeout
+                        && started_at.elapsed() >= limit
+                        && st.downloaded_bytes == 0
+                        && st.live_peers == 0
+                    {
+                        return Err("No P2P peers responded within hybrid warmup window; falling back to parallel HTTPS.".into());
+                    }
                 }
                 WorkerPoll::Tick(None) => {}
             }
@@ -1087,8 +1524,10 @@ impl ShareRuntimeManager {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<(CommittedInstallRecord, ActiveShareRecord, BTreeSet<String>), CoordinatorError> {
-        let cap = upload_cap_bps.unwrap_or(DEFAULT_MODEL_SEEDING_UPLOAD_BPS).clamp(64 * 1024, 256 * 1024 * 1024);
-        let arbiter = default_idle_arbiter(Some(cap));
+        let policy = load_seeding_policy(data_dir);
+        let cap = upload_cap_bps.unwrap_or(policy.upload_cap_bps).clamp(64 * 1024, 256 * 1024 * 1024);
+        let active_dl = self.has_active_download();
+        let arbiter = seeding_arbiter_for_policy(&policy, Some(cap), active_dl);
         self.with_coordinator(data_dir, |coord| {
             let (ap, ao) = self
                 .enforce_policy_for_start(profile, offline_session_enforced, ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding")
@@ -1106,8 +1545,8 @@ impl ShareRuntimeManager {
                 &arbiter,
                 sandbox_enforced,
                 Some(cap),
-                SHARE_BYTE_BUDGET,
-                SHARE_TTL_HOURS,
+                policy.byte_budget,
+                policy.ttl_hours,
             )?;
             Ok((inst, share, verified_paths))
         })
@@ -1213,7 +1652,13 @@ impl ShareRuntimeManager {
         });
     }
 
-    /// Polls the worker every 2 s until a stop (`None`), a limit, a revocation or a worker failure.
+    fn has_active_download(&self) -> bool {
+        self.statuses.lock().is_ok_and(|m| {
+            m.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase))
+        })
+    }
+
+    /// Polls the worker every 2 s until a stop (`None`), a limit, battery/activity pause, a revocation or a worker failure.
     /// Returns the last uploaded byte count with how the session ended.
     async fn watch_seed(
         &self,
@@ -1224,6 +1669,7 @@ impl ShareRuntimeManager {
     ) -> (u64, Option<SeedEnd>) {
         let stats = WorkerIpcRequest::Stats { nonce: worker.nonce().to_string(), job_id: share.share_id.clone() };
         let mut uploaded = 0;
+        let mut power_ticks = 0u8;
         loop {
             match poll_worker_stats(worker, &stats, Duration::from_secs(2), stop).await {
                 WorkerPoll::Stopped => return (uploaded, None),
@@ -1243,6 +1689,15 @@ impl ShareRuntimeManager {
             }
             if !share_is_active(data_dir, &share.share_id) {
                 return (uploaded, Some(SeedEnd::Revoked));
+            }
+            // Enforce live seeding policy toggles (`pause_when_active` every tick, `pause_on_battery` every ~10s).
+            let live_policy = load_seeding_policy(data_dir);
+            if live_policy.pause_when_active && self.has_active_download() {
+                return (uploaded, Some(SeedEnd::Limit("Paused seeding while a model download is active.")));
+            }
+            power_ticks = power_ticks.wrapping_add(1);
+            if live_policy.pause_on_battery && power_ticks % 5 == 0 && host_on_ac_power() == Some(false) {
+                return (uploaded, Some(SeedEnd::Limit("Paused seeding because this device switched to battery power.")));
             }
         }
     }
@@ -1385,6 +1840,7 @@ impl ShareRuntimeManager {
                 .filter(|s| is_active_phase(&s.phase) && match s.kind.as_str() {
                     "download-https" => disallow_https,
                     "download-p2p" | "seed" => disallow_p2p,
+                    "download-hybrid" => disallow_https || disallow_p2p,
                     _ => offline_session_enforced,
                 })
                 .map(|s| s.id.clone())
@@ -1676,15 +2132,22 @@ mod tests {
         let inst = commit_package(&mgr, tmp.path(), &offline_package("Apache-2.0"));
         let started = Utc::now();
         let (_, share) = authorize(&mgr, tmp.path(), &inst.install_id).unwrap();
-        assert_eq!(share.byte_budget, SHARE_BYTE_BUDGET);
-        let ttl = chrono::Duration::hours(SHARE_TTL_HOURS as i64);
+        let default_policy = SeedingPolicyConfig::default();
+        assert_eq!(share.byte_budget, default_policy.byte_budget);
+        let ttl = chrono::Duration::hours(default_policy.ttl_hours as i64);
         assert!(share.expires_at >= started + ttl && share.expires_at <= Utc::now() + ttl);
 
         let before_expiry = share.expires_at - chrono::Duration::seconds(1);
-        assert_eq!(share.limit_reached(SHARE_BYTE_BUDGET - 1, before_expiry), None);
-        let at_budget = share.limit_reached(SHARE_BYTE_BUDGET, started);
+        assert_eq!(share.limit_reached(default_policy.byte_budget - 1, before_expiry), None);
+        let at_budget = share.limit_reached(default_policy.byte_budget, started);
         let at_expiry = share.limit_reached(0, share.expires_at);
         assert!(at_budget.is_some() && at_expiry.is_some() && at_budget != at_expiry);
+
+        // Conservative preset enforces the 10 GiB / 24 h baseline once the first share ends.
+        let _ = mgr.with_coordinator(tmp.path(), |c| c.end_share(&share.share_id, 0, "test")).unwrap();
+        let _ = save_seeding_policy(tmp.path(), SeedingPolicyConfig::for_preset(SeedingPolicyPreset::Conservative)).unwrap();
+        let (_, conservative) = authorize(&mgr, tmp.path(), &inst.install_id).unwrap();
+        assert_eq!(conservative.byte_budget, SHARE_BYTE_BUDGET);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
