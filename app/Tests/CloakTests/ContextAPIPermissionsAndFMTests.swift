@@ -159,6 +159,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_poidh_preflight_proof", "cloak_poidh_propose_tx",
             "cloak_darkbloom_status", "cloak_darkbloom_models", "cloak_darkbloom_hardware",
             "cloak_darkbloom_earnings", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
+            "cloak_swarm_search", "cloak_swarm_status", "cloak_swarm_inspect_sha256",
+            "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache", "cloak_swarm_dedupe_scan",
             "cloak_tacit_review",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
