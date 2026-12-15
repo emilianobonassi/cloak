@@ -192,14 +192,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             releaseWorkLease: { leaseId in
                 _ = Launch.supervisor.releaseWorkLease(.antseed, leaseId: leaseId)
+            },
+            policySnapshot: {
+                let s = AppSettings.standard
+                let dims = PolicyDimensions(
+                    securityProfile: s.effectiveSecurityProfile.rawValue,
+                    offlineSessionEnforced: s.offlineSessionEnforced,
+                    torRunning: Launch.supervisor.torSocket != nil,
+                    appsPaused: s.doorPaused,
+                    servingEnabled: s.effectiveSecurityProfile.allowsNetworkServing,
+                    requireTorForWork: s.tokenTor
+                )
+                let dir = Launch.layout.support.path
+                if let snap = try? await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims),
+                   let auth = try? snap.requireAuthoritativeHash() {
+                    return (epoch: snap.policyEpoch, postureHash: auth.rawValue)
+                }
+                let hash = (try? dims.localPreviewDigest().rawValue) ?? "preview-sha256:unavailable"
+                return (epoch: 0, postureHash: hash)
             }
         ), colonyDefaults: .standard)
         Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] leaseId in
             guard let mode else { return false }
-            return await mode.colony.stopAndConfirm(
+            async let colonyStopped = mode.colony.stopAndConfirm(
                 reason: "Paused Antseed Colony to free unified memory for local AI.",
                 expectedLeaseId: leaseId
             )
+            async let sellerStopped = mode.stopSellerAndConfirm(expectedLeaseId: leaseId)
+            let (c, s) = await (colonyStopped, sellerStopped)
+            return c && s
         }
         madeAntseedMode = mode
         return mode
@@ -668,12 +689,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "\(primeTor ? "Tor" : "Direct HTTPS") · \(route.providerName)"
                     case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                         "Direct HTTPS · \(route.providerName)"
+                    case .antseed:
+                        "Local P2P Buyer (127.0.0.1:8377) · Antseed (Base USDC; serving peer sees plaintext)"
                     }
                 },
                 boundlessAttribution: { AppSettings.boundlessAttribution(in: .standard) },
                 neuralDetector: NeuralPIIManager.shared.detector,
                 autoFailoverRoutes: { primary in
-                    guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary, primary != .pearl,
+                    guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary, primary != .pearl, primary != .antseed,
                           !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else { return [] }
                     let preset = UserDefaults.standard.string(forKey: AppSettings.Key.smartPrivatePreset.rawValue).flatMap { SmartPrivatePreset(rawValue: $0) } ?? .coding
                     let plan = SmartPrivateRouter.plan(preset: preset, availability: .init(nearReady: true, veniceReady: true, surplusReady: true, boundlessReady: true, zkapiReady: true), profile: AppSettings.effectiveSecurityProfile(in: .standard), health: SmartRouterHealthTracker.shared.snapshot())
@@ -1113,8 +1136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accept: String,
         securityProfileRaw: String
     ) async throws -> PreparedCompatURLRequest {
-        let spec: (doorRoute: String, kc: ProviderKeychain)? = switch route {
+        let spec: (doorRoute: String, kc: ProviderKeychain?)? = switch route {
         case .pearl: ("pearl", .pearl)
+        case .antseed: ("antseed", nil)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
         case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .malibu: ("malibu", .malibu); case .chutes: ("chutes", .chutes); default: nil
         }
@@ -1215,24 +1239,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var req = URLRequest(url: url); req.httpMethod = method; req.httpBody = preparedBody; req.setValue(accept, forHTTPHeaderField: "Accept")
         if preparedBody != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
-        let requiresKey = (method == "POST") || (route == .pearl)
-        do {
-            let key = try spec.kc.key().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !key.isEmpty {
-                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            } else if requiresKey {
-                if useTor { session.invalidateAndCancel() }
-                throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
-            }
-        } catch let err as Keychain.Failure {
-            if err.status == errSecItemNotFound {
-                if requiresKey {
+        let requiresKey = (route != .antseed) && ((method == "POST") || (route == .pearl))
+        if let kc = spec.kc {
+            do {
+                let key = try kc.key().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !key.isEmpty {
+                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                } else if requiresKey {
                     if useTor { session.invalidateAndCancel() }
                     throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
                 }
-            } else {
-                if useTor { session.invalidateAndCancel() }
-                throw CloakDoor.Failure(401, "keychain_error", "Could not read \(route.providerName) API key from macOS Keychain (\(err.description)).")
+            } catch let err as Keychain.Failure {
+                if err.status == errSecItemNotFound {
+                    if requiresKey {
+                        if useTor { session.invalidateAndCancel() }
+                        throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
+                    }
+                } else {
+                    if useTor { session.invalidateAndCancel() }
+                    throw CloakDoor.Failure(401, "keychain_error", "Could not read \(route.providerName) API key from macOS Keychain (\(err.description)).")
+                }
             }
         }
         return PreparedCompatURLRequest(
@@ -1249,9 +1275,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let connectErr = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(err.code)
         return CloakDoor.Failure(
             connectErr ? 503 : 504,
-            connectErr ? "provider_connect_failed" : "provider_timed_out",
+            connectErr ? (route == .antseed ? "antseed_buyer_unavailable" : "provider_connect_failed") : "provider_timed_out",
             connectErr
-                ? "Couldn't reach \(route.providerName). Check your connection and try again."
+                ? (route == .antseed
+                    ? "Couldn't reach the local Antseed buyer (127.0.0.1:8377). Start the buyer in Work → Antseed → Use first."
+                    : "Couldn't reach \(route.providerName). Check your connection and try again.")
                 : "\(route.providerName) timed out or dropped the connection before answering."
         )
     }

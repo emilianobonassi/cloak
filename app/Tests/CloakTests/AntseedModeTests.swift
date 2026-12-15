@@ -177,14 +177,17 @@ struct AntseedModeTests {
     @Test func sellerPaymentsSwitchIsPassedExactly() async {
         let stub = Stub(), mode = await ready(stub)
         mode.startSeller(paymentsOff: true)
+        await eventually { stub.with { $0.starts.count } == 1 }
         #expect(stub.with { $0.starts.last?.env } == ["ANTSEED_ENABLE_SETTLEMENT": "false"]); #expect(stub.with { $0.starts.last?.arguments } == ["seller", "start"]); #expect(mode.sellerPaymentsOff)
         await mode.stopSeller(); mode.startSeller(paymentsOff: false)
+        await eventually { stub.with { $0.starts.count } == 2 }
         #expect(stub.with { $0.starts.count } == 2); #expect(stub.with { $0.starts.last?.env } == [:]); #expect(!mode.sellerPaymentsOff)
     }
 
     @Test func aSellerThatQuitsWhileStartingShowsWhy() async {
         let stub = Stub(), mode = await ready(stub)
         mode.startSeller(paymentsOff: false)
+        await eventually { stub.with { $0.starts.count } == 1 }
         let lines = (1...14).map { "line \($0)" }
         stub.say(101, lines); stub.end(101)
         await eventually { mode.seller != .starting }
@@ -258,6 +261,7 @@ struct AntseedModeTests {
     @Test func concurrentHaltCoalescesIntoSingleStopCall() async {
         let stub = Stub(), mode = await ready(stub)
         mode.startSeller(paymentsOff: true)
+        await eventually { stub.with { $0.starts.count } == 1 }
         async let first: Void = mode.stopSeller()
         async let second: Void = mode.stopSeller()
         _ = await (first, second)

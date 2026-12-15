@@ -323,6 +323,11 @@ public struct ColonyOffer: Identifiable, Codable, Equatable, Hashable, Sendable 
     public let model: String
     public var id: String { "\(service)=\(model)" }
 
+    public init(service: String, model: String) {
+        self.service = service
+        self.model = model
+    }
+
     public var repository: String { model.split(separator: "@", maxSplits: 1).first.map(String.init) ?? model }
     public var displayName: String { repository.split(separator: "/").last.map(String.init) ?? repository }
 
@@ -409,6 +414,16 @@ public struct ColonyPayoutLink: Codable, Equatable, Sendable {
     public let deadline: UInt64
     public let signature: String
     public let code: String
+
+    public init(chainId: UInt64, pool: String, worker: String, payout: String, deadline: UInt64, signature: String, code: String) {
+        self.chainId = chainId
+        self.pool = pool
+        self.worker = worker
+        self.payout = payout
+        self.deadline = deadline
+        self.signature = signature
+        self.code = code
+    }
 }
 
 /// On-chain verification verdict for the joined pool's contract address.
@@ -448,6 +463,26 @@ public struct ColonyProtectionStatus: Equatable, Sendable {
     /// True only when serving through a confidential, team-signed engine with a valid execution witness.
     /// External/loopback OpenAI servers (`mlx-serve`, Ollama, LM Studio, `llama-server`) are `false`.
     public let engineConfidential: Bool
+
+    public init(
+        teamId: String?,
+        signingId: String?,
+        cdhash: String?,
+        sip: Bool,
+        hardenedRuntime: Bool,
+        debuggerDenied: Bool,
+        keyAppBound: Bool,
+        engineConfidential: Bool
+    ) {
+        self.teamId = teamId
+        self.signingId = signingId
+        self.cdhash = cdhash
+        self.sip = sip
+        self.hardenedRuntime = hardenedRuntime
+        self.debuggerDenied = debuggerDenied
+        self.keyAppBound = keyAppBound
+        self.engineConfidential = engineConfidential
+    }
 
     public var hardened: Bool {
         engineConfidential && teamId != nil && hardenedRuntime && sip && debuggerDenied && keyAppBound

@@ -17,6 +17,11 @@ struct AntseedColonySection: View {
     @State private var joinImportMessage: String?
     @State private var joinImportIsError = false
     @State private var payoutWalletInput = ""
+    @State private var showAllPoolOffers = false
+    @State private var eventLimit = 20
+    @State private var copiedDiagnostics = false
+
+    private static let defaultVisiblePoolOffers = 6
 
     private var worker: ColonyWorker { mode.colony }
     private var chosen: AntseedLocalModel? { mode.localModels.first { $0.id == worker.plan.modelID } }
@@ -31,6 +36,15 @@ struct AntseedColonySection: View {
                     TMFlowLayout(spacing: 8) { actions }
                 }
             }
+            if let collision = worker.externalColony.collisionNotice {
+                AntseedAdaptiveRow {
+                    Label { Text(verbatim: collision) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Re-check") { worker.refreshEnvironmentDiagnostics(model: chosen) }
+                        .controlSize(.small).fixedSize().accessibilityIdentifier("colony.recheckExternal")
+                }
+            }
             if let verdict = worker.poolCodeVerdict, let notice = verdict.notice {
                 Label { Text(verbatim: notice) } icon: { Image(systemName: "exclamationmark.triangle") }
                     .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -39,6 +53,12 @@ struct AntseedColonySection: View {
                 Label { Text(verbatim: message) } icon: { Image(systemName: "exclamationmark.triangle") }
                     .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
+            if (worker.phase == .connecting || worker.phase == .retrying || worker.probePoolError != nil),
+               let vpnHint = worker.networkConflicts.diagnosticHint {
+                Label { Text(verbatim: vpnHint) } icon: { Image(systemName: "network.badge.shield.half.filled") }
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            hostReadinessRow
             if !worker.active {
                 if let reason = worker.readiness(model: chosen) { note(reason) }
                 else {
@@ -48,6 +68,12 @@ struct AntseedColonySection: View {
                 AntseedKeyValueRow(title: "Service", value: session.plan.service, monospaced: true, ltr: true)
                 AntseedKeyValueRow(title: "Pool", value: session.plan.pool, monospaced: true, ltr: true)
                 AntseedKeyValueRow(title: "Model", value: "\(session.model.model) · \(session.model.server)")
+                if let leaseBytes = worker.activeLeaseBytes {
+                    AntseedKeyValueRow(
+                        title: "Memory lease",
+                        value: "\(ColonyMemorySizing.formattedGiB(leaseBytes)) reserved (Memory Governor)"
+                    ).monospacedDigit()
+                }
                 if !mode.localModels.contains(session.model) {
                     note("Model missing. Stop sharing, restart your model server and refresh.", warning: true)
                 }
@@ -59,6 +85,7 @@ struct AntseedColonySection: View {
                 if let prot = worker.protection { note(prot.summary) }
                 if worker.phase == .retrying { note("Reconnecting to pool. Stop to edit pool settings.") }
             }
+            diagnosticsRow
         }.onDisappear { chatHandoff?.cancel() }
 
         if let issue = worker.installation {
@@ -174,38 +201,55 @@ struct AntseedColonySection: View {
             if let err = worker.probePoolError { note(err, warning: true) }
 
             TextField("Address", text: $worker.plan.pool, prompt: Text("wss://pool.example.org"), axis: .vertical)
+                .lineLimit(1...3)
                 .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.pool")
             if !worker.plan.trimmedPool.isEmpty, let prob = worker.plan.poolProblem { note(prob, warning: true) }
 
             if !worker.poolOffers.isEmpty {
+                let visibleOffers = showAllPoolOffers
+                    ? worker.poolOffers
+                    : Array(worker.poolOffers.prefix(Self.defaultVisiblePoolOffers))
+                let hiddenCount = max(0, worker.poolOffers.count - visibleOffers.count)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text("Models accepted by pool").font(.subheadline.weight(.medium))
+                    TMFlowLayout(spacing: 6) {
+                        Text("Models accepted by pool (\(worker.poolOffers.count.formatted()))")
+                            .font(.subheadline.weight(.medium)).monospacedDigit()
                         if worker.poolIsFreePool { StatusPill("Free pool", .ready) }
                     }
                     TMFlowLayout(spacing: 6) {
-                        ForEach(worker.poolOffers) { offer in
+                        ForEach(visibleOffers) { offer in
                             let fits = offer.fitsHostMemory()
                             let selected = worker.plan.trimmedService == offer.service
                             let hint = offer.estimatedMinMemoryGiB.map { " (\($0)GB+)" } ?? ""
                             Button {
                                 worker.applyOffer(offer)
                             } label: {
-                                Label(
-                                    "\(offer.service)\(hint)",
-                                    systemImage: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle")
-                                )
+                                Label {
+                                    Text(verbatim: "\(offer.service)\(hint)")
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .environment(\.layoutDirection, .leftToRight)
+                                } icon: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle"))
+                                }
                             }
                             .buttonStyle(.bordered)
                             .tint(selected ? .accentColor : (fits ? .secondary : .orange))
                             .disabled(!fits)
-                            .help(fits ? offer.model : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac.")
+                            .help(fits ? "\(offer.service) · \(offer.model)" : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac (\(offer.service)).")
                         }
+                    }
+                    if worker.poolOffers.count > Self.defaultVisiblePoolOffers {
+                        Button(showAllPoolOffers ? "Show fewer models" : "Show \(hiddenCount.formatted()) more (\(worker.poolOffers.count.formatted()) total)") {
+                            showAllPoolOffers.toggle()
+                        }
+                        .controlSize(.small).monospacedDigit()
                     }
                 }
             }
 
             TextField("Service", text: $worker.plan.service, prompt: Text("Name from pool operator (e.g. qwen3.5-9b)"), axis: .vertical)
+                .lineLimit(1...3)
                 .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.service")
             if !worker.plan.trimmedService.isEmpty, let prob = worker.plan.serviceProblem { note(prob, warning: true) }
 
@@ -223,21 +267,27 @@ struct AntseedColonySection: View {
                     }
                 }
             }.accessibilityIdentifier("colony.free")
+            let freeQuotaCopy = worker.plan.freePerHour == 1
+                ? "Serves up to 1 free buyer request per hour (one at a time). Pool health checks always run."
+                : "Serves up to \(worker.plan.freePerHour.formatted()) free buyer requests per hour (one at a time). Pool health checks always run."
             note(
                 worker.plan.freePerHour == 0
                     ? "Free requests are off — Free pools need a limit > 0 to send traffic."
-                    : "Serves up to \(worker.plan.freePerHour.formatted()) free buyer requests per hour (one at a time). Pool health checks always run.",
+                    : freeQuotaCopy,
                 warning: worker.plan.freePerHour == 0
             )
 
             DisclosureGroup("Model revision & custom RPC") {
                 TextField("Pin", text: $worker.plan.pin, prompt: Text("owner/model@40-char-commit"), axis: .vertical)
+                    .lineLimit(1...3)
                     .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
                 if !worker.plan.trimmedPin.isEmpty, let prob = worker.plan.pinProblem { note(prob, warning: true) }
                 TextField("Custom RPC (optional)", text: $worker.plan.customRPC, prompt: Text("https://base.gateway.tenderly.co"), axis: .vertical)
+                    .lineLimit(1...3)
                     .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
                 if !worker.plan.trimmedCustomRPC.isEmpty, let prob = worker.plan.rpcProblem { note(prob, warning: true) }
                 TextField("Channels contract (optional)", text: $worker.plan.channelsOverride, prompt: Text("0x…"), axis: .vertical)
+                    .lineLimit(1...2)
                     .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
                 if !worker.plan.trimmedChannelsOverride.isEmpty, let prob = worker.plan.channelsProblem { note(prob, warning: true) }
                 note("Importing a .command Join file reads flags as plain text — Cloak never executes shell scripts.")
@@ -306,19 +356,27 @@ struct AntseedColonySection: View {
                     Text(verbatim: counts).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            DisclosureGroup("Activity") {
+            DisclosureGroup("Activity (\(session.events.count.formatted()))") {
                 if session.events.isEmpty {
                     note("No events yet.")
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(session.events) { event in
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(verbatim: AntseedFormat.timestamp(event.date, seconds: true))
-                                    .monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                                Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(session.events.prefix(eventLimit)) { event in
+                            let stamp = AntseedFormat.timestamp(event.date, seconds: true)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(verbatim: stamp).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                                    Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: stamp).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                    Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
+                        AntseedMoreButton(total: session.events.count, limit: $eventLimit, step: 20)
                     }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                 }
             }
@@ -329,7 +387,9 @@ struct AntseedColonySection: View {
         Section("Pool estimates") {
             AntseedKeyValueRow(title: worker.active ? "Source" : "Last pool", value: session.plan.pool, monospaced: true, ltr: true)
             if let address = session.address ?? worker.workerAddress {
-                LabeledContent("Worker") {
+                AntseedAdaptiveRow {
+                    Text("Worker")
+                } trailing: {
                     HStack(spacing: 4) {
                         Text(verbatim: ShieldedWalletAddress.short(address)).monospaced()
                             .environment(\.layoutDirection, .leftToRight).tip(address).accessibilityLabel(address)
@@ -337,14 +397,14 @@ struct AntseedColonySection: View {
                     }
                 }
                 if let report = worker.estimate {
-                    LabeledContent("Today") { Text(verbatim: "\(AntseedFormat.groupDecimalString(report.today)) USDC").monospacedDigit() }
-                    LabeledContent("7 days") { Text(verbatim: "\(AntseedFormat.groupDecimalString(report.week)) USDC").monospacedDigit() }
-                    LabeledContent("All time") { Text(verbatim: "\(AntseedFormat.groupDecimalString(report.total)) USDC").monospacedDigit() }
-                    LabeledContent("Total requests") { Text(verbatim: report.requests.formatted()).monospacedDigit() }
+                    AntseedKeyValueRow(title: "Today", value: "\(AntseedFormat.groupDecimalString(report.today)) USDC", ltr: true).monospacedDigit()
+                    AntseedKeyValueRow(title: "7 days", value: "\(AntseedFormat.groupDecimalString(report.week)) USDC", ltr: true).monospacedDigit()
+                    AntseedKeyValueRow(title: "All time", value: "\(AntseedFormat.groupDecimalString(report.total)) USDC", ltr: true).monospacedDigit()
+                    AntseedKeyValueRow(title: "Total requests", value: report.requests.formatted(), ltr: true).monospacedDigit()
                     if report.outputTokens > 0 {
-                        LabeledContent("Output tokens") { Text(verbatim: report.outputTokens.formatted()).monospacedDigit() }
+                        AntseedKeyValueRow(title: "Output tokens", value: report.outputTokens.formatted(), ltr: true).monospacedDigit()
                     }
-                    LabeledContent("Last report") { Text(report.readAt, format: .dateTime.month().day().hour().minute().second()).monospacedDigit() }
+                    AntseedKeyValueRow(title: "Last report", value: AntseedFormat.timestamp(report.readAt, seconds: true)).monospacedDigit()
                 }
                 if let issue = worker.estimateProblem { note(issue, warning: true) }
                 if worker.reading {
@@ -371,7 +431,9 @@ struct AntseedColonySection: View {
     private var payoutSection: some View {
         Section("Payout wallet link") {
             if let linked = worker.linkedPayoutWallet {
-                LabeledContent("Linked payout wallet") {
+                AntseedAdaptiveRow {
+                    Text("Linked payout wallet")
+                } trailing: {
                     HStack(spacing: 4) {
                         Text(verbatim: ShieldedWalletAddress.short(linked)).monospaced()
                             .environment(\.layoutDirection, .leftToRight).tip(linked)
@@ -381,24 +443,90 @@ struct AntseedColonySection: View {
             }
             TextField("Payout wallet (0x…)", text: $payoutWalletInput, prompt: Text("0x…"))
                 .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-            HStack(spacing: 8) {
-                Button(worker.linkingPayout ? "Signing…" : "Sign Link Code") {
-                    Task { await worker.generatePayoutLink(wallet: payoutWalletInput) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    signPayoutButton
+                    if let link = worker.pendingPayoutLink { CopyButton("Copy antseed-link Code", text: link.code) }
+                    Spacer()
                 }
-                .disabled(worker.linkingPayout || payoutWalletInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .fixedSize().accessibilityIdentifier("colony.linkPayout")
-                if let link = worker.pendingPayoutLink {
-                    CopyButton("Copy antseed-link Code", text: link.code)
+                TMFlowLayout(spacing: 8) {
+                    signPayoutButton
+                    if let link = worker.pendingPayoutLink { CopyButton("Copy antseed-link Code", text: link.code) }
                 }
             }
             if let err = worker.payoutLinkError { note(err, warning: true) }
             if let link = worker.pendingPayoutLink {
-                AntseedKeyValueRow(title: "Link code", value: link.code, monospaced: true, ltr: true)
+                let preview = link.code.count > 44
+                    ? "\(link.code.prefix(24))…\(link.code.suffix(12))"
+                    : link.code
+                AntseedAdaptiveRow {
+                    Text("Link code")
+                } trailing: {
+                    HStack(spacing: 6) {
+                        Text(verbatim: preview).font(.callout.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .textSelection(.enabled).help(link.code)
+                        CopyButton("Copy Full Link Code", text: link.code)
+                    }
+                }
                 note("Paste this code into the Antseed dashboard (Rewards → Link a Mac) to bind your payout wallet on Base.")
             } else {
                 note("Requires Touch ID or your Mac password. Cloak only signs links for verified AntseedColonyPool contracts.")
             }
         }
+    }
+
+    private var signPayoutButton: some View {
+        Button(worker.linkingPayout ? "Signing…" : "Sign Link Code") {
+            Task { await worker.generatePayoutLink(wallet: payoutWalletInput) }
+        }
+        .disabled(worker.linkingPayout || payoutWalletInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .fixedSize().accessibilityIdentifier("colony.linkPayout")
+    }
+
+    private var hostReadinessRow: some View {
+        let cond = worker.hostConditions
+        let powerText = cond.onBattery ? "On battery" : "AC power"
+        let thermalText = cond.thermalSeriousOrCritical ? "High thermal" : "Thermal normal"
+        let hasWarning = cond.onBattery || cond.lowPowerMode || cond.thermalSeriousOrCritical || !cond.ramHeadroomSufficient
+        let plannedLease = worker.activeLeaseBytes ?? ColonyMemorySizing.estimatedLeaseBytes(
+            service: worker.plan.trimmedService,
+            pin: worker.plan.trimmedPin,
+            modelName: chosen?.model ?? worker.session?.model.model ?? ""
+        )
+        return AntseedAdaptiveRow {
+            Text("Mac readiness")
+        } trailing: {
+            TMFlowLayout(spacing: 6) {
+                StatusPill(powerText, cond.onBattery ? .attention : .ready)
+                StatusPill(thermalText, cond.thermalSeriousOrCritical ? .attention : .ready)
+                if cond.lowPowerMode { StatusPill("Low power mode", .attention) }
+                if !cond.ramHeadroomSufficient { StatusPill("Low RAM", .blocked) }
+                StatusPill("Lease \(ColonyMemorySizing.formattedGiB(plannedLease))", hasWarning ? .attention : .off)
+            }
+        }
+    }
+
+    private var diagnosticsRow: some View {
+        AntseedAdaptiveRow {
+            Text("Diagnostics")
+        } trailing: {
+            HStack(spacing: 8) {
+                Button(copiedDiagnostics ? "Copied Scrubbed Report" : "Copy Scrubbed Diagnostics") {
+                    let report = worker.scrubbedDiagnosticReport()
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report, forType: .string)
+                    copiedDiagnostics = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedDiagnostics = false
+                    }
+                }
+                .controlSize(.small).fixedSize().accessibilityIdentifier("colony.copyDiagnostics")
+            }
+        }
+        .help("Copies Colony session events and optional AntseedColonyFree/activity.log tail with private pool URLs, wallet addresses, and secrets automatically scrubbed.")
     }
 
     private func openJoinFilePanel() {

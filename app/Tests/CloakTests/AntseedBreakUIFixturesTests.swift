@@ -134,4 +134,39 @@ struct AntseedBreakUIFixturesTests {
         #expect(worst.market.offerings.count == 4)
         #expect(worst.market.offerings[0].categories.count == 13)
     }
+
+    @Test func colonyBreakUISizingScrubbingAndWorstCaseContractInvariants() {
+        // Dynamic MemoryGovernor lease tiers
+        #expect(ColonyMemorySizing.estimatedLeaseBytes(service: "qwen3.5-2b", pin: "", modelName: "") == 4 * 1_073_741_824)
+        #expect(ColonyMemorySizing.estimatedLeaseBytes(service: "qwen3.5-9b", pin: "", modelName: "") == 10 * 1_073_741_824)
+        #expect(ColonyMemorySizing.estimatedLeaseBytes(service: "qwen3.5-27b", pin: "", modelName: "") == 24 * 1_073_741_824)
+        #expect(ColonyMemorySizing.estimatedLeaseBytes(service: "glm-5.3-flash", pin: "", modelName: "") == 120 * 1_073_741_824)
+        #expect(ColonyMemorySizing.estimatedLeaseBytes(service: "custom", pin: "", modelName: "", knownWeightBytes: 8 * 1_073_741_824) == 10 * 1_073_741_824)
+        #expect(ColonyMemorySizing.formattedGiB(24 * 1_073_741_824) == "24 GiB")
+
+        // Worst-case 32+ offers cap & RAM-fit estimation
+        let sha = String(repeating: "f", count: 40)
+        var rawPins: [String: String] = [:]
+        for i in 0..<40 {
+            rawPins["offer-\(i)-benachrichtigungseinstellungen-27b"] = "mlx-community/Model-\(i)-27B@\(sha)"
+        }
+        let offers = ColonyOffer.offers(from: rawPins)
+        #expect(offers.count == ColonyOffer.maxOffers)
+        #expect(offers.first?.estimatedMinMemoryGiB == 32)
+
+        // Diagnostics scrubber strips private URLs, sslip.io tokens, wallet addresses, keys, and payout codes
+        let dirty = """
+        pool=wss://198-51-100-42.sslip.io/secret-token/colony
+        invite=MAL1-S-k1-testuser-SECRETKEY123456
+        wallet=0x71C7656EC7ab88b098defB751B7401B5f6d8976F
+        priv=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+        link=antseed-link:eyJ2IjoxLCJwb29sIjoiMHgxIn0
+        """
+        let clean = ColonyEnvironmentDiagnostics.scrubText(dirty)
+        #expect(!clean.contains("sslip.io"))
+        #expect(!clean.contains("MAL1-"))
+        #expect(!clean.contains("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"))
+        #expect(!clean.contains("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"))
+        #expect(!clean.contains("antseed-link:eyJ2"))
+    }
 }

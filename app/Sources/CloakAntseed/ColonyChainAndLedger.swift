@@ -114,13 +114,33 @@ public struct ColonyChainClient: Sendable {
         self.post = post ?? Self.livePost
     }
 
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        static let shared = NoRedirectDelegate()
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let rpcSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCredentialStorage = nil
+        cfg.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
     private static let livePost: RPCTransport = { url, body, timeout in
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         req.httpBody = body
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await rpcSession.data(for: req)
         if let status = (resp as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
             throw RPCError.failed("RPC answered HTTP \(status)")
         }
@@ -350,10 +370,15 @@ public final class ColonyRequestGate {
             guard freeTimes.count < freePerHour else {
                 return .refused("Hourly free request limit (\(freePerHour)/hr) reached")
             }
-            freeTimes.append(now)
             return .free
         }
         return nil // Paid channel: caller verifies on-chain channel + SpendingAuth.
+    }
+
+    /// Records a served free request AFTER replay/expiry checks pass so replayed free requests cannot exhaust quota.
+    public func recordFreeAccepted(now: Date = .now) {
+        freeTimes.removeAll { now.timeIntervalSince($0) >= 3600 }
+        freeTimes.append(now)
     }
 
     public func reset() {
@@ -438,7 +463,7 @@ public final class ColonyPaymentLedger {
         acc.interrupted.removeAll { $0 <= cutoff }
         if acc.interrupted.count >= Self.maxInterruptedAnswers {
             accounts[key] = acc
-            let retryIn = Int((acc.interrupted[0] - cutoff).rounded(.up))
+            let retryIn = max(1, Int((acc.interrupted[0] - cutoff).rounded(.up)))
             return "\(acc.interrupted.count) answers on this channel were cut off recently; retry in \(retryIn)s"
         }
         acc.running += 1
@@ -506,6 +531,13 @@ public final class ColonyPaymentLedger {
         for ans in pendingDeliveries.values { interrupted(channel: ans.channel) }
         pendingDeliveries.removeAll()
         earlyDeliveries.removeAll()
+        var mutated = false
+        for (key, var acc) in accounts where acc.running > 0 {
+            acc.running = 0
+            accounts[key] = acc
+            mutated = true
+        }
+        if mutated { save() }
     }
 
     public func served(channel: String, cost: UInt64) {
@@ -567,7 +599,9 @@ public final class ColonyPaymentLedger {
     private func save() {
         guard let file else { return }
         guard let data = try? JSONEncoder().encode(Snapshot(channels: accounts, order: order)) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let dir = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         try? data.write(to: file, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

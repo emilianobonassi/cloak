@@ -516,4 +516,136 @@ struct NativeColonyWorkerTests {
 
         _ = await worker.stopAndConfirm()
     }
+
+    @Test("Wave 1 & 2 + State Machine regressions: V3 drift, dynamic leases, external collision, ledger reconnect, replay quota, probe timeout")
+    @MainActor
+    func wave1Wave2AndStateMachineRegressions() async throws {
+        // 1. ApprovalBindingV3 rejects policy epoch drift, preview hashes, and destination changes
+        let authHash = "sha256:" + String(repeating: "a", count: 64)
+        let otherHash = "sha256:" + String(repeating: "b", count: 64)
+        let binding = AntseedApprovalPreflight.makeBinding(
+            opId: "antseed.payout_link",
+            stage: .claimOrFund,
+            destination: "0x1111111111111111111111111111111111111111",
+            arguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            policyEpoch: 4,
+            postureHash: authHash
+        )
+        #expect(AntseedApprovalPreflight.revalidateBeforeExecution(
+            binding, expectedStage: .claimOrFund,
+            liveDestination: "0x1111111111111111111111111111111111111111",
+            liveArguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            livePolicyEpoch: 4, livePostureHash: authHash
+        ) == nil)
+        #expect(AntseedApprovalPreflight.revalidateBeforeExecution(
+            binding, expectedStage: .claimOrFund,
+            liveDestination: "0x1111111111111111111111111111111111111111",
+            liveArguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            livePolicyEpoch: 5, livePostureHash: authHash
+        ) != nil)
+        #expect(AntseedApprovalPreflight.revalidateBeforeExecution(
+            binding, expectedStage: .claimOrFund,
+            liveDestination: "0x1111111111111111111111111111111111111111",
+            liveArguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            livePolicyEpoch: 4, livePostureHash: "preview-sha256:" + String(repeating: "a", count: 64)
+        ) != nil)
+        #expect(AntseedApprovalPreflight.revalidateBeforeExecution(
+            binding, expectedStage: .claimOrFund,
+            liveDestination: "0x1111111111111111111111111111111111111111",
+            liveArguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            livePolicyEpoch: 4, livePostureHash: otherHash
+        ) != nil)
+        #expect(AntseedApprovalPreflight.revalidateBeforeExecution(
+            binding, expectedStage: .finalPublish,
+            liveDestination: "0x1111111111111111111111111111111111111111",
+            liveArguments: ["payout": "0x2222222222222222222222222222222222222222"],
+            livePolicyEpoch: 4, livePostureHash: authHash
+        ) != nil)
+
+        // 2. SM-13: ColonyPaymentLedger.connectionEnded() clears in-flight `running` count so disconnects never deadlock
+        let ledger = ColonyPaymentLedger(file: nil)
+        let ch = "0x" + String(repeating: "c", count: 64)
+        #expect(ledger.admit(channel: ch, attributed: 1000, cumulative: 1000, credited: 1000) == nil)
+        ledger.connectionEnded()
+        #expect(ledger.admit(channel: ch, attributed: 1000, cumulative: 1000, credited: 1000) == nil)
+        ledger.connectionEnded()
+        #expect(ledger.admit(channel: ch, attributed: 1000, cumulative: 1000, credited: 1000) == nil)
+
+        // 3. SM-14: Replayed free requests never exhaust freePerHour quota
+        let gate = ColonyRequestGate()
+        let zeroPrice = ColonyServicePrice(input: 0, output: 0)
+        let zeroCh = "0x" + String(repeating: "0", count: 64)
+        let exp = Date().addingTimeInterval(60)
+        #expect(gate.admitNonChannel(buyer: "0x1111111111111111111111111111111111111111", channel: zeroCh, poolCheck: false, bodyBytes: 100, price: zeroPrice, freePerHour: 1) == .free)
+        #expect(gate.claimOnce(bindingHex: "0xabc", expires: exp) == nil)
+        gate.recordFreeAccepted()
+        // Replay with same binding: rejected by claimOnce; quota already consumed by genuine request
+        #expect(gate.claimOnce(bindingHex: "0xabc", expires: exp) != nil)
+        // Fresh request exceeding freePerHour=1 is refused
+        #expect(gate.admitNonChannel(buyer: "0x1111111111111111111111111111111111111111", channel: zeroCh, poolCheck: false, bodyBytes: 100, price: zeroPrice, freePerHour: 1) == .refused("Hourly free request limit (1/hr) reached"))
+
+        // 4. Wave 2: External AntseedColony.app collision blocks readiness & start; dynamic 27B lease = 24 GiB; silent probe times out
+        let crypto = LiveColonyCryptoClient()
+        let transport = MockColonyTransport()
+        let encKey = P256.KeyAgreement.PrivateKey()
+        let testKeys = try ColonyWorkerKeys.ephemeral(
+            privateKeyHex: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            encryption: encKey,
+            crypto: crypto
+        )
+        let model27B = AntseedLocalModel(server: "mlx-serve", baseURL: "http://127.0.0.1:11234", model: "qwen3.5-27b")
+        let requestedLeaseBytes = Mutex<[UInt64]>([])
+        let extRunning = Mutex<Bool>(true)
+        var parts = AntseedMode.Parts(
+            find: { .missing },
+            run: { _, _, _ in Antseed.Output(status: 0, stdout: "", stderr: "") },
+            fetchMarket: { () async throws(AntseedFailure) in throw AntseedFailure("unused") },
+            allowsCloud: { true },
+            allowsServing: { true },
+            localModels: { [model27B] },
+            acquireWorkLease: { bytes in
+                requestedLeaseBytes.withLock { $0.append(bytes) }
+                return .success(99)
+            }
+        )
+        parts.colonyCrypto = crypto
+        parts.colonyTransport = transport
+        parts.colonyKeyLoader = { _ in testKeys }
+        parts.detectExternalColony = {
+            extRunning.withLock { $0 }
+                ? ColonyExternalAppStatus(isRunning: true, matchedProcesses: ["AntseedColony"])
+                : ColonyExternalAppStatus()
+        }
+        parts.colonyProbeTimeout = .milliseconds(80)
+
+        let mode = AntseedMode(parts: parts)
+        let worker = mode.colony
+        worker.plan.pool = "wss://pool.example.org"
+        worker.plan.service = "qwen3.5-27b"
+        worker.plan.modelID = model27B.id
+        worker.refreshEnvironmentDiagnostics(model: model27B)
+        #expect(worker.readiness(model: model27B)?.contains("External Colony worker detected") == true)
+
+        // Clear external app collision -> start requests dynamic 24 GiB lease for 27B model
+        extRunning.withLock { $0 = false }
+        worker.refreshEnvironmentDiagnostics(model: model27B)
+        #expect(worker.readiness(model: model27B) == nil)
+        let expected27BLease: UInt64 = 24 * 1_073_741_824
+        worker.start(model: model27B)
+        for _ in 0..<100 where worker.activeLeaseBytes == nil { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(requestedLeaseBytes.withLock { $0 } == [expected27BLease])
+        let liveLease = try #require(worker.activeLeaseBytes)
+        #expect(liveLease == expected27BLease)
+
+        // Pause while still connecting (SM-4) persists paused intent, then stop cleanly
+        worker.pause()
+        _ = await worker.stopAndConfirm(expectedLeaseId: 99)
+        #expect(worker.activeLeaseBytes == nil)
+
+        // SM-7: Hanging pool probe times out instead of spinning forever
+        worker.probePoolOffers()
+        for _ in 0..<100 where worker.probingPool { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(!worker.probingPool)
+        #expect(worker.probePoolError?.contains("did not answer") == true)
+    }
 }

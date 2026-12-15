@@ -47,6 +47,28 @@ public struct AntseedHostConditions: Codable, Equatable, Sendable {
     public var darkbloomServingActive: Bool = false
     public var localInferenceOrTrainingActive: Bool = false
 
+    public init(
+        onBattery: Bool = false,
+        pauseOnBattery: Bool = true,
+        lowPowerMode: Bool = false,
+        thermalSeriousOrCritical: Bool = false,
+        pauseOnHighThermal: Bool = true,
+        inQuietHours: Bool = false,
+        ramHeadroomSufficient: Bool = true,
+        darkbloomServingActive: Bool = false,
+        localInferenceOrTrainingActive: Bool = false
+    ) {
+        self.onBattery = onBattery
+        self.pauseOnBattery = pauseOnBattery
+        self.lowPowerMode = lowPowerMode
+        self.thermalSeriousOrCritical = thermalSeriousOrCritical
+        self.pauseOnHighThermal = pauseOnHighThermal
+        self.inQuietHours = inQuietHours
+        self.ramHeadroomSufficient = ramHeadroomSufficient
+        self.darkbloomServingActive = darkbloomServingActive
+        self.localInferenceOrTrainingActive = localInferenceOrTrainingActive
+    }
+
     public func blockingReasons() -> [AntseedResumeBlockReason] {
         var reasons: [AntseedResumeBlockReason] = []
         if onBattery && pauseOnBattery { reasons.append(.hostOnBattery) }

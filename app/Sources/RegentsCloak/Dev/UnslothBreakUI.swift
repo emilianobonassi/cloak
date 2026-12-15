@@ -1426,9 +1426,139 @@ final class BreakUIStore {
             run: { _, args, _ in .init(status: 0, stdout: fx.commands[args.joined(separator: " ")] ?? "{}", stderr: "") },
             fetchMarket: { fx.market },
             localModels: { fx.localModels }))
+        Self.hydrateColonyBreakUI(antseed.colony, mode: mode, localModels: fx.localModels)
         Task { @MainActor in await antseed.recheck(); await antseed.refreshMarket(); await antseed.refreshBalance(); await antseed.refreshAnts() }
         cachedAntseed = antseed
         return antseed
+    }
+
+    private static func hydrateColonyBreakUI(_ worker: ColonyWorker, mode: BreakUIDatasetMode, localModels: [AntseedLocalModel]) {
+        let model = localModels.first
+        let sha = String(repeating: "a", count: 40)
+        switch mode {
+        case .off:
+            return
+        case .empty:
+            worker.applyBreakUIFixture(
+                plan: ColonyPlan(),
+                phase: .idle,
+                forceActive: false,
+                hostConditions: AntseedHostConditions()
+            )
+        case .one:
+            var p = ColonyPlan()
+            p.pool = "wss://colony.example.org"
+            p.service = "qwen3.5-9b"
+            p.pin = "mlx-community/Qwen3.5-9B@\(sha)"
+            p.modelID = model?.id ?? ""
+            p.freePerHour = 1
+            worker.applyBreakUIFixture(
+                plan: p,
+                phase: .sharing,
+                forceActive: true,
+                poolOffers: [ColonyOffer(service: "qwen3.5-9b", model: "mlx-community/Qwen3.5-9B@\(sha)")],
+                poolCodeVerdict: .verified,
+                protection: ColonyProtectionStatus(teamId: "TEAM123", signingId: "sh.regents.cloak", cdhash: "abcd", sip: true, hardenedRuntime: true, debuggerDenied: true, keyAppBound: true, engineConfidential: false),
+                workerAddress: "0x1111111111111111111111111111111111111111",
+                linkedPayoutWallet: "0x2222222222222222222222222222222222222222",
+                estimate: ColonyEstimate(today: "0.000001", week: "1.000000", total: "1.000000", requests: 1, outputTokens: 1, readAt: .now),
+                activeLeaseBytes: 10 * 1_073_741_824,
+                hostConditions: AntseedHostConditions(),
+                sessionModel: model,
+                sessionShare: "85",
+                sessionPoolSeller: "0x3333333333333333333333333333333333333333",
+                metered: 1,
+                free: 0,
+                checks: 1,
+                events: [ColonyWorker.Event(date: .now, text: "Joined pool (85% share) · E2EE v3 active.")]
+            )
+        case .demo:
+            var p = ColonyPlan()
+            p.pool = "wss://colony.example.org/base"
+            p.service = "qwen3.5-9b"
+            p.pin = "mlx-community/Qwen3.5-9B@\(sha)"
+            p.modelID = model?.id ?? ""
+            p.freePerHour = 60
+            worker.applyBreakUIFixture(
+                plan: p,
+                phase: .sharing,
+                forceActive: true,
+                poolOffers: [
+                    ColonyOffer(service: "qwen3.5-2b", model: "mlx-community/Qwen3.5-2B@\(sha)"),
+                    ColonyOffer(service: "qwen3.5-9b", model: "mlx-community/Qwen3.5-9B@\(sha)"),
+                    ColonyOffer(service: "qwen3.5-27b", model: "mlx-community/Qwen3.5-27B@\(sha)"),
+                ],
+                poolCodeVerdict: .verified,
+                protection: ColonyProtectionStatus(teamId: "TEAM123", signingId: "sh.regents.cloak", cdhash: "abcd", sip: true, hardenedRuntime: true, debuggerDenied: true, keyAppBound: true, engineConfidential: false),
+                workerAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                linkedPayoutWallet: "0x412282c48584073c5aee6a79945f105a7777e194",
+                estimate: ColonyEstimate(today: "1.420000", week: "9.850000", total: "42.500000", requests: 184, outputTokens: 92_410, readAt: .now),
+                activeLeaseBytes: 10 * 1_073_741_824,
+                hostConditions: AntseedHostConditions(),
+                sessionModel: model,
+                sessionShare: "85",
+                sessionPoolSeller: "0x3333333333333333333333333333333333333333",
+                metered: 142,
+                free: 12,
+                checks: 30,
+                events: [
+                    ColonyWorker.Event(date: .now, text: "Serving encrypted paid channel request."),
+                    ColonyWorker.Event(date: .now.addingTimeInterval(-120), text: "Joined pool (85% share) · E2EE v3 active."),
+                ]
+            )
+        case .worst, .huge:
+            let count = mode == .huge ? 1000 : 28
+            var p = ColonyPlan()
+            p.pool = "wss://northwind-industries-holdings-colony-ingress.example.org/pools/benachrichtigungseinstellungen-v3-production-cluster"
+            p.service = "bartholomew.fitzgerald/deepseek-v4.1-benachrichtigungseinstellungen-27b"
+            p.pin = "mlx-community/Benachrichtigungseinstellungen-GLM-5.3-Flash@\(sha)"
+            p.modelID = model?.id ?? ""
+            p.freePerHour = 1
+            let offers = (0..<32).map { i in
+                ColonyOffer(
+                    service: i == 0
+                        ? "bartholomew.fitzgerald/deepseek-v4.1-benachrichtigungseinstellungen-27b"
+                        : "offer-\(i)-glm-5.3-flash-benachrichtigungseinstellungen",
+                    model: "mlx-community/Model-\(i)-GLM-5.3@\(sha)"
+                )
+            }
+            let longLink = "antseed-link:" + String(repeating: "eyJ2IjoxLCJwb29sIjoiMHg3MUM3NjU2RUM3YWI4OGIwOThkZWZCNzUxQjc0MDFCNWY2ZDg5NzZGIn0", count: 5)
+            var events: [ColonyWorker.Event] = []
+            events.reserveCapacity(count)
+            let now = Date()
+            for i in 0..<count {
+                let d: Date = i == 0 ? Date(timeIntervalSince1970: 0) : now.addingTimeInterval(Double(-i * 95))
+                let t: String = i % 3 == 0
+                    ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya — <script>alert(1)</script> #\(i)"
+                    : "Serving encrypted paid channel request #\(i) on bartholomew.fitzgerald/deepseek-v4.1-benachrichtigungseinstellungen"
+                events.append(ColonyWorker.Event(date: d, text: t))
+            }
+            worker.applyBreakUIFixture(
+                plan: p,
+                phase: mode == .worst ? .failed : .sharing,
+                forceActive: mode == .huge,
+                message: "Paramètres de confidentialité: bartholomew.fitzgerald@northwind-industries-holdings.example.com — <script>alert(1)</script> — reconnecting after 45s silence.",
+                poolOffers: offers,
+                poolIsFreePool: true,
+                poolCodeVerdict: .verified,
+                protection: ColonyProtectionStatus(teamId: nil, signingId: nil, cdhash: nil, sip: false, hardenedRuntime: false, debuggerDenied: false, keyAppBound: false, engineConfidential: false),
+                workerAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                linkedPayoutWallet: "0x412282c48584073c5aee6a79945f105a7777e194",
+                pendingPayoutLink: ColonyPayoutLink(chainId: 8453, pool: "0x3333333333333333333333333333333333333333", worker: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", payout: "0x412282c48584073c5aee6a79945f105a7777e194", deadline: 1_900_000_000, signature: "0x" + String(repeating: "ab", count: 65), code: longLink),
+                estimate: ColonyEstimate(today: "12345678.901234", week: "98765432.109876", total: "123456789.012345", requests: 1_000_000, outputTokens: 987_654_321, readAt: Date(timeIntervalSince1970: 0)),
+                activeLeaseBytes: 120 * 1_073_741_824,
+                externalColony: ColonyExternalAppStatus(isRunning: true, matchedProcesses: ["AntseedColony", "AntseedMacWorker"]),
+                networkConflicts: ColonyNetworkConflictStatus(vpnOrTunnelActive: true, systemProxyEnabled: true, tunnelInterfaces: ["utun4", "utun8"]),
+                hostConditions: AntseedHostConditions(onBattery: true, pauseOnBattery: true, lowPowerMode: true, thermalSeriousOrCritical: true, pauseOnHighThermal: true, inQuietHours: false, ramHeadroomSufficient: false),
+                sessionModel: model,
+                sessionShare: "99.99",
+                sessionPoolSeller: "0x3333333333333333333333333333333333333333",
+                metered: 1_000_000,
+                free: 9_999,
+                checks: 240,
+                events: events
+            )
+        }
     }
 
     var cloudSpendReceipts: [SpendReceipt]? {
