@@ -32,9 +32,9 @@ final class PqaiEthereumSession {
         var title: String {
             switch self {
             case .daisugi: "Daisugi Devnet-0 (701563864)"
-            case .ethereum: "Ethereum Mainnet (1 · Fail-Closed)"
-            case .base: "Base Mainnet (8453 · Fail-Closed)"
-            case .sepolia: "Ethereum Sepolia (11155111 · Fail-Closed)"
+            case .ethereum: "Ethereum Mainnet (1 · Blocked)"
+            case .base: "Base Mainnet (8453 · Blocked)"
+            case .sepolia: "Ethereum Sepolia (11155111 · Blocked)"
             }
         }
     }

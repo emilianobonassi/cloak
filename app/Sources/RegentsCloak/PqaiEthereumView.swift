@@ -140,7 +140,7 @@ struct PqaiEthereumView: View {
                 badge: "Devnet Only · Offline Engine",
                 badgeColor: .teal,
                 subtitle: PqFramesDisclosure.honestSecurityLabel,
-                detail: "Layer 1 account signing and EIP-8141 Frame encoding only. Native Frames are fail-closed blocked on Ethereum Mainnet (1), Base (8453), and Sepolia (11155111). Zero background network calls.",
+                detail: "Layer 1 account signing and EIP-8141 Frame encoding only. Native Frames are automatically blocked on Ethereum Mainnet (1), Base (8453), and Sepolia (11155111). Zero background network calls.",
                 links: Self.daisugiLinks
             )
         }
@@ -206,7 +206,7 @@ struct PqaiEthereumView: View {
             case .loaded(let caps):
                 LabeledContent("Native EIP-8141 Frames") {
                     ShieldedWalletPill(
-                        words: caps.nativeFrames ? "Enabled (Daisugi Devnet)" : "Fail-Closed Blocked",
+                        words: caps.nativeFrames ? "Enabled (Daisugi Devnet)" : "Automatically Blocked",
                         color: caps.nativeFrames ? .green : .orange
                     )
                 }

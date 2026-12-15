@@ -487,15 +487,16 @@ final class BreakUIStore {
             syncedBlock: snap?.block,
             pendingRecoveryKeys: nil
         )
-        let adv = isW ? ShieldedBn254Advisory(
-            advisoryDate: "2026-12-06 · Critical Update",
-            affectedProtocols: ["RAILGUN v2 (Groth16 BN254)", "Privacy Pools v2 (Groth16 BN254)"],
-            title: "BN254 cryptography advisory — Benachrichtigungseinstellungen",
-            summary: "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> **bold** https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a",
-            guidance: "Keep shielded deposits modest. Paramètres de confidentialité et de sécurité — Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
-            migrationStatus: "LeanSPHINCS + EIP-8141 Frames and leanPCS/WHIR prototypes active; 1,284 audits pending.",
-            referenceUrl: "https://blog.ethereum.org/2026/12/06/bn254-security-warning"
-        ) : ShieldedBn254Advisory.standard
+        let adv = isW ? Self.decodeZ(ShieldedBn254Advisory.self, [
+            "schemaVersion": "cloak-wallet/v1",
+            "advisoryDate": "2026-12-06 · Critical Update",
+            "affectedProtocols": ["RAILGUN v2 (Groth16 BN254)", "Privacy Pools v2 (Groth16 BN254)"],
+            "title": "BN254 cryptography advisory — Benachrichtigungseinstellungen",
+            "summary": "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> **bold** https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a",
+            "guidance": "Keep shielded deposits modest. Paramètres de confidentialité et de sécurité — Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+            "migrationStatus": "LeanSPHINCS + EIP-8141 Frames and leanPCS/WHIR prototypes active; 1,284 audits pending.",
+            "referenceUrl": "https://blog.ethereum.org/2026/12/06/bn254-security-warning",
+        ]) : ShieldedBn254Advisory.standard
         let ephCount = mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 12 : 2))
         let ephs: [EphemeralVaultStatus] = (0..<ephCount).map { i in
             Self.decodeZ(EphemeralVaultStatus.self, [
@@ -724,15 +725,16 @@ final class BreakUIStore {
                 ok: false, rss: 9_876_543_210,
                 warn: "Prototype failed for Aleksandra Wiśniewska-Kowalczyk · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya (<script>alert(1)</script>)."
             )
-            let adv = ShieldedBn254Advisory(
-                advisoryDate: "2026-12-06 · Critical BN254 Advisory",
-                affectedProtocols: ["RAILGUN v2", "Privacy Pools v2"],
-                title: "BN254 cryptography advisory — Benachrichtigungseinstellungen · Paramètres de confidentialité",
-                summary: "**Critical**: Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved",
-                guidance: "**Action**: Keep shielded balances modest. Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
-                migrationStatus: "**In progress**: LeanSPHINCS + EIP-8141 Frames & leanPCS/WHIR across 1,284 checkpoints.",
-                referenceUrl: "https://blog.ethereum.org/2026/12/06/bn254-security-warning"
-            )
+            let adv = Self.decodeZ(ShieldedBn254Advisory.self, [
+                "schemaVersion": "cloak-wallet/v1",
+                "advisoryDate": "2026-12-06 · Critical BN254 Advisory",
+                "affectedProtocols": ["RAILGUN v2", "Privacy Pools v2"],
+                "title": "BN254 cryptography advisory — Benachrichtigungseinstellungen · Paramètres de confidentialité",
+                "summary": "**Critical**: Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved",
+                "guidance": "**Action**: Keep shielded balances modest. Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+                "migrationStatus": "**In progress**: LeanSPHINCS + EIP-8141 Frames & leanPCS/WHIR across 1,284 checkpoints.",
+                "referenceUrl": "https://blog.ethereum.org/2026/12/06/bn254-security-warning",
+            ])
             return PqaiBreakUIOverride(
                 capabilitiesState: .loaded(caps),
                 planPreviewState: .ready(plan: plan, decision: dec),
