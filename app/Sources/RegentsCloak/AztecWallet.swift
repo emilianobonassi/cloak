@@ -663,6 +663,7 @@ final class AztecWallet {
                 provingStageLabel = nil
             }
         }
+        var signedPersisted = false
         do {
             idleMonitor.touchActivity()
             try await OwnerAuth.authenticateForSigning(reason: "authorize Aztec private transfer", bypassGrace: true)
@@ -676,6 +677,7 @@ final class AztecWallet {
                 requireLiveProof: true
             )
             guard sessionGen == gen else { return }
+            signedPersisted = true
             if let ms = signed.provingDurationMs, ms > 0 {
                 let secs = String(format: "%.1fs", Double(ms) / 1_000.0)
                 lastProvingSummary = "Proved locally in \(secs) · \(signed.proverEngine ?? "native_bb")"
@@ -695,6 +697,9 @@ final class AztecWallet {
                 lastError = "Transfer status could not be confirmed; reconcile before sending again."
             }
         } catch {
+            if signedPersisted && sessionGen == gen {
+                try? await refreshSnapshot(using: eng, opID: opID)
+            }
             if sessionGen == gen {
                 if case .worker(let code, _) = error as? AztecWalletError,
                    code == "StaleReview" || code == "AuthorizationFailed" || code == "PersistenceFailed" {
