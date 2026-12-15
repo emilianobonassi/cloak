@@ -48,7 +48,7 @@ pub enum ImdWalletError {
     Blocked(String),
     #[error("IMD wallet is already configured; refusing to overwrite sealed wallet")]
     WalletAlreadyExists,
-    #[error("IMD wallet is corrupted or unreadable fail-closed: {0}")]
+    #[error("IMD wallet is corrupted or unreadable and blocked to protect funds: {0}")]
     CorruptedWallet(String),
     #[error("no dedicated IMD wallet is configured")]
     WalletNotConfigured,

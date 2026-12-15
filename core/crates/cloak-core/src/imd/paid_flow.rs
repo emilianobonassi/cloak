@@ -61,7 +61,7 @@ pub enum ImdPaidFlowError {
     ProposalNotFound(String),
     #[error("invalid IMD proposal state transition: {0}")]
     InvalidProposalTransition(String),
-    #[error("IMD proposal store is corrupted fail-closed: {0}")]
+    #[error("IMD proposal store is corrupted and kept intact without overwriting: {0}")]
     CorruptedProposalStore(String),
     #[error("sealed IMD bearer secret '{0}' is unavailable on this device")]
     MissingBearerSecret(String),
