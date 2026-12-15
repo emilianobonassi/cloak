@@ -184,7 +184,12 @@ final class SealSession {
 
     private func currentGovernorReservedBytes() -> UInt64 {
         struct Snap: Decodable { let totalEstimatedBytes: UInt64 }
-        return (try? Launch.supervisor.memoryGovernor?.call("snapshot") as Snap)?.totalEstimatedBytes ?? 0
+        guard let gov = Launch.supervisor.memoryGovernor,
+              let snap: Snap = try? gov.call("snapshot")
+        else {
+            return 0
+        }
+        return snap.totalEstimatedBytes
     }
 
     func resolveAtomic(humanInput: String, position: SealPositionDTO?) -> String? {
