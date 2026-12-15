@@ -275,7 +275,8 @@ pub fn compute_deps_hash(
             }
             Ok(root.finalize().into())
         }
-        ProtocolDialect::LeanPcsDraftPr15
+        ProtocolDialect::HegotaDevnet0
+        | ProtocolDialect::LeanPcsDraftPr15
         | ProtocolDialect::EthrexEip8288Candidate
         | ProtocolDialect::Eip8182Draft => {
             // Exact PR #15 single digest encoding:
@@ -318,6 +319,7 @@ pub fn compute_canonical_signing_hash(
     h.update([spec.frame_tx_type]);
     let dialect_tag: &[u8] = match spec.dialect {
         ProtocolDialect::DaisugiDevnet0 => b"eip8141/daisugi-devnet-0/sig-hash/v1",
+        ProtocolDialect::HegotaDevnet0 => b"eip8141/hegota-devnet-0/sig-hash/v1",
         ProtocolDialect::LeanPcsDraftPr15 => b"eip8141/leanpcs-pr15/sig-hash/v1",
         ProtocolDialect::EthrexEip8288Candidate => b"eip8141/ethrex-eip8288/sig-hash/v1",
         ProtocolDialect::Eip8182Draft => b"eip8141/eip8182-draft/sig-hash/v1",

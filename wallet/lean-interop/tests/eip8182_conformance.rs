@@ -521,3 +521,98 @@ fn eip8182_adversarial_mutations_all_fail_closed() {
         compute_eip8182_envelope_hash(&tampered_trailing, params.frame_expiry).unwrap()
     );
 }
+
+#[test]
+fn hegota_devnet_0_profile_pins_and_eip8182_spend_interoperability() {
+    use cloak_lean_interop::envelope::{
+        FrameTransactionPayload, compute_canonical_signing_hash, compute_deps_hash,
+    };
+    use cloak_lean_interop::spec_profile::{
+        EIP8141_EXPIRY_VERIFIER, HEGOTA_DEVNET0_CHAIN_ID, HEGOTA_DEVNET0_GENESIS_HASH,
+    };
+
+    let hegota = SpecFingerprint::hegota_devnet_0();
+    assert_eq!(hegota.profile_id, "hegota-devnet-0-7a37676b");
+    assert_eq!(hegota.dialect, ProtocolDialect::HegotaDevnet0);
+    assert_eq!(hegota.chain_id, HEGOTA_DEVNET0_CHAIN_ID);
+    assert_eq!(
+        hegota.el_genesis_block_hash.as_deref(),
+        Some(HEGOTA_DEVNET0_GENESIS_HASH)
+    );
+    assert_eq!(hegota.interoperating_execution_clients, 7);
+    assert_eq!(hegota.verifier_id_hex.as_deref(), Some(EIP8141_EXPIRY_VERIFIER));
+    assert!(!hegota.hiding_mode.is_zero_knowledge());
+    assert_eq!(
+        hegota.upstream_pins.hegota_devnets_rev.as_deref(),
+        Some("7a37676bf9506939c377f4cfefbcde9575bde2dd")
+    );
+    assert_eq!(
+        hegota.upstream_pins.eels_rev,
+        "e11f9175311b0889344d6abc3dfc9724dd815bca"
+    );
+    assert_eq!(
+        hegota.upstream_pins.ethrex_rev,
+        "4bbb4453e5e9f96b60cacb96a3f65e23e6fe33d2"
+    );
+    assert_eq!(
+        hegota.upstream_pins.eips_rev.as_deref(),
+        Some("da5347cd8fa69c1f1f526258d47836128ec24b5c")
+    );
+    assert_eq!(
+        SpecFingerprint::from_profile_name(Some("hegota-devnet-0"), 1),
+        hegota
+    );
+    assert_ne!(
+        hegota.canonical_digest(),
+        SpecFingerprint::daisugi_devnet_0().canonical_digest()
+    );
+    assert!(
+        hegota
+            .unsatisfied_production_gates()
+            .iter()
+            .any(|g| g.contains("EIP-8182 ShieldedPool are not yet deployed"))
+    );
+
+    // Domain-separated deps hash & signing hash for HegotaDevnet0 vs DaisugiDevnet0
+    let deps = vec![DependencyTriple {
+        scheme: hegota.pq_sig_scheme,
+        data_hash: [0x11; 32],
+        verification_key_hash: [0x22; 32],
+    }];
+    let hegota_deps = compute_deps_hash(ProtocolDialect::HegotaDevnet0, &deps).unwrap();
+    let daisugi_deps = compute_deps_hash(ProtocolDialect::DaisugiDevnet0, &deps).unwrap();
+    assert_ne!(hegota_deps, daisugi_deps);
+    let tx = FrameTransactionPayload {
+        chain_id: HEGOTA_DEVNET0_CHAIN_ID,
+        nonce_key: [0u8; 24],
+        nonce_seq: 0,
+        sender: [0xaa; 20],
+        recipient: [0xbb; 20],
+        value_wei: "0".to_string(),
+        calldata: vec![],
+        max_fee_per_gas: 2_000_000_000,
+        max_priority_fee_per_gas: 100_000_000,
+        verification_gas_limit: 100_000,
+        execution_gas_limit: 100_000,
+        signature_byte_length: 7_740,
+        frame_order: vec!["verify:eip8141-hegota".to_string()],
+    };
+    let hegota_sig_hash = compute_canonical_signing_hash(&hegota, &tx, &hegota_deps).unwrap();
+    assert_ne!(hegota_sig_hash, [0u8; 32]);
+
+    // EIP-8182 draft spend targeting live Hegota Devnet-0 chain ID (705632405)
+    let (mut params, mut ctx) = sample_eip8182_params();
+    let hegota_eip8182 = SpecFingerprint::eip8182_draft(HEGOTA_DEVNET0_CHAIN_ID);
+    assert_eq!(hegota_eip8182.chain_id, HEGOTA_DEVNET0_CHAIN_ID);
+    assert_eq!(
+        hegota_eip8182.upstream_pins.hegota_devnets_rev.as_deref(),
+        Some("7a37676bf9506939c377f4cfefbcde9575bde2dd")
+    );
+    params.spec = hegota_eip8182.clone();
+    ctx.spec = hegota_eip8182;
+    let spend = build_eip8182_spend_tx(&params).expect("valid EIP-8182 spend on Hegota chain ID");
+    assert_eq!(spend.tx.chain_id, HEGOTA_DEVNET0_CHAIN_ID);
+    let summary = validate_eip8182_spend_tx(&spend.tx, &ctx).expect("validates on Hegota chain ID");
+    assert_eq!(summary.evidence.level(), EvidenceLevel::StructurallyValid);
+    assert!(!summary.evidence.hiding().is_zero_knowledge());
+}

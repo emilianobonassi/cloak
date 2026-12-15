@@ -19,6 +19,20 @@ pub const EIP8272_RECENT_ROOT_ADDRESS: &str = "0x8272D9679689Ea2f307140CdF9002D2
 /// Provisional placeholder until EIP-8182 freezes `SHIELDED_POOL_ADDRESS` prior to activation.
 pub const EIP8182_PROVISIONAL_SHIELDED_POOL: &str = "0x0000000000000000000000000000000000081820";
 
+/// Live `ethpandaops/hegota-devnets` `devnet-0` constants (verified 2026-12-15 against
+/// `hegota-devnets @ 7a37676b` and live `rpc.hegota-devnet-0.ethpandaops.io`).
+pub const HEGOTA_DEVNET0_CHAIN_ID: u64 = 705_632_405;
+pub const HEGOTA_DEVNET0_GENESIS_HASH: &str =
+    "0x5007c225d6a8656c8d3e01ec3cfa9823490b8df1f5e3835999162d7bfc48a758";
+pub const HEGOTA_DEVNET0_VALIDATORS_ROOT: &str =
+    "0x6f6eb007bdee560cf5b6e71cc10e6f82a5609de5d86f00289eb095878a8807c1";
+pub const HEGOTA_DEVNET0_RPC_URL: &str = "https://rpc.hegota-devnet-0.ethpandaops.io";
+pub const HEGOTA_DEVNET0_DORA_URL: &str = "https://dora.hegota-devnet-0.ethpandaops.io";
+pub const HEGOTA_DEVNET0_FAUCET_URL: &str = "https://faucet.hegota-devnet-0.ethpandaops.io";
+pub const HEGOTA_DEVNET0_BOGOTA_TIME: u64 = 1_797_254_880;
+pub const HEGOTA_DEVNET0_DEPOSIT_CONTRACT: &str = "0x00000000219ab540356cBB839Cbe05303d7705Fa";
+pub const HEGOTA_DEVNET0_CREATE2_DEPLOYER: &str = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
+
 /// Explicit zero-knowledge / hiding posture of a protocol profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,9 +65,12 @@ impl HidingMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolDialect {
-    /// `ethpandaops/daisugi-devnets` `devnet-0` (Nethermind `feature/eip8288-lean` + Lighthouse;
-    /// single execution client, `eth_sendProofWrapper`, schemes `0x10` & `0x11`).
+    /// `ethpandaops/daisugi-devnets` `devnet-0` (archived Dec 14, 2026; Nethermind
+    /// `feature/eip8288-lean` + Lighthouse; single execution client, schemes `0x10` & `0x11`).
     DaisugiDevnet0,
+    /// `ethpandaops/hegota-devnets` `devnet-0` (`chain_id = 705632405`, Bogota fork,
+    /// 7 execution clients, EIP-8141 frame transactions + live Expiry Verifier).
+    HegotaDevnet0,
     /// `leanEthereum/leanPCS` PR #15 proof-frame integration with `LEANPCS_VERIFIER` and
     /// unified 31-zero-byte `get_deps_hash` encoding.
     LeanPcsDraftPr15,
@@ -65,7 +82,7 @@ pub enum ProtocolDialect {
     Eip8182Draft,
 }
 
-/// Exact upstream repository commits pinned as of 2026-12-06.
+/// Exact upstream repository commits pinned for a protocol profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamPins {
@@ -77,6 +94,8 @@ pub struct UpstreamPins {
     pub ethrex_rev: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eips_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hegota_devnets_rev: Option<String>,
 }
 
 impl UpstreamPins {
@@ -89,6 +108,7 @@ impl UpstreamPins {
             daisugi_spec_rev: "abc42c6527e77abca7b601b770322fea0e7f16cb".to_string(), // HEAD
             ethrex_rev: "efe722b2ee37951106fdbaf63c712e84a9510eba".to_string(),   // HEAD
             eips_rev: None,
+            hegota_devnets_rev: None,
         }
     }
 
@@ -99,6 +119,20 @@ impl UpstreamPins {
             checked_date_utc: "2026-12-10".to_string(),
             eels_rev: "cd005b0".to_string(), // forks/bogota base for hegota-devnet-0 (EELS #4128/#4069)
             eips_rev: Some("da5347cd".to_string()),
+            ..Self::dec_2026_snapshot()
+        }
+    }
+
+    /// Snapshot live-verified 2026-12-15 against `ethpandaops/hegota-devnets @ 7a37676b`,
+    /// `ethereum/execution-specs` (`devnets/hegota/0 @ e11f9175`), `lambdaclass/ethrex @ 4bbb4453`,
+    /// and `ethereum/EIPs` EIP-8182 draft `@ da5347cd8fa69c1f1f526258d47836128ec24b5c`.
+    pub fn dec_15_2026_hegota_snapshot() -> Self {
+        Self {
+            checked_date_utc: "2026-12-15".to_string(),
+            eels_rev: "e11f9175311b0889344d6abc3dfc9724dd815bca".to_string(),
+            ethrex_rev: "4bbb4453e5e9f96b60cacb96a3f65e23e6fe33d2".to_string(),
+            eips_rev: Some("da5347cd8fa69c1f1f526258d47836128ec24b5c".to_string()),
+            hegota_devnets_rev: Some("7a37676bf9506939c377f4cfefbcde9575bde2dd".to_string()),
             ..Self::dec_2026_snapshot()
         }
     }
@@ -172,7 +206,9 @@ impl SpecFingerprint {
     /// Resolves a profile name or pinned `profile_id` prefix into its [`SpecFingerprint`].
     pub fn from_profile_name(profile: Option<&str>, chain_id: u64) -> Self {
         let name = profile.unwrap_or("leanpcs-draft-pr15");
-        if name.starts_with("daisugi") {
+        if name.starts_with("hegota") {
+            Self::hegota_devnet_0()
+        } else if name.starts_with("daisugi") {
             Self::daisugi_devnet_0()
         } else if name.starts_with("ethrex") {
             Self::ethrex_eip8288_candidate(chain_id)
@@ -180,6 +216,32 @@ impl SpecFingerprint {
             Self::eip8182_draft(chain_id)
         } else {
             Self::leanpcs_draft_pr15(chain_id)
+        }
+    }
+
+    /// Separately pinned live `ethpandaops/hegota-devnets` `devnet-0` profile.
+    ///
+    /// Live-verified 2026-12-15 against `ethpandaops/hegota-devnets @ 7a37676b` and
+    /// `https://rpc.hegota-devnet-0.ethpandaops.io`:
+    /// - Chain ID: `705632405` (`0x2a0f1895`)
+    /// - EL genesis: `0x5007c225d6a8656c8d3e01ec3cfa9823490b8df1f5e3835999162d7bfc48a758`
+    /// - Execution clients: 7 (`besu`, `erigon`, `ethrex`, `geth`, `nethermind`, `nimbusel`, `reth`)
+    /// - Live predeploy: EIP-8141 Expiry Verifier (`0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf`, 26 B)
+    pub fn hegota_devnet_0() -> Self {
+        Self {
+            el_genesis_block_hash: Some(HEGOTA_DEVNET0_GENESIS_HASH.to_string()),
+            upstream_pins: UpstreamPins::dec_15_2026_hegota_snapshot(),
+            hiding_mode: HidingMode::SignatureAggregationOnly,
+            auth_param_set: "eip-8141/leansphincs-hashed-key-hegota-devnet0".to_string(),
+            interoperating_execution_clients: 7,
+            statement_gas_budget: 100_000,
+            ..Self::base_profile(
+                "hegota-devnet-0-7a37676b",
+                ProtocolDialect::HegotaDevnet0,
+                HEGOTA_DEVNET0_CHAIN_ID,
+                EIP8141_EXPIRY_VERIFIER,
+                "keccak256:hegota-devnet-0-7a37676b-eels-e11f9175-ethrex-4bbb4453",
+            )
         }
     }
 
@@ -245,15 +307,15 @@ impl SpecFingerprint {
     /// over `GF(2^128)`) and a zero-knowledge outer PIOP are specified and audited.
     pub fn eip8182_draft(chain_id: u64) -> Self {
         Self {
-            upstream_pins: UpstreamPins::dec_10_2026_eip8182_snapshot(),
+            upstream_pins: UpstreamPins::dec_15_2026_hegota_snapshot(),
             auth_param_set: "eip-8182/rule-leanSPHINCS-keccak256-v0".to_string(),
             statement_gas_budget: 100_000, // EIP-8141 MAX_VERIFY_GAS prefix cap (EIP-8182 §6.5)
             ..Self::base_profile(
-                "eip8182-draft-20261210-da5347cd",
+                "eip8182-draft-20261215-da5347cd",
                 ProtocolDialect::Eip8182Draft,
                 chain_id,
                 EIP8182_PROVISIONAL_SHIELDED_POOL,
-                "keccak256:eip8182-draft-da5347cd-eip8250-8f987970-eip8272-5e32ce9a",
+                "keccak256:eip8182-draft-da5347cd-hegota-7a37676b-eels-e11f9175",
             )
         }
     }
@@ -306,6 +368,12 @@ impl SpecFingerprint {
         if self.interoperating_execution_clients < 2 {
             gaps.push(
                 "Fewer than 2 independent execution clients interoperate on this exact profile",
+            );
+        }
+        if self.dialect == ProtocolDialect::HegotaDevnet0 {
+            gaps.push(
+                "hegota-devnet-0 deploys EIP-8141 Expiry Verifier only; \
+                 EIP-8250, EIP-8272, and EIP-8182 ShieldedPool are not yet deployed on-chain",
             );
         }
         if self.dialect == ProtocolDialect::Eip8182Draft {

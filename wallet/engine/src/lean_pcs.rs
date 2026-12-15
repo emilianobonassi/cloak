@@ -405,7 +405,10 @@ mod enabled {
         let (mut signer, deriv, _) = signer_from_keys(keys)?;
 
         let (mut frames, mut deps, mut forbidden_witness) = (Vec::new(), Vec::new(), None);
-        if spec.dialect != ProtocolDialect::DaisugiDevnet0 {
+        if !matches!(
+            spec.dialect,
+            ProtocolDialect::DaisugiDevnet0 | ProtocolDialect::HegotaDevnet0
+        ) {
             let proof_req = PrototypeKeccakMerkleProver::synthetic_depth32_fixture(req.synthetic_seed_tag.unwrap_or(7));
             forbidden_witness = Some(proof_req.leaf_preimage.clone());
             let b = PrototypeKeccakMerkleProver::new(spec.clone()).prove_membership(&proof_req).map_err(map_err)?;

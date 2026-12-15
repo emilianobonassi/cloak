@@ -149,6 +149,7 @@ fn main() {
         }
     }
 
+    let hegota = SpecFingerprint::hegota_devnet_0();
     let daisugi = SpecFingerprint::daisugi_devnet_0();
     let leanpcs = SpecFingerprint::leanpcs_draft_pr15(31_337);
     let ethrex = SpecFingerprint::ethrex_eip8288_candidate(31_337);
@@ -270,7 +271,7 @@ fn main() {
             .unwrap_or_default()
             .as_secs(),
         cloak_crate: "cloak-lean-interop@0.1.0",
-        spec_profiles: vec![daisugi, leanpcs, ethrex, eip8182],
+        spec_profiles: vec![hegota, daisugi, leanpcs, ethrex, eip8182],
         csp_benchmarks: vec![csp_entry, whir_csp_entry],
         upstream_leanpcs_whir: vec![whir_n15],
         lean_bench: vec![lean_bench_entry],

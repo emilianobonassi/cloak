@@ -13,14 +13,22 @@ import Observation
 @MainActor
 final class PqaiEthereumSession {
     enum Tab: String, CaseIterable, Identifiable {
-        case daisugi = "Daisugi Devnet"
+        case daisugi = "Hegota & Daisugi"
         case whirLab = "WHIR & leanPCS"
         case posture = "BN254 & Posture"
 
         var id: Self { self }
     }
 
+    enum SelectedDevnet: String, CaseIterable, Identifiable {
+        case hegota = "Hegota Devnet-0"
+        case daisugi = "Daisugi Devnet-0"
+
+        var id: Self { self }
+    }
+
     enum ProbeChain: UInt64, CaseIterable, Identifiable {
+        case hegota = 705_632_405
         case daisugi = 701_563_864
         case ethereum = 1
         case base = 8_453
@@ -30,7 +38,8 @@ final class PqaiEthereumSession {
 
         var title: String {
             switch self {
-            case .daisugi: "Daisugi Devnet-0 (701563864)"
+            case .hegota: "Hegota Devnet-0 (705632405 · Live)"
+            case .daisugi: "Daisugi Devnet-0 (701563864 · Archived)"
             case .ethereum: "Ethereum Mainnet (1 · Blocked)"
             case .base: "Base Mainnet (8453 · Blocked)"
             case .sepolia: "Ethereum Sepolia (11155111 · Blocked)"
@@ -67,6 +76,11 @@ final class PqaiEthereumSession {
         case failed(String)
     }
 
+    enum Eip8182DryRunState: Equatable {
+        case idle
+        case ready(summary: Eip8182DryRunSummary, decision: Eip8182PolicyDecision)
+    }
+
     struct Snapshot {
         let capabilitiesState: CapabilitiesState
         let planPreviewState: PlanPreviewState
@@ -77,6 +91,7 @@ final class PqaiEthereumSession {
         let advisory: ShieldedBn254Advisory
         let advisoryState: AdvisoryState
         let syncCacheStatus: ShieldedSyncCacheStatus?
+        var eip8182DryRunState: Eip8182DryRunState = .idle
     }
 
     private struct OpLane {
@@ -110,8 +125,17 @@ final class PqaiEthereumSession {
     static let syntheticDryRunPubkeyHex = "0x" + String(repeating: "ab", count: 32)
 
     var selectedTab: Tab = .daisugi
-    var selectedProbeChain: ProbeChain = .daisugi
+    var selectedDevnet: SelectedDevnet = .hegota
+    var selectedProbeChain: ProbeChain = .hegota
     var capabilitiesState: CapabilitiesState = .idle
+
+    var eip8182Chain: ProbeChain = .hegota
+    var eip8182PublicWithdraw = true
+    var eip8182IncludeTrailingClaim = true
+    var eip8182OwnerAuthenticated = true
+    var eip8182SimulateDuplicateNullifier = false
+    var eip8182SimulateVerifyGasOverCap = false
+    var eip8182DryRunState: Eip8182DryRunState = .idle
 
     var dryRunChain: ProbeChain = .daisugi
     var dryRunAccountDeployed = false
@@ -146,13 +170,40 @@ final class PqaiEthereumSession {
             prototypeResult: prototypeResult,
             advisory: advisory,
             advisoryState: advisoryState,
-            syncCacheStatus: ShieldedWallet.ifInitialized?.syncCacheStatus
+            syncCacheStatus: ShieldedWallet.ifInitialized?.syncCacheStatus,
+            eip8182DryRunState: eip8182DryRunState
         )
+    }
+
+    func selectDevnet(_ devnet: SelectedDevnet) {
+        selectedDevnet = devnet
+        let matchingChain: ProbeChain = devnet == .hegota ? .hegota : .daisugi
+        selectedProbeChain = matchingChain
+        eip8182Chain = matchingChain
+        didEditProbeChain()
+        didEditEip8182Config()
     }
 
     func didEditProbeChain() {
         capabilitiesLane.cancel()
         capabilitiesState = .idle
+    }
+
+    func didEditEip8182Config() {
+        eip8182DryRunState = .idle
+    }
+
+    func runEip8182DryRun() {
+        let input = Eip8182ClientPolicy.syntheticDefaultInput(
+            chainId: eip8182Chain.rawValue,
+            publicWithdraw: eip8182PublicWithdraw,
+            includeTrailingClaim: eip8182IncludeTrailingClaim,
+            ownerAuthenticated: eip8182OwnerAuthenticated,
+            simulateDuplicateNullifier: eip8182SimulateDuplicateNullifier,
+            simulateVerifyGasOverCap: eip8182SimulateVerifyGasOverCap
+        )
+        let (summary, decision) = Eip8182ClientPolicy.evaluateSpend(input)
+        eip8182DryRunState = .ready(summary: summary, decision: decision)
     }
 
     func didEditDryRunConfig() {
@@ -291,6 +342,7 @@ final class PqaiEthereumSession {
         cancelAllLanes()
         capabilitiesState = .idle
         planPreviewState = .idle
+        eip8182DryRunState = .idle
         whirLabState = .idle
         advisoryState = .idle
         if reason.locksWalletsHard || reason == .railSwitched || reason == .sphereChanged || reason == .windowClosed {
@@ -299,6 +351,7 @@ final class PqaiEthereumSession {
             prototypeResult = nil
             if reason != .railSwitched {
                 selectedTab = .daisugi
+                selectedDevnet = .hegota
             }
         }
     }

@@ -46,6 +46,7 @@ pub const EIP8141_ATOMIC_BATCH_FLAG: u8 = 0x04;
 pub const EIP8141_PROOF_COMMIT_FLAG: u8 = 0x08;
 pub const EIP8141_RESERVED_FLAG_MASK: u8 = 0xF0;
 
+pub const HEGOTA_DEVNET_CHAIN_ID: u64 = spec_profile::HEGOTA_DEVNET0_CHAIN_ID;
 pub const DAISUGI_DEVNET_CHAIN_ID: u64 = 701_563_864;
 pub const DAISUGI_RPC_URL: &str = "https://rpc.daisugi-devnet-0.ethpandaops.io";
 pub const DAISUGI_GENESIS_HASH: &str =
@@ -586,6 +587,11 @@ impl AccountCapabilityRegistry {
             honest_label: PQ_HONEST_SECURITY_LABEL,
         };
         match (chain_id, scheme) {
+            (HEGOTA_DEVNET_CHAIN_ID, SignatureScheme::LeanSphincs { .. }) => {
+                base.native_frames = true;
+                base.allowed_frames_profiles = vec![FramesProfile::Eip8141ProofFrame];
+                base.atomic_batching = true;
+            }
             (DAISUGI_DEVNET_CHAIN_ID, SignatureScheme::LeanSphincs { .. }) => {
                 base.native_frames = true;
                 base.allowed_frames_profiles = vec![FramesProfile::DaisugiDemo];
@@ -1054,6 +1060,11 @@ mod tests {
         }
         assert!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo, pq_scheme).is_ok());
         assert_eq!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::Eip8141ProofFrame, pq_scheme).unwrap_err().place, "frames profile_chain_mismatch");
+        assert!(AccountCapabilityRegistry::validate_frames_activation(HEGOTA_DEVNET_CHAIN_ID, FramesProfile::Eip8141ProofFrame, pq_scheme).is_ok());
+        assert_eq!(AccountCapabilityRegistry::validate_frames_activation(HEGOTA_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo, pq_scheme).unwrap_err().place, "frames profile_chain_mismatch");
+        let hegota_caps = AccountCapabilityRegistry::capabilities(HEGOTA_DEVNET_CHAIN_ID, pq_scheme);
+        assert!(hegota_caps.native_frames && hegota_caps.atomic_batching && !hegota_caps.first_use_deployment);
+        assert_eq!(hegota_caps.allowed_frames_profiles, vec![FramesProfile::Eip8141ProofFrame]);
         let bad_ver = SignatureScheme::LeanSphincs { protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION + 1, param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10 };
         assert_eq!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo, bad_ver).unwrap_err().place, "pq signer protocol_mismatch");
     }

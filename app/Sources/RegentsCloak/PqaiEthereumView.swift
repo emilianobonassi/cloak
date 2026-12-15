@@ -32,6 +32,14 @@ struct PqaiEthereumView: View {
         let detail: String
     }
 
+    private static let hegotaLinks: [ExternalLinkSpec] = [
+        .init(title: "hegota-devnet-0", url: PqFramesHegotaManifest.pinned.portalUrl),
+        .init(title: "Dora Explorer", url: PqFramesHegotaManifest.pinned.doraUrl),
+        .init(title: "Devnet Faucet", url: PqFramesHegotaManifest.pinned.faucetUrl),
+        .init(title: "hegota-devnets", url: "https://github.com/ethpandaops/hegota-devnets"),
+        .init(title: "EIP-8182 Spec", url: "https://github.com/ethereum/EIPs/blob/da5347cd8fa69c1f1f526258d47836128ec24b5c/EIPS/eip-8182.md"),
+    ]
+
     private static let daisugiLinks: [ExternalLinkSpec] = [
         .init(title: "daisugi.fyi", url: "https://daisugi.fyi"),
         .init(title: "Dora Explorer", url: "https://dora.daisugi-devnet-0.ethpandaops.io"),
@@ -45,9 +53,19 @@ struct PqaiEthereumView: View {
 
     private static let trackedProfiles: [TrackedProfileSpec] = [
         .init(
+            id: "hegota-devnet-0-7a37676b",
+            dialect: "hegota_devnet0 · eip-8141/leansphincs-hashed-key-hegota-devnet0",
+            detail: "Live 7-client Ethereum devnet (Chain 705632405, Bogota fork). EIP-8141 Expiry Verifier deployed live; EIP-8250/8272/8182 not yet deployed."
+        ),
+        .init(
+            id: "eip8182-draft-20261215-da5347cd",
+            dialect: "eip8182_draft · eip-8182/rule-leanSPHINCS-keccak256-v0",
+            detail: "Draft 6-frame ShieldedPool combining EIP-8141, EIP-8250 single-use nullifiers, EIP-8272 recent roots, and EIP-8288 leanPCS (offline structural dry-run only)."
+        ),
+        .init(
             id: "daisugi-devnet-0-abc42c65",
             dialect: "daisugi_devnet0 · eip-8288/leanSPHINCS-leanvm-daisugi-devnet0",
-            detail: "Pinned single client (Nethermind af50ed19 + Lighthouse 4b0a11e). Live EVM LeanSPHINCS verify interop proven."
+            detail: "Archived single-client spec (Nethermind af50ed19 + Lighthouse 4b0a11e; retired Dec 14, 2026). Historical EVM LeanSPHINCS verify interop reference."
         ),
         .init(
             id: "leanpcs-draft-20261206-pr15-db77697f",
@@ -57,7 +75,7 @@ struct PqaiEthereumView: View {
         .init(
             id: "ethrex-eip8288-candidate-efe722b2",
             dialect: "ethrex_eip8288_candidate · eip-8288/leanSPHINCS-leanvm-v0",
-            detail: "Tracked secondary client dialect for multi-client EIP-8141/8288 conformance."
+            detail: "Tracked secondary client dialect (ethrex 4bbb4453 on Hegota) for multi-client EIP-8141/8288 conformance."
         ),
     ]
 
@@ -127,50 +145,108 @@ struct PqaiEthereumView: View {
         .applyBreakUILayoutDirection()
     }
 
-    // MARK: - Tab 1: Daisugi Devnet-0 (EIP-8141/8250 Frames + LeanSPHINCS)
+    // MARK: - Tab 1: Hegota Devnet-0 & Daisugi Devnet-0 (EIP-8141 / EIP-8182)
 
     @ViewBuilder
     private func daisugiSections(_ d: PqaiEthereumSession.Snapshot) -> some View {
-        let manifest = PqFramesDaisugiManifest.pinned
+        let hegota = PqFramesHegotaManifest.pinned
+        let daisugi = PqFramesDaisugiManifest.pinned
         Section {
-            pqHeroCard(
-                title: "Daisugi Devnet-0 · EIP-8141/8250 Frames",
-                symbol: "atom",
-                badge: "Devnet Only · Offline Engine",
-                badgeColor: .teal,
-                subtitle: PqFramesDisclosure.honestSecurityLabel,
-                detail: "Layer 1 account signing and EIP-8141 Frame encoding only. Native Frames are automatically blocked on Ethereum Mainnet (1), Base (8453), and Sepolia (11155111). Zero background network calls.",
-                links: Self.daisugiLinks
-            )
+            Picker("Active Devnet-0", selection: Binding(
+                get: { session.selectedDevnet },
+                set: { session.selectDevnet($0) }
+            )) {
+                ForEach(PqaiEthereumSession.SelectedDevnet.allCases) { devnet in
+                    Text(devnet.rawValue).tag(devnet)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Select PQAI Ethereum Devnet-0 manifest")
+
+            if session.selectedDevnet == .hegota {
+                pqHeroCard(
+                    title: "Hegota Devnet-0 · Live EIP-8141 Multi-Client Devnet",
+                    symbol: "atom",
+                    badge: "Live Devnet · Chain 705632405",
+                    badgeColor: .green,
+                    subtitle: "7 execution clients · Bogota fork active · EIP-8141 Expiry Verifier live on-chain",
+                    detail: "Tracks live ethpandaops/hegota-devnets alongside offline EIP-8182 ShieldedPool policy verification. EIP-8250, EIP-8272, and EIP-8182 ShieldedPool are not yet deployed on-chain. Devnet frame transactions are automatically blocked on Ethereum Mainnet (1), Base (8453), and Sepolia (11155111). Zero background network calls.",
+                    links: Self.hegotaLinks
+                )
+            } else {
+                pqHeroCard(
+                    title: "Daisugi Devnet-0 · EIP-8141/8250 Frames",
+                    symbol: "atom",
+                    badge: "Archived Spec · Retired Dec 14, 2026",
+                    badgeColor: .orange,
+                    subtitle: PqFramesDisclosure.honestSecurityLabel,
+                    detail: "Daisugi Devnet-0 RPC was retired Dec 14, 2026 (daisugi-devnets @ 4501c56a). Retained as a pinned offline reference for CREATE2 + LeanSPHINCS EIP-8141 frame plans. Automatically blocked on Ethereum Mainnet (1), Base (8453), and Sepolia (11155111). Zero background network calls.",
+                    links: Self.daisugiLinks
+                )
+            }
         }
 
-        Section("Pinned Daisugi Devnet-0 Manifest") {
-            LabeledContent("Chain ID") {
-                Text(verbatim: "\(manifest.chainId) (\(manifest.networkName))")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+        if session.selectedDevnet == .hegota {
+            Section("Pinned Hegota Devnet-0 Manifest (Live-Verified 2026-12-15)") {
+                LabeledContent("Chain ID") {
+                    Text(verbatim: "\(hegota.chainId) (\(hegota.networkName))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                monoRow("Fork schedule", value: hegota.forkSchedule, trailingWrap: true)
+                LabeledContent("Execution clients (\(hegota.interoperatingExecutionClients))") {
+                    Text(verbatim: hegota.executionClientsSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                endpointRow("Live RPC endpoint", url: hegota.rpcUrl)
+                endpointRow("Live Dora explorer", url: hegota.doraUrl)
+                endpointRow("Live faucet", url: hegota.faucetUrl)
+                addressRow("EL genesis hash", value: hegota.elGenesisBlockHash)
+                addressRow("CL validators root", value: hegota.clGenesisValidatorsRoot)
+                addressRow("EIP-8141 Expiry Verifier (live)", value: hegota.eip8141ExpiryVerifier)
+                addressRow("Deposit Contract (live)", value: hegota.depositContract)
+                addressRow("CREATE2 Deployer (live)", value: hegota.create2Deployer)
+                addressRow("EIP-8182 ShieldedPool (draft, not deployed)", value: hegota.provisionalShieldedPool)
+                addressRow("EIP-8250 Nonce Manager (not deployed)", value: hegota.eip8250NonceManager)
+                addressRow("EIP-8272 Recent Root (not deployed)", value: hegota.eip8272RecentRoot)
+                monoRow(
+                    "Pinned upstream commits",
+                    value: "hegota-devnets \(hegota.pinnedHegotaDevnetsCommit.prefix(8)) · EELS \(hegota.pinnedEelsCommit.prefix(8)) · ethrex \(hegota.pinnedEthrexCommit.prefix(8)) · EIP-8182 \(hegota.pinnedEip8182Commit.prefix(8))",
+                    trailingWrap: true
+                )
             }
-            monoRow(
-                "Account scheme",
-                value: "\(manifest.nativeAccountScheme) · \(manifest.eip8288Format) · Protocol v\(manifest.pinnedProtocolVersion)"
-            )
-            LabeledContent("Signature & key size") {
-                Text(verbatim: "\(PqFramesDisclosure.pinnedSignatureBytes.formatted()) B sig · 32 B pubkey · 515 Keccak perms")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+        } else {
+            Section("Pinned Daisugi Devnet-0 Manifest (Archived)") {
+                LabeledContent("Chain ID") {
+                    Text(verbatim: "\(daisugi.chainId) (\(daisugi.networkName))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                monoRow(
+                    "Account scheme",
+                    value: "\(daisugi.nativeAccountScheme) · \(daisugi.eip8288Format) · Protocol v\(daisugi.pinnedProtocolVersion)"
+                )
+                LabeledContent("Signature & key size") {
+                    Text(verbatim: "\(PqFramesDisclosure.pinnedSignatureBytes.formatted()) B sig · 32 B pubkey · 515 Keccak perms")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                endpointRow("Archived RPC endpoint", url: PqaiEthereumSession.daisugiRpcUrl)
+                addressRow("Genesis hash", value: PqaiEthereumSession.daisugiGenesisHash)
+                addressRow("EntryPoint", value: daisugi.entryPoint)
+                addressRow("Native LeanSPHINCS Verifier", value: daisugi.nativeVerifier)
+                addressRow("Native Factory (CREATE2)", value: daisugi.nativeFactory)
+                addressRow("Native Implementation", value: daisugi.nativeImplementation)
+                addressRow("EIP-8141 Expiry Verifier", value: daisugi.eip8141ExpiryVerifier)
+                addressRow("EIP-8250 Nonce Manager", value: daisugi.eip8250NonceManager)
+                monoRow(
+                    "Pinned upstream commits",
+                    value: "leanVM \(daisugi.pinnedLeanVmCommit.prefix(8)) · EIP-8141 \(PqaiEthereumSession.pinnedEip8141Commit.prefix(8))"
+                )
             }
-            endpointRow("RPC endpoint", url: PqaiEthereumSession.daisugiRpcUrl)
-            addressRow("Genesis hash", value: PqaiEthereumSession.daisugiGenesisHash)
-            addressRow("EntryPoint", value: manifest.entryPoint)
-            addressRow("Native LeanSPHINCS Verifier", value: manifest.nativeVerifier)
-            addressRow("Native Factory (CREATE2)", value: manifest.nativeFactory)
-            addressRow("Native Implementation", value: manifest.nativeImplementation)
-            addressRow("EIP-8141 Expiry Verifier", value: manifest.eip8141ExpiryVerifier)
-            addressRow("EIP-8250 Nonce Manager", value: manifest.eip8250NonceManager)
-            monoRow(
-                "Pinned upstream commits",
-                value: "leanVM \(manifest.pinnedLeanVmCommit.prefix(8)) · EIP-8141 \(PqaiEthereumSession.pinnedEip8141Commit.prefix(8))"
-            )
         }
 
         Section("Engine Capability Matrix Probe (Offline)") {
@@ -207,9 +283,13 @@ struct PqaiEthereumView: View {
                 ShieldedWalletProblemText(message: msg)
             case .loaded(let caps):
                 LabeledContent("Native EIP-8141 Frames (chain \(caps.chainId))") {
+                    let enabledLabel = caps.chainId == PqFramesDisclosure.pinnedHegotaChainId
+                        ? "Enabled (Hegota Devnet-0)"
+                        : "Enabled (Daisugi Devnet-0)"
                     ShieldedWalletPill(
-                        words: caps.nativeFrames ? "Enabled (Daisugi Devnet)" : "Automatically Blocked",
-                        color: caps.nativeFrames ? .green : .orange
+                        words: caps.nativeFrames ? enabledLabel : "Automatically Blocked",
+                        color: caps.nativeFrames ? .green : .orange,
+                        flexible: true
                     )
                 }
                 let profiles = caps.allowedFramesProfiles.map(\.rawValue).joined(separator: ", ")
@@ -235,7 +315,71 @@ struct PqaiEthereumView: View {
             }
         }
 
-        Section("EIP-8141 Frame Plan Dry-Run & Policy Verifier (Offline)") {
+        Section("EIP-8182 ShieldedPool Dry-Run & Policy Verifier (Offline)") {
+            Picker("EIP-8182 target chain", selection: $session.eip8182Chain) {
+                ForEach(PqaiEthereumSession.ProbeChain.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .onChange(of: session.eip8182Chain) { _, _ in session.didEditEip8182Config() }
+            eip8182Toggle("Include 0.5 ETH public withdrawal (synthetic recipient)", isOn: $session.eip8182PublicWithdraw)
+            eip8182Toggle("Include trailing ShieldedPool.claim DEFAULT frame (#5)", isOn: $session.eip8182IncludeTrailingClaim)
+            eip8182Toggle("Simulate owner Touch ID approval", isOn: $session.eip8182OwnerAuthenticated)
+            eip8182Toggle("Simulate duplicate EIP-8250 nullifier (block test)", isOn: $session.eip8182SimulateDuplicateNullifier)
+            eip8182Toggle("Exceed EIP-8141 100k verify-gas cap (block test)", isOn: $session.eip8182SimulateVerifyGasOverCap)
+
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 8) {
+                Text("Verifies EIP-8182 §5.2/§6.5 6-frame layout, 3 single-use EIP-8250 nullifiers, and EIP-8141 gas caps locally. Zero keys or broadcast.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                Button("Verify EIP-8182 Plan") {
+                    session.runEip8182DryRun()
+                }
+                .buttonStyle(.cloakProminent)
+                .controlSize(.small)
+                .fixedSize()
+            }
+
+            if case .ready(let summary, let decision) = d.eip8182DryRunState {
+                LabeledContent("EIP-8182 policy decision") {
+                    ShieldedWalletPill(
+                        words: decision.isAllowed
+                            ? "Allowed (Offline Dry-Run)"
+                            : "Blocked (\(decision.blockCode ?? "policy"))",
+                        color: decision.isAllowed ? .green : .orange,
+                        flexible: true
+                    )
+                }
+                if let reason = decision.blockReason {
+                    ShieldedWalletProblemText(message: reason)
+                }
+                monoRow("Profile & target chain", value: "\(summary.profileId) · chain \(summary.chainId)", trailingWrap: true)
+                addressRow("Provisional ShieldedPool", value: summary.shieldedPool)
+                LabeledContent("Validation prefix gas") {
+                    Text(
+                        verbatim: "\(summary.verifyPrefixExecGas.formatted()) / \(Eip8182ClientPolicy.maxVerifyExecGas.formatted()) exec · \(summary.verifyPrefixStateGas.formatted()) / \(Eip8182ClientPolicy.maxVerifyStateGas.formatted()) state"
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+                monoRow("EIP-8250 nonce sequence", value: "2^64 - 1 (single-use nullifier mode)")
+                monoRow("Public withdrawal", value: summary.publicWithdrawSummary, trailingWrap: true)
+                LabeledContent("Canonical EIP-8182 frames") {
+                    Text(verbatim: "\(summary.frames.count) frames · \(summary.sortedNullifiers.count) sorted nullifiers")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(summary.frames) { frame in
+                    eip8182FrameRow(frame)
+                }
+                if !decision.disclosures.isEmpty {
+                    bulletList(title: "Required EIP-8182 disclosures", items: decision.disclosures)
+                }
+            }
+        }
+
+        Section("Daisugi EIP-8141 Frame Plan Dry-Run & Policy Verifier (Offline)") {
             Picker("Dry-run chain", selection: $session.dryRunChain) {
                 ForEach(PqaiEthereumSession.ProbeChain.allCases) { Text($0.title).tag($0) }
             }
@@ -482,9 +626,9 @@ struct PqaiEthereumView: View {
     private func postureSections(_ d: PqaiEthereumSession.Snapshot) -> some View {
         let isRefreshing: Bool = if case .refreshing = d.advisoryState { true } else { false }
         let adv = d.advisory
-        let postureLinks: [ExternalLinkSpec] = Self.daisugiLinks + [
+        let postureLinks: [ExternalLinkSpec] = Self.hegotaLinks + Self.daisugiLinks + [
             .init(title: "EF BN254 Warning", url: adv.referenceUrl),
-            .init(title: "EIP-8141 Spec", url: "https://github.com/ethereum/EIPs/blob/7188434ff8a816c192663fb8b150ae344ad52fa3/EIPS/eip-8141.md"),
+            .init(title: "EIP-8141 Spec", url: "https://github.com/ethereum/EIPs/blob/2a8d5a46622e01fe04eb602965c33fdd1cc6d57f/EIPS/eip-8141.md"),
         ] + Self.whirLinks
 
         Section {
@@ -553,12 +697,26 @@ struct PqaiEthereumView: View {
                 action: { onSelectRail(.railgun) }
             )
             matrixRow(
-                title: "Daisugi Devnet-0 (EIP-8141/8250)",
-                badge: "LeanSPHINCS · Devnet",
-                color: .teal,
-                detail: "Layer 1 post-quantum account signing (7,740 B stateless hash-based signatures, Protocol v5). Disposable devnet keys only.",
+                title: "Hegota Devnet-0 & EIP-8182 Draft",
+                badge: "EIP-8141 · 7 EL Clients · Live",
+                color: .green,
+                detail: "Live Chain 705632405 with EIP-8141 Expiry Verifier deployed + offline EIP-8182 6-frame ShieldedPool policy verifier (ShieldedPool/EIP-8250/8272 not yet deployed).",
                 actionLabel: "Inspect",
-                action: { session.selectedTab = .daisugi }
+                action: {
+                    session.selectDevnet(.hegota)
+                    session.selectedTab = .daisugi
+                }
+            )
+            matrixRow(
+                title: "Daisugi Devnet-0 (Archived Reference)",
+                badge: "LeanSPHINCS · Archived",
+                color: .teal,
+                detail: "Historical Layer 1 post-quantum account signing manifest (7,740 B stateless hash-based signatures, Protocol v5). Retired Dec 14, 2026.",
+                actionLabel: "Inspect",
+                action: {
+                    session.selectDevnet(.daisugi)
+                    session.selectedTab = .daisugi
+                }
             )
             matrixRow(
                 title: "leanPCS / WHIR Lab",
@@ -690,38 +848,64 @@ struct PqaiEthereumView: View {
         }
     }
 
-    private func frameSummaryRow(_ frame: PqFramesFrameSummary) -> some View {
-        let trimmedLabel = frame.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayLabel = trimmedLabel.isEmpty ? "Untitled call" : trimmedLabel
-        return VStack(alignment: .leading, spacing: 3) {
+    private func eip8182Toggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .onChange(of: isOn.wrappedValue) { _, _ in session.didEditEip8182Config() }
+    }
+
+    private func frameRow(
+        index: Int,
+        mode: PqFramesFrameMode,
+        label: String,
+        trailing: String,
+        subtitle: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 2, minSpacer: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(verbatim: "#\(frame.index)")
+                    Text(verbatim: "#\(index)")
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                    ShieldedWalletPill(
-                        words: frame.mode.rawValue,
-                        color: frameModeColor(frame.mode)
-                    )
-                    Text(verbatim: displayLabel)
+                    ShieldedWalletPill(words: mode.rawValue, color: frameModeColor(mode))
+                    Text(verbatim: label)
                         .font(.callout.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } trailing: {
-                Text(verbatim: "\(frame.calldataBytes.formatted()) B · flags 0x\(String(frame.flags, radix: 16))")
+                Text(verbatim: trailing)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
-            Text(
-                verbatim: "Target \(ShieldedWalletAddress.short(frame.target))\(frame.selectorHex.map { " · selector \($0)" } ?? "") · value \(PqFramesDisclosure.formatWeiDisplay(frame.valueWei))"
-            )
-            .font(.caption2.monospaced())
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: subtitle)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 2)
+    }
+
+    private func frameSummaryRow(_ frame: PqFramesFrameSummary) -> some View {
+        let trimmedLabel = frame.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return frameRow(
+            index: frame.index,
+            mode: frame.mode,
+            label: trimmedLabel.isEmpty ? "Untitled call" : trimmedLabel,
+            trailing: "\(frame.calldataBytes.formatted()) B · flags 0x\(String(frame.flags, radix: 16))",
+            subtitle: "Target \(ShieldedWalletAddress.short(frame.target))\(frame.selectorHex.map { " · selector \($0)" } ?? "") · value \(PqFramesDisclosure.formatWeiDisplay(frame.valueWei))"
+        )
+    }
+
+    private func eip8182FrameRow(_ frame: Eip8182FrameSlotSummary) -> some View {
+        let statePart = frame.stateGas > 0 ? " · \(frame.stateGas.formatted()) state" : ""
+        return frameRow(
+            index: frame.index,
+            mode: frame.mode,
+            label: frame.label,
+            trailing: "\(frame.execGas.formatted()) exec\(statePart) · flags 0x\(String(frame.flags, radix: 16))",
+            subtitle: "Target \(ShieldedWalletAddress.short(frame.target))\(frame.selectorHex.map { " · id \($0)" } ?? "")"
+        )
     }
 
     private func benchmarkResultCard(

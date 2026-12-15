@@ -783,6 +783,13 @@ pub fn build_dev_plan_preview(
         SignatureScheme::pinned_lean_sphincs(),
         &req.calls,
     )?;
+    if req.frames_profile != FramesProfile::DaisugiDemo {
+        return Err(Failure::rejected(
+            "Daisugi CREATE2 account factory is not deployed on this devnet; \
+             use the EIP-8182 offline dry-run verifier or Daisugi Devnet-0 manifest.",
+            "frames profile_factory_not_deployed",
+        ));
+    }
     let pk = PqPublicKey32(decode_hex_32(&req.authorized_pq_pubkey_hex)?);
     let verifier: Address = DAISUGI_NATIVE_VERIFIER.parse().expect("pinned verifier address");
     let factory: Address = DAISUGI_NATIVE_FACTORY.parse().expect("pinned factory address");
