@@ -31,7 +31,7 @@ struct BioFundingIPView: View {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
-                    ScienceUI.wrappedNote("Read-only research watchlist. Direct participation stays off until launch contracts are verified.")
+                    ScienceUI.wrappedNote("Track upcoming Bio Protocol projects. Participation opens once contracts are verified.")
                 }
             } trailing: {
                 Text(verbatim: "\(ScienceUI.plural(watchedCount, "watched", "watched")) · \(ScienceUI.plural(launches.count, "listing", "listings"))")
@@ -64,7 +64,7 @@ struct BioFundingIPView: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Molecule IP & Tokenization").font(.headline).accessibilityAddTraits(.isHeader)
-                ScienceUI.wrappedNote("View-only inspector separating onchain records from legal patent rights.")
+                ScienceUI.wrappedNote("Inspect onchain lab records separately from legal patent rights.")
             }
 
             if inspections.isEmpty {

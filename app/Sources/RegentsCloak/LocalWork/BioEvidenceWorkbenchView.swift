@@ -89,18 +89,18 @@ struct BioEvidenceWorkbenchView: View {
             Text("Public Database").tag("publicDatabase")
             Text("Evidence Synthesis").tag("evidenceSynthesis")
         }.labelsHidden().controlSize(.small).frame(maxWidth: 170)
-        let queryField = TextField("Ask a literature, patent, or clinical-trial evidence question…", text: $store.researchQuestion)
+        let queryField = TextField("Ask a question about papers, patents, or clinical trials…", text: $store.researchQuestion)
             .textFieldStyle(.roundedBorder).onSubmit { Task { await store.previewLiteratureResearch() } }
-        let previewBtn = Button("Disclosure Preview") { Task { await store.previewLiteratureResearch() } }
+        let previewBtn = Button("Preview") { Task { await store.previewLiteratureResearch() } }
             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
             .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
-        let saveToggle = Button(showNoteComposer ? "Hide Note" : "Save Note") { showNoteComposer.toggle() }
+        let saveToggle = Button(showNoteComposer ? "Cancel" : "Add Note") { showNoteComposer.toggle() }
             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Text("Literature & Evidence Workbench").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("Literature & Evidence").font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
-                Toggle("Show unverified synthesis", isOn: $showUnverifiedSynthesis).toggleStyle(.switch).controlSize(.mini)
+                Toggle("Show AI drafts", isOn: $showUnverifiedSynthesis).toggleStyle(.switch).controlSize(.mini)
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { queryPicker; queryField.frame(minWidth: 200); previewBtn; saveToggle }
@@ -127,7 +127,7 @@ struct BioEvidenceWorkbenchView: View {
                 .padding(8)
                 .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
             }
-            ScienceUI.wrappedNote("Searches published papers, patents, and clinical trials. Wet-lab protocols and protein design are not supported.")
+            ScienceUI.wrappedNote("Search published papers, patents, and clinical trials.")
         }
         .bioCard(pad: 14, radius: 10, fill: 0.035)
         .cloakAgentDetails(
@@ -151,14 +151,12 @@ struct BioEvidenceWorkbenchView: View {
         AppleSettingsGroup {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text(verbatim: prev.mode).font(.callout.weight(.medium))
+                    Text("Review What Will Be Shared").font(.callout.weight(.semibold))
                     Spacer(minLength: 8)
-                    Text(prev.disclosurePreview.reversible ? "Reversible" : "Non-reversible if sent")
+                    Text(prev.disclosurePreview.reversible ? "Local preview" : "Cannot be undone once sent")
                         .font(.caption)
                         .foregroundStyle(prev.disclosurePreview.reversible ? .secondary : Color.orange)
                 }
-                Text(verbatim: "SHA-256 \(prev.disclosurePreview.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(prev.disclosurePreview.payloadSha256)
                 ScrollView(.vertical) {
                     Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
@@ -169,6 +167,7 @@ struct BioEvidenceWorkbenchView: View {
             }
             .padding(14)
         }
+        .help("SHA-256: \(prev.disclosurePreview.payloadSha256)")
     }
 
     private var evidenceCardsPane: some View {
@@ -176,9 +175,9 @@ struct BioEvidenceWorkbenchView: View {
         let projects = activeSnap?.openlabs ?? []
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                Text("Structured Claims & Citations").font(.subheadline.weight(.semibold))
+                Text("Saved Research").font(.subheadline.weight(.semibold))
             } trailing: {
-                Text(verbatim: "\(ScienceUI.plural(items.count, "synthesis", "syntheses")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
+                Text(verbatim: "\(ScienceUI.plural(items.count, "note", "notes")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
             if items.isEmpty && projects.isEmpty {
@@ -250,7 +249,7 @@ struct BioEvidenceWorkbenchView: View {
         let nodes = graphNodes
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Text("Citation & Evidence Graph").font(.subheadline.weight(.semibold))
+                Text("Evidence Map").font(.subheadline.weight(.semibold))
             } trailing: {
                 Picker("Filter", selection: $evidenceFilter) {
                     Text("All").tag("all")
@@ -330,7 +329,7 @@ struct BioEvidenceWorkbenchView: View {
                         }
                     }
                     TMFlowLayout(spacing: 6) {
-                        Button("Send Node to marimo") {
+                        Button("Open Notebook") {
                             Task {
                                 await store.analyzeInNotebook(
                                     title: node.label, summary: node.subtitle,
@@ -345,16 +344,14 @@ struct BioEvidenceWorkbenchView: View {
                             store.noticeText = "Copied BibTeX citation."
                         }.buttonStyle(.cloakPush).controlSize(.small)
                         if let url = node.browserURL {
-                            ScienceUI.externalLinkButton("Open Source", url: url, onExternalURL: onExternalURL)
+                            ScienceUI.externalLinkButton("Source", url: url, onExternalURL: onExternalURL)
                         }
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.top, 4)
             }
         }
-        .bioCard(pad: 12, radius: 12, fill: 0.02)
+        .bioCard(pad: 14, radius: 10, fill: 0.03)
     }
 
     private static func layoutPositions(count: Int, in size: CGSize) -> [CGPoint] {
@@ -400,11 +397,11 @@ private struct EvidenceClaimCard: View {
             } else {
                 ScienceUI.wrappedNote("Unverified synthesis hidden — displaying verified citation provenance only.")
             }
-            Text(verbatim: "Provenance: \(provenance) · Peer review: \(peerReview) · Correctness: \(correctness)")
+            Text(verbatim: "Source: \(provenance) · \(peerReview) · Correctness: \(correctness)")
                 .font(.caption2).foregroundStyle(.secondary)
             TMFlowLayout(spacing: 6) {
-                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
-                Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
+                Button("Open Notebook", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
+                Button("Inspect", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
                 Button("Copy BibTeX", action: onCopyBibTeX).buttonStyle(.cloakPush).controlSize(.mini)
                 if let onSendToChat {
                     Button("Discuss in Chat", action: onSendToChat).buttonStyle(.cloakPush).controlSize(.mini)
@@ -441,8 +438,8 @@ private struct EvidenceStudyCard: View {
             }
             if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
             TMFlowLayout(spacing: 8) {
-                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakPush).controlSize(.mini)
-                Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
+                Button("Open Notebook", action: onOpenNotebook).buttonStyle(.cloakPush).controlSize(.mini)
+                Button("Inspect", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
                     AppleBlueLink(title: "Source", external: true) { onExternalURL(url) }
                         .font(.caption)

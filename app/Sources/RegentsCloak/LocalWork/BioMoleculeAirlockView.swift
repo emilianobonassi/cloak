@@ -58,14 +58,14 @@ struct BioMoleculeAirlockView: View {
                 Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "doc.badge.gearshape")
                     .font(.title2).foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
                     .accessibilityHidden(true)
-                Text("Drop .fasta, .pdb, .pdf, .csv, or marimo .py to X-Ray scan")
+                Text("Drop a file to check before sharing")
                     .font(.callout.weight(.medium)).multilineTextAlignment(.center)
-                Text("Scrubs metadata, scans secrets/PII & private terms, and freezes SHA-256 locally.")
+                Text("Removes file metadata and checks for secrets, personal info, and private terms on this Mac.")
                     .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 TMFlowLayout(spacing: 8) {
-                    Button("Pick File to Scan…") { Task { await store.pickAndStageLabFile() } }
+                    Button("Choose File…") { Task { await store.pickAndStageLabFile() } }
                         .buttonStyle(.cloakProminent).controlSize(.small)
-                    Button(showInlineComposer ? "Hide Draft Box" : "Paste Sequence / Note") {
+                    Button(showInlineComposer ? "Cancel" : "Paste Text") {
                         showInlineComposer.toggle()
                     }.buttonStyle(.cloakPush).controlSize(.small)
                 }
@@ -82,7 +82,7 @@ struct BioMoleculeAirlockView: View {
 
             HStack(spacing: 6) {
                 Text("Private Terms").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                TextField("Comma-separated codenames (e.g. CMPD-409, TARGET-X)", text: $store.customPrivateTerms)
+                TextField("Project codenames to keep private (e.g. CMPD-409)", text: $store.customPrivateTerms)
                     .textFieldStyle(.roundedBorder).font(.caption)
             }
 
@@ -93,7 +93,7 @@ struct BioMoleculeAirlockView: View {
                         TextField("Draft filename", text: $store.inlineDraftName)
                             .textFieldStyle(.roundedBorder).font(.caption).frame(maxWidth: 200)
                     } trailing: {
-                        Button("Run X-Ray Scan") { Task { await store.stageInlineDraft() } }
+                        Button("Check Text") { Task { await store.stageInlineDraft() } }
                             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             .disabled(store.inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                     }
@@ -152,9 +152,9 @@ struct BioMoleculeAirlockView: View {
                 xrayCounter("Meta Stripped", count: scrub?.removedFields.count ?? 0, alertWhenNonZero: false)
             }
 
-            Text(verbatim: "Frozen SHA-256: \(staged.frozenSha256)")
-                .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                .environment(\.layoutDirection, .leftToRight).help(staged.frozenSha256)
+            Text("Fingerprint verified locally")
+                .font(.caption).foregroundStyle(.secondary)
+                .help("SHA-256: \(staged.frozenSha256)")
 
             let allFindings = (scan?.findings ?? [])
                 + (scan?.privateTermHits.map { "Private term matched: \($0)" } ?? [])
@@ -184,12 +184,12 @@ struct BioMoleculeAirlockView: View {
 
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Picker("Visibility", selection: $store.stageVisibility) {
-                    Text("Local Confidential (Default)").tag("localConfidential")
-                    Text("Private · Client-Encrypted (Not ZK)").tag("privateEncryptedLocally")
+                    Text("Local Confidential").tag("localConfidential")
+                    Text("Private (Encrypted · Molecule Key Service)").tag("privateEncryptedLocally")
                     Text("Public").tag("public")
-                }.labelsHidden().controlSize(.small).frame(maxWidth: 220)
+                }.labelsHidden().controlSize(.small).frame(maxWidth: 240)
             } trailing: {
-                Button("Queue for Lab Approval") { Task { await store.proposeStagedUpload() } }
+                Button("Prepare for Lab") { Task { await store.proposeStagedUpload() } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                     .disabled(!passed || store.isBusy)
             }
@@ -218,7 +218,7 @@ struct BioMoleculeAirlockView: View {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 HStack(spacing: 7) {
                     BrandLogoView(asset: .molecule, size: 17)
-                    Text("Molecule Lab Data Room")
+                    Text("Molecule Lab")
                 }
                 .font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
@@ -284,7 +284,7 @@ struct BioMoleculeAirlockView: View {
                         }
                     }
                     HStack(spacing: 8) {
-                        Button("Open in marimo") {
+                        Button("Open Notebook") {
                             Task {
                                 await store.analyzeInNotebook(
                                     title: "Lab Analysis: \(ScienceUI.nonEmpty(lab.name, lab.labId))",
@@ -294,19 +294,19 @@ struct BioMoleculeAirlockView: View {
                                 )
                             }
                         }.buttonStyle(.cloakPush).controlSize(.small)
-                        Button(showRoleComposer ? "Hide Role Form" : "Propose Role…") {
+                        Button(showRoleComposer ? "Cancel" : "Add Member…") {
                             showRoleComposer.toggle()
                         }.buttonStyle(.cloakPush).controlSize(.small)
                     }
                     if showRoleComposer {
-                        let memberField = TextField("Member handle or 0x address", text: $roleMemberID)
+                        let memberField = TextField("Handle or wallet address", text: $roleMemberID)
                             .textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
                         let rolePicker = Picker("Role", selection: $roleTarget) {
                             Text("Contributor").tag("contributor")
                             Text("Viewer").tag("viewer")
                             Text("Agent Contributor").tag("agentContributor")
                         }.labelsHidden().controlSize(.small).frame(maxWidth: 160)
-                        let queueBtn = Button("Queue") {
+                        let queueBtn = Button("Request") {
                             let member = roleMemberID; let role = roleTarget; roleMemberID = ""
                             Task { await store.proposeRoleChange(memberID: member, role: role) }
                         }
@@ -327,9 +327,8 @@ struct BioMoleculeAirlockView: View {
                         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
-                .padding(12)
+                .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .cloakAgentDetails(
                     CloakAgentDetailSpec(
                         elementID: "bio.labs.room",

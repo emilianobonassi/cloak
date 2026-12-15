@@ -107,7 +107,7 @@ final class NotebookStore {
         }
     }
     var inspectorTab: NotebookInspectorTab = .runtime
-    var showInspector = true
+    var showInspector = false
     var newNotebookTitle = ""
     var newDependencySpec = ""
     var hubURLDraft = ""
@@ -220,14 +220,19 @@ final class NotebookStore {
         }
     }
 
+    var hasLocalMarimoBinary: Bool { locateMarimoBinary() != nil }
+
     func createFromTemplate(_ templateID: String, title: String? = nil) async {
         var args: [String: Any] = ["templateId": templateID]
         if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args["title"] = title
         }
         if let doc: NotebookDocumentDTO = await call("notebooks.create_from_template", args) {
-            noticeText = "Created '\(doc.title)'."
+            noticeText = "Opened ‘\(doc.title)’."
             await loadSnapshot(selecting: doc.documentId)
+            if hasLocalMarimoBinary {
+                await runNotebook(doc)
+            }
         }
     }
 
@@ -558,7 +563,7 @@ final class NotebookStore {
                 noticeText = nil
             } else if proc.isRunning {
                 stopActiveSession()
-                errorText = "Notebook did not respond at 127.0.0.1:\(spec.port) within 4 seconds."
+                errorText = "Notebook took too long to start locally on 127.0.0.1:\(spec.port). Try clicking Run again."
             }
         } catch {
             errorText = error.localizedDescription
@@ -759,7 +764,7 @@ final class NotebookStore {
 
     private static func waitForLoopbackPort(_ port: UInt16, process: Process) async -> Bool {
         guard port > 0 else { return false }
-        for _ in 0..<40 {
+        for _ in 0..<100 {
             if Task.isCancelled || !process.isRunning { return false }
             let open = await Task.detached(priority: .userInitiated) { isLoopbackPortOpen(port) }.value
             if open { return true }
@@ -798,7 +803,7 @@ final class NotebookStore {
     func exportNotebook(docID: String, format: String) async {
         if let out: NotebookExportOutcomeDTO = await call("notebooks.export", ["documentId": docID, "format": format]) {
             lastExport = out
-            noticeText = "Exported \(format) (\(ScienceUI.fileSize(UInt64(max(0, out.byteLen)))) · sha256 \(out.sha256.prefix(12))…) to \(out.outputPath)."
+            noticeText = "Exported \(format) (\(ScienceUI.fileSize(UInt64(max(0, out.byteLen))))) to \(out.outputPath)."
         }
     }
 
@@ -853,8 +858,8 @@ final class NotebookStore {
             let terms = scan?.privateTermHits.count ?? 0
             let corpus = scan?.corpusOverlapHits.count ?? 0
             noticeText = staged.readyForReview
-                ? "Molecule IP X-Ray Clear: \(staged.fileName) frozen (sha256 \(staged.frozenSha256.prefix(12))…) — review in Work → Bio → Labs."
-                : "Molecule IP X-Ray Blocked \(staged.fileName): \(secrets) secret(s), \(pii) PII, \(terms) private-term, \(corpus) corpus-overlap hit(s)."
+                ? "Ready for Molecule Lab: \(staged.fileName) passed privacy check. Open Work → Bio → Labs to review."
+                : "Held back \(staged.fileName): found \(secrets) secret(s), \(pii) personal info, \(terms) private-term, and \(corpus) local-file match(es)."
         }
     }
 

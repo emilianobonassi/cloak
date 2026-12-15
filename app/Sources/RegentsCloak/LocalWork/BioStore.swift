@@ -307,7 +307,7 @@ final class BioStore {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.prompt = "Stage & X-Ray Scan"
+        panel.prompt = "Choose File"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         await stageLabFile(at: url)
     }
@@ -325,10 +325,10 @@ final class BioStore {
             let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
             if staged.readyForReview {
                 noticeText = draftLabel
-                    ? "X-Ray passed for draft \(staged.fileName) — ready to queue for approval."
-                    : "X-Ray passed: \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(12))…) frozen for review."
+                    ? "Draft ‘\(staged.fileName)’ passed privacy check and is ready for review."
+                    : "‘\(staged.fileName)’ (\(size)) passed privacy check and is ready for review."
             } else {
-                noticeText = "X-Ray blocked \(staged.fileName): secrets, corpus overlap, or private terms detected."
+                noticeText = "Held back ‘\(staged.fileName)’: found secrets, local file overlap, or private terms."
             }
         }
     }
@@ -422,8 +422,8 @@ final class BioStore {
         }) {
             stagedOpenLabsDraft = draft
             noticeText = draft.readyForReview
-                ? "OpenLabs draft cleared disclosure scan (sha256 \(draft.frozenSha256.prefix(12))…)."
-                : "OpenLabs draft blocked by disclosure scan — review highlighted findings."
+                ? "OpenLabs draft passed privacy check."
+                : "OpenLabs draft held back — review the highlighted items below."
             await syncAndLoad()
         }
     }
@@ -509,7 +509,7 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("molecule.propose_upload", args)
         }) {
-            noticeText = "Queued '\(op.summary)' (phase: \(op.phase)) — requires explicit human approval."
+            noticeText = "Prepared ‘\(op.summary)’ — open Setup, Keys & Activity to approve."
             await syncAndLoad()
         }
     }
@@ -524,7 +524,7 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("molecule.propose_role_change", args)
         }) {
-            noticeText = "Queued role proposal '\(op.summary)' (Owner role remains human-only)."
+            noticeText = "Prepared role request ‘\(op.summary)’ — open Setup, Keys & Activity to approve."
             await syncAndLoad()
         }
     }
@@ -540,7 +540,7 @@ final class BioStore {
         if let updated: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("science.approve_op", args)
         }) {
-            noticeText = "Human-approved '\(updated.summary)' (sha256 \(updated.payloadSha256.prefix(12))… verified)."
+            noticeText = "Approved ‘\(updated.summary)’."
             await syncAndLoad()
         }
     }

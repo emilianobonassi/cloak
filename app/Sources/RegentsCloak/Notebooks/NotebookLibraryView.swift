@@ -13,6 +13,7 @@ struct NotebookLibraryView: View {
     @State private var confirmImportRunDoc: NotebookDocumentDTO?
     @State private var confirmExternalURL: URL?
     @State private var hubTokenDraft = ""
+    @State private var showSourceCode = false
 
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
         self.settings = settings
@@ -42,11 +43,21 @@ struct NotebookLibraryView: View {
             }
         }
         .textSelection(.enabled)
-        .task(id: selection.selectedNotebookID) { await store.loadSnapshot(selecting: selection.selectedNotebookID) }
+        .task(id: selection.selectedNotebookID) {
+            await store.loadSnapshot(selecting: selection.selectedNotebookID)
+            if let requestedID = selection.selectedNotebookID,
+               let doc = store.snapshot?.notebooks.first(where: { $0.documentId == requestedID }),
+               doc.provenance.origin == "bio",
+               store.activeLaunchSpec?.documentId != doc.documentId,
+               store.hasLocalMarimoBinary {
+                await store.runNotebook(doc)
+            }
+        }
         .onChange(of: store.selectedNotebookID) { _, _ in
             showAllWarnings = false
             copiedInstallCommand = false
             copiedLocalAddress = false
+            showSourceCode = false
         }
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
@@ -84,6 +95,7 @@ struct NotebookLibraryView: View {
                         .onSubmit { Task { await store.createNotebook() } }
                     Button("New") { Task { await store.createNotebook() } }
                         .buttonStyle(.cloakProminent).controlSize(.small)
+                        .disabled(store.isBusy)
                         .accessibilityIdentifier("cloak.notebooks.createButton")
                 }
                 HStack(spacing: 6) {
@@ -390,12 +402,13 @@ struct NotebookLibraryView: View {
                 Text(verbatim: displayTitle).font(.headline).lineLimit(1).truncationMode(.tail).help(displayTitle)
                 HStack(spacing: 8) {
                     Label(
-                        doc.networkPolicy == .off ? "Private · Network Off" : doc.networkPolicy.label,
+                        doc.networkPolicy == .off ? "Private · Offline" : doc.networkPolicy.label,
                         systemImage: doc.networkPolicy == .off ? "lock.shield" : "network"
                     )
                     .font(.caption).foregroundStyle(.secondary)
                     if pendingCount > 0 {
-                        StatusPill(ScienceUI.plural(pendingCount, "Agent Edit", "Agent Edits"), .working, symbol: "sparkles")
+                        Text(verbatim: "· \(ScienceUI.plural(pendingCount, "suggested edit", "suggested edits"))")
+                            .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
                     }
                 }
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -427,8 +440,43 @@ struct NotebookLibraryView: View {
         let pending = doc.proposedEdits.filter { !$0.committed }
         let knownCellIDs = Set(doc.cells.map(\.cellId))
         let newCellProposals = pending.filter { !knownCellIDs.contains($0.cellId) }
+        let isImported = doc.provenance.origin == "import"
+        let revealSource = isImported || showSourceCode || !pending.isEmpty
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if !isImported {
+                    AppleSettingsGroup {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: ScienceUI.nonEmpty(doc.title, "Untitled Notebook"))
+                                        .font(.headline)
+                                    Text(verbatim: "\(ScienceUI.plural(doc.cells.count, "cell", "cells")) · Runs privately on this Mac with internet off by default")
+                                        .font(.callout).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 10)
+                                Button("Run Notebook") {
+                                    Task { await store.runNotebook(doc) }
+                                }
+                                .buttonStyle(.cloakProminent).controlSize(.regular)
+                                .disabled(store.isBusy || store.runtimeInstallState.isInstalling)
+                            }
+                            Divider()
+                            HStack(spacing: 12) {
+                                AppleBlueLink(title: showSourceCode ? "Hide Source Code" : "View Source Code") {
+                                    showSourceCode.toggle()
+                                }
+                                .font(.callout)
+                                Spacer()
+                                AppleBlueLink(title: store.showInspector ? "Hide Inspector" : "Show Inspector") {
+                                    store.showInspector.toggle()
+                                }
+                                .font(.callout)
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
                 ForEach(newCellProposals) { prop in
                     NotebookCellDiffCard(
                         proposal: prop, existingCode: "",
@@ -438,34 +486,39 @@ struct NotebookLibraryView: View {
                         onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
                     )
                 }
-                if doc.cells.isEmpty {
-                    ScienceUI.wrappedNote("This notebook has no cells yet.")
-                } else {
-                    ForEach(doc.cells) { cell in
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(pending.filter { $0.cellId == cell.cellId }) { prop in
-                                NotebookCellDiffCard(
-                                    proposal: prop, existingCode: cell.code,
-                                    networkLabel: doc.networkPolicy.label, fileGrantsCount: doc.fileGrants.count,
-                                    isBusy: store.isBusy,
-                                    onCommit: { Task { await store.commitProposal(docID: doc.documentId, proposalID: prop.proposalId) } },
-                                    onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
-                                )
+                if revealSource {
+                    if doc.cells.isEmpty {
+                        ScienceUI.wrappedNote("This notebook has no cells yet.")
+                    } else {
+                        ForEach(doc.cells) { cell in
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(pending.filter { $0.cellId == cell.cellId }) { prop in
+                                    NotebookCellDiffCard(
+                                        proposal: prop, existingCode: cell.code,
+                                        networkLabel: doc.networkPolicy.label, fileGrantsCount: doc.fileGrants.count,
+                                        isBusy: store.isBusy,
+                                        onCommit: { Task { await store.commitProposal(docID: doc.documentId, proposalID: prop.proposalId) } },
+                                        onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
+                                    )
+                                }
+                                HStack {
+                                    Text(verbatim: ScienceUI.nonEmpty(cell.name, cell.cellId))
+                                        .font(.caption.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.tail)
+                                    Text(verbatim: cell.cellType.uppercased())
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                Text(verbatim: cell.code).font(.system(.caption, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                             }
-                            HStack {
-                                Text(verbatim: ScienceUI.nonEmpty(cell.name, cell.cellId))
-                                    .font(.caption.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.tail)
-                                Text(verbatim: cell.cellType.uppercased())
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            Text(verbatim: cell.code).font(.system(.caption, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
-            }.padding(14)
+            }
+            .padding(18)
+            .frame(maxWidth: isImported || showSourceCode ? .infinity : 680, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -483,31 +536,31 @@ struct NotebookLibraryView: View {
             }
         )
         return VStack(spacing: 0) {
-            TMFlowLayout(spacing: 4) {
+            Picker("Inspector Section", selection: $store.inspectorTab) {
                 ForEach(NotebookInspectorTab.allCases) { tab in
-                    let sel = store.inspectorTab == tab
-                    Button { store.inspectorTab = tab } label: {
-                        Text(verbatim: tab.rawValue).font(.caption2.weight(sel ? .semibold : .medium))
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(sel ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05), in: Capsule())
-                            .foregroundStyle(sel ? Color.accentColor : .secondary)
-                    }.buttonStyle(.plain).accessibilityAddTraits(sel ? .isSelected : [])
+                    Image(systemName: inspectorSymbol(tab))
+                        .help(tab.rawValue)
+                        .accessibilityLabel(tab.rawValue)
+                        .tag(tab)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 10).padding(.vertical, 8)
             Divider()
             Form {
                 switch store.inspectorTab {
                 case .runtime:
                     Section("Run Mode & Privacy") {
                         Picker("Run Mode", selection: selectedMode) {
-                            Text("WASM Policy (Default)")
-                                .help("Marks notebook for WASM-compatible packages. Live preview on macOS currently launches local marimo with network proxy off; export wasmHtml for browser WASM.")
+                            Text("WebAssembly (Default)")
+                                .help("Marks notebook for WebAssembly-compatible packages. Export WebAssembly HTML for browser preview.")
                                 .tag(NotebookRuntimeOption.wasm)
-                            Text("Sealed VM Policy")
-                                .help("Marks notebook for Sealed VM policy (network off). Live preview on macOS currently launches local marimo with network proxy off.")
+                            Text("Sealed Sandbox")
+                                .help("Marks notebook for isolated sandbox execution with internet off.")
                                 .tag(NotebookRuntimeOption.sealedVm)
                             Text("This Mac (Local Python)")
-                                .help("Local Apple Silicon Python via marimo (needed for Metal GPU models like BioEmu2-MLX); network proxy stays off by default.")
+                                .help("Runs directly on Apple Silicon (needed for Metal GPU models like BioEmu2-MLX) with internet off by default.")
                                 .tag(NotebookRuntimeOption.localPython)
                         }
                         .help("Choose the runtime policy for this notebook.")
@@ -517,10 +570,14 @@ struct NotebookLibraryView: View {
                         LabeledContent("Network", value: doc.networkPolicy.label)
                         LabeledContent("Wallet Access", value: "Blocked")
                         Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.orange)
-                        Button("Check WASM Export Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
+                        Button("Check WebAssembly Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
                         if let rep = store.wasmReport {
-                            StatusPill(rep.compatible ? "WASM Compatible" : "Needs Local Python (\(rep.incompatiblePackages.joined(separator: ", ")))", rep.compatible ? .ready : .attention)
+                            LabeledContent("WebAssembly") {
+                                Text(verbatim: rep.compatible ? "Compatible" : "Needs Local Python (\(rep.incompatiblePackages.joined(separator: ", ")))")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(rep.compatible ? Color.green : Color.orange)
+                            }
                             Text(verbatim: rep.equivalenceNotice).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -552,17 +609,17 @@ struct NotebookLibraryView: View {
                     }
                 case .provenance:
                     Section("Notebook Details") {
-                        LabeledContent("Origin", value: doc.provenance.origin)
+                        LabeledContent("Source", value: originLabel(doc.provenance.origin))
                         LabeledContent("marimo", value: doc.provenance.marimoVersion)
                         LabeledContent("Python", value: doc.provenance.pythonVersion)
-                        LabeledContent("Source SHA-256") { Text(verbatim: String(doc.sourceSha256.prefix(16)) + "…").font(.caption.monospaced()).help(doc.sourceSha256) }
+                        LabeledContent("Fingerprint") { Text(verbatim: String(doc.sourceSha256.prefix(16)) + "…").font(.caption.monospaced()).help(doc.sourceSha256) }
                         LabeledContent("Runs", value: doc.executionHistory.count.formatted()).monospacedDigit()
-                        Button("Check & Stage for Molecule") {
+                        Button("Check for Molecule Lab") {
                             Task { await store.stageNotebookToMoleculeAirlock(doc: doc) }
                         }
                         .buttonStyle(.cloakPush).controlSize(.small)
                         .disabled(store.isBusy)
-                        .help("Scan this notebook for secrets or private terms and freeze its SHA-256 for Molecule Labs.")
+                        .help("Check this notebook for secrets or private terms before sharing to Molecule Labs.")
                     }
                 case .agent:
                     Section("Agent Access") {
@@ -583,14 +640,23 @@ struct NotebookLibraryView: View {
                 case .export:
                     Section("Export") {
                         TMFlowLayout(spacing: 6) {
-                            ForEach(["html", "pdf", "ipynb", "script", "markdown", "wasmHtml", "sessionSnapshot"], id: \.self) { fmt in
-                                Button(fmt) { Task { await store.exportNotebook(docID: doc.documentId, format: fmt) } }
+                            ForEach([
+                                ("html", "HTML"),
+                                ("pdf", "PDF"),
+                                ("ipynb", "Jupyter"),
+                                ("script", "Python"),
+                                ("markdown", "Markdown"),
+                                ("wasmHtml", "WebAssembly"),
+                                ("sessionSnapshot", "Snapshot"),
+                            ], id: \.0) { fmt, label in
+                                Button(label) { Task { await store.exportNotebook(docID: doc.documentId, format: fmt) } }
                                     .buttonStyle(.cloakPush).controlSize(.small)
                             }
                         }
                         if let exp = store.lastExport {
-                            Text(verbatim: "Last: \(exp.format) (\(ScienceUI.fileSize(UInt64(max(0, exp.byteLen))))) · sha256 \(exp.sha256.prefix(12))…")
-                                .font(.caption2.monospaced().monospacedDigit()).foregroundStyle(.secondary)
+                            Text(verbatim: "Last export: \(exp.format) · \(ScienceUI.fileSize(UInt64(max(0, exp.byteLen))))")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .help("SHA-256: \(exp.sha256)")
                         }
                     }
                 case .hub:
@@ -720,14 +786,34 @@ struct NotebookLibraryView: View {
         }
     }
 
+    private func inspectorSymbol(_ tab: NotebookInspectorTab) -> String {
+        switch tab {
+        case .runtime: "cpu"
+        case .access: "folder"
+        case .provenance: "info.circle"
+        case .agent: "sparkles"
+        case .export: "square.and.arrow.up"
+        case .hub: "server.rack"
+        }
+    }
+
+    private func originLabel(_ origin: String) -> String {
+        switch origin {
+        case "bio": "Bio & Molecule"
+        case "library": "Notebooks"
+        case "import": "Imported"
+        default: origin.capitalized
+        }
+    }
+
     private func runtimeModeSummary(_ mode: NotebookRuntimeOption) -> String {
         switch mode {
         case .wasm:
-            "WASM Policy: Keeps dependencies WASM-compatible (export wasmHtml for browser WASM). Live editor preview on macOS currently runs local marimo with network proxy off."
+            "Keeps packages WebAssembly-compatible for browser export. Live preview runs locally on your Mac with internet off."
         case .sealedVm:
-            "Sealed VM Policy: Marks this notebook for Sealed VM policy (network off). Live editor preview on macOS currently runs local marimo with network proxy off."
+            "Marks this notebook for isolated sandbox execution with internet off."
         case .localPython:
-            "This Mac (Local Python): Runs directly on Apple Silicon via local marimo (needed for Metal GPU models like BioEmu2-MLX) with network proxy off by default."
+            "Runs directly on Apple Silicon (needed for local Metal GPU models like BioEmu2-MLX) with internet off by default."
         }
     }
 }

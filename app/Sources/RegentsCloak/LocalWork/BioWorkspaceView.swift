@@ -16,6 +16,7 @@ struct BioWorkspaceView: View {
     @State private var opsLimit = 20
     @State private var showGovernanceDrawer = false
     @State private var showOpenLabsDraftComposer = false
+    @State private var copiedRuntimeSetup = false
     @State private var editingIdentity: ScienceIdentityStatusDTO?
     @State private var identitySecretInput = ""
 
@@ -173,7 +174,7 @@ struct BioWorkspaceView: View {
                 TMFlowLayout(spacing: 8) {
                     Text(verbatim: ScienceUI.plural(projects.count, "study", "studies"))
                         .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                    Button(showOpenLabsDraftComposer ? "Hide Post Draft" : "Draft OpenLabs Post") {
+                    Button(showOpenLabsDraftComposer ? "Cancel" : "New Draft") {
                         showOpenLabsDraftComposer.toggle()
                     }.buttonStyle(.cloakPush).controlSize(.small)
                 }
@@ -213,19 +214,19 @@ struct BioWorkspaceView: View {
         let canScan = !store.openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !store.openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Local OpenLabs Post Draft (Two-Way Disclosure Scan)").font(.subheadline.weight(.semibold))
+            Text("New OpenLabs Draft").font(.subheadline.weight(.semibold))
             TextField("Study or hypothesis title…", text: $store.openLabsDraftTitle)
                 .textFieldStyle(.roundedBorder).font(.callout)
             TextEditor(text: $store.openLabsDraftBody)
                 .font(.caption).scrollContentBackground(.hidden).frame(minHeight: 72, maxHeight: 140)
                 .cloakTextWell(cornerRadius: 6)
-            TextField("Citations (comma- or newline-separated DOIs/URLs)", text: $store.openLabsDraftCitations)
+            TextField("Citations (comma- or newline-separated DOIs or URLs)", text: $store.openLabsDraftCitations)
                 .textFieldStyle(.roundedBorder).font(.caption)
             TMFlowLayout(spacing: 8) {
-                Button("Scan & Freeze Draft") { Task { await store.stageOpenLabsDraft() } }
+                Button("Check Draft") { Task { await store.stageOpenLabsDraft() } }
                     .buttonStyle(.cloakProminent).controlSize(.small)
                     .disabled(!canScan || store.isBusy)
-                ScienceUI.wrappedNote("OpenLabs publishing stays browser-handoff until a versioned write API is Live-verified.")
+                ScienceUI.wrappedNote("Checks for secrets and private terms on this Mac before opening OpenLabs in your browser.")
             }
             if let draft = store.stagedOpenLabsDraft ?? activeSnap?.openlabsDrafts?.first {
                 AppleSettingsGroup {
@@ -233,21 +234,22 @@ struct BioWorkspaceView: View {
                         HStack(spacing: 8) {
                             Text(verbatim: draft.title).font(.callout.weight(.medium)).lineLimit(1)
                             Spacer(minLength: 8)
-                            Text(draft.readyForReview ? "Ready" : "Blocked")
+                            Text(draft.readyForReview ? "Ready" : "Held back")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(draft.readyForReview ? Color.green : Color.red)
                         }
-                        Text(verbatim: "SHA-256 \(draft.frozenSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(draft.frozenSha256)
+                        Text("Fingerprint verified locally")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .help("SHA-256: \(draft.frozenSha256)")
                         TMFlowLayout(spacing: 10) {
-                            Button("Queue for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
+                            Button("Save for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
                                 .buttonStyle(.cloakPush).controlSize(.small)
                                 .disabled(!draft.readyForReview || store.isBusy)
                             if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
                                 AppleBlueLink(title: "Copy & Open OpenLabs", external: true) {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(draft.disclosure?.exactPreview ?? draft.body, forType: .string)
-                                    store.noticeText = "Copied clean OpenLabs draft to clipboard."
+                                    store.noticeText = "Copied OpenLabs draft to clipboard."
                                     onExternalURL(url)
                                 }
                             }
@@ -263,6 +265,8 @@ struct BioWorkspaceView: View {
     private var identitiesAndOpsDisclosure: some View {
         let ops = activeSnap?.operations ?? []
         let idents = activeSnap?.identities ?? []
+        let setupCmd = "uv tool install marimo==0.26.1 && uv pip install mlx bioemu"
+        let readyCount = store.envChecks.filter(\.ready).count
         return AppleSettingsGroup {
             Button {
                 showGovernanceDrawer.toggle()
@@ -270,7 +274,7 @@ struct BioWorkspaceView: View {
                 HStack(spacing: 8) {
                     Image(systemName: showGovernanceDrawer ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
-                    Text("Keys & Activity")
+                    Text("Setup, Keys & Activity")
                         .font(.callout.weight(.medium))
                     Spacer(minLength: 4)
                     Text(verbatim: "\(ScienceUI.plural(idents.count, "key", "keys")) · \(ScienceUI.plural(ops.count, "item", "items"))")
@@ -284,6 +288,23 @@ struct BioWorkspaceView: View {
             if showGovernanceDrawer {
                 Divider()
                 VStack(alignment: .leading, spacing: 0) {
+                    AppleSettingsRow(
+                        "Local Science Runtime",
+                        subtitle: store.envChecks.map { "\($0.name) (\($0.ready ? "Ready" : "Not installed"))" }.joined(separator: " · ")
+                    ) {
+                        HStack(spacing: 8) {
+                            Text(verbatim: "\(readyCount)/\(store.envChecks.count) ready")
+                                .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            Button(copiedRuntimeSetup ? "Copied" : "Copy Setup") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(setupCmd, forType: .string)
+                                copiedRuntimeSetup = true
+                            }
+                            .buttonStyle(.cloakPush).controlSize(.small)
+                            .help(setupCmd)
+                        }
+                    }
+                    Divider().padding(.leading, 14)
                     ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
                         if idx > 0 { Divider().padding(.leading, 14) }
                         let identLabel = ScienceUI.nonEmpty(ident.label, ident.kind)
@@ -445,7 +466,7 @@ private struct OpenLabsExploreCard: View {
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             Spacer(minLength: 2)
             HStack(spacing: 12) {
-                Button("Open in marimo", action: onAnalyze).buttonStyle(.cloakPush).controlSize(.small)
+                Button("Open Notebook", action: onAnalyze).buttonStyle(.cloakPush).controlSize(.small)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
                     AppleBlueLink(title: "OpenLabs", external: true) { onExternalURL(url) }
                 }
