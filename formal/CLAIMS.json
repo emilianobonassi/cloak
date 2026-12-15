@@ -5,8 +5,8 @@
   "checker": "everystate@0.4.4",
   "pinnedBaselineCommit": "f94260c5",
   "suiteSummary": {
-    "tlaModelCount": 47,
-    "tlaConfigCount": 219,
+    "tlaModelCount": 49,
+    "tlaConfigCount": 229,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
     "lean4TheoremCount": 13,
@@ -271,6 +271,32 @@
       ],
       "bounds": "Two concurrent read tokens (A -> Cancel -> A), single detail cache entry with unavailable poisoning, isolated draft send, and explicit external browser confirm sheet",
       "notClaimed": "Does not prove on-chain POIDH v3 smart contract security or network-layer Tor anonymity outside the confirmed link gate"
+    },
+    {
+      "id": "CLOAK-POIDH-02",
+      "model": "formal/models/PoidhTxIntentAndSupervision.tla",
+      "layer": "bounded_tla_state_machine",
+      "property": "NoSignWithoutHumanAndIntentMatch, NoDoubleDispatchOrReSign, NoTerminalStateRegression, NoMcpAutoSigning, DispatchedOpEventuallyTerminates",
+      "codeMapped": [
+        "core/crates/cloak-core/src/poidh/tx.rs",
+        "core/crates/cloak-core/src/poidh/mcp.rs",
+        "app/Sources/CloakChat/PoidhStore.swift"
+      ],
+      "bounds": "Single POIDH v3 op lifecycle (none/prepared/dispatching/submitted/confirmed/reverted/failedPreSend), up to 2 broadcast attempts, JCS intent tamper/quote expiry/selector allowlist checks, lagging RPC terminal write race, and read-only MCP invocation",
+      "notClaimed": "Does not prove secp256k1/keccak256 cryptographic soundness, EVM RPC honesty, or OS biometric hardware security"
+    },
+    {
+      "id": "CLOAK-POIDH-03",
+      "model": "formal/models/PoidhVoteAndAcceptance.tla",
+      "layer": "bounded_tla_state_machine",
+      "property": "NoDirectAcceptWithExternalContributor, NoResolveBeforeDeadline, NoDoubleVoteSameRound, NoPayoutWithoutExplicitWithdraw, ActiveVoteEventuallyResolves, PendingWithdrawalEventuallyWithdrawable",
+      "codeMapped": [
+        "core/crates/cloak-core/src/poidh/rpc.rs",
+        "core/crates/cloak-core/src/poidh/tx.rs",
+        "app/Sources/RegentsCloak/LocalWork/PoidhWorkspaceView.swift"
+      ],
+      "bounds": "Single solo or open POIDH v3 bounty with sticky everHadExternalContributor across join/leave, bounded vote round before/after deadline, single contributor vote, and pull-payment pendingWithdrawals separation",
+      "notClaimed": "Does not prove upstream PoidhV3.sol Solidity bytecode correctness, stake-weight arithmetic across arbitrary participants, or network-level MEV/reorg safety"
     },
     {
       "id": "CLOAK-PP-LEAN-01",
