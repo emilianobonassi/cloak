@@ -4,11 +4,11 @@ use std::{path::Path, sync::{Arc, Mutex}};
 use cloak_core::{SecretStore, SecurityProfile, regents_account::{
     DEFAULT_REGENTS_API_BASE, DeviceLinkPollStatus, PendingDeviceLink, RegentsAccountError,
     RegentsAccountManager, RegentsAccountStatusDto, RegentsAccountSummary,
-    RegentsInboxApprovalRequest, RegentsInboxCreateResponse,
-    assert_profile_allows_regents_account,
+    RegentsInboxApprovalRequest, RegentsInboxCreateResponse, RegentsTechtreeDownloadResult,
+    RegentsTechtreeOrder, assert_profile_allows_regents_account,
 }};
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use crate::{AppError, CloakRuntime, lock_state, platform_io};
 
@@ -103,6 +103,25 @@ impl RegentsAccountRuntime {
         let _ = self.manager.disconnect(if offline { SecurityProfile::LocalOnly } else { profile }).await.map_err(map_err)?;
         self.status_with_offline(profile, offline)
     }
+    pub async fn list_techtree_orders(&self, profile: SecurityProfile, offline: bool) -> Result<Vec<RegentsTechtreeOrder>, AppError> {
+        if offline { return Err(offline_blocked_err()); }
+        self.manager.fetch_techtree_orders(profile).await.map_err(map_err)
+    }
+    pub async fn download_techtree_package(
+        &self,
+        profile: SecurityProfile,
+        offline: bool,
+        order_id: &str,
+        expected_sha256: Option<&str>,
+        preferred_filename: Option<&str>,
+        dest_dir: &Path,
+    ) -> Result<RegentsTechtreeDownloadResult, AppError> {
+        if offline { return Err(offline_blocked_err()); }
+        self.manager
+            .download_techtree_order_package(profile, order_id, expected_sha256, preferred_filename, dest_dir)
+            .await
+            .map_err(map_err)
+    }
 }
 
 fn map_err(err: RegentsAccountError) -> AppError {
@@ -127,6 +146,34 @@ tauri_rt_cmd!(pub poll_regents_device_link() -> RegentsAccountPollResultDto, |rt
 tauri_rt_cmd!(pub cancel_regents_device_link() -> (), |rt| { rt.regents_account.clear_pending(); Ok(()) });
 tauri_rt_cmd!(pub refresh_regents_account() -> RegentsAccountStatusDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.refresh(p, off).await });
 tauri_rt_cmd!(pub disconnect_regents_account() -> RegentsAccountStatusDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.disconnect(p, off).await });
+tauri_rt_cmd!(pub list_regents_techtree_orders() -> Vec<RegentsTechtreeOrder>, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.list_techtree_orders(p, off).await });
+
+#[tauri::command]
+pub async fn download_regents_techtree_package(
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+    order_id: String,
+    expected_sha256: Option<String>,
+    preferred_filename: Option<String>,
+) -> Result<RegentsTechtreeDownloadResult, AppError> {
+    let (p, off) = profile_and_offline(&runtime);
+    let dest_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().app_data_dir().map(|d| d.join("downloads")))
+        .map_err(|e| AppError::Runtime(format!("Could not resolve Downloads directory: {e}")))?;
+    runtime
+        .regents_account
+        .download_techtree_package(
+            p,
+            off,
+            &order_id,
+            expected_sha256.as_deref(),
+            preferred_filename.as_deref(),
+            &dest_dir,
+        )
+        .await
+}
 
 #[tauri::command]
 pub async fn start_regents_device_link(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<PendingDeviceLink, AppError> {

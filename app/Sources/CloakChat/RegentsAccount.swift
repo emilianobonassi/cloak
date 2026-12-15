@@ -146,6 +146,56 @@ public struct RegentsInboxApprovalRequest: Codable, Equatable, Sendable {
     public let title, summary: String
     public var expiresAt: String?
 }
+public struct RegentsTechtreeOrder: Codable, Equatable, Identifiable, Sendable {
+    public let id, title, lane, state: String
+    public let offer, paymentRail, payerWallet, paymentTransactionHash, preferredModel: String?
+    public let stage, verdict, requestedAt, deliveredAt: String?
+    public let progressPercent: Int?
+    public let active, packageReady: Bool
+    public let packageFilename, packageSha256, downloadUrl, orderUrl, fileverseOutputUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, lane, offer, state, active, stage, verdict
+        case paymentRail = "payment_rail"
+        case payerWallet = "payer_wallet"
+        case paymentTransactionHash = "payment_transaction_hash"
+        case preferredModel = "preferred_model"
+        case progressPercent = "progress_percent"
+        case requestedAt = "requested_at"
+        case deliveredAt = "delivered_at"
+        case packageReady = "package_ready"
+        case packageFilename = "package_filename"
+        case packageSha256 = "package_sha256"
+        case downloadUrl = "download_url"
+        case orderUrl = "order_url"
+        case fileverseOutputUrl = "fileverse_output_url"
+    }
+
+    public var paymentRailDisplay: String {
+        switch paymentRail {
+        case "base_x402": "Base x402"
+        case "tempo_mpp": "Tempo MPP"
+        case "arc_x402": "Arc x402"
+        case "arc_mpp": "Arc MPP"
+        case "stripe_mpp": "Stripe MPP"
+        case "stripe_checkout": "Stripe"
+        default: paymentRail ?? lane.capitalized
+        }
+    }
+}
+
+public struct RegentsTechtreeOrdersResponse: Codable, Equatable, Sendable {
+    public let orders: [RegentsTechtreeOrder]
+}
+
+public struct RegentsTechtreeDownloadResult: Equatable, Sendable {
+    public let orderId: String
+    public let savedURL: URL
+    public let filename: String
+    public let sha256: String
+    public let sizeBytes: Int
+}
+
 public protocol RegentsAccountSessionStorage: Sendable {
     func load() throws(RegentsAccountError) -> SealedRegentsAccountSession?
     func save(_ session: SealedRegentsAccountSession) throws(RegentsAccountError)
@@ -179,15 +229,17 @@ public struct KeychainRegentsAccountStorage: RegentsAccountSessionStorage {
 }
 
 public struct RegentsHTTPResponse: Sendable {
-    public let statusCode: Int, body: Data
-    public init(statusCode: Int, body: Data) { self.statusCode = statusCode; self.body = body }
+    public let statusCode: Int, body: Data, headers: [String: String]
+    public init(statusCode: Int, body: Data, headers: [String: String] = [:]) {
+        self.statusCode = statusCode; self.body = body; self.headers = headers
+    }
 }
 
 public protocol RegentsAccountTransport: Sendable { func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse }
 
 public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable {
-    private static let maxResponseBytes = 2 * 1024 * 1024
-    private let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20) {
+    private static let maxResponseBytes = 32 * 1024 * 1024
+    private let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 60) {
         $0.httpCookieAcceptPolicy = .never
     }
     public init() {}
@@ -196,8 +248,14 @@ public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw RegentsAccountError.protocolError("non-HTTP response") }
-            guard data.count <= Self.maxResponseBytes else { throw RegentsAccountError.protocolError("response exceeded 2 MiB limit") }
-            return RegentsHTTPResponse(statusCode: http.statusCode, body: data)
+            guard data.count <= Self.maxResponseBytes else { throw RegentsAccountError.protocolError("response exceeded 32 MiB limit") }
+            var normalizedHeaders: [String: String] = [:]
+            for (k, v) in http.allHeaderFields {
+                if let ks = k as? String, let vs = v as? String {
+                    normalizedHeaders[ks.lowercased()] = vs
+                }
+            }
+            return RegentsHTTPResponse(statusCode: http.statusCode, body: data, headers: normalizedHeaders)
         } catch let err as RegentsAccountError { throw err } catch { throw .network(error.localizedDescription) }
     }
 }
@@ -418,6 +476,79 @@ public struct RegentsAccountClient: Sendable {
         let (_, body) = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/inbox", method: "POST", bodyData: reqBody, label: "Inbox approval")
         return try decodeJSON(body, error: "malformed inbox create response")
     }
+    public func fetchTechtreeOrders(profile: SecurityProfile) async throws(RegentsAccountError) -> [RegentsTechtreeOrder] {
+        let (_, body) = try await sendAuthenticated(profile: profile, path: "api/v1/account/techtree/orders", method: "GET", label: "Techtree orders")
+        let reply: RegentsTechtreeOrdersResponse = try decodeJSON(body, error: "malformed Techtree orders response")
+        return reply.orders
+    }
+    public func downloadTechtreeOrderPackage(
+        profile: SecurityProfile,
+        orderId: String,
+        expectedSha256: String? = nil,
+        preferredFilename: String? = nil,
+        destinationDirectory: URL? = nil
+    ) async throws(RegentsAccountError) -> RegentsTechtreeDownloadResult {
+        try Self.assertAllowed(in: profile)
+        let safeId = orderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeId.isEmpty, safeId.count <= 64,
+              safeId.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF-").contains($0) })
+        else { throw .invalidEndpoint("Invalid Techtree order id.") }
+
+        let session = try loadActiveSession()
+        let path = "api/v1/account/techtree/orders/\(safeId)/package"
+        let resp = try await sendRequest(path: path, method: "GET", bearer: session.deviceSessionToken, accept: "application/gzip, application/octet-stream, */*")
+        if resp.statusCode == 401 || resp.statusCode == 403 {
+            clearSessionIfMatches(session.deviceSessionToken)
+            throw .challengeRejected("Regents session was revoked; local session cleared.")
+        }
+        if resp.statusCode == 409 { throw .protocolError("This Techtree order package is not delivered yet.") }
+        guard (200..<300).contains(resp.statusCode) else { throw .network("Techtree package download returned HTTP \(resp.statusCode).") }
+
+        let computedSha = SHA256.hash(data: resp.body).map { String(format: "%02x", $0) }.joined()
+        if let headerSha = resp.headers["x-package-sha256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !headerSha.isEmpty, headerSha != computedSha {
+            throw .protocolError("Downloaded Techtree package failed X-Package-SHA256 verification.")
+        }
+        if let expected = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expected.isEmpty, expected != computedSha {
+            throw .protocolError("Downloaded Techtree package SHA-256 did not match order digest.")
+        }
+
+        let headerFilename: String? = resp.headers["content-disposition"].flatMap { cd in
+            guard let range = cd.range(of: "filename=") else { return nil }
+            let tail = cd[range.upperBound...].split(separator: ";").first.map(String.init) ?? ""
+            return tail.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        }
+        let filename = Self.sanitizePackageFilename(preferredFilename ?? headerFilename, orderId: safeId)
+        let dir = destinationDirectory ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = Self.nonCollidingURL(in: dir, filename: filename)
+            try resp.body.write(to: dest, options: .atomic)
+            return RegentsTechtreeDownloadResult(orderId: safeId, savedURL: dest, filename: dest.lastPathComponent, sha256: computedSha, sizeBytes: resp.body.count)
+        } catch {
+            throw .storage("Could not save downloaded package: \(error.localizedDescription)")
+        }
+    }
+    private static func sanitizePackageFilename(_ raw: String?, orderId: String) -> String {
+        let last = raw?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
+        var cleaned = String(last.unicodeScalars.filter { allowed.contains($0) }.prefix(88))
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        if cleaned.isEmpty { cleaned = "techtree-order-\(orderId.prefix(8)).tar.gz" }
+        if !cleaned.hasSuffix(".tar.gz") { cleaned += ".tar.gz" }
+        return cleaned
+    }
+    private static func nonCollidingURL(in dir: URL, filename: String) -> URL {
+        let first = dir.appendingPathComponent(filename)
+        if !FileManager.default.fileExists(atPath: first.path) { return first }
+        let stem = filename.hasSuffix(".tar.gz") ? String(filename.dropLast(7)) : filename
+        for idx in 2...999 {
+            let next = dir.appendingPathComponent("\(stem)-\(idx).tar.gz")
+            if !FileManager.default.fileExists(atPath: next.path) { return next }
+        }
+        return dir.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970)).tar.gz")
+    }
     @discardableResult
     public func disconnect(profile: SecurityProfile) async throws(RegentsAccountError) -> Bool {
         let previous = try? storage.load(); try storage.clear()
@@ -428,10 +559,11 @@ public struct RegentsAccountClient: Sendable {
         return (try? await transport.send(req)).map { (200..<300).contains($0.statusCode) } ?? false
     }
 
-    private func sendRequest(path: String, method: String, bearer: String? = nil, bodyData: Data? = nil) async throws(RegentsAccountError) -> RegentsHTTPResponse {
+    private func sendRequest(path: String, method: String, bearer: String? = nil, bodyData: Data? = nil, accept: String? = nil) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         let endpoint = apiBase.appending(path: path); try Self.validateURL(endpoint, allowLoopbackHTTP: allowLoopbackHTTPForTests)
         var req = URLRequest(url: endpoint); req.httpMethod = method
         if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        if let accept { req.setValue(accept, forHTTPHeaderField: "Accept") }
         if let bodyData { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = bodyData }
         let resp = try await transport.send(req); if (300..<400).contains(resp.statusCode) { throw .httpsRequired }; return resp
     }

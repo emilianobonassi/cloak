@@ -7,6 +7,9 @@ struct RegentsAccountSection: View {
     let profile: SecurityProfile
     private let settings = AppSettings.standard
     @State private var status: RegentsAccountStatus?
+    @State private var techtreeOrders: [RegentsTechtreeOrder] = []
+    @State private var downloadedByOrder: [String: RegentsTechtreeDownloadResult] = [:]
+    @State private var downloadingOrderId: String?
     @State private var showingLinkSheet = false
     @State private var busy = false
     @State private var confirmingDisconnect = false
@@ -44,6 +47,28 @@ struct RegentsAccountSection: View {
                         HStack(spacing: 6) { StatusPill("Read-only", .off); CopyButton(text: wallet.address) }
                     }
                 }
+                if !paused {
+                    Row("Techtree Uplift deliveries", note: techtreeOrders.isEmpty ? "Paid Base x402 and Tempo MPP Skill uplift packages linked to your Privy account appear here." : "\(techtreeOrders.count) order(s) linked to this Privy account.") {
+                        Button("Check deliveries") { Task { await refreshTechtreeOrders() } }.controlSize(.small).disabled(busy)
+                    }
+                    ForEach(techtreeOrders) { order in
+                        let saved = downloadedByOrder[order.id]
+                        Row(order.title, note: "\(order.paymentRailDisplay) · \(order.verdict ?? order.state)" + (saved.map { " · Saved \($0.filename)" } ?? "")) {
+                            HStack(spacing: 6) {
+                                if order.packageReady {
+                                    if let saved {
+                                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved.savedURL]) }.controlSize(.small)
+                                    }
+                                    Button(downloadingOrderId == order.id ? "Verifying…" : (saved == nil ? "Download .tar.gz" : "Re-download")) {
+                                        Task { await downloadTechtreePackage(order) }
+                                    }.controlSize(.small).disabled(downloadingOrderId != nil)
+                                } else {
+                                    StatusPill(order.stage ?? order.state, .attention)
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 Row("Connect Regents Account", note: isAllowed
                     ? "Optional Privy link connecting Regents Web, iOS, and this Mac via QR code or browser. Cloak works completely without an account."
@@ -54,17 +79,23 @@ struct RegentsAccountSection: View {
             }
             if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
         }
-        .onAppear { reloadLocalStatus() }
+        .onAppear {
+            reloadLocalStatus()
+            if isAllowed && (status?.connected ?? false) { Task { await refreshTechtreeOrders() } }
+        }
         .onChange(of: profile) { _, next in
-            if !next.allowsCloudIntegrations { showingLinkSheet = false }
+            if !next.allowsCloudIntegrations { showingLinkSheet = false; techtreeOrders = [] }
             reloadLocalStatus()
         }
         .onChange(of: settings.offlineSessionEnforced) { _, isOffline in
-            if isOffline { showingLinkSheet = false }
+            if isOffline { showingLinkSheet = false; techtreeOrders = [] }
             reloadLocalStatus()
         }
         .sheet(isPresented: $showingLinkSheet) {
-            RegentsAccountLinkSheet(profile: profile) { showingLinkSheet = false; reloadLocalStatus() }
+            RegentsAccountLinkSheet(profile: profile) {
+                showingLinkSheet = false; reloadLocalStatus()
+                if isAllowed && (status?.connected ?? false) { Task { await refreshTechtreeOrders() } }
+            }
         }
         .confirmationDialog("Disconnect Regents Account?", isPresented: $confirmingDisconnect) {
             Button("Disconnect", role: .destructive) { Task { await disconnectAccount() } }
@@ -78,13 +109,43 @@ struct RegentsAccountSection: View {
         guard isAllowed else { notice = "Paused while Offline Session is on."; return }
         guard let client = makeClient() else { return }
         busy = true; defer { busy = false; reloadLocalStatus() }
-        do { _ = try await client.refreshSummary(profile: profile); notice = "Updated \(Date.now.formatted(date: .omitted, time: .standard))." }
-        catch { notice = error.localizedDescription }
+        do {
+            _ = try await client.refreshSummary(profile: profile)
+            techtreeOrders = (try? await client.fetchTechtreeOrders(profile: profile)) ?? techtreeOrders
+            notice = "Updated \(Date.now.formatted(date: .omitted, time: .standard))."
+        } catch { notice = error.localizedDescription }
+    }
+
+    private func refreshTechtreeOrders() async {
+        guard isAllowed else { notice = "Paused while Offline Session is on."; return }
+        guard let client = makeClient() else { return }
+        busy = true; defer { busy = false }
+        do {
+            techtreeOrders = try await client.fetchTechtreeOrders(profile: profile)
+            notice = techtreeOrders.isEmpty ? "No Techtree uplift deliveries yet." : "Loaded \(techtreeOrders.count) Techtree order(s)."
+        } catch { notice = error.localizedDescription }
+    }
+
+    private func downloadTechtreePackage(_ order: RegentsTechtreeOrder) async {
+        guard isAllowed else { notice = "Paused while Offline Session is on."; return }
+        guard let client = makeClient() else { return }
+        downloadingOrderId = order.id; defer { downloadingOrderId = nil }
+        do {
+            let saved = try await client.downloadTechtreeOrderPackage(
+                profile: profile,
+                orderId: order.id,
+                expectedSha256: order.packageSha256,
+                preferredFilename: order.packageFilename
+            )
+            downloadedByOrder[order.id] = saved
+            notice = "Verified and saved \(saved.filename) (SHA-256 \(saved.sha256.prefix(12))…) to Downloads."
+        } catch { notice = error.localizedDescription }
     }
 
     private func disconnectAccount() async {
         guard let client = makeClient() else { return }
         busy = true; defer { busy = false; reloadLocalStatus() }
+        techtreeOrders = []; downloadedByOrder = [:]
         do { notice = try await client.disconnect(profile: offline ? .localOnly : profile) ? "Disconnected and revoked on Regents." : "Local session cleared on this Mac." }
         catch { notice = error.localizedDescription }
     }

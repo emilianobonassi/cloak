@@ -36,6 +36,7 @@ pub const REGENTS_LINK_SIGN_DOMAIN: &str = "cloak-regents-link-v1";
 const SEALED_ENTROPY: &[u8] = b"sh.regents.cloak.regents-account.v1";
 const SESSION_FILENAME: &str = "regents-account.sealed";
 const MAX_REGENTS_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TECHTREE_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Frozen v1 scopes requested during QR / browser device linking.
 pub const DEFAULT_V1_SCOPES: &[&str] = &["identity:read", "devices:pair", "wallets:read"];
@@ -266,6 +267,127 @@ pub struct RegentsInboxApprovalRequest {
     #[serde(skip_serializing_if = "Option::is_none")] pub metadata: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")] pub expires_at: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegentsTechtreeOrder {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub lane: String,
+    #[serde(default)]
+    pub offer: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, alias = "payment_rail")]
+    pub payment_rail: Option<String>,
+    #[serde(default, alias = "payer_wallet")]
+    pub payer_wallet: Option<String>,
+    #[serde(default, alias = "payment_transaction_hash")]
+    pub payment_transaction_hash: Option<String>,
+    #[serde(default, alias = "preferred_model")]
+    pub preferred_model: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default, alias = "progress_percent")]
+    pub progress_percent: Option<u32>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default, alias = "requested_at")]
+    pub requested_at: Option<String>,
+    #[serde(default, alias = "delivered_at")]
+    pub delivered_at: Option<String>,
+    #[serde(default, alias = "package_ready")]
+    pub package_ready: bool,
+    #[serde(default, alias = "package_filename")]
+    pub package_filename: Option<String>,
+    #[serde(default, alias = "package_sha256")]
+    pub package_sha256: Option<String>,
+    #[serde(default, alias = "download_url")]
+    pub download_url: Option<String>,
+    #[serde(default, alias = "order_url")]
+    pub order_url: Option<String>,
+    #[serde(default, alias = "fileverse_output_url")]
+    pub fileverse_output_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegentsTechtreeOrdersResponse {
+    #[serde(default)]
+    pub orders: Vec<RegentsTechtreeOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegentsTechtreeDownloadResult {
+    pub order_id: String,
+    pub saved_path: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+}
+
+fn validate_techtree_order_id(order_id: &str) -> Result<String, RegentsAccountError> {
+    let trimmed = order_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return Err(RegentsAccountError::InvalidEndpoint("Invalid Techtree order id.".into()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_package_filename(raw: Option<&str>, order_id: &str) -> String {
+    let base = raw
+        .and_then(|s| s.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(88)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    let mut name = if trimmed.is_empty() {
+        format!("techtree-order-{}.tar.gz", &order_id[..order_id.len().min(8)])
+    } else {
+        trimmed.to_owned()
+    };
+    if !name.ends_with(".tar.gz") {
+        name.push_str(".tar.gz");
+    }
+    name
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn choose_non_colliding_path(dest_dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dest_dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = filename.strip_suffix(".tar.gz").unwrap_or(filename);
+    for idx in 2..=999u32 {
+        let next = dest_dir.join(format!("{stem}-{idx}.tar.gz"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dest_dir.join(format!(
+        "{stem}-{}.tar.gz",
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    ))
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PresencePayload {
@@ -879,6 +1001,120 @@ impl RegentsAccountManager {
         let body = serde_json::to_value(req).map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
         read_bounded_json(self.authed_request(profile, reqwest::Method::POST, "/api/v1/cloak/inbox", Some(body)).await?).await
     }
+
+    /// Lists Techtree Skill & Environment Uplift orders owned by the connected Privy account.
+    pub async fn fetch_techtree_orders(
+        &self,
+        profile: SecurityProfile,
+    ) -> Result<Vec<RegentsTechtreeOrder>, RegentsAccountError> {
+        let resp: RegentsTechtreeOrdersResponse = read_bounded_json(
+            self.authed_request(profile, reqwest::Method::GET, "/api/v1/account/techtree/orders", None).await?,
+        )
+        .await?;
+        Ok(resp.orders)
+    }
+
+    /// Downloads a verified Techtree `.tar.gz` package for `order_id` into `dest_dir`,
+    /// failing closed if `X-Package-SHA256` or `expected_sha256` does not match the payload bytes.
+    pub async fn download_techtree_order_package(
+        &self,
+        profile: SecurityProfile,
+        order_id: &str,
+        expected_sha256: Option<&str>,
+        preferred_filename: Option<&str>,
+        dest_dir: &Path,
+    ) -> Result<RegentsTechtreeDownloadResult, RegentsAccountError> {
+        assert_profile_allows_regents_account(profile)?;
+        let safe_id = validate_techtree_order_id(order_id)?;
+        let (epoch_before, session) = self.load_active_session_locked()?;
+        let path = format!("/api/v1/account/techtree/orders/{safe_id}/package");
+        let url = self.endpoint_url(&path)?;
+        let req = self
+            .client
+            .get(url)
+            .bearer_auth(&session.device_session_token)
+            .header(reqwest::header::ACCEPT, "application/gzip, application/octet-stream, */*");
+        let (status, mut resp) = self.send_checked(req).await?;
+        if status == 401 || status == 403 {
+            self.wipe_if_epoch(epoch_before);
+            return Err(RegentsAccountError::ChallengeRejected(
+                "Regents session was revoked; local token cleared.".into(),
+            ));
+        }
+        if status == 409 {
+            return Err(RegentsAccountError::Protocol(
+                "This Techtree order package is not delivered yet.".into(),
+            ));
+        }
+        if status >= 400 {
+            return Err(RegentsAccountError::Network(format!("{path} returned HTTP {status}")));
+        }
+
+        let header_sha = resp
+            .headers()
+            .get("x-package-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let header_filename = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cd| {
+                cd.split("filename=").nth(1).map(|rest| {
+                    rest.trim().trim_matches('"').split(';').next().unwrap_or("").trim().to_owned()
+                })
+            });
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_TECHTREE_PACKAGE_BYTES {
+                return Err(RegentsAccountError::Protocol(
+                    "Techtree package exceeded 32 MiB size limit.".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        let computed_sha = hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref());
+        if let Some(ref srv_sha) = header_sha
+            && srv_sha != &computed_sha
+        {
+            return Err(RegentsAccountError::Protocol(
+                "Downloaded Techtree package failed X-Package-SHA256 verification.".into(),
+            ));
+        }
+        if let Some(exp) = expected_sha256.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+            && exp != computed_sha
+        {
+            return Err(RegentsAccountError::Protocol(
+                "Downloaded Techtree package SHA-256 did not match order digest.".into(),
+            ));
+        }
+
+        std::fs::create_dir_all(dest_dir)?;
+        let filename = sanitize_package_filename(
+            preferred_filename.or(header_filename.as_deref()),
+            &safe_id,
+        );
+        let final_path = choose_non_colliding_path(dest_dir, &filename);
+        let tmp_path = dest_dir.join(format!(".{filename}.tmp"));
+        std::fs::write(&tmp_path, &bytes)?;
+        std::fs::rename(&tmp_path, &final_path)?;
+
+        let final_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&filename)
+            .to_owned();
+        Ok(RegentsTechtreeDownloadResult {
+            order_id: safe_id,
+            saved_path: final_path.to_string_lossy().into_owned(),
+            filename: final_name,
+            sha256: computed_sha,
+            size_bytes: bytes.len(),
+        })
+    }
     /// Disconnects the Regents account. Always wipes the local sealed session token first,
     /// and best-effort revokes the server token when `SecurityProfile` allows cloud integrations.
     pub async fn disconnect(&self, profile: SecurityProfile) -> Result<bool, RegentsAccountError> {
@@ -963,7 +1199,7 @@ mod tests {
                         .find(|l| l.to_ascii_lowercase().starts_with("authorization: bearer "))
                         .map(|l| l[22..].trim().to_owned());
 
-                    let (status, json_body) = 'resp: {
+                    let (status, content_type, extra_headers, raw_body): (u16, &str, String, Vec<u8>) = 'resp: {
                         let mut st = state.lock().unwrap();
                         st.request_count += 1;
                         let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -978,59 +1214,111 @@ mod tests {
                                     consumed: false,
                                     expires_at_unix: expires,
                                 });
-                                (201, serde_json::json!({
+                                (201, "application/json", String::new(), serde_json::json!({
                                     "linkId": link_id, "shortCode": "RGT-4821",
                                     "qrUrl": format!("http://127.0.0.1:{port}/link?id=lnk_test_001&c=RGT-4821"),
                                     "pollIntervalSeconds": 1, "expiresAtUnix": expires
-                                }).to_string())
+                                }).to_string().into_bytes())
                             }
                             "/api/v1/cloak/device-link/poll" => {
                                 let (lid, ver, sig) = (v["linkId"].as_str().unwrap_or(""), v["pkceVerifier"].as_str().unwrap_or(""), v["deviceSignatureB64Url"].as_str().unwrap_or(""));
-                                let Some(rec) = st.links.get_mut(lid) else { break 'resp (404, "{}".into()); };
+                                let Some(rec) = st.links.get_mut(lid) else { break 'resp (404, "application/json", String::new(), b"{}".to_vec()); };
                                 if compute_pkce_s256_challenge(ver) != rec.pkce_challenge || !verify_link_poll_signature(&rec.pub_key, lid, ver, sig) {
-                                    (403, serde_json::json!({"status": "denied"}).to_string())
+                                    (403, "application/json", String::new(), serde_json::json!({"status": "denied"}).to_string().into_bytes())
                                 } else if rec.consumed {
-                                    (403, serde_json::json!({"status": "consumed"}).to_string())
+                                    (403, "application/json", String::new(), serde_json::json!({"status": "consumed"}).to_string().into_bytes())
                                 } else if !rec.approved {
-                                    (200, serde_json::json!({"status": "pending", "expiresAtUnix": rec.expires_at_unix}).to_string())
+                                    (200, "application/json", String::new(), serde_json::json!({"status": "pending", "expiresAtUnix": rec.expires_at_unix}).to_string().into_bytes())
                                 } else {
                                     rec.consumed = true;
                                     let session_expires = rec.expires_at_unix + 86_400;
                                     let tok = "clkdev_mock_secret_token_001".to_owned();
                                     st.active_tokens.insert(tok.clone(), "did:privy:test123".into());
-                                    (200, serde_json::json!({
+                                    (200, "application/json", String::new(), serde_json::json!({
                                         "status": "approved", "deviceId": "dev_mac_01",
                                         "deviceSessionToken": tok, "sessionExpiresAtUnix": session_expires,
                                         "account": mock_account_json(false, 1796614700)
-                                    }).to_string())
+                                    }).to_string().into_bytes())
                                 }
                             }
                             "/api/v1/cloak/account/summary" => {
                                 if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) {
-                                    (200, mock_account_json(true, 1796614900).to_string())
+                                    (200, "application/json", String::new(), mock_account_json(true, 1796614900).to_string().into_bytes())
                                 } else {
-                                    (401, "{}".into())
+                                    (401, "application/json", String::new(), b"{}".to_vec())
                                 }
                             }
                             "/api/v1/cloak/presence" if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) => {
-                                (200, serde_json::json!({"ok": true, "activeAtKeyboard": v["activeAtKeyboard"]}).to_string())
+                                (200, "application/json", String::new(), serde_json::json!({"ok": true, "activeAtKeyboard": v["activeAtKeyboard"]}).to_string().into_bytes())
                             }
                             "/api/v1/cloak/directory" if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) => {
-                                (200, serde_json::json!({"privyUserId": "did:privy:test123", "desktopActiveAtKeyboard": true, "cloakDesktops": [{"deviceId": "dev_mac_01", "platform": "macos", "label": "MacBook", "boxPubKeyB64Url": "mockBox", "tailscaleOrigin": "https://mac.tailnet.ts.net:8443", "fingerprint": "0123456789abcdef", "activeAtKeyboard": true, "lastSeenAtUnix": 1796614900}], "cloudSprites": [{"id": 7, "spriteName": "dev-sprite", "url": "https://dev.sprites.dev", "status": "stopped", "observedAt": "2026-12-09T14:00:00Z", "wakeOnOpenOnly": true}], "siwaAgents": [{"id": "agt_1", "name": "Hermes", "harness": "hermes", "wallet": "0x1111111111111111111111111111111111111111", "lastContactAt": null}]}).to_string())
+                                (200, "application/json", String::new(), serde_json::json!({"privyUserId": "did:privy:test123", "desktopActiveAtKeyboard": true, "cloakDesktops": [{"deviceId": "dev_mac_01", "platform": "macos", "label": "MacBook", "boxPubKeyB64Url": "mockBox", "tailscaleOrigin": "https://mac.tailnet.ts.net:8443", "fingerprint": "0123456789abcdef", "activeAtKeyboard": true, "lastSeenAtUnix": 1796614900}], "cloudSprites": [{"id": 7, "spriteName": "dev-sprite", "url": "https://dev.sprites.dev", "status": "stopped", "observedAt": "2026-12-09T14:00:00Z", "wakeOnOpenOnly": true}], "siwaAgents": [{"id": "agt_1", "name": "Hermes", "harness": "hermes", "wallet": "0x1111111111111111111111111111111111111111", "lastContactAt": null}]}).to_string().into_bytes())
                             }
                             "/api/v1/cloak/inbox" if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) => {
                                 let item = serde_json::json!({"id": "inb_01", "kind": v["kind"].as_str().unwrap_or("cloak_approval"), "approvalKind": v["approvalKind"].as_str().or(Some("secret_tripwire")), "machineId": "dev_mac_01", "machineName": "MacBook", "title": v["title"].as_str().unwrap_or("Private Data Mask"), "summary": v["summary"].as_str().unwrap_or("Blocked key"), "status": "pending", "pushSuppressedReason": "desktop_keyboard_active", "createdAt": "2026-12-09T14:00:00Z"});
-                                if req.starts_with("POST ") { (201, serde_json::json!({"item": item, "suppressMobilePush": true}).to_string()) } else { (200, serde_json::json!({"desktopActiveAtKeyboard": true, "items": [item]}).to_string()) }
+                                if req.starts_with("POST ") { (201, "application/json", String::new(), serde_json::json!({"item": item, "suppressMobilePush": true}).to_string().into_bytes()) } else { (200, "application/json", String::new(), serde_json::json!({"desktopActiveAtKeyboard": true, "items": [item]}).to_string().into_bytes()) }
+                            }
+                            "/api/v1/account/techtree/orders" if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) => {
+                                let payload = b"mock-gzip-tempo-skill-uplift";
+                                let sha = hex_lower(digest::digest(&digest::SHA256, payload).as_ref());
+                                (200, "application/json", String::new(), serde_json::json!({
+                                    "orders": [{
+                                        "id": "11111111-1111-4111-8111-111111111111",
+                                        "title": "Tempo MPP Skill Uplift",
+                                        "lane": "skills",
+                                        "offer": "skills-pilot-x402-v1",
+                                        "state": "delivered",
+                                        "active": false,
+                                        "payment_rail": "tempo_mpp",
+                                        "payer_wallet": "0x1111111111111111111111111111111111111111",
+                                        "payment_transaction_hash": "0xabc",
+                                        "preferred_model": "gemini-4-neon",
+                                        "stage": "Delivered",
+                                        "progress_percent": 100,
+                                        "verdict": "improved",
+                                        "requested_at": "2026-12-15T00:00:00Z",
+                                        "delivered_at": "2026-12-15T00:10:00Z",
+                                        "package_ready": true,
+                                        "package_filename": "tempo-mpp-skill-uplift-11111111.tar.gz",
+                                        "package_sha256": sha,
+                                        "download_url": format!("http://127.0.0.1:{port}/api/v1/account/techtree/orders/11111111-1111-4111-8111-111111111111/package"),
+                                        "web_download_path": "/techtree/account/orders/11111111-1111-4111-8111-111111111111/package",
+                                        "order_url": format!("http://127.0.0.1:{port}/techtree/account/orders/11111111-1111-4111-8111-111111111111")
+                                    }]
+                                }).to_string().into_bytes())
+                            }
+                            "/api/v1/account/techtree/orders/11111111-1111-4111-8111-111111111111/package"
+                                if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) =>
+                            {
+                                let payload = b"mock-gzip-tempo-skill-uplift".to_vec();
+                                let sha = hex_lower(digest::digest(&digest::SHA256, &payload).as_ref());
+                                (
+                                    200,
+                                    "application/gzip",
+                                    format!("X-Package-SHA256: {sha}\r\nContent-Disposition: attachment; filename=\"tempo-mpp-skill-uplift.tar.gz\"\r\n"),
+                                    payload,
+                                )
+                            }
+                            "/api/v1/account/techtree/orders/22222222-2222-4222-8222-222222222222/package"
+                                if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) =>
+                            {
+                                (
+                                    200,
+                                    "application/gzip",
+                                    "X-Package-SHA256: 0000000000000000000000000000000000000000000000000000000000000000\r\n".to_owned(),
+                                    b"tampered-bytes".to_vec(),
+                                )
                             }
                             "/api/v1/cloak/device-link/revoke" => {
                                 if let Some(tok) = auth { st.active_tokens.remove(&tok); }
-                                (200, serde_json::json!({"revoked": true}).to_string())
+                                (200, "application/json", String::new(), serde_json::json!({"revoked": true}).to_string().into_bytes())
                             }
-                            _ => (404, "{}".into()),
+                            _ => (404, "application/json", String::new(), b"{}".to_vec()),
                         }
                     };
-                    let resp = format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}", json_body.len());
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let head = format!("HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n", raw_body.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&raw_body).await;
                 });
             }
         });
@@ -1164,5 +1452,69 @@ mod tests {
         assert!(matches!(mgr.fetch_directory(SecurityProfile::PrivateCloud).await, Err(RegentsAccountError::ChallengeExpired)));
         assert_eq!(state.lock().unwrap().request_count, reqs_before);
         assert!(!dir.path().join(SESSION_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn lists_and_downloads_verified_techtree_packages_with_sha256_and_profile_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl_dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(MockLinkState::default()));
+        let mgr = test_mgr(dir.path(), &spawn_mock_regents_server(state.clone()).await);
+
+        let pending = mgr.start_device_link(SecurityProfile::PrivateCloud, "Linux Box", "linux", "0.11.1").await.unwrap();
+        state.lock().unwrap().links.get_mut("lnk_test_001").unwrap().approved = true;
+        assert!(matches!(mgr.poll_device_link(SecurityProfile::PrivateCloud, &pending).await.unwrap(), DeviceLinkPollStatus::Approved { .. }));
+
+        // Restricted profiles make zero network requests.
+        let reqs_before = state.lock().unwrap().request_count;
+        for blocked in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
+            assert!(matches!(mgr.fetch_techtree_orders(blocked).await, Err(RegentsAccountError::ProfileBlocked(_))));
+            assert!(matches!(
+                mgr.download_techtree_order_package(blocked, "11111111-1111-4111-8111-111111111111", None, None, dl_dir.path()).await,
+                Err(RegentsAccountError::ProfileBlocked(_))
+            ));
+        }
+        assert_eq!(state.lock().unwrap().request_count, reqs_before);
+
+        // Fetch orders and verify SHA-256 download.
+        let orders = mgr.fetch_techtree_orders(SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].payment_rail.as_deref(), Some("tempo_mpp"));
+        assert!(orders[0].package_ready);
+
+        let result = mgr
+            .download_techtree_order_package(
+                SecurityProfile::PrivateCloud,
+                &orders[0].id,
+                orders[0].package_sha256.as_deref(),
+                orders[0].package_filename.as_deref(),
+                dl_dir.path(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.sha256, orders[0].package_sha256.clone().unwrap());
+        assert_eq!(fs::read(&result.saved_path).unwrap(), b"mock-gzip-tempo-skill-uplift");
+
+        // Mismatched X-Package-SHA256 must fail closed and write no file.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let err = mgr
+            .download_techtree_order_package(
+                SecurityProfile::PrivateCloud,
+                "22222222-2222-4222-8222-222222222222",
+                None,
+                Some("bad.tar.gz"),
+                bad_dir.path(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RegentsAccountError::Protocol(_)));
+        assert_eq!(fs::read_dir(bad_dir.path()).unwrap().count(), 0);
+
+        // Path-traversal order ID must be rejected locally.
+        let bad_id = mgr
+            .download_techtree_order_package(SecurityProfile::PrivateCloud, "../etc/passwd", None, None, bad_dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_id, RegentsAccountError::InvalidEndpoint(_)));
     }
 }

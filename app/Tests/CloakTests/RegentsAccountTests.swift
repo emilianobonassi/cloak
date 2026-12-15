@@ -1,4 +1,5 @@
 @testable import CloakChat
+import CryptoKit
 import Foundation
 import Testing
 private final class InMemoryRegentsStorage: RegentsAccountSessionStorage, @unchecked Sendable {
@@ -130,6 +131,28 @@ private actor MockRegentsTransport: RegentsAccountTransport {
                 return RegentsHTTPResponse(statusCode: 201, body: Data("{\"item\":\(item),\"suppressMobilePush\":true}".utf8))
             }
             return RegentsHTTPResponse(statusCode: 200, body: Data("{\"desktopActiveAtKeyboard\":true,\"items\":[\(item)]}".utf8))
+        }
+        if path.hasSuffix("/account/techtree/orders") {
+            let payload = Data("swift-mock-base-x402-package".utf8)
+            let sha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            let json = #"{"orders":[{"id":"11111111-1111-4111-8111-111111111111","title":"Base x402 Skill Uplift","lane":"skills","offer":"skills-pilot-x402-v1","state":"delivered","active":false,"payment_rail":"base_x402","payer_wallet":"0x2222222222222222222222222222222222222222","preferred_model":"gemini-4-neon","stage":"Delivered","progress_percent":100,"verdict":"improved","package_ready":true,"package_filename":"base-x402-skill.tar.gz","package_sha256":"\#(sha)"}]}"#
+            return RegentsHTTPResponse(statusCode: 200, body: Data(json.utf8))
+        }
+        if path.hasSuffix("/account/techtree/orders/11111111-1111-4111-8111-111111111111/package") {
+            let payload = Data("swift-mock-base-x402-package".utf8)
+            let sha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            return RegentsHTTPResponse(
+                statusCode: 200,
+                body: payload,
+                headers: ["x-package-sha256": sha, "content-disposition": "attachment; filename=\"base-x402-skill.tar.gz\""]
+            )
+        }
+        if path.hasSuffix("/account/techtree/orders/22222222-2222-4222-8222-222222222222/package") {
+            return RegentsHTTPResponse(
+                statusCode: 200,
+                body: Data("tampered-swift-package".utf8),
+                headers: ["x-package-sha256": String(repeating: "0", count: 64)]
+            )
         }
         return RegentsHTTPResponse(statusCode: 404, body: Data("{}".utf8))
     }
@@ -264,5 +287,57 @@ struct RegentsAccountTests {
         await transport.configure(onSummary: { try? storage.clear() })
         do { _ = try await client.refreshSummary(profile: .privateCloud); Issue.record("Expected challengeRejected") } catch RegentsAccountError.challengeRejected {}
         #expect(try storage.load() == nil)
+    }
+
+    @Test("Lists Techtree uplift orders and downloads SHA-256 verified .tar.gz packages on macOS")
+    func techtreeOrdersAndVerifiedPackageDownload() async throws {
+        let storage = InMemoryRegentsStorage(), transport = MockRegentsTransport()
+        let client = try RegentsAccountClient(storage: storage, transport: transport, nowUnix: { 2_000_000_000 })
+        let pending = try await client.startDeviceLink(profile: .privateCloud, deviceLabel: "MacBook Pro", cloakVersion: "0.11.1")
+        await transport.setApproved(true)
+        _ = try await client.pollDeviceLink(profile: .privateCloud, pending: pending)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloak-techtree-dl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let reqsBefore = await transport.requestCount
+        for restricted in [SecurityProfile.localOnly, .anonCloud] {
+            do { _ = try await client.fetchTechtreeOrders(profile: restricted); Issue.record("Expected profileBlocked") } catch RegentsAccountError.profileBlocked {}
+            do {
+                _ = try await client.downloadTechtreeOrderPackage(
+                    profile: restricted,
+                    orderId: "11111111-1111-4111-8111-111111111111",
+                    destinationDirectory: tmpDir
+                )
+                Issue.record("Expected profileBlocked")
+            } catch RegentsAccountError.profileBlocked {}
+        }
+        #expect(await transport.requestCount == reqsBefore)
+
+        let orders = try await client.fetchTechtreeOrders(profile: .privateCloud)
+        #expect(orders.count == 1)
+        #expect(orders[0].paymentRail == "base_x402")
+        #expect(orders[0].packageReady == true)
+
+        let downloaded = try await client.downloadTechtreeOrderPackage(
+            profile: .privateCloud,
+            orderId: orders[0].id,
+            expectedSha256: orders[0].packageSha256,
+            preferredFilename: orders[0].packageFilename,
+            destinationDirectory: tmpDir
+        )
+        #expect(downloaded.sha256 == orders[0].packageSha256)
+        #expect(try Data(contentsOf: downloaded.savedURL) == Data("swift-mock-base-x402-package".utf8))
+
+        let badDir = tmpDir.appendingPathComponent("bad", isDirectory: true)
+        do {
+            _ = try await client.downloadTechtreeOrderPackage(
+                profile: .privateCloud,
+                orderId: "22222222-2222-4222-8222-222222222222",
+                destinationDirectory: badDir
+            )
+            Issue.record("Expected SHA-256 mismatch error")
+        } catch RegentsAccountError.protocolError {}
+        #expect(!FileManager.default.fileExists(atPath: badDir.path))
     }
 }

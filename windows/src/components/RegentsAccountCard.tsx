@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowUpRight, Globe, Laptop, QrCode, RefreshCw, ShieldCheck, Smartphone, Unlink } from "lucide-react";
+import { ArrowUpRight, Download, Globe, Laptop, QrCode, RefreshCw, ShieldCheck, Smartphone, Unlink } from "lucide-react";
 import { StatusPill } from "./Controls";
 import { CopyableField, ItemRow, PaginatedList, QrPairingModal, RefreshButton, SectionCard, StatusNote, SubtlePanel, useQuoteCountdown } from "./primitives";
 import { errText, shortMiddle } from "../lib/format";
 import { useKeyedAsync, usePolling, useSeqGuard } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { isRegentsAccountAllowed } from "../lib/regentsGuard";
-import type { PendingDeviceLinkDto, RegentsAccountStatusDto, SecurityProfile } from "../types/cloak";
+import type { PendingDeviceLinkDto, RegentsAccountStatusDto, RegentsTechtreeDownloadResultDto, RegentsTechtreeOrderDto, SecurityProfile } from "../types/cloak";
+
+const RAIL_LABELS: Record<string, string> = {
+  base_x402: "Base x402",
+  tempo_mpp: "Tempo MPP",
+  arc_x402: "Arc x402",
+  arc_mpp: "Arc MPP",
+  stripe_mpp: "Stripe MPP",
+  stripe_checkout: "Stripe",
+};
 
 const POLL_FAIL: Record<string, string> = {
   denied: "The link request was declined. Generate a new code to try again.",
@@ -21,12 +30,18 @@ const DeviceIcon = ({ platform }: { platform: string }) => {
 export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = false, onOpenConnections, onAnnounce }: { securityProfile: SecurityProfile; offlineSessionEnforced?: boolean; onOpenConnections?: () => void; onAnnounce: (msg: string) => void }) {
   const [status, setStatus] = useState<RegentsAccountStatusDto | null>(null), [sheetOpen, setSheetOpen] = useState(false);
   const [pending, setPending] = useState<PendingDeviceLinkDto | null>(null), [sheetError, setSheetError] = useState<string | null>(null);
+  const [techtreeOrders, setTechtreeOrders] = useState<RegentsTechtreeOrderDto[]>([]);
+  const [downloadedByOrder, setDownloadedByOrder] = useState<Record<string, RegentsTechtreeDownloadResultDto>>({});
   const act = useKeyedAsync(), linkSeq = useSeqGuard();
 
+  const loadTechtreeOrders = useCallback(async () => {
+    try { setTechtreeOrders(await cloakIpc.listRegentsTechtreeOrders()); } catch { /* keep last */ }
+  }, []);
   const loadStatus = useCallback(async () => { try { setStatus(await cloakIpc.getRegentsAccountState()); } catch { /* keep last */ } }, []);
-  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); } }, [securityProfile, offlineSessionEnforced, loadStatus, linkSeq]);
+  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); setTechtreeOrders([]); } }, [securityProfile, offlineSessionEnforced, loadStatus, linkSeq]);
 
   const allowed = isRegentsAccountAllowed(securityProfile, status?.allowedInCurrentProfile, offlineSessionEnforced);
+  useEffect(() => { if (allowed && status?.connected) void loadTechtreeOrders(); }, [allowed, status?.connected, loadTechtreeOrders]);
   const { expired: isExpired } = useQuoteCountdown(sheetOpen ? pending?.expiresAtUnix : null);
   usePolling(Boolean(allowed && sheetOpen && pending && !isExpired), pending ? Math.max(2000, Math.min(5000, pending.pollIntervalSeconds * 1000)) : 2000, async () => {
     const seq = linkSeq.next();
@@ -54,7 +69,18 @@ export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = f
     });
   };
   const closeSheet = () => { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); };
-  const runCard = (kind: "refresh" | "disconnect", fn: () => Promise<RegentsAccountStatusDto>, msg: string) => void act.run(kind, async () => { setStatus(await fn()); onAnnounce(msg); });
+  const runCard = (kind: "refresh" | "disconnect", fn: () => Promise<RegentsAccountStatusDto>, msg: string) => void act.run(kind, async () => {
+    const next = await fn();
+    setStatus(next);
+    if (kind === "refresh" && next.connected) await loadTechtreeOrders();
+    if (kind === "disconnect") { setTechtreeOrders([]); setDownloadedByOrder({}); }
+    onAnnounce(msg);
+  });
+  const downloadOrderPackage = (order: RegentsTechtreeOrderDto) => void act.run(`dl:${order.id}`, async () => {
+    const saved = await cloakIpc.downloadRegentsTechtreePackage(order.id, order.packageSha256 ?? null, order.packageFilename ?? null);
+    setDownloadedByOrder((prev) => ({ ...prev, [order.id]: saved }));
+    onAnnounce(`Verified and saved ${saved.filename} (${saved.sha256.slice(0, 12)}…) to ${saved.savedPath}.`);
+  });
   const account = status?.connected ? status.account : null;
 
   return (
@@ -93,6 +119,51 @@ export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = f
                 <PaginatedList items={account.linkedWallets} as="div" className="space-y-1" renderItem={(w) => <CopyableField key={`${w.chainType}-${w.address}`} label={`${w.chainType} · Read-only`} value={w.address} display={shortMiddle(w.address, 10, 8)} onAnnounce={onAnnounce} />} />
               </div>
             )}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <p className="text-[12px] font-medium text-sec">Techtree Skill &amp; Environment Uplift deliveries</p>
+                <button type="button" className="cloak-btn-secondary text-[11px] px-2 py-0.5" disabled={!allowed || act.isBusy("orders")} onClick={() => void act.run("orders", loadTechtreeOrders)}>
+                  {act.isBusy("orders") ? "Checking…" : "Check deliveries"}
+                </button>
+              </div>
+              {techtreeOrders.length === 0 ? (
+                <p className="text-[11.5px] text-muted">Paid Base x402 and Tempo MPP Skill uplift deliverables for this Privy account appear here ready to download.</p>
+              ) : (
+                <PaginatedList items={techtreeOrders} className="space-y-1.5" renderItem={(order) => {
+                  const saved = downloadedByOrder[order.id];
+                  const railLabel = order.paymentRail ? (RAIL_LABELS[order.paymentRail] ?? order.paymentRail) : order.lane;
+                  return (
+                    <li key={order.id}>
+                      <ItemRow
+                        className="cloak-subtle px-3 py-2"
+                        primary={<span className="text-[12.5px] font-medium">{order.title}</span>}
+                        secondary={
+                          <span className="text-[11.5px] text-muted">
+                            {railLabel} · {order.verdict ?? order.state}
+                            {saved ? ` · Saved to ${saved.savedPath}` : ""}
+                          </span>
+                        }
+                        actions={
+                          order.packageReady ? (
+                            <button
+                              type="button"
+                              className="cloak-btn-primary inline-flex items-center gap-1.5 text-[11.5px]"
+                              disabled={!allowed || act.isBusy(`dl:${order.id}`)}
+                              onClick={() => downloadOrderPackage(order)}
+                            >
+                              <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                              {act.isBusy(`dl:${order.id}`) ? "Verifying…" : (saved ? "Download again" : "Download .tar.gz")}
+                            </button>
+                          ) : (
+                            <StatusPill tone="amber">{order.stage ?? order.state}</StatusPill>
+                          )
+                        }
+                      />
+                    </li>
+                  );
+                }} />
+              )}
+            </div>
             <p className="text-[11.5px] text-muted">Your Regents Account stays strictly separate from Cloak Private Funds, Anonymous Cloud, and Local Library keys.</p>
           </div>
         ) : (
