@@ -1,7 +1,6 @@
 import AppKit
 import CloakChat
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct PoidhWorkspaceView: View {
     let store: PoidhStore
@@ -71,10 +70,8 @@ struct PoidhBrowser: View {
     @State private var activeTab: PoidhWorkspaceTab = .discover
     @State private var activeActionSheet: PoidhActionSheetMode?
     @State private var lightboxItem: PoidhMediaPreviewItem?
-    @State private var visibleLimit = 48
-    @State private var indexedClaimsLimit = 12
     @State private var compactCompareIndex = 0
-    @State private var commentLimits: [PoidhID: Int] = [:]
+    @State private var claimsQueries: [PoidhID: String] = [:]
     @State private var expandedBodies: Set<String> = []
     @State private var dropTargeted = false
 
@@ -93,7 +90,7 @@ struct PoidhBrowser: View {
             dates.append(staleAt)
         }
         let deadlines = (review.isEmpty ? store.results : review)
-            .compactMap { $0.stage == .voting && !$0.detailUnavailable ? $0.voteDeadline : nil }
+            .compactMap { resolvedStage(for: $0) == .voting && !$0.detailUnavailable ? resolvedVoteDeadline(for: $0) : nil }
             .filter { $0 > now }
         if let nextDeadline = deadlines.min() { dates.append(nextDeadline) }
         return dates.sorted()
@@ -114,7 +111,8 @@ struct PoidhBrowser: View {
                     if activeTab == .discover && !review.isEmpty {
                         if compact && review.count == 2 {
                             Picker("Compare bounty", selection: $compactCompareIndex) {
-                                Text("Pinned").tag(0); Text("Focused").tag(1)
+                                Text("Pinned").tag(0)
+                                Text("Focused").tag(1)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
@@ -141,6 +139,7 @@ struct PoidhBrowser: View {
                                 networkNotice: networkNotice,
                                 onInspectBountyLink: { link in
                                     activeTab = .discover
+                                    store.focus = nil
                                     store.query = link
                                     if case .success(let id) = store.lookup, networkNotice == nil {
                                         store.start(.detail(id))
@@ -154,7 +153,8 @@ struct PoidhBrowser: View {
                                 policy: policy,
                                 networkNotice: networkNotice,
                                 onCreateNew: { activeActionSheet = .createBounty(draft: nil) },
-                                onOpenDraft: { draft in activeActionSheet = .createBounty(draft: draft) }
+                                onOpenDraft: { draft in activeActionSheet = .createBounty(draft: draft) },
+                                onOpenWallet: { activeTab = .wallet }
                             )
                         case .wallet:
                             PoidhWalletTabView(
@@ -172,13 +172,8 @@ struct PoidhBrowser: View {
             }
         }
         .buttonStyle(.cloakPush)
-        .onChange(of: store.query) { _, _ in visibleLimit = 48 }
-        .onChange(of: store.network) { _, _ in visibleLimit = 48 }
-        .onChange(of: store.kindFilter) { _, _ in visibleLimit = 48 }
-        .onChange(of: store.albumFilter) { _, _ in visibleLimit = 48 }
         .onChange(of: store.focus) { _, _ in
             compactCompareIndex = 0
-            indexedClaimsLimit = 12
             store.clearProof()
         }
         .onChange(of: policy) { _, _ in store.clearProof() }
@@ -194,7 +189,8 @@ struct PoidhBrowser: View {
                 policy: policy,
                 connection: connection,
                 readLiveContext: readLiveContext,
-                onOpenPinningSetup: { activeTab = .wallet }
+                onOpenPinningSetup: { activeTab = .wallet },
+                onOpenPrivateFunds: onOpenPrivateFunds
             )
         }
         .sheet(item: $lightboxItem) { item in
@@ -221,6 +217,7 @@ struct PoidhBrowser: View {
             }
         } else if let id = try? PoidhID(link: target) {
             activeTab = .discover
+            store.focus = nil
             store.start(.detail(id))
         }
     }
@@ -250,8 +247,8 @@ struct PoidhBrowser: View {
                     if busy {
                         ProgressView().controlSize(.small)
                         Button("Cancel") { store.cancel() }.fixedSize()
-                    } else if !inspecting && networkNotice == nil {
-                        if activeTab == .discover && !store.isLink {
+                    } else if !inspecting {
+                        if activeTab == .discover && !store.isLink && networkNotice == nil {
                             Button {
                                 store.start(.recent)
                             } label: {
@@ -260,10 +257,11 @@ struct PoidhBrowser: View {
                             .fixedSize()
                             .accessibilityIdentifier("cloak.poidh.load")
                         }
+                        let offlineDraft = networkNotice != nil || store.walletStatus?.configured != true
                         Button {
                             activeActionSheet = .createBounty(draft: nil)
                         } label: {
-                            Label("New Bounty", systemImage: "plus")
+                            Label(offlineDraft ? "Draft Bounty" : "New Bounty", systemImage: "plus")
                         }
                         .buttonStyle(.cloakProminent)
                         .fixedSize()
@@ -433,15 +431,18 @@ struct PoidhBrowser: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityIdentifier("cloak.poidh.search")
                 } trailing: {
-                    HStack(spacing: 8) {
+                    TMFlowLayout(spacing: 8) {
                         if !store.search.isEmpty {
                             Button("Clear") { store.query = ""; store.failure = nil }.fixedSize()
                         }
                         if store.isLink {
                             if case .success(let id) = store.lookup, networkNotice == nil {
-                                Button("Open \(id.label)") { store.start(.detail(id)) }
-                                    .buttonStyle(.cloakProminent)
-                                    .fixedSize()
+                                Button("Open \(id.label)") {
+                                    store.focus = nil
+                                    store.start(.detail(id))
+                                }
+                                .buttonStyle(.cloakProminent)
+                                .fixedSize()
                             }
                         } else {
                             Picker("Network", selection: $store.network) {
@@ -460,6 +461,16 @@ struct PoidhBrowser: View {
                 }
 
                 if !store.isLink {
+                    let albums: [String] = {
+                        var list = Array(store.availableAlbums.prefix(8))
+                        if let active = store.albumFilter,
+                           !list.contains(where: { $0.caseInsensitiveCompare(active) == .orderedSame })
+                        {
+                            list.insert(active, at: 0)
+                        }
+                        return list
+                    }()
+                    let hasFilters = !store.search.isEmpty || store.network != nil || store.kindFilter != .all || store.albumFilter != nil
                     TMFlowLayout(spacing: 8, lineSpacing: 6) {
                         Picker("Kind filter", selection: $store.kindFilter) {
                             ForEach(PoidhKindFilter.allCases) { filter in
@@ -470,14 +481,14 @@ struct PoidhBrowser: View {
                         .labelsHidden()
                         .controlSize(.small)
                         .fixedSize()
-                        if !store.availableAlbums.isEmpty {
+                        if !albums.isEmpty {
                             Divider().frame(height: 16)
-                            ForEach(store.availableAlbums.prefix(8), id: \.self) { album in
-                                let on = store.albumFilter == album
+                            ForEach(albums, id: \.self) { album in
+                                let on = store.albumFilter?.caseInsensitiveCompare(album) == .orderedSame
                                 Button {
                                     store.albumFilter = on ? nil : album
                                 } label: {
-                                    Text("/\(album)")
+                                    Text(on ? "/\(album) ×" : "/\(album)")
                                         .font(.caption.weight(on ? .semibold : .regular))
                                         .foregroundStyle(on ? Color.primary : Color.secondary)
                                         .lineLimit(1)
@@ -498,6 +509,9 @@ struct PoidhBrowser: View {
                                 .help("/\(album)")
                             }
                         }
+                        if hasFilters {
+                            Button("Reset", action: resetFilters).controlSize(.small).fixedSize()
+                        }
                     }
                 }
             }
@@ -517,6 +531,7 @@ struct PoidhBrowser: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .help(pin.displayTitle)
                         }
                     }
                 } trailing: {
@@ -539,12 +554,28 @@ struct PoidhBrowser: View {
 
             Divider()
 
+            if let ws = store.walletStatus, !ws.configured {
+                discoverSetupStrip(
+                    "Browsing works without a wallet. Create a local POIDH EOA to claim bounties, "
+                        + "post on chain, or approve agent proposals."
+                ) {
+                    PoidhCreateWalletButton(store: store, policy: policy, prominent: false, small: true)
+                }
+            } else if store.allLoadedBalancesZero {
+                discoverSetupStrip(
+                    "Your POIDH wallet has 0 ETH across checked chains — fund it on Base or Arbitrum "
+                        + "(gas <$0.01) to submit claims or post bounties."
+                ) {
+                    Button("Open Wallet & Fund…") { activeTab = .wallet }.controlSize(.small).fixedSize()
+                }
+            }
+
             if store.isLink {
                 linkNotice.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let page = store.page {
                 let results = store.results
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         if results.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(page.rows.isEmpty
@@ -553,12 +584,7 @@ struct PoidhBrowser: View {
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                                 if !page.rows.isEmpty {
-                                    Button("Clear filters") {
-                                        store.query = ""
-                                        store.network = nil
-                                        store.kindFilter = .all
-                                        store.albumFilter = nil
-                                    }
+                                    Button("Clear filters", action: resetFilters)
                                 }
                             }
                             .padding(.vertical, 24)
@@ -580,7 +606,7 @@ struct PoidhBrowser: View {
                                 ? [GridItem(.flexible())]
                                 : [GridItem(.adaptive(minimum: 320, maximum: 540), spacing: 12)]
                             LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-                                ForEach(results.prefix(visibleLimit)) { bounty in
+                                ForEach(results) { bounty in
                                     PoidhBountyCard(
                                         bounty: bounty,
                                         ethUsdRate: store.ethUsdRates[bounty.id.network]?.priceUsd ?? store.primaryEthUsdRate,
@@ -597,8 +623,6 @@ struct PoidhBrowser: View {
                                     )
                                 }
                             }
-
-                            PagedListFooter(total: results.count, visible: $visibleLimit, step: 48, noun: "bounties")
 
                             if let cursor = page.nextCursor, networkNotice == nil {
                                 HStack {
@@ -648,10 +672,6 @@ struct PoidhBrowser: View {
     // MARK: - Bounty Inspector (Auto-Hydrated, Visual Claims Gallery, Full Discussion, Proof Airlock)
 
     private func inspector(_ bounty: PoidhBounty, compact: Bool, now: Date) -> some View {
-        let commentLimitBinding = Binding(
-            get: { commentLimits[bounty.id] ?? 20 },
-            set: { commentLimits[bounty.id] = $0 }
-        )
         let rate = store.ethUsdRates[bounty.id.network]?.priceUsd ?? store.primaryEthUsdRate
         let usdLabel = PoidhMoney.usdLabel(amountWei: bounty.amountWei, indexedPriceUsd: bounty.priceUsd, ethUsdRate: rate)
 
@@ -662,14 +682,7 @@ struct PoidhBrowser: View {
                         PoidhChainDot(network: bounty.id.network)
                         stagePill(bounty, now: now)
                         CalmStatusLabel(bounty.kind, bounty.multiplayer ? .working : .off).fixedSize()
-                        if let album = bounty.album {
-                            Text("/\(album)")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                        }
+                        if let album = bounty.album { PoidhAlbumTag(album: album) }
                         if let v = store.verifications[bounty.id] {
                             CalmStatusLabel(
                                 v.status == "verified" ? "Verified on \(bounty.id.network.name)" : (v.status == "mismatch" ? "Chain mismatch" : "Not on chain"),
@@ -715,7 +728,7 @@ struct PoidhBrowser: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     if let v = store.verifications[bounty.id], v.status != "verified" {
                         ForEach(Array(v.mismatches.enumerated()), id: \.offset) { _, msg in
                             InlineNoticeBanner(msg, tone: .attention)
@@ -762,23 +775,29 @@ struct PoidhBrowser: View {
                         }
                     }
 
-                    if bounty.stage == .open && !bounty.detailUnavailable {
-                        proofAirlockStrip(bounty)
+                    let effectiveStage = resolvedStage(for: bounty)
+                    let isIssuer = isPoidhIssuerWallet(bounty)
+                    if effectiveStage == .open && !bounty.detailUnavailable {
+                        if isIssuer {
+                            issuerGuidanceStrip(bounty)
+                        } else {
+                            proofAirlockStrip(bounty)
+                        }
                     }
 
                     if !bounty.indexedClaims.isEmpty {
-                        claimsGallerySection(bounty, compact: compact)
+                        claimsGallerySection(bounty, effectiveStage: effectiveStage, compact: compact)
                     }
 
                     if let claimsPage = store.claimPages[bounty.id],
                        bounty.indexedClaims.isEmpty || claimsPage.items.count > bounty.indexedClaims.count || claimsPage.hasMore
                     {
-                        onChainClaimsFallbackSection(bounty, page: claimsPage)
+                        onChainClaimsFallbackSection(bounty, effectiveStage: effectiveStage, page: claimsPage)
                     }
 
                     if !bounty.comments.isEmpty {
                         Divider()
-                        PoidhCommentsSection(comments: bounty.comments, visibleLimit: commentLimitBinding)
+                        PoidhCommentsSection(comments: bounty.comments, now: now)
                     }
                 }
                 .frame(maxWidth: 820, alignment: .leading)
@@ -800,6 +819,44 @@ struct PoidhBrowser: View {
     }
 
     // MARK: - Proof Airlock + Local Vision Proof Coach
+
+    @ViewBuilder
+    private func issuerGuidanceStrip(_ bounty: PoidhBounty) -> some View {
+        let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
+        let loadingClaims = store.loadingClaimsIDs.contains(bounty.id)
+        let moreClaims = store.claimPages[bounty.id]?.hasMore == true
+        VStack(alignment: .leading, spacing: 6) {
+            Label("You Created This Bounty", systemImage: "person.badge.shield.checkmark")
+                .font(.subheadline.weight(.semibold))
+            Text(
+                bounty.multiplayer && hasExternal
+                    ? "External contributors joined this open pool — pick a claim below to start a "
+                        + "48-hour stake-weighted vote, or cancel to refund contributors."
+                    : "Issuers cannot claim their own bounty. Review proofs below to accept a winner directly, or cancel to refund."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            if loadingClaims {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Matching on-chain claim IDs so winner/vote actions unlock…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if moreClaims && networkNotice == nil {
+                Button("Load more on-chain claims to match all proofs") {
+                    Task { await store.loadOnChainClaims(for: bounty.id, policy: readLiveContext().policy, loadMore: true) }
+                }
+                .controlSize(.small)
+                .disabled(busy)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
 
     @ViewBuilder
     private func proofAirlockStrip(_ bounty: PoidhBounty) -> some View {
@@ -876,12 +933,7 @@ struct PoidhBrowser: View {
             if report.ready {
                 TMFlowLayout(spacing: 8) {
                     Button("Submit Claim with This File…") {
-                        activeActionSheet = .createClaim(
-                            id: bounty.id,
-                            title: bounty.displayTitle,
-                            initialProofURL: store.pinnedArtifact?.metadataUri,
-                            initialFilePath: sourcePath
-                        )
+                        openCreateClaimSheet(for: bounty, attachedPath: sourcePath)
                     }
                     .buttonStyle(.cloakProminent)
                     .controlSize(.small)
@@ -902,9 +954,12 @@ struct PoidhBrowser: View {
                             Label("Grade with Local Vision", systemImage: "eye")
                         }
                         .controlSize(.small)
-                        .disabled(busy)
+                        .disabled(busy || !chatAvailable)
                         .fixedSize()
-                        .help("Exports a scrubbed copy and opens an isolated local Vision chat with the bounty rubric (zero cloud upload).")
+                        .help(chatAvailable
+                              ? "Exports a scrubbed copy and opens an isolated local Vision chat with "
+                                  + "the bounty rubric (zero cloud upload)."
+                              : "Download a local model in Local -> Models to use Local Vision grading.")
                     }
 
                     Button("Save Clean Copy…") {
@@ -922,21 +977,46 @@ struct PoidhBrowser: View {
     // MARK: - Claims Photo Gallery & Fallback On-Chain List
 
     @ViewBuilder
-    private func claimsGallerySection(_ bounty: PoidhBounty, compact: Bool) -> some View {
+    private func claimsGallerySection(_ bounty: PoidhBounty, effectiveStage: PoidhBounty.Stage, compact: Bool) -> some View {
         let isIssuer = isPoidhIssuerWallet(bounty)
         let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
         let cols = compact ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 220, maximum: 320), spacing: 12)]
+        let queryBinding = Binding(
+            get: { claimsQueries[bounty.id] ?? "" },
+            set: { claimsQueries[bounty.id] = $0 }
+        )
+        let q = (claimsQueries[bounty.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shownClaims = q.isEmpty ? bounty.indexedClaims : bounty.indexedClaims.filter { c in
+            c.displayTitle.lowercased().contains(q)
+                || c.description.lowercased().contains(q)
+                || c.displayAuthor.lowercased().contains(q)
+                || c.issuerAddress.lowercased().contains(q)
+        }
         Divider()
-        VStack(alignment: .leading, spacing: 8) {
+        LazyVStack(alignment: .leading, spacing: 8) {
             Text(bounty.indexedClaims.count == 1 ? "Submitted Proof (1)" : "Submitted Proofs (\(bounty.indexedClaims.count.formatted()))")
                 .font(.headline)
                 .monospacedDigit()
+            PoidhInlineFilterBar(
+                prompt: "Filter proofs by title, author, or description",
+                query: queryBinding,
+                shownCount: shownClaims.count,
+                totalCount: bounty.indexedClaims.count
+            )
+            if shownClaims.isEmpty && !bounty.indexedClaims.isEmpty {
+                PoidhEmptyFilterRow(message: "No submitted proofs match this filter.") { claimsQueries[bounty.id] = "" }
+            }
             LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
-                ForEach(bounty.indexedClaims.prefix(indexedClaimsLimit)) { claim in
+                ForEach(shownClaims) { claim in
                     let uri = claim.uri ?? ""
                     let onChainMatch = matchOnChainClaimID(for: claim, in: bounty)
-                    let canAccept = isIssuer && bounty.stage == .open && !claim.isAccepted && networkNotice == nil && onChainMatch != nil && (!bounty.multiplayer || !hasExternal)
-                    let canVote = isIssuer && bounty.stage == .open && !claim.isAccepted && networkNotice == nil && onChainMatch != nil && bounty.multiplayer
+                    let canAct = isIssuer
+                        && effectiveStage == .open
+                        && !claim.isAccepted
+                        && networkNotice == nil
+                        && onChainMatch != nil
+                    let canAccept = canAct && (!bounty.multiplayer || !hasExternal)
+                    let canVote = canAct && bounty.multiplayer
                     PoidhClaimGalleryCard(
                         claim: claim,
                         media: uri.isEmpty ? nil : store.claimMedia[uri],
@@ -951,23 +1031,11 @@ struct PoidhBrowser: View {
                         onPreview: { lightboxItem = $0 },
                         onAccept: {
                             guard let cid = onChainMatch else { return }
-                            activeActionSheet = .governanceAction(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                actionTitle: "Accept Claim #\(cid)",
-                                summary: "Finalizes bounty, credits claimant pendingWithdrawals (minus 2.5% fee), and transfers the claim NFT to your wallet.",
-                                action: .acceptClaim(bountyUrl: bounty.id.url.absoluteString, claimId: cid)
-                            )
+                            openAcceptClaimSheet(bounty, claimID: cid)
                         },
                         onStartVote: {
                             guard let cid = onChainMatch else { return }
-                            activeActionSheet = .governanceAction(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                actionTitle: "Start Vote for Claim #\(cid)",
-                                summary: "Starts a 48-hour stake-weighted contributor vote on claim #\(cid).",
-                                action: .submitClaimForVote(bountyUrl: bounty.id.url.absoluteString, claimId: cid)
-                            )
+                            openStartVoteSheet(bounty, claimID: cid)
                         }
                     )
                     .task(id: "\(uri)|\(networkNotice == nil)") {
@@ -977,7 +1045,6 @@ struct PoidhBrowser: View {
                     }
                 }
             }
-            PagedListFooter(total: bounty.indexedClaims.count, visible: $indexedClaimsLimit, step: 12, noun: "proofs")
         }
     }
 
@@ -993,13 +1060,17 @@ struct PoidhBrowser: View {
     }
 
     @ViewBuilder
-    private func onChainClaimsFallbackSection(_ bounty: PoidhBounty, page: PoidhClaimsPageState) -> some View {
+    private func onChainClaimsFallbackSection(
+        _ bounty: PoidhBounty,
+        effectiveStage: PoidhBounty.Stage,
+        page: PoidhClaimsPageState
+    ) -> some View {
         let claims = page.items
         let isIssuer = isPoidhIssuerWallet(bounty)
         let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
         let loadingClaims = store.loadingClaimsIDs.contains(bounty.id)
         Divider()
-        VStack(alignment: .leading, spacing: 6) {
+        LazyVStack(alignment: .leading, spacing: 6) {
             Text(page.headingLabel).font(.headline).monospacedDigit()
             Text(page.statusCaption).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let err = page.lastError {
@@ -1022,33 +1093,15 @@ struct PoidhBrowser: View {
                             .environment(\.layoutDirection, .leftToRight)
                     }
                 } trailing: {
-                    if isIssuer && bounty.stage == .open && !claim.accepted && networkNotice == nil {
+                    if isIssuer && effectiveStage == .open && !claim.accepted && networkNotice == nil {
                         HStack(spacing: 6) {
                             if !bounty.multiplayer || !hasExternal {
-                                Button("Accept…") {
-                                    activeActionSheet = .governanceAction(
-                                        id: bounty.id,
-                                        title: bounty.displayTitle,
-                                        actionTitle: "Accept Claim #\(claim.id)",
-                                        summary: "Finalizes bounty, credits claimant pendingWithdrawals (minus 2.5% fee), and transfers claim NFT.",
-                                        action: .acceptClaim(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
-                                    )
-                                }
-                                .controlSize(.small)
-                                .fixedSize()
+                                Button("Accept…") { openAcceptClaimSheet(bounty, claimID: claim.id) }
+                                    .controlSize(.small).fixedSize()
                             }
                             if bounty.multiplayer {
-                                Button("Start Vote…") {
-                                    activeActionSheet = .governanceAction(
-                                        id: bounty.id,
-                                        title: bounty.displayTitle,
-                                        actionTitle: "Start Vote for Claim #\(claim.id)",
-                                        summary: "Starts a 48-hour stake-weighted vote on claim #\(claim.id).",
-                                        action: .submitClaimForVote(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
-                                    )
-                                }
-                                .controlSize(.small)
-                                .fixedSize()
+                                Button("Start Vote…") { openStartVoteSheet(bounty, claimID: claim.id) }
+                                    .controlSize(.small).fixedSize()
                             }
                         }
                     }
@@ -1067,131 +1120,192 @@ struct PoidhBrowser: View {
 
     // MARK: - Inspector Footer Actions
 
+    private func resetFilters() {
+        store.query = ""
+        store.network = nil
+        store.kindFilter = .all
+        store.albumFilter = nil
+    }
+
+    private func discoverSetupStrip<Action: View>(_ message: String, @ViewBuilder action: () -> Action) -> some View {
+        let trailing = action()
+        return VStack(spacing: 0) {
+            AdaptiveSplitRow(spacing: 8) {
+                Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                trailing
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.03))
+            Divider()
+        }
+    }
+
+    private func openCreateClaimSheet(for bounty: PoidhBounty, attachedPath: String?) {
+        let pinMatches = attachedPath != nil
+            && store.pinnedRecord?.bountyID == bounty.id
+            && store.pinnedRecord?.sourcePath == attachedPath
+        let matchingURL = pinMatches ? store.pinnedRecord?.artifact.metadataUri : nil
+        activeActionSheet = .createClaim(
+            id: bounty.id,
+            title: bounty.displayTitle,
+            initialProofURL: matchingURL,
+            initialFilePath: attachedPath
+        )
+    }
+
+    private func openGovernanceSheet(for bounty: PoidhBounty, title: String, summary: String, action: PoidhTxActionRequest) {
+        activeActionSheet = .governanceAction(
+            id: bounty.id,
+            title: bounty.displayTitle,
+            actionTitle: title,
+            summary: summary,
+            action: action
+        )
+    }
+
+    private func openAcceptClaimSheet(_ bounty: PoidhBounty, claimID: UInt64) {
+        openGovernanceSheet(
+            for: bounty,
+            title: "Accept Claim #\(claimID)",
+            summary: "Finalizes bounty, credits claimant pendingWithdrawals (minus 2.5% fee), and transfers the claim NFT to your wallet.",
+            action: .acceptClaim(bountyUrl: bounty.id.url.absoluteString, claimId: claimID)
+        )
+    }
+
+    private func openStartVoteSheet(_ bounty: PoidhBounty, claimID: UInt64) {
+        openGovernanceSheet(
+            for: bounty,
+            title: "Start Vote for Claim #\(claimID)",
+            summary: "Starts a 48-hour stake-weighted contributor vote on claim #\(claimID).",
+            action: .submitClaimForVote(bountyUrl: bounty.id.url.absoluteString, claimId: claimID)
+        )
+    }
+
+    private func resolvedStage(for bounty: PoidhBounty) -> PoidhBounty.Stage {
+        store.verifications[bounty.id]?.resolvedStage ?? bounty.stage
+    }
+
+    private func resolvedVoteDeadline(for bounty: PoidhBounty) -> Date? {
+        store.verifications[bounty.id]?.resolvedVoteDeadline ?? bounty.voteDeadline
+    }
+
     @ViewBuilder
     private func inspectorActionFooter(_ bounty: PoidhBounty, now: Date) -> some View {
         if bounty.detailUnavailable {
             Text("Details temporarily unavailable. Refresh to retry.").foregroundStyle(.secondary)
         } else {
-            TMFlowLayout(spacing: 8) {
-                if bounty.stage == .open && networkNotice == nil {
-                    let isIssuer = isPoidhIssuerWallet(bounty)
-                    if !isIssuer {
-                        Button("Submit Proof Claim…") {
-                            let attached = (store.proofProjectID == projectID && store.proofBountyID == bounty.id)
-                                ? store.proofReview?.sourcePath
-                                : nil
-                            activeActionSheet = .createClaim(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                initialProofURL: store.pinnedArtifact?.metadataUri,
-                                initialFilePath: attached
-                            )
-                        }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(busy)
-                        .fixedSize()
+            let effectiveStage = resolvedStage(for: bounty)
+            let effectiveDeadline = resolvedVoteDeadline(for: bounty)
+            let isIssuer = isPoidhIssuerWallet(bounty)
+            let url = bounty.id.url.absoluteString
+            VStack(alignment: .leading, spacing: 6) {
+                TMFlowLayout(spacing: 8) {
+                    if effectiveStage == .open && networkNotice == nil {
+                        if !isIssuer {
+                            Button("Submit Proof Claim…") {
+                                let matchesProof = store.proofProjectID == projectID
+                                    && store.proofBountyID == bounty.id
+                                let attached = matchesProof ? store.proofReview?.sourcePath : nil
+                                openCreateClaimSheet(for: bounty, attachedPath: attached)
+                            }
+                            .buttonStyle(.cloakProminent).disabled(busy).fixedSize()
 
-                        if bounty.multiplayer {
-                            Button("Add ETH to Pool…") {
-                                activeActionSheet = .joinOpenBounty(
-                                    id: bounty.id,
-                                    title: bounty.displayTitle,
-                                    minContributionWei: store.verifications[bounty.id]?.minContributionWei
+                            if bounty.multiplayer {
+                                Button("Add ETH to Pool…") {
+                                    activeActionSheet = .joinOpenBounty(
+                                        id: bounty.id,
+                                        title: bounty.displayTitle,
+                                        minContributionWei: store.verifications[bounty.id]?.minContributionWei
+                                    )
+                                }
+                                .disabled(busy).fixedSize()
+
+                                Button("Leave Pool…") {
+                                    openGovernanceSheet(
+                                        for: bounty,
+                                        title: "Leave Open Pool",
+                                        summary: "Returns your open-pool ETH contribution to pendingWithdrawals "
+                                            + "(available only if your POIDH wallet contributed and no vote is active).",
+                                        action: .withdrawFromOpenBounty(bountyUrl: url)
+                                    )
+                                }
+                                .disabled(busy).fixedSize()
+                                .help("Available if your POIDH wallet contributed ETH to this open pool.")
+                            }
+                        } else {
+                            Button("Cancel Bounty…") {
+                                openGovernanceSheet(
+                                    for: bounty,
+                                    title: bounty.multiplayer ? "Cancel Open Bounty" : "Cancel Solo Bounty",
+                                    summary: "Cancels this bounty on POIDH v3 and credits your refund to pendingWithdrawals.",
+                                    action: bounty.multiplayer ? .cancelOpenBounty(bountyUrl: url) : .cancelSoloBounty(bountyUrl: url)
                                 )
                             }
-                            .disabled(busy)
-                            .fixedSize()
+                            .disabled(busy).fixedSize()
+                        }
+                    }
 
-                            Button("Leave Pool…") {
-                                activeActionSheet = .governanceAction(
-                                    id: bounty.id,
-                                    title: bounty.displayTitle,
-                                    actionTitle: "Leave Open Pool",
-                                    summary: "Returns your open-pool ETH contribution to pendingWithdrawals (unavailable while voting).",
-                                    action: .withdrawFromOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                    if effectiveStage == .voting && networkNotice == nil {
+                        let deadlinePassed = effectiveDeadline.map { now >= $0 } ?? false
+                        if !deadlinePassed {
+                            Button("Vote Yes…") {
+                                openGovernanceSheet(
+                                    for: bounty,
+                                    title: "Vote Yes on Claim",
+                                    summary: "Casts your stake-weighted Yes vote in the active POIDH v3 vote round.",
+                                    action: .voteClaim(bountyUrl: url, voteYes: true)
                                 )
                             }
-                            .disabled(busy)
-                            .fixedSize()
+                            .buttonStyle(.cloakProminent).disabled(busy).fixedSize()
+                            .help("Only wallets that contributed ETH to this open pool can vote.")
+
+                            Button("Vote No…") {
+                                openGovernanceSheet(
+                                    for: bounty,
+                                    title: "Vote No on Claim",
+                                    summary: "Casts your stake-weighted No vote in the active POIDH v3 vote round.",
+                                    action: .voteClaim(bountyUrl: url, voteYes: false)
+                                )
+                            }
+                            .disabled(busy).fixedSize()
+                            .help("Only wallets that contributed ETH to this open pool can vote.")
                         }
-                    } else {
-                        Button("Cancel Bounty…") {
-                            let act: PoidhTxActionRequest = bounty.multiplayer
-                                ? .cancelOpenBounty(bountyUrl: bounty.id.url.absoluteString)
-                                : .cancelSoloBounty(bountyUrl: bounty.id.url.absoluteString)
-                            activeActionSheet = .governanceAction(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                actionTitle: bounty.multiplayer ? "Cancel Open Bounty" : "Cancel Solo Bounty",
-                                summary: "Cancels this bounty on POIDH v3 and credits your refund to pendingWithdrawals.",
-                                action: act
+                        Button("Resolve Vote…") {
+                            openGovernanceSheet(
+                                for: bounty,
+                                title: "Resolve Contributor Vote",
+                                summary: "Finalizes the vote round on chain once the 48-hour deadline has passed.",
+                                action: .resolveVote(bountyUrl: url)
                             )
                         }
-                        .disabled(busy)
-                        .fixedSize()
+                        .disabled(busy || (effectiveDeadline != nil && !deadlinePassed)).fixedSize()
+                        .help(deadlinePassed ? "Finalizes this vote round on chain." : "Unlocks after the 48-hour voting window ends.")
+                    } else if effectiveStage == .canceled && bounty.multiplayer && !isIssuer && networkNotice == nil {
+                        Button("Claim Refund…") {
+                            openGovernanceSheet(
+                                for: bounty,
+                                title: "Claim Canceled Pool Refund",
+                                summary: "Credits your contribution from this canceled open pool to pendingWithdrawals.",
+                                action: .claimRefundFromCancelledOpenBounty(bountyUrl: url)
+                            )
+                        }
+                        .buttonStyle(.cloakProminent).disabled(busy).fixedSize()
+                    }
+
+                    if let brief = bounty.brief {
+                        Button("Plan in Local Chat") { openChat(bounty.id, brief, nil) }
+                            .disabled(busy || !chatAvailable).fixedSize()
+                            .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
+                            .help(chatAvailable
+                                  ? "Opens an isolated local Chat checklist for this bounty."
+                                  : "Download a local model in Local -> Models to use Local Chat.")
                     }
                 }
-
-                if bounty.stage == .voting && networkNotice == nil {
-                    let deadlinePassed = bounty.voteDeadline.map { now >= $0 } ?? false
-                    if !deadlinePassed {
-                        Button("Vote Yes…") {
-                            activeActionSheet = .governanceAction(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                actionTitle: "Vote Yes on Claim",
-                                summary: "Casts your stake-weighted Yes vote in the active POIDH v3 vote round.",
-                                action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: true)
-                            )
-                        }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(busy)
-                        .fixedSize()
-
-                        Button("Vote No…") {
-                            activeActionSheet = .governanceAction(
-                                id: bounty.id,
-                                title: bounty.displayTitle,
-                                actionTitle: "Vote No on Claim",
-                                summary: "Casts your stake-weighted No vote in the active POIDH v3 vote round.",
-                                action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: false)
-                            )
-                        }
-                        .disabled(busy)
-                        .fixedSize()
-                    }
-                    Button("Resolve Vote…") {
-                        activeActionSheet = .governanceAction(
-                            id: bounty.id,
-                            title: bounty.displayTitle,
-                            actionTitle: "Resolve Contributor Vote",
-                            summary: "Finalizes the vote round on chain once the 48-hour deadline has passed.",
-                            action: .resolveVote(bountyUrl: bounty.id.url.absoluteString)
-                        )
-                    }
-                    .disabled(busy)
-                    .fixedSize()
-                } else if bounty.stage == .canceled && bounty.multiplayer && !isPoidhIssuerWallet(bounty) && networkNotice == nil {
-                    Button("Claim Refund…") {
-                        activeActionSheet = .governanceAction(
-                            id: bounty.id,
-                            title: bounty.displayTitle,
-                            actionTitle: "Claim Canceled Pool Refund",
-                            summary: "Credits your contribution from this canceled open pool to pendingWithdrawals.",
-                            action: .claimRefundFromCancelledOpenBounty(bountyUrl: bounty.id.url.absoluteString)
-                        )
-                    }
-                    .buttonStyle(.cloakProminent)
-                    .disabled(busy)
-                    .fixedSize()
-                }
-
-                if let brief = bounty.brief {
-                    Button("Plan in Local Chat") { openChat(bounty.id, brief, nil) }
-                        .disabled(busy)
-                        .fixedSize()
-                        .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
-                        .help("Opens an isolated local Chat checklist for this bounty.")
+                if effectiveStage == .voting, let dl = effectiveDeadline, now < dl {
+                    Text("Only open-pool contributors can vote · Resolve unlocks \(dl.formatted(date: .abbreviated, time: .shortened)).")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -1199,13 +1313,15 @@ struct PoidhBrowser: View {
 
     @ViewBuilder
     private func stagePill(_ bounty: PoidhBounty, now: Date) -> some View {
+        let effectiveStage = resolvedStage(for: bounty)
+        let effectiveDeadline = resolvedVoteDeadline(for: bounty)
         if bounty.detailUnavailable {
             CalmStatusLabel("Unavailable", .attention).fixedSize()
-        } else if bounty.stage == .voting, let deadline = bounty.voteDeadline {
-            VoteStatus(deadline: deadline, tickNow: now)
+        } else if effectiveStage == .voting, let deadline = effectiveDeadline {
+            CalmStatusLabel(now >= deadline ? "Vote ready to resolve" : "Voting", .attention).fixedSize()
         } else {
-            let tone: Tone = bounty.stage == .open ? .working : (bounty.stage == .accepted ? .ready : .off)
-            CalmStatusLabel(bounty.stage.rawValue, tone).fixedSize()
+            let tone: Tone = effectiveStage == .open ? .working : (effectiveStage == .accepted ? .ready : .off)
+            CalmStatusLabel(effectiveStage.rawValue, tone).fixedSize()
         }
     }
 
@@ -1221,37 +1337,32 @@ struct PoidhBrowser: View {
         Text(verbatim: (!expanded && text.count > limit) ? "\(text.prefix(limit))…" : text)
             .fixedSize(horizontal: false, vertical: true)
         if text.count > limit {
-            Button(expanded ? "Show less" : "Show more") {
-                if expanded { expandedBodies.remove(key) } else { expandedBodies.insert(key) }
+            Button(expanded ? "Collapse" : "Expand") {
+                if expanded {
+                    expandedBodies.remove(key)
+                } else {
+                    expandedBodies.insert(key)
+                }
             }
             .controlSize(.small)
         }
     }
 
     private func handleProofDrop(providers: [NSItemProvider], for bounty: PoidhBounty) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL? = if let data = item as? Data {
-                URL(dataRepresentation: data, relativeTo: nil)
-            } else {
-                item as? URL
-            }
-            guard let url, url.isFileURL else { return }
-            Task { @MainActor in
-                await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: url.path, policy: readLiveContext().policy)
+        PoidhFilePicker.handleSingleFileDrop(providers: providers) { url in
+            Task {
+                await store.preflightProofFile(
+                    for: bounty,
+                    projectID: projectID,
+                    sourcePath: url.path,
+                    policy: readLiveContext().policy
+                )
             }
         }
-        return true
     }
 
     private func pickProofFile(for bounty: PoidhBounty) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = PoidhFilePicker.pickSingleFile() {
             Task { [store, projectID] in
                 await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: url.path, policy: readLiveContext().policy)
             }
@@ -1273,27 +1384,5 @@ struct PoidhBrowser: View {
                 )
             }
         }
-    }
-}
-
-private struct VoteStatus: View {
-    let deadline: Date
-    let tickNow: Date
-    @State private var now = Date.now
-
-    var body: some View {
-        let current = max(now, tickNow)
-        CalmStatusLabel(current >= deadline ? "Vote ready to resolve" : "Voting", .attention)
-            .fixedSize()
-            .task(id: deadline) {
-                now = .now
-                let interval = deadline.timeIntervalSince(now)
-                if interval > 0, interval.isFinite {
-                    do {
-                        try await Task.sleep(for: .seconds(min(interval, 86_400 * 365)))
-                        now = .now
-                    } catch {}
-                }
-            }
     }
 }

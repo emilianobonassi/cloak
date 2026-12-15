@@ -461,9 +461,53 @@ extension BreakUIStore {
                 "title": title, "description": desc, "amount": wei,
                 "priceUsd": usd, "createdAt": "\(created)",
                 "issuer": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-                "inProgress": true, "isCanceled": false, "isVoting": false,
-                "isMultiplayer": i % 2 == 1, "hasClaims": i % 2 == 0, "hasParticipants": i % 2 == 1,
+                "inProgress": true, "isCanceled": false, "isVoting": isW && i == 0,
+                "isMultiplayer": i % 2 == 1 || (isW && i == 0), "hasClaims": i % 2 == 0, "hasParticipants": i % 2 == 1,
             ]
+            if isW && i == 0 {
+                row["deadline"] = nowUnix + 3_600
+                row["claims"] = [
+                    [
+                        "claimId": 10676, "isAccepted": false,
+                        "uri": "https://broken.example/404-proof.png",
+                        "issuerAddress": "0x3333333333333333333333333333333333333333",
+                        "farcasterHandle": "aleksandra_long_handle",
+                        "title": "Proof #1 — Benachrichtigungseinstellungen · نور الهدى",
+                        "description": "High-contrast proof photo with broken remote URI to verify Retry UI.",
+                    ],
+                ]
+                row["comments"] = [
+                    [
+                        "commentId": 1,
+                        "authorAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                        "farcasterHandle": "issuer_fc",
+                        "body": String(repeating: "Detailed issuer clarification covering photo angles and lighting. ", count: 32),
+                        "upvotes": 1_284_000,
+                        "createdAt": "\(nowUnix - 7_200)",
+                    ],
+                    [
+                        "commentId": 2, "parentId": 1,
+                        "authorAddress": "0x2222222222222222222222222222222222222222",
+                        "authorName": "aleksandra-wisniewska.base.eth",
+                        "body": "Confirming 1-upvote reply alignment with long ENS author.",
+                        "upvotes": 1,
+                        "createdAt": "\(nowUnix - 30)",
+                    ],
+                ]
+            } else if mode == .one {
+                row["claims"] = [[
+                    "claimId": 1, "isAccepted": false,
+                    "issuerAddress": "0x3333333333333333333333333333333333333333",
+                    "title": "Single Proof", "description": "Verifies 1-item pluralization.",
+                ]]
+                row["comments"] = [[
+                    "commentId": 1,
+                    "authorAddress": "0x2222222222222222222222222222222222222222",
+                    "body": "Single comment with 1 upvote.",
+                    "upvotes": 1,
+                    "createdAt": "\(nowUnix - 120)",
+                ]]
+            }
             if let album { row["album"] = album }
             return row
         }
@@ -476,70 +520,144 @@ extension BreakUIStore {
         let pinID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[0].id : nil
         let focusID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[1].id : nil
 
-        let wallet: PoidhWalletStatusDTO? = mode == .empty ? nil : Self.decodeWork([
-            "configured": true,
-            "walletAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-            "keyStoredInVault": true,
-            "secretBacking": "macOS Keychain",
-            "secretBackingOsManaged": true,
-            "livePolicyEpoch": 1,
-        ])
+        let wallet: PoidhWalletStatusDTO? = Self.decodeWork(
+            mode == .empty
+                ? [
+                    "configured": false,
+                    "keyStoredInVault": false,
+                    "secretBacking": "macOS Keychain",
+                    "secretBackingOsManaged": true,
+                    "livePolicyEpoch": 1,
+                ]
+                : [
+                    "configured": true,
+                    "walletAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                    "keyStoredInVault": true,
+                    "secretBacking": "macOS Keychain",
+                    "secretBackingOsManaged": true,
+                    "livePolicyEpoch": 1,
+                ]
+        )
         var balances: [PoidhID.Network: PoidhChainBalanceDTO] = [:]
         if mode != .empty, let bal: PoidhChainBalanceDTO = Self.decodeWork([
             "network": "base", "chainId": 8453,
             "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-            "balanceWei": isW ? "12345678900000000000000000" : "250000000000000000",
-            "balanceEth": isW ? "12,345,678.9 ETH" : "0.25 ETH",
-            "pendingWithdrawalWei": mode == .one ? "1" : "80000000000000000",
-            "pendingWithdrawalEth": mode == .one ? "0.000000000000000001 ETH" : "0.08 ETH",
-            "hasWithdrawable": true, "isEoa": true,
+            "balanceWei": mode == .one ? "0" : (isW ? "12345678900000000000000000" : "250000000000000000"),
+            "balanceEth": mode == .one ? "0 ETH" : (isW ? "12,345,678.9 ETH" : "0.25 ETH"),
+            "pendingWithdrawalWei": mode == .one ? "0" : "80000000000000000",
+            "pendingWithdrawalEth": mode == .one ? "0 ETH" : "0.08 ETH",
+            "hasWithdrawable": mode != .one, "isEoa": true,
             "rpcEndpoint": "https://base-rpc.publicnode.com",
             "verifiedViaTor": true, "checkedAtUtc": "2026-12-15T00:00:00Z",
         ]) {
             balances[.base] = bal
+        }
+        if isW, let arbZero: PoidhChainBalanceDTO = Self.decodeWork([
+            "network": "arbitrum", "chainId": 42161,
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "balanceWei": "0", "balanceEth": "0 ETH",
+            "pendingWithdrawalWei": "0", "pendingWithdrawalEth": "0 ETH",
+            "hasWithdrawable": false, "isEoa": true,
+            "rpcEndpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "verifiedViaTor": true, "checkedAtUtc": "2026-12-15T00:00:00Z",
+        ]) {
+            balances[.arbitrum] = arbZero
         }
         let iso = ISO8601DateFormatter()
         let futureExpiry = iso.string(from: Date.now.addingTimeInterval(900))
         let pastExpiry = iso.string(from: Date.now.addingTimeInterval(-900))
         var ops: [PoidhOpRecordDTO] = []
         if mode != .empty {
-            let opRows: [[String: Any]] = isW ? [
-                [
-                    "opId": "prop-live-1", "status": "prepared", "actionKind": "createClaim",
-                    "actionLabel": "Submit proof claim", "network": "base", "chainId": 8453,
+            func opRow(
+                id: String, status: String, kind: String, label: String, net: String, chainId: Int,
+                valueWei: String = "0", valueEth: String = "0 ETH", nonce: Int,
+                expires: String, proposedBy: String? = nil, rationale: String? = nil,
+                epoch: Int? = nil, txHash: String? = nil, block: Int? = nil, lastError: String? = nil
+            ) -> [String: Any] {
+                var obj: [String: Any] = [
+                    "opId": id, "status": status, "actionKind": kind, "actionLabel": label,
+                    "network": net, "chainId": chainId,
                     "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
                     "payerAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
                     "canonicalBountyUrl": "https://poidh.xyz/base/bounty/1200",
                     "selector": "0xabcdef01", "calldataHex": "0xabcdef01",
-                    "valueWei": "0", "valueEth": "0 ETH", "nonce": 7, "gasLimit": 210_000,
+                    "valueWei": valueWei, "valueEth": valueEth, "nonce": nonce, "gasLimit": 210_000,
                     "maxPriorityFeePerGasWei": "1000000", "maxFeePerGasWei": "20000000",
                     "estimatedMaxFeeWei": "4200000000000", "estimatedMaxFeeEth": "0.0000042 ETH",
-                    "summaryLines": ["Bounty: Base #1200", "Proof verified locally & EXIF stripped."],
+                    "summaryLines": ["Bounty: Base #1200", "Simulated on POIDH v3."],
                     "reviewedIntentHash": "0x" + String(repeating: "ab", count: 32),
                     "rpcEndpoint": "https://base-rpc.publicnode.com", "verifiedViaTor": true,
-                    "createdAtUtc": "2026-12-15T00:00:00Z", "expiresAtUtc": futureExpiry,
-                    "updatedAtUtc": "2026-12-15T00:00:00Z",
-                    "proposedBy": "Claude Code · Aleksandra Wiśniewska-Kowalczyk",
-                    "proposalRationale": "Scouted zero-claim Base bounty and verified EXIF-free proof photo locally (<script>alert(1)</script>).",
-                    "policyEpoch": 1,
-                ],
-                [
-                    "opId": "prop-expired-2", "status": "prepared", "actionKind": "voteClaim",
-                    "actionLabel": "Vote Yes on claim", "network": "arbitrum", "chainId": 42161,
-                    "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
-                    "payerAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-                    "selector": "0x12345678", "calldataHex": "0x12345678",
-                    "valueWei": "0", "valueEth": "0 ETH", "nonce": 8, "gasLimit": 120_000,
-                    "maxPriorityFeePerGasWei": "1000000", "maxFeePerGasWei": "20000000",
-                    "estimatedMaxFeeWei": "2400000000000", "estimatedMaxFeeEth": "0.0000024 ETH",
-                    "summaryLines": ["Expired agent proposal test."],
-                    "reviewedIntentHash": "0x" + String(repeating: "cd", count: 32),
-                    "rpcEndpoint": "https://arbitrum-one-rpc.publicnode.com", "verifiedViaTor": true,
-                    "createdAtUtc": "2026-12-14T23:00:00Z", "expiresAtUtc": pastExpiry,
-                    "updatedAtUtc": "2026-12-14T23:00:00Z",
-                    "proposedBy": "Codex Agent", "proposalRationale": "Expired quote must only offer Dismiss.",
-                    "policyEpoch": 1,
-                ],
+                    "createdAtUtc": "2026-12-15T00:00:00Z", "expiresAtUtc": expires, "updatedAtUtc": "2026-12-15T00:00:00Z",
+                ]
+                if let proposedBy { obj["proposedBy"] = proposedBy }
+                if let rationale { obj["proposalRationale"] = rationale }
+                if let epoch { obj["policyEpoch"] = epoch }
+                if let txHash { obj["txHash"] = txHash }
+                if let block { obj["blockNumber"] = block }
+                if let lastError { obj["lastError"] = lastError }
+                return obj
+            }
+            let opRows: [[String: Any]] = isW ? [
+                opRow(
+                    id: "prop-live-1", status: "prepared", kind: "createClaim",
+                    label: "Submit proof claim", net: "base", chainId: 8453,
+                    nonce: 7, expires: futureExpiry,
+                    proposedBy: "Claude Code · Aleksandra Wiśniewska-Kowalczyk",
+                    rationale: "Scouted zero-claim Base bounty and verified EXIF-free proof photo locally "
+                        + "(<script>alert(1)</script>).",
+                    epoch: 1
+                ),
+                opRow(
+                    id: "prop-stale-2", status: "prepared", kind: "joinOpenBounty",
+                    label: "Join open bounty", net: "base", chainId: 8453,
+                    valueWei: "50000000000000000", valueEth: "0.05 ETH",
+                    nonce: 8, expires: futureExpiry,
+                    proposedBy: "Codex Agent",
+                    rationale: "Prepared before security profile changed (stale PolicyEpoch).",
+                    epoch: 99
+                ),
+                opRow(
+                    id: "prop-expired-3", status: "prepared", kind: "voteClaim",
+                    label: "Vote Yes on claim", net: "arbitrum", chainId: 42161,
+                    nonce: 9, expires: pastExpiry,
+                    proposedBy: "Codex Agent",
+                    rationale: "Expired quote must only offer Dismiss.",
+                    epoch: 1
+                ),
+                opRow(
+                    id: "op-dispatching-4", status: "dispatching", kind: "withdraw",
+                    label: "Withdraw pending ETH", net: "base", chainId: 8453,
+                    nonce: 6, expires: futureExpiry,
+                    txHash: "0x" + String(repeating: "12", count: 32)
+                ),
+                opRow(
+                    id: "op-submitted-5", status: "submitted", kind: "createClaim",
+                    label: "Submit proof claim", net: "arbitrum", chainId: 42161,
+                    nonce: 5, expires: futureExpiry,
+                    txHash: "0x" + String(repeating: "34", count: 32)
+                ),
+                opRow(
+                    id: "op-confirmed-6", status: "confirmed", kind: "createOpenBounty",
+                    label: "Create open bounty", net: "base", chainId: 8453,
+                    valueWei: "100000000000000000", valueEth: "0.1 ETH",
+                    nonce: 4, expires: pastExpiry,
+                    txHash: "0x" + String(repeating: "56", count: 32),
+                    block: 29_421_880
+                ),
+                opRow(
+                    id: "op-reverted-7", status: "reverted", kind: "resolveVote",
+                    label: "Resolve vote", net: "base", chainId: 8453,
+                    nonce: 3, expires: pastExpiry,
+                    txHash: "0x" + String(repeating: "78", count: 32),
+                    block: 29_420_110,
+                    lastError: "Contract reverted: VotingOngoing()"
+                ),
+                opRow(
+                    id: "op-failed-8", status: "failedPreSend", kind: "withdraw",
+                    label: "Withdraw pending ETH", net: "ethereum", chainId: 1,
+                    nonce: 2, expires: pastExpiry,
+                    lastError: "RPC rejected: insufficient funds for gas * price + value"
+                ),
             ] : []
             ops = Self.decodeWork(opRows) ?? []
         }
@@ -561,11 +679,29 @@ extension BreakUIStore {
         ]) {
             quotes[.base] = q
         }
-        let pinning: PoidhPinningStatusDTO? = mode == .empty ? nil : Self.decodeWork([
-            "configured": mode == .demo || isW, "provider": "pinataJwt",
-            "endpointDisplay": "Pinata IPFS (pinata.cloud)",
-            "secretBacking": "macOS Keychain", "secretBackingOsManaged": true,
-        ])
+        let pinning: PoidhPinningStatusDTO? = mode == .empty ? nil : Self.decodeWork(
+            isW
+                ? [
+                    "configured": true, "provider": "localKubo",
+                    "endpointDisplay": "http://127.0.0.1:5001",
+                    "secretBacking": "macOS Keychain", "secretBackingOsManaged": true,
+                ]
+                : [
+                    "configured": mode == .demo, "provider": "pinataJwt",
+                    "endpointDisplay": "Pinata IPFS (pinata.cloud)",
+                    "secretBacking": "macOS Keychain", "secretBackingOsManaged": true,
+                ]
+        )
+        let nftCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 60 : (isW ? 6 : 2)))
+        let nftsArr: [[String: Any]] = (0..<nftCount).map { i in
+            [
+                "claimId": 20_000 + i,
+                "bountyId": 1_200 + (i % 4),
+                "chainId": 8453,
+                "title": isW && i == 0 ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى · Claim NFT #\(i + 1)" : "Claim NFT #\(i + 1)",
+                "uri": isW && i == 0 ? "https://broken.example/404-nft.png" : "ipfs://QmExampleNftHash\(i)",
+            ]
+        }
         let account: PoidhAccountActivityDTO? = mode == .empty ? nil : Self.decodeWork([
             "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
             "poidhScore": mode == .one ? 1 : (isW ? 1_284_000 : 142),
@@ -575,23 +711,29 @@ extension BreakUIStore {
                 "farcasterHandle": isW ? "thisisaverylongusernamethatisallowed" : "builder",
             ],
             "summary": [
-                "bountiesCreated": mode == .one ? 1 : (isW ? 1_284 : 4),
+                "bountiesCreated": mode == .one ? 1 : (isW ? 1_284_000 : 4),
                 "claimsSubmitted": mode == .one ? 1 : (isW ? 9_999 : 12),
                 "claimsWon": mode == .one ? 1 : (isW ? 420 : 5),
-                "nftsHeld": mode == .one ? 1 : (isW ? 25 : 3),
+                "nftsHeld": nftCount,
             ],
             "bounties": [[
                 "bountyId": 1200, "chainId": 8453,
                 "title": isW ? "Aleksandra Wiśniewska-Kowalczyk · Đặng Thị Ngọc Hân" : "Sample Created Bounty",
                 "statusLabel": "Open", "url": "https://poidh.xyz/base/bounty/1200",
-                "priceUsd": isW ? 12_345_678.9 : 175.0, "album": "publicgoods", "relationship": "issuer",
+                "priceUsd": isW ? 12_345_678.9 : 175.0,
+                "album": isW ? "customer-feedback-from-enterprise-onboarding" : "publicgoods",
+                "relationship": "issuer",
             ]],
             "claims": [[
                 "claimId": 10676, "chainId": 8453, "title": "Verified Proof Photo",
                 "description": "Submitted clean EXIF-free photo.", "isAccepted": true, "claimStatus": "accepted",
             ]],
-            "nfts": [],
+            "nfts": nftsArr,
         ])
+        let mediaErrs: [String: String] = isW ? [
+            "https://broken.example/404-proof.png": "HTTP 404 — proof media unavailable on origin",
+            "https://broken.example/404-nft.png": "HTTP 404 — NFT media unavailable on origin",
+        ] : [:]
 
         store.applyBreakUIFixture(
             page: page,
@@ -605,7 +747,8 @@ extension BreakUIStore {
             drafts: drafts,
             ethUsdRates: quotes,
             pinningStatus: pinning,
-            accountActivity: account
+            accountActivity: account,
+            mediaErrors: mediaErrs
         )
         cache.poidh = store
         return store

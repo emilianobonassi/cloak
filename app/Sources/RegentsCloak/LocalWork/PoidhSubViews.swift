@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum PoidhWorkspaceTab: String, CaseIterable, Identifiable {
     case discover = "Discover"
@@ -60,6 +61,148 @@ struct PoidhChainDot: View {
     }
 }
 
+struct PoidhAlbumTag: View {
+    let album: String
+    var capsule = true
+
+    var body: some View {
+        let base = Text("/\(album)")
+            .font(capsule ? Font.caption2.weight(.medium) : Font.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: 150, alignment: .leading)
+            .help("/\(album)")
+        if capsule {
+            base.padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+        } else {
+            base
+        }
+    }
+}
+
+struct PoidhCreateWalletButton: View {
+    let store: PoidhStore
+    let policy: PoidhPolicyContext
+    var prominent = true
+    var small = false
+
+    var body: some View {
+        let button = Button(store.loadingWallet ? "Creating…" : "Create POIDH Wallet") {
+            Task { await store.createWallet(policy: policy) }
+        }
+        .disabled(store.loadingWallet)
+        .fixedSize()
+        if prominent {
+            button.buttonStyle(.cloakProminent).controlSize(small ? .small : .regular)
+        } else {
+            button.controlSize(small ? .small : .regular)
+        }
+    }
+}
+
+extension PoidhOpStatusDTO {
+    var tone: Tone {
+        switch self {
+        case .confirmed: .ready
+        case .reverted, .failedPreSend: .blocked
+        case .dispatching, .submitted: .working
+        case .prepared: .attention
+        }
+    }
+}
+
+enum PoidhFilePicker {
+    @MainActor
+    static func pickSingleFile() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    static func handleSingleFileDrop(
+        providers: [NSItemProvider],
+        onURL: @escaping @MainActor (URL) -> Void
+    ) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL? = if let data = item as? Data {
+                URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                item as? URL
+            }
+            guard let url, url.isFileURL else { return }
+            Task { @MainActor in onURL(url) }
+        }
+        return true
+    }
+}
+
+extension View {
+    func poidhCard(
+        padding: CGFloat = 14,
+        radius: CGFloat = 10,
+        border: Color = Color.primary.opacity(0.08),
+        lineWidth: CGFloat = 1
+    ) -> some View {
+        self.padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(border, lineWidth: lineWidth))
+    }
+}
+
+struct PoidhInlineFilterBar: View {
+    let prompt: String
+    @Binding var query: String
+    let shownCount: Int
+    let totalCount: Int
+
+    var body: some View {
+        let active = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if totalCount > 5 || active {
+            AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
+                TextField(prompt, text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            } trailing: {
+                if active {
+                    HStack(spacing: 6) {
+                        Text("\(shownCount.formatted()) of \(totalCount.formatted())")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button("Clear") { query = "" }
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PoidhEmptyFilterRow: View {
+    let message: String
+    let onClear: () -> Void
+
+    var body: some View {
+        AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } trailing: {
+            Button("Clear Filter", action: onClear)
+                .controlSize(.small)
+                .fixedSize()
+        }
+    }
+}
+
 // MARK: - Visual Bounty Card (Discover Grid / List)
 
 struct PoidhBountyCard: View {
@@ -85,22 +228,11 @@ struct PoidhBountyCard: View {
                     Text("#\(bounty.id.number.formatted())")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.tertiary)
-                    StatusPill(bounty.kind, bounty.multiplayer ? .working : .off).fixedSize()
+                    CalmStatusLabel(bounty.kind, bounty.multiplayer ? .working : .off, sep: true)
                     if bounty.stage == .voting {
-                        StatusPill(bounty.voteDeadline.map { now >= $0 ? "Vote ready" : "Voting" } ?? "Voting", .attention).fixedSize()
+                        CalmStatusLabel(bounty.voteDeadline.map { now >= $0 ? "Vote ready" : "Voting" } ?? "Voting", .attention, sep: true)
                     }
-                    if let album = bounty.album {
-                        Text("/\(album)")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 150, alignment: .leading)
-                            .help("/\(album)")
-                    }
+                    if let album = bounty.album { PoidhAlbumTag(album: album) }
                     if isVerified {
                         Image(systemName: "checkmark.shield.fill")
                             .font(.caption)
@@ -182,16 +314,7 @@ struct PoidhBountyCard: View {
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isPinned ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: isPinned ? 1.5 : 1)
-        )
+        .poidhCard(border: isPinned ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: isPinned ? 1.5 : 1)
     }
 }
 
@@ -220,7 +343,7 @@ struct PoidhClaimGalleryCard: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     if claim.isAccepted {
-                        StatusPill("Winner", .ready, symbol: "trophy.fill").fixedSize()
+                        CalmStatusLabel("Winner", .ready, symbol: "trophy.fill", sep: true)
                     }
                 }
                 if !claim.description.isEmpty {
@@ -265,13 +388,7 @@ struct PoidhClaimGalleryCard: View {
                 }
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(claim.isAccepted ? Color.green.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .poidhCard(padding: 10, radius: 8, border: claim.isAccepted ? Color.green.opacity(0.45) : Color.primary.opacity(0.08))
     }
 
     @ViewBuilder
@@ -376,15 +493,36 @@ struct PoidhMediaLightboxSheet: View {
 
 struct PoidhCommentsSection: View {
     let comments: [PoidhComment]
-    @Binding var visibleLimit: Int
+    var now: Date = .now
+    @State private var query = ""
     @State private var expandedCommentIDs: Set<String> = []
 
+    private var filteredComments: [PoidhComment] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return comments }
+        return comments.filter { c in
+            c.body.lowercased().contains(q)
+                || c.displayAuthor.lowercased().contains(q)
+                || c.authorAddress.lowercased().contains(q)
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let shown = filteredComments
+        LazyVStack(alignment: .leading, spacing: 8) {
             Text(comments.count == 1 ? "Discussion (1 comment)" : "Discussion (\(comments.count.formatted()) comments)")
                 .font(.headline)
                 .monospacedDigit()
-            ForEach(comments.prefix(visibleLimit)) { comment in
+            PoidhInlineFilterBar(
+                prompt: "Filter comments by author or text",
+                query: $query,
+                shownCount: shown.count,
+                totalCount: comments.count
+            )
+            if shown.isEmpty && !comments.isEmpty {
+                PoidhEmptyFilterRow(message: "No comments match this filter.") { query = "" }
+            }
+            ForEach(shown) { comment in
                 let expanded = expandedCommentIDs.contains(comment.id)
                 VStack(alignment: .leading, spacing: 4) {
                     AdaptiveSplitRow(spacing: 6) {
@@ -396,7 +534,7 @@ struct PoidhCommentsSection: View {
                                 .environment(\.layoutDirection, .leftToRight)
                                 .help(comment.authorAddress)
                             if comment.isIssuer {
-                                StatusPill("Issuer", .ready).fixedSize()
+                                CalmStatusLabel("Issuer", .ready, sep: true)
                             }
                             if comment.parentId != nil {
                                 Text("Reply")
@@ -407,12 +545,13 @@ struct PoidhCommentsSection: View {
                     } trailing: {
                         HStack(spacing: 8) {
                             if comment.upvotes > 0 {
-                                Label(comment.upvotes.formatted(), systemImage: "hand.thumbsup")
+                                Label(PoidhMoney.compactCount(comment.upvotes), systemImage: "hand.thumbsup")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .help("\(comment.upvotes.formatted()) \(comment.upvotes == 1 ? "upvote" : "upvotes")")
                             }
                             if let ts = comment.createdAt {
-                                Text(PoidhMoney.shortTimestamp(ts))
+                                Text(PoidhMoney.shortTimestamp(ts, relativeTo: now))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
@@ -423,8 +562,12 @@ struct PoidhCommentsSection: View {
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                     if comment.body.count > 600 {
-                        Button(expanded ? "Show less" : "Show more") {
-                            if expanded { expandedCommentIDs.remove(comment.id) } else { expandedCommentIDs.insert(comment.id) }
+                        Button(expanded ? "Collapse" : "Expand") {
+                            if expanded {
+                                expandedCommentIDs.remove(comment.id)
+                            } else {
+                                expandedCommentIDs.insert(comment.id)
+                            }
                         }
                         .controlSize(.mini)
                     }
@@ -437,7 +580,6 @@ struct PoidhCommentsSection: View {
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
             }
-            PagedListFooter(total: comments.count, visible: $visibleLimit, step: 20, noun: "comments")
         }
     }
 }
@@ -451,9 +593,9 @@ struct PoidhMyProfileTabView: View {
     let networkNotice: String?
     let onInspectBountyLink: (String) -> Void
     let onPreviewMedia: (PoidhMediaPreviewItem) -> Void
-    @State private var claimsLimit = 12
-    @State private var bountiesLimit = 12
-    @State private var nftsLimit = 12
+    @State private var nftsQuery = ""
+    @State private var bountiesQuery = ""
+    @State private var claimsQuery = ""
 
     private var validAddress: Bool {
         store.inspectedAccountAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -462,7 +604,7 @@ struct PoidhMyProfileTabView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 AdaptiveSplitRow(minSpacer: nil) {
                     TextField("Your POIDH wallet or any 0x address", text: $store.inspectedAccountAddress)
                         .textFieldStyle(.roundedBorder)
@@ -512,19 +654,31 @@ struct PoidhMyProfileTabView: View {
                     }
                     .padding(.vertical, 24)
                 } else {
-                    ContentUnavailableView(
-                        "My POIDH",
-                        systemImage: "person.crop.square",
-                        description: Text("Create a POIDH Work Wallet or enter any 0x address to inspect your bounties, submitted claims, score, and collected claim NFTs.")
-                    )
+                    ContentUnavailableView {
+                        Label("My POIDH", systemImage: "person.crop.square")
+                    } description: {
+                        Text(
+                            "Create a POIDH Work Wallet or enter any 0x address to inspect your "
+                                + "bounties, submitted claims, score, and collected claim NFTs."
+                        )
+                    } actions: {
+                        if store.walletStatus?.configured != true {
+                            PoidhCreateWalletButton(store: store, policy: policy)
+                        }
+                    }
                     .padding(.vertical, 32)
                 }
             }
             .padding(16)
             .frame(maxWidth: 960, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: store.accountActivity?.address) { _, _ in
+                nftsQuery = ""
+                bountiesQuery = ""
+                claimsQuery = ""
+            }
         }
-        .task(id: store.walletStatus?.walletAddress) {
+        .task(id: "\(store.walletStatus?.walletAddress ?? "")|\(networkNotice == nil)") {
             if store.accountActivity == nil,
                let addr = store.walletStatus?.walletAddress,
                !addr.isEmpty,
@@ -580,15 +734,17 @@ struct PoidhMyProfileTabView: View {
                 statChip("Claim NFTs", value: summary?.nftsHeld ?? account.nfts?.count ?? 0)
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .poidhCard()
     }
 
     private func statChip(_ label: String, value: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(value.formatted()).font(.headline.monospacedDigit())
-            Text(label).font(.caption2).foregroundStyle(.secondary)
+            Text(PoidhMoney.compactCount(value))
+                .font(.headline.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .help("\(value.formatted()) \(label.lowercased())")
+            Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -596,14 +752,31 @@ struct PoidhMyProfileTabView: View {
     }
 
     private func nftGallerySection(_ nfts: [PoidhAccountActivityDTO.AccountNFT]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let q = nftsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shown = q.isEmpty ? nfts : nfts.filter { nft in
+            (nft.title ?? nft.name ?? "").lowercased().contains(q)
+                || (nft.uri ?? nft.proofUri ?? "").lowercased().contains(q)
+                || nft.id.lowercased().contains(q)
+        }
+        return LazyVStack(alignment: .leading, spacing: 8) {
             Text(nfts.count == 1 ? "Collected Claim NFT (1)" : "Collected Claim NFTs (\(nfts.count.formatted()))")
                 .font(.headline)
                 .monospacedDigit()
+            PoidhInlineFilterBar(
+                prompt: "Filter collected NFTs by title or ID",
+                query: $nftsQuery,
+                shownCount: shown.count,
+                totalCount: nfts.count
+            )
+            if shown.isEmpty && !nfts.isEmpty {
+                PoidhEmptyFilterRow(message: "No claim NFTs match this filter.") { nftsQuery = "" }
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 12)], spacing: 12) {
-                ForEach(nfts.prefix(nftsLimit)) { nft in
+                ForEach(shown) { nft in
                     let uri = nft.uri ?? nft.proofUri ?? nft.image ?? ""
                     let media = store.claimMedia[uri]
+                    let mediaErr = uri.isEmpty ? nil : store.mediaErrors[uri]
+                    let nftTitle = nft.title ?? nft.name ?? "Claim NFT"
                     VStack(alignment: .leading, spacing: 6) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.05))
@@ -611,7 +784,7 @@ struct PoidhMyProfileTabView: View {
                                 Button {
                                     onPreviewMedia(PoidhMediaPreviewItem(
                                         id: nft.id,
-                                        title: nft.title ?? nft.name ?? "Claim NFT",
+                                        title: nftTitle,
                                         subtitle: "POIDH Claim NFT",
                                         imageData: raw,
                                         sourceURL: URL(string: uri)
@@ -622,19 +795,32 @@ struct PoidhMyProfileTabView: View {
                                 .buttonStyle(.plain)
                             } else if store.loadingMediaURIs.contains(uri) {
                                 ProgressView().controlSize(.small)
+                            } else if let mediaErr {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                                    Text(verbatim: mediaErr)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .lineLimit(2)
+                                        .padding(.horizontal, 6)
+                                    Button("Retry") {
+                                        Task { await store.retryClaimMedia(uri: uri, policy: readLiveContext().policy) }
+                                    }
+                                    .controlSize(.mini)
+                                }
                             } else {
                                 Image(systemName: "photo").foregroundStyle(.tertiary)
                             }
                         }
                         .frame(height: 128)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        Text(verbatim: nft.title ?? nft.name ?? "Claim NFT")
+                        Text(verbatim: nftTitle)
                             .font(.caption.weight(.medium))
                             .lineLimit(2)
+                            .help(nftTitle)
                     }
-                    .padding(8)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                    .poidhCard(padding: 8, radius: 8)
                     .task(id: "\(uri)|\(networkNotice == nil)") {
                         if !uri.isEmpty && networkNotice == nil {
                             await store.loadClaimMedia(uri: uri, policy: readLiveContext().policy)
@@ -642,25 +828,40 @@ struct PoidhMyProfileTabView: View {
                     }
                 }
             }
-            PagedListFooter(total: nfts.count, visible: $nftsLimit, step: 12, noun: "NFTs")
         }
     }
 
     private func accountBountiesSection(_ bounties: [PoidhAccountActivityDTO.AccountBounty]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let q = bountiesQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shown = q.isEmpty ? bounties : bounties.filter { b in
+            (b.title ?? "").lowercased().contains(q)
+                || (b.album ?? "").lowercased().contains(q)
+                || (b.statusLabel ?? b.status ?? "").lowercased().contains(q)
+                || (b.relationship ?? "").lowercased().contains(q)
+        }
+        return LazyVStack(alignment: .leading, spacing: 8) {
             Text(bounties.count == 1 ? "Bounties (1)" : "Bounties (\(bounties.count.formatted()))")
                 .font(.headline)
                 .monospacedDigit()
-            ForEach(bounties.prefix(bountiesLimit)) { b in
+            PoidhInlineFilterBar(
+                prompt: "Filter bounties by title, album, or status",
+                query: $bountiesQuery,
+                shownCount: shown.count,
+                totalCount: bounties.count
+            )
+            if shown.isEmpty && !bounties.isEmpty {
+                PoidhEmptyFilterRow(message: "No account bounties match this filter.") { bountiesQuery = "" }
+            }
+            ForEach(shown) { b in
                 AdaptiveSplitRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: b.title ?? "Untitled bounty")
                             .font(.callout.weight(.medium))
                             .lineLimit(2)
                         TMFlowLayout(spacing: 6) {
-                            if let st = b.statusLabel ?? b.status { StatusPill(st, .off).fixedSize() }
+                            if let st = b.statusLabel ?? b.status { CalmStatusLabel(st, .off) }
                             if let rel = b.relationship { Text(rel.capitalized).font(.caption).foregroundStyle(.secondary) }
-                            if let album = b.album, !album.isEmpty { Text("/\(album)").font(.caption).foregroundStyle(.secondary) }
+                            if let album = b.album, !album.isEmpty { PoidhAlbumTag(album: album, capsule: false) }
                             if let usd = b.priceUsd.flatMap(PoidhMoney.formatUSD) {
                                 Text(usd).font(.caption.weight(.semibold)).monospacedDigit()
                             }
@@ -676,24 +877,38 @@ struct PoidhMyProfileTabView: View {
                 .padding(10)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            PagedListFooter(total: bounties.count, visible: $bountiesLimit, step: 12, noun: "bounties")
         }
     }
 
     private func accountClaimsSection(_ claims: [PoidhAccountActivityDTO.AccountClaim]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let q = claimsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shown = q.isEmpty ? claims : claims.filter { c in
+            (c.title ?? "").lowercased().contains(q)
+                || (c.description ?? "").lowercased().contains(q)
+                || (c.claimStatus ?? "").lowercased().contains(q)
+        }
+        return LazyVStack(alignment: .leading, spacing: 8) {
             Text(claims.count == 1 ? "Submitted Claims (1)" : "Submitted Claims (\(claims.count.formatted()))")
                 .font(.headline)
                 .monospacedDigit()
-            ForEach(claims.prefix(claimsLimit)) { c in
+            PoidhInlineFilterBar(
+                prompt: "Filter submitted claims by title or status",
+                query: $claimsQuery,
+                shownCount: shown.count,
+                totalCount: claims.count
+            )
+            if shown.isEmpty && !claims.isEmpty {
+                PoidhEmptyFilterRow(message: "No submitted claims match this filter.") { claimsQuery = "" }
+            }
+            ForEach(shown) { c in
                 AdaptiveSplitRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: c.title ?? "Claim")
                                 .font(.callout.weight(.medium))
                                 .lineLimit(2)
-                            if c.isAccepted == true { StatusPill("Won", .ready).fixedSize() }
-                            else if let st = c.claimStatus { StatusPill(st.capitalized, .off).fixedSize() }
+                            if c.isAccepted == true { CalmStatusLabel("Won", .ready, sep: true) }
+                            else if let st = c.claimStatus { CalmStatusLabel(st.capitalized, .off, sep: true) }
                         }
                         if let desc = c.description, !desc.isEmpty {
                             Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -707,7 +922,6 @@ struct PoidhMyProfileTabView: View {
                 .padding(10)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            PagedListFooter(total: claims.count, visible: $claimsLimit, step: 12, noun: "claims")
         }
     }
 }
@@ -720,11 +934,24 @@ struct PoidhPostTabView: View {
     let networkNotice: String?
     let onCreateNew: () -> Void
     let onOpenDraft: (PoidhLocalDraftDTO) -> Void
-    @State private var draftsLimit = 20
+    var onOpenWallet: (() -> Void)? = nil
+    @State private var draftsQuery = ""
+
+    private var filteredDrafts: [PoidhLocalDraftDTO] {
+        let q = draftsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.drafts }
+        return store.drafts.filter { d in
+            d.name.lowercased().contains(q)
+                || d.description.lowercased().contains(q)
+                || d.network.lowercased().contains(q)
+        }
+    }
 
     var body: some View {
+        let offlineOrNoWallet = networkNotice != nil || store.walletStatus?.configured != true
+        let shownDrafts = filteredDrafts
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Post a Proof Bounty")
                         .font(.title3.weight(.semibold))
@@ -732,19 +959,26 @@ struct PoidhPostTabView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 10) {
-                        Button("New Bounty…", action: onCreateNew)
+                    TMFlowLayout(spacing: 8) {
+                        Button(offlineOrNoWallet ? "New Private Draft…" : "New Bounty…", action: onCreateNew)
                             .buttonStyle(.cloakProminent)
-                            .disabled(networkNotice != nil)
                             .fixedSize()
+                        if store.walletStatus?.configured != true {
+                            PoidhCreateWalletButton(store: store, policy: policy, prominent: false)
+                        } else if store.allLoadedBalancesZero, let onOpenWallet {
+                            Button("Fund Wallet in Wallet Tab…", action: onOpenWallet)
+                                .fixedSize()
+                        }
+                    }
+                    if networkNotice != nil {
+                        Text("Private drafts save locally while offline; connect to simulate and publish on chain.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                .poidhCard(padding: 16)
 
-                VStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     Text(store.drafts.count == 1 ? "Private Local Draft (1)" : "Private Local Drafts (\(store.drafts.count.formatted()))")
                         .font(.headline)
                         .monospacedDigit()
@@ -753,7 +987,16 @@ struct PoidhPostTabView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(store.drafts.prefix(draftsLimit)) { draft in
+                        PoidhInlineFilterBar(
+                            prompt: "Filter local drafts by title, description, or chain",
+                            query: $draftsQuery,
+                            shownCount: shownDrafts.count,
+                            totalCount: store.drafts.count
+                        )
+                        if shownDrafts.isEmpty {
+                            PoidhEmptyFilterRow(message: "No local drafts match this filter.") { draftsQuery = "" }
+                        }
+                        ForEach(shownDrafts) { draft in
                             AdaptiveSplitRow(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(verbatim: draft.name)
@@ -762,7 +1005,7 @@ struct PoidhPostTabView: View {
                                     TMFlowLayout(spacing: 8) {
                                         Text(draft.amountEth).font(.caption.weight(.semibold)).monospacedDigit()
                                         Text(draft.network.capitalized).font(.caption).foregroundStyle(.secondary)
-                                        StatusPill(draft.isOpen ? "Open pool" : "Solo", .off).fixedSize()
+                                        CalmStatusLabel(draft.isOpen ? "Open pool" : "Solo", .off, sep: true)
                                     }
                                     if !draft.description.isEmpty {
                                         Text(verbatim: draft.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -778,14 +1021,12 @@ struct PoidhPostTabView: View {
                                         Task { await store.deleteDraft(draft.draftId, policy: policy) }
                                     }
                                     .controlSize(.small)
+                                    .disabled(store.deletingDraftIDs.contains(draft.draftId))
                                     .fixedSize()
                                 }
                             }
-                            .padding(12)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                            .poidhCard(padding: 12, radius: 8)
                         }
-                        PagedListFooter(total: store.drafts.count, visible: $draftsLimit, step: 20, noun: "drafts")
                     }
                 }
             }
@@ -811,9 +1052,22 @@ struct PoidhWalletTabView: View {
     @State private var pinataJWT = ""
     @State private var kuboURL = "http://127.0.0.1:5001"
     @State private var pinningSavedNotice: String?
+    @State private var copiedAddressNotice = false
     @State private var withdrawalAddress = ""
     @State private var withdrawalNetwork: PoidhID.Network = .base
-    @State private var opsVisibleLimit = 15
+    @State private var opsQuery = ""
+
+    private var filteredOps: [PoidhOpRecordDTO] {
+        let q = opsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.ops }
+        return store.ops.filter { op in
+            op.actionLabel.lowercased().contains(q)
+                || op.network.lowercased().contains(q)
+                || op.status.label.lowercased().contains(q)
+                || (op.proposedBy?.lowercased().contains(q) ?? false)
+                || (op.txHash?.lowercased().contains(q) ?? false)
+        }
+    }
 
     private var validWithdrawalAddress: Bool {
         withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -822,7 +1076,7 @@ struct PoidhWalletTabView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 walletCard
                 privateFundsCard
                 ipfsPinningCard
@@ -836,7 +1090,7 @@ struct PoidhWalletTabView: View {
         .sheet(isPresented: $showDepositToPrivateSheet) {
             SendToPrivateWalletSheet(initialSourceKind: .poidh)
         }
-        .task {
+        .task(id: "\(store.walletStatus?.walletAddress ?? "")|\(networkNotice == nil)") {
             let live = readLiveContext()
             guard live.connection.canRead, store.walletStatus?.configured == true else { return }
             for net in PoidhID.Network.allCases where store.walletBalances[net] == nil {
@@ -870,26 +1124,32 @@ struct PoidhWalletTabView: View {
                     .disabled(networkNotice != nil)
                     .fixedSize()
                 } else {
-                    Button(store.loadingWallet ? "Creating…" : "Create POIDH Wallet") {
-                        Task { await store.createWallet(policy: policy) }
-                    }
-                    .buttonStyle(.cloakProminent)
-                    .disabled(store.loadingWallet)
-                    .fixedSize()
+                    PoidhCreateWalletButton(store: store, policy: policy)
                 }
             }
 
             if let addr = store.walletStatus?.walletAddress {
-                HStack(spacing: 8) {
-                    StatusPill("EOA Ready", .ready, symbol: "key.fill").fixedSize()
-                    Text(addr)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .environment(\.layoutDirection, .leftToRight)
-                        .help(addr)
+                AdaptiveSplitRow(spacing: 8) {
+                    TMFlowLayout(spacing: 8, lineSpacing: 4) {
+                        CalmStatusLabel("EOA Ready", .ready, symbol: "key.fill")
+                        Text(addr)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .help(addr)
+                    }
+                } trailing: {
                     CopyButton("Copy POIDH wallet address", side: 20, text: addr)
+                }
+
+                if store.allLoadedBalancesZero {
+                    InlineNoticeBanner(
+                        "0 ETH on checked chains — send ETH to this address (or fund privately below) "
+                            + "on Base or Arbitrum (<$0.01 gas) before submitting claims or posting bounties.",
+                        tone: .working
+                    )
                 }
 
                 Divider()
@@ -942,28 +1202,27 @@ struct PoidhWalletTabView: View {
                 Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .poidhCard()
     }
 
     private var privateFundsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AdaptiveSplitRow(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Private Funds Bridge (Privacy Pools v2 · Tor)", systemImage: "lock.shield")
-                        .font(.headline)
-                    Text("Fund your isolated POIDH EOA from shielded Base ETH, or sweep Base bounty winnings back into Private Funds over Tor.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } trailing: {
-                EmptyView()
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Private Funds Bridge (Privacy Pools v2 · Tor)", systemImage: "lock.shield")
+                    .font(.headline)
+                Text("Fund your isolated POIDH EOA from shielded Base ETH, or sweep Base bounty winnings back into Private Funds over Tor.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            let baseBalance = store.walletBalances[.base]
+            let baseZero = baseBalance?.isZeroBalance == true
             TMFlowLayout(spacing: 8) {
                 Button {
-                    if let addr = store.walletStatus?.walletAddress { Clipboard.copy(addr) }
+                    if let addr = store.walletStatus?.walletAddress {
+                        Clipboard.copy(addr)
+                        copiedAddressNotice = true
+                    }
                     onOpenPrivateFunds()
                 } label: {
                     Label("Fund Privately from Private Funds…", systemImage: "arrow.down.left.circle")
@@ -977,13 +1236,19 @@ struct PoidhWalletTabView: View {
                     Label("Shield POIDH Winnings to Private Funds…", systemImage: "arrow.up.right.circle")
                 }
                 .buttonStyle(.cloakProminent)
-                .disabled(store.walletStatus?.configured != true)
+                .disabled(store.walletStatus?.configured != true || networkNotice != nil || baseZero)
+            }
+            if copiedAddressNotice {
+                Text("POIDH address copied — paste it as the recipient in Private Funds.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if baseZero {
+                Text("Deposit or withdraw Base ETH into your POIDH wallet before shielding winnings to Private Funds.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .poidhCard()
     }
 
     private var ipfsPinningCard: some View {
@@ -998,8 +1263,9 @@ struct PoidhWalletTabView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } trailing: {
-                if store.pinningStatus?.configured == true {
-                    StatusPill("Connected", .ready).fixedSize()
+                if let st = store.pinningStatus, st.configured {
+                    let allowed = st.isAllowed(under: policy)
+                    CalmStatusLabel(allowed ? "Connected" : "Paused · needs All modes", allowed ? .ready : .attention)
                 }
             }
 
@@ -1008,12 +1274,22 @@ struct PoidhWalletTabView: View {
                     Text(verbatim: "\(st.endpointDisplay ?? "IPFS") · sealed in \(st.secretBacking)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } trailing: {
                     Button("Disconnect", role: .destructive) {
                         Task { await store.clearPinningConfig(policy: policy) }
                     }
                     .controlSize(.small)
                     .fixedSize()
+                }
+                if !st.isAllowed(under: policy) {
+                    InlineNoticeBanner(
+                        st.provider == "localKubo"
+                            ? "Local IPFS (Kubo) is paused under your current posture because it announces "
+                                + "CIDs to the public IPFS network. Switch to All modes with Strict Offline Session off to pin."
+                            : "IPFS pinning is paused until POIDH network access is connected.",
+                        tone: .attention
+                    )
                 }
             } else {
                 Picker("Provider", selection: $pinningProvider) {
@@ -1036,11 +1312,13 @@ struct PoidhWalletTabView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack {
+                AdaptiveSplitRow(spacing: 8) {
                     if let pinningSavedNotice {
                         Text(pinningSavedNotice).font(.caption).foregroundStyle(.green)
+                    } else {
+                        EmptyView()
                     }
-                    Spacer()
+                } trailing: {
                     Button("Save Pinning Config") {
                         Task {
                             let ok = await store.savePinningConfig(
@@ -1065,9 +1343,7 @@ struct PoidhWalletTabView: View {
                 Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .poidhCard()
     }
 
     private var activityCard: some View {
@@ -1084,74 +1360,86 @@ struct PoidhWalletTabView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(store.ops.prefix(opsVisibleLimit)) { op in
-                    AdaptiveSplitRow(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            TMFlowLayout(spacing: 6) {
-                                StatusPill(op.status.label, opTone(op.status)).fixedSize()
-                                Text(verbatim: "\(op.actionLabel) · \(op.network.capitalized)")
-                                    .font(.callout.weight(.medium))
-                                if let proposer = op.proposedBy, !proposer.isEmpty {
-                                    StatusPill(proposer, .off).fixedSize()
-                                }
-                                if op.valueWei != "0" {
-                                    Text(op.valueEth).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                }
-                            }
-                            if let txHash = op.txHash {
-                                HStack(spacing: 4) {
-                                    Text(verbatim: "\(txHash.prefix(14))…\(txHash.suffix(6))")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .environment(\.layoutDirection, .leftToRight)
-                                        .help(txHash)
-                                    CopyButton("Copy transaction hash", side: 16, text: txHash)
-                                    if let block = op.blockNumber {
-                                        Text("Block \(block.formatted())").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                let shownOps = filteredOps
+                PoidhInlineFilterBar(
+                    prompt: "Filter transactions by action, chain, status, agent, or hash",
+                    query: $opsQuery,
+                    shownCount: shownOps.count,
+                    totalCount: store.ops.count
+                )
+                if shownOps.isEmpty {
+                    PoidhEmptyFilterRow(message: "No transactions match this filter.") { opsQuery = "" }
+                }
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(shownOps) { op in
+                        AdaptiveSplitRow(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                TMFlowLayout(spacing: 6) {
+                                    CalmStatusLabel(op.status.label, op.status.tone)
+                                    Text(verbatim: "\(op.actionLabel) · \(op.network.capitalized)")
+                                        .font(.callout.weight(.medium))
+                                    if let proposer = op.proposedBy, !proposer.isEmpty {
+                                        CalmStatusLabel(proposer, .off, sep: true)
+                                    }
+                                    if op.valueWei != "0" {
+                                        Text(op.valueEth).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                                     }
                                 }
+                                if let txHash = op.txHash {
+                                    TMFlowLayout(spacing: 6) {
+                                        Text(verbatim: "\(txHash.prefix(14))…\(txHash.suffix(6))")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .environment(\.layoutDirection, .leftToRight)
+                                            .help(txHash)
+                                        CopyButton("Copy transaction hash", side: 16, text: txHash)
+                                        if let block = op.blockNumber {
+                                            Text("Block \(block.formatted())").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                if let err = op.lastError {
+                                    Text(verbatim: err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
-                            if let err = op.lastError {
-                                Text(verbatim: err).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    } trailing: {
-                        if op.status == .prepared {
-                            let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
-                            let staleEpoch = op.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
-                            HStack(spacing: 6) {
-                                if op.isExpired {
-                                    StatusPill("Expired", .off).fixedSize()
-                                } else if staleEpoch {
-                                    StatusPill("Stale Epoch", .blocked).fixedSize()
-                                } else {
-                                    Button("Review & Sign…") { onReviewProposal(op) }
-                                        .buttonStyle(.cloakProminent)
+                        } trailing: {
+                            if op.status == .prepared {
+                                let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
+                                let staleEpoch = op.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
+                                HStack(spacing: 6) {
+                                    if op.isExpired {
+                                        CalmStatusLabel("Expired", .off)
+                                    } else if staleEpoch {
+                                        CalmStatusLabel("Stale Epoch", .blocked)
+                                    } else {
+                                        Button("Review & Sign…") { onReviewProposal(op) }
+                                            .buttonStyle(.cloakProminent)
+                                            .controlSize(.small)
+                                            .fixedSize()
+                                    }
+                                    Button("Dismiss") { Task { await store.dismissPreparedOp(op.opId, policy: policy) } }
                                         .controlSize(.small)
                                         .fixedSize()
                                 }
-                                Button("Dismiss") { Task { await store.dismissPreparedOp(op.opId, policy: policy) } }
-                                    .controlSize(.small)
-                                    .fixedSize()
+                            } else if op.status.needsReconciliation && networkNotice == nil {
+                                Button(store.reconcilingOpIDs.contains(op.opId) ? "Checking…" : "Refresh") {
+                                    Task { await store.reconcileOp(op.opId, policy: readLiveContext().policy) }
+                                }
+                                .controlSize(.small)
+                                .disabled(store.reconcilingOpIDs.contains(op.opId))
+                                .fixedSize()
                             }
-                        } else if op.status.needsReconciliation && networkNotice == nil {
-                            Button(store.reconcilingOpIDs.contains(op.opId) ? "Checking…" : "Refresh") {
-                                Task { await store.reconcileOp(op.opId, policy: readLiveContext().policy) }
-                            }
-                            .controlSize(.small)
-                            .disabled(store.reconcilingOpIDs.contains(op.opId))
-                            .fixedSize()
                         }
+                        Divider()
                     }
-                    Divider()
                 }
-                PagedListFooter(total: store.ops.count, visible: $opsVisibleLimit, step: 15, noun: "transactions")
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .poidhCard()
     }
 
     private var anyAddressWithdrawCard: some View {
@@ -1164,7 +1452,7 @@ struct PoidhWalletTabView: View {
                     .textFieldStyle(.roundedBorder)
                     .environment(\.layoutDirection, .leftToRight)
             } trailing: {
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8) {
                     Picker("Chain", selection: $withdrawalNetwork) {
                         ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) }
                     }
@@ -1197,17 +1485,6 @@ struct PoidhWalletTabView: View {
                 Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-    }
-
-    private func opTone(_ status: PoidhOpStatusDTO) -> Tone {
-        switch status {
-        case .confirmed: .ready
-        case .reverted, .failedPreSend: .blocked
-        case .dispatching, .submitted: .working
-        case .prepared: .attention
-        }
+        .poidhCard()
     }
 }
