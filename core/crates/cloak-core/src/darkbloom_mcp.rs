@@ -722,8 +722,10 @@ mod tests {
             is_remote: remote,
             security_profile: Some(profile),
             offline_session_enforced: offline,
+            require_tor: None,
             tor_socks_port: None,
             tor_socks_unix_path: None,
+            private_terms: Vec::new(),
             private_corpus: Vec::new(),
         }
     }

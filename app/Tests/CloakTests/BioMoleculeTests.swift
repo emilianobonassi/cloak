@@ -55,10 +55,10 @@ struct BioMoleculeAndNotebookFFITests {
 
         struct ToolsRes: Decodable { let tools: [ToolName]; struct ToolName: Decodable { let name: String } }
         let sciTools: ToolsRes = try CloakFFI.invoke("science.mcp_tools", params: [String: String]())
-        #expect(sciTools.tools.count == 12)
+        #expect(sciTools.tools.count == 20)
     }
 
-    @Test("Notebooks FFI enforce SourceOnly default, loopback token launch, Bio consumer, and 12 MCP tools")
+    @Test("Notebooks FFI enforce SourceOnly default, loopback token launch, Bio consumer, and 13 MCP tools")
     func notebooksFFIRoundTrip() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -103,7 +103,107 @@ struct BioMoleculeAndNotebookFFITests {
 
         struct ToolsRes: Decodable { let tools: [ToolName]; struct ToolName: Decodable { let name: String } }
         let nbTools: ToolsRes = try CloakFFI.invoke("notebooks.mcp_tools", params: [String: String]())
-        #expect(nbTools.tools.count == 12)
+        #expect(nbTools.tools.count == 13)
+        #expect(nbTools.tools.contains { $0.name == "cloak_notebook_publish_proposal" })
+    }
+
+    @Test("Notebooks Release Cut 2 FFI enforces .py SourceOnly import, self-hosted marimoHub redaction, conflict guard & approval")
+    func notebooksReleaseCut2PyImportAndHubFFIRoundTrip() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct ImportPyReq: Encodable { let dataDir, title, pythonSource: String }
+        struct NBDoc: Decodable {
+            let documentId, format, trustState: String
+            let dependencies: [String]
+        }
+        let pySrc = "# /// script\n# dependencies = [\n#   \"polars>=1.0\",\n# ]\n# ///\n# %% [markdown]\n# # Assay\n# %%\nx = 42\n"
+        let doc: NBDoc = try CloakFFI.invoke("notebooks.import_py", params: ImportPyReq(
+            dataDir: dir.path, title: "Percent Assay", pythonSource: pySrc
+        ))
+        #expect(doc.format == "scriptImport")
+        #expect(doc.trustState == "sourceOnly")
+        #expect(doc.dependencies.contains("polars>=1.0"))
+
+        // Reject hosted SaaS silent redirect and TTL > 3600s; allow self-hosted HTTPS with redacted token.
+        struct HubCfgReq: Encodable { let dataDir, hubUrl, defaultProject: String; let tokenTtlSecs: UInt32; let token: String? }
+        struct HubCfgRes: Decodable { let configured, storesHubRefreshToken: Bool; let tokenHint: String? }
+        #expect(throws: CloakFFIError.self) {
+            let _: HubCfgRes = try CloakFFI.invoke("notebooks.hub_configure", params: HubCfgReq(
+                dataDir: dir.path, hubUrl: "https://molab.marimo.io", defaultProject: "lab", tokenTtlSecs: 3600, token: nil
+            ))
+        }
+        let cfg: HubCfgRes = try CloakFFI.invoke("notebooks.hub_configure", params: HubCfgReq(
+            dataDir: dir.path, hubUrl: "https://hub.lab.example", defaultProject: "aging", tokenTtlSecs: 3600, token: "hub_tok_secret_98765"
+        ))
+        #expect(cfg.configured == true && cfg.storesHubRefreshToken == false && cfg.tokenHint != nil)
+        let snapParams = String(decoding: try JSONSerialization.data(withJSONObject: ["dataDir": dir.path]), as: UTF8.self)
+        let snapRaw = try CloakFFI.invokeRawJSONData("notebooks.snapshot", rawParamsJSON: snapParams)
+        #expect(!String(decoding: snapRaw, as: UTF8.self).contains("hub_tok_secret_98765"))
+
+        // ETag conflict guard returns conflictDiffRequired rather than overwriting.
+        struct ConflictReq: Encodable { let dataDir, documentId, liveRemoteEtag: String; let localDirty: Bool }
+        struct ConflictRes: Decodable { let state: String }
+        let conflict: ConflictRes = try CloakFFI.invoke("notebooks.hub_check_conflict", params: ConflictReq(
+            dataDir: dir.path, documentId: doc.documentId, liveRemoteEtag: "etag-v2", localDirty: true
+        ))
+        #expect(conflict.state == "conflictDiffRequired")
+
+        // Safe source probe + privateCorpus overlap blocking on notebooks.hub_preview_publish & approve.
+        struct ProbeReq: Encodable { let dataDir, documentId: String }
+        struct ProbeRes: Decodable { let text: String }
+        let probed: ProbeRes = try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(
+            dataDir: dir.path, documentId: doc.documentId
+        ))
+        #expect(probed.text.contains("x = 42"))
+
+        struct PreviewReq: Encodable {
+            let dataDir, documentId, securityProfile: String
+            let offlineSessionEnforced: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        struct PreviewRes: Decodable { let readyForPublish: Bool }
+        let corpusBlocked: PreviewRes = try CloakFFI.invoke("notebooks.hub_preview_publish", params: PreviewReq(
+            dataDir: dir.path, documentId: doc.documentId, securityProfile: "privateCloud",
+            offlineSessionEnforced: false, privateTerms: [], privateCorpus: [["Project: Private", probed.text]]
+        ))
+        #expect(corpusBlocked.readyForPublish == false)
+
+        // Propose -> Approve publish round-trip under PrivateCloud (and fail closed on wrong SHA or privateCorpus overlap).
+        struct ProposeReq: Encodable { let dataDir, documentId, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct PropRes: Decodable { let proposalId, payloadSha256, status: String }
+        let prop: PropRes = try CloakFFI.invoke("notebooks.hub_propose_publish", params: ProposeReq(
+            dataDir: dir.path, documentId: doc.documentId, securityProfile: "privateCloud", offlineSessionEnforced: false
+        ))
+        #expect(prop.status == "prepared")
+
+        struct ApproveReq: Encodable {
+            let dataDir, documentId, proposalId, expectedPayloadSha256, securityProfile: String
+            let offlineSessionEnforced: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        #expect(throws: CloakFFIError.self) {
+            let _: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
+                dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
+                expectedPayloadSha256: "bad_sha", securityProfile: "privateCloud", offlineSessionEnforced: false,
+                privateTerms: [], privateCorpus: []
+            ))
+        }
+        #expect(throws: CloakFFIError.self) {
+            let _: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
+                dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
+                expectedPayloadSha256: prop.payloadSha256, securityProfile: "privateCloud", offlineSessionEnforced: false,
+                privateTerms: [], privateCorpus: [["Project: Private", probed.text]]
+            ))
+        }
+        let approved: PropRes = try CloakFFI.invoke("notebooks.hub_approve_publish", params: ApproveReq(
+            dataDir: dir.path, documentId: doc.documentId, proposalId: prop.proposalId,
+            expectedPayloadSha256: prop.payloadSha256, securityProfile: "privateCloud", offlineSessionEnforced: false,
+            privateTerms: [], privateCorpus: []
+        ))
+        #expect(approved.status == "approved")
     }
 
     @Test("BioEmu2-MLX is cataloged as recommended for science, creates starter notebook, and supports SM-1 cancel")
@@ -115,6 +215,11 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(science?.license == "MIT")
         #expect(science?.resourceSummary.contains("0 ctx") == false)
         #expect(science?.resourceSummary.contains("MLX + Metal") == true)
+        let allScience = LocalModelCatalog.records(for: .science, memoryGiB: 16, chipTier: .base)
+        #expect(allScience.count >= 5)
+        for expectedID in ["bioemu2-mlx", "esmc-300m", "esm2-650m-mlx", "biomistral-7b", "medgemma-4b"] {
+            #expect(allScience.contains { $0.id == expectedID })
+        }
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -348,7 +453,75 @@ struct BioMoleculeAndNotebookFFITests {
         let approved: OpRes = try CloakFFI.invoke("science.approve_op", params: ApproveReq(
             dataDir: dir.path, opId: roleOp.opId, expectedPayloadSha256: roleOp.payloadSha256, humanConfirmed: true
         ))
-        #expect(approved.phase == "approved")
+        #expect(approved.phase == "completed")
+    }
+
+    @Test("Phases 2, 3, 4 & 6 FFI enforce identity redaction, local labs, OpenLabs drafts, Launchpad watchlist & IP separation")
+    func bioMoleculePhases2To6FFIRoundTrip() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Phase 2: Owner-only identity custody never leaks raw secrets in snapshot.
+        struct ConfigIdentReq: Encodable { let dataDir, kind, secret: String }
+        struct IdentStatus: Decodable { let kind: String; let configured: Bool }
+        let savedIdent: IdentStatus = try CloakFFI.invoke(
+            "science.configure_identity",
+            params: ConfigIdentReq(dataDir: dir.path, kind: "bioServiceIdentity", secret: "bios_secret_key_9988776655")
+        )
+        #expect(savedIdent.configured == true)
+        let snapParams = String(decoding: try JSONSerialization.data(withJSONObject: ["dataDir": dir.path]), as: UTF8.self)
+        let snapRaw = try CloakFFI.invokeRawJSONData("science.snapshot", rawParamsJSON: snapParams)
+        #expect(!String(decoding: snapRaw, as: UTF8.self).contains("bios_secret_key_9988776655"))
+
+        // Phase 2: Local Research Notebook persistence.
+        struct NoteReq: Encodable { let dataDir, question, queryKind, synthesisMarkdown: String; let citations: [String] }
+        struct NoteOut: Decodable { let researchId, correctnessAssessment: String }
+        let note: NoteOut = try CloakFFI.invoke("bio.save_research_note", params: NoteReq(
+            dataDir: dir.path, question: "Published senolytic biomarkers?", queryKind: "papers",
+            synthesisMarkdown: "Local bibliography summary.", citations: ["DOI:10.1000/test"]
+        ))
+        #expect(note.correctnessAssessment == "Not Evaluated by Cloak")
+
+        // Phase 3: Local lab room creation + persisted file upload & provenance.
+        struct NewLabReq: Encodable { let dataDir, name, summary: String }
+        struct LabOut: Decodable { let labId, category: String }
+        let lab: LabOut = try CloakFFI.invoke("molecule.create_local_lab", params: NewLabReq(
+            dataDir: dir.path, name: "Aging Cohort Room", summary: "Confidential local room"
+        ))
+        #expect(lab.category == "localDraft")
+
+        // Phase 4: OpenLabs draft staging.
+        struct DraftReq: Encodable { let dataDir, title, body: String; let citations: [String] }
+        struct DraftOut: Decodable { let draftId: String; let readyForReview: Bool }
+        let draft: DraftOut = try CloakFFI.invoke("bio.stage_openlabs_post", params: DraftReq(
+            dataDir: dir.path, title: "Open Proteomics Note", body: "Clean evidence summary.", citations: ["DOI:10.1000/p"]
+        ))
+        #expect(draft.readyForReview == true)
+
+        // Phase 6: Bio Launchpad watchlist + Molecule tokenization inspector separation.
+        struct WatchReq: Encodable { let dataDir, launchId: String }
+        struct WatchOut: Decodable { let launches: [Launch]; struct Launch: Decodable { let launchId: String; let watched: Bool; let writeSupported: Bool } }
+        let watched: WatchOut = try CloakFFI.invoke("bio.toggle_launch_watchlist", params: WatchReq(
+            dataDir: dir.path, launchId: "bio-launch-senolytics-meta"
+        ))
+        #expect(watched.launches.first(where: { $0.launchId == "bio-launch-senolytics-meta" })?.watched == true)
+        #expect(watched.launches.allSatisfy { !$0.writeSupported })
+
+        struct TokReq: Encodable { let dataDir: String }
+        struct TokOut: Decodable {
+            let inspections: [Item]
+            struct Item: Decodable {
+                let legalRights: Legal
+                struct Legal: Decodable { let rightsInterpretation: String; let computesPatentOwnershipPct: Bool; let agentCanAcceptLegalTerms: Bool }
+            }
+        }
+        let tok: TokOut = try CloakFFI.invoke("molecule.get_tokenization", params: TokReq(dataDir: dir.path))
+        #expect(tok.inspections.count == 3)
+        #expect(tok.inspections.allSatisfy {
+            $0.legalRights.rightsInterpretation == "Rights interpretation: Not computed by Cloak"
+                && !$0.legalRights.computesPatentOwnershipPct
+                && !$0.legalRights.agentCanAcceptLegalTerms
+        })
     }
 
     @Test("UnifiedLineDiff preserves unchanged middle context on multi-hunk edits and flags truncation")
@@ -410,5 +583,183 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "https://evil.example:51705/", port: 51705, isRunning: true) == nil)
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "http://127.0.0.1:9999/", port: 51705, isRunning: true) == nil)
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "file:///etc/passwd", port: 51705, isRunning: true) == nil)
+    }
+
+    @Test("All 4 curated Bio templates create valid single-mo notebooks via FFI and MCP cannot forge origin=bio")
+    func curatedTemplatesAndMcpOriginGuard() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct TemplateListRes: Decodable {
+            let templates: [Item]
+            struct Item: Decodable { let id: String }
+        }
+        let catalog: TemplateListRes = try CloakFFI.invoke("notebooks.templates", params: ["dataDir": dir.path])
+        let ids = catalog.templates.map(\.id)
+        #expect(ids == ["bioemu2-mlx", "biodao-portfolio", "bio-ai-evidence", "local-bio-models"])
+
+        struct CreateTplReq: Encodable { let dataDir, templateId: String }
+        struct NBDocOut: Decodable { let documentId: String; let sourcePath: String; let provenance: Prov; struct Prov: Decodable { let origin: String } }
+        for id in ids {
+            let doc: NBDocOut = try CloakFFI.invoke("notebooks.create_from_template", params: CreateTplReq(dataDir: dir.path, templateId: id))
+            let src = try String(contentsOfFile: doc.sourcePath, encoding: .utf8)
+            let importCount = src.components(separatedBy: "import marimo as mo").count - 1
+            #expect(importCount == 1)
+            #expect(doc.provenance.origin == "bio")
+        }
+
+        // Watchdog P2 hardening: MCP cloak_notebook_create must never produce origin == "bio".
+        struct McpReq: Encodable { let dataDir, name: String; let arguments: [String: String] }
+        struct McpOut: Decodable { let notebook: NB; struct NB: Decodable { let provenance: Prov; struct Prov: Decodable { let origin: String } } }
+        let mcpCreated: McpOut = try CloakFFI.invoke(
+            "notebooks.mcp_call",
+            params: McpReq(dataDir: dir.path, name: "cloak_notebook_create", arguments: ["title": "MCP Spoof Check", "origin": "bio"])
+        )
+        #expect(mcpCreated.notebook.provenance.origin != "bio")
+    }
+
+    @Test("State-machine audit P0/P1 FFI regressions: privateCorpus staging, live session tracking, and Hub SHA binding")
+    func stateMachineAuditFFIRegressions() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secretPhrase = "Proprietary senescence assay protocol omega-9941 internal memo"
+
+        // SM-I6a (P0): molecule.stage_upload and bio.stage_openlabs_post enforce privateCorpus via FFI.
+        struct StageUploadReq: Encodable {
+            let dataDir, labId, fileName, mimeType, inlineContent: String
+            let privateCorpus: [[String]]
+        }
+        struct CorpusOverlapHitOut: Decodable {
+            let sourceLabel: String
+            let matchedWords: Int
+            let snippet: String
+        }
+        struct LeakScanOut: Decodable { let corpusOverlapHits: [CorpusOverlapHitOut] }
+        struct DisclosureOut: Decodable { let leakScan: LeakScanOut }
+        struct StagedOut: Decodable { let readyForReview: Bool; let disclosure: DisclosureOut }
+
+        let molStaged: StagedOut = try CloakFFI.invoke("molecule.stage_upload", params: StageUploadReq(
+            dataDir: dir.path,
+            labId: "mol-local-draft-lab",
+            fileName: "cohort-notes.md",
+            mimeType: "text/markdown",
+            inlineContent: "Sharing \(secretPhrase) externally",
+            privateCorpus: [["Project Notes", secretPhrase]]
+        ))
+        #expect(molStaged.readyForReview == false)
+        #expect(molStaged.disclosure.leakScan.corpusOverlapHits.first?.sourceLabel == "Project Notes")
+        #expect((molStaged.disclosure.leakScan.corpusOverlapHits.first?.matchedWords ?? 0) >= 8)
+
+        struct OpenLabsStageReq: Encodable {
+            let dataDir, title, body: String
+            let privateCorpus: [[String]]
+        }
+        let olStaged: StagedOut = try CloakFFI.invoke("bio.stage_openlabs_post", params: OpenLabsStageReq(
+            dataDir: dir.path,
+            title: "Cohort Summary",
+            body: "Referencing \(secretPhrase) in draft",
+            privateCorpus: [["Project Notes", secretPhrase]]
+        ))
+        #expect(olStaged.readyForReview == false)
+        #expect(olStaged.disclosure.leakScan.corpusOverlapHits.first?.sourceLabel == "Project Notes")
+        #expect((olStaged.disclosure.leakScan.corpusOverlapHits.first?.matchedWords ?? 0) >= 8)
+
+        // SM-I2 + SM-I3 + SM-I9: live session tracking survives snapshot, and Hub propose rejects drifted SHA.
+        struct CreateReq: Encodable { let dataDir, title: String }
+        struct NBDocOut: Decodable { let documentId: String }
+        let doc: NBDocOut = try CloakFFI.invoke("notebooks.create", params: CreateReq(dataDir: dir.path, title: "SM Audit NB"))
+
+        struct TrustReq: Encodable { let dataDir, documentId, trustState, runtimeKind, securityProfile: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.set_trust_and_runtime", params: TrustReq(
+            dataDir: dir.path, documentId: doc.documentId, trustState: "localTrusted", runtimeKind: "localPython", securityProfile: "localOnly"
+        ))
+
+        struct SessionReq: Encodable { let dataDir, documentId, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct ExecOut: Decodable { let recordId, exitStatus: String }
+        let rec: ExecOut = try CloakFFI.invoke("notebooks.record_session_start", params: SessionReq(
+            dataDir: dir.path, documentId: doc.documentId, securityProfile: "localOnly", offlineSessionEnforced: false
+        ))
+        #expect(rec.exitStatus == "running")
+
+        struct SnapOut: Decodable {
+            let notebooks: [NB]
+            struct NB: Decodable {
+                let documentId: String
+                let dirtyTransientOutputsLost: Bool
+                let executionHistory: [ExecOut]
+            }
+        }
+        let snap: SnapOut = try CloakFFI.invoke("notebooks.snapshot", params: ["dataDir": dir.path])
+        let nbSnap = try #require(snap.notebooks.first(where: { $0.documentId == doc.documentId }))
+        #expect(nbSnap.dirtyTransientOutputsLost == false)
+        #expect(nbSnap.executionHistory.first?.exitStatus == "running")
+
+        // Watchdog P1 #1: notebooks.interrupt clears active_run_id and records interrupted status.
+        struct InterruptReq: Encodable { let dataDir, documentId: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.interrupt", params: InterruptReq(dataDir: dir.path, documentId: doc.documentId))
+        let snapAfterStop: SnapOut = try CloakFFI.invoke("notebooks.snapshot", params: ["dataDir": dir.path])
+        let nbStopped = try #require(snapAfterStop.notebooks.first(where: { $0.documentId == doc.documentId }))
+        #expect(nbStopped.executionHistory.first?.exitStatus == "interrupted_by_user")
+
+        // Watchdog P1 #2: science.mcp_call respects live requireTor=true under privateCloud without Tor socket.
+        struct ScienceMcpReq: Encodable {
+            let dataDir, name, securityProfile: String
+            let offlineSessionEnforced, requireTor: Bool
+            let arguments: [String: String]
+        }
+        struct BioResOut: Decodable { let mode: String }
+        do {
+            let _: BioResOut = try CloakFFI.invoke("science.mcp_call", params: ScienceMcpReq(
+                dataDir: dir.path,
+                name: "cloak_bio_research",
+                securityProfile: "privateCloud",
+                offlineSessionEnforced: false,
+                requireTor: true,
+                arguments: ["question": "Summarize published senolytics endpoints", "queryKind": "papers"]
+            ))
+            Issue.record("Expected requireTor=true under privateCloud without Tor socket to fail with tor_required")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "tor_required")
+        }
+        let directOk: BioResOut = try CloakFFI.invoke("science.mcp_call", params: ScienceMcpReq(
+            dataDir: dir.path,
+            name: "cloak_bio_research",
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false,
+            requireTor: false,
+            arguments: ["question": "Summarize published senolytics endpoints", "queryKind": "papers"]
+        ))
+        #expect(directOk.mode == "literatureEvidenceOnly")
+
+        // SM-I9: Hub preview -> mutate dep -> hub_propose_publish with stale expectedPayloadSha256 throws.
+        struct PreviewReq: Encodable { let dataDir, documentId, hubUrl, remoteProject, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct PreviewOut: Decodable { let payloadSha256: String; let readyForPublish: Bool }
+        let prev: PreviewOut = try CloakFFI.invoke("notebooks.hub_preview_publish", params: PreviewReq(
+            dataDir: dir.path, documentId: doc.documentId, hubUrl: "https://hub.lab.example",
+            remoteProject: "bio-sm", securityProfile: "privateCloud", offlineSessionEnforced: false
+        ))
+        #expect(prev.readyForPublish == true)
+
+        struct AddDepReq: Encodable { let dataDir, documentId, packageSpec: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.add_dependency", params: AddDepReq(
+            dataDir: dir.path, documentId: doc.documentId, packageSpec: "polars>=1.0"
+        ))
+
+        struct ProposeHubReq: Encodable {
+            let dataDir, documentId, hubUrl, remoteProject, securityProfile, expectedPayloadSha256: String
+            let offlineSessionEnforced: Bool
+        }
+        struct PropOut: Decodable { let proposalId: String }
+        do {
+            let _: PropOut = try CloakFFI.invoke("notebooks.hub_propose_publish", params: ProposeHubReq(
+                dataDir: dir.path, documentId: doc.documentId, hubUrl: "https://hub.lab.example",
+                remoteProject: "bio-sm", securityProfile: "privateCloud",
+                expectedPayloadSha256: prev.payloadSha256, offlineSessionEnforced: false
+            ))
+            Issue.record("Expected stale expectedPayloadSha256 to be rejected after dependency mutation")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "approval_required")
+        }
     }
 }

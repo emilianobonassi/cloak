@@ -1770,6 +1770,16 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
     let opt = |k: &str| params.get(k).and_then(Value::as_str);
     let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| FfiError::invalid(format!("{k} is required")));
     let dir = opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let _ = cloak_core::ScienceOpJournal::recover_once_per_boot(&dir);
+    let parse_private_corpus = || -> Vec<(String, String)> {
+        params
+            .get("privateCorpus")
+            .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|[l, d]| (l, d))
+            .collect()
+    };
     let apply_gate = |cfg: &mut cloak_core::ScienceRuntimeConfig| {
         if let Some(sp) = params.get("securityProfile").and_then(|v| serde_json::from_value::<SecurityProfile>(v.clone()).ok()) {
             cfg.security_profile = sp;
@@ -1803,7 +1813,73 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             };
             c.preview_literature_research(&r).map_err(err)
         }
-        "molecule.list_files" => Ok(json!({"files": cloak_core::ScienceController::open(&dir).map_err(err)?.list_files(req("labId")?).map_err(err)?})),
+        "bio.save_research_note" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let cites = params
+                .get("citations")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            val(c
+                .save_research_note(
+                    req("question")?,
+                    opt("queryKind").unwrap_or("papers"),
+                    opt("synthesisMarkdown").unwrap_or(""),
+                    cites,
+                    opt("peerReviewStatus"),
+                )
+                .map_err(err)?)
+        }
+        "bio.delete_research_note" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"deleted": c.delete_research_note(req("researchId")?).map_err(err)?}))
+        }
+        "bio.stage_openlabs_post" => {
+            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
+                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        c.config.private_terms.push(t.into());
+                    }
+                }
+            }
+            let cites = params
+                .get("citations")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let corpus = parse_private_corpus();
+            val(c.stage_openlabs_post(req("title")?, req("body")?, cites, &corpus).map_err(err)?)
+        }
+        "bio.propose_openlabs_post" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.propose_openlabs_post(req("draftId")?, None).map_err(err)?)
+        }
+        "bio.toggle_launch_watchlist" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"launches": c.toggle_launch_watchlist(req("launchId")?).map_err(err)?}))
+        }
+        "molecule.create_local_lab" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.create_local_lab(req("name")?, opt("summary").unwrap_or("")).map_err(err)?)
+        }
+        "molecule.list_files" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let lab_id = req("labId")?;
+            Ok(json!({
+                "files": c.list_files(lab_id).map_err(err)?,
+                "roles": c.list_roles(lab_id).map_err(err)?,
+                "provenance": c.get_provenance(lab_id, None).map_err(err)?,
+            }))
+        }
+        "molecule.get_provenance" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"provenance": c.get_provenance(req("labId")?, opt("fileId")).map_err(err)?}))
+        }
+        "molecule.get_tokenization" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            Ok(json!({"inspections": c.inspect_tokenization(opt("targetId")).map_err(err)?}))
+        }
         "molecule.stage_upload" => {
             let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
             if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
@@ -1814,7 +1890,8 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
                 }
             }
             let is_remote = params.get("isRemote").and_then(Value::as_bool).unwrap_or(false);
-            val(c.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), is_remote, &[]).map_err(err)?)
+            let corpus = parse_private_corpus();
+            val(c.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), is_remote, &corpus).map_err(err)?)
         }
         "molecule.propose_upload" => {
             let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
@@ -1824,16 +1901,35 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
             val(c.propose_role_change(req("labId")?, req("memberId")?, req("role")?).map_err(err)?)
         }
+        "science.configure_identity" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
+            val(c.configure_identity(kind, req("secret")?).map_err(err)?)
+        }
+        "science.clear_identity" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
+            val(c.clear_identity(kind).map_err(err)?)
+        }
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
         "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         "science.approve_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
             let human_confirmed = params.get("humanConfirmed").and_then(Value::as_bool).unwrap_or(false);
-            val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.approve_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.approve_and_apply_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
         }
         "science.cancel_op" => {
             let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
-            val(cloak_core::ScienceOpJournal::open(&dir).map_err(err)?.cancel_op(op_id, None).map_err(err)?)
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.cancel_op_with_ledger(op_id).map_err(err)?)
+        }
+        "science.reconcile_op" => {
+            let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
+            let completed = params.get("remoteCompleted").and_then(Value::as_bool);
+            let tx_hash = opt("txHash").map(str::to_string);
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.reconcile_op_with_ledger(op_id, completed, tx_hash, false).map_err(err)?)
         }
         "science.verify_contract" => {
             let chain_id = params.get("chainId").and_then(Value::as_u64).ok_or_else(|| FfiError::invalid("chainId is required"))?;
@@ -1853,9 +1949,16 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
     let req_profile: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
     let req_offline = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
     let (profile, offline) = effective_science_policy(req_profile, req_offline);
-    let svc = || cloak_core::NotebookService::open(&dir).map_err(err);
+    let _ = cloak_core::NotebookService::recover_once_per_boot(&dir);
+    let svc = || cloak_core::NotebookService::open_live(&dir).map_err(err);
     match op {
         "notebooks.snapshot" => val(svc()?.snapshot()),
+        "notebooks.templates" => Ok(json!({ "templates": cloak_core::notebook_template_catalog() })),
+        "notebooks.create_from_template" => {
+            let kind = cloak_core::NotebookTemplateKind::parse(req("templateId")?)
+                .ok_or_else(|| FfiError::invalid("unsupported notebook templateId"))?;
+            val(svc()?.create_from_template(kind, opt("title")).map_err(err)?)
+        }
         "notebooks.create" => {
             let deps = params.get("dependencies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             let origin = params.get("origin").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -1884,6 +1987,115 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             }
         }
         "notebooks.import_ipynb" => val(svc()?.import_ipynb(req("title")?, req("ipynbJson")?.as_bytes()).map_err(err)?),
+        "notebooks.import_py" => val(svc()?.import_python_script(req("title")?, req("pythonSource")?.as_bytes()).map_err(err)?),
+        "notebooks.safe_source_probe" => {
+            let cap = params.get("maxBytes").and_then(Value::as_u64).unwrap_or(16_384) as usize;
+            Ok(json!({ "text": svc()?.read_source_for_probe(req("documentId")?, cap).map_err(err)? }))
+        }
+        "notebooks.hub_configure" => {
+            let ttl = params
+                .get("tokenTtlSecs")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(cloak_core::MAX_HUB_EXTERNAL_JWT_TTL_SECS);
+            val(svc()?.configure_hub(req("hubUrl")?, opt("defaultProject").unwrap_or("default"), ttl, opt("token")).map_err(err)?)
+        }
+        "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
+        "notebooks.hub_preview_publish" => {
+            let terms: Vec<String> = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
+            val(svc()?
+                .preview_hub_publish(
+                    req("documentId")?,
+                    opt("hubUrl"),
+                    opt("remoteProject"),
+                    &terms,
+                    &corpus,
+                    profile,
+                    offline,
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_check_conflict" => {
+            let dirty = params.get("localDirty").and_then(Value::as_bool).unwrap_or(true);
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            val(svc()?
+                .check_hub_sync_conflict(req("documentId")?, opt("liveRemoteEtag"), dirty, lock.as_ref())
+                .map_err(err)?)
+        }
+        "notebooks.hub_propose_publish" => {
+            let terms: Vec<String> = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
+            val(svc()?
+                .propose_publish_with_expected_sha(
+                    req("documentId")?,
+                    opt("hubUrl"),
+                    opt("remoteProject"),
+                    opt("proposedBy").unwrap_or("Cloak User"),
+                    &terms,
+                    &corpus,
+                    profile,
+                    offline,
+                    false,
+                    opt("expectedPayloadSha256"),
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_approve_publish" => {
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let terms: Vec<String> = params
+                .get("privateTerms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let corpus: Vec<(String, String)> = params
+                .get("privateCorpus")
+                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[l, d]| (l, d))
+                .collect();
+            val(svc()?
+                .approve_publish_proposal(
+                    req("documentId")?,
+                    req("proposalId")?,
+                    req("expectedPayloadSha256")?,
+                    opt("liveRemoteEtag"),
+                    lock.as_ref(),
+                    &terms,
+                    &corpus,
+                    profile,
+                    offline,
+                )
+                .map_err(err)?)
+        }
+        "notebooks.hub_dismiss_publish" => {
+            val(svc()?.dismiss_publish_proposal(req("documentId")?, req("proposalId")?).map_err(err)?)
+        }
         "notebooks.set_trust_and_runtime" => {
             let trust = params.get("trustState").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
             let rt = params.get("runtimeKind").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -1898,6 +2110,9 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             let port = params.get("port").and_then(Value::as_u64).unwrap_or(27180) as u16;
             let ro = params.get("readOnlyApp").and_then(Value::as_bool).unwrap_or(false);
             val(svc()?.prepare_launch_spec(req("documentId")?, profile, offline, port, ro).map_err(err)?)
+        }
+        "notebooks.record_session_start" => {
+            val(svc()?.record_local_session_started(req("documentId")?, profile, offline).map_err(err)?)
         }
         "notebooks.add_dependency" => val(svc()?.add_dependency(req("documentId")?, req("packageSpec")?, false).map_err(err)?),
         "notebooks.propose_edit" => val(svc()?.propose_cell_edit(req("documentId")?, req("cellId")?, req("code")?, opt("rationale").unwrap_or("Proposed cell update"), opt("proposedBy").unwrap_or("claude-code"), false).map_err(err)?),
@@ -2392,6 +2607,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] is_remote: bool,
                 security_profile: Option<SecurityProfile>,
                 #[serde(default)] offline_session_enforced: Option<bool>,
+                require_tor: Option<bool>,
                 tor_socks_port: Option<u16>,
                 tor_socks_unix_path: Option<String>,
                 #[serde(default)] private_terms: Vec<String>,
@@ -2424,6 +2640,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 is_remote: p.is_remote,
                 security_profile: eff_sp,
                 offline_session_enforced: eff_off,
+                require_tor: p.require_tor,
                 tor_socks_port: p.tor_socks_port,
                 tor_socks_unix_path: p.tor_socks_unix_path,
                 private_terms: p.private_terms,
@@ -3443,8 +3660,10 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
                 is_remote: p.is_remote,
                 security_profile: Some(profile),
                 offline_session_enforced: offline,
+                require_tor: None,
                 tor_socks_port: p.tor_socks_port,
                 tor_socks_unix_path: p.tor_socks_unix_path,
+                private_terms: Vec::new(),
                 private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
             };
             dispatch_zama_mcp_tool(&dir, &p.name, &p.arguments, &ctx)

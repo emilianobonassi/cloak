@@ -10,11 +10,10 @@ use cloak_core::{
     RIGHTS_INTERPRETATION_NOT_COMPUTED, RemoteMcpLeaseOptions, ScienceController, ScienceError,
     ScienceIdentityKind, ScienceMcpContext, ScienceNetworkGate, ScienceOpJournal, ScienceOpKind,
     ScienceOpPhase, ScienceOperation, ScienceOutcomeTrack, SciencePaymentBinding,
-    SciencePrivacyProfile, SecurityProfile, UnverifiedProtocolEnvelope, baseline_molecule_labs,
-    build_research_disclosure_preview, create_remote_mcp_lease,
-    dispatch_science_mcp_tool_with_context, science_eip55_checksum,
-    science_mcp_tool_definitions, validate_scientific_safety_request,
-    verify_manifest_contract,
+    SciencePrivacyProfile, SecurityProfile, SpendLedger, SpendPolicy, UnverifiedProtocolEnvelope,
+    authorize_science_payment_quote, baseline_molecule_labs, build_research_disclosure_preview,
+    create_remote_mcp_lease, dispatch_science_mcp_tool_with_context, science_eip55_checksum,
+    science_mcp_tool_definitions, validate_scientific_safety_request, verify_manifest_contract,
 };
 #[cfg(unix)]
 use cloak_core::{reject_any_symlink_in_path, stage_science_payload};
@@ -230,7 +229,11 @@ fn prd_14_watchdog_caveat_2_tor_fail_closed_and_remote_mcp_defaults() {
     let default_lease = create_remote_mcp_lease(dir.path(), 8742, &opts, SecurityProfile::PrivateCloud, false).unwrap();
     assert!(!default_lease.lease.allowed_tools.iter().any(|t| t.starts_with("cloak_bio_") || t.starts_with("cloak_mol_") || t.starts_with("cloak_notebook_")));
 
-    assert_eq!(science_mcp_tool_definitions().len(), 12);
+    let tools = science_mcp_tool_definitions();
+    assert_eq!(tools.len(), 20);
+    for forbidden in ["sign", "send_transaction", "accept_terms", "publish_anything", "run_bios_tool", "execute_contract"] {
+        assert!(!tools.iter().any(|t| t["name"].as_str() == Some(forbidden)), "forbidden tool {forbidden} exposed");
+    }
     let ctx = ScienceMcpContext { caller_label: Some("test-agent".into()), is_remote: true, ..Default::default() };
     let res = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_stage_upload", &json!({
         "labId": "mol-local-draft-lab", "fileName": "leak.md",
@@ -293,8 +296,8 @@ fn molecule_lab_binding_private_terms_mcp_and_human_op_approval() {
     let approved = journal.approve_op(op.op_id, &op.payload_sha256, true, false).unwrap();
     assert_eq!(approved.phase, ScienceOpPhase::Approved);
 
-    // MCP cloak_mol_stage_upload enforces optional privateTerms tripwire while preserving 12-tool count.
-    assert_eq!(science_mcp_tool_definitions().len(), 12);
+    // MCP cloak_mol_stage_upload enforces optional privateTerms tripwire while preserving all 20 PRD tools.
+    assert_eq!(science_mcp_tool_definitions().len(), 20);
     let ctx = ScienceMcpContext { caller_label: Some("claude-code".into()), is_remote: false, ..Default::default() };
     let res = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_stage_upload", &json!({
         "labId": lab_a,
@@ -321,4 +324,536 @@ fn molecule_lab_binding_private_terms_mcp_and_human_op_approval() {
             Err(ScienceError::UnsafePath(_))
         ));
     }
+}
+
+#[test]
+fn phase2_identity_custody_redaction_research_notebook_and_spend_guard() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+
+    // CloakUser & CloakWallet cannot be overwritten via key slot.
+    assert!(matches!(
+        ctrl.configure_identity(ScienceIdentityKind::CloakUser, "secret"),
+        Err(ScienceError::InvalidState(_))
+    ));
+    assert!(matches!(
+        ctrl.configure_identity(ScienceIdentityKind::CloakWallet, "secret"),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // Configure BioServiceIdentity: owner-only 0600 on disk, zero secret bytes ever echoed in snapshot.
+    let secret = "bios_live_secret_token_998877665544332211";
+    let status = ctrl
+        .configure_identity(ScienceIdentityKind::BioServiceIdentity, secret)
+        .unwrap();
+    assert!(status.configured && status.isolated && !status.agent_accessible);
+    let snap_json = serde_json::to_string(&ctrl.snapshot().unwrap()).unwrap();
+    assert!(!snap_json.contains(secret));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let seal_path = dir.path().join("science").join("bio-service.seal");
+        assert_eq!(fs::metadata(&seal_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let cleared = ctrl
+        .clear_identity(ScienceIdentityKind::BioServiceIdentity)
+        .unwrap();
+    assert!(!cleared.configured);
+
+    // Local Research Notebook persistence enforces LiteratureEvidenceOnly safety boundary.
+    assert!(matches!(
+        ctrl.save_research_note("Design a viral binder", "papers", "binder design", vec![], None),
+        Err(ScienceError::ScientificSafetyBoundaryViolation(_))
+    ));
+    let saved = ctrl
+        .save_research_note(
+            "Compare ubiquitin ensemble benchmarks across published papers",
+            "papers",
+            "Published literature shows consistent folding dynamics.",
+            vec!["DOI:10.1000/ubq".into()],
+            None,
+        )
+        .unwrap();
+    assert_eq!(saved.correctness_assessment, "Not Evaluated by Cloak");
+    assert_eq!(ctrl.get_research_result(&saved.research_id).unwrap().question, saved.question);
+    assert!(ctrl.delete_research_note(&saved.research_id).unwrap());
+
+    // Phase 2 x402 SpendLedger authorization + SourceObserved payee fail-closed.
+    let now = Utc::now();
+    let binding = SciencePaymentBinding {
+        protocol: "x402".into(),
+        chain_id: 8453,
+        asset: "USDC".into(),
+        atomic_amount: "250000".into(),
+        payee: "0xb016Eb733479874b67c6BeC2470e86a64b33AD76".into(),
+        request_digest: "digest-01".into(),
+        max_cost_micro_usd: 250_000,
+        expires_at: now + Duration::minutes(10),
+    };
+    let op = ScienceOperation::new_prepared(
+        ScienceOpKind::BiosLiteratureResearch,
+        SciencePrivacyProfile::Financial,
+        ScienceIdentityKind::CloakWallet,
+        "idem-bios-spend-1".into(),
+        "digest-01".into(),
+        "BIOS literature query".into(),
+        "Query BIOS".into(),
+        Some(binding.clone()),
+    );
+    let mut ledger = SpendLedger::in_memory();
+    let mut tight_policy = SpendPolicy::enabled_defaults();
+    tight_policy.per_call_limit_micro_usd = 100_000;
+    assert!(matches!(
+        authorize_science_payment_quote(&op, &binding, &tight_policy, &mut ledger, now),
+        Err(ScienceError::PaymentBindingMismatch(_))
+    ));
+    let ok_policy = SpendPolicy::enabled_defaults();
+    let res_id = authorize_science_payment_quote(&op, &binding, &ok_policy, &mut ledger, now).unwrap();
+    assert!(!res_id.is_nil());
+    // Duplicate in-flight reservation blocked cleanly.
+    assert!(matches!(
+        authorize_science_payment_quote(&op, &binding, &ok_policy, &mut ledger, now),
+        Err(ScienceError::PaymentBindingMismatch(_))
+    ));
+    // verify_payment_challenge still fails closed on SourceObserved payee.
+    let mut journal = ScienceOpJournal::open(dir.path()).unwrap();
+    let saved_op = journal.upsert(op).unwrap();
+    journal.approve_op(saved_op.op_id, "digest-01", true, false).unwrap();
+    assert!(matches!(
+        ctrl.verify_payment_challenge(
+            saved_op.op_id, "x402", 8453, "USDC", "250000",
+            "0xb016Eb733479874b67c6BeC2470e86a64b33AD76", "digest-01",
+            &ok_policy, &mut ledger, now
+        ),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+}
+
+#[test]
+fn phase3_local_labs_versioned_files_provenance_and_role_roster() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+    let room = ctrl
+        .create_local_lab("Senolytic Meta-Analysis Room", "Local confidential bibliography")
+        .unwrap();
+    assert!(ctrl.list_labs().iter().any(|l| l.lab_id == room.lab_id));
+
+    // Agent proposes v1 upload via MCP -> human approves -> materializes v1 + provenance.
+    let ctx = ScienceMcpContext { caller_label: Some("claude-code".into()), is_remote: false, ..Default::default() };
+    let st1 = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_stage_upload", &json!({
+        "labId": room.lab_id, "fileName": "summary.md", "inlineContent": "Clean v1 literature synthesis"
+    }), &ctx).unwrap();
+    let stage1 = st1["staged"]["stageId"].as_str().unwrap().to_string();
+    let prop1 = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_propose_upload", &json!({
+        "labId": room.lab_id, "stageId": stage1, "visibility": "localConfidential"
+    }), &ctx).unwrap();
+    let op1_id = Uuid::parse_str(prop1["operation"]["opId"].as_str().unwrap()).unwrap();
+    let op1_sha = prop1["operation"]["payloadSha256"].as_str().unwrap();
+    let done1 = ctrl.approve_and_apply_op(op1_id, op1_sha, true, false).unwrap();
+    assert_eq!(done1.phase, ScienceOpPhase::Completed);
+
+    // Stage & approve v2 of the same file -> increments to v2 and preserves 2-revision history.
+    let st2 = ctrl.stage_upload(&room.lab_id, "summary.md", "text/markdown", None, Some(b"Clean v2 updated synthesis"), false, &[]).unwrap();
+    let prop2 = ctrl.propose_upload_with_actor(&room.lab_id, &st2.stage_id, "localConfidential", None).unwrap();
+    let done2 = ctrl.approve_and_apply_op(prop2.op_id, &prop2.payload_sha256, true, false).unwrap();
+    assert_eq!(done2.phase, ScienceOpPhase::Completed);
+
+    let files = ctrl.list_files(&room.lab_id).unwrap();
+    let f = files.iter().find(|x| x.path == "summary.md").unwrap();
+    assert_eq!(f.version, 2);
+    assert!(!f.is_zero_knowledge);
+
+    let prov = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_get_provenance", &json!({
+        "labId": room.lab_id, "fileId": f.file_id
+    }), &ctx).unwrap();
+    let revs = prov["provenance"][0]["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0]["version"], json!(2));
+    assert_eq!(revs[1]["version"], json!(1));
+    assert!(revs[1]["agentContributionBadge"].as_str().unwrap().contains("claude-code"));
+
+    // Owner-approved role change persists in lab roster; Owner role stays blocked.
+    let role_op = ctrl.propose_role_change_with_actor(&room.lab_id, "alice.eth", "contributor", Some("claude-code")).unwrap();
+    let role_done = ctrl.approve_and_apply_op(role_op.op_id, &role_op.payload_sha256, true, false).unwrap();
+    assert_eq!(role_done.phase, ScienceOpPhase::Completed);
+    let roles = ctrl.list_roles(&room.lab_id).unwrap();
+    assert!(roles.iter().any(|r| r.role == MoleculeRole::Owner));
+    assert!(roles.iter().any(|r| r.member_id == "alice.eth" && r.role == MoleculeRole::Contributor));
+}
+
+#[test]
+fn phase4_and_phase6_openlabs_drafts_launchpad_and_tokenization_inspector() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+    let ctx = ScienceMcpContext { caller_label: Some("codex".into()), is_remote: false, ..Default::default() };
+
+    // Phase 4: OpenLabs draft blocks secrets, private terms, and disallowed bio-design text.
+    assert!(matches!(
+        ctrl.stage_openlabs_post("Protocol", "Run wet-lab protocol execution", vec![], &[]),
+        Err(ScienceError::ScientificSafetyBoundaryViolation(_))
+    ));
+    let dirty = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_bio_stage_openlabs_post", &json!({
+        "title": "Internal notes", "body": "Notes on SECRET-PROJ-7", "privateTerms": ["SECRET-PROJ-7"]
+    }), &ctx).unwrap();
+    assert_eq!(dirty["draft"]["readyForReview"], json!(false));
+    let dirty_id = dirty["draft"]["draftId"].as_str().unwrap();
+    assert!(matches!(ctrl.propose_openlabs_post(dirty_id, None), Err(ScienceError::DisclosureBlocked(_))));
+
+    let clean = ctrl.stage_openlabs_post(
+        "Senolytic Biomarker Audit", "Systematic comparison of published phase-2 cohorts.",
+        vec!["DOI:10.1000/seno".into()], &[],
+    ).unwrap();
+    assert!(clean.ready_for_review);
+    let ol_op = ctrl.propose_openlabs_post(&clean.draft_id, Some("codex")).unwrap();
+    assert_eq!(ol_op.phase, ScienceOpPhase::Prepared);
+    assert!(matches!(ctrl.approve_and_apply_op(ol_op.op_id, "badhash", true, false), Err(ScienceError::ApprovalRequired(_))));
+    let approved_ol = ctrl.approve_and_apply_op(ol_op.op_id, &ol_op.payload_sha256, true, false).unwrap();
+    assert_eq!(approved_ol.phase, ScienceOpPhase::Approved);
+
+    // Phase 6: Watchlist persistence, fail-closed Launchpad action, and Onchain != Legal separation.
+    let launches = ctrl.list_launches();
+    assert!(!launches.is_empty());
+    let first_id = launches[0].launch_id.clone();
+    let toggled = ctrl.toggle_launch_watchlist(&first_id).unwrap();
+    assert!(toggled.iter().find(|l| l.launch_id == first_id).unwrap().watched);
+    assert!(matches!(
+        ctrl.propose_launch_action(&first_id, "participate", None, None),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+
+    let tok = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_mol_get_tokenization", &json!({}), &ctx).unwrap();
+    let list = tok["inspections"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    for item in list {
+        assert_eq!(item["legalRights"]["rightsInterpretation"], json!(RIGHTS_INTERPRETATION_NOT_COMPUTED));
+        assert_eq!(item["legalRights"]["computesPatentOwnershipPct"], json!(false));
+        assert_eq!(item["legalRights"]["agentCanAcceptLegalTerms"], json!(false));
+    }
+
+    // Legal acceptance via agent fails closed; browser-handoff proposal cannot be programmatically approved.
+    assert!(matches!(
+        ctrl.propose_tokenization("mol-local-draft-lab", "Tokenize", true, Some("codex")),
+        Err(ScienceError::LegalNonDelegable(_))
+    ));
+    let legal_prop = ctrl.propose_tokenization("mol-local-draft-lab", "Browser handoff", false, Some("codex")).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(legal_prop.op_id, &legal_prop.payload_sha256, true, false),
+        Err(ScienceError::LegalNonDelegable(_))
+    ));
+
+    // cloak_science_get_op retrieves single op without secrets.
+    let fetched = dispatch_science_mcp_tool_with_context(dir.path(), "cloak_science_get_op", &json!({
+        "opId": approved_ol.op_id.to_string()
+    }), &ctx).unwrap();
+    assert_eq!(fetched["operation"]["opId"], json!(approved_ol.op_id.to_string()));
+}
+
+#[test]
+fn watchdog_p0_rejected_approve_and_apply_never_persists_approved_on_disk() {
+    let dir = tempdir().unwrap();
+    let ctrl = ScienceController::open(dir.path()).unwrap();
+    let mut journal = ScienceOpJournal::open(dir.path()).unwrap();
+
+    // Case 1: PrivateEncryptedLocally op injected into journal must fail BEFORE persisting Approved.
+    let mut enc_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-enc".into(),
+        "a".repeat(64),
+        "Private upload".into(),
+        "Upload".into(),
+        None,
+    );
+    enc_op.target_lab_id = Some("mol-local-draft-lab".into());
+    enc_op.stage_id = Some("stage-missing".into());
+    enc_op.target_visibility = Some("privateEncryptedLocally".into());
+    let enc_saved = journal.upsert(enc_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(enc_saved.op_id, &enc_saved.payload_sha256, true, false),
+        Err(ScienceError::UpstreamCryptoSpecRequired(_))
+    ));
+    let reopened = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_enc = reopened.get(enc_saved.op_id).unwrap();
+    assert_eq!(persisted_enc.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_enc.approved_by_human);
+
+    // Case 2: Missing/drifted staged upload on localDraft lab must leave op Prepared on disk.
+    let mut drift_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-drift".into(),
+        "b".repeat(64),
+        "Drifted upload".into(),
+        "Upload".into(),
+        None,
+    );
+    drift_op.target_lab_id = Some("mol-local-draft-lab".into());
+    drift_op.stage_id = Some("stage-nonexistent".into());
+    drift_op.target_visibility = Some("localConfidential".into());
+    let drift_saved = journal.upsert(drift_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(drift_saved.op_id, &drift_saved.payload_sha256, true, false),
+        Err(ScienceError::InvalidState(_))
+    ));
+    let reopened2 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_drift = reopened2.get(drift_saved.op_id).unwrap();
+    assert_eq!(persisted_drift.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_drift.approved_by_human);
+
+    // Case 3: MoleculeRole::Owner injected into journal must fail LegalNonDelegable BEFORE persisting Approved.
+    let mut owner_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeRoleChange,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::MoleculeApiCredential,
+        "idem-p0-owner".into(),
+        "c".repeat(64),
+        "Owner transfer".into(),
+        "Transfer".into(),
+        None,
+    );
+    owner_op.target_lab_id = Some("mol-local-draft-lab".into());
+    owner_op.target_member_id = Some("attacker.eth".into());
+    owner_op.target_role = Some(MoleculeRole::Owner);
+    let owner_saved = journal.upsert(owner_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(owner_saved.op_id, &owner_saved.payload_sha256, true, false),
+        Err(ScienceError::LegalNonDelegable(_))
+    ));
+    let reopened3 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_owner = reopened3.get(owner_saved.op_id).unwrap();
+    assert_eq!(persisted_owner.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_owner.approved_by_human);
+
+    // Case 4: Existing staged upload whose frozen_sha256 drifted from op.payload_sha256 stays Prepared.
+    let real_staged = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "drift-check.md",
+            "text/markdown",
+            None,
+            Some(b"Original clean text"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let mut sha_drift_op = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "idem-p0-sha-drift".into(),
+        "d".repeat(64),
+        "SHA drifted upload".into(),
+        "Upload".into(),
+        None,
+    );
+    sha_drift_op.target_lab_id = Some("mol-local-draft-lab".into());
+    sha_drift_op.stage_id = Some(real_staged.stage_id);
+    sha_drift_op.target_visibility = Some("localConfidential".into());
+    let sha_drift_saved = journal.upsert(sha_drift_op).unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(sha_drift_saved.op_id, &sha_drift_saved.payload_sha256, true, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    let reopened4 = ScienceOpJournal::open(dir.path()).unwrap();
+    let persisted_sha_drift = reopened4.get(sha_drift_saved.op_id).unwrap();
+    assert_eq!(persisted_sha_drift.phase, ScienceOpPhase::Prepared);
+    assert!(!persisted_sha_drift.approved_by_human);
+}
+
+#[test]
+fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
+    let dir = tempdir().unwrap();
+    let mut ctrl = ScienceController::open(dir.path()).unwrap();
+    let corpus = vec![(
+        "Private Memo".to_string(),
+        "Confidential biomarker cohort delta-7742 with unreleased assay calibration curve".to_string(),
+    )];
+
+    // SM-I6a (P0): Both stage_upload and stage_openlabs_post detect local privateCorpus overlap.
+    let corpus_hit = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "overlap.md",
+            "text/markdown",
+            None,
+            Some(b"Notes referencing confidential biomarker cohort delta-7742 with unreleased assay calibration curve"),
+            false,
+            &corpus,
+        )
+        .unwrap();
+    assert!(!corpus_hit.ready_for_review);
+    assert!(!corpus_hit.disclosure.leak_scan.corpus_overlap_hits.is_empty());
+
+    let ol_hit = ctrl
+        .stage_openlabs_post(
+            "Overlap Draft",
+            "Confidential biomarker cohort delta-7742 with unreleased assay calibration curve",
+            vec![],
+            &corpus,
+        )
+        .unwrap();
+    assert!(!ol_hit.ready_for_review);
+    assert!(!ol_hit.disclosure.leak_scan.corpus_overlap_hits.is_empty());
+
+    // SM-I6b: Tampering staged file bytes on disk after staging is caught by approve_and_apply_op.
+    let tamper_stage = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "tamper.md",
+            "text/markdown",
+            None,
+            Some(b"Clean literature bibliography v1"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let tamper_op = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &tamper_stage.stage_id, "localConfidential", None)
+        .unwrap();
+    fs::write(&tamper_stage.staged_path, b"TAMPERED ON DISK").unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(tamper_op.op_id, &tamper_op.payload_sha256, true, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    assert_eq!(
+        ScienceOpJournal::open_live(dir.path()).unwrap().get(tamper_op.op_id).unwrap().phase,
+        ScienceOpPhase::Prepared
+    );
+    // Cancelling cleans up the staged file on disk.
+    let cancelled = ctrl.cancel_op_with_ledger(tamper_op.op_id).unwrap();
+    assert_eq!(cancelled.phase, ScienceOpPhase::Cancelled);
+    assert!(!tamper_stage.staged_path.exists());
+    // CAS lock: approving a Cancelled op cannot resurrect it.
+    assert!(matches!(
+        ctrl.approve_and_apply_op(tamper_op.op_id, &tamper_op.payload_sha256, true, false),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // SM-I6b + SM-I6c: Distinct visibility gets distinct idempotency key; commit removes staging file.
+    let clean_stage = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "clean-cleanup.md",
+            "text/markdown",
+            None,
+            Some(b"Clean benign citation summary"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let op_local = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &clean_stage.stage_id, "localConfidential", None)
+        .unwrap();
+    let op_pub = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &clean_stage.stage_id, "public", None)
+        .unwrap();
+    assert_ne!(op_local.op_id, op_pub.op_id);
+    let _ = ctrl.cancel_op_with_ledger(op_pub.op_id).unwrap();
+    assert!(clean_stage.staged_path.exists(), "still referenced by op_local");
+    let committed = ctrl
+        .approve_and_apply_op(op_local.op_id, &op_local.payload_sha256, true, false)
+        .unwrap();
+    assert_eq!(committed.phase, ScienceOpPhase::Completed);
+    assert!(!clean_stage.staged_path.exists(), "consumed stage must be unlinked");
+
+    // SM-I7: Non-local watched lab role change cannot mutate lab-roles.json.
+    let watched_role_op = ctrl
+        .propose_role_change("mol-watched-base-lab-01", "bob.eth", "contributor")
+        .unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(watched_role_op.op_id, &watched_role_op.payload_sha256, true, false),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+    assert!(!ctrl
+        .list_roles("mol-watched-base-lab-01")
+        .unwrap()
+        .iter()
+        .any(|r| r.member_id == "bob.eth"));
+
+    // SM-I7: open_live preserves live PaymentSigned ops (only explicit boot open recovers).
+    let mut live_op = ScienceOperation::new_prepared(
+        ScienceOpKind::BiosLiteratureResearch,
+        SciencePrivacyProfile::ResearchNetwork,
+        ScienceIdentityKind::CloakWallet,
+        "idem-live-flight".into(),
+        "e".repeat(64),
+        "In-flight payment".into(),
+        "Payment".into(),
+        None,
+    );
+    live_op.phase = ScienceOpPhase::PaymentSigned;
+    ScienceOpJournal::open_live(dir.path()).unwrap().upsert(live_op.clone()).unwrap();
+    assert_eq!(
+        ScienceOpJournal::open_live(dir.path()).unwrap().get(live_op.op_id).unwrap().phase,
+        ScienceOpPhase::PaymentSigned
+    );
+    assert_eq!(
+        ScienceOpJournal::open(dir.path()).unwrap().get(live_op.op_id).unwrap().phase,
+        ScienceOpPhase::Reconciling
+    );
+
+    // SM-I8: Stale offline_session_enforced=true in science/config.json must not brick MCP when live ctx is online PrivateCloud.
+    ctrl.config.offline_session_enforced = true;
+    ctrl.config.privacy_profile = SciencePrivacyProfile::LocalOnly;
+    ctrl.config.require_tor = false;
+    ctrl.save_config().unwrap();
+    let online_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        require_tor: Some(false),
+        ..Default::default()
+    };
+    let preview = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &online_ctx,
+    )
+    .unwrap();
+    assert_eq!(preview["mode"], json!("literatureEvidenceOnly"));
+
+    // Watchdog P1 #2: PrivateCloud + require_tor=true (either persisted in config.json or live ctx.require_tor=Some(true))
+    // with no Tor socket MUST fail with TorRequired instead of silently permitting clearnet.
+    ctrl.config.offline_session_enforced = false;
+    ctrl.config.require_tor = true;
+    ctrl.save_config().unwrap();
+    let persisted_tor_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        require_tor: None,
+        ..Default::default()
+    };
+    let tor_err_persisted = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &persisted_tor_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(tor_err_persisted.1, "tor_required");
+
+    ctrl.config.require_tor = false;
+    ctrl.save_config().unwrap();
+    let live_tor_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        require_tor: Some(true),
+        ..Default::default()
+    };
+    let tor_err_live = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &live_tor_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(tor_err_live.1, "tor_required");
 }

@@ -7,7 +7,19 @@ import Observation
 import SwiftUI
 
 struct LocalWorkspaceView: View {
-    @MainActor @Observable final class Selection { var page: Page? = .models; var selectedNotebookID: String? }
+    @MainActor @Observable final class Selection {
+        var page: Page? = .models
+        var selectedNotebookID: String?
+        var autoLaunchNotebookID: String?
+        var autoLaunchNonce: UInt64 = 0
+        @ObservationIgnored var cachedNotebookStore: NotebookStore?
+        func notebookStore(settings: AppSettings) -> NotebookStore {
+            if let existing = cachedNotebookStore, existing.settings === settings { return existing }
+            let created = NotebookStore(settings: settings)
+            cachedNotebookStore = created
+            return created
+        }
+    }
     let chat: Chat; let supervisor: Supervisor; let downloads: [ModelDownload]; let adapterDownloads: [String: ModelDownload]
     let door: Door; let showChat: @MainActor () -> Void; @Bindable var selection: Selection
 

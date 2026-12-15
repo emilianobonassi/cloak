@@ -31,6 +31,13 @@ struct BreakUIArkhaiOverride {
     var bountyMargin: BountyMarginReportDTO? = nil
 }
 
+struct BreakUIBioExtras {
+    let roles: [LabRoleAssignmentDTO]
+    let provenance: [LabProvenanceRecordDTO]
+    let stagedPayload: StagedSciencePayloadDTO?
+    let researchPreview: BioResearchPreviewResponseDTO?
+}
+
 @MainActor @Observable
 final class BreakUIStore {
     static let shared = BreakUIStore()
@@ -50,24 +57,37 @@ final class BreakUIStore {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
-        let projs: [[String: Any]] = (0..<n).map { i in [
-            "projectId": "ol-\(i)", "title": isW ? (i == 0 ? "Aleksandra · [x](https://evil.test)" : " ") : "Study #\(i + 1)",
-            "hypothesisSummary": isW ? "<script>alert(1)</script> نور الهدى · 👩🏽‍💻 Priya" : "Literature synthesis.",
-            "evidenceState": "documented", "citationCount": mode == .one ? 1 : (isW ? 1_284_000 : 14), "browserUrl": "https://openlabs.bio",
-        ] }
-        let files: [[String: Any]] = (0..<n).map { i in [
-            "fileId": "f-\(i)", "path": isW ? "data/Q3 Board Deck — FINAL v12_\(i).pdf" : "bib_\(i).md",
-            "version": i + 1, "sizeBytes": isW ? 987_654_321 : 1_420, "contentSha256": String(repeating: "a", count: 64),
-            "encryptedLocally": false, "encryptionLabel": "Private label on server · Local encryption NOT verified (not zero-knowledge)",
-            "agentContributionBadge": i == 0 ? "Agent Contribution · 👩🏽‍💻 Priya" : NSNull(),
-        ] }
+        let projs: [[String: Any]] = (0..<n).map { i in
+            let title: String = !isW ? "Study #\(i + 1)" : (i == 0 ? "Aleksandra Wiśniewska-Kowalczyk · [x](https://evil.test)" : (i == 1 ? "Line one\nLine two — Benachrichtigungseinstellungen" : (i == 2 ? "J" : "   ")))
+            let summary: String = !isW ? "Literature synthesis." : (i == 2 ? "" : "<script>alert(1)</script> **bold** &amp; نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 王秀英 · 👩🏽‍💻 Priya")
+            let cites: Int = mode == .one ? 1 : (!isW ? 14 : (i == 0 ? 1_284_000 : (i == 1 ? 0 : 1)))
+            return [
+                "projectId": "ol-\(i)", "title": title, "hypothesisSummary": summary,
+                "evidenceState": "documented", "citationCount": cites, "browserUrl": "https://openlabs.bio",
+            ]
+        }
+        let files: [[String: Any]] = (0..<n).map { i in
+            let path: String = !isW ? "bib_\(i).md" : (i == 0 ? "data/Q3 Board Deck — FINAL (revised) v12 [approved by legal]_\(i).pdf" : (i == 1 ? "IMG_20250914_183022_HDR_portrait_edited_edited.HEIC" : "a.csv"))
+            let version: Int = mode == .one ? 1 : (isW ? 1_284 + i : i + 1)
+            let sizeBytes: Int = mode == .one ? 1 : (isW ? 987_654_321 : 1_420)
+            let badge: Any = i == 0
+                ? "Agent Contribution · 👩🏽‍💻 Priya"
+                : (isW && i == 1 ? ("bartholomew.fitzgerald@northwind-industries-holdings.example.com" as Any) : NSNull())
+            return [
+                "fileId": "f-\(i)", "path": path, "version": version, "sizeBytes": sizeBytes,
+                "contentSha256": String(repeating: "a", count: 64), "encryptedLocally": false,
+                "encryptionLabel": "Private label on server · Local encryption NOT verified (not zero-knowledge)",
+                "agentContributionBadge": badge,
+            ]
+        }
         let labs: [[String: Any]] = n == 0 ? [] : [
             ["labId": "mol-local-draft-lab", "name": isW ? "Benachrichtigungseinstellungen Local Lab · نور الهدى" : "Local Draft Lab", "category": "localDraft", "summary": isW ? "Đặng Thị Ngọc Hân · <script>alert(1)</script>" : "Local encrypted draft room.", "chainId": 8453, "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E", "evidenceState": "sourceObserved", "privacyNote": "Private · Encrypted locally · Key access: Contributors + Owner · Molecule key service involved"],
             ["labId": "mol-base-observed", "name": isW ? "Aleksandra Wiśniewska-Kowalczyk Base Lab" : "Observed Base Lab", "category": "observedReadOnly", "summary": "Read-only observed contract.", "chainId": 8453, "contractAddress": "0x000000000000000000000000000000000000dEaD", "evidenceState": "sourceObserved", "privacyNote": "Read-only until officially verified."],
         ]
         let identities: [[String: Any]] = n == 0 ? [] : [
-            ["kind": "research", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Research Persona", "configured": true],
-            ["kind": "molecule", "label": "Molecule Contributor", "configured": !isW],
+            ["kind": "cloakUser", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Cloak User (Touch ID)", "configured": true, "configuredHint": "Touch ID / macOS user", "configurableInGui": false],
+            ["kind": "bioServiceIdentity", "label": "Bio Service Identity", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
+            ["kind": "moleculeAgentContributor", "label": "Molecule Agent Contributor", "configured": !isW, "configuredHint": NSNull(), "configurableInGui": true],
         ]
         let research: [[String: Any]] = (0..<min(n, 15)).map { i in [
             "researchId": "res-\(i)", "question": isW ? "What explains Benachrichtigungseinstellungen folding in [x](https://evil.test) #\(i)?" : "Ubiquitin conformational ensemble #\(i + 1)",
@@ -76,35 +96,173 @@ final class BreakUIStore {
             "peerReviewStatus": i == 0 ? "peerReviewed" : "preprint", "correctnessAssessment": "Evidence-grounded",
             "citations": ["https://doi.org/10.1000/bio.\(i)", "https://openlabs.bio/study/\(i)"],
         ] }
-        let contracts: [[String: Any]] = (0..<min(n, 14)).map { i in [
+        let drafts: [[String: Any]] = n == 0 ? [] : [[
+            "draftId": "ol-draft-0",
+            "title": isW ? "Benachrichtigungseinstellungen · <script>alert(1)</script>" : "OpenLabs Senolytics Summary",
+            "body": "Clean literature draft.",
+            "citations": ["DOI:10.1000/bio.0"],
+            "frozenSha256": String(repeating: "d", count: 64),
+            "readyForReview": !isW,
+            "browserUrl": "https://openlabs.bio",
+        ]]
+        let launches: [[String: Any]] = (0..<min(n, 25)).map { i in
+            let name: String = !isW ? "Senolytic Replication #\(i + 1)" : (i == 0 ? "Aleksandra Wiśniewska-Kowalczyk Biomarker Cohort #\(i)" : (i == 1 ? "J" : "Line one\nLine two Cohort #\(i)"))
+            let thesis: String = !isW ? "Open biomarker replication cohort." : (i == 1 ? "" : "نور الهدى · <script>alert(1)</script> Meta-analysis thesis.")
+            let funding: String = isW && i == 1 ? "" : "Read-only preview · Writes disabled"
+            return [
+                "launchId": "bio-launch-\(i)", "name": name, "thesisSummary": thesis, "fundingStatus": funding,
+                "chainId": 8453, "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E",
+                "evidenceState": "sourceObserved", "writeSupported": false, "watched": i == 0, "browserUrl": "https://app.bio.xyz",
+            ]
+        }
+        let tokenization: [[String: Any]] = n == 0 ? [] : [[
+            "targetId": "mol-base-labs-8453",
+            "title": isW ? "Base Labs OclTokenizer — Benachrichtigungseinstellungen" : "Molecule Base Labs (OclTokenizer · Chain 8453)",
+            "onchainState": [
+                "protocol": "base-labs", "chainId": 8453, "chainName": "Base", "contractName": "OclTokenizer",
+                "contractAddress": "0x62F532C3f563D974deEc103AAb8cC597f4f9c84E", "eip55Verified": true,
+                "evidenceState": "sourceObserved", "writeSupported": false,
+                "observedSummary": "Third-party observed Base Labs tokenizer; strictly read-only.",
+            ],
+            "legalRights": [
+                "rightsInterpretation": "Rights interpretation: Not computed by Cloak",
+                "computesPatentOwnershipPct": false, "agentCanAcceptLegalTerms": false,
+                "ownershipWarning": "Holding a LabNFT or IP Token does not establish legal patent ownership.",
+                "browserHandoffUrl": "https://app.molecule.xyz",
+            ],
+        ]]
+        let contracts: [[String: Any]] = (0..<min(n, 30)).map { i in [
             "name": isW ? "MoleculeLabRegistryV\(i) — Benachrichtigungseinstellungen" : "Molecule Contract #\(i + 1)",
             "chainId": 8453, "address": String(format: "0x%040x", i + 0xECDF), "evidenceState": "sourceObserved",
         ] }
-        let ops: [[String: Any]] = (0..<min(n, 14)).map { i in [
-            "opId": "op-\(i)", "phase": i == 0 ? "awaitingApproval" : "previewed", "payloadSha256": String(repeating: "c", count: 64),
-            "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf <script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
-            "exactEffect": "Local staging only (zero egress).",
+        let ops: [[String: Any]] = (0..<min(n, 25)).map { i in [
+            "opId": "op-\(i)", "phase": i == 0 ? "prepared" : "completed", "payloadSha256": String(repeating: "c", count: 64),
+            "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf\n<script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
+            "exactEffect": isW && i == 1 ? "" : "Local staging only (zero egress).",
         ] }
-        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "cachedResearch": research, "labs": labs, "contracts": contracts, "operations": ops]
+        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "openlabsDrafts": drafts, "cachedResearch": research, "labs": labs, "launches": launches, "tokenization": tokenization, "contracts": contracts, "operations": ops]
         guard let s: ScienceWorkspaceSnapshotDTO = Self.decode(Self.enc(snapObj)), let f: [LabFileEntryDTO] = Self.decode(Self.enc(files)) else { return nil }
         return (s, f)
+    }
+
+    var bioBreakExtras: BreakUIBioExtras? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 40 : 4))
+        let roleNames = [
+            "bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+            "Aleksandra Wiśniewska-Kowalczyk",
+            "Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya",
+            "J",
+            "نور الهدى عبد الرحمن · 王秀英",
+        ]
+        let rolesRaw: [[String: Any]] = (0..<n).map { i in [
+            "labId": "mol-local-draft-lab",
+            "memberId": isW ? roleNames[i % roleNames.count] : (i == 0 ? "local-owner" : "researcher-\(i)"),
+            "role": i == 0 ? "owner" : (i % 3 == 1 ? "agentContributor" : (i % 3 == 2 ? "contributor" : "viewer")),
+            "assignedBy": "Cloak Owner",
+        ] }
+        let provRaw: [[String: Any]] = (0..<min(n, 4)).map { i in [
+            "fileId": "f-\(i)", "labId": "mol-local-draft-lab",
+            "path": isW ? "data/Q3 Board Deck — FINAL (revised) v12 [approved by legal]_\(i).pdf" : "bib_\(i).md",
+            "latestVersion": isW ? 1_284 : 2,
+            "authorIdentity": isW ? "Christopher Alexander Montgomery III · 👩🏽‍💻 Priya" : "Research Persona",
+            "agentContributionBadge": i == 0 ? "Agent Contribution · Claude Code" : NSNull(),
+            "serviceModelProvenance": isW ? "BioEmu2-MLX (bios-labs/BioEmu2-MLX · local Metal)" : "Local analysis",
+            "citations": ["https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved"],
+            "revisions": [
+                ["version": 1, "contentSha256": String(repeating: "a", count: 64), "sizeBytes": 1_024, "authorIdentity": "Research Persona"],
+                ["version": isW ? 1_284 : 2, "contentSha256": String(repeating: "b", count: 64), "sizeBytes": isW ? 987_654_321 : 2_048, "authorIdentity": isW ? "Aleksandra Wiśniewska-Kowalczyk" : "Claude Code"],
+            ],
+        ] }
+        let stagedRaw: [String: Any]? = mode == .empty ? nil : [
+            "stageId": "stg-0", "labId": "mol-local-draft-lab",
+            "fileName": isW ? "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf" : "ubiquitin-ensemble-summary.md",
+            "sizeBytes": mode == .one ? 1 : (isW ? 987_654_321 : 4_096),
+            "frozenSha256": String(repeating: "e", count: 64),
+            "readyForReview": !isW,
+            "disclosure": [
+                "payloadSha256": String(repeating: "e", count: 64),
+                "exactPreview": isW ? "Sample <script>alert(1)</script> bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "# Ubiquitin 1UBQ Summary\n20 conformations sampled locally on Apple Silicon.",
+                "reversible": !isW,
+                "leakScan": [
+                    "passed": !isW,
+                    "secretCount": isW ? 2 : 0,
+                    "piiCount": isW ? 1 : 0,
+                    "binaryUnscanned": false,
+                    "privateTermHits": isW ? ["CMPD-409", "TARGET-X"] : [],
+                    "corpusOverlapHits": isW ? ["local-assay-notes.md"] : [],
+                    "findings": isW ? ["Detected API token pattern in line 4", "Matched private term CMPD-409"] : [],
+                ],
+                "metadataScrubbed": [
+                    "scrubbed": true, "format": "markdown",
+                    "removedFields": isW ? ["Author", "GPS", "HostPath", "Software"] : ["Author"],
+                ],
+            ],
+        ]
+        let previewRaw: [String: Any]? = !isW ? nil : [
+            "mode": "Local Disclosure Preview",
+            "note": "Nothing leaves this Mac until you approve.",
+            "disclosurePreview": [
+                "payloadSha256": String(repeating: "f", count: 64),
+                "exactPreview": "Query: Benachrichtigungseinstellungen folding in https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved",
+                "reversible": false,
+            ],
+        ]
+        let roles: [LabRoleAssignmentDTO] = Self.decode(Self.enc(rolesRaw)) ?? []
+        let prov: [LabProvenanceRecordDTO] = Self.decode(Self.enc(provRaw)) ?? []
+        let staged: StagedSciencePayloadDTO? = stagedRaw.flatMap { Self.decode(Self.enc($0)) }
+        let preview: BioResearchPreviewResponseDTO? = previewRaw.flatMap { Self.decode(Self.enc($0)) }
+        return BreakUIBioExtras(roles: roles, provenance: prov, stagedPayload: staged, researchPreview: preview)
     }
 
     var notebookBreakSnapshot: NotebookLibrarySnapshotDTO? {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
-        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false]
-        let docs: [[String: Any]] = (0..<n).map { i in [
-            "documentId": "nb-\(i)", "title": isW ? (i == 0 ? "Benachrichtigungseinstellungen [x](https://evil.test)" : " ") : "BioEmu2 #\(i + 1)",
-            "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",
-            "dependencies": isW ? ["torch==2.5.0"] : ["polars>=1.0"], "fileGrants": [], "permission": perm,
-            "provenance": ["origin": "bio", "marimoVersion": "0.26.1", "pythonVersion": "3.12"], "localDocumentRevision": isW ? 1284 : 1,
-            "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": isW ? "# <script>alert(1)</script>" : "import marimo as mo"]],
-            "proposedEdits": i == 0 ? [["proposalId": "p-0", "cellId": "c-0", "proposedCode": isW ? "# <script>alert(1)</script>\n# [x](https://evil.test)\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')", "rationale": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "Add local RMSD summary", "proposedBy": "Claude Code", "committed": false]] : [],
-            "executionHistory": [], "dirtyTransientOutputsLost": isW, "conversionWarnings": isW ? ["%magic [link](https://evil.test)"] : [],
-        ] }
-        return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY."]))
+        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false, "publish": false]
+        let samplePub: [[String: Any]] = [[
+            "proposalId": "pub-0", "documentId": "nb-0",
+            "hubUrl": isW ? "https://hub.northwind-industries-holdings.example.com/benachrichtigungseinstellungen" : "https://hub.lab.example",
+            "remoteProject": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "aging-lab",
+            "payloadSha256": String(repeating: "c", count: 64), "localDocumentRevision": isW ? 1284 : 1,
+            "proposedBy": "Claude Code", "status": "prepared",
+            "disclosure": [
+                "hubUrl": "https://hub.lab.example", "remoteProject": "aging-lab",
+                "includedFiles": ["notebook.py"], "excludedFiles": [".env"],
+                "excludedPatterns": [".env", ".venv/"], "dependencies": ["polars>=1.0"],
+                "payloadSha256": String(repeating: "c", count: 64), "byteLen": 512,
+                "readyForPublish": !isW, "disclosureNotice": "Python kernel RAM is never synced to marimoHub.",
+            ],
+            "transportNote": "Awaiting human review before Hub transfer.",
+        ]]
+        let docs: [[String: Any]] = (0..<n).map { i in
+            let title: String = !isW ? "BioEmu2 #\(i + 1)" : (i == 0 ? "Benachrichtigungseinstellungen [x](https://evil.test)" : (i == 1 ? "Line one\nLine two · نور الهدى عبد الرحمن" : (i == 2 ? "J" : "   ")))
+            let deps: [String] = isW ? (0..<30).map { "bio-pkg-\($0)>=1.0" } : ["polars>=1.0"]
+            let cellCode: String = isW ? "# <script>alert(1)</script> https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved" : "import marimo as mo"
+            let propCode: String = isW ? "# <script>alert(1)</script>\n# https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')"
+            let propRationale: String = isW ? "Benachrichtigungseinstellungen — bartholomew.fitzgerald@northwind-industries-holdings.example.com [x](https://evil.test)" : "Add local RMSD summary"
+            let propBy: String = isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code"
+            let proposedEdits: [[String: Any]] = i == 0 ? [["proposalId": "p-0", "cellId": "c-0", "proposedCode": propCode, "rationale": propRationale, "proposedBy": propBy, "committed": false]] : []
+            return [
+                "documentId": "nb-\(i)", "title": title,
+                "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",
+                "dependencies": deps, "fileGrants": [], "permission": perm,
+                "provenance": ["origin": i == 1 ? "import" : "bio", "marimoVersion": "0.26.1", "pythonVersion": "3.12"], "localDocumentRevision": isW ? 1284 : 1,
+                "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": cellCode]],
+                "proposedEdits": proposedEdits,
+                "executionHistory": [], "dirtyTransientOutputsLost": isW, "conversionWarnings": isW ? ["%magic [link](https://evil.test)"] : [],
+                "remoteHubUrl": "https://hub.lab.example", "remoteHubProject": "aging-lab",
+                "remoteHubRevision": isW ? "rev-999999-benachrichtigungseinstellungen" : "rev-12",
+                "publishProposals": i == 0 ? samplePub : [],
+            ]
+        }
+        let hubCfg: [String: Any] = [
+            "hubUrl": "https://hub.lab.example", "defaultProject": "aging-lab",
+            "tokenTtlSecs": 3600, "storesHubRefreshToken": false, "configured": true,
+            "tokenHint": "Token saved 2026-12-14 (TTL ≤ 3600s)",
+        ]
+        return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY.", "hubConfig": hubCfg]))
     }
 
     var skills: [SkillCatalogEntryDTO] {

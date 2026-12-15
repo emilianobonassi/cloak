@@ -12,106 +12,115 @@ struct BioHardwareGaugeStrip: View {
     let store: BioStore
     let openNotebook: @MainActor (String) -> Void
     let onExternalURL: (URL) -> Void
-    @State private var copiedSetup = false
-    @ScaledMetric(relativeTo: .caption2) private var ringSize: CGFloat = 44
+    @State private var showMoreBioModels = false
 
     private var hardware: MacHardwareProfile { .current }
     private var gpuName: String { MTLCreateSystemDefaultDevice()?.name ?? hardware.brandString }
+    private var allScienceModels: [TestedModelRecord] {
+        LocalModelCatalog.records(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
+    }
     private var scienceModel: TestedModelRecord? {
-        LocalModelCatalog.recommended(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
+        allScienceModels.first ?? LocalModelCatalog.recommended(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
     }
 
     var body: some View {
-        let memFraction = min(1.0, 2.0 / Double(max(8, hardware.memoryGiB)))
         let setupCmd = "uv tool install marimo==0.26.1 && uv pip install mlx bioemu"
-        VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    hardwareCard(memFraction: memFraction).frame(minWidth: 220, maxWidth: .infinity)
-                    modelCard.frame(minWidth: 220, maxWidth: .infinity)
-                    runtimeCard(setupCmd: setupCmd).frame(minWidth: 220, maxWidth: .infinity)
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    hardwareCard(memFraction: memFraction)
-                    modelCard
-                    runtimeCard(setupCmd: setupCmd)
-                }
-            }
-        }
-    }
-
-    private func hardwareCard(memFraction: Double) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle().stroke(Color.primary.opacity(0.09), lineWidth: 5)
-                Circle()
-                    .trim(from: 0, to: max(0.08, memFraction))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Text(verbatim: "\(hardware.memoryGiB.formatted())G")
-                    .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
-            }
-            .frame(width: ringSize, height: ringSize)
-            .accessibilityLabel("Unified memory \(hardware.memoryGiB) gigabytes, BioEmu2 footprint about 2 gigabytes")
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Apple Silicon Metal").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(verbatim: gpuName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(gpuName)
-                Text(verbatim: "\(hardware.memoryGiB.formatted()) GB unified · ~2 GB BioEmu2-MLX")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            }
-        }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
-    }
-
-    private var modelCard: some View {
         let model = scienceModel
         let modelName = model?.name ?? "BioEmu2-MLX"
-        return VStack(alignment: .leading, spacing: 5) {
-            TMFlowLayout(spacing: 6) {
-                Text(verbatim: modelName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(modelName)
-                StatusPill("Recommended for Science", .ready, symbol: "atom")
+        AppleSettingsGroup {
+            AppleSettingsRow(
+                "This Mac",
+                subtitle: "\(hardware.memoryGiB.formatted()) GB unified memory · ~2 GB for BioEmu2-MLX"
+            ) {
+                Text(verbatim: gpuName)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Text(verbatim: "9.9–14.5× vs PyTorch-MPS · MIT · local alignment stays on Mac")
-                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            TMFlowLayout(spacing: 6) {
-                Button("Open BioEmu2 Notebook") {
-                    Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
-                }.buttonStyle(.cloakProminent).controlSize(.small)
-                if let url = model?.repositoryURL {
-                    Button("Hugging Face") { onExternalURL(url) }
-                        .buttonStyle(.cloakPush).controlSize(.small)
+            Divider().padding(.leading, 14)
+            HStack(alignment: .top, spacing: 10) {
+                BrandLogoView(asset: .bio, size: 20).padding(.top, 11).padding(.leading, 14)
+                AppleSettingsRow(
+                    modelName,
+                    subtitle: "Local protein conformation model · unpublished sequences stay on this Mac"
+                ) {
+                    HStack(spacing: 10) {
+                        if let url = model?.repositoryURL {
+                            AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+                        }
+                        Button("Open Studio") {
+                            Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
+                        }
+                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        .disabled(store.isBusy)
+                    }
                 }
+                .padding(.leading, -10)
+            }
+            Divider().padding(.leading, 14)
+            let extraModels = Array(allScienceModels.dropFirst())
+            if !extraModels.isEmpty {
+                let extraNames = extraModels.map(\.name).joined(separator: ", ")
+                Button {
+                    showMoreBioModels.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: showMoreBioModels ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
+                        Text("More Local Bio Models")
+                            .font(.callout).foregroundStyle(.primary)
+                        Spacer(minLength: 8)
+                        Text(verbatim: "\(extraModels.count) models · \(extraNames)")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showMoreBioModels {
+                    ForEach(extraModels) { extra in
+                        Divider().padding(.leading, 28)
+                        AppleSettingsRow(extra.name, subtitle: "\(extra.usedFor) · \(extra.resourceSummary)") {
+                            if let url = extra.repositoryURL {
+                                AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+                            }
+                        }
+                    }
+                }
+                Divider().padding(.leading, 14)
+            }
+            AppleSettingsRow(
+                "Research Templates",
+                subtitle: "BioEmu2-MLX, Bio Protocol BioDAOs, Bio × AI Meta-Analysis & Local Models"
+            ) {
+                Menu("Open Template") {
+                    Button("BioEmu2-MLX · Conformational Studio") { Task { await store.openScienceTemplate(templateID: "bioemu2-mlx", onOpenNotebook: openNotebook) } }
+                    Button("Bio Protocol BioDAOs · Research Portfolio") { Task { await store.openScienceTemplate(templateID: "biodao-portfolio", onOpenNotebook: openNotebook) } }
+                    Button("Bio × AI · Evidence & Meta-Analysis") { Task { await store.openScienceTemplate(templateID: "bio-ai-evidence", onOpenNotebook: openNotebook) } }
+                    Button("Local Apple Silicon Bio Models") { Task { await store.openScienceTemplate(templateID: "local-bio-models", onOpenNotebook: openNotebook) } }
+                }
+                .controlSize(.small)
+                .disabled(store.isBusy)
             }
         }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
-    }
-
-    private func runtimeCard(setupCmd: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Local Science Runtime").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Button { store.refreshLocalEnvChecks() } label: { Image(systemName: "arrow.clockwise").font(.caption2) }
-                    .buttonStyle(.plain).help("Re-check local Python / marimo / MLX tools")
-                    .accessibilityLabel("Re-check local science runtime")
-            }
-            TMFlowLayout(spacing: 5) {
-                ForEach(store.envChecks, id: \.name) { item in
-                    StatusPill(item.name, item.ready ? .ready : .off, symbol: item.ready ? "checkmark.circle.fill" : "circle.dashed")
-                        .help(item.detail)
-                }
-            }
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(setupCmd, forType: .string)
-                copiedSetup = true
-            } label: {
-                Label(copiedSetup ? "Copied Setup Command" : "Copy Zero-Conda Setup", systemImage: copiedSetup ? "checkmark" : "doc.on.doc")
-            }
-            .buttonStyle(.cloakPush).controlSize(.mini)
-            .help(setupCmd)
-        }
-        .bioCard(pad: 12, radius: 10, fill: 0.03)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.explore.runtime",
+                tier: .group,
+                title: "Apple Silicon & BioEmu2-MLX Runtime",
+                summary: "Local hardware profile and local Python/marimo/MLX tool detection.",
+                fields: [
+                    CloakAgentField("GPU", gpuName),
+                    CloakAgentField("Unified Memory", "\(hardware.memoryGiB) GB"),
+                    CloakAgentField("Recommended Model", "bios-labs/BioEmu2-MLX (MIT)"),
+                    CloakAgentField("Detected Tools", store.localScienceEnvSummary),
+                    CloakAgentField("Setup Command", setupCmd, monospaced: true),
+                ],
+                mcpTools: ["cloak_notebook_create"]
+            ),
+            settings: store.settings
+        )
     }
 
     private static func chipTier(_ tier: MacHardwareProfile.ChipTier) -> LocalChipTier {
@@ -126,17 +135,20 @@ struct BioHardwareGaugeStrip: View {
 
 /// Upgrade #1: Native Metal-backed SceneKit 3D Protein Conformation Viewer + Trajectory Scrubber & RMSD Trace.
 struct BioConformationStudioView: View {
+    @Bindable var store: BioStore
+    let settings: AppSettings
     let isLocalOnly: Bool
     let openBioEmu2Notebook: (URL?, String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    @State private var preset: BioTrajectoryPreset = .ubiquitin
-    @State private var loadedPDB: ParsedPDBBackbone?
     @State private var progress: Double = 0.25
     @State private var isPlaying = false
     @State private var isDropTargeted = false
     @State private var loadError: String?
     @State private var pdbLoadGeneration: UInt64 = 0
+
+    private var preset: BioTrajectoryPreset { store.conformationPreset }
+    private var loadedPDB: ParsedPDBBackbone? { store.loadedPDB }
 
     private var canScrub: Bool { loadedPDB?.isTrajectory ?? true }
     private var totalFrames: Int { loadedPDB?.frameCount ?? preset.frameCount }
@@ -158,11 +170,11 @@ struct BioConformationStudioView: View {
     }
 
     private var activeSubtitle: String {
-        guard let pdb = loadedPDB else { return "Preview trajectory: \(preset.benchmarkCaption)" }
+        guard let pdb = loadedPDB else { return preset.benchmarkCaption }
         let frameLabel = pdb.isTrajectory
-            ? "\(pdb.frameCount.formatted()) MODEL frames\(pdb.truncatedFrames ? "+" : "")"
+            ? "\(pdb.frameCount.formatted()) conformations\(pdb.truncatedFrames ? "+" : "")"
             : "1 conformation"
-        return "Loaded local PDB: \(pdb.fileName) · \(pdb.coords.count.formatted()) Cα · \(frameLabel)"
+        return "\(ScienceUI.singleLine(pdb.fileName, "structure.pdb")) · \(pdb.coords.count.formatted()) residues · \(frameLabel)"
     }
 
     var body: some View {
@@ -184,28 +196,38 @@ struct BioConformationStudioView: View {
             return "Frame \((frameIndex + 1).formatted())/\(totalFrames.formatted()) (\(elapsed) \(preset.unitSuffix))"
         }()
         let readout = Text(verbatim: readoutText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .lineLimit(1).minimumScaleFactor(0.85)
 
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    TMFlowLayout(spacing: 6) {
-                        Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
-                        StatusPill(isLocalOnly ? "Local Metal · 0 B egress" : "Local Metal Render", .ready, symbol: "cpu")
-                    }
-                    Text(verbatim: activeSubtitle).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    Text("3D Conformation Studio").font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(verbatim: activeSubtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         .lineLimit(2).truncationMode(.middle).help(activeSubtitle)
                 }.frame(minWidth: 0, alignment: .leading)
             } trailing: {
                 TMFlowLayout(spacing: 6) {
-                    Picker("Preset", selection: $preset) {
+                    Picker("Preset", selection: $store.conformationPreset) {
                         ForEach(BioTrajectoryPreset.allCases) { Text(verbatim: $0.rawValue).tag($0) }
                     }
                     .labelsHidden().controlSize(.small).frame(maxWidth: 200)
-                    .onChange(of: preset) { _, _ in pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
-                    Button { pickLocalPDB() } label: { Label("Load Local .pdb…", systemImage: "cube") }
+                    .onChange(of: store.conformationPreset) { _, _ in
+                        pdbLoadGeneration &+= 1
+                        isPlaying = false
+                        progress = 0.25
+                        store.loadedPDB = nil
+                        loadError = nil
+                    }
+                    Button { pickLocalPDB() } label: { Label("Open .pdb…", systemImage: "cube") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     if loadedPDB != nil {
-                        Button("Reset Preset") { pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
+                        Button("Reset") {
+                            pdbLoadGeneration &+= 1
+                            isPlaying = false
+                            progress = 0.25
+                            store.loadedPDB = nil
+                            loadError = nil
+                        }
                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                 }
@@ -216,12 +238,14 @@ struct BioConformationStudioView: View {
             }
 
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
                     viewport3D.frame(minWidth: 300, minHeight: 260, maxHeight: 300)
+                    Divider()
                     metricsColumn.frame(minWidth: 240, maxWidth: 280)
                 }
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     viewport3D.frame(height: 250)
+                    Divider()
                     metricsColumn
                 }
             }
@@ -231,7 +255,23 @@ struct BioConformationStudioView: View {
                 VStack(alignment: .leading, spacing: 6) { HStack(spacing: 10) { playBtn; slider }; readout }
             }
         }
-        .bioCard(pad: 14, radius: 12, fill: 0.03)
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.explore.studio",
+                tier: .group,
+                title: "3D Protein Conformation Studio",
+                summary: "Local Metal SceneKit viewer for multi-MODEL PDB trajectories with C-alpha RMSD and radius of gyration.",
+                fields: [
+                    CloakAgentField("Render Engine", "Local Metal (0 B outbound)"),
+                    CloakAgentField("Loaded File", loadedPDB?.fileName ?? "Built-in preview (\(preset.rawValue))"),
+                    CloakAgentField("Frame Count", "\(totalFrames)"),
+                    CloakAgentField("File Safety", "O_NOFOLLOW + O_NONBLOCK bounded async PDB parser"),
+                ],
+                mcpTools: ["cloak_notebook_create", "cloak_notebook_attach_file"]
+            ),
+            settings: settings
+        )
         .task(id: isPlaying) {
             guard isPlaying, !reduceMotion, canScrub else { return }
             while !Task.isCancelled && isPlaying && canScrub {
@@ -251,9 +291,8 @@ struct BioConformationStudioView: View {
                         .strokeBorder(isDropTargeted ? Color.accentColor : Color.white.opacity(0.08), lineWidth: isDropTargeted ? 2 : 0.75)
                 )
             HStack(spacing: 6) {
-                let count = loadedPDB?.frame(atProgress: progress).coords.count ?? preset.residueCount
-                Text(verbatim: isDropTargeted ? "Drop local .pdb to inspect in Metal…" : "\(count.formatted()) Cα · Drag to orbit · Drop .pdb")
-                    .font(.caption2.monospacedDigit())
+                Text(verbatim: isDropTargeted ? "Drop .pdb file to inspect locally…" : "Drag to rotate · Drop a .pdb file")
+                    .font(.caption2)
                     .foregroundStyle(Color.white.opacity(0.86))
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Color.black.opacity(0.52), in: Capsule())
@@ -274,12 +313,12 @@ struct BioConformationStudioView: View {
         let activeFrame = loadedPDB?.frame(atProgress: progress)
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(loadedPDB == nil ? "Reference Backbone RMSD" : "Measured Cα-RMSD (vs Model 1)")
+                Text(loadedPDB == nil ? "Backbone RMSD" : "Measured RMSD")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(verbatim: String(format: "%.2f Å", currentRMSD)).font(.title3.weight(.semibold)).monospacedDigit()
+                    Text(verbatim: ScienceUI.finiteAngstrom(currentRMSD, digits: 2)).font(.title3.weight(.semibold)).monospacedDigit()
                     if let frame = activeFrame {
-                        Text(verbatim: String(format: "· R_g %.1f Å", frame.rgAngstrom))
+                        Text(verbatim: "· Rg \(ScienceUI.finiteAngstrom(frame.rgAngstrom, digits: 1))")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     } else {
                         Text("preview trace").font(.caption2).foregroundStyle(.secondary)
@@ -319,20 +358,20 @@ struct BioConformationStudioView: View {
                 }
             }
             Divider()
-            ScienceUI.wrappedNote("Benign conformational inspection only. Supply a local .a3m/.fasta alignment in marimo to keep unpublished sequences on this Mac.")
+            ScienceUI.wrappedNote("Keep unpublished sequences private by supplying a local alignment file.")
             if let pdb = loadedPDB, let path = pdb.sourcePath {
                 Button {
                     openBioEmu2Notebook(URL(fileURLWithPath: path), activeSubtitle)
                 } label: {
-                    Text(verbatim: "Analyze \(pdb.fileName) in marimo").lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: "Open \(pdb.fileName) in Notebook").lineLimit(1).truncationMode(.middle)
                 }
-                .buttonStyle(.cloakProminent).controlSize(.small).help(pdb.fileName)
+                .buttonStyle(.cloakPush).controlSize(.small).help(pdb.fileName)
             } else {
-                Button("Run Full Sampling in marimo") { openBioEmu2Notebook(nil, nil) }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
+                Button("Open in Notebook") { openBioEmu2Notebook(nil, nil) }
+                    .buttonStyle(.cloakPush).controlSize(.small)
             }
         }
-        .bioCard(pad: 10, radius: 9, fill: 0.025, stroke: 0.07)
+        .padding(.vertical, 2)
     }
 
     private func legendDot(_ label: String, color: Color) -> some View {
@@ -400,7 +439,7 @@ struct BioConformationStudioView: View {
             case .success(let parsed):
                 isPlaying = false
                 progress = 0.0
-                loadedPDB = parsed
+                store.loadedPDB = parsed
                 loadError = nil
             case .failure(let err):
                 loadError = err.message(fileName: url.lastPathComponent)

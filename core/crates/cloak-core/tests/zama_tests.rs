@@ -491,8 +491,10 @@ fn zama_mcp_and_access_grants_enforce_verified_wrappers_and_onchain_tx_honesty()
         is_remote: false,
         security_profile: Some(SecurityProfile::PrivateCloud),
         offline_session_enforced: false,
+        require_tor: None,
         tor_socks_port: Some(9050),
         tor_socks_unix_path: None,
+        private_terms: Vec::new(),
         private_corpus: Vec::new(),
     };
 

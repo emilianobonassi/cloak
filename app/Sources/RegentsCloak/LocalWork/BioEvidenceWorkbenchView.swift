@@ -1,3 +1,4 @@
+import AppKit
 import CloakControl
 import SwiftUI
 
@@ -15,10 +16,13 @@ struct EvidenceGraphNode: Identifiable, Equatable {
 struct BioEvidenceWorkbenchView: View {
     @Bindable var store: BioStore
     let activeSnap: ScienceWorkspaceSnapshotDTO?
+    let activeResearchPreview: BioResearchPreviewResponseDTO?
     let openNotebook: @MainActor (String) -> Void
+    let openDraft: ((String) -> Void)?
     let onExternalURL: (URL) -> Void
 
     @State private var showUnverifiedSynthesis = true
+    @State private var showNoteComposer = false
     @State private var evidenceFilter = "all"
     @State private var selectedNodeID: String?
     @State private var researchLimit = 20
@@ -30,10 +34,16 @@ struct BioEvidenceWorkbenchView: View {
         let cached = activeSnap?.cachedResearch ?? []
         let openlabs = activeSnap?.openlabs ?? []
         for item in cached.prefix(6) {
+            let cleanAuthor = ScienceUI.singleLine(item.authorIdentity, "")
+            let cleanReview = ScienceUI.singleLine(item.peerReviewStatus, "")
+            let sub = ScienceUI.joinedNonEmpty([
+                cleanAuthor.isEmpty ? "" : "Source: \(cleanAuthor)",
+                cleanReview,
+            ])
             nodes.append(EvidenceGraphNode(
                 id: "res:\(item.researchId)",
-                label: ScienceUI.nonEmpty(item.question, item.researchId),
-                subtitle: "Provenance: \(item.authorIdentity) · Peer Review: \(item.peerReviewStatus)",
+                label: ScienceUI.singleLine(item.question, item.researchId),
+                subtitle: sub,
                 evidenceState: item.peerReviewStatus.lowercased().contains("verified") ? "liveVerified" : "documented",
                 citations: item.citations,
                 browserURL: nil,
@@ -43,7 +53,7 @@ struct BioEvidenceWorkbenchView: View {
         for proj in openlabs.prefix(10) {
             nodes.append(EvidenceGraphNode(
                 id: "ol:\(proj.projectId)",
-                label: ScienceUI.nonEmpty(proj.title, proj.projectId),
+                label: ScienceUI.singleLine(proj.title, proj.projectId),
                 subtitle: proj.hypothesisSummary,
                 evidenceState: proj.evidenceState,
                 citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
@@ -62,7 +72,7 @@ struct BioEvidenceWorkbenchView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             queryWorkbenchBar
-            if let prev = store.researchPreview {
+            if let prev = activeResearchPreview {
                 disclosurePreviewCard(prev)
             }
             ViewThatFits(in: .horizontal) {
@@ -86,47 +96,85 @@ struct BioEvidenceWorkbenchView: View {
             Text("Public Database").tag("publicDatabase")
             Text("Evidence Synthesis").tag("evidenceSynthesis")
         }.labelsHidden().controlSize(.small).frame(maxWidth: 170)
-        let queryField = TextField("Ask a literature, patent, or clinical-trial evidence question…", text: $store.researchQuestion)
+        let queryField = TextField("Ask a question about papers, patents, or clinical trials…", text: $store.researchQuestion)
             .textFieldStyle(.roundedBorder).onSubmit { Task { await store.previewLiteratureResearch() } }
-        let previewBtn = Button("Disclosure Preview") { Task { await store.previewLiteratureResearch() } }
+        let previewBtn = Button("Preview") { Task { await store.previewLiteratureResearch() } }
             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
             .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+        let saveToggle = Button(showNoteComposer ? "Cancel" : "Add Note") { showNoteComposer.toggle() }
+            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Text("Literature & Evidence Workbench").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("Literature & Evidence").font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
-                Toggle("Show unverified synthesis", isOn: $showUnverifiedSynthesis).toggleStyle(.switch).controlSize(.mini)
+                Toggle("Show AI drafts", isOn: $showUnverifiedSynthesis).toggleStyle(.switch).controlSize(.mini)
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { queryPicker; queryField.frame(minWidth: 200); previewBtn }
+                HStack(spacing: 8) { queryPicker; queryField.frame(minWidth: 200); previewBtn; saveToggle }
                 VStack(alignment: .leading, spacing: 8) {
                     queryField
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) { queryPicker } trailing: { previewBtn }
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) { queryPicker } trailing: {
+                        HStack(spacing: 6) { previewBtn; saveToggle }
+                    }
                 }
             }
-            ScienceUI.wrappedNote("Literature & benign evidence synthesis only. Binder design, sequence optimization, wet-lab protocols, and pathogen engineering are permanently blocked.")
-        }.bioCard(pad: 14, radius: 12, fill: 0.03)
+            if showNoteComposer {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Local synthesis notes or findings (saved privately on this Mac)…", text: $store.noteSynthesisDraft)
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        TextField("Citations (comma-separated DOIs, PMIDs, or URLs)", text: $store.noteCitationsDraft)
+                            .textFieldStyle(.roundedBorder).font(.caption)
+                    } trailing: {
+                        Button("Save to Local Notebook") { Task { await store.saveLocalResearchNote() } }
+                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+            }
+            ScienceUI.wrappedNote("Search published papers, patents, and clinical trials.")
+        }
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.research.workbench",
+                tier: .group,
+                title: "Literature & Evidence Workbench",
+                summary: "Local-first research notebook and disclosure preview for literature, patents, clinical trials, and public databases.",
+                fields: [
+                    CloakAgentField("Query Kind", store.researchQueryKind),
+                    CloakAgentField("Safety Boundary", "LiteratureEvidenceOnly (binder design, wet-lab & pathogen queries blocked automatically)"),
+                    CloakAgentField("Correctness Label", "Not Evaluated by Cloak"),
+                ],
+                mcpTools: ["cloak_bio_search_research", "cloak_bio_research", "cloak_bio_get_research_result"]
+            ),
+            settings: store.settings
+        )
     }
 
     private func disclosurePreviewCard(_ prev: BioResearchPreviewResponseDTO) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 6) {
-                StatusPill(prev.mode, .ready, symbol: "checkmark.shield")
-                StatusPill(prev.disclosurePreview.reversible ? "Reversible" : "Non-reversible if dispatched", .attention)
+        AppleSettingsGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Review What Will Be Shared").font(.callout.weight(.semibold))
+                    Spacer(minLength: 8)
+                    Text(prev.disclosurePreview.reversible ? "Local preview" : "Cannot be undone once sent")
+                        .font(.caption)
+                        .foregroundStyle(prev.disclosurePreview.reversible ? .secondary : Color.orange)
+                }
+                ScrollView(.vertical) {
+                    Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                ScienceUI.wrappedNote(prev.note)
             }
-            Text(verbatim: "SHA-256 \(prev.disclosurePreview.payloadSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(prev.disclosurePreview.payloadSha256)
-            ScrollView(.vertical) {
-                Text(verbatim: prev.disclosurePreview.exactPreview).font(.caption.monospaced()).padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxHeight: 180).environment(\.layoutDirection, .leftToRight)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-            ScienceUI.wrappedNote(prev.note)
+            .padding(14)
         }
-        .padding(12)
-        .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.accentColor.opacity(0.2), lineWidth: 0.75))
+        .help("SHA-256: \(prev.disclosurePreview.payloadSha256)")
     }
 
     private var evidenceCardsPane: some View {
@@ -134,9 +182,9 @@ struct BioEvidenceWorkbenchView: View {
         let projects = activeSnap?.openlabs ?? []
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                Text("Structured Claims & Citations").font(.subheadline.weight(.semibold))
+                Text("Saved Research").font(.subheadline.weight(.semibold))
             } trailing: {
-                Text(verbatim: "\(ScienceUI.plural(items.count, "synthesis", "syntheses")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
+                Text(verbatim: "\(ScienceUI.plural(items.count, "note", "notes")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
             if items.isEmpty && projects.isEmpty {
@@ -161,6 +209,21 @@ struct BioEvidenceWorkbenchView: View {
                                     onOpenNotebook: openNotebook
                                 )
                             }
+                        },
+                        onCopyBibTeX: {
+                            let bib = ScienceUI.bibtexEntry(
+                                id: item.researchId, title: item.question,
+                                author: item.authorIdentity, citations: item.citations
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(bib, forType: .string)
+                            store.noticeText = "Copied BibTeX citation for \(item.researchId)."
+                        },
+                        onSendToChat: openDraft.map { send in
+                            {
+                                let cites = item.citations.isEmpty ? "" : "\n\nSources:\n- " + item.citations.joined(separator: "\n- ")
+                                send("Literature Synthesis (\(item.peerReviewStatus) · Correctness: \(item.correctnessAssessment))\nQuestion: \(item.question)\n\n\(item.synthesisMarkdown)\(cites)")
+                            }
                         }
                     )
                 }
@@ -168,6 +231,7 @@ struct BioEvidenceWorkbenchView: View {
                 ForEach(projects.prefix(studiesLimit)) { proj in
                     EvidenceStudyCard(
                         project: proj,
+                        settings: store.settings,
                         isSelected: selectedNode?.id == "ol:\(proj.projectId)",
                         onSelect: { selectedNodeID = "ol:\(proj.projectId)" },
                         onOpenNotebook: {
@@ -192,7 +256,7 @@ struct BioEvidenceWorkbenchView: View {
         let nodes = graphNodes
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Text("Citation & Evidence Graph").font(.subheadline.weight(.semibold))
+                Text("Evidence Map").font(.subheadline.weight(.semibold))
             } trailing: {
                 Picker("Filter", selection: $evidenceFilter) {
                     Text("All").tag("all")
@@ -260,11 +324,14 @@ struct BioEvidenceWorkbenchView: View {
                     if !sub.isEmpty { ScienceUI.wrappedNote(sub, lineLimit: 4).help(sub) }
                     TMFlowLayout(spacing: 4) {
                         ForEach(Array(node.citations.prefix(4).enumerated()), id: \.offset) { _, cite in
-                            Text(verbatim: cite)
+                            let cleanCite = ScienceUI.singleLine(cite, "Reference")
+                            Text(verbatim: cleanCite)
                                 .font(.caption2.monospaced())
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
-                                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(cite)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 280, alignment: .leading)
+                                .environment(\.layoutDirection, .leftToRight).help(cleanCite)
                         }
                         if node.citations.count > 4 {
                             Text(verbatim: "+ \((node.citations.count - 4).formatted()) more")
@@ -272,7 +339,7 @@ struct BioEvidenceWorkbenchView: View {
                         }
                     }
                     TMFlowLayout(spacing: 6) {
-                        Button("Send Node to marimo") {
+                        Button("Open Notebook") {
                             Task {
                                 await store.analyzeInNotebook(
                                     title: node.label, summary: node.subtitle,
@@ -280,25 +347,29 @@ struct BioEvidenceWorkbenchView: View {
                                 )
                             }
                         }.buttonStyle(.cloakProminent).controlSize(.small)
+                        Button("Copy BibTeX") {
+                            let bib = ScienceUI.bibtexEntry(id: node.id, title: node.label, author: "Cloak Literature Evidence", citations: node.citations)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(bib, forType: .string)
+                            store.noticeText = "Copied BibTeX citation."
+                        }.buttonStyle(.cloakPush).controlSize(.small)
                         if let url = node.browserURL {
-                            Button("Open Source") { onExternalURL(url) }
-                                .buttonStyle(.cloakPush).controlSize(.small)
+                            ScienceUI.externalLinkButton("Source", url: url, onExternalURL: onExternalURL)
                         }
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.top, 4)
             }
         }
-        .bioCard(pad: 12, radius: 12, fill: 0.02)
+        .bioCard(pad: 14, radius: 10, fill: 0.03)
     }
 
     private static func layoutPositions(count: Int, in size: CGSize) -> [CGPoint] {
         guard count > 0 else { return [] }
         let cx = size.width * 0.5, cy = size.height * 0.5
         if count == 1 { return [CGPoint(x: cx, y: cy)] }
-        let rx = max(36, size.width * 0.34), ry = max(36, size.height * 0.34)
+        let rx = max(24, min(size.width * 0.34, size.width * 0.5 - 56))
+        let ry = max(24, min(size.height * 0.34, size.height * 0.5 - 28))
         var out = [CGPoint(x: cx, y: cy)]
         for i in 1..<count {
             let angle = (Double(i - 1) / Double(count - 1)) * (.pi * 2.0) - .pi / 2.0
@@ -318,28 +389,43 @@ private struct EvidenceClaimCard: View {
     let isSelected: Bool
     let onSelect: () -> Void
     let onOpenNotebook: () -> Void
+    let onCopyBibTeX: () -> Void
+    let onSendToChat: (() -> Void)?
     @State private var isHovered = false
 
     var body: some View {
+        let cleanTitle = ScienceUI.singleLine(title, "Untitled Query")
+        let metaLine = ScienceUI.joinedNonEmpty([
+            ScienceUI.singleLine(provenance, "").isEmpty ? "" : "Source: \(ScienceUI.singleLine(provenance, ""))",
+            ScienceUI.singleLine(peerReview, ""),
+            ScienceUI.singleLine(correctness, "").isEmpty ? "" : "Correctness: \(ScienceUI.singleLine(correctness, ""))",
+        ])
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2)
-                    .frame(minWidth: 0, alignment: .leading).help(title)
+                Text(verbatim: cleanTitle).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.tail)
+                    .frame(minWidth: 0, alignment: .leading).help(cleanTitle)
             } trailing: {
-                Text(verbatim: ScienceUI.plural(citations.count, "source", "sources"))
+                Text(verbatim: ScienceUI.compactPlural(citations.count, "source", "sources"))
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                    .help(ScienceUI.plural(citations.count, "source", "sources"))
             }
             if let synthesis {
                 let cleanSynth = ScienceUI.nonEmpty(synthesis, "")
                 if !cleanSynth.isEmpty { ScienceUI.wrappedNote(cleanSynth, color: .primary, lineLimit: 5).help(cleanSynth) }
             } else {
-                ScienceUI.wrappedNote("Unverified synthesis hidden — displaying verified citation provenance only.")
+                ScienceUI.wrappedNote("AI draft hidden — displaying verified citation provenance only.")
             }
-            Text(verbatim: "Provenance: \(provenance) · Peer review: \(peerReview) · Correctness: \(correctness)")
-                .font(.caption2).foregroundStyle(.secondary)
+            if !metaLine.isEmpty {
+                Text(verbatim: metaLine)
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2).help(metaLine)
+            }
             TMFlowLayout(spacing: 6) {
-                Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
-                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
+                Button("Open Notebook", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
+                Button("Inspect", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
+                Button("Copy BibTeX", action: onCopyBibTeX).buttonStyle(.cloakPush).controlSize(.mini)
+                if let onSendToChat {
+                    Button("Discuss in Chat", action: onSendToChat).buttonStyle(.cloakPush).controlSize(.mini)
+                }
             }
         }
         .padding(11)
@@ -352,6 +438,7 @@ private struct EvidenceClaimCard: View {
 
 private struct EvidenceStudyCard: View {
     let project: OpenLabsProjectDTO
+    let settings: AppSettings
     let isSelected: Bool
     let onSelect: () -> Void
     let onOpenNotebook: () -> Void
@@ -359,28 +446,47 @@ private struct EvidenceStudyCard: View {
     @State private var isHovered = false
 
     var body: some View {
-        let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
+        let title = ScienceUI.singleLine(project.title, "Untitled Project")
         let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
-        VStack(alignment: .leading, spacing: 5) {
-            TMFlowLayout(spacing: 6) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
-                StatusPill(project.evidenceState == "liveVerified" ? "Live-verified" : (project.evidenceState == "sourceObserved" ? "Source-observed" : "Documented"), project.evidenceState == "liveVerified" ? .ready : .off)
-                Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+        let ev = ScienceUI.evidenceStatus(project.evidenceState)
+        let citeCount = Int(project.citationCount)
+        VStack(alignment: .leading, spacing: 6) {
+            AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
+                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.tail).help(title)
+            } trailing: {
+                Text(verbatim: ScienceUI.compactPlural(citeCount, "citation", "citations"))
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                    .help(ScienceUI.plural(citeCount, "citation", "citations"))
             }
-            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 4).help(summary) }
-            TMFlowLayout(spacing: 6) {
-                Button("Inspect in Graph", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
-                Button("Open in marimo", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
+            if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
+            TMFlowLayout(spacing: 8) {
+                Button("Open Notebook", action: onOpenNotebook).buttonStyle(.cloakPush).controlSize(.mini)
+                Button("Inspect", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
-                    Button("Source") { onExternalURL(url) }.buttonStyle(.cloakPush).controlSize(.mini)
+                    AppleBlueLink(title: "Source", external: true) { onExternalURL(url) }
+                        .font(.caption)
                 }
             }
         }
-        .padding(11)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((isSelected ? Color.accentColor.opacity(0.07) : Color.primary.opacity(isHovered ? 0.045 : 0.025)), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.75))
+        .background((isSelected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(isHovered ? 0.05 : 0.035)), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.75))
         .onHover { isHovered = $0 }
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.research.study.\(project.projectId)",
+                tier: .row,
+                title: title,
+                summary: "OpenLabs evidence study entry.",
+                fields: [
+                    CloakAgentField("Project ID", project.projectId, monospaced: true),
+                    CloakAgentField("Evidence Grade", ev.title),
+                    CloakAgentField("Citations", "\(project.citationCount)"),
+                ],
+                mcpTools: ["cloak_bio_get_project", "cloak_notebook_create"]
+            ),
+            settings: settings
+        )
     }
 }

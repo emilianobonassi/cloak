@@ -8,13 +8,20 @@ struct BioMoleculeAirlockView: View {
     @Bindable var store: BioStore
     let activeSnap: ScienceWorkspaceSnapshotDTO?
     let activeLabFiles: [LabFileEntryDTO]
+    let activeLabRoles: [LabRoleAssignmentDTO]
+    let activeLabProvenance: [LabProvenanceRecordDTO]
+    let activeStagedPayload: StagedSciencePayloadDTO?
     let openNotebook: @MainActor (String) -> Void
     @State private var isDropTargeted = false
     @State private var showInlineComposer = false
     @State private var showRoleComposer = false
+    @State private var showNewLabComposer = false
+    @State private var newLabName = ""
+    @State private var newLabSummary = ""
     @State private var roleMemberID = ""
     @State private var roleTarget = "contributor"
     @State private var labFilesLimit = 25
+    @State private var labRolesLimit = 12
     @ScaledMetric(relativeTo: .caption) private var draftMinH: CGFloat = 88
     @ScaledMetric(relativeTo: .caption) private var draftMaxH: CGFloat = 168
 
@@ -43,25 +50,24 @@ struct BioMoleculeAirlockView: View {
 
     private var macAirlockColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Label("On Your Mac · IP X-Ray Airlock", systemImage: "viewfinder")
-                    .font(.headline).accessibilityAddTraits(.isHeader)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                Text("Scan Before Sharing").font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
-                StatusPill("Stays Local Until Approved", .ready, symbol: "lock.shield")
+                Text("Stays on this Mac").font(.caption).foregroundStyle(.secondary)
             }
 
             VStack(spacing: 8) {
                 Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "doc.badge.gearshape")
                     .font(.title2).foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
                     .accessibilityHidden(true)
-                Text("Drop .fasta, .pdb, .pdf, .csv, or marimo .py to X-Ray scan")
+                Text("Drop a file to check before sharing")
                     .font(.callout.weight(.medium)).multilineTextAlignment(.center)
-                Text("Scrubs metadata, scans secrets/PII & private terms, and freezes SHA-256 locally.")
+                Text("Removes file metadata and checks for secrets, personal info, and private terms on this Mac.")
                     .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 TMFlowLayout(spacing: 8) {
-                    Button("Pick File to Scan…") { Task { await store.pickAndStageLabFile() } }
+                    Button("Choose File…") { Task { await store.pickAndStageLabFile() } }
                         .buttonStyle(.cloakProminent).controlSize(.small)
-                    Button(showInlineComposer ? "Hide Draft Box" : "Paste Sequence / Note") {
+                    Button(showInlineComposer ? "Cancel" : "Paste Text") {
                         showInlineComposer.toggle()
                     }.buttonStyle(.cloakPush).controlSize(.small)
                 }
@@ -78,7 +84,7 @@ struct BioMoleculeAirlockView: View {
 
             HStack(spacing: 6) {
                 Text("Private Terms").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                TextField("Comma-separated codenames (e.g. CMPD-409, TARGET-X)", text: $store.customPrivateTerms)
+                TextField("Project codenames to keep private (e.g. CMPD-409)", text: $store.customPrivateTerms)
                     .textFieldStyle(.roundedBorder).font(.caption)
             }
 
@@ -89,7 +95,7 @@ struct BioMoleculeAirlockView: View {
                         TextField("Draft filename", text: $store.inlineDraftName)
                             .textFieldStyle(.roundedBorder).font(.caption).frame(maxWidth: 200)
                     } trailing: {
-                        Button("Run X-Ray Scan") { Task { await store.stageInlineDraft() } }
+                        Button("Check Text") { Task { await store.stageInlineDraft() } }
                             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             .disabled(store.inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                     }
@@ -104,21 +110,45 @@ struct BioMoleculeAirlockView: View {
                 }
             }
 
-            if let staged = store.stagedPayload { xrayReportCard(staged) }
-        }.bioCard(pad: 14, radius: 12, fill: 0.025)
+            if let staged = activeStagedPayload { xrayReportCard(staged) }
+        }
+        .bioCard(pad: 14, radius: 10, fill: 0.035)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.labs.airlock",
+                tier: .group,
+                title: "IP X-Ray Airlock",
+                summary: "Local staging area that scrubs metadata, runs Two-Way Disclosure (secrets, PII, privateTerms, local RAG corpus), and freezes SHA-256 before human approval.",
+                fields: [
+                    CloakAgentField("Selected Lab", activeLab?.labId ?? store.selectedLabID, monospaced: true),
+                    CloakAgentField("Default Visibility", "localConfidential"),
+                    CloakAgentField("Remote Host Paths", "Blocked (remote_host_path_forbidden)"),
+                ],
+                mcpTools: ["cloak_mol_stage_upload", "cloak_mol_propose_upload"]
+            ),
+            settings: store.settings
+        )
     }
 
     private func xrayReportCard(_ staged: StagedSciencePayloadDTO) -> some View {
         let scan = staged.disclosure?.leakScan
         let scrub = staged.disclosure?.metadataScrubbed
         let passed = staged.readyForReview
+        let cleanFile = ScienceUI.singleLine(staged.fileName, "file")
         return VStack(alignment: .leading, spacing: 8) {
-            TMFlowLayout(spacing: 6) {
-                StatusPill(passed ? "X-Ray Clear" : "X-Ray Blocked", passed ? .ready : .blocked, symbol: passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                Text(verbatim: staged.fileName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    .environment(\.layoutDirection, .leftToRight).help(staged.fileName)
-                Text(verbatim: ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes))))
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(passed ? Color.green : Color.red)
+                        .frame(width: 8, height: 8)
+                    Text(verbatim: cleanFile).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight).help(cleanFile)
+                }
+                .frame(minWidth: 0, alignment: .leading)
+            } trailing: {
+                Text(verbatim: "\(passed ? "Clear" : "Blocked") · \(ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes))))")
+                    .font(.caption.weight(.medium)).monospacedDigit().fixedSize()
+                    .foregroundStyle(passed ? Color.green : Color.red)
             }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
@@ -128,9 +158,9 @@ struct BioMoleculeAirlockView: View {
                 xrayCounter("Meta Stripped", count: scrub?.removedFields.count ?? 0, alertWhenNonZero: false)
             }
 
-            Text(verbatim: "Frozen SHA-256: \(staged.frozenSha256)")
-                .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                .environment(\.layoutDirection, .leftToRight).help(staged.frozenSha256)
+            Text("Fingerprint verified locally")
+                .font(.caption).foregroundStyle(.secondary)
+                .help("SHA-256: \(staged.frozenSha256)")
 
             let allFindings = (scan?.findings ?? [])
                 + (scan?.privateTermHits.map { "Private term matched: \($0)" } ?? [])
@@ -160,12 +190,12 @@ struct BioMoleculeAirlockView: View {
 
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Picker("Visibility", selection: $store.stageVisibility) {
-                    Text("Local Confidential (Default)").tag("localConfidential")
-                    Text("Private · Client-Encrypted (Not ZK)").tag("privateEncryptedLocally")
+                    Text("Local Confidential").tag("localConfidential")
+                    Text("Private (Encrypted · Molecule Key Service)").tag("privateEncryptedLocally")
                     Text("Public").tag("public")
-                }.labelsHidden().controlSize(.small).frame(maxWidth: 220)
+                }.labelsHidden().controlSize(.small).frame(maxWidth: 240)
             } trailing: {
-                Button("Queue for Lab Approval") { Task { await store.proposeStagedUpload() } }
+                Button("Prepare for Lab") { Task { await store.proposeStagedUpload() } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                     .disabled(!passed || store.isBusy)
             }
@@ -193,37 +223,76 @@ struct BioMoleculeAirlockView: View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 HStack(spacing: 7) {
-                    BrandLogoView(asset: .molecule, size: 17)
-                    Text("Molecule Lab Data Room")
+                    BrandLogoView(asset: .molecule, size: 18)
+                    Text("Molecule Lab")
                 }
                 .font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
-                if !labs.isEmpty {
-                    Picker("Lab", selection: $store.selectedLabID) {
-                        ForEach(labs) { lab in
-                            Text(verbatim: ScienceUI.nonEmpty(lab.name, lab.labId)).tag(lab.labId)
+                TMFlowLayout(spacing: 6) {
+                    if !labs.isEmpty {
+                        Picker("Lab", selection: $store.selectedLabID) {
+                            ForEach(labs) { lab in
+                                Text(verbatim: ScienceUI.nonEmpty(lab.name, lab.labId)).tag(lab.labId)
+                            }
                         }
+                        .labelsHidden().controlSize(.small).frame(maxWidth: 200)
+                        .onChange(of: store.selectedLabID) { _, id in Task { await store.selectLab(id) } }
                     }
-                    .labelsHidden().controlSize(.small).frame(maxWidth: 220)
-                    .onChange(of: store.selectedLabID) { _, id in Task { await store.selectLab(id) } }
+                    Button(showNewLabComposer ? "Cancel" : "New Local Room") {
+                        showNewLabComposer.toggle()
+                    }.buttonStyle(.cloakPush).controlSize(.small)
                 }
+            }
+
+            if showNewLabComposer {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Local room name (e.g. Senolytics Cohort Room)", text: $newLabName)
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    AdaptiveSplitRow(spacing: 6, verticalSpacing: 6) {
+                        TextField("Short summary (optional)", text: $newLabSummary)
+                            .textFieldStyle(.roundedBorder).font(.caption)
+                    } trailing: {
+                        Button("Create Room") {
+                            let n = newLabName; let s = newLabSummary
+                            newLabName = ""; newLabSummary = ""; showNewLabComposer = false
+                            Task { await store.createLocalLab(name: n, summary: s) }
+                        }
+                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        .disabled(newLabName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
             }
 
             if let lab = activeLab {
                 let labSummary = ScienceUI.nonEmpty(lab.summary, "")
-                VStack(alignment: .leading, spacing: 6) {
-                    TMFlowLayout(spacing: 6) {
-                        StatusPill(lab.evidenceState == "liveVerified" ? "Live-verified" : (lab.evidenceState == "sourceObserved" ? "Source-observed (Read-Only)" : "Documented"), lab.evidenceState == "liveVerified" ? .ready : .attention)
-                        StatusPill("Chain \(lab.chainId)", .off)
-                        StatusPill(activeSnap?.envelopeVerified == true ? "Envelope Verified" : "Envelope Unverified · Fail-Closed", .attention)
+                let ev = ScienceUI.evidenceStatus(lab.evidenceState, readOnlySuffix: true)
+                let envelopeText = activeSnap?.envelopeVerified == true ? "Verified" : "Unverified (local-only until verified)"
+                VStack(alignment: .leading, spacing: 10) {
+                    if !labSummary.isEmpty {
+                        ScienceUI.wrappedNote(labSummary, color: .primary, lineLimit: 3).help(labSummary)
                     }
-                    if !labSummary.isEmpty { ScienceUI.wrappedNote(labSummary, color: .primary, lineLimit: 3).help(labSummary) }
                     HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "key.horizontal").font(.caption).foregroundStyle(.orange)
-                        ScienceUI.wrappedNote("Key access map: Private files are encrypted locally with Contributors + Owner + Molecule key service (NOT zero-knowledge). Unknown visibility defaults to Local Confidential.", color: .orange)
+                        Image(systemName: "exclamationmark.shield").font(.caption).foregroundStyle(.orange)
+                        ScienceUI.wrappedNote("Private files are encrypted locally with access for Contributors, Owner, and Molecule's key service (not zero-knowledge). Unknown files stay Local Confidential.", color: .orange)
                     }
-                    TMFlowLayout(spacing: 6) {
-                        Button("Analyze Room in marimo") {
+                    if !activeLabRoles.isEmpty {
+                        AppleSettingsGroup {
+                            ForEach(Array(activeLabRoles.prefix(labRolesLimit).enumerated()), id: \.element.id) { idx, r in
+                                if idx > 0 { Divider().padding(.leading, 14) }
+                                AppleSettingsRow(ScienceUI.singleLine(r.memberId, "Member")) {
+                                    Text(verbatim: ScienceUI.roleLabel(r.role))
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize()
+                                }
+                            }
+                        }
+                        BioPagedFooter(total: activeLabRoles.count, limit: $labRolesLimit, step: 12, noun: "members")
+                    }
+                    HStack(spacing: 8) {
+                        Button("Open Notebook") {
                             Task {
                                 await store.analyzeInNotebook(
                                     title: "Lab Analysis: \(ScienceUI.nonEmpty(lab.name, lab.labId))",
@@ -233,19 +302,19 @@ struct BioMoleculeAirlockView: View {
                                 )
                             }
                         }.buttonStyle(.cloakPush).controlSize(.small)
-                        Button(showRoleComposer ? "Hide Role Proposal" : "Propose Role…") {
+                        Button(showRoleComposer ? "Cancel" : "Add Member…") {
                             showRoleComposer.toggle()
                         }.buttonStyle(.cloakPush).controlSize(.small)
                     }
                     if showRoleComposer {
-                        let memberField = TextField("Member handle or 0x address", text: $roleMemberID)
+                        let memberField = TextField("Handle or wallet address", text: $roleMemberID)
                             .textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
                         let rolePicker = Picker("Role", selection: $roleTarget) {
                             Text("Contributor").tag("contributor")
                             Text("Viewer").tag("viewer")
                             Text("Agent Contributor").tag("agentContributor")
                         }.labelsHidden().controlSize(.small).frame(maxWidth: 160)
-                        let queueBtn = Button("Queue") {
+                        let queueBtn = Button("Request") {
                             let member = roleMemberID; let role = roleTarget; roleMemberID = ""
                             Task { await store.proposeRoleChange(memberID: member, role: role) }
                         }
@@ -259,16 +328,33 @@ struct BioMoleculeAirlockView: View {
                                     AdaptiveSplitRow(spacing: 6, verticalSpacing: 6) { rolePicker } trailing: { queueBtn }
                                 }
                             }
-                            Text("Owner role changes are blocked in automation and require direct human action.")
+                            Text("Owner role changes require direct human action and cannot be delegated to agents.")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
-                        .padding(8)
-                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(10)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
-                .padding(10)
+                .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .cloakAgentDetails(
+                    CloakAgentDetailSpec(
+                        elementID: "bio.labs.room",
+                        tier: .group,
+                        title: ScienceUI.nonEmpty(lab.name, lab.labId),
+                        summary: "Molecule Lab data room with honest non-ZK encryption disclosure and owner-only role roster.",
+                        fields: [
+                            CloakAgentField("Lab ID", lab.labId, monospaced: true),
+                            CloakAgentField("Category", lab.category),
+                            CloakAgentField("Evidence Grade", ev.title),
+                            CloakAgentField("Chain ID", "\(lab.chainId)", monospaced: true),
+                            CloakAgentField("Contract", lab.contractAddress, monospaced: true),
+                            CloakAgentField("Envelope Status", envelopeText),
+                        ],
+                        mcpTools: ["cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files", "cloak_mol_propose_role_change"]
+                    ),
+                    settings: store.settings
+                )
             }
 
             if activeLab == nil {
@@ -277,74 +363,111 @@ struct BioMoleculeAirlockView: View {
                 ScienceUI.wrappedNote("No files in this Molecule Lab yet.")
             } else {
                 ForEach(activeLabFiles.prefix(labFilesLimit)) { file in
-                    MoleculeFileLineageCard(file: file)
+                    let prov = activeLabProvenance.first(where: { $0.fileId == file.fileId })
+                    MoleculeFileLineageCard(file: file, provenance: prov, settings: store.settings)
                 }
                 BioPagedFooter(total: activeLabFiles.count, limit: $labFilesLimit, step: 25, noun: "files")
             }
-        }.bioCard(pad: 14, radius: 12, fill: 0.025)
+        }.bioCard(pad: 14, radius: 10, fill: 0.035)
     }
 
     private var legalAndContractsCard: some View {
-        let contracts = activeSnap?.contracts ?? []
-        return VStack(alignment: .leading, spacing: 8) {
-            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: activeSnap?.rightsInterpretation ?? "Rights interpretation: Not computed by Cloak")
                     .font(.callout.weight(.semibold)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("cloak.bio.rightsNotComputed")
-            } trailing: {
-                StatusPill("Owner Role: Human Only", .working, symbol: "person.badge.shield.checkmark")
+                ScienceUI.wrappedNote("Holding a LabNFT or IP Token does not establish legal patent ownership.")
             }
-            ScienceUI.wrappedNote("Holding a LabNFT or IP Token does not establish legal patent ownership. Base Labs contracts stay read-only until verified against an official Molecule deployment registry.")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], spacing: 8) {
-                ForEach(contracts.prefix(10)) { c in
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: "\(c.name) · Chain \(c.chainId)").font(.caption.weight(.medium)).monospacedDigit()
-                            Text(verbatim: c.address).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(c.address)
-                        }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        StatusPill(c.evidenceState == "liveVerified" ? "Verified" : (c.evidenceState == "sourceObserved" ? "Observed" : "Docs"), c.evidenceState == "liveVerified" ? .ready : .attention)
-                    }
-                    .padding(8)
-                    .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
-                }
-            }
-            if contracts.count > 10 {
-                Text(verbatim: "+ \(ScienceUI.plural(contracts.count - 10, "more contract", "more contracts"))")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            }
-        }.bioCard(pad: 14, radius: 12, fill: 0.02)
+        } trailing: {
+            AppleBlueLink(title: "Funding & IP…") { store.selectedSubTab = .fundingAndIP }
+        }
+        .bioCard(pad: 14, radius: 10, fill: 0.03)
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.labs.rights",
+                tier: .notice,
+                title: "Legal Rights Separation",
+                summary: "Cloak never equates onchain token balances with legal patent ownership or allows agents to accept legal terms.",
+                fields: [
+                    CloakAgentField("Rights Interpretation", activeSnap?.rightsInterpretation ?? "Rights interpretation: Not computed by Cloak"),
+                    CloakAgentField("Agent Legal Acceptance", "Blocked (legal_non_delegable)"),
+                ],
+                mcpTools: ["cloak_mol_get_tokenization", "cloak_mol_propose_tokenization"]
+            ),
+            settings: store.settings
+        )
     }
 }
 
 private struct MoleculeFileLineageCard: View {
     let file: LabFileEntryDTO
+    let provenance: LabProvenanceRecordDTO?
+    let settings: AppSettings
     @State private var isHovered = false
+    @State private var showHistory = false
 
     var body: some View {
-        let displayPath = ScienceUI.nonEmpty(file.path, file.fileId)
-        let badge = file.agentContributionBadge.map { ScienceUI.nonEmpty($0, "") } ?? ""
+        let displayPath = ScienceUI.singleLine(file.path, file.fileId)
+        let badge = file.agentContributionBadge.map { ScienceUI.singleLine($0, "") } ?? ""
+        let authorRole = badge.isEmpty ? "Human Author" : badge
+        let revCount = provenance?.revisions.count ?? 1
         VStack(alignment: .leading, spacing: 4) {
-            TMFlowLayout(spacing: 6) {
-                Image(systemName: file.encryptedLocally ? "lock.doc" : "doc.text")
-                    .font(.caption).foregroundStyle(file.encryptedLocally ? Color.accentColor : .orange)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 Text(verbatim: displayPath)
                     .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     .environment(\.layoutDirection, .leftToRight).help(displayPath)
-                StatusPill("v\(file.version.formatted())", .off)
-                if !badge.isEmpty {
-                    StatusPill(badge, .working, symbol: "cpu")
-                } else {
-                    StatusPill("Human Author", .off, symbol: "person")
-                }
+                    .frame(minWidth: 0, alignment: .leading)
+            } trailing: {
+                Text(verbatim: "v\(file.version.formatted()) · \(authorRole)")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .lineLimit(1).truncationMode(.tail).help("v\(file.version.formatted()) · \(authorRole)")
             }
             ScienceUI.wrappedNote(file.encryptionLabel, color: file.encryptedLocally ? .secondary : .orange)
-            Text(verbatim: "SHA-256 \(file.contentSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(file.contentSha256)
-            Text(verbatim: "\(ScienceUI.fileSize(file.sizeBytes)) · Zero-Knowledge: No")
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {
+                Text(verbatim: "\(ScienceUI.fileSize(file.sizeBytes)) · \(ScienceUI.plural(revCount, "revision", "revisions"))")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            } trailing: {
+                if let provenance, !provenance.revisions.isEmpty {
+                    AppleBlueLink(title: showHistory ? "Hide History" : "History…") { showHistory.toggle() }
+                        .font(.caption)
+                }
+            }
+            if showHistory, let provenance {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: "Author: \(provenance.authorIdentity)").font(.caption2).foregroundStyle(.secondary)
+                    if let svc = provenance.serviceModelProvenance, !svc.isEmpty {
+                        Text(verbatim: "Service / Agent: \(svc)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    ForEach(provenance.revisions.prefix(6)) { rev in
+                        Text(verbatim: "v\(rev.version) · \(rev.authorIdentity) · \(rev.contentSha256.prefix(12))…")
+                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
         }
-        .bioCard(pad: 9, radius: 8, fill: isHovered ? 0.045 : 0.02, stroke: 0.07)
+        .bioCard(pad: 10, radius: 9, fill: isHovered ? 0.05 : 0.03, stroke: 0.07)
         .onHover { isHovered = $0 }
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "bio.labs.file.\(file.fileId)",
+                tier: .row,
+                title: displayPath,
+                summary: "Versioned Molecule Lab file entry.",
+                fields: [
+                    CloakAgentField("File ID", file.fileId, monospaced: true),
+                    CloakAgentField("SHA-256", file.contentSha256, monospaced: true),
+                    CloakAgentField("Encryption", file.encryptionLabel),
+                    CloakAgentField("Zero-Knowledge", "No"),
+                    CloakAgentField("Attribution", authorRole),
+                ],
+                mcpTools: ["cloak_mol_list_files", "cloak_mol_get_provenance"]
+            ),
+            settings: settings
+        )
     }
 }

@@ -11,9 +11,10 @@ struct MarimoWebView: NSViewRepresentable {
     let url: URL
     let allowedPort: UInt16
     let onExternalURL: @MainActor (URL) -> Void
+    var onLoadFailure: (@MainActor (String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(allowedPort: allowedPort, onExternalURL: onExternalURL)
+        Coordinator(allowedPort: allowedPort, onExternalURL: onExternalURL, onLoadFailure: onLoadFailure)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -31,8 +32,10 @@ struct MarimoWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.allowedPort = allowedPort
         context.coordinator.onExternalURL = onExternalURL
+        context.coordinator.onLoadFailure = onLoadFailure
         if context.coordinator.lastLoadedURL != url {
             context.coordinator.lastLoadedURL = url
+            context.coordinator.didRecoverTermination = false
             webView.load(URLRequest(url: url))
         }
     }
@@ -41,10 +44,17 @@ struct MarimoWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var allowedPort: UInt16
         var onExternalURL: @MainActor (URL) -> Void
+        var onLoadFailure: (@MainActor (String) -> Void)?
         var lastLoadedURL: URL?
-        init(allowedPort: UInt16, onExternalURL: @escaping @MainActor (URL) -> Void) {
+        var didRecoverTermination = false
+        init(
+            allowedPort: UInt16,
+            onExternalURL: @escaping @MainActor (URL) -> Void,
+            onLoadFailure: (@MainActor (String) -> Void)?
+        ) {
             self.allowedPort = allowedPort
             self.onExternalURL = onExternalURL
+            self.onLoadFailure = onLoadFailure
         }
 
         func webView(
@@ -67,6 +77,22 @@ struct MarimoWebView: NSViewRepresentable {
                 onExternalURL(target)
             }
             decisionHandler(.cancel)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return }
+            onLoadFailure?("Could not connect to local notebook server (\(error.localizedDescription)). Click Run to restart.")
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if !didRecoverTermination, let url = lastLoadedURL {
+                didRecoverTermination = true
+                webView.load(URLRequest(url: url))
+            } else {
+                onLoadFailure?("Notebook web view stopped unexpectedly. Click Run to reopen your saved file.")
+            }
         }
     }
 }

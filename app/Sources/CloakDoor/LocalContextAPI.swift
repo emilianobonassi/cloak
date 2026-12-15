@@ -613,6 +613,15 @@ enum LocalContextAPI {
         return (try? probed.get().text) ?? ""
     }
 
+    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
+        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let documentId: String }
+        struct ProbeRes: Decodable, Sendable { let text: String }
+        let probed = await taskmarketGate.run {
+            try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId)) as ProbeRes
+        }
+        return (try? probed.get().text) ?? ""
+    }
+
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
         let rag = snapshot.ragIndex, mem = snapshot.memory, proj = snapshot.scopedProject, folders = snapshot.approvedFolders
         return await Task.detached(priority: .utility) {
@@ -631,7 +640,7 @@ enum LocalContextAPI {
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
+        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
         #if CLOAK_DEV_PRIVATE_FUNDS
         case "cloak_zama_propose_payment": [.writeDrafts]
         #endif
@@ -654,6 +663,7 @@ enum LocalContextAPI {
                 let effectiveTerms = !snapshot.privateTerms.isEmpty ? snapshot.privateTerms : (snapshot.scopedProject?.parsedPrivateTerms ?? [])
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
                 if op == "imd.mcp_call" { payload["viaTor"] = snapshot.tokenTor }
+                else { payload["requireTor"] = snapshot.tokenTor }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
                 let probe: String?
                 if op == "imd.mcp_call", name == "cloak_imd_draft_request" {
@@ -664,6 +674,20 @@ enum LocalContextAPI {
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
                 } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
                     probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                } else if op != "imd.mcp_call", name == "cloak_notebook_publish_proposal" {
+                    let docId = (args["documentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let srcPart = docId.isEmpty ? "" : await probeNotebookSource(dataDir: snapshot.taskmarketDataDir, documentId: docId)
+                    let projPart = (args["remoteProject"] as? String) ?? ""
+                    probe = "\(srcPart)\n\(projPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    var mergedTerms = (args["privateTerms"] as? [String]) ?? []
+                    if let projTerms = snapshot.scopedProject?.parsedPrivateTerms {
+                        for t in projTerms where !mergedTerms.contains(t) { mergedTerms.append(t) }
+                    }
+                    if !mergedTerms.isEmpty {
+                        var updatedArgs = args
+                        updatedArgs["privateTerms"] = mergedTerms
+                        payload["arguments"] = updatedArgs
+                    }
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"

@@ -2831,7 +2831,7 @@ pub fn is_blocked_sensitive_path(data_dir: &Path, candidate: &Path) -> bool {
     }
     let low = candidate.to_string_lossy().to_ascii_lowercase();
     let fname = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    const BLOCKED: &[&str] = &["wallet.seal", "legal-receipts.seal", "pending-pay-", "spend-ledger", "credentials", ".cloakvault", "cli-wallet", "/.ssh/", "\\.ssh\\", "/.aws/", "\\.aws\\", "/.gnupg/", "\\.gnupg\\", "keychain"];
+    const BLOCKED: &[&str] = &["wallet.seal", "legal-receipts.seal", "hub-token.owner-only.json", "pending-pay-", "spend-ledger", "credentials", ".cloakvault", "cli-wallet", "/.ssh/", "\\.ssh\\", "/.aws/", "\\.aws\\", "/.gnupg/", "\\.gnupg\\", "keychain"];
     crate::private_inbox::is_refused_secret_file(candidate)
         || BLOCKED.iter().any(|p| low.contains(p))
         || matches!(fname.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa")

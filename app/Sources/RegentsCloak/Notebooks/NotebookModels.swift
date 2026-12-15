@@ -6,6 +6,7 @@ enum NotebookInspectorTab: String, CaseIterable, Identifiable {
     case provenance = "Provenance"
     case agent = "Agent"
     case export = "Export"
+    case hub = "Hub"
     var id: Self { self }
 }
 
@@ -96,7 +97,49 @@ struct NotebookPermissionDTO: Codable, Sendable {
     var runCells: Bool
     var installPackages: Bool
     var readGrantedFiles: Bool
+    var publish: Bool?
     var authorizedCapabilityFingerprint: String?
+}
+
+struct MarimoHubConfigDTO: Codable, Sendable {
+    let hubUrl: String
+    let defaultProject: String
+    let tokenTtlSecs: UInt32
+    let storesHubRefreshToken: Bool
+    let configured: Bool
+    let tokenHint: String?
+    let updatedAt: String?
+}
+
+struct HubDisclosurePreviewDTO: Codable, Sendable {
+    let hubUrl: String
+    let remoteProject: String
+    let includedFiles: [String]
+    let excludedFiles: [String]
+    let excludedPatterns: [String]
+    let dependencies: [String]
+    let payloadSha256: String
+    let byteLen: Int
+    let leakScan: ArtifactLeakScanDTO?
+    let readyForPublish: Bool
+    let disclosureNotice: String
+}
+
+struct NotebookPublishProposalDTO: Codable, Sendable, Identifiable {
+    var id: String { proposalId }
+    let proposalId: String
+    let documentId: String
+    let hubUrl: String
+    let remoteProject: String
+    let payloadSha256: String
+    let localDocumentRevision: UInt64
+    let baseRemoteEtag: String?
+    let proposedBy: String
+    let status: String
+    let disclosure: HubDisclosurePreviewDTO
+    let transportNote: String
+    let createdAt: String?
+    let resolvedAt: String?
 }
 
 struct NotebookProvenanceDTO: Codable, Sendable {
@@ -130,6 +173,11 @@ struct NotebookDocumentDTO: Codable, Sendable, Identifiable {
     let executionHistory: [NotebookExecutionRecordDTO]
     let dirtyTransientOutputsLost: Bool
     let conversionWarnings: [String]
+    let remoteHubUrl: String?
+    let remoteHubProject: String?
+    let remoteHubRevision: String?
+    let remoteEtag: String?
+    let publishProposals: [NotebookPublishProposalDTO]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -150,6 +198,11 @@ struct NotebookDocumentDTO: Codable, Sendable, Identifiable {
         executionHistory = (try? c.decode([NotebookExecutionRecordDTO].self, forKey: .executionHistory)) ?? []
         dirtyTransientOutputsLost = (try? c.decode(Bool.self, forKey: .dirtyTransientOutputsLost)) ?? false
         conversionWarnings = (try? c.decode([String].self, forKey: .conversionWarnings)) ?? []
+        remoteHubUrl = try? c.decode(String.self, forKey: .remoteHubUrl)
+        remoteHubProject = try? c.decode(String.self, forKey: .remoteHubProject)
+        remoteHubRevision = try? c.decode(String.self, forKey: .remoteHubRevision)
+        remoteEtag = try? c.decode(String.self, forKey: .remoteEtag)
+        publishProposals = (try? c.decode([NotebookPublishProposalDTO].self, forKey: .publishProposals)) ?? []
     }
 }
 
@@ -157,6 +210,7 @@ struct NotebookLibrarySnapshotDTO: Codable, Sendable {
     let notebooks: [NotebookDocumentDTO]
     let pinnedMarimoVersion: String
     let sandboxHonestyNotice: String
+    let hubConfig: MarimoHubConfigDTO?
 }
 
 struct MarimoLaunchSpecDTO: Codable, Sendable {

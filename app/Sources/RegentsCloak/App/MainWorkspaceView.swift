@@ -66,7 +66,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
         case .arkhai: "Rent dedicated GPUs with Touch ID Alkahest escrow, hardware checks, and agent tools."
-        case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
+        case .bio: "Bio Protocol research, Molecule Labs data rooms, and local BioEmu2-MLX on Apple Silicon."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
         case .pearl: "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals."
         }
@@ -96,7 +96,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     var mcpToolCount: Int {
         switch self {
         case .taskmarket: 19
-        case .bio: 12
+        case .bio: 20
         case .imd: 6
         case .pearl: 6
         case .arkhai: 5
@@ -309,6 +309,8 @@ struct MainWorkspaceView: View {
             }
             if !settings.isSphereVisible(selection.sphere) { selection.navigate(to: .chat) }
         }
+        .onChange(of: settings.offlineSessionEnforced) { _, _ in localSelection.cachedNotebookStore?.handlePolicyChange() }
+        .onChange(of: settings.securityProfile) { _, _ in localSelection.cachedNotebookStore?.handlePolicyChange() }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading).buttonStyle(.cloakPush)
         .sheet(item: $selection.activeSheet) { sheet in
             Group {
@@ -350,6 +352,8 @@ struct MainWorkspaceView: View {
         case .localWork:
             let openNotebookFromWork: @MainActor (String) -> Void = { notebookID in
                 localSelection.selectedNotebookID = notebookID
+                localSelection.autoLaunchNotebookID = notebookID
+                localSelection.autoLaunchNonce &+= 1
                 localSelection.page = .notebooks
                 selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, localWorkTabRaw: LocalWorkTab.bio.rawValue, label: "Bio"))
             }
