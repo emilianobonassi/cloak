@@ -640,7 +640,7 @@ enum LocalContextAPI {
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
+        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_imd_propose_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
         #if CLOAK_DEV_PRIVATE_FUNDS
         case "cloak_zama_propose_payment": [.writeDrafts]
         #endif
@@ -666,7 +666,8 @@ enum LocalContextAPI {
                 else { payload["requireTor"] = snapshot.tokenTor }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
                 let probe: String?
-                if op == "imd.mcp_call", name == "cloak_imd_draft_request" {
+                if op == "imd.mcp_call",
+                   name == "cloak_imd_draft_request" || name == "cloak_imd_propose_request" {
                     let terms = Array(
                         Set(snapshot.privateTerms + (snapshot.scopedProject?.parsedPrivateTerms ?? []))
                     ).sorted()

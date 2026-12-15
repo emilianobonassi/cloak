@@ -2460,6 +2460,66 @@ fn imd_err(e: cloak_core::imd::client::ImdClientError) -> FfiError {
     }
 }
 
+fn imd_wallet_err(e: cloak_core::imd::wallet::ImdWalletError) -> FfiError {
+    use cloak_core::imd::journal::ImdJournalError;
+    use cloak_core::imd::wallet::ImdWalletError;
+    let code = match &e {
+        ImdWalletError::Blocked(_) => "imd_blocked",
+        ImdWalletError::WalletAlreadyExists => "imd_wallet_exists",
+        ImdWalletError::WalletNotConfigured => "imd_wallet_missing",
+        ImdWalletError::Journal(ImdJournalError::Permit2ChangeBlockedWhileUncertain) => {
+            "imd_permit2_locked"
+        }
+        ImdWalletError::Journal(ImdJournalError::MainnetOptInRequired) => "imd_mainnet_opt_in",
+        _ => "imd_wallet_error",
+    };
+    FfiError::new(code, e.to_string())
+}
+
+fn imd_paid_err(e: cloak_core::imd::paid_flow::ImdPaidFlowError) -> FfiError {
+    use cloak_core::imd::journal::ImdJournalError;
+    use cloak_core::imd::paid_flow::ImdPaidFlowError;
+    match &e {
+        ImdPaidFlowError::RateLimited { retry_after_rfc3339, .. } => {
+            FfiError::new(format!("imd_rate_limited:{retry_after_rfc3339}"), e.to_string())
+        }
+        ImdPaidFlowError::Blocked(_) => FfiError::new("imd_blocked", e.to_string()),
+        ImdPaidFlowError::PolicyChanged => FfiError::new("imd_policy_changed", e.to_string()),
+        ImdPaidFlowError::DisclosureBlocked { .. } => {
+            FfiError::new("disclosure_blocked", e.to_string())
+        }
+        ImdPaidFlowError::QuoteExpired => FfiError::new("imd_quote_expired", e.to_string()),
+        ImdPaidFlowError::ChallengeMismatch(_) => {
+            FfiError::new("imd_challenge_mismatch", e.to_string())
+        }
+        ImdPaidFlowError::Journal(ImdJournalError::Permit2ChangeBlockedWhileUncertain) => {
+            FfiError::new("imd_permit2_locked", e.to_string())
+        }
+        ImdPaidFlowError::Journal(ImdJournalError::MainnetOptInRequired) => {
+            FfiError::new("imd_mainnet_opt_in", e.to_string())
+        }
+        _ => FfiError::new("imd_paid_error", e.to_string()),
+    }
+}
+
+fn imd_live_policy(
+    base: &ImdPolicyParams,
+    policy: &cloak_core::imd::ImdPolicyInput,
+) -> impl Fn() -> cloak_core::imd::client::ImdNetworkPolicy + Send + Sync {
+    let tor_ready = policy.to_network_policy().tor_ready;
+    let req_prof = base.security_profile.unwrap_or(SecurityProfile::LocalOnly);
+    let (req_off, via_tor) = (base.offline_session_enforced, base.via_tor);
+    move || {
+        let (lp, lo) = effective_regents_policy(req_prof, req_off);
+        cloak_core::imd::client::ImdNetworkPolicy {
+            profile: lp,
+            offline: lo,
+            via_tor,
+            tor_ready,
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImdPolicyParams {
@@ -2602,6 +2662,438 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
             ffi_runtime()
                 .block_on(cloak_core::dispatch_imd_mcp_tool(&p.name, &p.arguments, &ctx))
                 .map_err(|(_, code, msg)| FfiError::new(code, msg))
+        }
+        "imd.wallet_status" => {
+            let p = ffi_params!(params; #[serde(default)] data_dir: Option<PathBuf>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            val(cloak_core::imd::wallet::ImdWalletCustody::wallet_status(&dir, &store)
+                .map_err(imd_wallet_err)?)
+        }
+        "imd.wallet_create" => {
+            let p = ffi_params!(params; #[serde(default)] data_dir: Option<PathBuf>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            val(cloak_core::imd::wallet::ImdWalletCustody::create_dedicated_wallet(&dir, &store)
+                .map_err(imd_wallet_err)?)
+        }
+        "imd.wallet_import" => {
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                private_key_hex: String, #[serde(default)] overwrite_existing: bool,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            val(cloak_core::imd::wallet::ImdWalletCustody::import_dedicated_wallet(
+                &dir, &store, &p.private_key_hex, p.overwrite_existing,
+            )
+            .map_err(imd_wallet_err)?)
+        }
+        "imd.export_wallet_entry" => {
+            let p = ffi_params!(params; #[serde(default)] data_dir: Option<PathBuf>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_core::imd::wallet::ImdWalletCustody::export_wallet_entry_in(&dir)
+                .map_err(imd_wallet_err)?)
+        }
+        "imd.onchain_status" => {
+            use cloak_core::imd::eip712::IMD_MAINNET_CHAIN_ID;
+            use cloak_core::imd::wallet::{
+                ImdWalletCustody, ReqwestImdEvmRpcTransport, fetch_mainnet_imd_status,
+            };
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                #[serde(default)] payer_address: Option<String>,
+                #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let payer = match p.payer_address.filter(|s| !s.trim().is_empty()) {
+                Some(a) => a,
+                None => {
+                    let st = ImdWalletCustody::wallet_status(
+                        &dir,
+                        &cloak_core::storage::SecretStore::new(&dir),
+                    )
+                    .map_err(imd_wallet_err)?;
+                    st.address.ok_or_else(|| {
+                        FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first.")
+                    })?
+                }
+            };
+            let rpc = ReqwestImdEvmRpcTransport::new(
+                IMD_MAINNET_CHAIN_ID,
+                p.rpc_url.as_deref(),
+                net.via_tor,
+                policy.tor_socks_proxy.clone(),
+            )
+            .map_err(imd_wallet_err)?;
+            let out = ffi_runtime()
+                .block_on(fetch_mainnet_imd_status(&rpc, &payer, &net, live))
+                .map_err(imd_wallet_err)?;
+            val(out)
+        }
+        "imd.permit2_approve" => {
+            use cloak_core::imd::eip712::{IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN};
+            use cloak_core::imd::wallet::{
+                ImdPermit2ApproveParams, ImdWalletCustody, ReqwestImdEvmRpcTransport,
+                send_bounded_imd_permit2_approve,
+            };
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                amount_atomic: String,
+                #[serde(default)] mainnet_opt_in: bool,
+                #[serde(default)] chain_id: Option<u64>,
+                #[serde(default)] token_address: Option<String>,
+                #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            let (payer, key) = ImdWalletCustody::load_signing_key(&dir, &store)
+                .map_err(imd_wallet_err)?
+                .ok_or_else(|| {
+                    FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first.")
+                })?;
+            let chain_id = p.chain_id.unwrap_or(IMD_MAINNET_CHAIN_ID);
+            let token_address = p
+                .token_address
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| IMD_MAINNET_TOKEN.to_string());
+            let rpc = ReqwestImdEvmRpcTransport::new(
+                chain_id,
+                p.rpc_url.as_deref(),
+                net.via_tor,
+                policy.tor_socks_proxy.clone(),
+            )
+            .map_err(imd_wallet_err)?;
+            let req = ImdPermit2ApproveParams {
+                chain_id,
+                token_address,
+                expected_payer: payer,
+                amount_atomic: p.amount_atomic,
+                mainnet_opt_in: p.mainnet_opt_in,
+            };
+            let receipt = ffi_runtime()
+                .block_on(send_bounded_imd_permit2_approve(
+                    &dir, &rpc, &key, &req, &net, live,
+                ))
+                .map_err(imd_wallet_err)?;
+            val(receipt)
+        }
+        "imd.policy_set" => {
+            use cloak_core::imd::eip712::{IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN};
+            use cloak_core::imd::journal::{
+                ImdOperationJournal, ImdTokenCapRule, ImdTokenSpendPolicy,
+            };
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                allowed_recipients: Vec<String>,
+                per_request_cap_atomic: String,
+                cumulative_cap_atomic: String,
+                #[serde(default = "default_true")] mainnet_opt_in_required: bool,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let mut pol = ImdTokenSpendPolicy {
+                allowed_chains: vec![IMD_MAINNET_CHAIN_ID],
+                allowed_recipients: Vec::new(),
+                mainnet_opt_in_required: p.mainnet_opt_in_required,
+                rules: std::collections::BTreeMap::new(),
+            };
+            for r in &p.allowed_recipients {
+                let t = r.trim();
+                if !t.is_empty() {
+                    let bytes = cloak_core::imd::eip712::parse_nonzero_address(t)
+                        .map_err(|e| FfiError::invalid(e.to_string()))?;
+                    pol.allowed_recipients.push(cloak_core::credentials::to_eip55_checksum(&bytes));
+                }
+            }
+            let rule = ImdTokenCapRule::new(
+                IMD_MAINNET_CHAIN_ID,
+                IMD_MAINNET_TOKEN,
+                &p.per_request_cap_atomic,
+                &p.cumulative_cap_atomic,
+            )
+            .map_err(|e| FfiError::invalid(e.to_string()))?;
+            pol.rules
+                .insert(ImdTokenCapRule::key(IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN), rule);
+            let st = ImdOperationJournal::set_policy(&dir, pol)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(st.policy)
+        }
+        "imd.journal_state" => {
+            use cloak_core::imd::journal::{ImdOperationJournal, OrderPaymentTrack};
+            use cloak_core::imd::paid_flow::{ImdPaidController, ImdProposalStore};
+            let p = ffi_params!(params; #[serde(default)] data_dir: Option<PathBuf>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+            let _ = ImdOperationJournal::expire_stale_quoted_entries(&dir, now_secs);
+            let st = ImdOperationJournal::load_state(&dir)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            let orders: Vec<_> = st
+                .entries
+                .iter()
+                .map(ImdPaidController::sanitized_order_summary)
+                .collect();
+            let has_uncertain = st.entries.iter().any(|e| {
+                matches!(
+                    e.payment_track,
+                    OrderPaymentTrack::SignedPending | OrderPaymentTrack::Uncertain { .. }
+                )
+            });
+            let proposals = ImdProposalStore::load_all(&dir).map_err(imd_paid_err)?;
+            Ok(json!({
+                "policy": st.policy,
+                "orders": orders,
+                "proposals": proposals,
+                "hasUncertain": has_uncertain,
+            }))
+        }
+        "imd.proposals_list" => {
+            let p = ffi_params!(params; #[serde(default)] data_dir: Option<PathBuf>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_core::imd::paid_flow::ImdProposalStore::load_all(&dir)
+                .map_err(imd_paid_err)?)
+        }
+        "imd.proposal_create" => {
+            use cloak_core::imd::paid_flow::{CreateImdProposalParams, ImdProposalStore};
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                output_kind: String, brief: String,
+                #[serde(default)] public_source_url: Option<String>,
+                #[serde(default)] requested_goal_steps: Option<u32>,
+                #[serde(default)] allow_purchased_child_jobs: bool,
+                #[serde(default)] private_terms: Vec<String>,
+                #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(ImdProposalStore::create_proposal(
+                &dir,
+                &CreateImdProposalParams {
+                    output_kind: &p.output_kind,
+                    brief: &p.brief,
+                    public_source_url: p.public_source_url.as_deref(),
+                    requested_goal_steps: p.requested_goal_steps,
+                    allow_purchased_child_jobs: p.allow_purchased_child_jobs,
+                    private_terms: &p.private_terms,
+                    private_corpus: &p.private_corpus,
+                },
+            )
+            .map_err(imd_paid_err)?)
+        }
+        "imd.proposal_dismiss" => {
+            let p = ffi_params!(
+                params; #[serde(default)] data_dir: Option<PathBuf>,
+                proposal_id: String, #[serde(default)] reason: String,
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_core::imd::paid_flow::ImdProposalStore::dismiss(
+                &dir, &p.proposal_id, &p.reason,
+            )
+            .map_err(imd_paid_err)?)
+        }
+        "imd.preflight" => {
+            use cloak_core::imd::paid_flow::{
+                ImdPaidController, PreflightCheckParams, ReqwestImdPaidTransport,
+            };
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                output_kind: String, brief: String,
+                #[serde(default)] public_source_url: Option<String>,
+                draft_check_token: String,
+                #[serde(default)] requested_goal_steps: Option<u32>,
+                #[serde(default)] allow_purchased_child_jobs: bool,
+                #[serde(default)] private_terms: Vec<String>,
+                #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            let (_, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let http = ReqwestImdPaidTransport::new(net.via_tor, policy.tor_socks_proxy.clone())
+                .map_err(imd_paid_err)?;
+            let out = ffi_runtime()
+                .block_on(ImdPaidController::check_request_preflight(
+                    &http,
+                    &PreflightCheckParams {
+                        output_kind: &p.output_kind,
+                        brief: &p.brief,
+                        public_source_url: p.public_source_url.as_deref(),
+                        draft_check_token: &p.draft_check_token,
+                        requested_goal_steps: p.requested_goal_steps,
+                        allow_purchased_child_jobs: p.allow_purchased_child_jobs,
+                        private_terms: &p.private_terms,
+                        private_corpus: &p.private_corpus,
+                    },
+                    &net,
+                    live,
+                    chrono::Utc::now(),
+                ))
+                .map_err(imd_paid_err)?;
+            val(out)
+        }
+        "imd.quote" => {
+            use cloak_core::imd::paid_flow::{
+                ImdPaidController, QuoteRequestParams, ReqwestImdPaidTransport,
+            };
+            use cloak_core::imd::wallet::ImdWalletCustody;
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                output_kind: String, brief: String,
+                #[serde(default)] public_source_url: Option<String>,
+                normalized_input_hash: String,
+                #[serde(default)] requested_goal_steps: Option<u32>,
+                #[serde(default)] allow_purchased_child_jobs: bool,
+                #[serde(default)] mainnet_opt_in: bool,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            let payer = ImdWalletCustody::wallet_status(&dir, &store)
+                .map_err(imd_wallet_err)?
+                .address
+                .ok_or_else(|| {
+                    FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first.")
+                })?;
+            let http = ReqwestImdPaidTransport::new(net.via_tor, policy.tor_socks_proxy.clone())
+                .map_err(imd_paid_err)?;
+            let out = ffi_runtime()
+                .block_on(ImdPaidController::request_quote(
+                    &dir,
+                    &store,
+                    &http,
+                    &QuoteRequestParams {
+                        output_kind: &p.output_kind,
+                        brief: &p.brief,
+                        public_source_url: p.public_source_url.as_deref(),
+                        normalized_input_hash: &p.normalized_input_hash,
+                        payer_address: &payer,
+                        requested_goal_steps: p.requested_goal_steps,
+                        allow_purchased_child_jobs: p.allow_purchased_child_jobs,
+                        mainnet_opt_in: p.mainnet_opt_in,
+                    },
+                    &net,
+                    live,
+                    chrono::Utc::now(),
+                ))
+                .map_err(imd_paid_err)?;
+            val(out)
+        }
+        "imd.submit_approved" => {
+            use cloak_core::imd::paid_flow::{
+                ApprovedSubmitContext, ApprovedSubmitParams, ImdPaidController, ImdPreparedQuote,
+                ReqwestImdPaidTransport,
+            };
+            use cloak_core::imd::wallet::{ImdWalletCustody, ReqwestImdEvmRpcTransport};
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                prepared: ImdPreparedQuote,
+                expected_reviewed_payload_hash: String,
+                #[serde(default)] mainnet_opt_in: bool,
+                #[serde(default)] proposal_id: Option<String>,
+                #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            let (_, key) = ImdWalletCustody::load_signing_key(&dir, &store)
+                .map_err(imd_wallet_err)?
+                .ok_or_else(|| {
+                    FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first.")
+                })?;
+            let http = ReqwestImdPaidTransport::new(net.via_tor, policy.tor_socks_proxy.clone())
+                .map_err(imd_paid_err)?;
+            let rpc = ReqwestImdEvmRpcTransport::new(
+                p.prepared.review.chain_id,
+                p.rpc_url.as_deref(),
+                net.via_tor,
+                policy.tor_socks_proxy.clone(),
+            )
+            .map_err(imd_wallet_err)?;
+            let entry = ffi_runtime()
+                .block_on(ImdPaidController::submit_approved_quote(
+                    &ApprovedSubmitContext {
+                        data_dir: &dir,
+                        secret_store: &store,
+                        http_transport: &http,
+                        rpc_transport: &rpc,
+                        wallet_key: &key,
+                        initial_policy: &net,
+                    },
+                    &ApprovedSubmitParams {
+                        prepared: &p.prepared,
+                        expected_reviewed_payload_hash: &p.expected_reviewed_payload_hash,
+                        mainnet_opt_in: p.mainnet_opt_in,
+                        proposal_id: p.proposal_id.as_deref(),
+                        now: chrono::Utc::now(),
+                    },
+                    live,
+                ))
+                .map_err(imd_paid_err)?;
+            val(ImdPaidController::sanitized_order_summary(&entry))
+        }
+        "imd.reconcile_order" => {
+            use cloak_core::imd::paid_flow::{ImdPaidController, ReqwestImdPaidTransport};
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                operation_id: String,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let store = cloak_core::storage::SecretStore::new(&dir);
+            let http = ReqwestImdPaidTransport::new(net.via_tor, policy.tor_socks_proxy.clone())
+                .map_err(imd_paid_err)?;
+            let entry = ffi_runtime()
+                .block_on(ImdPaidController::reconcile_operation_remote(
+                    &dir,
+                    &store,
+                    &http,
+                    &p.operation_id,
+                    &net,
+                    live,
+                    chrono::Utc::now(),
+                ))
+                .map_err(imd_paid_err)?;
+            val(ImdPaidController::sanitized_order_summary(&entry))
+        }
+        "imd.recover_paid_by" => {
+            use cloak_core::imd::paid_flow::{ImdPaidController, ReqwestImdPaidTransport};
+            use cloak_core::imd::wallet::ImdWalletCustody;
+            let p = ffi_params!(
+                params; #[serde(flatten)] base: ImdPolicyParams,
+                #[serde(default)] payer_address: Option<String>,
+            );
+            let (dir, policy) = p.base.resolve();
+            let net = policy.to_network_policy();
+            let live = imd_live_policy(&p.base, &policy);
+            let payer = match p.payer_address.filter(|s| !s.trim().is_empty()) {
+                Some(a) => a,
+                None => ImdWalletCustody::wallet_status(
+                    &dir,
+                    &cloak_core::storage::SecretStore::new(&dir),
+                )
+                .map_err(imd_wallet_err)?
+                .address
+                .ok_or_else(|| {
+                    FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first.")
+                })?,
+            };
+            let http = ReqwestImdPaidTransport::new(net.via_tor, policy.tor_socks_proxy.clone())
+                .map_err(imd_paid_err)?;
+            let merged = ffi_runtime()
+                .block_on(ImdPaidController::recover_orders_by_payer_remote(
+                    &dir,
+                    &http,
+                    &payer,
+                    &net,
+                    live,
+                    chrono::Utc::now(),
+                ))
+                .map_err(imd_paid_err)?;
+            Ok(json!({ "merged": merged }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported imd op: {op}"))),
     }

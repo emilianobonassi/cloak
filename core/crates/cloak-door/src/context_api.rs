@@ -474,7 +474,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     }
                 }
                 n if n.starts_with("cloak_imd_") => {
-                    let required_scope = if n == "cloak_imd_draft_request" {
+                    let required_scope = if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
                         ContextPermissionScope::WriteDrafts
                     } else {
                         ContextPermissionScope::ReadProjects
@@ -482,7 +482,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
                         Ok(_) => {
                             let mut private_corpus: Vec<(String, String)> = Vec::new();
-                            if n == "cloak_imd_draft_request" {
+                            if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
                                 for p in backend.read_projects() {
                                     let body = p.local_notes.trim().to_string();
                                     if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }

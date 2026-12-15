@@ -670,6 +670,7 @@ fn wallet_kind_wire_name(k: WalletKind) -> &'static str {
         WalletKind::Taskmarket => "taskmarket",
         WalletKind::Poidh => "poidh",
         WalletKind::Arkhai => "arkhai",
+        WalletKind::Imd => "imd",
     }
 }
 fn build_guardian_bundle_value(entries: &[VaultEntry], passphrase: &str, device_name: &str, rounds: u32) -> Result<Value, AppError> {

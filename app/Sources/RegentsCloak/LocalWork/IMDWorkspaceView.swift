@@ -16,6 +16,10 @@ struct IMDWorkspaceView: View {
     @State private var requestKind = "report"
     @State private var requestBrief = ""
     @State private var requestSourceURL = ""
+    @State private var requestGoalSteps: UInt32 = 4
+    @State private var mainnetOptIn = false
+    @State private var secondaryRPCURL = ""
+    @State private var pendingProposalAutoCheck = false
     @State private var settingsWatchLimit = 25
     @State private var findingsLimit = 25
     @State private var expandedSections: Set<String> = []
@@ -40,7 +44,7 @@ struct IMDWorkspaceView: View {
             active: p, globalFolders: settings.localApprovedFolders
         )
         return [
-            requestKind, requestBrief, requestSourceURL, settings.doorPrivateTerms,
+            requestKind, requestBrief, requestSourceURL, "\(requestGoalSteps)", settings.doorPrivateTerms,
             p?.id.uuidString ?? "", p?.name ?? "", p?.privateTerms ?? "", p?.localNotes ?? "",
             "\(settings.localUseMemory):\(settings.localSyncHermesMemory)",
         ] + folders
@@ -60,7 +64,16 @@ struct IMDWorkspaceView: View {
         .onChange(of: policyContext) { _, _ in syncConnection() }
         .onChange(of: store.route) { _, _ in input = "" }
         .onChange(of: store.draftCheck) { _, _ in findingsLimit = 25 }
-        .onChange(of: disclosureFingerprint) { _, _ in store.clearDraftCheck() }
+        .onChange(of: disclosureFingerprint) { _, _ in
+            store.clearDraftCheck()
+            if pendingProposalAutoCheck {
+                pendingProposalAutoCheck = false
+                store.runDraftDisclosureCheck(
+                    outputKind: requestKind, brief: requestBrief,
+                    publicSourceURL: requestSourceURL, settings: settings
+                )
+            }
+        }
         .onDisappear { store.connect(.hidden, policy: policyContext) }
     }
 
@@ -84,6 +97,9 @@ struct IMDWorkspaceView: View {
             Divider()
             Form {
                 banners(at: now)
+                if store.section == .request || store.section == .activity {
+                    IMDPinnedPaidBanner(store: store, onLoadProposal: loadProposalForReview)
+                }
                 switch store.section {
                 case .workers: workersTab(at: now)
                 case .request: requestTab
@@ -314,7 +330,38 @@ struct IMDWorkspaceView: View {
                 }
                 PagedListFooter(total: check.disclosureScan.findings.count, visible: $findingsLimit, step: 25, noun: "findings")
             }
-            captionNote("Cloak checks your brief locally before opening explorer.imd.fun. Nothing is sent or signed here.")
+            captionNote("Cloak checks your brief locally before opening explorer.imd.fun or running paid preflight.")
+        }
+        IMDPaidCheckoutSection(
+            store: store,
+            settings: settings,
+            outputKind: requestKind,
+            brief: requestBrief,
+            publicSourceURL: requestSourceURL,
+            goalSteps: $requestGoalSteps,
+            mainnetOptIn: $mainnetOptIn,
+            rpcURL: secondaryRPCURL
+        )
+    }
+
+    private func loadProposalForReview(_ prop: IMDRequestProposal) {
+        let sameInputs = requestKind == prop.outputKind
+            && requestBrief == prop.brief
+            && requestSourceURL == (prop.publicSourceUrl ?? "")
+            && requestGoalSteps == (prop.goalBounds?.maxSteps ?? 4)
+        store.activeProposalID = prop.proposalId
+        store.section = .request
+        if sameInputs {
+            store.runDraftDisclosureCheck(
+                outputKind: requestKind, brief: requestBrief,
+                publicSourceURL: requestSourceURL, settings: settings
+            )
+        } else {
+            pendingProposalAutoCheck = true
+            requestKind = prop.outputKind
+            requestBrief = prop.brief
+            requestSourceURL = prop.publicSourceUrl ?? ""
+            requestGoalSteps = prop.goalBounds?.maxSteps ?? 4
         }
     }
 
@@ -363,10 +410,19 @@ struct IMDWorkspaceView: View {
                 PagedListFooter(total: store.watchlist.count, visible: $settingsWatchLimit, step: 25, noun: "targets")
             }
         }
+        IMDWalletSettingsSection(
+            store: store,
+            rpcURL: $secondaryRPCURL,
+            mainnetOptIn: $mainnetOptIn
+        )
         Section("Four IMD identities") {
             kvRow("1. Watched targets", "\(store.watchlist.count.formatted()) saved · public only", monospacedDigits: true)
             kvRow("2. Owner control", "Unavailable until IMD enables third-party app links")
-            kvRow("3. Paid requester wallet", "Not yet enabled — requests currently hand off to explorer.imd.fun")
+            kvRow(
+                "3. Paid requester wallet",
+                store.walletStatus?.address ?? "Not created yet — create in Paid requester wallet above",
+                ltr: store.walletStatus?.address != nil
+            )
             kvRow("4. Local worker", "Unavailable pending IMD package licensing")
         }
         Section("Protocol & capability diagnostics") {
@@ -462,10 +518,7 @@ struct IMDWorkspaceView: View {
     @ViewBuilder
     private func renderPage(_ page: IMDPageView, at now: Date) -> some View {
         if store.route == .activity && store.activityFilter == .mine {
-            Section("My paid orders") {
-                Text("No paid orders in Cloak yet. Use Request to check a brief and submit it on explorer.imd.fun.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+            IMDMineOrdersSection(store: store, canInspect: store.canInspect(at: now))
         } else if store.route == .activity && store.activityFilter == .watching {
             if store.watchlist.isEmpty {
                 Section("Watched activity") {

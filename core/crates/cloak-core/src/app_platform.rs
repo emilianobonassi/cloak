@@ -613,7 +613,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         prefixes: &["cloak_imd_"],
         read_tools: REMOTE_MCP_IMD_READ_TOOLS,
         propose_tools: REMOTE_MCP_IMD_PROPOSE_TOOLS,
-        corpus_tools: &["cloak_imd_draft_request"],
+        corpus_tools: &["cloak_imd_draft_request", "cloak_imd_propose_request"],
         remote_safe: true,
         remote_propose_safe: true,
         remote_private_cloud_only: true,
@@ -1560,6 +1560,33 @@ pub fn collect_pending_proposals(
                 op.created_at_utc,
                 None,
                 stale_reason,
+            ));
+        }
+    }
+
+    // 7. IMD paid-request proposals (`imd/proposals.json`) awaiting human GUI + Touch ID review.
+    let imd_props_path = data_dir.join("imd").join("proposals.json");
+    if let Ok(Some(raw)) = read_bounded_json::<Value>(&imd_props_path, DEFAULT_JOURNAL_MAX_BYTES)
+        && let Some(props) = raw.get("proposals").and_then(Value::as_array)
+    {
+        for p in props {
+            if p.get("state").and_then(|s| s.get("state")).and_then(Value::as_str) != Some("prepared") {
+                continue;
+            }
+            let id = p.get("proposalId").and_then(Value::as_str).unwrap_or("imd-proposal").to_string();
+            let kind = p.get("outputKind").and_then(Value::as_str).unwrap_or("report");
+            let brief = p.get("brief").and_then(Value::as_str).unwrap_or("").trim();
+            let preview: String = brief.chars().take(90).collect();
+            let (status, stale_reason) = if private_cloud_blocked {
+                (PendingProposalStatus::Stale, Some("IMD requires All modes (PrivateCloud) with Offline Session off.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(proposal_item(
+                id.clone(), ("imd", "IMD Swarm", "localWork", "imd"), Some(id),
+                format!("IMD {kind} request proposal"),
+                if preview.is_empty() { "Review disclosure-checked IMD request before quoting or paying.".into() } else { preview },
+                "Connected Agent", status, p.get("createdAt").and_then(Value::as_str).unwrap_or(""), None, stale_reason,
             ));
         }
     }

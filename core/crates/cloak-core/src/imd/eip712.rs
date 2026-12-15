@@ -712,7 +712,7 @@ fn decode_hex_fixed<const N: usize>(
         })
 }
 
-pub(crate) fn parse_nonzero_address(raw: &str) -> Result<[u8; 20], ImdPaymentError> {
+pub fn parse_nonzero_address(raw: &str) -> Result<[u8; 20], ImdPaymentError> {
     let arr = decode_hex_fixed::<20>(raw, true, "address")
         .map_err(|_| ImdPaymentError::InvalidAddress(raw.into()))?;
     if arr == [0u8; 20] {

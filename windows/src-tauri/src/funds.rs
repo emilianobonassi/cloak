@@ -314,6 +314,7 @@ fn wallet_missing(kind: WalletKind) -> AppError {
             WalletKind::Taskmarket => "Create a dedicated Taskmarket wallet first.",
             WalletKind::Poidh => "Create a dedicated POIDH Work Wallet first.",
             WalletKind::Arkhai => "Create a dedicated Arkhai wallet first.",
+            WalletKind::Imd => "Create a dedicated IMD Ethereum wallet first.",
         }
         .into(),
     )

@@ -136,11 +136,15 @@ struct IMDTests {
             fileName: ".env", bytesBase64: Data("OK=1".utf8).base64EncodedString(), expectedSha256: nil))
         #expect(dot.quarantinedPath.hasSuffix("/env"))
 
-        // MCP exposes strictly the 6 read/draft tools
+        // MCP exposes strictly the 8 read/draft/propose/reconcile tools (zero sign/pay/pause)
         let toolsData = try CloakFFI.invokeRawJSONData("imd.mcp_tools")
         let root = try #require(try JSONSerialization.jsonObject(with: toolsData) as? [String: Any])
         let tools = try #require(root["tools"] as? [[String: Any]])
-        #expect(Set(tools.compactMap { $0["name"] as? String }).count == 6)
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        #expect(names.count == 8)
+        #expect(names.contains("cloak_imd_propose_request"))
+        #expect(names.contains("cloak_imd_reconcile_order"))
+        #expect(!names.contains { $0.contains("sign") || $0.contains("pay") || $0.contains("pause") })
     }
 
     @Test("IMD 5-state /break-ui catalog values remain injection-safe and bounded")

@@ -34,6 +34,7 @@ use crate::storage::{
 use crate::surplus::decimal_uint256_from_bytes;
 use crate::taskmarket::{EvmSecp256k1Signer, PaymentSigner as _, encode_signed_eip1559_tx};
 use crate::taskmarket_tempo::TorSocksResolver;
+use crate::vault::{VaultEntry, WalletKind};
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 pub const IMD_WALLET_AAD: &[u8] = b"cloak-imd-wallet-v1";
@@ -217,6 +218,41 @@ impl ImdWalletCustody {
             Self::load_signing_key(data_dir, store)?.map(|(a, _)| a),
             store,
         ))
+    }
+
+    /// Exports `<data_dir>/imd/wallet.seal` as a `.cloakvault` `WalletKind::Imd` entry when present.
+    pub fn export_wallet_entry_in(data_dir: &Path) -> Result<Option<VaultEntry>, ImdWalletError> {
+        if !Self::wallet_seal_path(data_dir).is_file() {
+            return Ok(None);
+        }
+        let store = SecretStore::new(data_dir);
+        let Some((address, key)) = Self::load_signing_key(data_dir, &store)? else {
+            return Ok(None);
+        };
+        let pk = format!(
+            "0x{}",
+            key.trim().trim_start_matches("0x").trim_start_matches("0X")
+        );
+        Ok(Some(VaultEntry {
+            kind: WalletKind::Imd,
+            address,
+            private_key_hex: pk,
+            chain_id: IMD_MAINNET_CHAIN_ID,
+        }))
+    }
+
+    /// Restores a `.cloakvault` `WalletKind::Imd` entry without overwriting an existing sealed wallet.
+    pub fn import_wallet_entry_in(
+        data_dir: &Path,
+        entry: &VaultEntry,
+    ) -> Result<ImdLocalWalletStatus, ImdWalletError> {
+        if entry.kind != WalletKind::Imd {
+            return Err(ImdWalletError::InvalidPrivateKey(
+                "vault entry kind is not imd".into(),
+            ));
+        }
+        let store = SecretStore::new(data_dir);
+        Self::import_dedicated_wallet(data_dir, &store, &entry.private_key_hex, false)
     }
 }
 

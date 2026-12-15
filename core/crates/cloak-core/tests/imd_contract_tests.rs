@@ -388,10 +388,12 @@ async fn quarantine_dotfile_stripping_and_mcp_offline_boundary() {
     let elf = quarantine_deliverable_bytes(tmp.path(), job_id, "../evil.sh", b"\x7fELF\x02\x01", None).unwrap();
     assert!(elf.safety.flagged && elf.preview_text.is_none());
 
-    // MCP tool catalog exposes strictly the 6 read/draft tools
+    // MCP tool catalog exposes strictly the 8 read/draft/propose/reconcile tools (zero sign/pay/pause)
     let defs = imd_mcp_tool_definitions();
     let names: Vec<&str> = defs.iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 8);
+    assert!(names.contains(&"cloak_imd_propose_request"));
+    assert!(names.contains(&"cloak_imd_reconcile_order"));
     assert!(!names.iter().any(|n| n.contains("sign") || n.contains("pay") || n.contains("pause")));
 
     // Watchdog P1 #3b: MCP offline flag fails closed with zero network when uncached

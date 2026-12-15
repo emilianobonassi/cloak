@@ -156,7 +156,7 @@ impl ImdGoalBounds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ImdProposalState {
     Prepared,
     ApprovedByHuman { operation_id: String },

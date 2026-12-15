@@ -135,10 +135,11 @@ pub enum WalletKind {
     Taskmarket,
     Poidh,
     Arkhai,
+    Imd,
 }
 
 impl WalletKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Venice,
         Self::Tempo,
         Self::Arc,
@@ -147,6 +148,7 @@ impl WalletKind {
         Self::Taskmarket,
         Self::Poidh,
         Self::Arkhai,
+        Self::Imd,
     ];
 
     pub const fn title(self) -> &'static str {
@@ -159,6 +161,7 @@ impl WalletKind {
             Self::Taskmarket => "Taskmarket Wallet",
             Self::Poidh => "POIDH Work Wallet",
             Self::Arkhai => "Arkhai Wallet",
+            Self::Imd => "IMD Ethereum Wallet",
         }
     }
 
@@ -167,7 +170,7 @@ impl WalletKind {
             Self::Venice | Self::Surplus | Self::OpenGradient | Self::Taskmarket | Self::Poidh => 8453,
             Self::Tempo => 4217,
             Self::Arc => 5042,
-            Self::Arkhai => 1,
+            Self::Arkhai | Self::Imd => 1,
         }
     }
 
@@ -176,6 +179,7 @@ impl WalletKind {
             Self::Taskmarket => matches!(cid, 8453 | 84532 | 4217 | 42431),
             Self::Poidh => matches!(cid, 1 | 8453 | 42161),
             Self::Arkhai => matches!(cid, 1 | 84532 | 8453),
+            Self::Imd => matches!(cid, 1 | 4663 | 11155111),
             _ => cid == self.chain_id(),
         }
     }
