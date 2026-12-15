@@ -326,7 +326,7 @@ public final class PrivateFundsTeardownCoordinator {
         resetSelection: (() -> Void)? = nil
     ) {
         sessionGeneration &+= 1
-        if lockedOut {
+        if lockedOut || reason.locksWalletsHard {
             surfaceState = .inactive
             let hardReason: PrivateFundsTeardownReason = reason.locksWalletsHard ? reason : .localOnlyProfile
             for adapter in adapters {

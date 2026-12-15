@@ -592,7 +592,6 @@ final class BreakUIStore {
             return PqaiBreakUIOverride(
                 capabilitiesState: .idle,
                 planPreviewState: .idle,
-                isEvmVaultReady: false,
                 whirLabState: .idle,
                 leanPcsStatus: nil,
                 whirResult: nil,
@@ -617,7 +616,6 @@ final class BreakUIStore {
             return PqaiBreakUIOverride(
                 capabilitiesState: .loaded(caps),
                 planPreviewState: .ready(plan: plan, decision: dec),
-                isEvmVaultReady: true,
                 whirLabState: .idle,
                 leanPcsStatus: st,
                 whirResult: whir,
@@ -649,7 +647,6 @@ final class BreakUIStore {
             return PqaiBreakUIOverride(
                 capabilitiesState: .loaded(caps),
                 planPreviewState: .ready(plan: plan, decision: dec),
-                isEvmVaultReady: true,
                 whirLabState: .idle,
                 leanPcsStatus: st,
                 whirResult: whir,
@@ -738,7 +735,6 @@ final class BreakUIStore {
             return PqaiBreakUIOverride(
                 capabilitiesState: .loaded(caps),
                 planPreviewState: .ready(plan: plan, decision: dec),
-                isEvmVaultReady: true,
                 whirLabState: isW ? .failed("Engine timeout against https://rpc.daisugi-devnet-0.northwind-industries-holdings.example.com/v2/unbreakable-endpoint-path (<script>alert(1)</script>).") : .idle,
                 leanPcsStatus: st,
                 whirResult: whir,

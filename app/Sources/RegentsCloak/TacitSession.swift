@@ -282,6 +282,12 @@ final class TacitPreviewSession {
 
     private(set) var proverState: ProverState = .unchecked
     var ceremonyTransportOptIn = false
+    private(set) var preFlight = TacitCeremonyPreFlight(
+        freeBytes: 0,
+        cpuCores: ProcessInfo.processInfo.activeProcessorCount,
+        qosPauseReason: nil,
+        transportOptIn: false
+    )
 
     private(set) var verifiedProverBinary: TacitVerifiedBinary?
     private(set) var verifiedCeremonyBinary: TacitVerifiedBinary?
@@ -327,7 +333,9 @@ final class TacitPreviewSession {
     @ObservationIgnored private var activePQRequestID: String?
     @ObservationIgnored private var vanityRunID: UInt64 = 0
     @ObservationIgnored private var workerRunID: UInt64 = 0
+    @ObservationIgnored private var teardownGen: UInt64 = 0
     @ObservationIgnored private var modalPanelOpen = false
+    @ObservationIgnored private weak var activePanel: NSSavePanel?
 
     private init() {
         PrivateFundsLifecycle.shared.registerAdapter(.init(
@@ -344,7 +352,6 @@ final class TacitPreviewSession {
                     self.cancelPQCoverageCheck()
                     self.cancelProverProbe()
                     self.torLauncher.stop()
-                    if self.proverState.isProbing { self.proverState = .unchecked }
                     if !self.isClearnetAllowed {
                         self.proverPoolMiningOptIn = false
                         if self.activeWorkerUsesClearnet {
@@ -394,6 +401,8 @@ final class TacitPreviewSession {
     }
 
     func teardownVolatileState() {
+        teardownGen &+= 1
+        activePanel?.cancel(nil)
         cancelLiveRefresh()
         cancelPQCoverageCheck()
         cancelProverProbe()
@@ -411,6 +420,12 @@ final class TacitPreviewSession {
         archiveStatusMessage = nil
         proverState = .unchecked
         ceremonyTransportOptIn = false
+        preFlight = TacitCeremonyPreFlight(
+            freeBytes: preFlight.freeBytes,
+            cpuCores: preFlight.cpuCores,
+            qosPauseReason: preFlight.qosPauseReason,
+            transportOptIn: false
+        )
         proverPoolMiningOptIn = false
         proverPayoutAddress = ""
         workerLogRing.clear()
@@ -451,7 +466,11 @@ final class TacitPreviewSession {
     private func presentSheetPanel(_ panel: NSSavePanel) async -> URL? {
         guard !modalPanelOpen else { return nil }
         modalPanelOpen = true
-        defer { modalPanelOpen = false }
+        activePanel = panel
+        defer {
+            activePanel = nil
+            modalPanelOpen = false
+        }
         let response: NSApplication.ModalResponse = if let win = NSApp.keyWindow ?? NSApp.mainWindow {
             await panel.beginSheetModal(for: win)
         } else {
@@ -645,6 +664,7 @@ final class TacitPreviewSession {
     }
 
     func openArchiveFromDisk() {
+        guard !modalPanelOpen else { return }
         let panel = NSOpenPanel()
         panel.title = "Open Public STARFISH Archive"
         panel.message = "Select a local STARFISH JSON archive (up to 1 MiB). Symlinks are rejected."
@@ -652,32 +672,36 @@ final class TacitPreviewSession {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.json, .plainText]
 
-        let runID = archiveRunID &+ 1
-        archiveRunID = runID
+        let openGen = teardownGen
         Task { @MainActor [weak self] in
             guard let self, let url = await self.presentSheetPanel(panel) else { return }
-            guard self.archiveRunID == runID else { return }
+            guard self.teardownGen == openGen else { return }
+            self.archiveRunID &+= 1
+            let runID = self.archiveRunID
+            self.archiveTask?.cancel()
             self.archiveState = .verifying
             self.archiveStatusMessage = nil
-            let loaded: Result<String, TacitBinaryError> = await Task.detached(
-                priority: .userInitiated
-            ) {
-                do throws(TacitBinaryError) {
-                    return .success(try TacitSafeFileIO.readArchiveFile(at: url))
-                } catch {
-                    return .failure(error)
+            self.archiveTask = Task { [weak self] in
+                let loaded: Result<String, TacitBinaryError> = await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    do throws(TacitBinaryError) {
+                        return .success(try TacitSafeFileIO.readArchiveFile(at: url))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                guard let self, self.archiveRunID == runID, !Task.isCancelled else { return }
+                switch loaded {
+                case .success(let text):
+                    self.lastSubmittedArchiveInput = text
+                    self.archiveInput = text
+                    self.archiveFilter = ""
+                    self.archiveStatusMessage = "Loaded \(url.lastPathComponent) offline."
+                    self.verifyArchive()
+                case .failure(let err):
+                    self.archiveState = .failed(err.localizedDescription)
                 }
-            }.value
-            guard self.archiveRunID == runID else { return }
-            switch loaded {
-            case .success(let text):
-                self.lastSubmittedArchiveInput = text
-                self.archiveInput = text
-                self.archiveFilter = ""
-                self.archiveStatusMessage = "Loaded \(url.lastPathComponent) offline."
-                self.verifyArchive()
-            case .failure(let err):
-                self.archiveState = .failed(err.localizedDescription)
             }
         }
     }
@@ -795,6 +819,7 @@ final class TacitPreviewSession {
 
     func startVanityMining() {
         if let pause = currentQoSPauseReason() {
+            stopVanityMining(clearResult: false)
             vanityState = .pausedByQoS(
                 reason: pause,
                 best: vanityState.bestResult,
@@ -905,6 +930,7 @@ final class TacitPreviewSession {
         verify: @escaping @Sendable (URL) throws(TacitBinaryError) -> TacitVerifiedBinary,
         onVerified: @escaping @MainActor (TacitVerifiedBinary) -> Void
     ) {
+        guard !modalPanelOpen, !managedWorkerState.isBusy else { return }
         let panel = NSOpenPanel()
         panel.title = title
         panel.message = message
@@ -912,31 +938,35 @@ final class TacitPreviewSession {
         panel.canChooseDirectories = false
         if !types.isEmpty { panel.allowedContentTypes = types }
 
-        workerRunID &+= 1
-        let runID = workerRunID
+        let openGen = teardownGen
         Task { @MainActor [weak self] in
             guard let self, let url = await self.presentSheetPanel(panel) else { return }
-            guard self.workerRunID == runID else { return }
+            guard self.teardownGen == openGen, !self.managedWorkerState.isBusy else { return }
+            self.workerRunID &+= 1
+            let runID = self.workerRunID
+            self.workerTask?.cancel()
             self.managedWorkerState = .verifyingBinary(kind)
-            let outcome: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
-                priority: .userInitiated
-            ) {
-                do throws(TacitBinaryError) {
-                    return .success(try verify(url))
-                } catch {
-                    return .failure(error)
+            self.workerTask = Task { [weak self] in
+                let outcome: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    do throws(TacitBinaryError) {
+                        return .success(try verify(url))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                guard let self, self.workerRunID == runID, !Task.isCancelled else { return }
+                switch outcome {
+                case .success(let verified):
+                    onVerified(verified)
+                    self.managedWorkerState = .stopped
+                    self.workerLogRing.append(
+                        "Verified \(kind.displayTitle) (\(verified.sha256Hex.prefix(12))…)"
+                    )
+                case .failure(let err):
+                    self.managedWorkerState = .failed(err.localizedDescription)
                 }
-            }.value
-            guard self.workerRunID == runID else { return }
-            switch outcome {
-            case .success(let verified):
-                onVerified(verified)
-                self.managedWorkerState = .stopped
-                self.workerLogRing.append(
-                    "Verified \(kind.displayTitle) (\(verified.sha256Hex.prefix(12))…)"
-                )
-            case .failure(let err):
-                self.managedWorkerState = .failed(err.localizedDescription)
             }
         }
     }
@@ -985,6 +1015,7 @@ final class TacitPreviewSession {
     }
 
     func startManagedProver() {
+        guard !managedWorkerState.isBusy else { return }
         guard let binary = verifiedProverBinary else {
             managedWorkerState = .failed("Verify and stage tacit-prover-macos-arm64.tar.gz first.")
             return
@@ -1040,6 +1071,7 @@ final class TacitPreviewSession {
     }
 
     func startManagedCeremony() {
+        guard !managedWorkerState.isBusy else { return }
         guard let binary = verifiedCeremonyBinary else {
             managedWorkerState = .failed(
                 "Verify your local tacit-p1ceremony-darwin-arm64 binary first."
@@ -1277,15 +1309,21 @@ final class TacitPreviewSession {
         return nil
     }
 
+    func refreshPreFlight() {
+        preFlight = currentPreFlight()
+    }
+
     func currentPreFlight() -> TacitCeremonyPreFlight {
         let homeURL = URL(fileURLWithPath: NSHomeDirectory())
         let vals = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return TacitCeremonyPreFlight(
+        let updated = TacitCeremonyPreFlight(
             freeBytes: vals?.volumeAvailableCapacityForImportantUsage ?? 0,
             cpuCores: ProcessInfo.processInfo.activeProcessorCount,
             qosPauseReason: currentQoSPauseReason(),
             transportOptIn: ceremonyTransportOptIn
         )
+        preFlight = updated
+        return updated
     }
 
     func probeLocalProver() {
@@ -1344,6 +1382,7 @@ final class TacitPreviewSession {
         proverRunID &+= 1
         proverTask?.cancel()
         proverTask = nil
+        if proverState.isProbing { proverState = .unchecked }
     }
 
     private func cancelArchiveVerification() {

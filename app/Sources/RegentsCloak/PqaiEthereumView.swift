@@ -182,6 +182,9 @@ struct PqaiEthereumView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .accessibilityLabel("Target chain for capability probe")
+                .onChange(of: session.selectedProbeChain) { _, _ in
+                    session.didEditProbeChain()
+                }
             } trailing: {
                 let isChecking: Bool = if case .checking = d.capabilitiesState { true } else { false }
                 Button(isChecking ? "Checking…" : "Check Capabilities") {
@@ -204,7 +207,7 @@ struct PqaiEthereumView: View {
             case .failed(let msg):
                 ShieldedWalletProblemText(message: msg)
             case .loaded(let caps):
-                LabeledContent("Native EIP-8141 Frames") {
+                LabeledContent("Native EIP-8141 Frames (chain \(caps.chainId))") {
                     ShieldedWalletPill(
                         words: caps.nativeFrames ? "Enabled (Daisugi Devnet)" : "Automatically Blocked",
                         color: caps.nativeFrames ? .green : .orange
@@ -238,13 +241,32 @@ struct PqaiEthereumView: View {
                 ForEach(PqaiEthereumSession.ProbeChain.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
+            .onChange(of: session.dryRunChain) { _, _ in
+                visibleFrames = 25
+                session.didEditDryRunConfig()
+            }
             Toggle("Include first-use CREATE2 smart-account deploy frame", isOn: Binding(
                 get: { !session.dryRunAccountDeployed },
-                set: { session.dryRunAccountDeployed = !$0 }
+                set: {
+                    session.dryRunAccountDeployed = !$0
+                    visibleFrames = 25
+                    session.didEditDryRunConfig()
+                }
             ))
             Toggle("Enable EIP-8141 ATOMIC_BATCH_FLAG", isOn: $session.dryRunAtomicBatch)
+                .onChange(of: session.dryRunAtomicBatch) { _, _ in
+                    visibleFrames = 25
+                    session.didEditDryRunConfig()
+                }
             Toggle("Simulate 2-call batch (Approve + Execute)", isOn: $session.dryRunTwoCallBatch)
+                .onChange(of: session.dryRunTwoCallBatch) { _, _ in
+                    visibleFrames = 25
+                    session.didEditDryRunConfig()
+                }
             Toggle("Simulate owner Touch ID approval for policy check", isOn: $session.dryRunOwnerAuthenticated)
+                .onChange(of: session.dryRunOwnerAuthenticated) { _, _ in
+                    session.didEditDryRunConfig()
+                }
 
             AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 8) {
                 Text("Uses a synthetic 32-byte PQ pubkey (`0xabab…`). No key material or broadcast.")
@@ -330,117 +352,108 @@ struct PqaiEthereumView: View {
             )
         }
 
-        Section("Live Engine leanPCS / WHIR Runner") {
-            if !d.isEvmVaultReady {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(
-                        "Live leanPCS RPCs require an unlocked local EVM wallet engine. PQAI Ethereum stays zero-key by default so entering this screen never pops a Keychain prompt."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    TMFlowLayout(spacing: 8, lineSpacing: 6) {
-                        Button("Open Privacy Pools v2") { onSelectRail(.privacyPools) }
-                            .buttonStyle(.cloakProminent)
-                            .controlSize(.small)
-                            .fixedSize()
-                        Button("Open RAILGUN") { onSelectRail(.railgun) }
-                            .buttonStyle(.cloakPush)
-                            .controlSize(.small)
-                            .fixedSize()
+        Section("Local Engine leanPCS / WHIR Runner (Zero-Key)") {
+            Text(
+                "Runs against an isolated zero-key cloak-wallet subprocess on synthetic test fixtures with zero Keychain prompts and zero network sockets."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8) {
+                HStack(spacing: 8) {
+                    Text("WHIR variables")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Picker("Variables (n)", selection: $session.whirNumVariables) {
+                        ForEach([UInt8(15), 16, 17, 18], id: \.self) { n in
+                            Text("n=\(n) (2^\(n))").tag(n)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .accessibilityLabel("WHIR variable count")
+                    .fixedSize()
+                    .disabled(isBusy)
                 }
-                .padding(.vertical, 2)
-            } else {
-                AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8) {
-                    HStack(spacing: 8) {
-                        Text("WHIR variables")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                        Picker("Variables (n)", selection: $session.whirNumVariables) {
-                            ForEach([UInt8(15), 16, 17, 18], id: \.self) { n in
-                                Text("n=\(n) (2^\(n))").tag(n)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .accessibilityLabel("WHIR variable count")
-                        .fixedSize()
-                        .disabled(isBusy)
-                    }
-                } trailing: {
-                    TMFlowLayout(spacing: 8, lineSpacing: 6) {
-                        Button("Check Status") { session.checkLeanPcsStatus() }
-                            .controlSize(.small)
-                            .buttonStyle(.cloakPush)
-                            .disabled(isBusy)
-                            .fixedSize()
-                        Button(d.whirLabState == .runningWhir ? "Proving…" : "Run WHIR pcs_claim") {
-                            session.runWhirClaim()
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.cloakProminent)
-                        .disabled(isBusy)
-                        .fixedSize()
-                        Button(d.whirLabState == .runningPrototype ? "Running…" : "Run Prototype") {
-                            session.runPrototypeMembership()
-                        }
+            } trailing: {
+                TMFlowLayout(spacing: 8, lineSpacing: 6) {
+                    Button("Check Status") { session.checkLeanPcsStatus() }
                         .controlSize(.small)
                         .buttonStyle(.cloakPush)
                         .disabled(isBusy)
                         .fixedSize()
+                    Button(d.whirLabState == .runningWhir ? "Proving…" : "Run WHIR pcs_claim") {
+                        session.runWhirClaim()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.cloakProminent)
+                    .disabled(isBusy)
+                    .fixedSize()
+                    Button(d.whirLabState == .runningPrototype ? "Running…" : "Run Prototype") {
+                        session.runPrototypeMembership()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.cloakPush)
+                    .disabled(isBusy)
+                    .fixedSize()
+                    if isBusy {
+                        Button("Cancel") { session.cancelWhirLab() }
+                            .controlSize(.small)
+                            .buttonStyle(.cloakPush)
+                            .fixedSize()
                     }
                 }
+            }
 
-                if case .failed(let msg) = d.whirLabState {
-                    ShieldedWalletProblemText(message: msg)
-                } else if isBusy {
-                    spinnerRow("Running local leanPCS computation on synthetic vectors…")
-                }
+            if case .failed(let msg) = d.whirLabState {
+                ShieldedWalletProblemText(message: msg)
+            } else if isBusy {
+                spinnerRow("Running local leanPCS computation on synthetic vectors…")
+            }
 
-                if let status = d.leanPcsStatus {
-                    LabeledContent("Experimental feature") {
-                        ShieldedWalletPill(
-                            words: status.experimentalEnabled ? "Enabled in Engine" : "Disabled in Engine",
-                            color: status.experimentalEnabled ? .green : .secondary
-                        )
-                    }
-                    monoRow("Profile & dialect", value: "\(status.profileId) · \(status.dialect)", trailingWrap: true)
-                    monoRow("Hiding mode", value: "\(status.hidingMode) · ZK: \(status.isZeroKnowledge ? "yes" : "no")")
-                    if !status.unsatisfiedProductionGates.isEmpty {
-                        let shownGates = Array(status.unsatisfiedProductionGates.prefix(visibleGates))
-                        let remaining = max(0, status.unsatisfiedProductionGates.count - visibleGates)
-                        bulletList(
-                            title: "Unsatisfied production gates (\(status.unsatisfiedProductionGates.count.formatted()))",
-                            items: shownGates,
-                            remaining: remaining,
-                            onShowMore: { visibleGates += 25 }
-                        )
-                    }
-                }
-
-                if let w = d.whirResult {
-                    benchmarkResultCard(
-                        title: "WHIR pcs_claim (n=\(w.numVariables), \(w.committedWords.formatted()) \(w.committedWords == 1 ? "word" : "words"))",
-                        symbol: w.verifiedByUpstreamWhir ? "checkmark.seal.fill" : "exclamationmark.triangle",
-                        verified: w.verifiedByUpstreamWhir,
-                        badge: w.evidenceLevel ?? "pcs_opening_verified",
-                        metrics: "commit \(Self.formatMicrosMs(w.commitTimeUs)) ms · open \(Self.formatMicrosMs(w.openTimeUs)) ms · verify \(Self.formatMicrosMs(w.verifyTimeUs)) ms · wire \(w.claimWireBytes.formatted()) B · RSS \(Self.formatRssMb(w.peakRssBytes)) MB",
-                        warning: w.warning
+            if let status = d.leanPcsStatus {
+                LabeledContent("Experimental feature") {
+                    ShieldedWalletPill(
+                        words: status.experimentalEnabled ? "Enabled in Engine" : "Disabled in Engine",
+                        color: status.experimentalEnabled ? .green : .secondary
                     )
                 }
-
-                if let p = d.prototypeResult {
-                    benchmarkResultCard(
-                        title: "Prototype Membership (\(p.evidenceLevel ?? p.hidingMode))",
-                        symbol: p.verifiedLocally ? "checkmark.circle.fill" : "exclamationmark.triangle",
-                        verified: p.verifiedLocally,
-                        badge: nil,
-                        metrics: "prove \(Self.formatMicrosMs(p.proveTimeUs)) ms · verify \(Self.formatMicrosMs(p.verifyTimeUs)) ms · calldata \(p.calldataBytes.formatted()) B · RSS \(Self.formatRssMb(p.peakRssBytes)) MB",
-                        warning: p.warning
+                monoRow("Profile & dialect", value: "\(status.profileId) · \(status.dialect)", trailingWrap: true)
+                monoRow("Hiding mode", value: "\(status.hidingMode) · ZK: \(status.isZeroKnowledge ? "yes" : "no")")
+                if !status.unsatisfiedProductionGates.isEmpty {
+                    let shownGates = Array(status.unsatisfiedProductionGates.prefix(visibleGates))
+                    let remaining = max(0, status.unsatisfiedProductionGates.count - visibleGates)
+                    bulletList(
+                        title: "Unsatisfied production gates (\(status.unsatisfiedProductionGates.count.formatted()))",
+                        items: shownGates,
+                        remaining: remaining,
+                        onShowMore: { visibleGates += 25 }
                     )
                 }
+            }
+
+            if let w = d.whirResult {
+                benchmarkResultCard(
+                    title: "WHIR pcs_claim (n=\(w.numVariables), \(w.committedWords.formatted()) \(w.committedWords == 1 ? "word" : "words"))",
+                    symbol: w.verifiedByUpstreamWhir ? "checkmark.seal.fill" : "exclamationmark.triangle",
+                    verified: w.verifiedByUpstreamWhir,
+                    badge: w.evidenceLevel ?? "pcs_opening_verified",
+                    metrics: "commit \(Self.formatMicrosMs(w.commitTimeUs)) ms · open \(Self.formatMicrosMs(w.openTimeUs)) ms · verify \(Self.formatMicrosMs(w.verifyTimeUs)) ms · wire \(w.claimWireBytes.formatted()) B · RSS \(Self.formatRssMb(w.peakRssBytes)) MB",
+                    warning: w.warning
+                )
+            }
+
+            if let p = d.prototypeResult {
+                benchmarkResultCard(
+                    title: "Prototype Membership (\(p.evidenceLevel ?? p.hidingMode))",
+                    symbol: p.verifiedLocally ? "checkmark.circle.fill" : "exclamationmark.triangle",
+                    verified: p.verifiedLocally,
+                    badge: nil,
+                    metrics: "prove \(Self.formatMicrosMs(p.proveTimeUs)) ms · verify \(Self.formatMicrosMs(p.verifyTimeUs)) ms · calldata \(p.calldataBytes.formatted()) B · RSS \(Self.formatRssMb(p.peakRssBytes)) MB",
+                    warning: p.warning
+                )
             }
         }
 

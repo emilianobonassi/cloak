@@ -71,7 +71,6 @@ final class PqaiEthereumSession {
     struct Snapshot {
         let capabilitiesState: CapabilitiesState
         let planPreviewState: PlanPreviewState
-        let isEvmVaultReady: Bool
         let whirLabState: WhirLabState
         let leanPcsStatus: LeanPcsStatusResponse?
         let whirResult: LeanPcsWhirResponse?
@@ -79,6 +78,22 @@ final class PqaiEthereumSession {
         let advisory: ShieldedBn254Advisory
         let advisoryState: AdvisoryState
         let syncCacheStatus: ShieldedSyncCacheStatus?
+    }
+
+    private struct OpLane {
+        var gen: UInt64 = 0
+        var task: Task<Void, Never>?
+
+        mutating func begin() -> UInt64 {
+            cancel()
+            return gen
+        }
+
+        mutating func cancel() {
+            gen &+= 1
+            task?.cancel()
+            task = nil
+        }
     }
 
     static private(set) var ifInitialized: PqaiEthereumSession?
@@ -115,22 +130,17 @@ final class PqaiEthereumSession {
     var advisory: ShieldedBn254Advisory = .standard
     var advisoryState: AdvisoryState = .idle
 
-    @ObservationIgnored private var opGen: UInt64 = 0
-    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var capabilitiesLane = OpLane()
+    @ObservationIgnored private var planLane = OpLane()
+    @ObservationIgnored private var whirLane = OpLane()
+    @ObservationIgnored private var advisoryLane = OpLane()
 
     private init() {}
-
-    var isEvmVaultReady: Bool {
-        guard let wallet = ShieldedWallet.ifInitialized else { return false }
-        if case .ready = wallet.phase { return true }
-        return false
-    }
 
     var snapshot: Snapshot {
         Snapshot(
             capabilitiesState: capabilitiesState,
             planPreviewState: planPreviewState,
-            isEvmVaultReady: isEvmVaultReady,
             whirLabState: whirLabState,
             leanPcsStatus: leanPcsStatus,
             whirResult: whirResult,
@@ -141,10 +151,28 @@ final class PqaiEthereumSession {
         )
     }
 
+    func didEditProbeChain() {
+        capabilitiesLane.cancel()
+        capabilitiesState = .idle
+    }
+
+    func didEditDryRunConfig() {
+        planLane.cancel()
+        planPreviewState = .idle
+    }
+
+    func cancelWhirLab() {
+        whirLane.cancel()
+        if case .checkingStatus = whirLabState { whirLabState = .idle }
+        else if case .runningWhir = whirLabState { whirLabState = .idle }
+        else if case .runningPrototype = whirLabState { whirLabState = .idle }
+    }
+
     func checkCapabilities() {
         let chain = selectedProbeChain
         capabilitiesState = .checking(chainId: chain.rawValue)
         runStatelessEngine(
+            on: \.capabilitiesLane,
             { try await $0.pqFramesCapabilities(chainId: chain.rawValue) },
             onSuccess: { $0.capabilitiesState = .loaded($1) },
             onError: { $0.capabilitiesState = .failed($1) }
@@ -187,6 +215,7 @@ final class PqaiEthereumSession {
 
         planPreviewState = .building
         runStatelessEngine(
+            on: \.planLane,
             { try await $0.pqFramesPlanPreview(req) },
             onSuccess: { session, plan in
                 let decision = PqFramesClientPolicy.evaluatePlanForSigning(
@@ -202,36 +231,54 @@ final class PqaiEthereumSession {
     }
 
     func checkLeanPcsStatus() {
-        runWhirLab(.checkingStatus, lockedHint: "live leanPCS checks") { session, wallet, isCurrent in
-            let status = try await wallet.leanPcsStatus()
-            guard isCurrent() else { return }
-            session.leanPcsStatus = status
-        }
+        whirLabState = .checkingStatus
+        runStatelessEngine(
+            on: \.whirLane,
+            { try await $0.leanPcsStatus() },
+            onSuccess: { session, status in
+                session.leanPcsStatus = status
+                session.whirLabState = .idle
+            },
+            onError: { $0.whirLabState = .failed($1) }
+        )
     }
 
     func runWhirClaim() {
         let vars = whirNumVariables
-        runWhirLab(.runningWhir, lockedHint: "WHIR proofs") { session, wallet, isCurrent in
-            let status = try await wallet.leanPcsStatus()
-            guard isCurrent() else { return }
-            session.leanPcsStatus = status
-            let res = try await wallet.runLeanPcsWhirClaim(numVariables: vars)
-            guard isCurrent() else { return }
-            session.whirResult = res
-        }
+        whirLabState = .runningWhir
+        runStatelessEngine(
+            on: \.whirLane,
+            { engine in
+                let status = try await engine.leanPcsStatus()
+                let res = try await engine.leanPcsProveWhirClaim(numVariables: vars)
+                return (status, res)
+            },
+            onSuccess: { session, pair in
+                session.leanPcsStatus = pair.0
+                session.whirResult = pair.1
+                session.whirLabState = .idle
+            },
+            onError: { $0.whirLabState = .failed($1) }
+        )
     }
 
     func runPrototypeMembership() {
-        runWhirLab(.runningPrototype, lockedHint: "prototype checks") { session, wallet, isCurrent in
-            let res = try await wallet.runLeanPcsPrototypeMembership()
-            guard isCurrent() else { return }
-            session.prototypeResult = res
-        }
+        whirLabState = .runningPrototype
+        runStatelessEngine(
+            on: \.whirLane,
+            { try await $0.leanPcsProvePrototypeMembership() },
+            onSuccess: { session, res in
+                session.prototypeResult = res
+                session.whirLabState = .idle
+            },
+            onError: { $0.whirLabState = .failed($1) }
+        )
     }
 
     func refreshBn254Advisory() {
         advisoryState = .refreshing
         runStatelessEngine(
+            on: \.advisoryLane,
             { try await $0.bn254Advisory() },
             onSuccess: { session, loaded in
                 session.advisory = loaded
@@ -242,15 +289,18 @@ final class PqaiEthereumSession {
     }
 
     func deactivate(reason: PrivateFundsTeardownReason) {
-        cancelActiveTask()
+        cancelAllLanes()
         capabilitiesState = .idle
         planPreviewState = .idle
         whirLabState = .idle
         advisoryState = .idle
-        if reason.locksWalletsHard || reason == .railSwitched || reason == .sphereChanged {
+        if reason.locksWalletsHard || reason == .railSwitched || reason == .sphereChanged || reason == .windowClosed {
             leanPcsStatus = nil
             whirResult = nil
             prototypeResult = nil
+            if reason != .railSwitched {
+                selectedTab = .daisugi
+            }
         }
     }
 
@@ -265,13 +315,13 @@ final class PqaiEthereumSession {
     }
 
     private func runStatelessEngine<T>(
+        on lane: ReferenceWritableKeyPath<PqaiEthereumSession, OpLane>,
         _ work: @escaping @MainActor (ShieldedWalletEngine) async throws -> T,
         onSuccess: @escaping @MainActor (PqaiEthereumSession, T) -> Void,
         onError: @escaping @MainActor (PqaiEthereumSession, String) -> Void
     ) {
-        cancelActiveTask()
-        let gen = opGen
-        activeTask = Task { [weak self] in
+        let gen = self[keyPath: lane].begin()
+        self[keyPath: lane].task = Task { [weak self] in
             guard let self else { return }
             do {
                 let engine = try await ShieldedWalletEngine.start(
@@ -279,53 +329,25 @@ final class PqaiEthereumSession {
                     allowArtifactLoopback: false
                 )
                 defer { engine.end() }
-                let value = try await work(engine)
-                guard !Task.isCancelled, self.opGen == gen else { return }
+                let value = try await withTaskCancellationHandler {
+                    try await work(engine)
+                } onCancel: {
+                    Task { @MainActor in engine.end() }
+                }
+                guard !Task.isCancelled, self[keyPath: lane].gen == gen else { return }
                 onSuccess(self, value)
             } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
+                guard !Task.isCancelled, self[keyPath: lane].gen == gen else { return }
                 onError(self, ShieldedWallet.message(for: error) ?? error.localizedDescription)
             }
         }
     }
 
-    private func runWhirLab(
-        _ state: WhirLabState,
-        lockedHint: String,
-        _ work: @escaping @MainActor (PqaiEthereumSession, ShieldedWallet, @escaping @MainActor () -> Bool) async throws -> Void
-    ) {
-        guard isEvmVaultReady, let wallet = ShieldedWallet.ifInitialized else {
-            whirLabState = .failed(
-                "Open Privacy Pools v2 or RAILGUN first to unlock the wallet engine for \(lockedHint)."
-            )
-            return
-        }
-        cancelActiveTask()
-        let gen = opGen
-        whirLabState = state
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            let isCurrent: @MainActor () -> Bool = { [weak self] in
-                guard let self else { return false }
-                return !Task.isCancelled && self.opGen == gen
-            }
-            do {
-                try await work(self, wallet, isCurrent)
-                guard isCurrent() else { return }
-                self.whirLabState = .idle
-            } catch {
-                guard isCurrent() else { return }
-                self.whirLabState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
-        }
-    }
-
-    private func cancelActiveTask() {
-        opGen &+= 1
-        activeTask?.cancel()
-        activeTask = nil
+    private func cancelAllLanes() {
+        capabilitiesLane.cancel()
+        planLane.cancel()
+        whirLane.cancel()
+        advisoryLane.cancel()
     }
 }
 #endif

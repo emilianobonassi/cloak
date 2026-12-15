@@ -412,6 +412,8 @@ final class ShieldedWallet {
         resetBusyFlags(clearProgress: true)
         idleSleepMonitor.cancelTimer()
         lockError = nil
+        pendingPrivateFund = nil
+        pendingShieldDeposit = nil
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         stopEngine()
         stopTor()

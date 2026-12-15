@@ -49,7 +49,7 @@ struct TacitAndLifecycleTests {
         #expect(coordinator.surfaceState == .active(railID: "tacit"))
         var zombieReopenAllowed = true
         coordinator.deactivateAll(reason: .sphereChanged) {
-            // Simulates mounted ShieldedWalletView.onChange(of: rail) firing when privateRail resets from .zcash/.tacit -> .evm
+            // Simulates mounted ShieldedWalletView.onChange(of: rail) firing when privateRail resets from .zcash/.tacit -> .overview
             zombieReopenAllowed = coordinator.selectRail("evm", termsAccepted: true)
         }
         #expect(!zombieReopenAllowed)
@@ -80,6 +80,17 @@ struct TacitAndLifecycleTests {
         coordinator.handleSecurityOrProfileChange(reason: .offlineEnforced, lockedOut: true)
         #expect(evmDeactivations.last == .offlineEnforced)
         #expect(tacitDeactivations.last == .offlineEnforced)
+
+        // Hard-lock reasons (e.g. .projectProfileSwitched) MUST force teardown & clipboard wipe even when lockedOut == false
+        let clearsBeforeHard = clipboardClears
+        let genBeforeHard = coordinator.sessionGeneration
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        coordinator.handleSecurityOrProfileChange(reason: .projectProfileSwitched, lockedOut: false)
+        #expect(coordinator.surfaceState == .inactive)
+        #expect(coordinator.sessionGeneration > genBeforeHard)
+        #expect(evmDeactivations.last == .projectProfileSwitched)
+        #expect(tacitDeactivations.last == .projectProfileSwitched)
+        #expect(clipboardClears == clearsBeforeHard + 1)
 
         // Entering surface and idempotent re-entry (e.g. onBecomeKey) MUST NOT bump sessionGeneration or clear clipboard
         evmDeactivations.removeAll()

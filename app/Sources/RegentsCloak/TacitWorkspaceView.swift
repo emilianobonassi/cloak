@@ -52,7 +52,7 @@ struct TacitWorkspaceView: View {
         return fixture.proverHealthy == true ? .healthy(status) : .unavailable(status)
     }
     private var effectivePreFlight: TacitCeremonyPreFlight {
-        activeFixture?.preFlight ?? session.currentPreFlight()
+        activeFixture?.preFlight ?? session.preFlight
     }
     private var effectiveRegistry: TacitRegistrySnapshotDTO? {
         activeFixture != nil ? activeFixture?.registry : session.registry
@@ -88,7 +88,7 @@ struct TacitWorkspaceView: View {
     private var effectiveVanityState: TacitPreviewSession.VanityMinerState { session.vanityState }
     private var effectiveArchiveState: TacitPreviewSession.ArchiveState { session.archiveState }
     private var effectiveProverState: TacitPreviewSession.ProverState { session.proverState }
-    private var effectivePreFlight: TacitCeremonyPreFlight { session.currentPreFlight() }
+    private var effectivePreFlight: TacitCeremonyPreFlight { session.preFlight }
     private var effectiveRegistry: TacitRegistrySnapshotDTO? { session.registry }
     private var effectivePayDraft: TacitPayDraft? { session.payDraft }
     private var effectivePayError: String? { session.payError }
@@ -122,7 +122,16 @@ struct TacitWorkspaceView: View {
         }
         .textSelection(.enabled)
         .applyBreakUILayoutDirection()
-        .task { session.ensureRegistryLoaded() }
+        .task {
+            session.ensureRegistryLoaded()
+            session.refreshPreFlight()
+        }
+        .onChange(of: session.selectedTab) { _, next in
+            if next == .swarm { session.refreshPreFlight() }
+        }
+        .onChange(of: session.ceremonyTransportOptIn) { _, _ in
+            session.refreshPreFlight()
+        }
         .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
             showContracts = false
             visibleMoveLimit = 20
@@ -312,7 +321,9 @@ struct TacitWorkspaceView: View {
                 color: snap.frozen ? .red : (snap.retired ? .orange : .green),
                 flexible: true
             )
-        case .bootstrappingTor, .loading:
+        case .bootstrappingTor:
+            ShieldedWalletPill(words: "Bootstrapping Tor…", color: .blue, flexible: true)
+        case .loading:
             ShieldedWalletPill(words: "Tor Circuit Active", color: .blue, flexible: true)
         case .idle, .failed:
             ShieldedWalletPill(words: "Not Fetched", color: .secondary, flexible: true)
@@ -350,7 +361,11 @@ struct TacitWorkspaceView: View {
             )
         }
         if let dropIdx = snap.droppingVerifier {
-            let leg = dropIdx == 0 ? "Ziren (Hash / WHIR)" : "SP1 (Groth16 BN254)"
+            let leg = switch dropIdx {
+            case 0: "Ziren (Hash / WHIR)"
+            case 1: "SP1 (Groth16 BN254)"
+            default: "Verifier leg #\(dropIdx)"
+            }
             let when = Date(timeIntervalSince1970: TimeInterval(snap.dropAtUnix))
                 .formatted(date: .abbreviated, time: .shortened)
             ShieldedWalletProblemText(
@@ -755,6 +770,15 @@ struct TacitWorkspaceView: View {
                             || !session.isClearnetAllowed
                     )
                     .fixedSize()
+
+                    if session.managedWorkerState.isBusy {
+                        Button(session.managedWorkerState.isRunning ? "Stop Worker" : "Cancel") {
+                            session.stopManagedWorker(resetState: true)
+                        }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
                 }
             }
     }
@@ -778,11 +802,13 @@ struct TacitWorkspaceView: View {
                 )
                 .fixedSize()
 
-            if session.managedWorkerState.isRunning {
-                Button("Stop Worker") { session.stopManagedWorker(resetState: true) }
-                    .buttonStyle(.cloakPush)
-                    .controlSize(.small)
-                    .fixedSize()
+            if session.managedWorkerState.isBusy {
+                Button(session.managedWorkerState.isRunning ? "Stop Worker" : "Cancel") {
+                    session.stopManagedWorker(resetState: true)
+                }
+                .buttonStyle(.cloakPush)
+                .controlSize(.small)
+                .fixedSize()
             }
         }
     }

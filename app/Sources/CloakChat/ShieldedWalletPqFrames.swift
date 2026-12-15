@@ -59,6 +59,7 @@ public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {
     public let pinnedLeanVmCommit: String
     public let pinnedProtocolVersion: UInt32
 
+    #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
     public static let pinned = Self(
         chainId: PqFramesDisclosure.pinnedDaisugiChainId,
         networkName: "Daisugi Devnet",
@@ -73,6 +74,7 @@ public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {
         pinnedLeanVmCommit: "56f4864cba0a9505c0faa607707daf831db704d0",
         pinnedProtocolVersion: PqFramesDisclosure.pinnedProtocolVersion
     )
+    #endif
 }
 
 public struct PqFramesCapabilitiesReply: Codable, Equatable, Sendable {
@@ -93,7 +95,10 @@ public struct PqFramesActionCallInput: Codable, Equatable, Sendable {
     public let label: String
 
     public init(target: String, valueWei: String, data: [UInt8], label: String) {
-        self.target = target; self.valueWei = valueWei; self.data = data; self.label = label
+        self.target = target
+        self.valueWei = valueWei
+        self.data = data
+        self.label = label
     }
 }
 
@@ -114,11 +119,17 @@ public struct PqFramesPlanPreviewRequest: Codable, Equatable, Sendable {
         maxFeePerGasWei: UInt64, maxPriorityFeePerGasWei: UInt64, maxFeeCeilingWei: UInt64,
         atomicBatch: Bool, calls: [PqFramesActionCallInput]
     ) {
-        self.opId = opId; self.chainId = chainId; self.framesProfile = framesProfile
-        self.authorizedPqPubkeyHex = authorizedPqPubkeyHex; self.accountDeployed = accountDeployed
-        self.nonce = nonce; self.maxFeePerGasWei = maxFeePerGasWei
+        self.opId = opId
+        self.chainId = chainId
+        self.framesProfile = framesProfile
+        self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
+        self.accountDeployed = accountDeployed
+        self.nonce = nonce
+        self.maxFeePerGasWei = maxFeePerGasWei
         self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei
-        self.maxFeeCeilingWei = maxFeeCeilingWei; self.atomicBatch = atomicBatch; self.calls = calls
+        self.maxFeeCeilingWei = maxFeeCeilingWei
+        self.atomicBatch = atomicBatch
+        self.calls = calls
     }
 }
 
@@ -132,8 +143,14 @@ public struct PqFramesFrameSummary: Codable, Equatable, Sendable {
     public let label: String
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     public init(index: Int, mode: PqFramesFrameMode, flags: UInt8, target: String, valueWei: String, calldataBytes: Int, selectorHex: String?, label: String) {
-        self.index = index; self.mode = mode; self.flags = flags; self.target = target
-        self.valueWei = valueWei; self.calldataBytes = calldataBytes; self.selectorHex = selectorHex; self.label = label
+        self.index = index
+        self.mode = mode
+        self.flags = flags
+        self.target = target
+        self.valueWei = valueWei
+        self.calldataBytes = calldataBytes
+        self.selectorHex = selectorHex
+        self.label = label
     }
     #endif
 }
@@ -159,14 +176,25 @@ public struct PqFramesIntentReviewModel: Codable, Equatable, Sendable {
         feePayer: String, maxFeePerGasWei: UInt64, maxPriorityFeePerGasWei: UInt64, estimatedFeeCeilingWei: UInt64,
         frameSummaries: [PqFramesFrameSummary], sigHashHex: String, approvedIntentSha256: String, honestLabel: String
     ) {
-        self.opId = opId; self.chainId = chainId; self.framesProfile = framesProfile; self.protocolVersion = protocolVersion
-        self.routingAddress = routingAddress; self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
-        self.authorizedPqPubkeyFingerprint = authorizedPqPubkeyFingerprint; self.accountDeployed = accountDeployed
-        self.includesFirstUseDeployment = includesFirstUseDeployment; self.nonce = nonce; self.atomicBatch = atomicBatch
-        self.feePayer = feePayer; self.maxFeePerGasWei = maxFeePerGasWei
-        self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei; self.estimatedFeeCeilingWei = estimatedFeeCeilingWei
-        self.frameSummaries = frameSummaries; self.sigHashHex = sigHashHex
-        self.approvedIntentSha256 = approvedIntentSha256; self.honestLabel = honestLabel
+        self.opId = opId
+        self.chainId = chainId
+        self.framesProfile = framesProfile
+        self.protocolVersion = protocolVersion
+        self.routingAddress = routingAddress
+        self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
+        self.authorizedPqPubkeyFingerprint = authorizedPqPubkeyFingerprint
+        self.accountDeployed = accountDeployed
+        self.includesFirstUseDeployment = includesFirstUseDeployment
+        self.nonce = nonce
+        self.atomicBatch = atomicBatch
+        self.feePayer = feePayer
+        self.maxFeePerGasWei = maxFeePerGasWei
+        self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei
+        self.estimatedFeeCeilingWei = estimatedFeeCeilingWei
+        self.frameSummaries = frameSummaries
+        self.sigHashHex = sigHashHex
+        self.approvedIntentSha256 = approvedIntentSha256
+        self.honestLabel = honestLabel
     }
     #endif
 
@@ -179,7 +207,9 @@ public struct PqFramesPreflightDecision: Equatable, Sendable {
     public let blockCode: String?
     public let disclosures: [String]
     public init(isAllowed: Bool, blockCode: String?, disclosures: [String]) {
-        self.isAllowed = isAllowed; self.blockCode = blockCode; self.disclosures = disclosures
+        self.isAllowed = isAllowed
+        self.blockCode = blockCode
+        self.disclosures = disclosures
     }
 }
 

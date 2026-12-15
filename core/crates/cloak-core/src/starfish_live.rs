@@ -663,6 +663,16 @@ pub fn decode_starfish_live_batch(
     })
 }
 
+/// Counts chains that are genuinely protected (`registered && !contested`) vs actively contested.
+pub fn summarize_pq_coverage_counts(chains: &[PqChainStatus]) -> (u8, u8) {
+    let protected = chains
+        .iter()
+        .filter(|c| c.registered && !c.contested)
+        .count() as u8;
+    let contested = chains.iter().filter(|c| c.contested).count() as u8;
+    (protected, contested)
+}
+
 pub fn decode_pq_chain_batch(
     chain_id: u64,
     chain_name: &str,
@@ -915,13 +925,14 @@ pub async fn fetch_pq_coverage(
             query_chain(3)
         );
         let chains = vec![c0, c1, c2, c3];
+        let (protected_count, contested_count) = summarize_pq_coverage_counts(&chains);
         Ok(PqCoverageReport {
             account: account_checksum,
             registry: ERC8810_PQ_REGISTRY.into(),
             fetched_at_unix: Utc::now().timestamp().max(0) as u64,
-            protected_count: chains.iter().filter(|c| c.registered).count() as u8,
+            protected_count,
             total_chains: chains.len() as u8,
-            contested_count: chains.iter().filter(|c| c.contested).count() as u8,
+            contested_count,
             chains,
         })
     };

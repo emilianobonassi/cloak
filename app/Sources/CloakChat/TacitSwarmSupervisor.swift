@@ -293,10 +293,9 @@ public enum TacitBinaryVerifier {
         do {
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: extracted.path)
             let destBin = destinationDir.appending(path: memberName)
-            if fm.fileExists(atPath: destBin.path) {
-                try fm.removeItem(at: destBin)
+            guard Darwin.rename(extracted.path, destBin.path) == 0 else {
+                throw TacitBinaryError.ioFailed(String(cString: strerror(errno)))
             }
-            try fm.moveItem(at: extracted, to: destBin)
             return TacitVerifiedBinary(
                 kind: kind,
                 executablePath: destBin.standardizedFileURL.path,
@@ -304,6 +303,8 @@ public enum TacitBinaryVerifier {
                 sizeBytes: binSize,
                 verifiedAgainstOfficialPin: true
             )
+        } catch let err as TacitBinaryError {
+            throw err
         } catch {
             throw .ioFailed("Failed to install verified binary into owner-only directory.")
         }
@@ -557,11 +558,16 @@ public enum TacitSafeFileIO {
 /// Manages a single `sandbox-exec`-confined Tacit Swarm worker subprocess with bounded
 /// sanitized output streaming and guaranteed `SIGTERM` -> `SIGKILL` teardown.
 public final class TacitSandboxedWorkerProcess: @unchecked Sendable {
+    private struct LifecycleState: Sendable {
+        var stopped = false
+        var exited = false
+    }
+
     public let kind: TacitManagedWorkerKind
     public let pid: pid_t
     private let process: Process
     private let outputPipe: Pipe
-    private let stopped = OSAllocatedUnfairLock(initialState: false)
+    private let lifecycle = OSAllocatedUnfairLock(initialState: LifecycleState())
 
     private init(kind: TacitManagedWorkerKind, process: Process, outputPipe: Pipe) {
         self.kind = kind
@@ -570,7 +576,9 @@ public final class TacitSandboxedWorkerProcess: @unchecked Sendable {
         self.outputPipe = outputPipe
     }
 
-    public var isRunning: Bool { !stopped.withLock { $0 } && process.isRunning }
+    public var isRunning: Bool {
+        lifecycle.withLock { !$0.stopped && !$0.exited } && process.isRunning
+    }
 
     public static func launch(
         binary: TacitVerifiedBinary,
@@ -623,7 +631,9 @@ public final class TacitSandboxedWorkerProcess: @unchecked Sendable {
         }
 
         let worker = TacitSandboxedWorkerProcess(kind: binary.kind, process: proc, outputPipe: pipe)
+        let stateLock = worker.lifecycle
         proc.terminationHandler = { finished in
+            stateLock.withLock { $0.exited = true }
             pipe.fileHandleForReading.readabilityHandler = nil
             let tail: [String] = lineBuffer.withLock { buf in
                 guard !buf.isEmpty else { return [] }
@@ -650,24 +660,31 @@ public final class TacitSandboxedWorkerProcess: @unchecked Sendable {
     }
 
     public func stop() {
-        let alreadyStopped = stopped.withLock { state -> Bool in
-            let prev = state
-            state = true
-            return prev
+        let shouldStop = lifecycle.withLock { state -> Bool in
+            if state.stopped { return false }
+            state.stopped = true
+            return !state.exited
         }
-        guard !alreadyStopped else { return }
         outputPipe.fileHandleForReading.readabilityHandler = nil
+        guard shouldStop else {
+            try? outputPipe.fileHandleForReading.close()
+            return
+        }
         let proc = process
         let childPid = pid
+        let stateLock = lifecycle
         if proc.isRunning {
             proc.terminate()
             DispatchQueue.global(qos: .utility).async {
                 let deadline = Date.now.addingTimeInterval(2.0)
-                while proc.isRunning, Date.now < deadline {
+                while proc.isRunning, !stateLock.withLock({ $0.exited }), Date.now < deadline {
                     Thread.sleep(forTimeInterval: 0.05)
                 }
-                if proc.isRunning { kill(childPid, SIGKILL) }
+                let stillLive = stateLock.withLock { !$0.exited } && proc.isRunning
+                if stillLive { kill(childPid, SIGKILL) }
             }
+        } else {
+            try? outputPipe.fileHandleForReading.close()
         }
     }
 }

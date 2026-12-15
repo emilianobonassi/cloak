@@ -81,7 +81,7 @@ enum PrivateFundsLifecycle {
             },
             profileChanged: { reason in
                 guard let wallet = ShieldedWallet.ifInitialized else { return }
-                if AppSettings.standard.effectiveSecurityProfile == .localOnly {
+                if reason.locksWalletsHard || AppSettings.standard.effectiveSecurityProfile == .localOnly {
                     wallet.forceTeardown(reason: reason.lockMessage)
                 } else {
                     wallet.securityProfileChanged()

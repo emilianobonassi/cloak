@@ -908,7 +908,15 @@ private struct WalletForm: View {
                             else { Text(n == 0 ? "Ephemeral vaults" : "\(n.formatted()) ephemeral \(n == 1 ? "vault" : "vaults")").font(.caption).monospacedDigit().foregroundStyle(.secondary) }
                             Spacer(); Button("Manage…") { activeSheet = .ephemeralVaults }.controlSize(.small).fixedSize()
                         }.padding(.leading, 20).padding(.trailing, 56).padding(.vertical, 10).background(.bar)
-                    }.task { do { _ = try await wallet.loadEphemeralVaults(); ephemeralVaultsError = nil } catch { ephemeralVaultsError = "Couldn't read ephemeral vaults: \(error.localizedDescription)" } }
+                    }.task(id: wallet.network) {
+                        do {
+                            _ = try await wallet.loadEphemeralVaults()
+                            ephemeralVaultsError = nil
+                        } catch is CancellationError {
+                        } catch {
+                            ephemeralVaultsError = "Couldn't read ephemeral vaults: \(error.localizedDescription)"
+                        }
+                    }
                 } else { viewOnlyUnavailableForm(feature: "Private AI funding") }
             }
         }
@@ -1064,20 +1072,32 @@ private struct WalletForm: View {
                 if opened.canSend {
                     Button(loadingPhrase ? "Waiting for Touch ID…" : "Recovery phrase") {
                         loadingPhrase = true
+                        let gen = PrivateFundsLifecycle.shared.sessionGeneration
+                        let expectedID = opened.walletID
                         Task {
+                            defer { loadingPhrase = false }
                             let loaded = await wallet.recoveryPhrase()
-                            loadingPhrase = false
-                            if let loaded { activeSheet = .recoveryPhrase(loaded) }
+                            guard PrivateFundsLifecycle.shared.sessionGeneration == gen,
+                                  case .ready(let cur) = wallet.phase,
+                                  cur.walletID == expectedID,
+                                  let loaded else { return }
+                            activeSheet = .recoveryPhrase(loaded)
                         }
                     }.disabled(loadingPhrase || loadingViewingKey).fixedSize()
                 }
                 if includeViewingKey {
                     Button(loadingViewingKey ? "Waiting for Touch ID…" : "Export viewing key") {
                         loadingViewingKey = true
+                        let gen = PrivateFundsLifecycle.shared.sessionGeneration
+                        let expectedID = opened.walletID
                         Task {
+                            defer { loadingViewingKey = false }
                             let vk = await wallet.exportViewingKey()
-                            loadingViewingKey = false
-                            if let vk { activeSheet = .viewingKey(vk) }
+                            guard PrivateFundsLifecycle.shared.sessionGeneration == gen,
+                                  case .ready(let cur) = wallet.phase,
+                                  cur.walletID == expectedID,
+                                  let vk else { return }
+                            activeSheet = .viewingKey(vk)
                         }
                     }.disabled(loadingViewingKey || loadingPhrase).fixedSize()
                 }
@@ -1596,11 +1616,26 @@ struct ShieldedWalletPill: View {
     var body: some View { Text(verbatim: words).font(.caption2.weight(.semibold)).lineLimit(1).truncationMode(.tail).foregroundStyle(ink).padding(.horizontal, 7).padding(.vertical, 2).background(color.opacity(scheme == .dark ? 0.22 : 0.14), in: Capsule()).fixedSize(horizontal: !flexible, vertical: true).help(words) }
 }
 struct ShieldedCopyButton: View {
-    let text: String; var sensitive = false; var label: String? = nil; var accessibilityCopyLabel: String? = nil; @State private var copied = false
+    let text: String; var sensitive = false; var label: String? = nil; var accessibilityCopyLabel: String? = nil
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
     var body: some View {
-        Button { ShieldedWalletClipboard.shared.copy(text, sensitive: sensitive); copied = true; Task { try? await Task.sleep(for: .seconds(2)); copied = false } } label: {
+        Button {
+            ShieldedWalletClipboard.shared.copy(text, sensitive: sensitive)
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
             if let label { Label(copied ? (sensitive ? "Copied · 30s" : "Copied") : label, systemImage: copied ? "checkmark" : "doc.on.doc") } else { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
-        }.controlSize(.small).accessibilityLabel(accessibilityCopyLabel ?? label ?? "Copy").help(sensitive ? "Copy (this Mac only · clears automatically after 30s)" : "Copy (this Mac only)")
+        }
+        .controlSize(.small)
+        .accessibilityLabel(accessibilityCopyLabel ?? label ?? "Copy")
+        .help(sensitive ? "Copy (this Mac only · clears automatically after 30s)" : "Copy (this Mac only)")
+        .onDisappear { resetTask?.cancel(); resetTask = nil }
     }
 }
 struct ShieldedShowMoreButton: View {
