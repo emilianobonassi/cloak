@@ -873,7 +873,7 @@ fn poidh_m3_rejects_oversized_files_symlinks_and_private_key_inputs() {
     ));
     std::fs::remove_file(poidh_dir.join("drafts.json")).unwrap();
 
-    // 5. Symlinked ops.json refused fail-closed.
+    // 5. Symlinked ops.json (existing target and dangling) refused before opening.
     #[cfg(unix)]
     {
         let target = tmp.path().join("external-target.json");
@@ -883,5 +883,68 @@ fn poidh_m3_rejects_oversized_files_symlinks_and_private_key_inputs() {
             list_poidh_ops(data_dir),
             Err(PoidhError::Journal(ref msg)) if msg.contains("symlink")
         ));
+        std::fs::remove_file(poidh_dir.join("ops.json")).unwrap();
+
+        // 6. Dangling symlinks at ops.json, drafts.json, and wallet.seal are rejected rather than treated as missing.
+        let missing_target = tmp.path().join("does-not-exist-target");
+        std::os::unix::fs::symlink(&missing_target, poidh_dir.join("ops.json")).unwrap();
+        assert!(matches!(
+            list_poidh_ops(data_dir),
+            Err(PoidhError::Journal(ref msg)) if msg.contains("symlink")
+        ));
+        std::fs::remove_file(poidh_dir.join("ops.json")).unwrap();
+
+        std::os::unix::fs::symlink(&missing_target, poidh_dir.join("drafts.json")).unwrap();
+        assert!(matches!(
+            cloak_core::poidh::list_poidh_drafts(data_dir),
+            Err(PoidhError::Journal(ref msg)) if msg.contains("symlink")
+        ));
+        std::fs::remove_file(poidh_dir.join("drafts.json")).unwrap();
+
+        std::os::unix::fs::symlink(&missing_target, poidh_dir.join("wallet.seal")).unwrap();
+        assert!(!poidh_wallet_status(data_dir).configured);
+        assert!(!poidh_wallet_status(data_dir).key_stored_in_vault);
+        assert!(matches!(
+            create_poidh_wallet(data_dir),
+            Err(PoidhError::Wallet(ref msg)) if msg.contains("symlink")
+        ));
+        assert!(matches!(
+            import_poidh_wallet(
+                data_dir,
+                "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            Err(PoidhError::Wallet(ref msg)) if msg.contains("symlink")
+        ));
+        std::fs::remove_file(poidh_dir.join("wallet.seal")).unwrap();
+
+        // 7. Non-regular file (directory) at ops.json is rejected via symlink_metadata before open.
+        std::fs::create_dir(poidh_dir.join("ops.json")).unwrap();
+        assert!(matches!(
+            list_poidh_ops(data_dir),
+            Err(PoidhError::Journal(ref msg)) if msg.contains("not a regular file")
+        ));
+        std::fs::remove_dir(poidh_dir.join("ops.json")).unwrap();
     }
+
+    // 8. Corrupted ops.json & drafts.json quarantine saved data with plain-English error copy.
+    std::fs::write(poidh_dir.join("ops.json"), b"{not valid json").unwrap();
+    assert!(matches!(
+        list_poidh_ops(data_dir),
+        Err(PoidhError::Journal(ref msg))
+            if msg.contains("stopped to protect your saved data")
+                && !msg.to_ascii_lowercase().contains("failing closed")
+                && !msg.to_ascii_lowercase().contains("fail-closed")
+                && !msg.to_ascii_lowercase().contains("fail closed")
+    ));
+    let _ = std::fs::remove_file(poidh_dir.join("ops.json"));
+
+    std::fs::write(poidh_dir.join("drafts.json"), b"{not valid json").unwrap();
+    assert!(matches!(
+        cloak_core::poidh::list_poidh_drafts(data_dir),
+        Err(PoidhError::Journal(ref msg))
+            if msg.contains("stopped to protect your saved data")
+                && !msg.to_ascii_lowercase().contains("failing closed")
+                && !msg.to_ascii_lowercase().contains("fail-closed")
+                && !msg.to_ascii_lowercase().contains("fail closed")
+    ));
 }
