@@ -116,16 +116,10 @@ struct AztecWalletView: View {
 
         Form {
             Section {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ShieldedWalletPill(words: "Aztec \(wallet.network.title)", color: .purple, flexible: true)
-                    ShieldedWalletPill(
-                        words: status,
-                        color: needsReconcile ? .orange : (wallet.account == nil ? .gray : .green),
-                        flexible: true
-                    )
-                    if wallet.torBootstrapping {
-                        ShieldedWalletPill(words: "Tor connecting…", color: .blue, flexible: true)
-                    }
+                    ShieldedWalletPill(words: status, color: needsReconcile ? .orange : (wallet.account == nil ? .gray : .green), flexible: true, sep: true)
+                    if wallet.torBootstrapping { ShieldedWalletPill(words: "Tor connecting…", color: .blue, flexible: true, sep: true) }
                     Spacer()
                     Picker(
                         "Aztec Network",

@@ -150,9 +150,9 @@ struct DarkbloomModelsSection: View {
                         if enabled {
                             let cleanPhase = ap?.phase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                             let label = ap?.paused == true ? "Paused" : (cleanPhase.isEmpty ? "Active" : cleanPhase.replacingOccurrences(of: "_", with: " ").capitalized)
-                            StatusPill(label, ap?.paused == true ? .off : .ready, truncatable: label.count > 18)
+                            CalmStatusLabel(label, ap?.paused == true ? .off : .ready, truncatable: label.count > 18)
                         } else {
-                            StatusPill("Off", .off, truncatable: false)
+                            CalmStatusLabel("Off", .off, truncatable: false)
                         }
                     }
                     if enabled {
@@ -214,11 +214,11 @@ struct DarkbloomModelsSection: View {
                             .frame(minWidth: 0, alignment: .leading)
                         if hasBadges {
                             TMFlowLayout(spacing: 5) {
-                                if serving { StatusPill("Serving", .ready, truncatable: false) }
-                                else if isTopEarner { StatusPill("Top Earner", .ready, truncatable: false) }
-                                if isPinned { StatusPill("Pinned", .ready, truncatable: false) }
-                                else if inPool { StatusPill("In pool", .off, truncatable: false) }
-                                if !fitsCap { StatusPill("Exceeds cap", .off, truncatable: false) }
+                                if serving { CalmStatusLabel("Serving", .ready, truncatable: false) }
+                                else if isTopEarner { CalmStatusLabel("Top Earner", .ready, truncatable: false) }
+                                if isPinned { CalmStatusLabel("Pinned", .ready, truncatable: false) }
+                                else if inPool { CalmStatusLabel("In pool", .off, truncatable: false) }
+                                if !fitsCap { CalmStatusLabel("Exceeds cap", .off, truncatable: false) }
                             }
                         }
                         if !subtitle.isEmpty { Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail) }

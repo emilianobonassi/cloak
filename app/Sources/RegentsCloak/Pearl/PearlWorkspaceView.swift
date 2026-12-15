@@ -17,7 +17,6 @@ struct PearlWorkspaceView: View {
     @State private var approvalsLimit = 20
     @State private var receiptDisplayLimit = 25
     @State private var pendingExternalURL: URL?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @ScaledMetric(relativeTo: .caption) private var uiScale: CGFloat = 100
     private var scale: CGFloat { max(1, uiScale / 100) }
@@ -112,11 +111,11 @@ struct PearlWorkspaceView: View {
     private var headerBar: some View {
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(spacing: 10, verticalSpacing: 8) {
-                TMFlowLayout(spacing: 8) {
+                TMFlowLayout(spacing: 6) {
                     Text("Pearl Inference Platform").font(.headline)
-                    StatusPill(activeConnState.badgeTitle, connectionTone)
-                    StatusPill(activeProfile.residency.shortBadge, activeProfile.residency == .enterpriseEu ? .ready : .working)
-                    if activeProfile.viaTor { StatusPill("Tor", supervisor.torSocket != nil ? .ready : .attention) }
+                    CalmStatusLabel(activeConnState.badgeTitle, connectionTone, sep: true)
+                    CalmStatusLabel(activeProfile.residency.shortBadge, activeProfile.residency == .enterpriseEu ? .ready : .off, sep: true)
+                    if activeProfile.viaTor { CalmStatusLabel("Tor", supervisor.torSocket != nil ? .ready : .attention, sep: true) }
                 }
             } trailing: {
                 TMFlowLayout(spacing: 8) {
@@ -151,7 +150,7 @@ struct PearlWorkspaceView: View {
         Section {
             if activeHasKey && store.keyDraft.isEmpty {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                    HStack(spacing: 8) { Text("Pearl API Key").lineLimit(1); StatusPill("Keychain", .ready).fixedSize() }
+                    HStack(spacing: 6) { Text("Pearl API Key").lineLimit(1); CalmStatusLabel("Keychain", .ready, truncatable: false, sep: true) }
                 } trailing: {
                     TMFlowLayout(spacing: 8) {
                         Button("Test /models") { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } }
@@ -239,10 +238,11 @@ struct PearlWorkspaceView: View {
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
             }
 
-            TMFlowLayout(spacing: 6) {
-                capabilityPill(nil, label: "All")
-                ForEach(PearlCapability.allCases) { capabilityPill($0, label: $0.badgeLabel) }
+            AdaptiveSegmentedPicker(title: "Capability", selection: $store.capabilityFilter, fixedSegmented: false) {
+                Text("All").tag(PearlCapability?.none)
+                ForEach(PearlCapability.allCases) { Text($0.badgeLabel).tag(PearlCapability?.some($0)) }
             }
+            .controlSize(.small)
 
             if allModels.isEmpty {
                 Text("No models cached yet. Save a Pearl API key and click Refresh Models to load the live GET /models catalog (zero hardcoded models).")
@@ -271,19 +271,6 @@ struct PearlWorkspaceView: View {
         }
     }
 
-    private func capabilityPill(_ cap: PearlCapability?, label: String) -> some View {
-        let selected = store.capabilityFilter == cap
-        return Button {
-            withAnimation(reduceMotion ? nil : Motion.quick) { store.capabilityFilter = cap }
-        } label: {
-            Text(label).font(.caption2.weight(selected ? .semibold : .medium))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
     private func modelRow(_ model: PearlModelRecordDTO) -> some View {
         let isSelected = activeProfile.selectedModelId == model.id
         let modelID = clean(model.id) ?? "Unnamed model"
@@ -305,24 +292,30 @@ struct PearlWorkspaceView: View {
         ))
         return cardBox(highlighted: isSelected) {
             HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Text(verbatim: modelID).font(.callout.monospaced().weight(isSelected ? .semibold : .regular))
-                        .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
-                        .environment(\.layoutDirection, .leftToRight).help(modelID)
-                    if let freshness { CloudModelNewBadge(badge: freshness, compact: true) }
-                    if let privacy { CloudModelPrivacyPill(badge: privacy, compact: true) }
-                }
+                    HStack(spacing: 5) {
+                        Text(verbatim: modelID).font(.callout.monospaced().weight(isSelected ? .semibold : .regular))
+                            .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
+                            .environment(\.layoutDirection, .leftToRight).help(modelID)
+                        if let freshness { Text("· New").font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor).fixedSize().help(freshness.tooltip).accessibilityLabel("New model. \(freshness.tooltip)") }
+                        if let privacy { CalmStatusLabel(privacy.label, privacy.isCurrentlyPrivate ? .ready : .off, symbol: privacy.symbol, truncatable: false, sep: true) }
+                    }
                 Spacer(minLength: 8)
                 Button(isSelected ? "Selected" : "Select") { Task { await store.selectModel(model.id, settings: settings) } }
                     .buttonStyle(isSelected ? .cloakProminent : .cloakPush).controlSize(.small).fixedSize().disabled(isSelected)
             }
+            let specs = [
+                PearlFormatting.formatContextWindow(model.contextWindow),
+                PearlFormatting.formatMaxOutputTokens(model.maxOutputTokens),
+                clean(model.quantization),
+            ].compactMap { $0 } + model.capabilities.map(\.badgeLabel)
             TMFlowLayout(spacing: 6) {
                 Text(verbatim: priceText).font(.caption2.monospacedDigit())
                     .foregroundStyle(priceText == "Pricing unknown" ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
-                if let ctx = PearlFormatting.formatContextWindow(model.contextWindow) { StatusPill(ctx, .off) }
-                if let maxOut = PearlFormatting.formatMaxOutputTokens(model.maxOutputTokens) { StatusPill(maxOut, .off) }
-                if let quant = clean(model.quantization) { StatusPill(quant, .off) }
-                ForEach(model.capabilities) { StatusPill($0.badgeLabel, .working) }
+                if !specs.isEmpty {
+                    Text(verbatim: "· \(specs.joined(separator: " · "))")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -401,7 +394,7 @@ struct PearlWorkspaceView: View {
                     .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     .accessibilityIdentifier("cloak.pearl.validateJsonButton")
                 if let val = activeValidation {
-                    StatusPill(val.valid ? "Valid · Validated by \(val.validatedBy)" : "Invalid (\(val.errors.count.formatted())) · Validated by \(val.validatedBy)", val.valid ? .ready : .blocked)
+                    CalmStatusLabel(val.valid ? "Valid · Validated by \(val.validatedBy)" : "Invalid (\(val.errors.count.formatted())) · Validated by \(val.validatedBy)", val.valid ? .ready : .blocked)
                 }
             }
             if let val = activeValidation, !val.errors.isEmpty {
@@ -441,7 +434,7 @@ struct PearlWorkspaceView: View {
                     }
                 } trailing: {
                     if let selectedModel {
-                        StatusPill(selectedModel.supportsVision ? "Vision ready" : "Model lacks Vision", selectedModel.supportsVision ? .ready : .blocked)
+                        CalmStatusLabel(selectedModel.supportsVision ? "Vision ready" : "Model lacks Vision", selectedModel.supportsVision ? .ready : .blocked)
                     }
                 }
             } else {
@@ -543,7 +536,7 @@ struct PearlWorkspaceView: View {
         case .clientStopped(let c, let r): resultBox(badge: ("Client stream stopped", .off), content: c, reasoning: r, note: "Upstream may still settle tokens already generated.")
         case .failed(let code, let message, let preCharge):
             VStack(alignment: .leading, spacing: 4) {
-                StatusPill(preCharge ? "Stopped pre-charge (\(code))" : "Failed (\(code))", .blocked)
+                CalmStatusLabel(preCharge ? "Stopped pre-charge (\(code))" : "Failed (\(code))", .blocked)
                 Text(verbatim: message).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -551,9 +544,11 @@ struct PearlWorkspaceView: View {
 
     private func resultBox(badge: (String, Tone), content: String, reasoning: String, note: String?) -> some View {
         cardBox {
-            TMFlowLayout(spacing: 8) {
-                StatusPill(badge.0, badge.1)
-                if let note { Text(verbatim: note).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            TMFlowLayout(spacing: 6) {
+                CalmStatusLabel(badge.0, badge.1)
+                if let note {
+                    Text(verbatim: "· \(note)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             if !reasoning.isEmpty {
                 DisclosureGroup("Reasoning trace (excluded from multi-turn history)", isExpanded: $showReasoning) {
@@ -590,10 +585,7 @@ struct PearlWorkspaceView: View {
                                     .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
                                     .environment(\.layoutDirection, .leftToRight).help(tName)
                             } trailing: {
-                                TMFlowLayout(spacing: 6) {
-                                    StatusPill(item.riskTier.label, riskTone)
-                                    approvalStatusPill(item.status)
-                                }
+                                TMFlowLayout(spacing: 6) { CalmStatusLabel(item.riskTier.label, riskTone); approvalStatusPill(item.status, sep: true) }
                             }
                             Text(verbatim: item.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             ScrollView(.vertical) {
@@ -617,12 +609,12 @@ struct PearlWorkspaceView: View {
         }
     }
 
-    private func approvalStatusPill(_ status: PearlToolApprovalItem.Status) -> StatusPill {
+    private func approvalStatusPill(_ status: PearlToolApprovalItem.Status, sep: Bool = false) -> CalmStatusLabel {
         switch status {
-        case .pendingApproval: StatusPill("Needs Approval", .attention)
-        case .approved: StatusPill("Approved", .ready)
-        case .denied: StatusPill("Denied", .off)
-        case .blocked: StatusPill("Blocked", .blocked)
+        case .pendingApproval: CalmStatusLabel("Needs Approval", .attention, sep: sep)
+        case .approved: CalmStatusLabel("Approved", .ready, sep: sep)
+        case .denied: CalmStatusLabel("Denied", .off, sep: sep)
+        case .blocked: CalmStatusLabel("Blocked", .blocked, sep: sep)
         }
     }
 
@@ -634,7 +626,7 @@ struct PearlWorkspaceView: View {
                 let busy = store.wiringBusyID == card.id
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) { Text(card.name).font(.callout.weight(.medium)); if isWired { StatusPill("Wired", .ready) } }
+                        HStack(spacing: 6) { Text(card.name).font(.callout.weight(.medium)); if isWired { CalmStatusLabel("Wired", .ready, sep: true) } }
                         Text(card.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 } trailing: {
@@ -710,12 +702,12 @@ struct PearlWorkspaceView: View {
                                     .font(.caption.monospacedDigit()).fixedSize(horizontal: true, vertical: false)
                             }
                             TMFlowLayout(spacing: 6) {
-                                StatusPill(receiptStatusLabel(r), r.status == "completed" && !r.partialStream && !r.clientStopped ? .ready : .attention)
+                                CalmStatusLabel(receiptStatusLabel(r), r.status == "completed" && !r.partialStream && !r.clientStopped ? .ready : .attention)
                                 if let host = clean(r.endpointHost) {
-                                    Text(verbatim: host).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                    Text(verbatim: "· \(host)").font(.caption2.monospaced()).foregroundStyle(.secondary)
                                         .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(host)
                                 }
-                                Text(verbatim: PearlFormatting.formatRelativeTimestamp(r.timestamp)).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                Text(verbatim: "· \(PearlFormatting.formatRelativeTimestamp(r.timestamp))").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                             }
                             Text(verbatim: r.redactedSummary).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }

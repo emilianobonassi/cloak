@@ -126,15 +126,15 @@ struct IMDWorkspaceView: View {
     }
 
     private func header(at now: Date) -> some View {
-        let stalePill: StatusPill? = isReadSection ? activeSnapshot.flatMap { snap in
+        let stalePill: CalmStatusLabel? = isReadSection ? activeSnapshot.flatMap { snap in
             isStale(snap, at: now)
-                ? StatusPill(snap.fromCache ? "Cached" : "Last known", .attention)
+                ? CalmStatusLabel(snap.fromCache ? "Cached" : "Last known", .attention)
                 : nil
         } : nil
         let pills = AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
             HStack(spacing: 6) {
                 Text("IMD").font(.headline)
-                StatusPill("Public", .off, symbol: "globe")
+                CalmStatusLabel("Public", .off, symbol: "globe")
             }
         } trailing: {
             HStack(spacing: 6) {
@@ -303,7 +303,7 @@ struct IMDWorkspaceView: View {
             }
             if let check = store.draftCheck {
                 let count = check.disclosureScan.findings.count.formatted()
-                StatusPill(
+                CalmStatusLabel(
                     check.disclosureScan.passed ? "Disclosure check passed" : "Disclosure findings (\(count))",
                     check.disclosureScan.passed ? .ready : .blocked
                 )
@@ -517,7 +517,7 @@ struct IMDWorkspaceView: View {
                 AdaptiveSplitRow {
                     Text(verbatim: fact.label).fixedSize(horizontal: false, vertical: true)
                 } trailing: {
-                    StatusPill(fact.value, tone.tone)
+                    CalmStatusLabel(fact.value, tone.tone)
                 }
             } else if fact.copyable {
                 copyableRow(fact.label, fact.value, copyable: true)
@@ -621,7 +621,7 @@ struct IMDWorkspaceView: View {
             }
         } actions: {
             AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
-                StatusPill(status, tone)
+                CalmStatusLabel(status, tone)
             } trailing: {
                 if let target {
                     let label = displayTitle == target.title ? "Inspect" : target.title

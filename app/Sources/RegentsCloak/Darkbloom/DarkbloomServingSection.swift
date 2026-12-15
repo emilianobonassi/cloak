@@ -156,8 +156,8 @@ struct DarkbloomServingSection: View {
                             Text("Linked · email shows in the Darkbloom console").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.frame(minWidth: 0)
                     } else if snapshot.operations.contains(where: { $0.state == "running" && ($0.action == "link" || $0.action == "account-signin") }) {
-                        StatusPill("Signing in", .working, truncatable: false)
-                    } else { StatusPill("Not linked", .off, truncatable: false) }
+                        CalmStatusLabel("Signing in", .working, truncatable: false)
+                    } else { CalmStatusLabel("Not linked", .off, truncatable: false) }
                 }
                 if mode.alsoServe, snapshot.linked { LabeledContent("Network") { networkStatus(snapshot) } }
                 if let pairSummary = mode.pairSummary {
@@ -170,7 +170,7 @@ struct DarkbloomServingSection: View {
                         HStack(spacing: 6) {
                             let phaseClean = autopilot.phase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                             let label = autopilot.paused ? "Paused" : (phaseClean.isEmpty ? "Active" : phaseClean.replacingOccurrences(of: "_", with: " ").capitalized)
-                            StatusPill(label, autopilot.paused ? .off : .ready, truncatable: label.count > 18)
+                            CalmStatusLabel(label, autopilot.paused ? .off : .ready, truncatable: label.count > 18)
                             if !autopilot.paused || networkServingAllowed {
                                 Button(autopilot.paused ? "Resume" : "Pause") { mode.setAutopilotPaused(!autopilot.paused) }
                                     .controlSize(.small).fixedSize()
@@ -363,32 +363,32 @@ struct DarkbloomServingSection: View {
 
     @ViewBuilder private var status: some View {
         switch mode.state {
-        case .serving: StatusPill(mode.setup.job?.mode == .onlyMe || mode.setup.job?.mode == nil ? "Serving" : "Earning", .ready)
-        case .loading: StatusPill("Loading", .working)
-        case .stopping: StatusPill("Stopping", .working)
-        case .stopped: StatusPill("Stopped", .off)
-        case .noModel: StatusPill("No model", .attention)
+        case .serving: CalmStatusLabel(mode.setup.job?.mode == .onlyMe || mode.setup.job?.mode == nil ? "Serving" : "Earning", .ready)
+        case .loading: CalmStatusLabel("Loading", .working)
+        case .stopping: CalmStatusLabel("Stopping", .working)
+        case .stopped: CalmStatusLabel("Stopped", .off)
+        case .noModel: CalmStatusLabel("No model", .attention)
         case .downloading(let p):
             let pct = p.flatMap { $0.isFinite ? min(max($0, 0), 1).formatted(.percent.precision(.fractionLength(0))) : nil }
-            StatusPill(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
+            CalmStatusLabel(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
         case .failed(let f): DarkbloomFailureBadge(failure: f)
-        case .unsupported, .looking, .notSetUp, .needsUpdate, .notConnected, .connecting: StatusPill("Connecting", .working)
+        case .unsupported, .looking, .notSetUp, .needsUpdate, .notConnected, .connecting: CalmStatusLabel("Connecting", .working)
         }
     }
 
     @ViewBuilder private func networkStatus(_ snapshot: DarkbloomSnapshot) -> some View {
         let note = snapshot.readiness?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if snapshot.state != "running" || mode.setup.job?.mode == .onlyMe { StatusPill("Off", .off) }
+        if snapshot.state != "running" || mode.setup.job?.mode == .onlyMe { CalmStatusLabel("Off", .off) }
         else if snapshot.providerStatus == "untrusted" {
-            StatusPill("Not verified", .attention).tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom hasn't verified this Mac yet.")
+            CalmStatusLabel("Not verified", .attention).tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom hasn't verified this Mac yet.")
         }
-        else if snapshot.providerStatus == "offline" { StatusPill("Connecting", .working) }
+        else if snapshot.providerStatus == "offline" { CalmStatusLabel("Connecting", .working) }
         else if let s = snapshot.providerStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "online", s != "trusted" {
-            StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention)
+            CalmStatusLabel(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention)
                 .tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom reports \"\(s)\". Run Checks under Troubleshooting if serving stays held.")
-        } else if snapshot.models.contains(where: { $0.registration == "routable" }) { StatusPill("Serving", .ready) }
-        else if let ap = snapshot.autopilot, ap.enabled { StatusPill(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready) }
-        else { StatusPill("Joining", .working) }
+        } else if snapshot.models.contains(where: { $0.registration == "routable" }) { CalmStatusLabel("Serving", .ready) }
+        else if let ap = snapshot.autopilot, ap.enabled { CalmStatusLabel(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready) }
+        else { CalmStatusLabel("Joining", .working) }
     }
 }
 

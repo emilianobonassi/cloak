@@ -253,13 +253,13 @@ struct AntseedUseSection: View {
 
     private func usdc(_ text: String?) -> String { AntseedFormat.usdDecimal(text) }
 
-    private func depositPill(_ event: AntseedDeposits.Event) -> StatusPill {
+    private func depositPill(_ event: AntseedDeposits.Event) -> CalmStatusLabel {
         switch event.phase {
-        case "credited": StatusPill("Added", .ready)
-        case "received": StatusPill("Received", .working)
-        case "sweeping": StatusPill("Moving", .working)
-        case "error": StatusPill("Failed", .blocked)
-        default: StatusPill("Waiting", .off)
+        case "credited": CalmStatusLabel("Added", .ready)
+        case "received": CalmStatusLabel("Received", .working)
+        case "sweeping": CalmStatusLabel("Moving", .working)
+        case "error": CalmStatusLabel("Failed", .blocked)
+        default: CalmStatusLabel("Waiting", .off)
         }
     }
 }

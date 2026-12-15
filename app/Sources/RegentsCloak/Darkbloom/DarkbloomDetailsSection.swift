@@ -57,10 +57,10 @@ struct DarkbloomLocalAPISection: View {
 
     @ViewBuilder private var reach: some View {
         switch mode.reach {
-        case .thisMac: StatusPill("This Mac only", .ready)
-        case .beyond: StatusPill("Open to network", .attention)
-        case .forwards: StatusPill("Can be forwarded", .attention)
-        case .unknown: StatusPill("Can't confirm", .attention)
+        case .thisMac: CalmStatusLabel("This Mac only", .ready)
+        case .beyond: CalmStatusLabel("Open to network", .attention)
+        case .forwards: CalmStatusLabel("Can be forwarded", .attention)
+        case .unknown: CalmStatusLabel("Can't confirm", .attention)
         }
     }
 

@@ -92,13 +92,13 @@ struct WalletTermsGateView: View {
             Image(systemName: "doc.text.magnifyingglass").font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text("Terms & Privacy").font(.headline).fixedSize(horizontal: true, vertical: false)
-                        StatusPill("Beta", .attention).fixedSize()
+                        CalmStatusLabel("Beta", .attention, truncatable: false, sep: true)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Terms & Privacy").font(.headline).fixedSize(horizontal: false, vertical: true)
-                        StatusPill("Beta", .attention).fixedSize()
+                        CalmStatusLabel("Beta", .attention, truncatable: false)
                     }
                 }
                 Text(headerSubtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

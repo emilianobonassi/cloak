@@ -260,9 +260,7 @@ struct WalletAllowanceView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .help(entry.spender)
-                                if entry.isUnlimited {
-                                    ShieldedWalletPill(words: "Unlimited", color: .red)
-                                }
+                                if entry.isUnlimited { ShieldedWalletPill(words: "Unlimited", color: .red, sep: true) }
                             }
                             Text(entry.allowanceFormatted)
                                 .font(.caption.monospacedDigit())

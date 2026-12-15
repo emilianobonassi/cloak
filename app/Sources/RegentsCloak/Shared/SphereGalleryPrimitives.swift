@@ -194,12 +194,9 @@ struct UnifiedAgentProposalsSection: View {
                         AdaptiveSplitRow(trailingWrap: .trailing) {
                             VStack(alignment: .leading, spacing: 4) {
                                 TMFlowLayout(spacing: 6) {
-                                    Text(verbatim: item.title)
-                                        .font(.callout.weight(.semibold))
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    StatusPill(item.domainTitle, .off)
-                                    StatusPill(item.status == "stale" ? "Stale" : "Needs approval", item.status == "stale" ? .blocked : .attention)
+                                    Text(verbatim: item.title).font(.callout.weight(.semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                    CalmStatusLabel(item.domainTitle, .off, sep: true)
+                                    CalmStatusLabel(item.status == "stale" ? "Stale" : "Needs approval", item.status == "stale" ? .blocked : .attention, sep: true)
                                 }
                                 Text(verbatim: item.exactEffect)
                                     .font(.caption)
@@ -250,7 +247,7 @@ struct UnifiedAgentProposalsSection: View {
             } header: {
                 HStack(spacing: 8) {
                     Text("Pending Agent Proposals")
-                    StatusPill("\(items.count)", store.snapshot.staleCount > 0 ? .blocked : .attention)
+                    CalmStatusLabel("\(items.count)", store.snapshot.staleCount > 0 ? .blocked : .attention)
                     Spacer()
                     Button("Refresh") { Task { await store.refresh(settings: settings) } }.buttonStyle(.borderless).font(.caption)
                 }

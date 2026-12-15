@@ -107,14 +107,14 @@ struct MalibuWorkspaceView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
                             Text("Malibu").font(.title2.bold())
-                            if store.hostDaemonRunning { StatusPill("Host running", .ready, truncatable: false) }
+                            if store.hostDaemonRunning { CalmStatusLabel("Host running", .ready, truncatable: false, sep: true) }
                             else if let badge = AppPostureSupport.privateCloudOnly.badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced) {
-                                StatusPill(badge.title, badge.tone, truncatable: false)
+                                CalmStatusLabel(badge.title, badge.tone, truncatable: false, sep: true)
                             }
                             if store.rateLimitGate.retryAfter != nil {
                                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
                                     if store.rateLimitGate.isLimited(at: ctx.date) {
-                                        StatusPill("429 backoff (\(store.rateLimitGate.remainingSeconds(at: ctx.date).formatted())s)", .attention, truncatable: false)
+                                        CalmStatusLabel("429 backoff (\(store.rateLimitGate.remainingSeconds(at: ctx.date).formatted())s)", .attention, truncatable: false, sep: true)
                                     }
                                 }
                             }
@@ -240,7 +240,7 @@ struct MalibuWorkspaceView: View {
                 Text(verbatim: displayID).font(.callout.monospaced().weight(.medium)).lineLimit(1).truncationMode(.middle)
                     .frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight).help(displayID)
             } trailing: {
-                StatusPill(model.available ? "\(free.formatted())/\(total.formatted()) \(total == 1 ? "slot" : "slots") free" : "Unavailable", model.available ? .ready : .attention, truncatable: false)
+                CalmStatusLabel(model.available ? "\(free.formatted())/\(total.formatted()) \(total == 1 ? "slot" : "slots") free" : "Unavailable", model.available ? .ready : .attention, truncatable: false)
             }
             TMFlowLayout(spacing: 12, lineSpacing: 4) {
                 Text(verbatim: "Hosts: \(ready.formatted())/\(providers.formatted())")
@@ -344,9 +344,7 @@ struct MalibuWorkspaceView: View {
                         HStack {
                             Text(verbatim: store.lastCLIAction?.title ?? "Command Output")
                                 .font(.caption.weight(.semibold))
-                            if let code = store.lastCLIExitCode {
-                                StatusPill("exit \(code)", code == 0 ? .ready : .attention)
-                            }
+                            if let code = store.lastCLIExitCode { CalmStatusLabel("exit \(code)", code == 0 ? .ready : .attention, sep: true) }
                             Spacer()
                         }
                         ScrollView([.vertical, .horizontal]) {
@@ -399,8 +397,10 @@ struct MalibuWorkspaceView: View {
             if let classification = store.lastInstallClassification {
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 6) {
-                        StatusPill("exit \(classification.exitCode) · \(classification.category.replacingOccurrences(of: "_", with: " ").capitalized)", .attention)
-                        if classification.retryable { StatusPill("Retryable", .ready) }
+                        CalmStatusLabel("exit \(classification.exitCode) · \(classification.category.replacingOccurrences(of: "_", with: " ").capitalized)", .attention)
+                        if classification.retryable {
+                            Text("· Retryable").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     Text(verbatim: classification.userMessage)
                         .font(.caption.weight(.medium))
@@ -427,7 +427,7 @@ struct MalibuWorkspaceView: View {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: script.kind.title).font(.callout.weight(.semibold))
-                            StatusPill(script.syntaxCheckPassed ? "bash -n passed" : "bash -n failed", script.syntaxCheckPassed ? .ready : .attention, truncatable: false)
+                            CalmStatusLabel(script.syntaxCheckPassed ? "bash -n passed" : "bash -n failed", script.syntaxCheckPassed ? .ready : .attention, truncatable: false, sep: true)
                         }
                     } trailing: {
                         Text(verbatim: bytes == 1 ? "1 byte" : "\(bytes.formatted()) bytes").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()

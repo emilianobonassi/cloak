@@ -19,18 +19,18 @@ struct DarkbloomMonitorSection: View {
             Section("Live Monitor") {
                 LabeledContent("Health") {
                     if snapshot.state == "running" {
-                        if mode.setup.job?.mode == .onlyMe { StatusPill("Healthy", .ready) }
+                        if mode.setup.job?.mode == .onlyMe { CalmStatusLabel("Healthy", .ready) }
                         else if routableCount > 0 {
-                            HStack(spacing: 6) { StatusPill("Live", .ready).fixedSize(); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
+                            HStack(spacing: 6) { CalmStatusLabel("Live", .ready).fixedSize(); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
                         } else if let ap = snapshot.autopilot, ap.enabled, snapshot.providerStatus == "online" {
                             HStack(spacing: 6) {
-                                StatusPill(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready).fixedSize()
+                                CalmStatusLabel(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready).fixedSize()
                                 if autopilotPool > 0 { Text("\(autopilotPool.formatted()) in pool").monospacedDigit().foregroundStyle(.secondary) }
                             }
-                        } else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention) }
-                        else if let status = Self.cleanStatus(snapshot.providerStatus) { StatusPill(status, .attention) }
-                        else { StatusPill("Joining", .working) }
-                    } else { StatusPill(Self.cleanStatus(snapshot.state) ?? "Unknown", .off) }
+                        } else if snapshot.providerStatus == "untrusted" { CalmStatusLabel("Not verified", .attention) }
+                        else if let status = Self.cleanStatus(snapshot.providerStatus) { CalmStatusLabel(status, .attention) }
+                        else { CalmStatusLabel("Joining", .working) }
+                    } else { CalmStatusLabel(Self.cleanStatus(snapshot.state) ?? "Unknown", .off) }
                 }
                 if let budget = snapshot.memory.pinBudgetGb, budget.isFinite, budget >= 0 {
                     let effective = max(0, idleMaxRAMGB > 0 ? min(budget, Double(idleMaxRAMGB)) : budget)

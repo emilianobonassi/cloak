@@ -59,3 +59,30 @@ struct StatusPill: View {
         .accessibilityElement(children: .combine)
     }
 }
+
+/// Calm inline status indicator (Apple System Settings craft — no colored capsule background).
+struct CalmStatusLabel: View {
+    private let text: String; private let tone: Tone; private let symbol: String?; private let truncatable: Bool; private let sep: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var withoutColor
+
+    init(_ text: String, _ tone: Tone = .off, symbol: String? = nil, truncatable: Bool = true, sep: Bool = false) {
+        self.text = text; self.tone = tone; self.symbol = symbol; self.truncatable = truncatable; self.sep = sep
+    }
+
+    private var labelColor: Color { (tone == .off || tone == .ready) ? .secondary : tone.ink(in: scheme) }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if sep { Text("·").foregroundStyle(.tertiary).accessibilityHidden(true) }
+            if let shown = symbol ?? (withoutColor && tone != .off ? tone.symbol : nil) {
+                Image(systemName: shown).imageScale(.small).foregroundStyle(tone == .off ? Color.secondary : tone.ink(in: scheme)).accessibilityHidden(true)
+            } else if tone != .off {
+                Circle().fill(tone.color).frame(width: 6, height: 6).accessibilityHidden(true)
+            }
+            Text(verbatim: text).monospacedDigit().lineLimit(1).truncationMode(.tail)
+        }
+        .font(.caption.weight(tone == .off ? .regular : .medium)).foregroundStyle(labelColor)
+        .fixedSize(horizontal: !truncatable, vertical: true).help(text).accessibilityElement(children: .combine)
+    }
+}

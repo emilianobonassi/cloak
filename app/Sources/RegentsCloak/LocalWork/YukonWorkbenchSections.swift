@@ -12,7 +12,7 @@ struct YukonScopePreflightCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            StatusPill(
+            CalmStatusLabel(
                 current.isManifestVerified ? "Pinned manifest verified" : "Unpinned local pre-flight · revision unverified",
                 current.isManifestVerified ? .ready : .attention
             )
@@ -184,7 +184,8 @@ private struct YukonExperimentRow: View {
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow {
                 TMFlowLayout(spacing: 6) {
-                    StatusPill(exp.status.rawValue, statusTone)
+                    CalmStatusLabel(exp.status.rawValue, statusTone)
+                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
                     Text(verbatim: exp.lens.title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
             } trailing: {
@@ -357,7 +358,7 @@ private struct YukonStackCard: View {
                     Image(systemName: symbol).foregroundStyle(Color.accentColor).accessibilityHidden(true)
                     Text(verbatim: title).font(.subheadline.weight(.semibold)).lineLimit(1).help(title)
                 }
-            } trailing: { StatusPill(status, tone) }
+            } trailing: { CalmStatusLabel(status, tone) }
             Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             AdaptiveSplitRow(spacing: 6) {
                 if let toggleTitle, let isOn { Toggle(toggleTitle, isOn: isOn).toggleStyle(.checkbox).font(.caption) }
@@ -394,9 +395,7 @@ struct YukonReceiptProvenanceView: View {
 
     private func stepChip(_ label: String, value: String?, ok: Bool) -> some View {
         let text = value.map { "\(label) · \($0)" } ?? label
-        return Text(verbatim: text).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle).help(text)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background((ok ? Color.accentColor : Color.primary).opacity(0.1), in: Capsule())
+        return CalmStatusLabel(text, ok ? .ready : .off, symbol: ok ? "checkmark.circle.fill" : "circle")
             .environment(\.layoutDirection, .leftToRight)
     }
 }

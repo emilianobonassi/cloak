@@ -34,9 +34,9 @@ struct ShieldedWalletActionSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(kind.title).font(.title2.weight(.semibold))
-                if wallet.network == .testChain { ShieldedWalletPill.testFunds }
+                if wallet.network == .testChain { ShieldedWalletPill(words: "Test funds", color: .orange, sep: true) }
             }.padding([.horizontal, .top], 24)
             if isMainnetRailgunLocked && transactions.isEmpty {
                 InlineNoticeBanner("Mainnet RAILGUN signing is locked pending independent security audit. You can preview quotes here; live mainnet signing is blocked before Touch ID.", title: "Mainnet RAILGUN Locked (Preview Only)", tone: .off, symbol: "lock.fill")
@@ -234,7 +234,7 @@ struct ShieldedWalletActionSheet: View {
                     if let ens = review.resolvedEnsName { LabeledContent("Resolved ENS") { Text(verbatim: ens).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(ens) } }
                     if !terms.protocolFee.isZero { LabeledContent("Protocol fee") { Text(protoVal.formatted).monospacedDigit().tip(protoVal.isSubMicroDust ? "\(protoVal.entry) \(protoVal.symbol)" : "") } }
                     LabeledContent("Broadcast") {
-                        HStack(spacing: 6) { Text(mode.title); if mode == .selfEoa && kind != .deposit { ShieldedWalletPill(words: "EOA linked", color: .orange) } }
+                        HStack(spacing: 6) { Text(mode.title); if mode == .selfEoa && kind != .deposit { ShieldedWalletPill(words: "EOA linked", color: .orange, sep: true) } }
                     }
                     if let b = terms.broadcaster {
                         LabeledContent("Pinned broadcaster") { ShieldedWalletAddress(address: b.railgunAddress, sensitive: true, wrappedFull: true) }

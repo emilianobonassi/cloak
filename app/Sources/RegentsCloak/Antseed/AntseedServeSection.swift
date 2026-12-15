@@ -166,12 +166,12 @@ struct AntseedServeSection: View {
         Section("Readiness") {
             let health = mode.sellerStatus?.health, chain = mode.sellerStatus?.onChain
             LabeledContent("Gas") {
-                if health?.gas?.depleted == true { StatusPill("Empty", .blocked) }
+                if health?.gas?.depleted == true { CalmStatusLabel("Empty", .blocked) }
                 else if let eth = health?.gas?.balanceEth, eth.isFinite, eth >= 0 {
-                    if eth == 0 { StatusPill("0 ETH", .attention) }
-                    else if eth < 0.00001 { StatusPill("<0.00001 ETH", .attention) }
-                    else { StatusPill("\(eth.formatted(.number.precision(.fractionLength(0...5)))) ETH", .ready) }
-                } else { StatusPill("Unknown", .off) }
+                    if eth == 0 { CalmStatusLabel("0 ETH", .attention) }
+                    else if eth < 0.00001 { CalmStatusLabel("<0.00001 ETH", .attention) }
+                    else { CalmStatusLabel("\(eth.formatted(.number.precision(.fractionLength(0...5)))) ETH", .ready) }
+                } else { CalmStatusLabel("Unknown", .off) }
             }
             LabeledContent("Registration") { flag(chain?.registryBound, yes: "Registered", no: "Not registered") }
             LabeledContent("Eligibility") { flag(chain?.eligible, yes: "Eligible", no: "Not eligible") }
@@ -254,12 +254,12 @@ struct AntseedServeSection: View {
         }
     }
 
-    private func health(_ status: String?) -> StatusPill {
-        switch status { case "healthy": StatusPill("Healthy", .ready); case "failing": StatusPill("Failing", .blocked); default: StatusPill("Unknown", .off) }
+    private func health(_ status: String?) -> CalmStatusLabel {
+        switch status { case "healthy": CalmStatusLabel("Healthy", .ready); case "failing": CalmStatusLabel("Failing", .blocked); default: CalmStatusLabel("Unknown", .off) }
     }
 
-    private func flag(_ value: Bool?, yes: String, no: String) -> StatusPill {
-        value.map { $0 ? StatusPill(yes, .ready) : StatusPill(no, .attention) } ?? StatusPill("Unknown", .off)
+    private func flag(_ value: Bool?, yes: String, no: String) -> CalmStatusLabel {
+        value.map { $0 ? CalmStatusLabel(yes, .ready) : CalmStatusLabel(no, .attention) } ?? CalmStatusLabel("Unknown", .off)
     }
 
     private func save() {

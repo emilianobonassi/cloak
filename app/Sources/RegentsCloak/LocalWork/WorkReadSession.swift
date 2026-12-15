@@ -4,11 +4,11 @@ import SwiftUI
 typealias IMDConnection = WorkReadConnection
 
 extension WorkReadConnection {
-    @MainActor var statusPill: StatusPill {
+    @MainActor var statusPill: CalmStatusLabel {
         switch self {
-        case .tor: StatusPill("Tor", .working)
-        case .direct: StatusPill("Direct HTTPS", .working)
-        default: StatusPill("Reads paused", .attention)
+        case .tor: CalmStatusLabel("Tor", .working)
+        case .direct: CalmStatusLabel("Direct HTTPS", .working)
+        default: CalmStatusLabel("Reads paused", .attention)
         }
     }
 }

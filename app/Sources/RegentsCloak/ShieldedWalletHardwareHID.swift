@@ -116,8 +116,8 @@ struct ShieldedWalletHardwareSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         TMFlowLayout(spacing: 6) {
                             ShieldedWalletPill(words: "USB Only", color: .green, flexible: true)
-                            ShieldedWalletPill(words: "Bluetooth Blocked", color: .red, flexible: true)
-                            ShieldedWalletPill(words: ShieldedSecureEnclaveWrapper.isHardwareSecureEnclaveAvailable ? "Secure Enclave Wrap" : "Touch ID Keychain", color: .blue, flexible: true)
+                            ShieldedWalletPill(words: "Bluetooth Blocked", color: .red, flexible: true, sep: true)
+                            ShieldedWalletPill(words: ShieldedSecureEnclaveWrapper.isHardwareSecureEnclaveAvailable ? "Secure Enclave Wrap" : "Touch ID Keychain", color: .blue, flexible: true, sep: true)
                         }
                         Label("Hardware-Derived Software Custody (Not On-Device 0zk Signing)", systemImage: "exclamationmark.shield.fill")
                             .font(.callout.weight(.semibold)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)

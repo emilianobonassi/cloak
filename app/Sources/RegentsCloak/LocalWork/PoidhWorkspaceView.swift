@@ -272,42 +272,14 @@ struct PoidhBrowser: View {
             }
 
             if !inspecting {
-                TMFlowLayout(spacing: 6, lineSpacing: 6) {
+                Picker("POIDH section", selection: $activeTab) {
                     ForEach(PoidhWorkspaceTab.allCases) { tab in
-                        let selected = activeTab == tab
                         let badge = tab == .wallet ? walletAttentionCount : (tab == .post ? store.drafts.count : 0)
-                        Button {
-                            activeTab = tab
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.symbol).font(.caption)
-                                Text(tab.rawValue).font(.callout.weight(selected ? .semibold : .regular))
-                                if badge > 0 {
-                                    Text(badge.formatted())
-                                        .font(.caption2.weight(.semibold))
-                                        .monospacedDigit()
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(
-                                            tab == .wallet ? Color.orange.opacity(0.22) : Color.primary.opacity(0.1),
-                                            in: Capsule()
-                                        )
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(selected ? Color.accentColor.opacity(0.4) : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        Text(verbatim: badge > 0 ? "\(tab.rawValue) (\(badge.formatted()))" : tab.rawValue).tag(tab)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
 
             if compact { statusStrip(now: now, review: review) }
@@ -379,12 +351,12 @@ struct PoidhBrowser: View {
             }
             if let page = store.page, networkNotice != nil || store.failure != nil || now.timeIntervalSince(page.received) >= 600 {
                 let stamp = validDate(page.received).map { "Updated \($0.formatted(date: .omitted, time: .shortened))" } ?? "Cached"
-                StatusPill(stamp, .attention).fixedSize()
+                CalmStatusLabel(stamp, .attention).fixedSize()
             }
             if allVerified {
-                StatusPill("Chain-verified", .ready, symbol: "checkmark.shield").fixedSize()
+                CalmStatusLabel("Chain-verified", .ready, symbol: "checkmark.shield").fixedSize()
             } else if anyMismatch {
-                StatusPill("Chain mismatch", .blocked, symbol: "exclamationmark.triangle").fixedSize()
+                CalmStatusLabel("Chain mismatch", .blocked, symbol: "exclamationmark.triangle").fixedSize()
             }
         }
     }
@@ -401,7 +373,7 @@ struct PoidhBrowser: View {
                 AdaptiveSplitRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
-                            StatusPill(
+                            CalmStatusLabel(
                                 prop.isExpired ? "Expired Proposal" : (staleEpoch ? "Stale Epoch" : "Agent Proposal"),
                                 prop.isExpired ? .off : (staleEpoch ? .blocked : .attention),
                                 symbol: "sparkles"
@@ -488,16 +460,16 @@ struct PoidhBrowser: View {
                 }
 
                 if !store.isLink {
-                    TMFlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(PoidhKindFilter.allCases) { filter in
-                            let on = store.kindFilter == filter
-                            Button(filter.rawValue) { store.kindFilter = filter }
-                                .buttonStyle(.plain)
-                                .font(.caption.weight(on ? .semibold : .regular))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(on ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05), in: Capsule())
+                    TMFlowLayout(spacing: 8, lineSpacing: 6) {
+                        Picker("Kind filter", selection: $store.kindFilter) {
+                            ForEach(PoidhKindFilter.allCases) { filter in
+                                Text(filter.rawValue).tag(filter)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .fixedSize()
                         if !store.availableAlbums.isEmpty {
                             Divider().frame(height: 16)
                             ForEach(store.availableAlbums.prefix(8), id: \.self) { album in
@@ -507,12 +479,20 @@ struct PoidhBrowser: View {
                                 } label: {
                                     Text("/\(album)")
                                         .font(.caption.weight(on ? .semibold : .regular))
+                                        .foregroundStyle(on ? Color.primary : Color.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                         .frame(maxWidth: 150, alignment: .leading)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(on ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05), in: Capsule())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            on ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.045),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(on ? 0.18 : 0.08), lineWidth: 0.75)
+                                        )
                                 }
                                 .buttonStyle(.plain)
                                 .help("/\(album)")
@@ -681,7 +661,7 @@ struct PoidhBrowser: View {
                     TMFlowLayout(spacing: 8, lineSpacing: 4) {
                         PoidhChainDot(network: bounty.id.network)
                         stagePill(bounty, now: now)
-                        StatusPill(bounty.kind, bounty.multiplayer ? .working : .off).fixedSize()
+                        CalmStatusLabel(bounty.kind, bounty.multiplayer ? .working : .off).fixedSize()
                         if let album = bounty.album {
                             Text("/\(album)")
                                 .font(.caption2.weight(.medium))
@@ -691,7 +671,7 @@ struct PoidhBrowser: View {
                                 .background(Color.primary.opacity(0.06), in: Capsule())
                         }
                         if let v = store.verifications[bounty.id] {
-                            StatusPill(
+                            CalmStatusLabel(
                                 v.status == "verified" ? "Verified on \(bounty.id.network.name)" : (v.status == "mismatch" ? "Chain mismatch" : "Not on chain"),
                                 v.status == "verified" ? .ready : (v.status == "mismatch" ? .blocked : .attention),
                                 symbol: v.status == "verified" ? "checkmark.shield" : "exclamationmark.triangle"
@@ -872,7 +852,7 @@ struct PoidhBrowser: View {
         let fields = report.metadataReport.removedFields
         VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
-                StatusPill(
+                CalmStatusLabel(
                     !report.ready ? "Blocked" : (report.leakScan.binaryUnscanned ? "Metadata scrubbed" : "Clean · Ready"),
                     !report.ready ? .blocked : .ready
                 ).fixedSize()
@@ -1030,7 +1010,7 @@ struct PoidhBrowser: View {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: "#\(claim.id) · \(claim.name)").font(.callout.weight(.medium))
-                            if claim.accepted { StatusPill("Winner", .ready).fixedSize() }
+                            if claim.accepted { CalmStatusLabel("Winner", .ready).fixedSize() }
                         }
                         if !claim.description.isEmpty {
                             Text(verbatim: claim.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
@@ -1220,12 +1200,12 @@ struct PoidhBrowser: View {
     @ViewBuilder
     private func stagePill(_ bounty: PoidhBounty, now: Date) -> some View {
         if bounty.detailUnavailable {
-            StatusPill("Unavailable", .attention).fixedSize()
+            CalmStatusLabel("Unavailable", .attention).fixedSize()
         } else if bounty.stage == .voting, let deadline = bounty.voteDeadline {
             VoteStatus(deadline: deadline, tickNow: now)
         } else {
             let tone: Tone = bounty.stage == .open ? .working : (bounty.stage == .accepted ? .ready : .off)
-            StatusPill(bounty.stage.rawValue, tone).fixedSize()
+            CalmStatusLabel(bounty.stage.rawValue, tone).fixedSize()
         }
     }
 
@@ -1303,7 +1283,7 @@ private struct VoteStatus: View {
 
     var body: some View {
         let current = max(now, tickNow)
-        StatusPill(current >= deadline ? "Vote ready to resolve" : "Voting", .attention)
+        CalmStatusLabel(current >= deadline ? "Vote ready to resolve" : "Voting", .attention)
             .fixedSize()
             .task(id: deadline) {
                 now = .now

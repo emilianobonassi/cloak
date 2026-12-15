@@ -96,7 +96,7 @@ struct ArkhaiAlkahestDealsSection: View {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
                         TMFlowLayout(spacing: 6) {
                             arkhaiVerbatimNote("Private Node Setup\(engineTag)\(specDealSuffix)", font: .callout.weight(.semibold), color: .primary)
-                            StatusPill(spec.allowed ? "Lease-Bounded" : "Blocked", spec.allowed ? .ready : .blocked)
+                            CalmStatusLabel(spec.allowed ? "Lease-Bounded" : "Blocked", spec.allowed ? .ready : .blocked)
                         }
                     } trailing: {
                         if ephemeralSpecOverride == nil {
@@ -123,7 +123,7 @@ struct ArkhaiAlkahestDealsSection: View {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
                         TMFlowLayout(spacing: 6) {
                             arkhaiVerbatimNote("Private Funding Plan\(planDealSuffix)", font: .callout.weight(.semibold), color: .primary)
-                            StatusPill("Exact Amount", .ready, symbol: "lock.shield")
+                            CalmStatusLabel("Exact Amount", .ready, symbol: "lock.shield")
                         }
                     } trailing: {
                         if fundingPlanOverride == nil {
@@ -156,19 +156,16 @@ struct ArkhaiAlkahestDealsSection: View {
                         .font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
                         .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
                     if deal.isLive {
-                        StatusPill(ArkhaiStore.networkTitle(deal.network), .working, symbol: "network")
+                        CalmStatusLabel(ArkhaiStore.networkTitle(deal.network), .working, symbol: "network")
                     }
                     if let st = ArkhaiDraft.cleanDisplay(deal.broadcastStatus), deal.isLive {
                         let tone: Tone = (st == "confirmed" || st == "reclaimed") ? .ready
                             : ((st == "reverted" || st == "approveReverted" || st == "reclaimReverted") ? .blocked : .attention)
-                        StatusPill(ArkhaiStore.broadcastStatusDisplay(st), tone)
+                        CalmStatusLabel(ArkhaiStore.broadcastStatusDisplay(st), tone)
                     }
                     if let src = ArkhaiDraft.cleanDisplay(deal.proposalSource) {
                         let badgeSrc = src.count > 32 ? "\(src.prefix(31))…" : src
-                        Text(verbatim: "Via \u{2068}\(badgeSrc)\u{2069}")
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule()).help("Proposed by \(src)")
+                        CalmStatusLabel("Via \u{2068}\(badgeSrc)\u{2069}", .off, sep: true).help("Proposed by \(src)")
                     }
                 }
             } trailing: {
@@ -341,16 +338,16 @@ struct ArkhaiAgentsFabricSection: View {
                 let totalTokens = tokenOverflow ? Int.max : tokenSum
                 let spendUSD = Double(summary.totalChargedMicroUSD) / 1_000_000.0
                 TMFlowLayout(spacing: 6) {
-                    StatusPill(
+                    CalmStatusLabel(
                         summary.requestCount > 0 ? ArkhaiDraft.plural(summary.requestCount, singular: "Incognito request") : "Cloak Incognito · Idle",
                         summary.requestCount > 0 ? .working : .off,
                         symbol: "eye.slash"
                     )
                     if summary.teeVerifiedCount > 0 {
-                        StatusPill("\(ArkhaiDraft.grouped(summary.teeVerifiedCount)) TEE verified", .ready, symbol: "checkmark.shield")
+                        CalmStatusLabel("\(ArkhaiDraft.grouped(summary.teeVerifiedCount)) TEE verified", .ready, symbol: "checkmark.shield")
                     }
-                    if totalTokens > 0 { StatusPill("\(ArkhaiDraft.grouped(totalTokens)) tokens", .off) }
-                    if summary.totalChargedMicroUSD > 0 { StatusPill(String(format: "$%.4f", spendUSD), .off) }
+                    if totalTokens > 0 { CalmStatusLabel("\(ArkhaiDraft.grouped(totalTokens)) tokens", .off) }
+                    if summary.totalChargedMicroUSD > 0 { CalmStatusLabel(String(format: "$%.4f", spendUSD), .off) }
                 }
             }
             DisclosureGroup("MCP Endpoint & Tools (6)", isExpanded: $showMcpDetails) {
@@ -360,8 +357,8 @@ struct ArkhaiAgentsFabricSection: View {
                         .environment(\.layoutDirection, .leftToRight).textSelection(.enabled)
                     TMFlowLayout(spacing: 6) {
                         ForEach(Self.mcpTools, id: \.self) { tool in
-                            Text(verbatim: tool).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle)
-                                .padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.06), in: Capsule())
+                            Text(verbatim: tool).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                .padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 .environment(\.layoutDirection, .leftToRight).help(tool)
                         }
                     }
@@ -385,7 +382,7 @@ struct ArkhaiAgentsFabricSection: View {
                             TMFlowLayout(spacing: 6) {
                                 Text(verbatim: propTitle).font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
                                     .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
-                                if prop.isRemote { StatusPill("Remote", .working) }
+                                if prop.isRemote { CalmStatusLabel("Remote", .working) }
                             }
                         } trailing: {
                             Text(verbatim: ArkhaiDraft.usd(Int(clamping: prop.totalCents))).font(.callout.weight(.semibold)).monospacedDigit().fixedSize()

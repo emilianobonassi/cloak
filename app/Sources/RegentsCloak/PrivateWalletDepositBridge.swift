@@ -491,7 +491,7 @@ struct FundedWorkCloudWalletsSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(verbatim: w.label).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(w.label)
-                                ShieldedWalletPill(words: w.category, color: w.category == "Work" ? .green : .blue).fixedSize()
+                                Text(verbatim: "· \(w.category)").font(.caption).foregroundStyle(.secondary).fixedSize()
                             }
                             if let addr = w.address { Text(ShieldedWalletAddress.short(addr)).font(.caption2.monospaced()).foregroundStyle(.secondary) }
                         }

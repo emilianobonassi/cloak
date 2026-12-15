@@ -216,26 +216,26 @@ private struct DarkbloomSetupSection: View {
                     } else {
                         switch mode.state {
                         case .notSetUp:
-                            StatusPill("Not installed", .off)
+                            CalmStatusLabel("Not installed", .off)
                             if networkServingAllowed {
                                 Button("Install Verified Darkbloom") { mode.installVerifiedRuntime() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             }
                             Button("Check Again") { mode.open() }.controlSize(.small).fixedSize()
                         case .needsUpdate(let version):
                             let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
-                            StatusPill("Update needed", .attention).tip("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; Cloak requires 0.10.16 or later.")
+                            CalmStatusLabel("Update needed", .attention).tip("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; Cloak requires 0.10.16 or later.")
                             if networkServingAllowed {
                                 Button("Install Update") { mode.installVerifiedRuntime() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             }
                             Button("Check Again") { mode.open() }.controlSize(.small).fixedSize()
                         case .notConnected:
-                            StatusPill("Not connected", .off)
+                            CalmStatusLabel("Not connected", .off)
                             InfoButton("About Connect", hint: Self.connectBullets.joined(separator: " ")) { BulletNote(bullets: Self.connectBullets) }
                             Button("Connect") { mode.connect() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         case .failed(let failure):
                             DarkbloomFailureBadge(failure: failure)
                             SymbolButton("Try Again", symbol: "arrow.clockwise") { mode.open() }.overhanging()
-                        default: StatusPill("Checking", .working)
+                        default: CalmStatusLabel("Checking", .working)
                         }
                     }
                 }
@@ -264,13 +264,13 @@ private struct DarkbloomSetupSection: View {
     @ViewBuilder
     private func installStatusPill(_ progress: DarkbloomInstallProgress) -> some View {
         switch progress {
-        case .checking: StatusPill("Checking release", .working)
+        case .checking: CalmStatusLabel("Checking release", .working)
         case .downloading(let p):
             let pct = p.flatMap { $0.isFinite ? min(max($0, 0), 1).formatted(.percent.precision(.fractionLength(0))) : nil }
-            StatusPill(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
-        case .verifying: StatusPill("Verifying signature", .working)
-        case .staging: StatusPill("Installing", .working)
-        case .installed(let v): StatusPill("Installed \(v)", .ready)
+            CalmStatusLabel(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
+        case .verifying: CalmStatusLabel("Verifying signature", .working)
+        case .staging: CalmStatusLabel("Installing", .working)
+        case .installed(let v): CalmStatusLabel("Installed \(v)", .ready)
         }
     }
 
@@ -311,7 +311,7 @@ struct DarkbloomFailureBadge: View {
     let failure: DarkbloomFailure
     var body: some View {
         HStack(spacing: 2) {
-            StatusPill(failure.words, .blocked)
+            CalmStatusLabel(failure.words, .blocked)
             if let detail = failure.detail { InfoButton("About \(failure.words)", note: detail) }
         }
     }
@@ -375,7 +375,7 @@ private struct DarkbloomResourceLimitsSection: View {
                 HStack(spacing: 6) {
                     Label("In Use", systemImage: "laptopcomputer").font(.subheadline.weight(.semibold))
                     Spacer(minLength: 0)
-                    if inUsePaused { StatusPill("Network paused", .off) }
+                    if inUsePaused { CalmStatusLabel("Network paused", .off) }
                     else { Text(mode.supportsComputeCap ? "Up to \(settings.servingInUseComputePercent)% · \(effectiveInUseRAMGB) GB" : "Active · \(effectiveInUseRAMGB) GB RAM").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
                 }
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
@@ -504,7 +504,7 @@ private struct DarkbloomNetworksSection: View {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
                         HStack(spacing: 6) {
                             Text(network.name).fontWeight(.medium)
-                            StatusPill(network.status.rawValue, network.status == .active ? .ready : .off, truncatable: false)
+                            CalmStatusLabel(network.status.rawValue, network.status == .active ? .ready : .off, truncatable: false)
                         }
                     } trailing: {
                         TMFlowLayout(spacing: 6) {

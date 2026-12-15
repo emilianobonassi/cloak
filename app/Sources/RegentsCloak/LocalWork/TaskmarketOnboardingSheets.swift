@@ -32,11 +32,11 @@ struct CombinedLegalTosView: View {
             AdaptiveSplitRow(alignment: .top, trailingWrap: .trailing) {
                 TMFlowLayout(spacing: 6) {
                     if let version { Text(verbatim: "Version \(version)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(version) }
-                    if isDraft { StatusPill("Draft · Counsel Review", .off) }
-                    else if st?.accepted == true { StatusPill("Accepted", .ready) }
-                    else { StatusPill("Signature Required", .attention) }
-                    if allVerified { StatusPill("SHA-256 Verified", .ready, symbol: "checkmark.shield") }
-                    if doc?.fromCache == true { StatusPill("Offline Cache", .off) }
+                    if isDraft { CalmStatusLabel("Draft · Counsel Review", .off, sep: version != nil) }
+                    else if st?.accepted == true { CalmStatusLabel("Accepted", .ready, sep: version != nil) }
+                    else { CalmStatusLabel("Signature Required", .attention, sep: version != nil) }
+                    if allVerified { CalmStatusLabel("SHA-256 Verified", .ready, symbol: "checkmark.shield", sep: true) }
+                    if doc?.fromCache == true { CalmStatusLabel("Offline Cache", .off, sep: true) }
                 }
             } trailing: {
                 if store.loadingLegalDoc { ProgressView().controlSize(.small).fixedSize() }
@@ -150,7 +150,6 @@ struct CombinedLegalTosView: View {
 /// Single-modal First-Time Taskmarket Setup Tour: Welcome & Work↔Cloud↔Private flow → Base Wallet → Network & Enable → Combined Legal ToS.
 struct TaskmarketTourSheet: View {
     @Bindable var store: TaskmarketStore; var onExternalURL: ((URL) -> Void)? = nil; @State private var step = 0; @State private var showKeyImport = false
-    @ScaledMetric(relativeTo: .caption2) private var stepBadgeSize: CGFloat = 18
     @ScaledMetric(relativeTo: .title3) private var tourIconWidth: CGFloat = 24
     private let stepTitles = ["Welcome", "Base Wallet", "Network", "Legal Terms"]
     private var tourBusyOrDirty: Bool { store.isBusy || !store.importKeyHex.isEmpty }
@@ -162,18 +161,14 @@ struct TaskmarketTourSheet: View {
             : (!store.legalHumanConfirmed ? "Check the agreement box above first." : nil))
         ActionSheetChrome(title: "Set Up Taskmarket", subtitle: "Step \(step + 1) of \(stepTitles.count) · \(stepTitles[step])", symbol: "briefcase.fill", width: 640, minWidth: 320, minHeight: 420, height: 610, onDismissRequest: { if !tourBusyOrDirty { store.activeSheet = nil } }) {
             VStack(spacing: 0) {
-                TMFlowLayout(spacing: 6) {
+                AdaptiveSegmentedPicker(title: "Setup Step", selection: $step, fixedSegmented: false) {
                     ForEach(stepTitles.indices, id: \.self) { idx in
-                        Button { step = idx } label: {
-                            HStack(spacing: 5) {
-                                Text("\(idx + 1)").font(.caption2.weight(.bold).monospacedDigit()).frame(width: stepBadgeSize, height: stepBadgeSize)
-                                    .background(idx <= step ? Color.accentColor : Color.primary.opacity(0.12), in: Circle())
-                                    .foregroundStyle(idx <= step ? Color.white : Color.secondary)
-                                Text(stepTitles[idx]).font(.caption.weight(idx == step ? .semibold : .regular)).foregroundStyle(idx == step ? .primary : .secondary).lineLimit(1).help(stepTitles[idx])
-                            }.padding(.horizontal, 8).padding(.vertical, 4).background(idx == step ? Color.accentColor.opacity(0.10) : Color.clear, in: Capsule())
-                        }.buttonStyle(.plain)
+                        Text("\(idx + 1). \(stepTitles[idx])").monospacedDigit().tag(idx)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 10)
+                }
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).padding(.vertical, 10)
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -248,7 +243,7 @@ struct TaskmarketTourSheet: View {
                         }.frame(minWidth: 0, alignment: .leading)
                     }
                 } trailing: {
-                    StatusPill(store.snap?.walletStatus?.secretBacking ?? "Keychain", .ready)
+                    CalmStatusLabel(store.snap?.walletStatus?.secretBacking ?? "Keychain", .ready)
                 }.padding(12).background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
                 Text("Choose a Base wallet for Taskmarket").font(.headline).fixedSize(horizontal: false, vertical: true)
@@ -270,7 +265,7 @@ struct TaskmarketTourSheet: View {
                                 Text(verbatim: cand.address).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(cand.address)
                             }.frame(minWidth: 0, alignment: .leading)
                         } trailing: {
-                            if isActive { StatusPill("Selected", .ready).fixedSize() }
+                            if isActive { CalmStatusLabel("Selected", .ready, truncatable: false) }
                             else { Button("Use This Wallet") { Task { await store.reuseExistingCloakBaseWallet(cand) } }.controlSize(.small).disabled(store.isBusy).fixedSize() }
                         }.padding(10).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }

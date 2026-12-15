@@ -100,16 +100,16 @@ struct AntseedColonySection: View {
 
     @ViewBuilder private var phase: some View {
         switch worker.phase {
-        case .idle: StatusPill("Off", .off)
-        case .starting: StatusPill("Checking setup", .working)
-        case .connecting: StatusPill("Connecting", .working)
-        case .waiting: StatusPill("Awaiting pool", .working)
-        case .sharing: StatusPill("Service accepted", .ready)
-        case .retrying: StatusPill("Reconnecting", .working)
-        case .stopping: StatusPill("Stopping", .working)
-        case .stopUnconfirmed: StatusPill("Stop unconfirmed", .blocked)
-        case .stopped: StatusPill("Stopped", .off)
-        case .failed: StatusPill("Failed", .blocked)
+        case .idle: CalmStatusLabel("Off", .off)
+        case .starting: CalmStatusLabel("Checking setup", .working)
+        case .connecting: CalmStatusLabel("Connecting", .working)
+        case .waiting: CalmStatusLabel("Awaiting pool", .working)
+        case .sharing: CalmStatusLabel("Service accepted", .ready)
+        case .retrying: CalmStatusLabel("Reconnecting", .working)
+        case .stopping: CalmStatusLabel("Stopping", .working)
+        case .stopUnconfirmed: CalmStatusLabel("Stop unconfirmed", .blocked)
+        case .stopped: CalmStatusLabel("Stopped", .off)
+        case .failed: CalmStatusLabel("Failed", .blocked)
         }
     }
 
@@ -118,8 +118,8 @@ struct AntseedColonySection: View {
             LabeledContent("Antseed") {
                 TMFlowLayout(spacing: 8) {
                     if worker.checking { ProgressView().controlSize(.small).accessibilityLabel("Checking worker") }
-                    else if let issue = worker.installation { StatusPill(issue.words, .attention) }
-                    else if worker.installed { StatusPill("Installed", .ready) }
+                    else if let issue = worker.installation { CalmStatusLabel(issue.words, .attention) }
+                    else if worker.installed { CalmStatusLabel("Installed", .ready) }
                     Button("Check Again") { Task { await worker.checkInstallation() } }
                         .disabled(worker.checking).fixedSize().accessibilityIdentifier("colony.check")
                 }
@@ -148,7 +148,7 @@ struct AntseedColonySection: View {
                 if let chat, chosen != chat {
                     Button("Use Chat Model") { worker.plan.modelID = chat.id }
                         .fixedSize().help("\(chat.model) · \(chat.server)").accessibilityIdentifier("colony.chat")
-                } else if chosen != nil && chosen == chat { StatusPill("Chat model", .ready) }
+                } else if chosen != nil && chosen == chat { CalmStatusLabel("Chat model", .ready) }
             }
             let openBtn = Button("Open Models", action: openModels).fixedSize()
             let refreshBtn = Button(refreshing ? "Refreshing…" : "Refresh") {

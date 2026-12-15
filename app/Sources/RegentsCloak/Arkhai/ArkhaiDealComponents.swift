@@ -179,8 +179,8 @@ struct ArkhaiOfferComparisonCard: View {
                     if row.id > 0 {
                         Text(verbatim: heading).font(.callout.weight(.semibold)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
-                    StatusPill(status.0, status.1, symbol: status.2)
-                    if let exp = expiryPill { StatusPill(exp.0, exp.1, symbol: "clock") }
+                    CalmStatusLabel(status.0, status.1, symbol: status.2)
+                    if let exp = expiryPill { CalmStatusLabel(exp.0, exp.1, symbol: "clock") }
                 }
             } trailing: {
                 if let total = row.total {
@@ -297,9 +297,9 @@ struct AlkahestLifecycleRail: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(title), \(done ? "completed" : (current ? "current step" : "upcoming"))")
             }
-            if stage == "disputed" { StatusPill("Disputed · Reclaimable", .blocked, symbol: "exclamationmark.octagon.fill") }
-            if stage == "reclaimable" { StatusPill("Expired · Reclaimable", .attention, symbol: "arrow.uturn.backward.circle.fill") }
-            if stage == "reclaimed" { StatusPill("Reclaimed · $0 Loss", .ready, symbol: "checkmark.shield.fill") }
+            if stage == "disputed" { CalmStatusLabel("Disputed · Reclaimable", .blocked, symbol: "exclamationmark.octagon.fill") }
+            if stage == "reclaimable" { CalmStatusLabel("Expired · Reclaimable", .attention, symbol: "arrow.uturn.backward.circle.fill") }
+            if stage == "reclaimed" { CalmStatusLabel("Reclaimed · $0 Loss", .ready, symbol: "checkmark.shield.fill") }
         }
         .padding(.vertical, 2)
     }
@@ -317,7 +317,7 @@ struct HardwareTruthScorecard: View {
         let hiddenReasons = max(0, report.failureReasons.count - visibleReasons.count)
         VStack(alignment: .leading, spacing: 7) {
             TMFlowLayout(spacing: 6) {
-                StatusPill(report.passed ? "Hardware Verified" : "Hardware Mismatch", report.passed ? .ready : .blocked, symbol: report.passed ? "checkmark.shield.fill" : "xmark.shield.fill")
+                CalmStatusLabel(report.passed ? "Hardware Verified" : "Hardware Mismatch", report.passed ? .ready : .blocked, symbol: report.passed ? "checkmark.shield.fill" : "xmark.shield.fill")
                 arkhaiVerbatimNote("\(ArkhaiDraft.grouped(Int(report.deliveredCount))) × \(deliveredGpu) · \(ArkhaiDraft.grouped(Int(report.deliveredVramGb))) GB VRAM", color: .primary)
             }
             arkhaiVerbatimNote("Expected \(ArkhaiDraft.grouped(Int(report.promisedCount))) × \(report.promisedGpu) (≥ \(ArkhaiDraft.grouped(Int(report.promisedMinVramGb))) GB/GPU)\(report.eccEnabled.map { " · ECC \($0 ? "On" : "Off")" } ?? "")\(report.nvlinkGbps.map { " · NVLink \(ArkhaiDraft.grouped(Int($0))) GB/s" } ?? "")\(report.tflops.map { " · \(ArkhaiDraft.grouped(Int($0))) TFLOPS" } ?? "")")
@@ -362,7 +362,7 @@ struct LocalVsBurstRouterCard: View {
             } trailing: {
                 HStack(spacing: 6) {
                     if isEvaluating { ProgressView().controlSize(.small).scaleEffect(0.75) }
-                    StatusPill("\(MacHardwareProfile.current.memoryGiB) GB System Memory", .off, symbol: "cpu")
+                    CalmStatusLabel("\(MacHardwareProfile.current.memoryGiB) GB System Memory", .off, symbol: "cpu")
                 }
             }
             TMFlowLayout(spacing: 6) {
@@ -387,7 +387,7 @@ struct LocalVsBurstRouterCard: View {
                             AdaptiveSplitRow(spacing: 8, verticalSpacing: 3, minSpacer: 4) {
                                 TMFlowLayout(spacing: 6) {
                                     arkhaiVerbatimNote(rail.title, font: .callout.weight(rail.recommended ? .semibold : .medium), color: rail.eligible ? .primary : .secondary)
-                                    if rail.recommended { StatusPill("Recommended", .ready, symbol: "sparkles") }
+                                    if rail.recommended { CalmStatusLabel("Recommended", .ready, symbol: "sparkles") }
                                 }
                             } trailing: {
                                 Text(verbatim: rail.estimatedTotalCents == 0 ? "$0" : ArkhaiDraft.usd(Int(clamping: rail.estimatedTotalCents)))
@@ -418,7 +418,7 @@ struct LocalVsBurstRouterCard: View {
                             Button("Use \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue)") { onApplyRecommended(gpu, count) }
                                 .buttonStyle(.cloakProminent).controlSize(.small).monospacedDigit()
                             if let appliedNotice {
-                                StatusPill(appliedNotice, .ready, symbol: "checkmark.circle.fill")
+                                CalmStatusLabel(appliedNotice, .ready, symbol: "checkmark.circle.fill")
                             }
                         }.padding(.top, 2)
                     }
@@ -461,7 +461,7 @@ struct ArkhaiEscrowSheet: View {
             maxHeight: 620,
             onDismissRequest: { if !isBusy { onClose() } }
         ) {
-            StatusPill(isLive ? ArkhaiStore.networkTitle(deal.network) : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
+            CalmStatusLabel(isLive ? ArkhaiStore.networkTitle(deal.network) : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
         } content: {
             Form {
                 if let errorMessage {
@@ -475,7 +475,7 @@ struct ArkhaiEscrowSheet: View {
                         Text(verbatim: "Terms confirmation").foregroundStyle(.secondary)
                     } trailing: {
                         if stepADone {
-                            StatusPill("Confirmed", .ready, symbol: "checkmark.circle.fill")
+                            CalmStatusLabel("Confirmed", .ready, symbol: "checkmark.circle.fill")
                         } else {
                             Button(action: onApproveStepA) {
                                 ArkhaiBusyLabel(title: "Confirm Terms", busyTitle: "Confirming…", isBusy: isBusy)

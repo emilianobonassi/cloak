@@ -1653,10 +1653,10 @@ struct ShieldedWalletProblemText: View {
     }
 }
 struct ShieldedWalletPill: View {
-    let words: String; let color: Color; var flexible = false; @Environment(\.colorScheme) private var scheme
-    static var testFunds: Self { Self(words: "Test funds", color: .purple) }
-    private var ink: Color { (color == .secondary || color == .gray) ? .secondary : (scheme == .dark ? color.mix(with: .white, by: 0.25) : color.mix(with: .black, by: 0.38)) }
-    var body: some View { Text(verbatim: words).font(.caption2.weight(.semibold)).lineLimit(1).truncationMode(.tail).foregroundStyle(ink).padding(.horizontal, 7).padding(.vertical, 2).background(color.opacity(scheme == .dark ? 0.22 : 0.14), in: Capsule()).fixedSize(horizontal: !flexible, vertical: true).help(words) }
+    let words: String; let color: Color; var flexible = false; var sep = false
+    static var testFunds: Self { Self(words: "Test funds", color: .orange) }
+    private var tone: Tone { color == .green ? .ready : color == .blue ? .working : color == .orange ? .attention : color == .red ? .blocked : .off }
+    var body: some View { CalmStatusLabel(words, tone, truncatable: flexible, sep: sep) }
 }
 struct ShieldedCopyButton: View {
     let text: String; var sensitive = false; var label: String? = nil; var accessibilityCopyLabel: String? = nil

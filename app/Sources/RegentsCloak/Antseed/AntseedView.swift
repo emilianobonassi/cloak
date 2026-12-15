@@ -80,7 +80,7 @@ struct AntseedView: View {
                             let state = mode.state(of: role)
                             LabeledContent(role.rawValue.capitalized) {
                                 TMFlowLayout(spacing: 8) {
-                                    StatusPill(state)
+                                    CalmStatusLabel(state)
                                     Button("Stop", role: .destructive) { Task { await mode.stop(role) } }
                                         .disabled(state == .stopping).fixedSize()
                                 }.controlSize(.small)
@@ -324,17 +324,17 @@ struct AntseedSetupSection: View {
         Section("Setup") {
             switch mode.setup {
             case .missing:
-                status(StatusPill("Not installed", .off))
+                status(CalmStatusLabel("Not installed", .off))
                 Text("Antseed is a separate install. It needs Node.js 20 or newer. Run this in Terminal, then check again.")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.installCommand)
             case .outdated(let version):
-                status(StatusPill("Update needed", .attention))
+                status(CalmStatusLabel("Update needed", .attention))
                 Text(verbatim: "Version \(version) is installed. Cloak needs \(Antseed.oldest.map(String.init).joined(separator: ".")) or newer. Run this in Terminal, then check again.")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.updateCommand)
             case .unreadable(let failure):
-                status(StatusPill("Can't start", .blocked))
+                status(CalmStatusLabel("Can't start", .blocked))
                 if let detail = failure.detail { Text(verbatim: detail).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 Text("Reinstall Antseed in Terminal, then check again.")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -345,10 +345,10 @@ struct AntseedSetupSection: View {
         }
     }
 
-    private func status(_ pill: StatusPill) -> some View {
+    private func status(_ label: CalmStatusLabel) -> some View {
         LabeledContent("Antseed") {
             TMFlowLayout(spacing: 8) {
-                pill
+                label
                 Button("Check Again") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
             }
         }
@@ -372,8 +372,8 @@ private struct AntseedWalletRows: View {
                         .tip(address).accessibilityLabel(address)
                     CopyButton("Copy Address", text: address)
                 }
-            case .missing: StatusPill("No wallet yet", .off)
-            case .locked: StatusPill("Locked", .attention)
+            case .missing: CalmStatusLabel("No wallet yet", .off)
+            case .locked: CalmStatusLabel("Locked", .attention)
             case .unknown:
                 if mode.readingWallet { ProgressView().controlSize(.small).accessibilityLabel("Reading wallet") }
                 else { Button("Try Again") { Task { await mode.recheck() } }.controlSize(.small).fixedSize() }
@@ -428,15 +428,16 @@ private struct AntseedActivitySection: View {
         AntseedAdaptiveRow(alignment: .firstTextBaseline) {
             Text(verbatim: entry.title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(entry.title)
         } trailing: {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(verbatim: AntseedFormat.timestamp(entry.startedAt)).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                StatusPill(entry.state)
+                Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                CalmStatusLabel(entry.state)
             }
         }
     }
 }
 
-extension StatusPill {
+extension CalmStatusLabel {
     init(_ state: AntseedMode.Entry.State) {
         switch state { case .running: self.init("Working", .working); case .succeeded: self.init("Done", .ready); case .failed: self.init("Failed", .blocked) }
     }
@@ -452,7 +453,7 @@ extension StatusPill {
 /// The newest matching press, shown beside the button that started it.
 struct AntseedPressPill: View {
     let mode: AntseedMode; let matches: (AntseedAction) -> Bool
-    var body: some View { if let entry = mode.activity.first(where: { $0.owner == mode.wallet && matches($0.action) }) { StatusPill(entry.state) } }
+    var body: some View { if let entry = mode.activity.first(where: { $0.owner == mode.wallet && matches($0.action) }) { CalmStatusLabel(entry.state) } }
 }
 
 struct AntseedProcessRow: View {
@@ -467,9 +468,11 @@ struct AntseedProcessRow: View {
         LabeledContent(role == .dashboard ? "Dashboard" : "Antseed") {
             TMFlowLayout(spacing: 8) {
                 if role == .seller && state == .on && mode.sellerStatus?.health?.running != true {
-                    StatusPill("Process only", .attention)
-                } else { StatusPill(state) }
-                if role == .seller && mode.servingActive && mode.sellerPaymentsOff { StatusPill("Payments off", .off) }
+                    CalmStatusLabel("Process only", .attention)
+                } else { CalmStatusLabel(state) }
+                if role == .seller && mode.servingActive && mode.sellerPaymentsOff {
+                    Text("· Payments off").font(.caption).foregroundStyle(.secondary)
+                }
                 switch state {
                 case .off: Button(verb, action: start).buttonStyle(.cloakProminent).disabled(!canStart).fixedSize()
                 case .starting, .on: Button("Stop") { Task { await mode.stop(role) } }.fixedSize()
@@ -491,7 +494,7 @@ struct AntseedFailureRow: View {
         VStack(alignment: .leading, spacing: 4) {
             let button = Button(action, action: retry).controlSize(.small).fixedSize().disabled(actionDisabled)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { StatusPill(failure.words, .blocked); Spacer(minLength: 8); button }
+                HStack(spacing: 8) { CalmStatusLabel(failure.words, .blocked); Spacer(minLength: 8); button }
                 VStack(alignment: .leading, spacing: 6) {
                     Text(verbatim: failure.words).fontWeight(.medium).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     button

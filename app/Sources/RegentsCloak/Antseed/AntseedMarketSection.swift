@@ -449,8 +449,8 @@ struct AntseedMarketSection: View {
     }
 
     @ViewBuilder private func price(_ offer: Offer) -> some View {
-        if offer.free { StatusPill("Free", .ready) }
-        else if offer.hasPricedUnits { StatusPill("Unit pricing", .off) }
+        if offer.free { CalmStatusLabel("Free", .ready) }
+        else if offer.hasPricedUnits { Text("Unit pricing").font(.caption).foregroundStyle(.secondary) }
         else if let cost = browser.load.cost(offer) { Text(verbatim: AntseedFormat.usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75).fixedSize() }
         else { Text("—").accessibilityLabel("No estimate") }
     }
@@ -537,7 +537,7 @@ struct AntseedMarketSection: View {
                 }
             }
             if trust?.washFlagged == true {
-                StatusPill("Wash-activity flagged", .attention)
+                CalmStatusLabel("Wash-activity flagged", .attention)
             }
             LabeledContent("Reputation") {
                 let score = (trust?.score ?? offer.sellerOnChainReputationScore).flatMap { $0.isFinite ? $0 : nil }
@@ -576,12 +576,10 @@ struct AntseedMarketSection: View {
             }
             if !tags.isEmpty {
                 TMFlowLayout(spacing: 6) {
-                    ForEach(Array(visibleTags.enumerated()), id: \.offset) { _, tag in
-                        Text(verbatim: tag).font(.caption).lineLimit(1).truncationMode(.tail)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(.quaternary.opacity(0.7), in: Capsule())
-                            .help(tag)
-                    }
+                    Text(verbatim: visibleTags.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if tags.count > 6 {
                         Button(showAllTags ? "Show fewer" : "+\((tags.count - 6).formatted()) more") {
                             if showAllTags { expandedTagOffers.remove(offer.key) } else { expandedTagOffers.insert(offer.key) }
@@ -626,7 +624,10 @@ struct AntseedSnapshotTime: View {
                         Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                     } else { Text("Time unknown").fixedSize(horizontal: false, vertical: true) }
                 }
-                if stale { StatusPill("Stale", .attention) }
+                if stale {
+                    Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
+                    CalmStatusLabel("Stale", .attention)
+                }
             }
         }
     }

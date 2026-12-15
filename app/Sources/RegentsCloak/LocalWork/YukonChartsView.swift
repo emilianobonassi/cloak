@@ -166,10 +166,10 @@ struct YukonTrialStripView: View {
         let sorted = trialsMs.filter { $0.isFinite && $0 > 0 }.sorted()
         let median = YukonExperiment.median(of: sorted)
         VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 8) {
-                StatusPill("Local Dev Estimate · Unverified", .attention).fixedSize()
-                StatusPill(thermalLabel, ProcessInfo.processInfo.thermalState == .nominal ? .ready : .attention).fixedSize()
-                if ProcessInfo.processInfo.isLowPowerModeEnabled { StatusPill("Low Power Mode", .attention).fixedSize() }
+            TMFlowLayout(spacing: 6) {
+                CalmStatusLabel("Local Dev Estimate · Unverified", .attention, truncatable: false)
+                CalmStatusLabel(thermalLabel, ProcessInfo.processInfo.thermalState == .nominal ? .ready : .attention, truncatable: false, sep: true)
+                if ProcessInfo.processInfo.isLowPowerModeEnabled { CalmStatusLabel("Low Power Mode", .attention, truncatable: false, sep: true) }
             }
             let trialsText = trialCountText(sorted.count)
             if let med = median, let lo = sorted.first, let hi = sorted.last {

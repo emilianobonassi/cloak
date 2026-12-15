@@ -355,10 +355,10 @@ private struct ArkhaiPlanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: "Arkhai SCM").font(.headline).fixedSize()
-                            StatusPill(isLive ? "Live · \(netTitle)" : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
-                            if let snap, snap.activeDealCount > 0 { StatusPill("\(ArkhaiDraft.grouped(snap.activeDealCount)) active", .working, symbol: "server.rack") }
-                            if let snap, snap.reclaimableDealCount > 0 { StatusPill("\(ArkhaiDraft.grouped(snap.reclaimableDealCount)) reclaimable", .attention, symbol: "arrow.uturn.backward.circle") }
-                            if let snap, snap.pendingProposalCount > 0 { StatusPill(ArkhaiDraft.plural(snap.pendingProposalCount, singular: "proposal"), .attention, symbol: "sparkles") }
+                            CalmStatusLabel(isLive ? "Live · \(netTitle)" : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
+                            if let snap, snap.activeDealCount > 0 { CalmStatusLabel("\(ArkhaiDraft.grouped(snap.activeDealCount)) active", .working, symbol: "server.rack") }
+                            if let snap, snap.reclaimableDealCount > 0 { CalmStatusLabel("\(ArkhaiDraft.grouped(snap.reclaimableDealCount)) reclaimable", .attention, symbol: "arrow.uturn.backward.circle") }
+                            if let snap, snap.pendingProposalCount > 0 { CalmStatusLabel(ArkhaiDraft.plural(snap.pendingProposalCount, singular: "proposal"), .attention, symbol: "sparkles") }
                         }
                         arkhaiVerbatimNote(subtitle, font: .callout)
                     }
@@ -530,7 +530,7 @@ private struct ArkhaiPlanner: View {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4) {
                 TMFlowLayout(spacing: 6) {
                     if let label = activeWalletLabel, let addr = activeWalletAddress {
-                        StatusPill("\(label) · \(addr.prefix(6))…\(addr.suffix(4))", .ready, symbol: "wallet.bifold")
+                        CalmStatusLabel("\(label) · \(addr.prefix(6))…\(addr.suffix(4))", .ready, symbol: "wallet.bifold")
                         Button {
                             Clipboard.copy(addr)
                             walletAddrCopiedAt = .now
@@ -541,8 +541,8 @@ private struct ArkhaiPlanner: View {
                         arkhaiVerbatimNote("No dedicated Arkhai Wallet set up yet.", font: .callout)
                     }
                     if let ws = activeWalletStatus {
-                        StatusPill(ws.usdcBalanceDisplay, .ready, symbol: "dollarsign.circle", truncatable: false)
-                        StatusPill(ws.ethBalanceDisplay, ws.hasMinimumGas ? .off : .attention, symbol: "fuelpump", truncatable: false)
+                        CalmStatusLabel(ws.usdcBalanceDisplay, .ready, symbol: "dollarsign.circle", truncatable: false)
+                        CalmStatusLabel(ws.ethBalanceDisplay, ws.hasMinimumGas ? .off : .attention, symbol: "fuelpump", truncatable: false)
                     }
                 }
             } trailing: {
@@ -628,7 +628,7 @@ private struct ArkhaiPlanner: View {
                                             Text(verbatim: "\u{2068}\(itemRef)\u{2069} · \(ArkhaiDraft.grouped(Int(item.gpuCount))) × \(item.gpu)")
                                                 .font(.callout.weight(.semibold)).monospacedDigit().lineLimit(3)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            if item.alkahestSupported { StatusPill("Alkahest Escrow", .ready, symbol: "checkmark.shield") }
+                                            if item.alkahestSupported { CalmStatusLabel("Alkahest Escrow", .ready, symbol: "checkmark.shield") }
                                         }
                                     } trailing: {
                                         Text(verbatim: "\(ArkhaiDraft.usd(Int(clamping: item.hourlyVmCents)))/hr")
@@ -883,9 +883,9 @@ private struct ArkhaiPlanner: View {
         Section("Other Compute Rails") {
             arkhaiVerbatimNote("Earn with idle Mac capacity across Cloak’s other rails without exposing private keys.", font: .callout)
             TMFlowLayout(spacing: 8) {
-                StatusPill("Arkhai · Estimate", .off, symbol: "server.rack")
-                StatusPill(parent.darkbloomRunning ? "Darkbloom · Serving" : "Darkbloom · Idle", parent.darkbloomRunning ? .ready : .off, symbol: "bolt.fill")
-                StatusPill(parent.antseedRunning ? "Antseed · Active" : "Antseed · Idle", parent.antseedRunning ? .ready : .off, symbol: "network")
+                CalmStatusLabel("Arkhai · Estimate", .off, symbol: "server.rack")
+                CalmStatusLabel(parent.darkbloomRunning ? "Darkbloom · Serving" : "Darkbloom · Idle", parent.darkbloomRunning ? .ready : .off, symbol: "bolt.fill")
+                CalmStatusLabel(parent.antseedRunning ? "Antseed · Active" : "Antseed · Idle", parent.antseedRunning ? .ready : .off, symbol: "network")
             }
             if let openTab = parent.onOpenWorkTab {
                 TMFlowLayout(spacing: 8) {

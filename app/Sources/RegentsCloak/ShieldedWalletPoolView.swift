@@ -38,7 +38,7 @@ struct ShieldedWalletPoolView: View {
                 Text(snapshot?.isPrivacyPoolsV2 == true ? "Privacy Pools Explorer" : "Pool Explorer").font(.headline)
                 if let snapshot {
                     if snapshot.isStale(nowUnix: nowUnix) {
-                        ShieldedWalletPill(words: "Stale", color: .orange)
+                        ShieldedWalletPill(words: "Stale", color: .orange, sep: true)
                         InfoButton("Stale pool statistics", note: "These counts are older than \(formatCutOff(snapshot.staleAfterSeconds)). Amount suggestions are paused until pool statistics are refreshed.")
                     } else {
                         let blk = snapshot.asOfBlock > 0 ? " · block \(snapshot.asOfBlock.formatted())" : ""
@@ -186,7 +186,7 @@ struct ShieldedWalletPoolView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
                     Text(title).font(.caption.weight(.semibold)).monospacedDigit()
-                    if let badge { Text(badge).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 1).overlay(Capsule().strokeBorder(Color.secondary.opacity(0.35))) }
+                    if let badge { Text(verbatim: "· \(badge)").font(.caption2).foregroundStyle(.secondary) }
                 }
                 if let progress {
                     HStack(spacing: 5) {
@@ -369,7 +369,7 @@ struct ShieldedPrivacyChecksCard: View {
                 AdaptiveSplitRow(spacing: 6, verticalSpacing: 5, minSpacer: 6) {
                     HStack(spacing: 6) {
                         ShieldedWalletPill(words: label, color: tint).fixedSize()
-                        if let waitLabel { ShieldedWalletPill(words: waitLabel, color: .orange).fixedSize() }
+                        if let waitLabel { ShieldedWalletPill(words: waitLabel, color: .orange, sep: true).fixedSize() }
                     }
                 } trailing: {
                     if let safe = report.suggestedSafeAmount, let onSelectAmount {
@@ -628,7 +628,7 @@ private struct ShieldedNoteRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: note.lockReason.systemImage).font(.callout).foregroundStyle(showsPill ? statusColor : .secondary).accessibilityHidden(true)
                     Text(note.formattedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
-                    if showsPill { ShieldedWalletPill(words: note.lockReason.shortTitle, color: statusColor, flexible: true) }
+                    if showsPill { ShieldedWalletPill(words: note.lockReason.shortTitle, color: statusColor, flexible: true, sep: true) }
                 }
             } trailing: {
                 HStack(spacing: 4) {
@@ -670,15 +670,17 @@ struct ShieldedWalletActivityView: View {
             }
             if let errorMessage { ShieldedWalletProblemText(message: errorMessage) }
             if let snapshot {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ActivityFilterChip(title: "All", count: snapshot.entries.count, isSelected: selectedFilter == nil) { selectedFilter = nil }
-                        ForEach(ShieldedActionKind.allCases) { k in
-                            let c = snapshot.entries.count { $0.kind == k }
-                            if c > 0 || selectedFilter == k { ActivityFilterChip(title: k.title, count: c, isSelected: selectedFilter == k) { selectedFilter = k } }
+                AdaptiveSegmentedPicker(title: "Filter activity by type", selection: $selectedFilter, fixedSegmented: false) {
+                    Text("All (\(snapshot.entries.count.formatted()))").monospacedDigit().tag(ShieldedActionKind?.none)
+                    ForEach(ShieldedActionKind.allCases) { k in
+                        let c = snapshot.entries.count { $0.kind == k }
+                        if c > 0 || selectedFilter == k {
+                            Text("\(k.title) (\(c.formatted()))").monospacedDigit().tag(ShieldedActionKind?.some(k))
                         }
-                    }.padding(.vertical, 1)
-                }.accessibilityLabel("Filter activity by type")
+                    }
+                }
+                .controlSize(.small)
+                .accessibilityLabel("Filter activity by type")
                 let entries = filteredEntries
                 if entries.isEmpty {
                     Text(selectedFilter == nil ? "No shielded activity recorded yet." : "No \(selectedFilter!.title.lowercased()) entries.").font(.callout).foregroundStyle(.secondary).padding(.vertical, 8)
@@ -702,19 +704,6 @@ struct ShieldedWalletActivityView: View {
     }
 }
 
-private struct ActivityFilterChip: View {
-    let title: String; let count: Int; let isSelected: Bool; let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if isSelected { Image(systemName: "checkmark").font(.caption2.weight(.semibold)).accessibilityHidden(true) }
-                Text(title); Text(count.formatted()).monospacedDigit().foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
-            }.font(.caption.weight(isSelected ? .semibold : .regular)).foregroundStyle(isSelected ? Color.white : .primary)
-                .padding(.horizontal, 10).padding(.vertical, 4).background(isSelected ? Color.accentColor : Color.primary.opacity(0.06), in: Capsule())
-        }.buttonStyle(.plain).accessibilityAddTraits(isSelected ? [.isSelected] : []).accessibilityLabel("\(title), \(count.formatted()) \(count == 1 ? "entry" : "entries")")
-    }
-}
-
 private struct ShieldedActivityRow: View {
     let entry: ShieldedActivityEntry
     private var statusColor: Color { switch entry.status { case .confirmed: .green; case .poiStandby, .pending: .orange; case .failed: .red } }
@@ -725,7 +714,7 @@ private struct ShieldedActivityRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: entry.kind.systemImage).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
                     Text(entry.kind.title).font(.body.weight(.medium))
-                    if entry.status != .confirmed { ShieldedWalletPill(words: entry.status.title, color: statusColor, flexible: true) }
+                    if entry.status != .confirmed { ShieldedWalletPill(words: entry.status.title, color: statusColor, flexible: true, sep: true) }
                 }
             } trailing: {
                 Text(entry.formattedSignedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()

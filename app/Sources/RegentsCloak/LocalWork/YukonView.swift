@@ -79,12 +79,12 @@ struct YukonView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TMFlowLayout(spacing: 8) {
+            TMFlowLayout(spacing: 6) {
                 Text("Yukon").font(.headline)
-                StatusPill("Public · Read only", .off, symbol: "globe").fixedSize()
-                if online { StatusPill(policy.viaTor ? "Tor" : "Direct HTTPS", .working).fixedSize() }
-                YukonLine(text: "Preferred agent · \(settings.yukonRunnerConfig.agentCLI)")
-                StatusPill("Trace unknown", .attention).fixedSize()
+                CalmStatusLabel("Public · Read only", .off, symbol: "globe", truncatable: false, sep: true)
+                if online { CalmStatusLabel(policy.viaTor ? "Tor" : "Direct HTTPS", .working, truncatable: false, sep: true) }
+                CalmStatusLabel("Preferred agent · \(settings.yukonRunnerConfig.agentCLI)", .off, sep: true)
+                CalmStatusLabel("Trace unknown", .attention, truncatable: false, sep: true)
             }
             AdaptiveSegmentedPicker(title: "Yukon section", selection: $store.page) {
                 ForEach(YukonStore.Page.allCases, id: \.self) { Text($0.rawValue) }
@@ -145,13 +145,13 @@ struct YukonView: View {
                         .disabled(!online || missing || store.isBusy || store.isRateLimited(at: now)).fixedSize()
                     if let date {
                         YukonLine(text: "\(store.cacheNeedsSave ? "Fetched" : "Saved") \(validTimestamp(date)?.formatted() ?? "Time unknown")", secondary: true, digits: true)
-                        if !online || now.timeIntervalSince(date) > 300 { StatusPill("May be stale", .attention).fixedSize() }
+                        if !online || now.timeIntervalSince(date) > 300 { CalmStatusLabel("May be stale", .attention, truncatable: false, sep: true) }
                     }
                     if results {
                         YukonLine(text: "Catalog · \(store.cache.catalogDate.flatMap(validTimestamp)?.formatted() ?? "Time unknown")", secondary: true, digits: true)
                     }
                     if let until = store.retryAfter, until > now {
-                        StatusPill("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention).fixedSize()
+                        CalmStatusLabel("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention, truncatable: false)
                     }
                     if online { externalLink("Yukon Points", url: URL(string: "https://www.yukon.org/leaderboard")!) }
                 }
@@ -476,7 +476,7 @@ struct YukonView: View {
                 Button("Install or update guidance") { store.installGuidance() }
                     .disabled(!online || store.isBusy || store.isRateLimited(at: now)).fixedSize()
                 if let until = store.retryAfter, until > now {
-                    StatusPill("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention).fixedSize()
+                    CalmStatusLabel("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention, truncatable: false)
                 }
             }
         }

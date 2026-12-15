@@ -363,7 +363,7 @@ struct ShieldedFundPrivateAIView: View {
                     LabeledContent("Status") {
                         HStack(spacing: 6) {
                             ShieldedWalletPill(words: f.status.title, color: Self.pillColor(for: f.status))
-                            ShieldedWalletPill(words: f.isActivated ? "2-Hop Activated" : "Funded (Ephemeral)", color: f.isActivated ? .green : .blue)
+                            ShieldedWalletPill(words: f.isActivated ? "2-Hop Activated" : "Funded (Ephemeral)", color: f.isActivated ? .green : .blue, sep: true)
                         }
                     }
                     LabeledContent("One-time address") { ShieldedWalletAddress(address: f.freshEphemeralAddress) }
@@ -561,7 +561,7 @@ private struct PrivateAITargetCard: View {
                     HStack(spacing: 6) {
                         Text(target.title).font(.body.weight(.semibold))
                         Text(target.destinationChainId.shortName).font(.caption).foregroundStyle(.secondary)
-                        if !isAllowed { ShieldedWalletPill(words: "Blocked by profile", color: .orange) }
+                        if !isAllowed { ShieldedWalletPill(words: "Blocked by profile", color: .orange, sep: true) }
                         Spacer()
                         if isSelected { Image(systemName: "checkmark").font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor).accessibilityHidden(true) }
                     }

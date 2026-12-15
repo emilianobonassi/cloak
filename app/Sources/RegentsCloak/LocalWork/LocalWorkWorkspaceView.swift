@@ -419,11 +419,8 @@ private struct LocalWorkSidebar: View {
                 if pending > 0 {
                     let pendingTip = TaskmarketHelpers.plural(pending, "pending proposal")
                     Text(pending > 99 ? "99+" : "\(pending)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange, in: Capsule())
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.orange)
                         .help(pendingTip)
                         .accessibilityLabel(pendingTip)
                 } else if isLive {
@@ -549,19 +546,18 @@ private struct WorkCatalogGalleryView: View {
                 }
 
                 AdaptiveSplitRow(leadingMinWidth: 260, trailingWrap: .trailing) {
-                    TMFlowLayout(spacing: 6) {
-                        SphereFilterPill(title: "All", active: selectedCategory == nil && !onlyAgentDrivable) {
-                            selectedCategory = nil
-                            onlyAgentDrivable = false
-                        }
-                        ForEach(LocalWorkCategory.allCases) { category in
-                            SphereFilterPill(title: category.rawValue, active: selectedCategory == category) {
-                                selectedCategory = selectedCategory == category ? nil : category
+                    TMFlowLayout(spacing: 10) {
+                        AdaptiveSegmentedPicker(title: "Category", selection: $selectedCategory) {
+                            Text("All").tag(LocalWorkCategory?.none)
+                            ForEach(LocalWorkCategory.allCases) { category in
+                                Text(category.rawValue).tag(LocalWorkCategory?.some(category))
                             }
                         }
-                        SphereFilterPill(title: "Agent-drivable", active: onlyAgentDrivable, symbol: "cpu") {
-                            onlyAgentDrivable.toggle()
-                        }
+                        .controlSize(.small)
+                        Toggle("Agent-drivable", isOn: $onlyAgentDrivable)
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                            .fixedSize()
                     }
                 } trailing: {
                     SphereGallerySearchBar(placeholder: "Filter Work", text: $query)
@@ -657,16 +653,12 @@ private struct WorkIntegrationCard: View {
                 .fixedSize(horizontal: false, vertical: true).help(tab.subtitle)
             Spacer(minLength: 0)
             AdaptiveSplitRow(spacing: 6, verticalSpacing: 6, trailingWrap: .trailing) {
+                let hasLeadStatus = pendingCount > 0 || isLive || postureBadge != nil
                 TMFlowLayout(spacing: 6) {
-                    if pendingCount > 0 {
-                        StatusPill("\(TaskmarketHelpers.formatCompactCount(UInt64(pendingCount))) pending", .attention)
-                            .help(TaskmarketHelpers.plural(pendingCount, "pending proposal"))
-                    } else if isLive {
-                        StatusPill("Running", .ready)
-                    } else if let postureBadge {
-                        StatusPill(postureBadge.title, postureBadge.tone)
-                    }
-                    if tab.mcpToolCount > 0 { StatusPill("\(tab.mcpToolCount) MCP", .off, symbol: "cpu") }
+                    if pendingCount > 0 { CalmStatusLabel("\(TaskmarketHelpers.formatCompactCount(UInt64(pendingCount))) pending", .attention).help(TaskmarketHelpers.plural(pendingCount, "pending proposal")) }
+                    else if isLive { CalmStatusLabel("Running", .ready) }
+                    else if let postureBadge { CalmStatusLabel(postureBadge.title, postureBadge.tone) }
+                    if tab.mcpToolCount > 0 { CalmStatusLabel("\(tab.mcpToolCount) MCP", .off, symbol: "cpu", sep: hasLeadStatus) }
                 }
             } trailing: {
                 Button("Open", action: onOpen).buttonStyle(.cloakPush).controlSize(.small).fixedSize().opacity(isHovered ? 1 : 0.82)
@@ -790,17 +782,17 @@ struct TaskmarketView: View {
     private var readinessHeaderBar: some View {
         let gateOpen = store.snap?.networkGate.allowed == true, enabled = store.snap?.config.enabled == true, paused = store.snap?.config.paused == true
         let activeNet = TaskmarketNetwork(rawValue: store.activeChainID) ?? .base
-        let pills = TMFlowLayout(spacing: 8) {
+        let pills = TMFlowLayout(spacing: 6) {
             Text("Taskmarket").font(.headline)
-            StatusPill(activeNet.badgeLabel, activeNet.isTestnet ? .attention : .working)
-            StatusPill(gateOpen ? (paused ? "Paused" : (enabled ? "Ready" : "Disabled")) : "Gate Closed", gateOpen && enabled && !paused ? .ready : .attention)
-            if store.legalAccepted { StatusPill("Legal Accepted", .ready) }
-            else if store.legalNeedsAction { StatusPill("Legal Needed", .attention) }
-            else if store.legalIsDraftNotRequired { StatusPill("Legal: Draft", .off) }
-            if let bal = store.walletBalance { StatusPill("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle") }
+            CalmStatusLabel(activeNet.badgeLabel, activeNet.isTestnet ? .attention : .off, sep: true)
+            CalmStatusLabel(gateOpen ? (paused ? "Paused" : (enabled ? "Ready" : "Disabled")) : "Gate Closed", gateOpen && enabled && !paused ? .ready : .attention, sep: true)
+            if store.legalAccepted { CalmStatusLabel("Legal Accepted", .off, sep: true) }
+            else if store.legalNeedsAction { CalmStatusLabel("Legal Needed", .attention, sep: true) }
+            else if store.legalIsDraftNotRequired { CalmStatusLabel("Legal: Draft", .off, sep: true) }
+            if let bal = store.walletBalance { CalmStatusLabel("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .off : .attention, symbol: "dollarsign.circle", sep: true) }
             if (store.snap?.playbookCount ?? 0) > 0 {
                 let net = (store.snap?.modelLeaderboard ?? []).reduce(Int64(0)) { TaskmarketHelpers.saturatingAdd($0, $1.totalNetProfitMicroUsd) }
-                StatusPill("Net \(TaskmarketHelpers.formatSignedMicroPlus(net))", net >= 0 ? .ready : .attention, symbol: "chart.line.uptrend.xyaxis")
+                CalmStatusLabel("Net \(TaskmarketHelpers.formatSignedMicroPlus(net))", net >= 0 ? .ready : .attention, symbol: "chart.line.uptrend.xyaxis", sep: true)
             }
         }
         let controls = TMFlowLayout(spacing: 8) {
@@ -858,15 +850,15 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: summary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(summary)
-                            StatusPill(op.phase, .attention)
-                            if let cert = TaskmarketHelpers.nonEmpty(op.financialCertainty) { StatusPill("Certainty: \(cert)", cert == "confirmed" ? .ready : .attention) }
-                            if let ec = TaskmarketHelpers.nonEmpty(op.errorClass) { StatusPill(ec, .blocked) }
+                            CalmStatusLabel(op.phase, .attention, sep: true)
+                            if let cert = TaskmarketHelpers.nonEmpty(op.financialCertainty) { CalmStatusLabel("Certainty: \(cert)", cert == "confirmed" ? .ready : .attention, sep: true) }
+                            if let ec = TaskmarketHelpers.nonEmpty(op.errorClass) { CalmStatusLabel(ec, .blocked, sep: true) }
                         }
                         Text(op.userMessage ?? "The payment may have completed. Cloak is checking this action before trying again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 6) {
-                            StatusPill("Payment: \(op.paymentOutcome)", trackTone(op.paymentOutcome))
-                            StatusPill("Action: \(op.taskActionOutcome)", trackTone(op.taskActionOutcome))
-                            StatusPill("Indexing: \(op.indexingOutcome)", trackTone(op.indexingOutcome))
+                            CalmStatusLabel("Payment: \(op.paymentOutcome)", trackTone(op.paymentOutcome))
+                            CalmStatusLabel("Action: \(op.taskActionOutcome)", trackTone(op.taskActionOutcome), sep: true)
+                            CalmStatusLabel("Indexing: \(op.indexingOutcome)", trackTone(op.indexingOutcome), sep: true)
                             if TaskmarketHelpers.isCancelable(op.phase) { Button("Cancel") { Task { await store.cancelOp(op.opId) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
                             Button("Resume / Reconcile") { Task { await store.retryOp(op.opId) } }.buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize()
                         }
@@ -888,7 +880,7 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: summary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(summary)
-                            if let by = TaskmarketHelpers.nonEmpty(op.proposedBy) { StatusPill("Agent: \(by)", .working, symbol: "cpu") }
+                            if let by = TaskmarketHelpers.nonEmpty(op.proposedBy) { CalmStatusLabel("Agent: \(by)", .working, symbol: "cpu", sep: true) }
                         }
                         Text(op.exactEffect).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 6) {
@@ -916,10 +908,10 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         TMFlowLayout(spacing: 6) {
                             Text(verbatim: aTitle).font(.callout.weight(.semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(aTitle)
-                            StatusPill("Verified \(TaskmarketHelpers.formatMicro(alert.netRewardMicroUsd))", .ready, symbol: "checkmark.seal")
-                            StatusPill(alert.eligible ? "Eligible" : "Ineligible", alert.eligible ? .ready : .blocked)
-                            StatusPill("Safety: \(alert.safetyRiskLevel.uppercased())", alert.safetyRiskLevel == "low" ? .ready : (alert.safetyRiskLevel == "high" ? .blocked : .attention))
-                            StatusPill("Scout: \(alert.scoutLabel)", .working, symbol: "antenna.radiowaves.left.and.right")
+                            CalmStatusLabel("Verified \(TaskmarketHelpers.formatMicro(alert.netRewardMicroUsd))", .ready, symbol: "checkmark.seal", sep: true)
+                            CalmStatusLabel(alert.eligible ? "Eligible" : "Ineligible", alert.eligible ? .ready : .blocked, sep: true)
+                            CalmStatusLabel("Safety: \(alert.safetyRiskLevel.uppercased())", alert.safetyRiskLevel == "low" ? .off : (alert.safetyRiskLevel == "high" ? .blocked : .attention), sep: true)
+                            CalmStatusLabel("Scout: \(alert.scoutLabel)", .off, symbol: "antenna.radiowaves.left.and.right", sep: true)
                         }
                         if !aMeta.isEmpty { Text(verbatim: aMeta).font(.caption).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(aMeta) }
                         TMFlowLayout(spacing: 6) {
@@ -942,18 +934,20 @@ struct TaskmarketView: View {
                                 Text(verbatim: TaskmarketHelpers.nonEmpty(op.approvalSummary) ?? op.opId).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(op.approvalSummary)
                                 Text(verbatim: "Task \(tid) · \(op.phase)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help("Task \(tid) · \(op.phase)")
                                 TMFlowLayout(spacing: 6) {
-                                    if let h = TaskmarketHelpers.nonEmpty(budget?.harnessId) ?? TaskmarketHelpers.nonEmpty(op.proposedBy) { StatusPill(h, .working, symbol: "cpu") }
+                                    if let h = TaskmarketHelpers.nonEmpty(budget?.harnessId) ?? TaskmarketHelpers.nonEmpty(op.proposedBy) { CalmStatusLabel(h, .off, symbol: "cpu") }
                                     if let b = budget, (b.maxCloudSpendMicroUsd > 0 || b.spentCloudMicroUsd > 0) {
                                         let hot = b.maxCloudSpendMicroUsd > 0 && Double(b.spentCloudMicroUsd) >= Double(b.maxCloudSpendMicroUsd) * 0.8
-                                        StatusPill("Cloud \(TaskmarketHelpers.formatMicro(b.spentCloudMicroUsd)) / \(b.maxCloudSpendMicroUsd > 0 ? TaskmarketHelpers.formatMicro(b.maxCloudSpendMicroUsd) : "uncapped")", hot ? .attention : .ready)
+                                        CalmStatusLabel("Cloud \(TaskmarketHelpers.formatMicro(b.spentCloudMicroUsd)) / \(b.maxCloudSpendMicroUsd > 0 ? TaskmarketHelpers.formatMicro(b.maxCloudSpendMicroUsd) : "uncapped")", hot ? .attention : .off)
                                     }
                                     if let art = latestArt {
-                                        if art.checkReport.results.isEmpty { StatusPill("No public checks", .off) }
+                                        if art.checkReport.results.isEmpty { Text("No public checks").font(.caption).foregroundStyle(.secondary) }
                                         else {
                                             let okN = art.checkReport.results.filter { $0.status == "passed" }.count
-                                            StatusPill("Checks \(TaskmarketHelpers.formatCount(okN))/\(TaskmarketHelpers.formatCount(art.checkReport.results.count))", art.checkReport.passed ? .ready : .blocked)
+                                            CalmStatusLabel("Checks \(TaskmarketHelpers.formatCount(okN))/\(TaskmarketHelpers.formatCount(art.checkReport.results.count))", art.checkReport.passed ? .ready : .blocked)
                                         }
-                                        if art.metadataScrubbed?.scrubbed == true { StatusPill("Metadata Scrubbed", .ready) }
+                                        if art.metadataScrubbed?.scrubbed == true {
+                                            Text("· Metadata Scrubbed").font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
                             }
@@ -1007,12 +1001,13 @@ struct TaskmarketView: View {
                     let fname = TaskmarketHelpers.nonEmpty(art.fileName) ?? art.artifactId
                     VStack(alignment: .leading, spacing: 4) {
                         TMFlowLayout(spacing: 6) {
-                            Text(verbatim: fname).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(fname); StatusPill(art.role, .off)
-                            StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed")), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
-                            leakBadge(art.leakScan)
-                            if let ms = art.metadataScrubbed, ms.scrubbed { StatusPill("Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))", .ready) }
-                            else if let w = art.metadataScrubbed?.warning, !w.isEmpty { StatusPill("Metadata Warning", .attention) }
-                            StatusPill(art.verificationLevel, .working)
+                            Text(verbatim: fname).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(fname)
+                            CalmStatusLabel(art.role, .off, sep: true)
+                            CalmStatusLabel(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed")), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked), sep: true)
+                            leakBadge(art.leakScan, sep: true)
+                            if let ms = art.metadataScrubbed, ms.scrubbed { CalmStatusLabel("Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))", .off, sep: true) }
+                            else if let w = art.metadataScrubbed?.warning, !w.isEmpty { CalmStatusLabel("Metadata Warning", .attention, sep: true) }
+                            CalmStatusLabel(art.verificationLevel, .off, sep: true)
                             Button("Prepare Submit") { Task { await store.prepareOp(kind: "submitWork", taskID: art.taskId, worker: store.walletAddr, artifactID: art.artifactId, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!art.checkReport.passed || art.leakScan.secretCount > 0)
                         }
                         Text(verbatim: "Task \(art.taskId) · \(TaskmarketHelpers.formatCount(art.sizeBytes)) B · sha256 \(TaskmarketHelpers.shortMiddle(art.frozenSha256))").font(.caption.monospaced()).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help("\(art.taskId) · sha256 \(art.frozenSha256)")
@@ -1063,9 +1058,9 @@ struct TaskmarketView: View {
                         }
                         if let cr = store.cleanRoomResult {
                             TMFlowLayout(spacing: 6) {
-                                StatusPill("Sealed: \(cr.cleanRoomId)", .ready, symbol: "lock.shield")
-                                StatusPill("\(TaskmarketHelpers.plural(cr.aliasCount, "alias", "aliases")) · \(TaskmarketHelpers.formatCount(cr.replacementsApplied)) replaced", .working)
-                                StatusPill(cr.residualDisclosureScan.passed ? "Residual Scan Clean" : "Residual Findings (\(TaskmarketHelpers.formatCount(cr.residualDisclosureScan.findings.count)))", cr.residualDisclosureScan.passed ? .ready : .attention)
+                                CalmStatusLabel("Sealed: \(cr.cleanRoomId)", .ready, symbol: "lock.shield")
+                                CalmStatusLabel("\(TaskmarketHelpers.plural(cr.aliasCount, "alias", "aliases")) · \(TaskmarketHelpers.formatCount(cr.replacementsApplied)) replaced", .off, sep: true)
+                                CalmStatusLabel(cr.residualDisclosureScan.passed ? "Residual Scan Clean" : "Residual Findings (\(TaskmarketHelpers.formatCount(cr.residualDisclosureScan.findings.count)))", cr.residualDisclosureScan.passed ? .ready : .attention, sep: true)
                             }
                             Text(cr.honestBoundaryNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
@@ -1097,7 +1092,8 @@ struct TaskmarketView: View {
                                 let summary = "\(item.label): \(detail)"
                                 responsiveRow {
                                     HStack(spacing: 6) {
-                                        StatusPill(item.kind, .working)
+                                        Text(verbatim: item.kind).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                        Text("·").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
                                         Text(verbatim: summary).font(.caption2).lineLimit(1).truncationMode(.tail).help(summary)
                                     }
                                 } trailing: {
@@ -1154,13 +1150,8 @@ struct TaskmarketView: View {
     @ViewBuilder
     private var agentsAndActivityTabSections: some View {
         Section("Connect Local & Cloud Agent Harnesses") {
-            TMFlowLayout(spacing: 6) {
-                StatusPill("19 cloak_tm_* MCP Tools", .ready, symbol: "cpu")
-                StatusPill("cloak-auto-economy ($0 Local-First)", .ready, symbol: "bolt.shield")
-                StatusPill("Clean-Room & Private Holdouts", .ready, symbol: "checkmark.shield")
-                StatusPill("Propose-Only · Zero Key Exposure", .working, symbol: "lock.shield")
-                StatusPill("Touch ID Approval Gate", .ready, symbol: "touchid")
-            }
+            Text("19 cloak_tm_* MCP tools · cloak-auto-economy ($0 local-first) · Clean-Room & private holdouts · Propose-only · Touch ID approval gate")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             AdaptiveSplitRow(spacing: 6, verticalSpacing: 4, trailingWrap: .trailing) {
                 Text("MCP Endpoint:").font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
             } trailing: {
@@ -1182,7 +1173,7 @@ struct TaskmarketView: View {
                     responsiveRow {
                         TMFlowLayout(spacing: 6) {
                             Text(tool.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(tool.name)
-                            if connected { StatusPill("MCP Connected", .ready) }
+                            if connected { CalmStatusLabel("MCP Connected", .ready, sep: true) }
                         }
                     } trailing: {
                         Button(store.wiringMcpToolID == tool.id ? "Connecting…" : (connected ? "Reconnect MCP" : "Connect Taskmarket MCP")) { Task { await store.connectAgentHarnessMCP(tool) } }
@@ -1203,14 +1194,16 @@ struct TaskmarketView: View {
         Section("Base Wallet") {
             if store.vaultWalletSealed, let addr = store.walletAddr {
                 LabeledContent("Signer Status") {
-                    StatusPill(osManaged ? "Vault-Sealed (\(store.snap?.walletStatus?.secretBacking ?? "Keychain"))" : "Local Key File (0600)", osManaged ? .ready : .attention, symbol: osManaged ? "lock.shield.fill" : "exclamationmark.shield")
+                    CalmStatusLabel(osManaged ? "Vault-Sealed (\(store.snap?.walletStatus?.secretBacking ?? "Keychain"))" : "Local Key File (0600)", osManaged ? .ready : .attention, symbol: osManaged ? "lock.shield.fill" : "exclamationmark.shield")
                         .help(osManaged ? "Vault-sealed in \(store.snap?.walletStatus?.secretBacking ?? "Keychain")" : "Stored in local 0600 file — no OS keyring")
                 }
                 LabeledContent("Base Address") { HStack(spacing: 6) { Text(verbatim: addr).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).textSelection(.enabled).help(addr); CopyButton(text: addr).fixedSize() } }
                 LabeledContent("Balance") {
                     TMFlowLayout(spacing: 8) {
-                        if let bal = store.walletBalance { StatusPill("\(TaskmarketHelpers.formatWei(bal.nativeWei)) \(bal.nativeSymbol)", .ready, symbol: "fuelpump"); StatusPill("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle") }
-                        else { Text("Not fetched").font(.caption).foregroundStyle(.secondary) }
+                        if let bal = store.walletBalance {
+                            CalmStatusLabel("\(TaskmarketHelpers.formatWei(bal.nativeWei)) \(bal.nativeSymbol)", .off, symbol: "fuelpump")
+                            CalmStatusLabel("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle", sep: true)
+                        } else { Text("Not fetched").font(.caption).foregroundStyle(.secondary) }
                         Button("Refresh") { Task { await store.refreshWalletBalance() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.refreshBalance")
                     }
                 }
@@ -1266,9 +1259,9 @@ struct TaskmarketView: View {
             SubtitledSwitchRow(title: "Base Sepolia Testnet", subtitle: "Default is Base Mainnet (8453 · api.taskmarket.dev). Enable to switch to Base Sepolia (84532) for testing.", isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } })).accessibilityIdentifier("cloak.taskmarket.toggleTestnet")
             LabeledContent("Legal Terms") {
                 TMFlowLayout(spacing: 8) {
-                    if store.legalAccepted { StatusPill("Accepted", .ready) }
-                    else if store.legalIsDraftNotRequired { StatusPill("Draft · Not required yet", .off) }
-                    else if store.legalNeedsAction { StatusPill("Acceptance required", .attention) }
+                    if store.legalAccepted { CalmStatusLabel("Accepted", .ready) }
+                    else if store.legalIsDraftNotRequired { CalmStatusLabel("Draft · Not required yet", .off) }
+                    else if store.legalNeedsAction { CalmStatusLabel("Acceptance required", .attention) }
                     else { Text("Combined in-app document").font(.caption).foregroundStyle(.secondary) }
                     if store.legalNeedsAction { Button("Review & Sign ToS…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
                     else { Button("Read Combined ToS…") { store.openLegalConsent() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
@@ -1329,10 +1322,13 @@ struct TaskmarketView: View {
                     TMFlowLayout(spacing: 8) {
                         TextField("Tor SOCKS5 port", text: $store.torPortText, prompt: Text("Tor SOCKS5 port (auto)")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 120, idealWidth: 165, maxWidth: 190).accessibilityIdentifier("cloak.taskmarket.torPortInput")
                         Button("Apply Port") { Task { await store.applyTorConfig() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.torPortApply")
-                        StatusPill(supervisor.torSocket != nil ? "Cloak Tor Socket Up" : "Cloak Tor Off", supervisor.torSocket != nil ? .ready : .off)
+                        CalmStatusLabel(supervisor.torSocket != nil ? "Cloak Tor Socket Up" : "Cloak Tor Off", supervisor.torSocket != nil ? .ready : .off)
                         TorControlButton(supervisor: supervisor, settings: settings)
                     }
-                    if let c = store.snap?.capabilities { TMFlowLayout(spacing: 6) { StatusPill("Browse/Prepare: \(c.browse)", .ready); StatusPill("Claim: \(c.claim)", .attention); StatusPill("Submit: \(c.submit)", .attention); StatusPill("Stake/Paid Bids: Disabled", .off); StatusPill("XMTP: Excluded", .off) } }
+                    if let c = store.snap?.capabilities {
+                        Text(verbatim: "Browse/Prepare: \(c.browse) · Claim: \(c.claim) · Submit: \(c.submit) · Stake/Paid Bids: Disabled · XMTP: Excluded")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     Divider()
                     Text("Prepare Manual Worker / Requester Operation").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     TMFlowLayout(spacing: 8) {
@@ -1415,14 +1411,14 @@ struct TaskmarketView: View {
         return VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
                 Text(t.displayTitle).font(.callout.weight(.semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(t.displayTitle)
-                if let mode = t.mode { StatusPill(mode.capitalized, .off) }
-                if let network = t.network, network.rawValue != store.activeChainID { StatusPill(network.name, network.isTestnet ? .attention : .working) }
-                if let status = t.status, status != "open" { StatusPill(status.capitalized, .off) }
-                StatusPill(t.netRewardUnknown == true ? "Auction (TBD)" : "Net \(TaskmarketHelpers.formatMicro(t.netRewardMicroUsd))", .ready, symbol: "dollarsign.circle")
-                if t.estimatedWorkerUsdBonus > 0 { StatusPill("+\(TaskmarketHelpers.formatMicro(t.estimatedWorkerUsdBonus)) Bonus", .working) }
-                if t.hasSponsoredRewards { StatusPill("Sponsored", .working, symbol: "sparkles") }
-                StatusPill(t.eligibility.eligible ? "Eligible" : "Ineligible", t.eligibility.eligible ? .ready : .blocked)
-                if t.briefSafety.flagged { StatusPill("Prompt Risk: \(t.briefSafety.riskLevel)", .blocked, symbol: "exclamationmark.shield.fill") }
+                if let mode = t.mode { CalmStatusLabel(mode.capitalized, .off, sep: true) }
+                if let network = t.network, network.rawValue != store.activeChainID { CalmStatusLabel(network.name, network.isTestnet ? .attention : .working, sep: true) }
+                if let status = t.status, status != "open" { CalmStatusLabel(status.capitalized, .off, sep: true) }
+                CalmStatusLabel(t.netRewardUnknown == true ? "Auction (TBD)" : "Net \(TaskmarketHelpers.formatMicro(t.netRewardMicroUsd))", .ready, symbol: "dollarsign.circle", sep: true)
+                if t.estimatedWorkerUsdBonus > 0 { CalmStatusLabel("+\(TaskmarketHelpers.formatMicro(t.estimatedWorkerUsdBonus)) Bonus", .working, sep: true) }
+                if t.hasSponsoredRewards { CalmStatusLabel("Sponsored", .working, symbol: "sparkles", sep: true) }
+                CalmStatusLabel(t.eligibility.eligible ? "Eligible" : "Ineligible", t.eligibility.eligible ? .off : .blocked, sep: true)
+                if t.briefSafety.flagged { CalmStatusLabel("Prompt Risk: \(t.briefSafety.riskLevel)", .blocked, symbol: "exclamationmark.shield.fill", sep: true) }
             }
             TMFlowLayout(spacing: 6) {
                 Text(verbatim: "\(t.referenceCode ?? t.id) · \(t.category ?? "general") · \(TaskmarketHelpers.formatCompactCount(t.submissionCount)) \(t.submissionCount == 1 ? "sub" : "subs")\(t.expiryRemainingSecs.map { " · \(TaskmarketHelpers.formatExpiry($0))" } ?? "")").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(t.id)
@@ -1432,8 +1428,8 @@ struct TaskmarketView: View {
             if !t.eligibility.eligible && !t.eligibility.reasons.isEmpty { Text(verbatim: "Blocked: \(t.eligibility.reasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             if let rec {
                 TMFlowLayout(spacing: 6) {
-                    StatusPill("Local: \(rec.modelId)\(rec.adapterId.map { " + \($0)" } ?? "")", rec.installed ? .ready : .attention, symbol: "cpu").help(rec.modelId)
-                    Text("\(rec.installed ? "Installed" : "Not installed") · \(rec.fitsHardware ? "Fits \(store.hostRamGiB) GiB" : "Low RAM") · $0 local").font(.caption2).foregroundStyle(.secondary)
+                    CalmStatusLabel("Local: \(rec.modelId)\(rec.adapterId.map { " + \($0)" } ?? "")", rec.installed ? .ready : .attention, symbol: "cpu").help(rec.modelId)
+                    Text("· \(rec.installed ? "Installed" : "Not installed") · \(rec.fitsHardware ? "Fits \(store.hostRamGiB) GiB" : "Low RAM") · $0 local").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             TMFlowLayout(spacing: 6) {
@@ -1470,16 +1466,18 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         TMFlowLayout(spacing: 6) {
                             Text(op.approvalSummary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(op.approvalSummary)
-                            if let by = op.proposedBy { StatusPill("Agent: \(by)", .working, symbol: "cpu") }
-                            if op.biometricVerified { StatusPill("Touch ID", .ready, symbol: "touchid") }
-                            StatusPill(op.phase, phaseTone(op.phase))
-                            if let ec = op.errorClass { StatusPill(ec, .blocked) }
-                            if let cert = op.financialCertainty, cert != "noneSent" { StatusPill("Certainty: \(cert)", cert == "confirmed" || cert == "refunded" ? .ready : .attention) }
+                            if let by = op.proposedBy { CalmStatusLabel("Agent: \(by)", .off, symbol: "cpu", sep: true) }
+                            if op.biometricVerified { CalmStatusLabel("Touch ID", .off, symbol: "touchid", sep: true) }
+                            CalmStatusLabel(op.phase, phaseTone(op.phase), sep: true)
+                            if let ec = op.errorClass { CalmStatusLabel(ec, .blocked, sep: true) }
+                            if let cert = op.financialCertainty, cert != "noneSent" { CalmStatusLabel("Certainty: \(cert)", cert == "confirmed" || cert == "refunded" ? .ready : .attention, sep: true) }
                         }
                         Text(verbatim: "\(op.exactEffect) · idempotency \(op.idempotencyKey.prefix(8))… · max \(TaskmarketHelpers.formatMicro(op.approvedMaxMicroUsd))\(op.remoteIntentId.map { " · intent \($0)" } ?? "")").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 6) {
-                            StatusPill("Payment: \(op.paymentOutcome)", trackTone(op.paymentOutcome)); StatusPill("Action: \(op.taskActionOutcome)", trackTone(op.taskActionOutcome))
-                            StatusPill("Indexing: \(op.indexingOutcome)", trackTone(op.indexingOutcome)); StatusPill("Refund: \(op.refundOutcome)", trackTone(op.refundOutcome))
+                            CalmStatusLabel("Payment: \(op.paymentOutcome)", trackTone(op.paymentOutcome))
+                            CalmStatusLabel("Action: \(op.taskActionOutcome)", trackTone(op.taskActionOutcome), sep: true)
+                            CalmStatusLabel("Indexing: \(op.indexingOutcome)", trackTone(op.indexingOutcome), sep: true)
+                            CalmStatusLabel("Refund: \(op.refundOutcome)", trackTone(op.refundOutcome), sep: true)
                         }
                         TMFlowLayout(spacing: 6) {
                             if TaskmarketHelpers.isRecoverable(op.phase) { Button("Resume / Reconcile") { Task { await store.retryOp(op.opId) } }.buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize() }
@@ -1498,10 +1496,10 @@ struct TaskmarketView: View {
     private var eventsSection: some View {
         let evLim = limitValue("events")
         return Section("HTTP Market Events (Zero XMTP)") {
-            TMFlowLayout(spacing: 6) {
-                StatusPill("HTTP Feed Only · XMTP Excluded", .ready, symbol: "antenna.radiowaves.left.and.right")
+            TMFlowLayout(spacing: 8) {
+                CalmStatusLabel("HTTP Feed Only · XMTP Excluded", .off, symbol: "antenna.radiowaves.left.and.right")
                 if let unread = store.snap?.queuedNotificationIds?.count, unread > 0 {
-                    StatusPill("\(TaskmarketHelpers.formatCount(unread)) unread", .attention)
+                    CalmStatusLabel("\(TaskmarketHelpers.formatCount(unread)) unread", .attention, sep: true)
                     Button("Clear Unread") { Task { await store.ackNotifications() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
                 Button("Poll Events") { Task { await store.pollEvents() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.pollEvents")
@@ -1525,7 +1523,7 @@ struct TaskmarketView: View {
         Section("Playbook & Local Model P&L") {
             responsiveRow {
                 let pbCount = store.snap?.playbookCount ?? 0
-                StatusPill("\(TaskmarketHelpers.plural(pbCount, "Playbook Entry", "Playbook Entries"))", .working, symbol: "book.closed")
+                CalmStatusLabel("\(TaskmarketHelpers.plural(pbCount, "Playbook Entry", "Playbook Entries"))", .off, symbol: "book.closed")
             } trailing: {
                 Button("Export LoRA JSONL…") { Task { await store.exportLoraJSONL() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.playbook.exportLora")
             }
@@ -1534,7 +1532,12 @@ struct TaskmarketView: View {
                     let avgNet = r.totalNetProfitMicroUsd / max(Int64(r.attempts), 1)
                     HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            TMFlowLayout(spacing: 4) { Text(verbatim: r.modelId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(r.modelId); if let h = r.harnessId, !h.isEmpty { StatusPill(h, .ready) }; if let adp = r.adapterId, !adp.isEmpty { StatusPill(adp, .working) }; Text(verbatim: "· \(r.category)").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            TMFlowLayout(spacing: 4) {
+                                Text(verbatim: r.modelId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(r.modelId)
+                                if let h = r.harnessId, !h.isEmpty { Text(verbatim: "· \(h)").font(.caption).foregroundStyle(.secondary) }
+                                if let adp = r.adapterId, !adp.isEmpty { Text(verbatim: "· \(adp)").font(.caption).foregroundStyle(Color.accentColor) }
+                                Text(verbatim: "· \(r.category)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
                             Text("Accept \(String(format: "%.0f%%", r.acceptRatePct)) (\(TaskmarketHelpers.formatCompactCount(r.accepted))/\(TaskmarketHelpers.formatCompactCount(r.attempts))) · Avg rating \(String(format: "%.0f", r.avgRating)) · Avg \(TaskmarketHelpers.formatSignedMicro(avgNet))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 8)
@@ -1557,9 +1560,9 @@ struct TaskmarketView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
                                 Text(cand.category).font(.callout.weight(.semibold)).lineLimit(1).help(cand.category)
-                                StatusPill("\(TaskmarketHelpers.formatCount(cand.acceptedCount))/\(TaskmarketHelpers.formatCount(cand.threshold)) \(cand.acceptedCount == 1 ? "win" : "wins")", cand.readyToTrain ? .ready : .off)
-                                StatusPill("Avg ★\(Int(cand.avgRating.rounded())) · \(TaskmarketHelpers.formatSignedMicro(cand.avgNetProfitMicroUsd))", .working)
-                                if let pro = cand.promotedAdapter { StatusPill("Promoted: \(pro.adapterId) (+\(String(format: "%.1f", pro.qualityDeltaPct))%)", .ready, symbol: "sparkles") }
+                                CalmStatusLabel("\(TaskmarketHelpers.formatCount(cand.acceptedCount))/\(TaskmarketHelpers.formatCount(cand.threshold)) \(cand.acceptedCount == 1 ? "win" : "wins")", cand.readyToTrain ? .ready : .off, sep: true)
+                                CalmStatusLabel("Avg ★\(Int(cand.avgRating.rounded())) · \(TaskmarketHelpers.formatSignedMicro(cand.avgNetProfitMicroUsd))", .off, sep: true)
+                                if let pro = cand.promotedAdapter { CalmStatusLabel("Promoted: \(pro.adapterId) (+\(String(format: "%.1f", pro.qualityDeltaPct))%)", .ready, symbol: "sparkles", sep: true) }
                             }
                             Text(cand.headline).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             TMFlowLayout(spacing: 6) {
@@ -1572,9 +1575,9 @@ struct TaskmarketView: View {
                     if let prep = store.loraPrepReport {
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
-                                StatusPill("Dataset: \(TaskmarketHelpers.plural(prep.dataset.rowCount, "scrubbed row"))", .ready)
-                                StatusPill(prep.ramPlan.fits ? "Fits RAM (rank \(prep.ramPlan.recommendedRank))" : "Tight RAM", prep.ramPlan.fits ? .ready : .attention)
-                                Text("sha256 \(prep.dataset.datasetSha256.prefix(12))…").font(.caption2.monospaced()).foregroundStyle(.secondary).help(prep.dataset.datasetSha256)
+                                CalmStatusLabel("Dataset: \(TaskmarketHelpers.plural(prep.dataset.rowCount, "scrubbed row"))", .ready)
+                                CalmStatusLabel(prep.ramPlan.fits ? "Fits RAM (rank \(prep.ramPlan.recommendedRank))" : "Tight RAM", prep.ramPlan.fits ? .ready : .attention, sep: true)
+                                Text("· sha256 \(prep.dataset.datasetSha256.prefix(12))…").font(.caption2.monospaced()).foregroundStyle(.secondary).help(prep.dataset.datasetSha256)
                             }
                             Text(prep.honestNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let path = prep.dataset.outputPath { Text(verbatim: "JSONL: \(path)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(path) }
@@ -1600,15 +1603,15 @@ struct TaskmarketView: View {
                 HStack {
                     Text("Cross-Harness Anti-Basin Dead-End Memory").font(.caption.weight(.semibold))
                     Spacer()
-                    StatusPill("\(TaskmarketHelpers.formatCount(store.snap?.deadEnds?.count ?? 0)) logged", .off)
+                    Text("\(TaskmarketHelpers.formatCount(store.snap?.deadEnds?.count ?? 0)) logged").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
                 if let des = store.snap?.deadEnds, !des.isEmpty {
                     ForEach(des.prefix(limitValue("deadEnds", default: 6))) { de in
                         VStack(alignment: .leading, spacing: 2) {
                             TMFlowLayout(spacing: 6) {
                                 Text(de.title).font(.caption.weight(.semibold)).lineLimit(2).help(de.title)
-                                StatusPill(de.scope, .working)
-                                if let h = de.harnessId { StatusPill(h, .off) }
+                                Text(verbatim: "· \(de.scope)").font(.caption).foregroundStyle(.secondary)
+                                if let h = de.harnessId { Text(verbatim: "· \(h)").font(.caption).foregroundStyle(.secondary) }
                             }
                             Text(verbatim: "Avoid: \(de.avoidanceRule)").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
@@ -1661,7 +1664,7 @@ struct TaskmarketView: View {
             .filter { !$0.isEmpty }.joined(separator: " · ")
         return ActionSheetChrome(title: s.displayTitle, subtitle: subtitle, symbol: "doc.text.magnifyingglass", width: 720, minWidth: 320, minHeight: 420, height: 600, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
             HStack(spacing: 8) {
-                StatusPill(s.eligibility.eligible ? "Eligible" : "Ineligible", s.eligibility.eligible ? .ready : .blocked).fixedSize()
+                CalmStatusLabel(s.eligibility.eligible ? "Eligible" : "Ineligible", s.eligibility.eligible ? .ready : .blocked, truncatable: false)
                 Button("Close") { store.activeSheet = nil }.controlSize(.small).keyboardShortcut(.cancelAction).disabled(store.isBusy).fixedSize()
             }
         } content: {
@@ -1705,9 +1708,8 @@ struct TaskmarketView: View {
                                 }
                             }
                             if !d.pendingActions.isEmpty {
-                                TMFlowLayout(spacing: 6) {
-                                    ForEach(Array(d.pendingActions.enumerated()), id: \.offset) { _, act in StatusPill(act, act == "unknown" ? .off : .working) }
-                                }
+                                Text(verbatim: "Pending actions: \(d.pendingActions.joined(separator: " · "))")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
                     }
@@ -1718,8 +1720,8 @@ struct TaskmarketView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 TMFlowLayout(spacing: 6) {
                                     Text(rec.modelId).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(rec.modelId)
-                                    if let adp = rec.adapterId, !adp.isEmpty { StatusPill("LoRA: \(adp)", .working) }
-                                    StatusPill(rec.installed ? "Installed" : "Not Installed", rec.installed ? .ready : .attention)
+                                    if let adp = rec.adapterId, !adp.isEmpty { CalmStatusLabel("LoRA: \(adp)", .off, sep: true) }
+                                    CalmStatusLabel(rec.installed ? "Installed" : "Not Installed", rec.installed ? .ready : .attention, sep: true)
                                 }
                                 Text(recMeta).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
@@ -1814,7 +1816,7 @@ struct TaskmarketView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         TMFlowLayout(spacing: 6) {
                                             Text(heading).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(sidLabel ?? heading)
-                                            if sub.rejected { StatusPill("Rejected", .blocked) }
+                                            if sub.rejected { CalmStatusLabel("Rejected", .blocked, sep: true) }
                                         }
                                         Text(verbatim: "Worker: \(workerLabel) · \(TaskmarketHelpers.plural(artCount, "artifact"))")
                                             .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(workerLabel)
@@ -1839,9 +1841,9 @@ struct TaskmarketView: View {
                                             TMFlowLayout(spacing: 6) {
                                                 if man.commitmentVerified == true {
                                                     let hf = (man.hashFunction?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "keccak256"
-                                                    StatusPill("Chain Commitment Verified (\(hf))", .ready, symbol: "checkmark.seal.fill")
+                                                    CalmStatusLabel("Chain Commitment Verified (\(hf))", .ready, symbol: "checkmark.seal.fill")
                                                 }
-                                                StatusPill(man.allArtifactsHaveSha256 ? "All Artifacts SHA-256 Verified" : "Unverified / Missing SHA-256", man.allArtifactsHaveSha256 ? .ready : .attention, symbol: "checkmark.shield")
+                                                CalmStatusLabel(man.allArtifactsHaveSha256 ? "All Artifacts SHA-256 Verified" : "Unverified / Missing SHA-256", man.allArtifactsHaveSha256 ? .ready : .attention, symbol: "checkmark.shield", sep: man.commitmentVerified == true)
                                             }
                                             LazyVStack(alignment: .leading, spacing: 6) {
                                                 ForEach(Array(man.artifacts.prefix(limitValue("manifestArtifacts")).enumerated()), id: \.offset) { _, art in
@@ -1849,12 +1851,9 @@ struct TaskmarketView: View {
                                                     TMFlowLayout(spacing: 6) {
                                                         Text(artName).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle).help(artName)
                                                         if let bytes = art.sizeBytes { Text("(\(TaskmarketHelpers.formatCount(bytes)) B)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
-                                                        if let sha = art.sha256, !sha.isEmpty {
-                                                            Text("sha256 \(sha.prefix(16))…").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).help(sha)
-                                                        } else {
-                                                            Text("no sha256").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                                        }
-                                                        StatusPill(art.hasSha256 ? "SHA-256 OK" : "Missing", art.hasSha256 ? .ready : .blocked)
+                                                        if let sha = art.sha256, !sha.isEmpty { Text("sha256 \(sha.prefix(16))…").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).help(sha) }
+                                                        else { Text("no sha256").font(.caption2.monospaced()).foregroundStyle(.secondary) }
+                                                        CalmStatusLabel(art.hasSha256 ? "SHA-256 OK" : "Missing", art.hasSha256 ? .ready : .blocked, sep: true)
                                                     }
                                                 }
                                                 PagedListFooter(total: man.artifacts.count, visible: limitBinding("manifestArtifacts"), noun: "artifacts", style: .push)
@@ -1878,13 +1877,10 @@ struct TaskmarketView: View {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     TMFlowLayout(spacing: 6) {
                                                         let pubChecks = q.files.reduce(0) { $0 + $1.checkReport.results.count }
-                                                        StatusPill(pubChecks == 0 ? "No public checks" : (q.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed"), pubChecks == 0 ? .off : (q.allChecksPassed ? .ready : .blocked))
-                                                        if let hr = q.holdoutReport {
-                                                            StatusPill("Private Holdout: \(TaskmarketHelpers.formatCount(hr.passedCount))/\(TaskmarketHelpers.formatCount(hr.totalCount)) (\(hr.scorePct)%)", hr.passed ? .ready : .blocked, symbol: "lock.shield")
-                                                        } else {
-                                                            StatusPill("No Private Holdout Bound", .off)
-                                                        }
-                                                        StatusPill("Injection Safety: \(q.safetyRiskLevel.uppercased())", q.safetyRiskLevel == "low" ? .ready : (q.safetyRiskLevel == "high" ? .blocked : .attention))
+                                                        CalmStatusLabel(pubChecks == 0 ? "No public checks" : (q.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed"), pubChecks == 0 ? .off : (q.allChecksPassed ? .ready : .blocked))
+                                                        if let hr = q.holdoutReport { CalmStatusLabel("Private Holdout: \(TaskmarketHelpers.formatCount(hr.passedCount))/\(TaskmarketHelpers.formatCount(hr.totalCount)) (\(hr.scorePct)%)", hr.passed ? .ready : .blocked, symbol: "lock.shield", sep: true) }
+                                                        else { CalmStatusLabel("No Private Holdout Bound", .off, sep: true) }
+                                                        CalmStatusLabel("Injection Safety: \(q.safetyRiskLevel.uppercased())", q.safetyRiskLevel == "low" ? .ready : (q.safetyRiskLevel == "high" ? .blocked : .attention), sep: true)
                                                     }
                                                     if let hr = q.holdoutReport {
                                                         Text(hr.executionBoundary).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1903,9 +1899,9 @@ struct TaskmarketView: View {
                                             if let deabs = store.deabstractResult {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     TMFlowLayout(spacing: 6) {
-                                                        StatusPill("De-Abstracted: \(TaskmarketHelpers.plural(deabs.totalRestored, "term")) restored", .ready, symbol: "arrow.uturn.backward")
+                                                        CalmStatusLabel("De-Abstracted: \(TaskmarketHelpers.plural(deabs.totalRestored, "term")) restored", .ready, symbol: "arrow.uturn.backward")
                                                         if let m = deabs.stagedDiffManifest {
-                                                            StatusPill("Staged Diff: \(TaskmarketHelpers.plural(m.changes.count, "file")) · sha256 \(m.manifestSha256.prefix(10))…", .working).help(m.manifestSha256)
+                                                            CalmStatusLabel("Staged Diff: \(TaskmarketHelpers.plural(m.changes.count, "file")) · sha256 \(m.manifestSha256.prefix(10))…", .off, sep: true).help(m.manifestSha256)
                                                             Button(store.reintegrationOutcome != nil ? "Applied" : "Apply Staged Diff to Project") { Task { await store.applyCleanRoomReintegration() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || store.reintegrationOutcome != nil).fixedSize()
                                                         }
                                                     }
@@ -2094,9 +2090,10 @@ struct TaskmarketView: View {
                         LabeledContent("Approval Expires") { Text(TaskmarketHelpers.formatIsoShort(exp)).font(.caption.monospacedDigit()) }
                     }
                     if op.errorClass != nil || (op.financialCertainty != nil && op.financialCertainty != "noneSent") {
+                        let hasCert = op.financialCertainty != nil && op.financialCertainty != "noneSent"
                         TMFlowLayout(spacing: 6) {
-                            if let cert = op.financialCertainty, cert != "noneSent" { StatusPill("Certainty: \(cert)", cert == "confirmed" || cert == "refunded" ? .ready : .attention) }
-                            if let ec = op.errorClass { StatusPill(ec, .blocked) }
+                            if let cert = op.financialCertainty, cert != "noneSent" { CalmStatusLabel("Certainty: \(cert)", cert == "confirmed" || cert == "refunded" ? .ready : .attention) }
+                            if let ec = op.errorClass { CalmStatusLabel(ec, .blocked, sep: hasCert) }
                         }
                     }
                     if !store.vaultWalletSealed { Label("Create a dedicated vault wallet before executing.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
@@ -2104,14 +2101,13 @@ struct TaskmarketView: View {
                     if let art = linkedArt {
                         CopyableAddressRow("Frozen SHA-256", value: art.frozenSha256, wrap: true)
                         TMFlowLayout(spacing: 6) {
-                            StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : "Checks Failed"), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
-                            leakBadge(art.leakScan)
+                            CalmStatusLabel(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : "Checks Failed"), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
+                            leakBadge(art.leakScan, sep: true)
                             if let ms = art.metadataScrubbed, ms.scrubbed {
                                 let fields = ms.removedFields.joined(separator: ", ")
-                                let title = ms.removedFields.isEmpty ? "Metadata Scrubbed" : "Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))"
-                                StatusPill(title, .ready).help(fields.isEmpty ? "Metadata scrubbed" : "Removed fields: \(fields)")
+                                CalmStatusLabel(ms.removedFields.isEmpty ? "Metadata Scrubbed" : "Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))", .ready, sep: true).help(fields.isEmpty ? "Metadata scrubbed" : "Removed fields: \(fields)")
                             } else if let w = art.metadataScrubbed?.warning, !w.isEmpty {
-                                StatusPill("Metadata Warning", .attention).help(w)
+                                CalmStatusLabel("Metadata Warning", .attention, sep: true).help(w)
                             }
                         }
                         if let ms = art.metadataScrubbed, !ms.scrubbed, let w = ms.warning, !w.isEmpty {
@@ -2195,11 +2191,11 @@ struct TaskmarketView: View {
             Button("Manage Connected Apps…") { AppDelegate.current?.showSettings(on: .connectedApps) }
         }.controlSize(.small).fixedSize()
     }
-    private func leakBadge(_ scan: TMLeakScan) -> some View {
-        if scan.secretCount > 0 { return StatusPill("Blocked: \(TaskmarketHelpers.formatCount(scan.secretCount)) \(scan.secretCount == 1 ? "secret" : "secrets")", .blocked, symbol: "exclamationmark.shield.fill") }
-        if scan.isBinaryUnscanned { return StatusPill("Binary (Unscanned)", .attention, symbol: "doc.questionmark") }
-        if scan.piiCount > 0 { return StatusPill("PII Warning (\(TaskmarketHelpers.formatCount(scan.piiCount)))", .attention, symbol: "eye.trianglebadge.exclamationmark") }
-        return StatusPill("Leak Scan Clean", .ready, symbol: "checkmark.shield.fill")
+    private func leakBadge(_ scan: TMLeakScan, sep: Bool = false) -> some View {
+        if scan.secretCount > 0 { return CalmStatusLabel("Blocked: \(TaskmarketHelpers.formatCount(scan.secretCount)) \(scan.secretCount == 1 ? "secret" : "secrets")", .blocked, symbol: "exclamationmark.shield.fill", sep: sep) }
+        if scan.isBinaryUnscanned { return CalmStatusLabel("Binary (Unscanned)", .attention, symbol: "doc.questionmark", sep: sep) }
+        if scan.piiCount > 0 { return CalmStatusLabel("PII Warning (\(TaskmarketHelpers.formatCount(scan.piiCount)))", .attention, symbol: "eye.trianglebadge.exclamationmark", sep: sep) }
+        return CalmStatusLabel("Leak Scan Clean", .ready, symbol: "checkmark.shield.fill", sep: sep)
     }
     private func phaseTone(_ p: String) -> Tone {
         switch p { case "completed": .ready; case "reconciling", "dispatched", "paymentSigned", "challengeRequested": .attention; case "failed": .blocked; case "cancelled": .off; default: .working }

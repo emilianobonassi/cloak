@@ -148,17 +148,11 @@ struct ZcashWalletView: View {
     private var hasUnknownOutcome: Bool { if case .outcomeUnknown = activeWallet.state { return true }; return false }
     @ViewBuilder private func statusPills(_ wallet: ZcashWallet) -> some View {
         ShieldedWalletPill(words: "Zcash Testnet Beta", color: .purple, flexible: true)
-        if !wallet.showsWalletDetails {
-            ShieldedWalletPill(words: wallet.state == .offline ? "Offline" : "Locked", color: .gray, flexible: true)
-        } else if case .synchronizing = wallet.state {
-            ShieldedWalletPill(words: "Synchronizing…", color: stateColor, flexible: true)
-        } else if case .pendingIncoming = wallet.state, !wallet.showsCurrentBalance || wallet.displayedBalance?.pendingZatoshis == 0 {
-            ShieldedWalletPill(words: "Open", color: .secondary, flexible: true)
-        } else if case .ready = wallet.state, !wallet.showsCurrentBalance || wallet.historyStatus != .current {
-            ShieldedWalletPill(words: "Open", color: .secondary, flexible: true)
-        } else {
-            ShieldedWalletPill(words: wallet.state.label, color: stateColor, flexible: true)
-        }
+        if !wallet.showsWalletDetails { ShieldedWalletPill(words: wallet.state == .offline ? "Offline" : "Locked", color: .gray, flexible: true, sep: true) }
+        else if case .synchronizing = wallet.state { ShieldedWalletPill(words: "Synchronizing…", color: stateColor, flexible: true, sep: true) }
+        else if case .pendingIncoming = wallet.state, !wallet.showsCurrentBalance || wallet.displayedBalance?.pendingZatoshis == 0 { ShieldedWalletPill(words: "Open", color: .secondary, flexible: true, sep: true) }
+        else if case .ready = wallet.state, !wallet.showsCurrentBalance || wallet.historyStatus != .current { ShieldedWalletPill(words: "Open", color: .secondary, flexible: true, sep: true) }
+        else { ShieldedWalletPill(words: wallet.state.label, color: stateColor, flexible: true, sep: true) }
         if !(wallet.state == .offline && wallet.transportDecision == .offline) { transportPill }
     }
     @ViewBuilder private func headerActions(_ wallet: ZcashWallet) -> some View {
@@ -166,7 +160,7 @@ struct ZcashWalletView: View {
         if wallet.hasWallet && wallet.opened != nil { Button("Lock") { wallet.lock() }.controlSize(.small) }
     }
     @ViewBuilder private var transportPill: some View {
-        switch activeWallet.transportDecision { case .offline: ShieldedWalletPill(words: "Offline", color: .gray, flexible: true); case .directClearnetOptIn: ShieldedWalletPill(words: "Direct · no Tor", color: .orange, flexible: true); case .torRequired: ShieldedWalletPill(words: activeWallet.torBootstrapping ? "Tor connecting…" : "Tor", color: .blue, flexible: true) }
+        switch activeWallet.transportDecision { case .offline: ShieldedWalletPill(words: "Offline", color: .gray, flexible: true, sep: true); case .directClearnetOptIn: ShieldedWalletPill(words: "Direct · no Tor", color: .orange, flexible: true, sep: true); case .torRequired: ShieldedWalletPill(words: activeWallet.torBootstrapping ? "Tor connecting…" : "Tor", color: .blue, flexible: true, sep: true) }
     }
     @ViewBuilder private func onboardingSection(packUnavailable: Bool, helperMissing: Bool) -> some View {
         let wallet = activeWallet, blocked = packUnavailable || (helperMissing && !wallet.online)
@@ -299,12 +293,12 @@ struct ZcashWalletView: View {
                     let trimmedMemo = item.memoUntrusted?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", longMemo = trimmedMemo.count > 55 || (item.memoUntrusted?.contains("\n") ?? false)
                     let amt = Text("\(isIn ? "+" : "−")\(ZcashZatoshis.format(item.amountZatoshis))").monospacedDigit().fontWeight(.semibold).privacySensitive()
                     let dir = HStack(spacing: 5) { Image(systemName: isIn ? "arrow.down.left.circle.fill" : "arrow.up.right.circle.fill").foregroundStyle(isIn ? .green : .secondary).accessibilityHidden(true); Text(item.direction.capitalized).fontWeight(.medium) }
-                    let stPill = ShieldedWalletPill(words: zcashHumanToken(item.status), color: item.status == "confirmed" ? .green : .orange, flexible: true)
-                    let pPill = item.pool.flatMap { $0.isEmpty ? nil : ShieldedWalletPill(words: zcashHumanToken($0), color: .secondary, flexible: true) }
+                    let stPill = ShieldedWalletPill(words: zcashHumanToken(item.status), color: item.status == "confirmed" ? .green : .orange, flexible: true, sep: true)
+                    let pPill = item.pool.flatMap { $0.isEmpty ? nil : ShieldedWalletPill(words: zcashHumanToken($0), color: .secondary, flexible: true, sep: true) }
                     let txRow = HStack(spacing: 6) { Text(verbatim: item.txid).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); ShieldedCopyButton(text: item.txid, sensitive: false, accessibilityCopyLabel: "Copy transaction ID") }
                     VStack(alignment: .leading, spacing: 5) {
                         ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) { dir; stPill; pPill; Spacer(minLength: 8); amt }
+                            HStack(spacing: 6) { dir; stPill; pPill; Spacer(minLength: 8); amt }
                             VStack(alignment: .leading, spacing: 4) { TMFlowLayout(spacing: 6, lineSpacing: 4) { dir; stPill; pPill }; amt }
                         }
                         ViewThatFits(in: .horizontal) {

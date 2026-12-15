@@ -135,20 +135,22 @@ struct AntseedAntsSection: View {
     private func row(_ position: AntseedPositions.Position) -> some View {
         let previewing = leaving == position.id && mode.activity.contains { $0.id == previewID && $0.state == .running }
         return VStack(alignment: .leading, spacing: 6) {
-            TMFlowLayout(spacing: 8) {
+            TMFlowLayout(spacing: 6) {
                 Text(verbatim: "#\(position.id)").monospaced().monospacedDigit()
-                if let agent = position.agentId { Text(verbatim: "Seller #\(agent)").foregroundStyle(.secondary).monospacedDigit() }
+                if let agent = position.agentId { Text(verbatim: "· Seller #\(agent)").foregroundStyle(.secondary).monospacedDigit() }
+                Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
                 tokenText(position.amount, "ANTS")
                 if let s = position.state?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                    StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, s.lowercased() == "active" ? .ready : .off)
+                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    CalmStatusLabel(s.replacingOccurrences(of: "_", with: " ").capitalized, s.lowercased() == "active" ? .ready : .off)
                 }
-                if position.maxLocked == true { StatusPill("Max Lock", .ready) }
+                if position.maxLocked == true { Text("· Max Lock").font(.caption).foregroundStyle(.secondary) }
                 if let left = position.epochsRemaining {
                     if left > 0 {
-                        let text = left == 1 ? "1 epoch left" : "\(left.formatted()) epochs left"
+                        let text = left == 1 ? "· 1 epoch left" : "· \(left.formatted()) epochs left"
                         Text(verbatim: text).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     } else if position.state?.lowercased() != "unlocked" {
-                        Text("Lock ended").font(.caption).foregroundStyle(.secondary)
+                        Text("· Lock ended").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
