@@ -487,6 +487,24 @@ MODEL_META: dict[str, tuple[str, str, list[str], str, str, bool, str | None]] = 
         False,
         None,
     ),
+    "PoidhTxIntentAndSupervision": (
+        "POIDH transaction supervision & journal",
+        "Both apps",
+        ALL_PLATFORMS,
+        "core/crates/cloak-core/src/poidh/tx.rs · core/crates/cloak-core/src/poidh/mcp.rs · app/Sources/CloakChat/PoidhStore.swift",
+        "Binds signing to human biometric approval, JCS intent hash, quote expiry, and v3 selectors, locks single dispatch, prevents terminal-state regression, and keeps MCP read-only.",
+        False,
+        None,
+    ),
+    "PoidhVoteAndAcceptance": (
+        "POIDH weighted voting & pull-payment",
+        "Both apps",
+        ALL_PLATFORMS,
+        "core/crates/cloak-core/src/poidh/rpc.rs · core/crates/cloak-core/src/poidh/tx.rs · app/Sources/RegentsCloak/LocalWork/PoidhWorkspaceView.swift",
+        "Blocks direct claim acceptance after external contributors join, enforces vote deadlines and single vote per round, and separates pull-payment withdrawal from claim acceptance.",
+        False,
+        None,
+    ),
 }
 
 
