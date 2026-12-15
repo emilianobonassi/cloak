@@ -1,6 +1,6 @@
-import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import {
-  ArrowDownCircle, Briefcase, Cable, Check, ChevronDown, ChevronRight, CircleArrowUp, Compass, Copy, CreditCard, Laptop,
+  ArrowDownCircle, Briefcase, Cable, Check, ChevronDown, ChevronRight, Compass, Copy, CreditCard, Laptop,
   Lock, MemoryStick, MessageSquare, Play, Power, Settings, ShieldAlert,
 } from "lucide-react";
 import {
@@ -9,32 +9,37 @@ import {
   type ManagedLlamaStatusDto, type PermissionGrant, type Phase3RuntimeStatusDto,
   type PinnedAppDto, type StopPart,
 } from "../types/cloak";
-import { cloakIpc, isTauriRuntime, plural, type TrayScreen } from "../lib/ipc";
+import { cloakIpc, isTauriRuntime, type TrayScreen } from "../lib/ipc";
 import { downloadWord, errText } from "../lib/format";
 import { useAppVersion, useAsyncAction, useCopyText, useSeqGuard, useTauriEvent, useWindowFocus, useWindowKeydown, useWindowReady } from "../lib/hooks";
 import { useModelDownloads } from "../lib/localModels";
 import { runPhase3DaemonOp } from "../lib/phase3Daemon";
+import { resolveConnectedAppsPill, resolveIncognitoHero, resolveTrayModelSlot, type TrayTone } from "../lib/trayPanelState";
 import { CloakTileLogo } from "../components/BrandMark";
 import { StatusPill, Switch } from "../components/Controls";
 import { AlertBanner, ModelProgressStrip, PaginatedList } from "../components/primitives";
 
 const CARD = "rounded-[10px] border border-hairline bg-subtle";
 const GLANCE_TONE = { red: "cloak-tone-err", amber: "cloak-tone-warn", green: "cloak-tone-ok", neutral: "bg-subtle border-hairline" } as const;
+const DOT_TONE: Record<TrayTone, string> = { ready: "bg-ok", attention: "bg-warn", working: "bg-info", off: "bg-muted" };
 
 const spendLine = (s: AppStateSnapshot) => {
   const { spentTodayMicroUsd: spent, reservedMicroUsd: pending } = s.spendSnapshot, { enabled, dailyLimitMicroUsd: lim } = s.spendPolicy;
   return spent <= 0 && pending <= 0 ? null : `Today: ${formatMicroUsd(spent)}${enabled && lim > 0 ? ` of ${formatMicroUsd(lim)}` : ""}${pending > 0 ? ` · ${formatMicroUsd(pending)} pending` : ""}`;
 };
 
-const ActionRow = ({ icon: Icon, title, pill, dot, iconTone, onClick }: {
-  icon: typeof MessageSquare; title: string; pill?: { text: string; tone: "green" | "amber" } | null; dot?: boolean; iconTone?: string; onClick: () => void;
+const ActionRow = ({ icon: Icon, title, subtitle, pill, dot, iconTone, onClick }: {
+  icon: typeof MessageSquare; title: string; subtitle?: string; pill?: { text: string; tone: "green" | "amber" } | null; dot?: boolean; iconTone?: string; onClick: () => void;
 }) => (
   <button type="button" onClick={onClick} className="group flex min-h-8 w-full items-center gap-2.5 rounded-[8px] px-2 py-1 text-left text-[12.5px] font-medium text-ink cursor-pointer transition-colors hover:bg-hover active:scale-[0.99]">
     <Icon aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 ${iconTone ?? "text-sec group-hover:text-ink"}`} />
-    <span className="min-w-0 flex-1 truncate" title={title}>{title}</span>
+    <span className="min-w-0 flex-1">
+      <span className="block truncate" title={title}>{title}</span>
+      {subtitle && <span className="block truncate text-[10.5px] font-normal text-sec" title={subtitle}>{subtitle}</span>}
+    </span>
     {dot && <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-info" />}
     {pill && <StatusPill tone={pill.tone}>{pill.text}</StatusPill>}
-    {pill && <ChevronRight aria-hidden="true" className="h-3 w-3 shrink-0 text-muted" />}
+    {(pill || subtitle) && <ChevronRight aria-hidden="true" className="h-3 w-3 shrink-0 text-muted" />}
   </button>
 );
 
@@ -42,8 +47,8 @@ export function TrayPanelWindow() {
   const [state, setState] = useState<AppStateSnapshot | null>(null), [apps, setApps] = useState<ConnectedAppDto[]>([]), [grants, setGrants] = useState<PermissionGrant[]>([]);
   const [pinned, setPinned] = useState<PinnedAppDto[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]), [phase3, setPhase3] = useState<Phase3RuntimeStatusDto | null>(null);
   const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [catalog, setCatalog] = useState<GgufCatalogSnapshotDto | null>(null);
-  const [draft, setDraft] = useState(""), [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [showEndpoints, setShowEndpoints] = useState(false);
-  const version = useAppVersion("0.11.0"), refreshSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
+  const [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [showEndpoints, setShowEndpoints] = useState(false);
+  const version = useAppVersion("0.11.1"), refreshSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
 
   const fail = (e: unknown) => setProblem(errText(e)), run = <T,>(p: Promise<T>, onOk?: (v: T) => void) => { setProblem(null); p.then(onOk, fail); };
   const refresh = useEffectEvent(() => {
@@ -77,10 +82,6 @@ export function TrayPanelWindow() {
     if (res.failed && !(part === "tor" ? res.status?.torStop : res.status?.vmStop)) setProblem(res.message);
   });
   const copyFlash = (key: string, text: string) => { void copyText(text, undefined, key); };
-  const submitAct = useAsyncAction(async (text: string) => {
-    setProblem(null); await cloakIpc.openChatWithDraft(text); setDraft(""); await dismiss();
-  }, setProblem);
-  const submitDraft = (e: FormEvent) => { e.preventDefault(); const text = draft.trim(); if (text && !submitAct.inFlight()) void submitAct.run(text); };
 
   const port = state?.doorPort ?? 8742, baseUrl = `http://127.0.0.1:${port}`, openaiUrl = `${baseUrl}/v1`, mcpUrl = `${baseUrl}/v1/context/mcp`;
   const torRunning = phase3?.torState === "running", torBooting = phase3?.torState === "bootstrapping" || phase3?.torState === "starting";
@@ -92,30 +93,71 @@ export function TrayPanelWindow() {
   const modelDownloading = modelStop !== null && active.some((d) => d.modelId === modelStop.modelId);
   const cloudAllowed = state !== null && state.securityProfile !== "localOnly" && !state.offlineSessionEnforced, spent = state ? spendLine(state) : null, blockedEntry = activity.find((e) => e.status === "blocked");
   const liveGrants = state ? liveActiveGrants(grants, apps, state.doorPaused).length : 0;
-  const [gwLabel, gwDot] = state?.doorPaused ? ["Apps Paused", "bg-warn"] : attention ? ["Needs Attention", "bg-warn"] : torBooting ? ["Starting Tor…", "bg-info"] : state?.door.state === "open" ? [torRunning ? "Running · Tor" : "Running", "bg-ok"] : state?.door.state === "refused" ? ["Port Conflict", "bg-warn"] : ["Ready", "bg-muted"];
-  const doorMode = state?.doorPaused ? "Paused" : torRunning ? "Tor" : "Local";
+  const hero = resolveIncognitoHero({
+    doorPaused: Boolean(state?.doorPaused),
+    doorState: state?.door.state,
+    port,
+    torRunning,
+    torStarting: torBooting,
+    needsAttention: attention !== null,
+  });
+  const modelSlot = resolveTrayModelSlot({
+    running: Boolean(llama?.running),
+    runningModelName: llama?.modelName,
+    workingMemoryGb: runningModel?.workingMemoryGb ?? null,
+    catalogLoaded: catalog !== null,
+    installedModelCount: models.filter((m) => m.installed).length,
+    hasActiveDownload: active.length > 0,
+    hasExternalLocalServer: Boolean(state?.localServerUrl?.trim()),
+    hasModelStop: modelStop !== null,
+  });
+  const appsPill = resolveConnectedAppsPill(Boolean(state?.doorPaused), liveGrants);
   const availUpdate = state?.securityProfile === "privateCloud" && !state.offlineSessionEnforced && state.platform !== "linux" ? state.updateAvailable : null;
   const updateTitle = !state ? "Updates…" : state.platform === "linux" ? "Update Cloak Manually…"
     : availUpdate ? `Update Available v${availUpdate.replace(/^v/i, "")}` : "Check for Updates…";
-  const allInfoCopy = `Cloak ${version}\nOpenAI: ${openaiUrl}\nAnthropic: ${baseUrl}\nContext MCP: ${mcpUrl}`;
+  const allInfoCopy = `Cloak v${version}\nOpenAI: ${openaiUrl}\nAnthropic: ${baseUrl}\nContext MCP: ${mcpUrl}`;
+  const copiedHost = copiedKey === "local-url";
 
   return (
     <div className="mx-auto flex h-full max-h-[600px] w-full max-w-[336px] flex-col overflow-hidden rounded-[14px] bg-card border border-strong shadow-[var(--shadow-float)]">
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-        <div className={`flex w-full items-center gap-2 rounded-[11px] border px-2.5 py-2 transition-colors ${showEndpoints ? "border-info/40 bg-info/10" : "border-hairline bg-subtle hover:bg-hover"}`}>
-          <button type="button" aria-expanded={showEndpoints} onClick={() => setShowEndpoints((v) => !v)} title="Click to copy local Cloak Incognito endpoints or pause/resume Connected Apps." className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer">
-            <CloakTileLogo size={28} />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[13px] font-semibold leading-tight text-ink">Cloak</p>
-              <p className="mt-0.5 flex items-center gap-1.5 text-[11.5px]"><span aria-hidden="true" className={`h-[7px] w-[7px] shrink-0 rounded-full ${gwDot}`} /><span className={`truncate ${state?.doorPaused ? "text-warn" : "text-sec"}`}>{gwLabel}</span></p>
-            </div>
-          </button>
-          <button type="button" disabled={!cloudAllowed || phase3Act.busy} onClick={() => void phase3Act.run("tor", torRunning || torBooting ? "stop" : "start")} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? (state?.offlineSessionEnforced ? "Tor is disabled while Offline is on." : "Tor is disabled in Local PC only mode.") : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
-            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3.5Q7.2 1.8 5.8 1M8 3.5Q8.8 1.8 10.2 1M8 3.5C9.9 4.5 13.4 6.7 13.4 9.9C13.4 13.1 10.9 15 8 15C5.1 15 2.6 13.1 2.6 9.9C2.6 6.7 6.1 4.5 8 3.5ZM8 4C5 7.7 5 12.5 8 14.9M8 4C11 7.7 11 12.5 8 14.9" /></svg>
-          </button>
-          <button type="button" aria-expanded={showEndpoints} aria-label={showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints"} onClick={() => setShowEndpoints((v) => !v)} className="inline-flex h-6 w-5 shrink-0 items-center justify-center text-sec cursor-pointer">
-            {showEndpoints ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" /> : <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />}
-          </button>
+        <div className={`space-y-2 rounded-[11px] border px-2.5 py-2 transition-colors ${showEndpoints ? "border-info/40 bg-info/10" : "border-hairline bg-subtle"}`}>
+          <div className="flex w-full items-center gap-2">
+            <button type="button" aria-expanded={showEndpoints} onClick={() => setShowEndpoints((v) => !v)} title="Show Cloak Incognito endpoints and app configuration." className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer">
+              <CloakTileLogo size={28} />
+              <div className="min-w-0 flex-1">
+                <p className="flex items-baseline gap-1.5 leading-tight">
+                  <span className="truncate text-[13px] font-semibold text-ink">Cloak Incognito</span>
+                  <span className="shrink-0 text-[10.5px] tabular-nums text-muted">v{version}</span>
+                </p>
+                <p className="mt-0.5 flex items-center gap-1.5 text-[11.5px]">
+                  <span aria-hidden="true" className={`h-[7px] w-[7px] shrink-0 rounded-full ${DOT_TONE[hero.tone]}`} />
+                  <span className={`truncate ${hero.tone === "attention" ? "text-warn" : "text-sec"}`}>{hero.statusLabel}</span>
+                </p>
+              </div>
+            </button>
+            <Switch
+              checked={hero.isOn}
+              label="Cloak Incognito"
+              onChange={(on) => run(cloakIpc.updateSettings({ doorPaused: !on }), setState)}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 border-t border-hairline pt-1.5">
+            <button type="button" onClick={() => copyFlash("local-url", baseUrl)} title={`Copy ${baseUrl}`} aria-label={`Copy Cloak Incognito address ${hero.hostDisplay}`} className="inline-flex min-w-0 items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 text-[11.5px] cursor-pointer hover:bg-hover select-text">
+              {copiedHost ? <Check aria-hidden="true" className="h-3 w-3 shrink-0 text-ok" /> : <Copy aria-hidden="true" className="h-3 w-3 shrink-0 text-sec" />}
+              <code className={`font-mono-cloak whitespace-nowrap ${copiedHost ? "text-ok" : "text-ink"}`}>{copiedHost ? "Copied" : hero.hostDisplay}</code>
+            </button>
+            <div className="min-w-0 flex-1" />
+            <button type="button" disabled={!cloudAllowed || phase3Act.busy} onClick={() => void phase3Act.run("tor", torRunning || torBooting ? "stop" : "start")} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? (state?.offlineSessionEnforced ? "Tor is disabled while Offline is on." : "Tor is disabled in Local PC only mode.") : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
+              <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3.5Q7.2 1.8 5.8 1M8 3.5Q8.8 1.8 10.2 1M8 3.5C9.9 4.5 13.4 6.7 13.4 9.9C13.4 13.1 10.9 15 8 15C5.1 15 2.6 13.1 2.6 9.9C2.6 6.7 6.1 4.5 8 3.5ZM8 4C5 7.7 5 12.5 8 14.9M8 4C11 7.7 11 12.5 8 14.9" /></svg>
+            </button>
+            <button type="button" onClick={() => run(dismiss().then(() => cloakIpc.toggleCommandWheel()))} aria-label="Command Wheel" title="Open Cloak Command Wheel (Alt+Shift+Space)" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sec cursor-pointer hover:bg-hover hover:text-ink">
+              <Compass aria-hidden="true" className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" aria-expanded={showEndpoints} aria-label={showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints"} title="Show local endpoints and configure connected apps." onClick={() => setShowEndpoints((v) => !v)} className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sec cursor-pointer hover:bg-hover hover:text-ink">
+              {showEndpoints ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" /> : <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />}
+            </button>
+          </div>
         </div>
 
         {showEndpoints && (
@@ -128,21 +170,33 @@ export function TrayPanelWindow() {
               </button>
             ))}
             <div className="flex items-center justify-between gap-2 border-t border-hairline pt-1.5 px-1.5">
-              <div className="min-w-0"><p className="text-[11.5px] font-medium text-ink">Connected Apps</p><p className="truncate text-[10.5px] text-sec">{state?.doorPaused ? "All app requests blocked" : `${apps.length} connected · local chat unaffected`}</p></div>
-              <button type="button" onClick={() => run(cloakIpc.updateSettings({ doorPaused: !state?.doorPaused }), setState)} className="cloak-btn-secondary shrink-0 px-2 py-0.5 text-[11px]">{state?.doorPaused ? "Resume" : "Pause"}</button>
+              <p className="min-w-0 truncate text-[10.5px] text-sec">{state?.doorPaused ? "External app requests blocked" : `${apps.length} ${apps.length === 1 ? "app" : "apps"} connected`}</p>
+              <div className="flex shrink-0 items-center gap-1">
+                <button type="button" onClick={() => copyFlash("versions", allInfoCopy)} title="Copy version and Cloak Incognito endpoints." className="cloak-btn-secondary px-2 py-0.5 text-[11px]">{copiedKey === "versions" ? "Copied" : "Copy all"}</button>
+                <button type="button" onClick={() => openMain("apps")} title="Set up coding agents and manage connected apps." className="cloak-btn-secondary px-2 py-0.5 text-[11px]">Configure…</button>
+              </div>
             </div>
           </section>
         )}
 
-        <div className="flex items-center justify-between gap-2 border-y border-hairline px-2 py-1.5 text-[11.5px]">
-          <div className="min-w-0 space-y-0.5 tabular-nums">
-            <div className="flex items-center gap-2"><span className="w-[92px] shrink-0 text-sec">Cloak</span><span className="font-medium text-ink">{version}</span></div>
-            <div className="flex items-center gap-2"><span className="w-[92px] shrink-0 text-sec">Local Proxy</span><button type="button" onClick={() => copyFlash("local-url", baseUrl)} title={`Click to copy ${baseUrl}`} className={`truncate text-left cursor-pointer hover:underline select-text ${state?.doorPaused ? "text-warn" : "text-ink"}`}>{copiedKey === "local-url" ? "Copied local URL" : `127.0.0.1:${port} · ${doorMode}`}</button></div>
+        {modelSlot.kind === "loading" && (
+          <section aria-label="Local model loading" className={`${CARD} flex min-h-11 items-center gap-2 px-3 py-1.5`}>
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-info animate-pulse" />
+            <div className="min-w-0 flex-1"><p className="truncate text-[12px] font-medium" title={modelSlot.name}>{modelSlot.name}</p><p className="truncate text-[11px] text-sec">Loading into memory…</p></div>
+          </section>
+        )}
+        {modelSlot.kind === "loaded" && (
+          <section aria-label="Loaded local model" className={`${CARD} flex min-h-11 items-center gap-2 px-3 py-1.5`}>
+            <MemoryStick aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" />
+            <div className="min-w-0 flex-1"><p className="truncate text-[12px] font-medium" title={modelSlot.name}>{modelSlot.name}</p><p className="truncate text-[11px] tabular-nums text-sec">{modelSlot.detail}</p></div>
+            <button type="button" onClick={() => run(cloakIpc.stopManagedLlama(), setLlama)} className="cloak-btn-secondary shrink-0">Unload</button>
+          </section>
+        )}
+        {modelSlot.kind === "emptyNeedsFirstModel" && (
+          <div className={`${CARD} p-1`}>
+            <ActionRow icon={ArrowDownCircle} iconTone="text-info" title="Download your first local model" subtitle="Runs offline on this device" onClick={() => openMain("local-models")} />
           </div>
-          <button type="button" onClick={() => copyFlash("versions", allInfoCopy)} aria-label="Copy Cloak version and Incognito endpoints" title="Copy version and Cloak Incognito endpoints." className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-sec cursor-pointer hover:bg-hover hover:text-ink">
-            {copiedKey === "versions" ? <Check aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5" />}
-          </button>
-        </div>
+        )}
 
         {cloudAllowed && state?.trayCreditGlance && (
           <section aria-label="Cloud credit status" className={`flex flex-wrap items-start justify-between gap-2 rounded-[10px] border px-3 py-2 text-[11.5px] ${GLANCE_TONE[state.trayCreditGlance.tone] ?? GLANCE_TONE.neutral}`}>
@@ -180,25 +234,15 @@ export function TrayPanelWindow() {
           </section>
         ))}
 
-        <div className="flex items-center gap-1.5">
-          <form onSubmit={submitDraft} className={`${CARD} flex min-h-9 min-w-0 flex-1 items-center gap-2 px-2.5 py-1 focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-[var(--focus-ring)]`}>
-            <Lock aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec" /><label htmlFor="traypanel-ask" className="sr-only">Ask Cloak</label>
-            <input id="traypanel-ask" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Ask Cloak…" autoComplete="off" className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-muted" />
-            {draft.trim() ? <button type="submit" disabled={submitAct.busy} aria-label="Open Draft in Chat" className="cloak-icon-btn inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-full text-ink cursor-pointer disabled:opacity-45"><CircleArrowUp aria-hidden="true" className="h-[17px] w-[17px]" /></button> : <span aria-hidden="true" className="w-[18px] shrink-0 text-center text-[11.5px] text-muted">↵</span>}
-          </form>
-          <button type="button" onClick={() => run(dismiss().then(() => cloakIpc.toggleCommandWheel()))} aria-label="Command Wheel" title="Open Cloak Command Wheel (Alt+Shift+Space)" className={`${CARD} inline-flex h-9 w-9 shrink-0 items-center justify-center text-sec cursor-pointer hover:bg-hover hover:text-ink`}><Compass aria-hidden="true" className="h-4 w-4" /></button>
-        </div>
-
-        <nav aria-label="Cloak quick actions" className="space-y-0.5">
+        <nav aria-label="Cloak quick actions" className="border-t border-hairline pt-1.5 space-y-0.5">
           <ActionRow icon={MessageSquare} title="Open Chat" onClick={() => openMain("chat")} />
           <ActionRow icon={Laptop} title="Local" onClick={() => openMain("local")} />
           {cloudAllowed && <ActionRow icon={CreditCard} title="Cloud AI" onClick={() => openMain("cloud")} />}
           <ActionRow icon={Briefcase} title="Work" onClick={() => openMain("local-work")} />
-          <ActionRow icon={Cable} title="Connected Apps" pill={state?.doorPaused ? { text: "Paused", tone: "amber" } : liveGrants > 0 ? { text: plural(liveGrants, "grant", "grants"), tone: "green" } : null} onClick={() => openMain("apps")} />
+          <ActionRow icon={Cable} title="Connected Apps" pill={appsPill} onClick={() => openMain("apps")} />
           <ActionRow icon={Lock} title="Private Funds" onClick={() => openMain("privateFunds")} />
         </nav>
 
-        {llama?.running && <section className={`${CARD} flex min-h-11 items-center gap-2 px-3 py-1.5`}><MemoryStick aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" /><div className="min-w-0 flex-1"><p className="truncate text-[12px] font-medium" title={llama.modelName ?? undefined}>{llama.modelName}</p><p className="truncate text-[11px] tabular-nums text-sec">{runningModel ? `Running · ~${runningModel.workingMemoryGb.toFixed(1)} GB` : "Running"}</p></div><button type="button" onClick={() => run(cloakIpc.stopManagedLlama(), setLlama)} className="cloak-btn-secondary shrink-0">Stop</button></section>}
         {spent && <p className="px-2 text-[11px] tabular-nums break-words text-sec">{spent}</p>}
         {blockedEntry && (() => { const blockedText = `Blocked ${blockedEntry.secretKinds[0] ?? "secret"} from ${blockedEntry.appName}`; return <section aria-label="Blocked secret alert" className={`${CARD} flex items-center gap-2 px-3 py-2`}><ShieldAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-err" /><p className="min-w-0 flex-1 truncate text-[12px] font-medium" title={blockedText}>{blockedText}</p><button type="button" onClick={() => openMain("apps")} className="shrink-0 text-[11.5px] font-medium text-info cursor-pointer hover:underline">Inspect</button></section>; })()}
 

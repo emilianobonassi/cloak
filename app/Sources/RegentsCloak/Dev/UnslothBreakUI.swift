@@ -981,7 +981,7 @@ enum BreakUISnapshotRunner {
         let menuActions = MenuPanelController.Actions(
             showChat: {}, showLocalWork: {}, showConnectedApps: {}, showLocalWorkspace: {}, showShieldedWallet: {},
             inspectDoorRequest: { _ in }, showFunds: {}, showTour: {}, showDetails: {}, showSettings: {}, showCommandWheel: {},
-            checkForUpdates: {}, refreshUpdateAvailability: {}, submitPrompt: { _ in }, selectMode: { _ in }, activeMode: { .llama },
+            checkForUpdates: {}, refreshUpdateAvailability: {}, selectMode: { _ in }, activeMode: { .llama },
             lastChat: { nil }, continueLastChat: {}, fundsBadge: { nil }, cloudCreditGlance: { nil },
             menuStatusSnapshot: { CloakMenuStatus.Snapshot() }, showDarkbloom: {}
         )
@@ -989,7 +989,7 @@ enum BreakUISnapshotRunner {
         let menuActions = MenuPanelController.Actions(
             showChat: {}, showLocalWork: {}, showConnectedApps: {}, showLocalWorkspace: {}, showShieldedWallet: {},
             inspectDoorRequest: { _ in }, showFunds: {}, showTour: {}, showDetails: {}, showSettings: {}, showCommandWheel: {},
-            checkForUpdates: {}, refreshUpdateAvailability: {}, submitPrompt: { _ in }, selectMode: { _ in }, activeMode: { .llama },
+            checkForUpdates: {}, refreshUpdateAvailability: {}, selectMode: { _ in }, activeMode: { .llama },
             lastChat: { nil }, continueLastChat: {}, fundsBadge: { nil }, cloudCreditGlance: { nil },
             menuStatusSnapshot: { CloakMenuStatus.Snapshot() }
         )

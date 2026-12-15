@@ -24,6 +24,16 @@ final class MenuBarIndicator {
 }
 
 extension Door.State {
+    var menuDoorStatus: CloakMenuPanelPresentation.DoorStatus {
+        switch self {
+        case .closed: .closed
+        case .open: .open
+        case .refused(.appsUnread): .refused("Can’t read app list")
+        case .refused(.address): .refused("Address unavailable")
+        case .refused(.portTaken(let port)): .refused("Port \(port) in use")
+        }
+    }
+
     func menuStatus(paused: Bool) -> (label: String, tone: Tone) {
         if paused { return ("Paused", .attention) }
         switch self {
@@ -33,6 +43,12 @@ extension Door.State {
         case .refused(.address): return ("Address unavailable", .attention)
         case .refused(.portTaken(let port)): return ("Port \(port) in use", .attention)
         }
+    }
+}
+
+extension CloakMenuPanelPresentation.Tone {
+    var menuTone: Tone {
+        switch self { case .ready: .ready; case .attention: .attention; case .working: .working; case .off: .off }
     }
 }
 
@@ -190,22 +206,47 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     private func rebuild() {
         let phase = supervisor.phase, shown = MenuHeader(phase: phase, startStep: supervisor.startStep, resting: supervisor.resting, download: download)
-        let doorStatus = door.state.menuStatus(paused: settings.doorPaused).label
-        let doorItem = NSMenuItem(title: "Cloak Incognito · \(doorStatus)", action: nil, keyEquivalent: ""), endpointsMenu = NSMenu()
-        let modelStatus = supervisor.loadingLocalModel.map { "\($0) · Loading" } ?? supervisor.loadedLocalModel.map { "\($0.label) · Ready" } ?? "Off"
-        let modelItem = NSMenuItem(title: "Model · \(modelStatus)", action: nil, keyEquivalent: ""); modelItem.isEnabled = false
+        let hero = CloakMenuPanelPresentation.incognitoHero(
+            doorPaused: settings.doorPaused,
+            doorState: door.state.menuDoorStatus,
+            port: door.port,
+            torRunning: supervisor.torSocket != nil,
+            torStarting: phase.state == .preparing,
+            needsAttention: phase.state == .needsAttention
+        )
+        let modelSlot = CloakMenuPanelPresentation.localModelSlot(
+            loadingModelName: supervisor.loadingLocalModel,
+            loadedModelName: supervisor.loadedLocalModel?.label,
+            loadedMemoryDetail: supervisor.loadedLocalModel.map { "~\(Memory.text($0.estimatedMemoryBytes)) in memory" },
+            knownLocalModelCount: indicator.modelDownloads.count,
+            installedLocalModelCount: indicator.modelDownloads.count(where: { $0.state == .installed }),
+            hasActiveTransfer: indicator.modelTransfer != nil,
+            hasExternalLocalServer: settings.externalLocalSelection != nil
+        )
+        let doorItem = NSMenuItem(title: "Cloak Incognito · \(hero.statusLabel)", action: nil, keyEquivalent: ""), endpointsMenu = NSMenu()
         endpointsMenu.addItem(Action(door.address, symbol: "doc.on.doc") { [door] in Clipboard.copy(door.address) })
         endpointsMenu.addItem(Action(door.baseURL, symbol: "doc.on.doc") { [door] in Clipboard.copy(door.baseURL) })
         endpointsMenu.addItem(Action(door.contextMCPURL, symbol: "doc.on.doc") { [door] in Clipboard.copy(door.contextMCPURL) })
         endpointsMenu.addItem(.separator())
-        endpointsMenu.addItem(Action(settings.doorPaused ? "Resume Connected Apps" : "Pause Connected Apps", symbol: settings.doorPaused ? "play.circle" : "pause.circle") { [settings] in settings.doorPaused.toggle() })
-        doorItem.submenu = endpointsMenu; menu.removeAllItems(); menu.addItem(doorItem); menu.addItem(modelItem)
+        endpointsMenu.addItem(Action(settings.doorPaused ? "Turn Cloak Incognito On" : "Pause Cloak Incognito", symbol: settings.doorPaused ? "play.circle" : "pause.circle") { [settings] in settings.doorPaused.toggle() })
+        endpointsMenu.addItem(Action("Configure External Apps…", symbol: "cable.connector", run: actions.showConnectedApps))
+        doorItem.submenu = endpointsMenu; menu.removeAllItems(); menu.addItem(doorItem)
+        switch modelSlot {
+        case .loading(let name):
+            let loadingItem = NSMenuItem(title: "Loading \(name)…", action: nil, keyEquivalent: ""); loadingItem.isEnabled = false; menu.addItem(loadingItem)
+        case .loaded(let name, let detail):
+            menu.addItem(Action("Unload \(name) (\(detail))", symbol: "memorychip") { [supervisor] in supervisor.unloadLocalModels() })
+        case .emptyNeedsFirstModel:
+            menu.addItem(Action("Download your first local model…", symbol: "arrow.down.circle", run: indicator.showDownloads))
+        case .idleHidden:
+            break
+        }
         if let transfer = indicator.modelTransfer {
             menu.addItem(Action(transfer.title, symbol: "arrow.down.circle", run: indicator.showDownloads))
         }
         if phase.state == .needsAttention { headerView.show(shown); menu.addItem(header) }
         menu.addItem(.separator())
-        menu.addItem(Action("Cloak \(supervisor.manifest.release) · Port \(door.port)", symbol: "doc.on.doc") { [supervisor, door] in Clipboard.copy("Cloak \(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)") })
+        menu.addItem(Action("Cloak v\(supervisor.manifest.release) · \(hero.hostDisplay)", symbol: "doc.on.doc") { [supervisor, door] in Clipboard.copy("Cloak v\(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)") })
         menu.addItem(.separator()); addPinnedApps()
         if actions.lastChat() != nil { menu.addItem(Action("Continue Chat", symbol: "arrow.uturn.forward", run: actions.continueLastChat)) }
         menu.addItem(Action("Command Wheel (⌥⇧Space)", symbol: "circle.grid.cross", run: actions.showCommandWheel))
