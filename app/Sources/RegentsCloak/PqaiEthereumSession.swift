@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import CloakChat
 import Foundation
 import Observation
@@ -350,4 +349,3 @@ final class PqaiEthereumSession {
         advisoryLane.cancel()
     }
 }
-#endif

@@ -528,13 +528,12 @@ final class BreakUIStore {
 
     var privateOverviewCatalogOverrides: [BreakUIPrivateCardOverride]? {
         guard mode == .worst || mode == .one else { return nil }
-        #if CLOAK_DEV_PRIVATE_FUNDS
         if mode == .one {
             return [
                 BreakUIPrivateCardOverride(
                     rail: .pqaiEthereum,
                     symbol: "atom",
-                    badge: "Dev Preview · Daisugi & WHIR",
+                    badge: "Devnet Preview · Daisugi & WHIR",
                     badgeColor: .teal,
                     subtitle: "Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 post-quantum posture.",
                     websiteURL: URL(string: "https://daisugi.fyi")
@@ -561,15 +560,12 @@ final class BreakUIStore {
             BreakUIPrivateCardOverride(
                 rail: .pqaiEthereum,
                 symbol: "atom",
-                badge: "Dev Preview · Daisugi & WHIR · 1,284,000 leaves",
+                badge: "Devnet Preview · Daisugi & WHIR · 1,284,000 leaves",
                 badgeColor: .teal,
                 subtitle: "J",
                 websiteURL: nil
             ),
         ]
-        #else
-        return nil
-        #endif
     }
 
     func shieldedWallet(forPrivacyPools: Bool) -> ShieldedWallet? {
@@ -1722,7 +1718,6 @@ final class BreakUIStore {
         }
     }
 
-    #if CLOAK_DEV_PRIVATE_FUNDS
     private static let tacitFixtures: [String: TacitBreakUIFixture] = {
         let rel = "../../../Tests/CloakTests/Fixtures/tacit_break_ui.json"
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(rel)
@@ -1787,7 +1782,6 @@ final class BreakUIStore {
             proverMemory: mem
         )
     }
-    #endif
 
     var pearlSnapshot: PearlBreakUISnapshot? {
         guard mode != .off else { return nil }
@@ -1832,7 +1826,6 @@ final class BreakUIStore {
     }
 }
 
-#if CLOAK_DEV_PRIVATE_FUNDS
 struct TacitBreakUIFixture: Decodable {
     let report: StarfishArchiveReportDTO?
     let liveSnapshot: StarfishLiveSnapshotDTO?
@@ -1855,7 +1848,6 @@ struct SealBreakUIFixture {
     let recipientAddress: String
     let proverMemory: SealProverMemoryDTO?
 }
-#endif
 
 struct BreakUIToggleChrome: ViewModifier {
     @State private var store = BreakUIStore.shared
@@ -2023,7 +2015,6 @@ enum BreakUISnapshotRunner {
 
     private static func runPrivateCardsBreakUISnapshots(out: URL, store s: BreakUIStore) {
         var timings: [String] = []
-        #if CLOAK_DEV_PRIVATE_FUNDS
         s.mode = .off
         snap("20_overview_real_960", out, w: 960, h: 620, ShieldedWalletView.breakUIDevShell(rail: .overview))
         snap("20_overview_real_680", out, w: 680, h: 680, ShieldedWalletView.breakUIDevShell(rail: .overview))
@@ -2039,7 +2030,6 @@ enum BreakUISnapshotRunner {
         snap("20_overview_worst_xxl_680", out, w: 680, h: 920, ts: .accessibility3, ShieldedWalletView.breakUIOverview())
         s.mode = .one
         snap("20_overview_one_960", out, w: 960, h: 420, ShieldedWalletView.breakUIOverview())
-        #endif
 
         // Card 1: Privacy Pools v2
         s.mode = .demo

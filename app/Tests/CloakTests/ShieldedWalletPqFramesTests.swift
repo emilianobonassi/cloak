@@ -199,8 +199,8 @@ struct ShieldedWalletPqFramesTests {
         #expect(!noSenderDecision.isAllowed && noSenderDecision.blockCode == "frames_incomplete_intent_review")
     }
 
-    @Test("PqaiEthereumView exposes SEAL (Sepolia) cross-link strictly under CLOAK_DEV_PRIVATE_FUNDS and never in PROD")
-    func pqaiSealCrossLinkDevGateAndProdAbsence() throws {
+    @Test("PqaiEthereumView exposes SEAL (Sepolia) cross-link in PROD while Aztec remains dev-gated")
+    func pqaiSealCrossLinkAvailableInProdAndAztecStaysDevGated() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -209,39 +209,20 @@ struct ShieldedWalletPqFramesTests {
             contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/PqaiEthereumView.swift"),
             encoding: .utf8
         )
-        let modelSource = try String(
-            contentsOf: appRoot.appendingPathComponent("Sources/CloakChat/ShieldedWalletPqFrames.swift"),
+        let lifecycleSource = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/PrivateFundsLifecycle.swift"),
             encoding: .utf8
         )
 
-        #expect(viewSource.hasPrefix("#if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV"))
+        #expect(!viewSource.hasPrefix("#if CLOAK_DEV_PRIVATE_FUNDS"))
         #expect(viewSource.contains("PqaiCrossLinkDescriptor.sealSepolia"))
         #expect(viewSource.contains("onSelectRail(.seal)"))
+        #expect(lifecycleSource.contains("#if DEBUG || CLOAK_SHIELDED_WALLET_DEV\n    case aztec"))
 
-        // Verify every SEAL cross-link line in both files sits inside an active `#if CLOAK_DEV_PRIVATE_FUNDS` block.
-        for (fileName, src) in [("PqaiEthereumView.swift", viewSource), ("ShieldedWalletPqFrames.swift", modelSource)] {
-            var guardStack: [String] = []
-            for line in src.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("#if ") {
-                    guardStack.append(trimmed)
-                } else if trimmed.hasPrefix("#else") {
-                    if !guardStack.isEmpty { guardStack[guardStack.count - 1] = "ELSE:" + guardStack[guardStack.count - 1] }
-                } else if trimmed.hasPrefix("#endif") {
-                    if !guardStack.isEmpty { guardStack.removeLast() }
-                } else if trimmed.contains("sealSepolia") || trimmed.contains("onSelectRail(.seal)") || trimmed.contains("SEAL (Sepolia)") {
-                    let strictlyDevPrivateFunds = guardStack.contains { $0 == "#if CLOAK_DEV_PRIVATE_FUNDS" }
-                    #expect(strictlyDevPrivateFunds, "Unguarded SEAL reference in \(fileName): \(trimmed)")
-                }
-            }
-        }
-
-        #if CLOAK_DEV_PRIVATE_FUNDS
         let link = PqaiCrossLinkDescriptor.sealSepolia
         #expect(link.id == "seal")
         #expect(link.title.contains("SEAL (Sepolia)"))
         #expect(link.actionLabel == "Open SEAL (Sepolia)")
         #expect(link.detail.contains("hash-based SNARK"))
-        #endif
     }
 }

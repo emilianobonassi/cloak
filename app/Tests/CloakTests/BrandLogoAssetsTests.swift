@@ -9,11 +9,11 @@ struct BrandLogoAssetsTests {
         "darkbloom", "darkbloom-wordmark", "deepinfra", "engy", "imd", "malibu",
         "molecule", "near", "opengradient-dark", "opengradient-light",
         "openrouter-dark", "openrouter-light", "orbio", "pearl", "phala", "poidh",
-        "prime", "privacy-pools", "qwen", "railgun", "surplus", "taskmarket",
-        "techtree", "tempo", "thinking-machines", "venice", "yukon", "zcash",
+        "prime", "privacy-pools", "qwen", "railgun", "seal", "surplus", "tacit",
+        "taskmarket", "techtree", "tempo", "thinking-machines", "venice", "yukon", "zcash",
     ]
-    private static let devLogos: [String] = ["aztec", "seal", "tacit"]
-    private static let forbiddenProdSubstrings: [String] = ["aztec", "tacit", "starfish", "seal"]
+    private static let devLogos: [String] = ["aztec"]
+    private static let forbiddenProdSubstrings: [String] = ["aztec"]
 
     private static var repoRoot: URL {
         // app/Tests/CloakTests/BrandLogoAssetsTests.swift -> repo root is 3 levels up

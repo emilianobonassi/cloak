@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CryptoKit
 import Foundation
 
@@ -146,4 +145,3 @@ public struct TacitCeremonyPreFlight: Codable, Equatable, Sendable {
         return actual == expected
     }
 }
-#endif

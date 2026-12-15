@@ -11,9 +11,7 @@ enum BrandLogoAsset: String, CaseIterable {
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     case aztec
     #endif
-    #if CLOAK_DEV_PRIVATE_FUNDS
     case tacit, seal
-    #endif
 
     private static let templates: Set<Self> = [
         .boundless, .chutes, .prime, .pearl, .akashMl, .darkbloomWordmark, .antseed,

@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CloakChat
 import SwiftUI
 
@@ -166,8 +165,8 @@ struct TacitWorkspaceView: View {
 
     private var headerPosturePill: some View {
         let label = session.torIsRunning
-            ? "Dev Preview · Tor Active"
-            : (session.isNetworkBlocked ? "Dev Preview · Offline Locked" : "Dev Preview · Tor On-Demand")
+            ? "Testnet Preview · Tor Active"
+            : (session.isNetworkBlocked ? "Testnet Preview · Offline Locked" : "Testnet Preview · Tor On-Demand")
         return ShieldedWalletPill(words: label, color: session.torIsRunning ? .green : .orange, flexible: true)
     }
 
@@ -1122,4 +1121,3 @@ struct TacitWorkspaceView: View {
         "\(count.formatted()) \(count == 1 ? singular : singular + "s")"
     }
 }
-#endif

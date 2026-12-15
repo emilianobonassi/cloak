@@ -323,7 +323,6 @@ enum LocalContextAPI {
                 outcome = await projectsData(app: app, endpoint: endpoint, purpose: purpose, pc: pc, snapshot: snapshot)
             case "cloak_write_draft":
                 outcome = await writeDraftData(title: (args["title"] as? String) ?? "", content: (args["content"] as? String) ?? "", folderName: args["folder_name"] as? String, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            #if CLOAK_DEV_PRIVATE_FUNDS
             case "cloak_tacit_review" where remoteLease == nil && allowedTools == nil:
                 struct Req: Encodable {
                     let path: String
@@ -372,7 +371,6 @@ enum LocalContextAPI {
                     pc: pc,
                     snapshot: snapshot
                 )
-            #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_"):
@@ -641,9 +639,7 @@ enum LocalContextAPI {
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
         case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
-        #if CLOAK_DEV_PRIVATE_FUNDS
         case "cloak_zama_propose_payment": [.writeDrafts]
-        #endif
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]
         }
@@ -718,13 +714,11 @@ enum LocalContextAPI {
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
-                #if CLOAK_DEV_PRIVATE_FUNDS
                 if name == "cloak_zama_propose_payment" {
                     let probe = (args["rationale"] as? String) ?? ""
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
-                #endif
                 return payload
             },
             invoke: { await invokeDetachedRawFFI(op, fallbackCode: "mcp_error", rawParamsJSON: $0) },
@@ -739,7 +733,6 @@ enum LocalContextAPI {
 
     private static func allMcpToolDefinitions(includeLocalOnly: Bool = true) -> [[String: Any]] {
         var list = mcpToolDefinitions
-        #if CLOAK_DEV_PRIVATE_FUNDS
         if includeLocalOnly {
             list.append(mcpTool(
                 "cloak_tacit_review",
@@ -748,7 +741,6 @@ enum LocalContextAPI {
                 props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]
             ))
         }
-        #endif
         if let data = try? CloakFFI.invokeRawJSONData("app_platform.mcp_tools"),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let tools = obj["tools"] as? [[String: Any]] {

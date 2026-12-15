@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CloakChat
 import CloakControl
 import CloakFFI
@@ -1386,4 +1385,3 @@ final class ZamaWallet {
         }
     }
 }
-#endif

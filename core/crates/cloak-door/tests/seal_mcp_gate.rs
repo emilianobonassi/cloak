@@ -111,14 +111,13 @@ async fn call_mcp(b: &Arc<dyn ContextBackend>, body: Value, allow: Option<&[Stri
 }
 
 #[tokio::test]
-async fn seal_mcp_tools_strictly_match_dev_private_funds_feature_and_enforce_scopes() {
+async fn seal_mcp_tools_available_locally_enforce_scopes_and_block_remote_bridge() {
     let caps = capabilities_json();
     let cap_tools = caps["mcpTools"].as_array().unwrap();
     for tool in SEAL_MCP_TOOLS {
-        assert_eq!(
+        assert!(
             cap_tools.iter().any(|v| v == &json!(tool)),
-            cfg!(feature = "dev-private-funds"),
-            "capabilities mismatch for {tool}"
+            "capabilities must include {tool}"
         );
     }
 
@@ -145,14 +144,10 @@ async fn seal_mcp_tools_strictly_match_dev_private_funds_feature_and_enforce_sco
         .filter_map(|t| t["name"].as_str())
         .collect();
     for tool in SEAL_MCP_TOOLS {
-        assert_eq!(
-            listed.contains(tool),
-            cfg!(feature = "dev-private-funds"),
-            "tools/list mismatch for {tool}"
-        );
+        assert!(listed.contains(tool), "tools/list must include {tool}");
     }
 
-    // Remote MCP Bridge leases must NEVER list or invoke dev-only SEAL tools.
+    // Remote MCP Bridge leases must NEVER list or invoke local-only SEAL tools.
     let remote_allow: Vec<String> = SEAL_MCP_TOOLS.iter().map(|s| s.to_string()).collect();
     let remote_list = call_mcp(
         &allow_b,
@@ -165,7 +160,7 @@ async fn seal_mcp_tools_strictly_match_dev_private_funds_feature_and_enforce_sco
             .as_array()
             .unwrap()
             .is_empty(),
-        "Remote MCP must never expose dev SEAL tools"
+        "Remote MCP must never expose local-only SEAL tools"
     );
     let remote_call = call_mcp(
         &allow_b,
@@ -175,65 +170,53 @@ async fn seal_mcp_tools_strictly_match_dev_private_funds_feature_and_enforce_sco
     .await;
     assert!(remote_call["error"].is_object());
 
-    if cfg!(feature = "dev-private-funds") {
-        // Scope denial blocks cloak_seal_registry.
-        let denied = call_mcp(
-            &deny_b,
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cloak_seal_registry","arguments":{}}}),
-            None,
-        )
-        .await;
-        assert!(denied["error"].is_object());
+    // Scope denial blocks cloak_seal_registry.
+    let denied = call_mcp(
+        &deny_b,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cloak_seal_registry","arguments":{}}}),
+        None,
+    )
+    .await;
+    assert!(denied["error"].is_object());
 
-        // Allowed cloak_seal_registry returns Sepolia pins with mainnet locked off.
-        let reg = call_mcp(
-            &allow_b,
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cloak_seal_registry","arguments":{}}}),
-            None,
-        )
-        .await;
-        let reg_text = reg["result"]["content"][0]["text"].as_str().unwrap();
-        let reg_val: Value = serde_json::from_str(reg_text).unwrap();
-        assert_eq!(reg_val["chainId"], 11_155_111);
-        assert_eq!(reg_val["mainnetAudited"], false);
+    // Allowed cloak_seal_registry returns Sepolia pins with mainnet locked off.
+    let reg = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cloak_seal_registry","arguments":{}}}),
+        None,
+    )
+    .await;
+    let reg_text = reg["result"]["content"][0]["text"].as_str().unwrap();
+    let reg_val: Value = serde_json::from_str(reg_text).unwrap();
+    assert_eq!(reg_val["chainId"], 11_155_111);
+    assert_eq!(reg_val["mainnetAudited"], false);
 
-        // cloak_seal_validate_address accepts SPEC §4.13 vector and rejects truncated addresses.
-        let valid = call_mcp(
-            &allow_b,
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cloak_seal_validate_address","arguments":{"address": VALID_SEAL_ADDR}}}),
-            None,
-        )
-        .await;
-        let valid_text = valid["result"]["content"][0]["text"].as_str().unwrap();
-        let valid_val: Value = serde_json::from_str(valid_text).unwrap();
-        assert_eq!(valid_val["length"], 1758);
-        assert_eq!(valid_val["suite"], 2);
+    // cloak_seal_validate_address accepts SPEC §4.13 vector and rejects truncated addresses.
+    let valid = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cloak_seal_validate_address","arguments":{"address": VALID_SEAL_ADDR}}}),
+        None,
+    )
+    .await;
+    let valid_text = valid["result"]["content"][0]["text"].as_str().unwrap();
+    let valid_val: Value = serde_json::from_str(valid_text).unwrap();
+    assert_eq!(valid_val["length"], 1758);
+    assert_eq!(valid_val["suite"], 2);
 
-        let bad = call_mcp(
-            &allow_b,
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cloak_seal_validate_address","arguments":{"address":"SEAL_short"}}}),
-            None,
-        )
-        .await;
-        assert!(bad["error"].is_object());
+    let bad = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cloak_seal_validate_address","arguments":{"address":"SEAL_short"}}}),
+        None,
+    )
+    .await;
+    assert!(bad["error"].is_object());
 
-        // cloak_seal_draft_review rejects missing recipient on send_reclaimable.
-        let bad_draft = call_mcp(
-            &allow_b,
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"cloak_seal_draft_review","arguments":{"kind":"send_reclaimable"}}}),
-            None,
-        )
-        .await;
-        assert!(bad_draft["error"].is_object());
-    } else {
-        for tool in SEAL_MCP_TOOLS {
-            let res = call_mcp(
-                &allow_b,
-                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name": tool, "arguments":{}}}),
-                None,
-            )
-            .await;
-            assert!(res["error"].is_object(), "prod must reject {tool}");
-        }
-    }
+    // cloak_seal_draft_review rejects missing recipient on send_reclaimable.
+    let bad_draft = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"cloak_seal_draft_review","arguments":{"kind":"send_reclaimable"}}}),
+        None,
+    )
+    .await;
+    assert!(bad_draft["error"].is_object());
 }

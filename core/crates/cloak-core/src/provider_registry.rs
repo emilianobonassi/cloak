@@ -371,13 +371,12 @@ impl ProviderRegistry {
         items.push(entry("chainlink_oracles", IntegrationSphere::Private, "Oracle Verification", "Chainlink Price Feeds", "On-chain quorum ETH/USD and USDC/USD oracle checks for swap & fee safety.", Some("https://chain.link"), false, true, ALL_PLATFORMS, &["chainlink", "oracle", "price", "feed", "quorum"]));
         items.push(entry("stealth_erc5564", IntegrationSphere::Private, "Stealth Transfers", "ERC-5564 Stealth", "One-time stealth addresses for unlinkable EVM payouts.", None, false, true, ALL_PLATFORMS, &["stealth", "erc5564", "fluidkey", "receive"]));
         items.push(entry("ens_tor", IntegrationSphere::Private, "Private Naming", "ENS (.eth over Tor)", "Mainnet ENS and ERC-3668 CCIP-Read lookup routed strictly over isolated Tor.", Some("https://ens.domains"), false, true, ALL_PLATFORMS, &["ens", "eth", "ccip", "naming", "tor"]));
-        #[cfg(feature = "dev-private-funds")]
         items.push(entry(
             "pqai_ethereum",
             IntegrationSphere::Private,
             "Post-Quantum Ethereum",
             "PQAI Ethereum",
-            "Dev Preview: Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture.",
+            "Devnet Preview: Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture.",
             Some("https://daisugi.fyi"),
             false,
             false,
@@ -396,26 +395,27 @@ impl ProviderRegistry {
                 "quantum",
             ],
         ));
-        #[cfg(feature = "dev-private-funds")]
         items.push(entry(
             "tacit",
             IntegrationSphere::Private,
             "Post-Quantum Privacy Pools",
             "Tacit",
-            "Dev Preview: Starfish V2 dual-leg archive verifier, Swarm prover, and ERC-8810 PQ recovery.",
+            "Testnet Preview: Starfish V2 dual-leg archive verifier, Swarm prover, and ERC-8810 PQ recovery.",
             Some("https://tacit.finance/"),
             false,
             true,
             MACOS_ONLY,
             &["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm"],
         ));
-        #[cfg(feature = "dev-private-funds")]
         items.push(entry(
             "seal_pool",
             IntegrationSphere::Private,
             "Post-Quantum Privacy Pools",
             "SEAL Pool (Sepolia)",
-            "Dev Preview (Sepolia Only): Hash-based SNARK private balances, Aave V3 earn, reclaimable/final payments, and private RFQ quotes over Tor.",
+            concat!(
+                "Sepolia Testnet Preview (Mainnet locked): Hash-based SNARK private balances, ",
+                "Aave V3 earn, reclaimable/final payments, and private RFQ quotes over Tor.",
+            ),
             Some("https://sealpool.app"),
             false,
             true,

@@ -218,7 +218,6 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "agent_home" => dispatch_agent_home(op, params),
         "imd" => dispatch_imd(op, params),
         "poidh" => dispatch_poidh(op, params),
-        #[cfg(feature = "dev-private-funds")]
         "zama" => dispatch_zama(op, params),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),
@@ -280,9 +279,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             val(ffi_runtime().block_on(cloak_core::yukon::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request)).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
         "orbio" => dispatch_orbio(op, params),
-        #[cfg(feature = "dev-private-funds")]
         "starfish" => dispatch_starfish(op, params),
-        #[cfg(feature = "dev-private-funds")]
         "seal" => dispatch_seal(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
@@ -619,7 +616,6 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     if !entry.cancel.swap(true, Ordering::SeqCst) { revoked_tasks += 1; }
                 }
             }
-            #[cfg(feature = "dev-private-funds")]
             if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly) {
                 revoked_tasks += cloak_core::seal_exec::cancel_active_executions(true);
             }
@@ -2266,7 +2262,6 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
     }
 }
 
-#[cfg(feature = "dev-private-funds")]
 #[inline(never)]
 fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
     use cloak_core::starfish;
@@ -2344,7 +2339,6 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
     }
 }
 
-#[cfg(feature = "dev-private-funds")]
 #[inline(never)]
 fn dispatch_seal(op: &str, params: Value) -> FfiResult {
     use cloak_core::seal;
@@ -3439,7 +3433,6 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
     }
 }
 
-#[cfg(feature = "dev-private-funds")]
 fn dispatch_zama(op: &str, params: Value) -> FfiResult {
     use cloak_core::app_platform::{DomainMcpCallContext, OwnerOnlyJournal};
     use cloak_core::approval_contract::ApprovalBindingV3;

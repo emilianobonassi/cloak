@@ -1,6 +1,4 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import AppKit
-#endif
 import CloakChat
 import CloakControl
 import SwiftUI
@@ -9,11 +7,9 @@ struct ShieldedWalletView: View {
     var embeddedInSettings = true; var anonFundsTermsAccepted: Binding<Bool> = .constant(true); var anonFundsTermsAcceptedAt: Date? = nil; var onAcceptAnonFundsTerms: (() -> Void)? = nil
     @Binding var rail: PrivateFundsRail
     @Binding var requestedEVMTab: ShieldedWalletTab?
-    #if CLOAK_DEV_PRIVATE_FUNDS
     @State private var sidebarOpen = true
     @State private var confirmExternalURL: URL?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #endif
 
     var body: some View {
         Group {
@@ -31,7 +27,6 @@ struct ShieldedWalletView: View {
                     })
                 }
             } else {
-                #if CLOAK_DEV_PRIVATE_FUNDS
                 GeometryReader { geo in
                     let showSidebar = sidebarOpen && geo.size.width >= 900
                     HStack(spacing: 0) {
@@ -42,7 +37,7 @@ struct ShieldedWalletView: View {
                             Divider()
                         }
                         VStack(spacing: 0) {
-                            privateFundsDevHeader(showCompactPicker: !showSidebar)
+                            privateFundsHeader(showCompactPicker: !showSidebar)
                             Divider()
                             privateRailContent
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -59,40 +54,6 @@ struct ShieldedWalletView: View {
                 .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
                     confirmExternalURL = nil
                 }
-                #else
-                VStack(spacing: 0) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            railPicker
-                                .pickerStyle(.segmented)
-                                .fixedSize()
-                            Spacer()
-                            RegentsAgentsButton()
-                            NetworkTrafficSigil()
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            railPicker
-                                .pickerStyle(.menu)
-                            HStack {
-                                RegentsAgentsButton()
-                                Spacer()
-                                NetworkTrafficSigil()
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(.bar)
-                    Divider()
-                    privateRailContent
-                }
-                .onChange(of: rail) { _, next in
-                    PrivateFundsLifecycle.shared.handleRailPickerChange(
-                        to: next,
-                        termsAccepted: anonFundsTermsAccepted.wrappedValue
-                    )
-                }
-                #endif
             }
         }
     }
@@ -101,14 +62,10 @@ struct ShieldedWalletView: View {
     private var privateRailContent: some View {
         switch rail {
         case .overview:
-            #if CLOAK_DEV_PRIVATE_FUNDS
             PrivateFundsOverviewView(
                 onSelect: { rail = $0 },
                 onExternalURL: { confirmExternalURL = $0 }
             )
-            #else
-            walletChooser
-            #endif
         case .zcash:
             ZcashWalletView()
         case .privacyPools:
@@ -129,37 +86,25 @@ struct ShieldedWalletView: View {
                 onSwitchRail: { rail = $0 }
             )
             .id("railgun-\(ShieldedWallet.shared.visit)")
-        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .pqaiEthereum:
-            #if CLOAK_DEV_PRIVATE_FUNDS
             PqaiEthereumView(
                 onSelectRail: { rail = $0 },
                 onExternalURL: { confirmExternalURL = $0 }
             )
-            #else
-            PqaiEthereumView(
-                onSelectRail: { rail = $0 },
-                onExternalURL: nil
-            )
-            #endif
-        #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec:
             AztecWalletView()
         #endif
-        #if CLOAK_DEV_PRIVATE_FUNDS
         case .tacit:
             TacitWorkspaceView()
         case .seal:
             SealWorkspaceView()
         case .zama:
             ZamaWorkspaceView()
-        #endif
         }
     }
 
-    #if CLOAK_DEV_PRIVATE_FUNDS
-    private func privateFundsDevHeader(showCompactPicker: Bool) -> some View {
+    private func privateFundsHeader(showCompactPicker: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
                 withAnimation(reduceMotion ? nil : Motion.quick) {
@@ -208,59 +153,6 @@ struct ShieldedWalletView: View {
         .padding(.vertical, 8)
         .background(.bar)
     }
-    #else
-    private var railPicker: some View {
-        Picker("Private Funds", selection: $rail) {
-            ForEach(PrivateFundsRail.allCases) { item in
-                Text(item.rawValue).tag(item)
-            }
-        }
-        .labelsHidden()
-    }
-
-    private var walletChooser: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Choose a wallet")
-                    .font(.title2.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                    walletButton(.privacyPools, detail: "0xbow Privacy Pools v2 on Base, Ethereum & Sepolia")
-                    walletButton(.railgun, detail: "Kohaku 0zk shielded wallet on Ethereum, Arbitrum & Polygon")
-                    walletButton(.zcash, detail: "Shielded ZEC on the Zcash testnet")
-                }
-            }
-            .frame(maxWidth: 640, alignment: .leading)
-            .padding(16)
-        }
-    }
-
-    private func walletButton(_ destination: PrivateFundsRail, detail: String) -> some View {
-        Button {
-            rail = destination
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    PrivateRailIcon(rail: destination, size: 22, paired: true)
-                    Spacer()
-                    Image(systemName: "chevron.forward").foregroundStyle(.secondary)
-                }
-                .accessibilityHidden(true)
-                Text(destination.rawValue).font(.headline)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-            }
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-            .contentShape(.rect)
-        }
-        .buttonStyle(.tactile(RoundedRectangle(cornerRadius: 12)))
-        .accessibilityLabel(destination.rawValue)
-        .accessibilityHint(detail)
-    }
-    #endif
 }
 
 private struct PrivateRailIcon: View {
@@ -271,26 +163,18 @@ private struct PrivateRailIcon: View {
         case .privacyPools: .privacyPools
         case .railgun: .railgun
         case .zcash: .zcash
-        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .pqaiEthereum: nil
-        #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: .aztec
         #endif
-        #if CLOAK_DEV_PRIVATE_FUNDS
         case .tacit: .tacit
         case .seal: .seal
         case .zama: nil
-        #endif
         }
     }
     private var fallbackSymbol: String {
-        #if CLOAK_DEV_PRIVATE_FUNDS
         if rail == .zama { return "lock.doc" }
-        #endif
-        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if rail == .pqaiEthereum { return "atom" }
-        #endif
         return "square.grid.2x2"
     }
     var body: some View {
@@ -302,7 +186,6 @@ private struct PrivateRailIcon: View {
     }
 }
 
-#if CLOAK_DEV_PRIVATE_FUNDS
 private struct PrivateFundsSidebar: View {
     @Binding var selection: PrivateFundsRail
     private let settings = AppSettings.standard
@@ -419,14 +302,14 @@ private struct PrivateFundsOverviewView: View {
             ),
             PrivateRailCatalogItem(
                 rail: .pqaiEthereum,
-                badge: "Dev Preview · Daisugi & WHIR",
+                badge: "Devnet Preview · Daisugi & WHIR",
                 badgeColor: .teal,
                 subtitle: "Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 post-quantum posture.",
                 websiteURL: URL(string: "https://daisugi.fyi")
             ),
             PrivateRailCatalogItem(
                 rail: .tacit,
-                badge: "Dev Preview · Offline",
+                badge: "Testnet Preview · Offline",
                 badgeColor: .orange,
                 subtitle: "Starfish V2 dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
                 websiteURL: URL(string: "https://tacit.finance/")
@@ -625,7 +508,6 @@ private struct PrivateRailCatalogCard: View {
         .onDisappear { isHovered = false }
     }
 }
-#endif
 enum ShieldedWalletTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case privacyPools = "Pools & Notes"
@@ -1710,7 +1592,6 @@ struct ShieldedWalletAddress: View {
 
 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 extension ShieldedWalletView {
-    #if CLOAK_DEV_PRIVATE_FUNDS
     static func breakUIOverview(searchQuery: String = "") -> AnyView {
         AnyView(PrivateFundsOverviewView(onSelect: { _ in }, onExternalURL: { _ in }, initialSearchQuery: searchQuery))
     }
@@ -1741,7 +1622,6 @@ extension ShieldedWalletView {
             }
         )
     }
-    #endif
     static func breakUIPrivacyPools(wallet: ShieldedWallet, tab: Int) -> AnyView {
         let t: ShieldedWalletTab = tab == 1 ? .fundAI : (tab == 2 ? .walletAndNodes : .privacyPools)
         return AnyView(WalletScreens(previewWallet: wallet, mode: .privacyPools, initialTab: t))

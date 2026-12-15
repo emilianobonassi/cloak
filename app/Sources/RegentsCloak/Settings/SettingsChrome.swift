@@ -272,23 +272,20 @@ enum SettingsSearchIndex {
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds(nil), keywords: ["stealth", "erc5564", "fluidkey", "address"])
         )
         #endif
-        #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
         privateFunds.append(
             .init(
                 id: "priv.pqai",
                 title: "PQAI Ethereum",
-                subtitle: "Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture",
+                subtitle: "Devnet Preview: Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture",
                 destination: .privateFunds(.pqaiEthereum),
                 keywords: ["pqai", "ethereum", "daisugi", "eip8141", "eip8250", "frames", "leansphincs", "leanpcs", "whir", "bn254", "quantum", "post-quantum"]
             )
         )
-        #endif
-        #if CLOAK_DEV_PRIVATE_FUNDS
         privateFunds.append(
             .init(
                 id: "priv.tacit",
                 title: "Tacit",
-                subtitle: "Dev Preview: Starfish V2 dual-leg verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
+                subtitle: "Testnet Preview: Starfish V2 dual-leg verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
                 destination: .privateFunds(.tacit),
                 keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
             )
@@ -297,7 +294,7 @@ enum SettingsSearchIndex {
             .init(
                 id: "priv.seal",
                 title: "SEAL Private Rail (Sepolia)",
-                subtitle: "Dev Preview (Sepolia Only): Post-quantum hash-based SNARK balances, Aave V3 earn, reclaimable/final sends, and RFQ over Tor",
+                subtitle: "Sepolia Preview (Mainnet locked): Post-quantum hash-based SNARK balances, Aave V3 earn, reclaimable/final sends, and RFQ over Tor",
                 destination: .privateFunds(.seal),
                 keywords: ["seal", "sealpool", "sepolia", "aave", "rfq", "pq", "xwing"]
             )
@@ -306,12 +303,11 @@ enum SettingsSearchIndex {
             .init(
                 id: "priv.zama",
                 title: "Zama Confidential Tokens (Sepolia)",
-                subtitle: "Dev Preview (Sepolia Only): Confidential ERC-7984 tokens with Who can see or spend? access controls and agent proposals in Private Funds",
+                subtitle: "Sepolia Preview (Mainnet locked): Confidential ERC-7984 tokens with Who can see or spend? access controls and agent proposals in Private Funds",
                 destination: .privateFunds(.zama),
                 keywords: ["zama", "fhe", "fhevm", "confidential", "erc7984", "shield", "unshield", "sepolia"]
             )
         )
-        #endif
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         privateFunds.append(
             .init(

@@ -1,6 +1,6 @@
-//! Dev-gated native SEAL Private Rail (`Polylog-Labs/seal-mono-repo`) core adapter.
+//! Native SEAL Private Rail (`Polylog-Labs/seal-mono-repo`) core adapter.
 //!
-//! Strictly compile-time gated (`dev-private-funds`), Sepolia-only (`CLOAK_SEAL_MAINNET_AUDITED`),
+//! Strictly Sepolia-only (`CLOAK_SEAL_MAINNET_AUDITED` compile-locked OFF in production),
 //! and fail-closed on `LocalOnly`, offline sessions, missing Tor, SSRF, redirects, and symlinks.
 
 use std::collections::BTreeMap;

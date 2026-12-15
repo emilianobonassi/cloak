@@ -207,7 +207,6 @@ pub fn capabilities_json() -> Value {
     for def in all_domain_mcp_tool_definitions() {
         if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
     }
-    #[cfg(feature = "dev-private-funds")]
     mcp_tools.extend([
         "cloak_tacit_review".to_string(),
         "cloak_seal_registry".to_string(),
@@ -263,7 +262,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
         json!({"name": "cloak_get_projects", "description": "Read saved local Cloak project profiles.", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "cloak_write_draft", "description": "Write a new non-overwriting Markdown draft into Private Inbox or an approved output Library folder (secrets are blocked).", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "content": {"type": "string"}, "destination": {"type": "string", "enum": ["inbox", "folder"]}, "folderPath": {"type": "string"}}, "required": ["title", "content"]}}),
     ];
-    #[cfg(feature = "dev-private-funds")]
     if allowed_tools.is_none() {
         all_tools.push(json!({
             "name": "cloak_tacit_review",
@@ -364,7 +362,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Err(e) => Err(e),
                     }
                 }
-                #[cfg(feature = "dev-private-funds")]
                 "cloak_tacit_review" if allowed_tools.is_none() => {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     match cloak_core::starfish::review_checklist(path) {
@@ -403,7 +400,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         }
                     }
                 }
-                #[cfg(feature = "dev-private-funds")]
                 "cloak_seal_registry" if allowed_tools.is_none() => {
                     authorize_scope(
                         backend,
@@ -418,7 +414,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                             .unwrap_or(json!({}))
                     })
                 }
-                #[cfg(feature = "dev-private-funds")]
                 "cloak_seal_validate_address" if allowed_tools.is_none() => {
                     let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
                     match authorize_scope(
@@ -437,7 +432,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Err(e) => Err(e),
                     }
                 }
-                #[cfg(feature = "dev-private-funds")]
                 "cloak_seal_draft_review" if allowed_tools.is_none() => {
                     let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
                     let pos = args.get("position").and_then(Value::as_str);
@@ -648,7 +642,6 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         "cloak_yukon_stage_candidate" => &[ContextPermissionScope::ReadLibraryFiles, ContextPermissionScope::WriteDrafts],
                         "cloak_yukon_propose_submission" => &[ContextPermissionScope::WriteDrafts],
                         "cloak_yukon_ledger" if action != Some("list") => &[ContextPermissionScope::WriteDrafts],
-                        #[cfg(feature = "dev-private-funds")]
                         "cloak_zama_propose_payment" => &[ContextPermissionScope::WriteDrafts],
                         "cloak_darkbloom_switch_model" | "cloak_darkbloom_autopilot" => &[ContextPermissionScope::WriteDrafts],
                         _ => &[ContextPermissionScope::ReadProjects],

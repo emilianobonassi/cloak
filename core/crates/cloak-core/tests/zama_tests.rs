@@ -1,5 +1,3 @@
-#![cfg(feature = "dev-private-funds")]
-
 use chrono::{Duration, Utc};
 use cloak_core::SecurityProfile;
 use cloak_core::agent_home::{PolicyDimensions, PolicyEpochStore};
@@ -477,7 +475,7 @@ fn zama_mcp_and_access_grants_enforce_verified_wrappers_and_onchain_tx_honesty()
     let desc = domain_mcp_registry()
         .iter()
         .find(|d| d.domain_id == "zama")
-        .expect("dev-private-funds registers zama domain");
+        .expect("default build registers zama domain");
     assert!(!desc.remote_safe);
     assert!(!is_registered_remote_safe_tool("cloak_zama_status"));
     assert!(

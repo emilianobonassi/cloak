@@ -24,6 +24,7 @@ FORBIDDEN_FILENAME_EXACT = {
     "cloak-pq-frames",
     "cloak-lean-bench",
     "cloak-aztec-helper",
+    "aztec.png",
     "cloak-seal-helper",
     "seal",
     "seal-cli",
@@ -78,7 +79,7 @@ FORBIDDEN_DYLIB_RE = re.compile(
 )
 
 FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
-    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited|cloak_seal_helper|seal-cli-wallet|sealpool\.app|cloak_seal_mainnet_audited|cloak_seal_registry|cloak_seal_validate_address|cloak_seal_draft_review|cloak_zama_|dispatch_zama|zama_chain_rpc|zama_fhe_rpc|zama_relayer|ZamaWalletEngine|anon_funds_zama|cloak_zama_mainnet_audited|pqai[\s._-]ethereum|daisugi\.fyi|PqaiEthereumView|PqaiEthereumSession)",
+    rb"(cloak_dev_private_funds|dev-private-funds|cloak-aztec-helper|@aztec-labs|@aztec-foundation|barretenberg|aztec-pxe|AztecWalletView|AztecWalletEngine|cloak_aztec_mainnet_audited|cloak_seal_helper|cloak_seal_mainnet_audited|cloak_zama_mainnet_audited)",
     re.IGNORECASE,
 )
 DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}

@@ -275,9 +275,7 @@ public final class RuntimePackManager {
         case .privacyPoolsV2: fallback = [.privacyPoolsNode, .privacyPoolsWorker]
         case .zcash: fallback = [.zcashWallet]
         case .aztec: fallback = [.aztecHelper, .aztecProver, .aztecCrs]
-        #if CLOAK_DEV_PRIVATE_FUNDS
         case .zama: fallback = [.zamaNode, .zamaWorker]
-        #endif
         case .orbioIncognito: fallback = [.orbioNode, .orbioWorker]
         case .mlxServe: fallback = [.mlxServeBinary, .mlxServeMetallib]
         }

@@ -160,7 +160,6 @@ struct TacitAndLifecycleTests {
         }
     }
 
-    #if CLOAK_DEV_PRIVATE_FUNDS
     @Test("TacitPayDraft reuses ShieldedAmount, trims whitespace, rejects bidi/control chars, and stays honestly labelled")
     func payDraftFormattingAndRejection() throws {
         let draft = try TacitPayDraft.build(asset: .eth, amountText: "  0.25 ", memo: " coffee check ")
@@ -212,7 +211,7 @@ struct TacitAndLifecycleTests {
         )
     }
 
-    @Test("CloakFFI starfish.* ops are available in dev-private-funds builds")
+    @Test("CloakFFI starfish.* ops are available in default builds")
     func ffiStarfishDevOpsRoundTrip() throws {
         struct Reg: Decodable { let quantumStatusNotice: String }
         let reg: Reg = try CloakFFI.invoke("starfish.registry")
@@ -441,7 +440,7 @@ struct TacitAndLifecycleTests {
         #expect(perms == 0o600)
     }
 
-    @Test("CloakFFI starfish.mine_vanity_batch and starfish.cancel work in dev-private-funds builds")
+    @Test("CloakFFI starfish.mine_vanity_batch and starfish.cancel work in default builds")
     func ffiVanityAndCancelRoundTrip() throws {
         struct MineReq: Encodable, Sendable {
             let scheme: String
@@ -464,8 +463,8 @@ struct TacitAndLifecycleTests {
         #expect(res.calldataGasSaved == UInt32(res.totalZeroBytes) * 12)
     }
 
-    @Test("CloakFFI catalog exposes Tacit and PQAI Ethereum in dev-private-funds and updates Starfish checklist")
-    func ffiDevCatalogAndStarfishChecklist() throws {
+    @Test("CloakFFI catalog exposes Tacit, SEAL, and PQAI Ethereum in default builds while excluding Aztec")
+    func ffiCatalogExposesPromotedRailsAndExcludesAztec() throws {
         struct CatalogEntry: Decodable {
             let id: String
             let displayName: String
@@ -477,6 +476,8 @@ struct TacitAndLifecycleTests {
         let pqai = try #require(entries.first { $0.id == "pqai_ethereum" })
         #expect(pqai.displayName == "PQAI Ethereum")
         #expect(pqai.websiteUrl == "https://daisugi.fyi")
+        #expect(entries.contains { $0.id == "seal_pool" })
+        #expect(!entries.contains { $0.id.lowercased().contains("aztec") })
         #expect(entries.contains { $0.id == "privacy_pools_v2" })
         #expect(entries.contains { $0.id == "railgun" })
 
@@ -486,31 +487,4 @@ struct TacitAndLifecycleTests {
         #expect(chk.title == "Tacit · Starfish V2 review")
         #expect(chk.content.contains("Private → Tacit → Starfish"))
     }
-    #else
-    @Test("Default production FFI hides Tacit & PQAI Ethereum from catalog and rejects starfish.* ops")
-    func ffiProdExcludesTacitAndPqaiCatalogEntries() throws {
-        struct CatalogEntry: Decodable { let id: String }
-        let entries: [CatalogEntry] = try CloakFFI.invoke("providers.integration_catalog")
-        #expect(!entries.contains { $0.id == "tacit" })
-        #expect(!entries.contains { $0.id == "pqai_ethereum" })
-        #expect(entries.contains { $0.id == "privacy_pools_v2" })
-        #expect(entries.contains { $0.id == "railgun" })
-
-        struct AnyJSON: Decodable {}
-        for op in [
-            "starfish.registry",
-            "starfish.live_status",
-            "starfish.pq_coverage",
-            "starfish.mine_vanity_batch",
-            "starfish.cancel",
-        ] {
-            do {
-                let _: AnyJSON = try CloakFFI.invoke(op)
-                Issue.record("Production FFI unexpectedly accepted \(op)")
-            } catch let err as CloakFFIError {
-                #expect(err.code == "unknown_op")
-            }
-        }
-    }
-    #endif
 }

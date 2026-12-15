@@ -86,18 +86,14 @@ pub mod route_eligibility;
 pub mod library_archive;
 pub mod science;
 pub mod scrub_engine;
-#[cfg(feature = "dev-private-funds")]
 pub mod seal;
-#[cfg(feature = "dev-private-funds")]
 pub mod seal_exec;
 pub mod secrets_broker;
 pub mod security_profile;
 pub mod sidecar_integrity;
 pub mod siwa_identity;
 pub mod spend_guard;
-#[cfg(feature = "dev-private-funds")]
 pub mod starfish;
-#[cfg(feature = "dev-private-funds")]
 pub mod starfish_live;
 pub mod state;
 pub mod storage;
@@ -114,7 +110,6 @@ pub(crate) mod work_http;
 pub use work_http::{build_https_download_client, build_strict_loopback_client};
 pub mod yukon;
 pub mod yukon_ops;
-#[cfg(feature = "dev-private-funds")]
 pub mod zama;
 
 pub use agent_home::{
@@ -137,7 +132,6 @@ pub use approval_contract::{
     NormalizedApprovalSignature, V3_REQUIRED_OPERATION_IDS, normalize_approval_signature_encoding,
     requires_approval_binding_v3, verify_approval_binding_for_execution,
 };
-#[cfg(feature = "dev-private-funds")]
 pub use zama::{
     ZAMA_MAINNET_AUDITED, ZAMA_MCP_PROPOSE_TOOLS, ZAMA_MCP_READ_TOOLS, ZamaAgentBalanceGrant,
     ZamaAgentProposal, ZamaApprovalIntent, ZamaCuratedAsset, ZamaDecryptionGrant,

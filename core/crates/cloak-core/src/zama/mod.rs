@@ -1,7 +1,7 @@
 //! Shared cross-platform Zama Confidential Tokens (`Private → Zama`) domain.
 //!
-//! Strictly compile-time gated (`#[cfg(feature = "dev-private-funds")]`), Sepolia-only unless
-//! explicitly built with `CLOAK_ZAMA_MAINNET_AUDITED`, and excluded from production releases.
+//! Sepolia-only preview unless explicitly built with `CLOAK_ZAMA_MAINNET_AUDITED`
+//! (compile-locked OFF in production releases).
 
 pub mod journal;
 pub mod mcp;

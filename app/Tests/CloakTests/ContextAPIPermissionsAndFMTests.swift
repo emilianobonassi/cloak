@@ -123,7 +123,7 @@ struct ContextAPIPermissionsAndFMTests {
         let mcpList = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 2, "method": "tools/list"]))
         let tools = try #require(((try JSONSerialization.jsonObject(with: mcpList.data) as? [String: Any])?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let toolNames = Set(tools.compactMap { $0["name"] as? String })
-        var expectedTools: Set<String> = [
+        let expectedTools: Set<String> = [
             "cloak_regents_describe", "cloak_regents_prepare",
             "cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects", "cloak_write_draft",
             "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
@@ -158,10 +158,10 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_poidh_preflight_proof", "cloak_poidh_propose_tx",
             "cloak_darkbloom_status", "cloak_darkbloom_models", "cloak_darkbloom_hardware",
             "cloak_darkbloom_earnings", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
+            "cloak_tacit_review",
+            "cloak_zama_status", "cloak_zama_list_activity",
+            "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
         ]
-        #if CLOAK_DEV_PRIVATE_FUNDS
-        expectedTools.insert("cloak_tacit_review")
-        #endif
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!
         let tmStatusRes = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": ["name": "cloak_tm_status", "arguments": [:]]]))

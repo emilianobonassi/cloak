@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CloakChat
 import CloakControl
 import CryptoKit
@@ -331,4 +330,3 @@ private final class ZamaMockURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 }
-#endif

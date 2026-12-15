@@ -59,7 +59,6 @@ public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {
     public let pinnedLeanVmCommit: String
     public let pinnedProtocolVersion: UInt32
 
-    #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
     public static let pinned = Self(
         chainId: PqFramesDisclosure.pinnedDaisugiChainId,
         networkName: "Daisugi Devnet",
@@ -74,7 +73,6 @@ public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {
         pinnedLeanVmCommit: "56f4864cba0a9505c0faa607707daf831db704d0",
         pinnedProtocolVersion: PqFramesDisclosure.pinnedProtocolVersion
     )
-    #endif
 }
 
 public struct PqFramesCapabilitiesReply: Codable, Equatable, Sendable {
@@ -244,7 +242,6 @@ public enum PqFramesClientPolicy {
     }
 }
 
-#if CLOAK_DEV_PRIVATE_FUNDS
 public struct PqaiCrossLinkDescriptor: Equatable, Sendable, Identifiable {
     public let id: String
     public let title: String
@@ -260,4 +257,3 @@ public struct PqaiCrossLinkDescriptor: Equatable, Sendable, Identifiable {
         actionLabel: "Open SEAL (Sepolia)"
     )
 }
-#endif

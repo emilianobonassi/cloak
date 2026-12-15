@@ -1,7 +1,7 @@
-//! Dev-preview Tacit V2 STARFISH archive verifier, mainnet registry, and Door review checklists.
+//! Tacit V2 STARFISH archive verifier, mainnet registry, and Door review checklists.
 //!
-//! Strictly compile-time gated (`#[cfg(feature = "dev-private-funds")]`), zero-network,
-//! Rust 1.85 MSRV-safe, and honest about unverified ZK proof legs (`docs/QUANTUM-STATUS.md`).
+//! Zero-key, zero-network, Rust 1.85 MSRV-safe, and honest about unverified ZK proof legs
+//! (`docs/QUANTUM-STATUS.md`).
 
 use std::collections::{BTreeMap, HashSet};
 

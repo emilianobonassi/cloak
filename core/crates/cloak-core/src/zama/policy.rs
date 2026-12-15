@@ -1,6 +1,5 @@
 //! Zama network capability gate, SSRF + pinned-origin endpoint checks, and input validation.
 //!
-//! Strictly compile-time gated (`#[cfg(feature = "dev-private-funds")]`).
 //! Live Zama operations are permitted ONLY under `SecurityProfile::PrivateCloud` ("All modes",
 //! Strict Offline off) and hard-blocked under `LocalOnly` AND `AnonCloud` ("Anon only") because
 //! Zama encrypts balances/amounts while addresses and transaction activity stay public onchain.

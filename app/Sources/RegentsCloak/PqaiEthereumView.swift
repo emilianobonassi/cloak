@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import AppKit
 import CloakChat
 import SwiftUI
@@ -569,7 +568,6 @@ struct PqaiEthereumView: View {
                 actionLabel: "Open Lab",
                 action: { session.selectedTab = .whirLab }
             )
-            #if CLOAK_DEV_PRIVATE_FUNDS
             matrixRow(
                 title: "Tacit (Starfish V2 & ERC-8810)",
                 badge: "WHIR + SP1 · ML-KEM-768",
@@ -587,7 +585,6 @@ struct PqaiEthereumView: View {
                 actionLabel: sealLink.actionLabel,
                 action: { onSelectRail(.seal) }
             )
-            #endif
         }
 
         Section("Cloak Post-Quantum Transport & Storage Hardening") {
@@ -860,4 +857,3 @@ struct PqaiEthereumView: View {
         (Double(bytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
     }
 }
-#endif

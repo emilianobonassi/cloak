@@ -1,7 +1,6 @@
 //! Tor-only live STARFISH V2 on-chain state reader, 4-chain ERC-8810 PQ recovery
 //! coverage inspector, and real Keccak-256 CreateX/CREATE2 vanity salt miner.
 //!
-//! Strictly compile-time gated (`#[cfg(feature = "dev-private-funds")]`).
 //! All external RPC calls enforce `via_tor = true` over Cloak's isolated Tor SOCKS5
 //! resolver (`TorSocksResolver`), fail closed on `LocalOnly` / offline / missing Tor,
 //! enforce `<= 1 MiB` response caps with redirects disabled, and support race-free

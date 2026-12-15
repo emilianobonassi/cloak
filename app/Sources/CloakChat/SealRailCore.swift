@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CloakFFI
 import Foundation
 
@@ -474,4 +473,3 @@ public enum SealAmountFormatter {
         humanPreview(atomic: atomic, decimals: decimals, symbol: symbol) ?? "\(atomic) \(symbol)"
     }
 }
-#endif

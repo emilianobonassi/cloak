@@ -1,6 +1,5 @@
-#![cfg(feature = "dev-private-funds")]
-
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::Instant;
 
@@ -362,9 +361,11 @@ fn json_envelope_parser_handles_malformed_oversized_and_redacts_secrets() {
 #[test]
 fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let work = dir.path().join("work");
     fs::create_dir_all(&work).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
     let cfg = work.join("testnet-config.json");
     let db = work.join("seal-wallet.json");
@@ -498,16 +499,19 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
             .any(|d| d.contains("RFQ Maker Visibility"))
     );
 
-    // Symlink backup target MUST be rejected fail-closed
-    let real_target = work.join("real.txt");
-    fs::write(&real_target, b"untouched").unwrap();
-    let sym_dest = work.join("symlink-backup.json");
-    symlink(&real_target, &sym_dest).unwrap();
     // Valid upstream AES-256-GCM seal-account envelope: 12-byte base64 nonce + >=17-byte base64 ciphertext
     let payload = br#"{"format":"seal-account","stack":"hash-based","nonce":"AQIDBAUGBwgJCgsM","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#;
-    let sym_err = write_encrypted_backup_atomic(sym_dest.to_str().unwrap(), payload).unwrap_err();
-    assert_eq!(sym_err.code, "seal_symlink_rejected");
-    assert_eq!(fs::read(&real_target).unwrap(), b"untouched");
+    #[cfg(unix)]
+    {
+        // Symlink backup target MUST be rejected fail-closed
+        let real_target = work.join("real.txt");
+        fs::write(&real_target, b"untouched").unwrap();
+        let sym_dest = work.join("symlink-backup.json");
+        symlink(&real_target, &sym_dest).unwrap();
+        let sym_err = write_encrypted_backup_atomic(sym_dest.to_str().unwrap(), payload).unwrap_err();
+        assert_eq!(sym_err.code, "seal_symlink_rejected");
+        assert_eq!(fs::read(&real_target).unwrap(), b"untouched");
+    }
 
     // Placeholder / non-AES-GCM / extra-field backup payloads MUST be rejected fail-closed
     for bad_backup in [
@@ -529,8 +533,11 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
     let receipt = write_encrypted_backup_atomic(backup.to_str().unwrap(), payload).unwrap();
     assert_eq!(receipt.mode_octal, "0600");
     assert_eq!(receipt.format, "seal-account");
-    let perms = fs::symlink_metadata(&backup).unwrap().permissions().mode() & 0o777;
-    assert_eq!(perms, 0o600);
+    #[cfg(unix)]
+    {
+        let perms = fs::symlink_metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(perms, 0o600);
+    }
 
     // Seatbelt rejects plain socks5:// (DNS leak risk) and allows socks5h:// only
     assert_eq!(
@@ -542,19 +549,22 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
     assert!(build_seatbelt_profile(work.to_str().unwrap(), "socks5h://127.0.0.1:9050").is_ok());
 
     // Post-canonicalization Seatbelt metacharacter guard: symlink target containing `"` or `)` rejected
-    let evil_target = work.join(r#"bad"quote)dir"#);
-    fs::create_dir_all(&evil_target).unwrap();
-    let benign_link = work.join("tor-link.sock");
-    symlink(&evil_target, &benign_link).unwrap();
-    assert_eq!(
-        build_seatbelt_profile(
-            work.to_str().unwrap(),
-            &format!("unix:{}", benign_link.display())
-        )
-        .unwrap_err()
-        .code,
-        "seal_unsafe_path"
-    );
+    #[cfg(unix)]
+    {
+        let evil_target = work.join(r#"bad"quote)dir"#);
+        fs::create_dir_all(&evil_target).unwrap();
+        let benign_link = work.join("tor-link.sock");
+        symlink(&evil_target, &benign_link).unwrap();
+        assert_eq!(
+            build_seatbelt_profile(
+                work.to_str().unwrap(),
+                &format!("unix:{}", benign_link.display())
+            )
+            .unwrap_err()
+            .code,
+            "seal_unsafe_path"
+        );
+    }
 
     // Local AccountExport succeeds under LocalOnly with a zero-network (deny network*) Seatbelt profile
     let export_inv = build_cli_invocation(
@@ -694,11 +704,13 @@ fn canonical_sepolia_config_and_two_step_minimum_guards() {
 #[test]
 fn verify_pinned_binary_and_work_dir_reject_tampering_and_loose_perms() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
     let bin = dir.path().join("mock-seal");
     let body = b"#!/bin/sh\necho ok\n";
     fs::write(&bin, body).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let sha = hex::encode(Sha256::digest(body));
 
@@ -710,44 +722,49 @@ fn verify_pinned_binary_and_work_dir_reject_tampering_and_loose_perms() {
     let mismatch = verify_pinned_binary(bin.to_str().unwrap(), &"0".repeat(64)).unwrap_err();
     assert_eq!(mismatch.code, "seal_binary_pin_mismatch");
 
-    // Symlink binary rejected
-    let link = dir.path().join("link-seal");
-    symlink(&bin, &link).unwrap();
-    let sym_err = verify_pinned_binary(link.to_str().unwrap(), &sha).unwrap_err();
-    assert_eq!(sym_err.code, "seal_symlink_rejected");
+    #[cfg(unix)]
+    {
+        // Symlink binary rejected
+        let link = dir.path().join("link-seal");
+        symlink(&bin, &link).unwrap();
+        let sym_err = verify_pinned_binary(link.to_str().unwrap(), &sha).unwrap_err();
+        assert_eq!(sym_err.code, "seal_symlink_rejected");
 
-    // World-writable binary rejected
-    let world = dir.path().join("world-seal");
-    fs::write(&world, body).unwrap();
-    fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(
-        verify_pinned_binary(world.to_str().unwrap(), &sha)
-            .unwrap_err()
-            .code,
-        "seal_unsafe_path"
-    );
+        // World-writable binary rejected
+        let world = dir.path().join("world-seal");
+        fs::write(&world, body).unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            verify_pinned_binary(world.to_str().unwrap(), &sha)
+                .unwrap_err()
+                .code,
+            "seal_unsafe_path"
+        );
 
-    // Non-executable binary rejected
-    let noexec = dir.path().join("noexec-seal");
-    fs::write(&noexec, body).unwrap();
-    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(
-        verify_pinned_binary(noexec.to_str().unwrap(), &sha)
-            .unwrap_err()
-            .code,
-        "seal_binary_unreadable"
-    );
+        // Non-executable binary rejected
+        let noexec = dir.path().join("noexec-seal");
+        fs::write(&noexec, body).unwrap();
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_pinned_binary(noexec.to_str().unwrap(), &sha)
+                .unwrap_err()
+                .code,
+            "seal_binary_unreadable"
+        );
 
-    // Existing loose 0755 work directory rejected; fresh work dir enforced 0700
-    let loose = dir.path().join("loose-work");
-    fs::create_dir(&loose).unwrap();
-    fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        prepare_owner_only_dir(&loose).unwrap_err().code,
-        "seal_unsafe_path"
-    );
+        // Existing loose 0755 work directory rejected
+        let loose = dir.path().join("loose-work");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            prepare_owner_only_dir(&loose).unwrap_err().code,
+            "seal_unsafe_path"
+        );
+    }
+
     let fresh = dir.path().join("fresh-work");
-    prepare_owner_only_dir(&fresh).expect("fresh work dir created 0700");
+    prepare_owner_only_dir(&fresh).expect("fresh work dir created");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
         0o700

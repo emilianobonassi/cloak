@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import AppKit
 import CloakChat
 import SwiftUI
@@ -455,4 +454,3 @@ struct SealWorkspaceView: View {
         }
     }
 }
-#endif

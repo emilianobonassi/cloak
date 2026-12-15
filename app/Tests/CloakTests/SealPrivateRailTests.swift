@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 import Testing
 
-@Suite("SEAL Private Rail — Prod Exclusion, Sepolia Pins, Confined Executor & Break-UI States")
+@Suite("SEAL Private Rail — Sepolia Pins, Mainnet Lock, Confined Executor & Break-UI States")
 struct SealPrivateRailTests {
     @Test("PrivateFundsTeardownCoordinator coordinates 'seal' adapter across all 14 lifecycle teardown triggers")
     @MainActor
@@ -46,35 +46,6 @@ struct SealPrivateRailTests {
         #expect(quitCalls == 1)
     }
 
-    #if !CLOAK_DEV_PRIVATE_FUNDS
-    @Test("Default production build rejects all 10 seal.* FFI operations with unknown_op")
-    func defaultProdBuildExposesZeroSealOps() {
-        struct AnyJSON: Decodable {}
-        for op in [
-            "seal.registry",
-            "seal.validate_address",
-            "seal.validate_config",
-            "seal.plan_command",
-            "seal.parse_envelope",
-            "seal.write_backup",
-            "seal.verify_binary",
-            "seal.verify_backup",
-            "seal.execute",
-            "seal.cancel",
-        ] {
-            do {
-                let _: AnyJSON = try CloakFFI.invoke(op)
-                Issue.record("Production FFI unexpectedly accepted \(op)")
-            } catch let err as CloakFFIError {
-                #expect(err.code == "unknown_op")
-            } catch {
-                Issue.record("Unexpected error for \(op): \(error)")
-            }
-        }
-    }
-    #endif
-
-    #if CLOAK_DEV_PRIVATE_FUNDS
     private static let validUpstreamSealAddress = "SEAL_AMMrbCLypqOBCipoVJeNLbPaNDTGnuCjbLDtVoXFXEebLFUOYDGxellJGVbtUewSCxeCCHDPhPtqoBwoIPYcdkRcmuSTgnqrpomURUoIAwVBqtONXayzkMvLKgVPDqiGITFNyhCIQNfCPyHIIZvgBaOWbmDyFwZgAtEASfxNgnRnmLfnvuUGJmtBsnbvGZEkTJHNxSXdDFTSkBtjObVMKqSXzAVhJljiaXsXOrMmHypmvfGzWwFvgLMyHyMMfwGGnYNhMfhgpiibLOZflhpQyTtFXmGAPJwgRyZJHOcqOlTuKfSBeqntEOHhQKvKFyRmPIlVWhRqRYKArNYyuPLSHvMXDsRQivYXqAdTRwALTfUpjMvQcDMAgSSrYvmrUvvgIGEmRwDscTMhfQZDPBynpmmJkcBhgCHbhRWpRmrWgroWrzOutrgWnKWnVmbovujGrfDCokrWnFLCMfRfxzvffeAXNXXqzDefVlIoMFwTUWIGAeuHRUieGtCXBgWgaHIwwGNCayaxHKWXIntiWYQDIUGnefrnSOyBPCpBnnAFGDrUmMjLXOGQpdvrrwKkbcxboaiuSPZqCXWdSkImvVwfvwJVCxMgBkPDNHCWufstPFhiHePMQNRNVAMelbLlpIiPKsigLbcxkJEddFjMExukZeHROvXCFBZgdRyRLRUZNvtsfIMWWxBoCgHaTXJvWYlhwunCZFRhTMzFKviUFzuuWAWVcOCmusaqvAsiURknDsMOhaTkbvgpwMUmVjZZPaRkDUOeytFYoeiQSuiuZhkhSmEzJEEpWUsvYdixVUtuZlLxyhpWhsYOAgJyFZUuZIPLTEtvXHqkAtcoQnscuhVbjCCbbwIFOmBWntgoCLTzQTsrwhGNTYXJRxEDzINYGxEtVvNoAebSYDUQurHelZUoVDtHNsdSATwLsMBJzcplLXewWEGQSPEJwLBIOlKnRBXwNSDSAnZFjMFdaOmlCtlfKuJwciqYNLZAPNjQbNksXMsRaIUiPiKyRoFvyquxITEppqdmciPtipFmAOYTFlEMJfVOjjHWcFsiBZbXNOzZIKhMZbFjzTFNYaTGElRjpoNnKtFxrCeYruelZNohPqKyxNTzplLDwVoTSYXbIcjAFVKynnFyVRbxUoNdWzMtHGJvjCoKhrkkVnGvKGrGRaKibCKbNNEsDyRSveppOuWbYSbQcyGkOzyBlUQcVcDYzJbKbMbaEQzfRbNDAKNMmYOeHUYQLtxuyYIuZWVRNFMVqWFNGnIQMynFWPBuKsWVfLDqZiNOxzjnPDFDhJvMDgDtKiShAceusIKOiBmQWkVrOFZYZRJTsVZrWfrTNvIlGEktylgjHUIrZCbrlTxSNmCgBSWcTEMlKbCOnkYODrZFXuHTPFDEJcEKQTGHSyBtfZdUpXRsrLcTWQPIRjIduJYadvGTfWTjkzcNDDgVFHEPVDZgqudugHGNIENJpYsCUXXefSXeSOXqUNYKnJzYkXXWgWkGyDcxFoRtwIVXDYAvfMjyLXyjHqBhVVgFwePmelzStnsvZoygDrZtHjNrTkPNJhpxYBzLAgumNXRkNrdjedhoFRxEmzYESDZdWLjcPNKsZOylusEyxkClYGNShVnPXebRLSoMOnHZBMtedawUUeAcvniVUbHVIvRJzzSBMGqDfzHviXKvRmGCNzwiGiUjWCfPEhFODfYIwEwCMxLvVFMNOENcFlfXKncePWhkICskhbJBiUsRbnJUMbkXlJnidmCDy"
 
     @Test("FFI seal.registry pins Sepolia only, locks out mainnet, and resolves Aave V3 convert counterparts")
@@ -252,9 +223,9 @@ struct SealPrivateRailTests {
             _ = try SealPinnedBinary.verify(at: world, expectedSha256Hex: expectedSha)
         }
 
-        // Offline account_export via seal.execute works even while synced policy is LocalOnly!
-        struct SyncPolicy: Encodable { let securityProfile: String; let offlineSessionEnforced: Bool }
-        try CloakFFI.invokeVoid("models.sync_policy", params: SyncPolicy(securityProfile: "localOnly", offlineSessionEnforced: true))
+        // Offline account_export via seal.execute works under LocalOnly + offlineSessionEnforced
+        // (synced-policy override coverage lives in isolated Rust integration test `seal_gate.rs`
+        // so parallel Swift Testing suites never share process-global `active_model_policy` state).
 
         let work = dir.appending(path: "work", directoryHint: .isDirectory)
         let dest = dir.appending(path: "exported-backup.json")
@@ -345,8 +316,6 @@ struct SealPrivateRailTests {
         }
 
         // Two-step execute guards reject Deposit/Convert/Withdraw without reviewed minShares/minAssets
-        struct SyncPolicy: Encodable { let securityProfile: String; let offlineSessionEnforced: Bool }
-        try CloakFFI.invokeVoid("models.sync_policy", params: SyncPolicy(securityProfile: "anonCloud", offlineSessionEnforced: false))
         struct DepositAct: Encodable { let kind = "deposit"; let position = "eth"; let amount_atomic = "1000"; let execute = true }
         struct PlanParams: Encodable {
             let action: DepositAct
@@ -374,5 +343,4 @@ struct SealPrivateRailTests {
             #expect(err.code == "seal_min_required")
         }
     }
-    #endif
 }

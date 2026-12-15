@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CryptoKit
 import Darwin
 import Foundation
@@ -688,4 +687,3 @@ public final class TacitSandboxedWorkerProcess: @unchecked Sendable {
         }
     }
 }
-#endif

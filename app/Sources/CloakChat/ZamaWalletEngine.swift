@@ -1,4 +1,3 @@
-#if CLOAK_DEV_PRIVATE_FUNDS
 import CloakControl
 import Foundation
 import Security
@@ -149,8 +148,8 @@ public enum ZamaBrokerPolicy {
         guard decision.isAllowed,
               allowedRoles.contains(role),
               let pinnedRaw = pinnedEndpoints[role],
-              let reqURL = AztecBrokerPolicy.validateURL(rawURL, allowLoopbackHTTP: allowLoopbackHTTP),
-              let pinURL = AztecBrokerPolicy.validateURL(pinnedRaw, allowLoopbackHTTP: allowLoopbackHTTP),
+              let reqURL = BrokerURLValidator.validateURL(rawURL, allowLoopbackHTTP: allowLoopbackHTTP),
+              let pinURL = BrokerURLValidator.validateURL(pinnedRaw, allowLoopbackHTTP: allowLoopbackHTTP),
               sameOrigin(reqURL, pinURL) else {
             return nil
         }
@@ -580,4 +579,3 @@ public actor ZamaWalletEngine {
         return ok
     }
 }
-#endif

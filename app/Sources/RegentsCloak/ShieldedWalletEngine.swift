@@ -155,14 +155,12 @@ final class ShieldedWalletEngine {
     func leanPcsProveWhirClaim(numVariables: UInt8 = 15, syntheticSeedTag: UInt64 = 42) async throws -> LeanPcsWhirResponse {
         try decodeRPC(await request("leanPcsProveWhirClaim", [("numVariables", try ShieldedWalletJSON.value(numVariables)), ("syntheticSeedTag", try ShieldedWalletJSON.value(syntheticSeedTag)), ("witnessClassification", try ShieldedWalletJSON.value("synthetic_test_fixture"))]), LeanPcsWhirResponse.decodeRPC)
     }
-    #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
     func pqFramesCapabilities(chainId: UInt64 = PqFramesDisclosure.pinnedDaisugiChainId) async throws -> PqFramesCapabilitiesReply {
         try decode(PqFramesCapabilitiesReply.self, from: await request("pqFramesCapabilities", [("chainId", try ShieldedWalletJSON.value(chainId))]))
     }
     func pqFramesPlanPreview(_ req: PqFramesPlanPreviewRequest) async throws -> PqFramesIntentReviewModel {
         try decode(PqFramesIntentReviewModel.self, from: await request("pqFramesPlanPreview", merging: try ShieldedWalletJSON.value(req)))
     }
-    #endif
     func bn254Advisory() async throws -> ShieldedBn254Advisory { try decodeRPC(await request("bn254Advisory"), ShieldedBn254Advisory.decodeRPC) }
     func syncCacheStatus() async throws -> ShieldedSyncCacheStatus { try decodeRPC(await request("syncCacheStatus"), ShieldedSyncCacheStatus.decodeRPC) }
     func stealthAddress() async throws -> ShieldedStealthAddressInfo { try decodeRPC(await request("stealthAddress"), ShieldedStealthAddressInfo.decodeRPC) }

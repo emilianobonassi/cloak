@@ -106,9 +106,7 @@ extension AppDelegate {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: try await AztecWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
             #endif
-            #if CLOAK_DEV_PRIVATE_FUNDS
             case .zama: try await ZamaWallet.shared.runtimePackTransport()
-            #endif
             default: .offline
             }
         }
@@ -187,9 +185,7 @@ extension AppDelegate {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if let p = AztecWallet.ifInitialized?.torPID { torPIDs.insert(p) }
             #endif
-            #if CLOAK_DEV_PRIVATE_FUNDS
             if let p = ZamaWallet.ifInitialized?.torPID { torPIDs.insert(p) }
-            #endif
             let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor || sup.torPID != nil } else { false }
             let modelDownloading = (self?.downloads.contains(where: \.isUnderWay) ?? false)
                 || (self?.adapterDownloads.values.contains(where: \.isUnderWay) ?? false)

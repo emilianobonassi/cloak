@@ -1,5 +1,3 @@
-#![cfg(feature = "dev-private-funds")]
-
 use cloak_core::provider_registry::{IntegrationSphere, ProviderRegistry};
 use cloak_core::starfish::{
     STARFISH_EXAMPLE_LANDER, registry_snapshot, review_checklist, verify_archive,

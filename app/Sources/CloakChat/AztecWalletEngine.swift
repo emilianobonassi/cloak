@@ -41,16 +41,7 @@ public enum AztecBrokerPolicy {
     }
 
     public static func validateURL(_ rawURL: String, allowLoopbackHTTP: Bool) -> URL? {
-        let s = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, s.count <= 2_048, let c = URLComponents(string: s), c.user == nil, c.password == nil,
-              let scheme = c.scheme?.lowercased(), let rawHost = c.host?.lowercased(), !rawHost.isEmpty else { return nil }
-        let unbracketed = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !unbracketed.contains("%") else { return nil }
-        if allowLoopbackHTTP && scheme == "http" && unbracketed == "127.0.0.1" { return c.url }
-        var host = unbracketed
-        while host.hasSuffix(".") { host.removeLast() }
-        guard !host.isEmpty, scheme == "https", !isPrivateOrLocalHost(host) else { return nil }
-        return c.url
+        BrokerURLValidator.validateURL(rawURL, allowLoopbackHTTP: allowLoopbackHTTP)
     }
 
     public static func rejectDisallowedRequest(_ req: AztecBrokerRequest, activeOpId: String) -> AztecBrokerReply? {
@@ -64,70 +55,6 @@ public enum AztecBrokerPolicy {
             return .failure(id: req.id, code: "mismatched_op_id", message: "Broker opId does not match active RPC.")
         }
         return nil
-    }
-
-    private static func isPrivateOrLocalHost(_ host: String) -> Bool {
-        if host == "localhost" || [".localhost", ".local", ".internal", ".home.arpa"].contains(where: { host.hasSuffix($0) }) {
-            return true
-        }
-        var addr4 = in_addr()
-        if inet_pton(AF_INET, host, &addr4) == 1 {
-            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addr4, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return true }
-            let canonical = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
-            guard canonical == host else { return true }
-            return isBlockedIPv4(hostOrder: UInt32(bigEndian: addr4.s_addr))
-        }
-        if inet_aton(host, &addr4) == 1 || isNonCanonicalNumericHost(host) { return true }
-        if host.contains(":") {
-            var addr6 = in6_addr()
-            guard inet_pton(AF_INET6, host, &addr6) == 1 else { return true }
-            return isBlockedIPv6(addr6)
-        }
-        return false
-    }
-
-    private static func isNonCanonicalNumericHost(_ host: String) -> Bool {
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard !labels.isEmpty else { return true }
-        return labels.allSatisfy { label in
-            guard !label.isEmpty else { return false }
-            if label.hasPrefix("0x") {
-                return label.count > 2 && label.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
-            }
-            return label.allSatisfy { $0.isASCII && $0.isNumber }
-        }
-    }
-
-    private static func isBlockedIPv4(hostOrder v: UInt32) -> Bool {
-        let a = UInt8((v >> 24) & 0xFF)
-        let b = UInt8((v >> 16) & 0xFF)
-        let c = UInt8((v >> 8) & 0xFF)
-        return a == 0 || a == 10 || a == 127 || a >= 224
-            || (a == 100 && (64...127).contains(b))
-            || (a == 169 && b == 254)
-            || (a == 172 && (16...31).contains(b))
-            || (a == 192 && b == 168)
-            || (a == 192 && b == 0 && (c == 0 || c == 2))
-            || (a == 198 && (b == 18 || b == 19))
-    }
-
-    private static func isBlockedIPv6(_ addr6: in6_addr) -> Bool {
-        let b = withUnsafeBytes(of: addr6) { Array($0) }
-        guard b.count == 16 else { return true }
-        let head10Zero = b[0..<10].allSatisfy { $0 == 0 }
-        if head10Zero && b[10] == 0 && b[11] == 0 { return true }
-        let tailV4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-        if head10Zero && b[10] == 0xFF && b[11] == 0xFF { return isBlockedIPv4(hostOrder: tailV4) }
-        if b[0..<8].allSatisfy({ $0 == 0 }) && b[8] == 0xFF && b[9] == 0xFF && b[10] == 0 && b[11] == 0 { return isBlockedIPv4(hostOrder: tailV4) }
-        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
-            return (b[4] == 0x00 && b[5] == 0x01) || isBlockedIPv4(hostOrder: tailV4)
-        }
-        if b[0] == 0x20 && b[1] == 0x02 {
-            let v4 = (UInt32(b[2]) << 24) | (UInt32(b[3]) << 16) | (UInt32(b[4]) << 8) | UInt32(b[5])
-            if isBlockedIPv4(hostOrder: v4) { return true }
-        }
-        return (b[0] & 0xFE) == 0xFC || (b[0] == 0xFE && (b[1] & 0x80) == 0x80) || b[0] == 0xFF
     }
 }
 
