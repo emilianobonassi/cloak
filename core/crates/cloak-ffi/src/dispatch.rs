@@ -219,6 +219,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "imd" => dispatch_imd(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
+        "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),
         "regents_agent" if op == "regents_agent.run" => {

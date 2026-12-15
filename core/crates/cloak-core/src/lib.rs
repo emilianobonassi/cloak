@@ -76,6 +76,7 @@ pub mod privacy_shield;
 pub mod private_inbox;
 pub mod projects;
 pub mod poidh;
+pub mod pqc_audit;
 pub mod provider_catalog;
 pub mod provider_registry;
 pub mod rag;
@@ -711,6 +712,12 @@ pub use poidh::{
     preflight_proof_bytes, preflight_proof_file, prepare_poidh_tx_proposal, query_eth_usd_price,
     query_pending_withdrawals, save_poidh_pinning_config, shield_step1_transfer_base_eth_tor,
     validate_proof_url, validate_resolved_media_addrs, verify_bounty_on_chain,
+};
+pub use pqc_audit::{
+    PQC_AUDIT_SCHEMA_VERSION, PqcAuditError, PqcAuditMode, PqcAuditReport, PqcAuditSummary,
+    PqcCookbookEntry, PqcFinding, PqcStatus, PqcTlsProbeRequest, PqcTlsProbeResult,
+    ValidatedTlsProbeTarget, catalog_attribution, evaluate_tls_probe_gate, list_cookbooks,
+    lookup_cookbook, probe_tls_endpoint, scan_machine, scan_repo,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,
