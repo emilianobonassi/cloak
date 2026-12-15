@@ -6,10 +6,10 @@ use cloak_core::{
     MemoryGovernor, MemoryPressureLevel, NotebookAgentPolicyPreset, NotebookConsumerOrigin,
     NotebookFormat, NotebookMcpContext, NotebookNetworkPolicy, NotebookPermission,
     NotebookPublishStatus, NotebookRuntimeKind, NotebookRuntimePackManifest, NotebookService,
-    NotebookTrustLevel, PINNED_MARIMO_VERSION, ScienceError, SecurityProfile,
+    NotebookTemplateKind, NotebookTrustLevel, PINNED_MARIMO_VERSION, ScienceError, SecurityProfile,
     check_wasm_compatibility, dispatch_notebook_mcp_tool_with_context,
     evaluate_hub_sync_precondition, is_hub_excluded_path, notebook_mcp_tool_definitions,
-    sha256_hex_bytes, validate_self_hosted_hub_url,
+    notebook_template_catalog, sha256_hex_bytes, validate_self_hosted_hub_url,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -1162,4 +1162,35 @@ fn release_cut_2_py_import_marimohub_disclosure_conflicts_and_precommit_safety()
     let cleared = svc.clear_hub_token().unwrap();
     assert!(cleared.token_hint.is_none());
     assert!(!tok_file.exists());
+}
+
+#[test]
+fn curated_bio_templates_emit_single_marimo_import_and_valid_reactive_dag() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+    assert_eq!(notebook_template_catalog().len(), 4);
+
+    for kind in [
+        NotebookTemplateKind::BioEmu2Mlx,
+        NotebookTemplateKind::BioDaoPortfolio,
+        NotebookTemplateKind::BioAiEvidence,
+        NotebookTemplateKind::LocalBioModels,
+    ] {
+        let doc = svc.create_from_template(kind, None).unwrap();
+        assert_eq!(doc.trust_state, NotebookTrustLevel::SourceOnly);
+        let src = fs::read_to_string(&doc.source_path).unwrap();
+        // Regression guard: exactly ONE `import marimo as mo` (`_cloak_marimo`) so marimo never throws MultipleDefinitionError.
+        assert_eq!(
+            src.matches("import marimo as mo").count(),
+            1,
+            "template {:?} emitted duplicate marimo imports:\n{src}",
+            kind
+        );
+        assert!(src.contains("@app.cell(hide_code=True)"));
+        assert!(
+            !src.contains("\\u{"),
+            "template {:?} emitted invalid Rust unicode escape",
+            kind
+        );
+    }
 }

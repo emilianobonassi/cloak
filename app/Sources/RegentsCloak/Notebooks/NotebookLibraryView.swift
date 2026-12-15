@@ -86,9 +86,18 @@ struct NotebookLibraryView: View {
                         .buttonStyle(.cloakProminent).controlSize(.small)
                         .accessibilityIdentifier("cloak.notebooks.createButton")
                 }
-                Button { Task { await store.importNotebookFromPanel() } } label: {
-                    Label("Import .ipynb / .py…", systemImage: "square.and.arrow.down")
-                }.buttonStyle(.cloakPush).controlSize(.small)
+                HStack(spacing: 6) {
+                    Menu("Templates") {
+                        Button("BioEmu2-MLX · Conformational Studio") { Task { await store.createFromTemplate("bioemu2-mlx") } }
+                        Button("Bio Protocol BioDAOs · Research Portfolio") { Task { await store.createFromTemplate("biodao-portfolio") } }
+                        Button("Bio × AI · Evidence & Meta-Analysis") { Task { await store.createFromTemplate("bio-ai-evidence") } }
+                        Button("Local Apple Silicon Bio Models") { Task { await store.createFromTemplate("local-bio-models") } }
+                    }
+                    .controlSize(.small)
+                    Button { Task { await store.importNotebookFromPanel() } } label: {
+                        Label("Import…", systemImage: "square.and.arrow.down")
+                    }.buttonStyle(.cloakPush).controlSize(.small)
+                }
             }.padding(12)
             Divider()
             List(activeSnapshot?.notebooks ?? [], selection: $store.selectedNotebookID) { doc in
@@ -177,12 +186,38 @@ struct NotebookLibraryView: View {
                 }
             }
         } else {
-            ContentUnavailableView {
-                Label("Private Notebooks", systemImage: "doc.text.magnifyingglass")
-            } description: {
-                Text("Create a private notebook or import a .ipynb file. Everything runs locally on your Mac with internet off by default.")
-            } actions: {
-                Button("Create Notebook") { Task { await store.createNotebook() } }.buttonStyle(.cloakProminent)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Private Notebooks").font(.title3.weight(.semibold))
+                        Text("Interactive local marimo notebooks with internet off by default. Start from a Science template or create a blank notebook.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    AppleSettingsGroup {
+                        AppleSettingsRow("BioEmu2-MLX · Conformational Studio", subtitle: "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser") {
+                            Button("Open") { Task { await store.createFromTemplate("bioemu2-mlx") } }.buttonStyle(.cloakProminent).controlSize(.small)
+                        }
+                        Divider().padding(.leading, 14)
+                        AppleSettingsRow("Bio Protocol BioDAOs · Research Portfolio", subtitle: "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX") {
+                            Button("Open") { Task { await store.createFromTemplate("biodao-portfolio") } }.buttonStyle(.cloakPush).controlSize(.small)
+                        }
+                        Divider().padding(.leading, 14)
+                        AppleSettingsRow("Bio × AI · Evidence & Meta-Analysis", subtitle: "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity") {
+                            Button("Open") { Task { await store.createFromTemplate("bio-ai-evidence") } }.buttonStyle(.cloakPush).controlSize(.small)
+                        }
+                        Divider().padding(.leading, 14)
+                        AppleSettingsRow("Local Apple Silicon Bio Models", subtitle: "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit") {
+                            Button("Open") { Task { await store.createFromTemplate("local-bio-models") } }.buttonStyle(.cloakPush).controlSize(.small)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        Button("Blank Notebook") { Task { await store.createNotebook() } }.buttonStyle(.cloakPush)
+                        Button("Import .ipynb / .py…") { Task { await store.importNotebookFromPanel() } }.buttonStyle(.cloakPush)
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 640, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
         }
     }

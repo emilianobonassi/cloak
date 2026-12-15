@@ -220,6 +220,17 @@ final class NotebookStore {
         }
     }
 
+    func createFromTemplate(_ templateID: String, title: String? = nil) async {
+        var args: [String: Any] = ["templateId": templateID]
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["title"] = title
+        }
+        if let doc: NotebookDocumentDTO = await call("notebooks.create_from_template", args) {
+            noticeText = "Created '\(doc.title)'."
+            await loadSnapshot(selecting: doc.documentId)
+        }
+    }
+
     func importNotebookFromPanel() async {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true

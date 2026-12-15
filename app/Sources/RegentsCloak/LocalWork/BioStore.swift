@@ -562,6 +562,15 @@ final class BioStore {
         }
     }
 
+    func openScienceTemplate(templateID: String, onOpenNotebook: @MainActor (String) -> Void) async {
+        struct NBRes: Decodable, Sendable { let documentId: String }
+        if let doc: NBRes = await tracked({
+            try await ScienceFFI.call("notebooks.create_from_template", ["dataDir": dataDir, "templateId": templateID])
+        }) {
+            onOpenNotebook(doc.documentId)
+        }
+    }
+
     func openBioEmu2Notebook(pdbURL: URL? = nil, summary: String? = nil, onOpenNotebook: @MainActor (String) -> Void) async {
         struct Created: Decodable, Sendable { let documentId: String }
         var args: [String: Any] = ["dataDir": dataDir]

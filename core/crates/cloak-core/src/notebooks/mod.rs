@@ -5,6 +5,7 @@
 
 pub mod hub;
 pub mod runtime;
+pub mod templates;
 
 use std::collections::HashSet;
 use std::fs;
@@ -26,6 +27,9 @@ pub use runtime::{
     MARIMO_SANDBOX_HONESTY_NOTICE, MarimoServerLaunchSpec, NotebookAgentPolicyPreset,
     NotebookNetworkPolicy, NotebookPermission, NotebookRuntimeKind, NotebookRuntimePackManifest,
     compute_capability_fingerprint, trust_allows_runtime,
+};
+pub use templates::{
+    NotebookTemplateInfo, NotebookTemplateKind, build_template_cells, notebook_template_catalog,
 };
 
 use crate::science::{
@@ -86,6 +90,10 @@ pub struct NotebookCell {
     pub name: String,
     pub cell_type: NotebookCellType,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    #[serde(default)]
+    pub hide_code: bool,
 }
 
 impl NotebookCell {
@@ -95,6 +103,8 @@ impl NotebookCell {
             name: name.into(),
             cell_type,
             code: code.into(),
+            params: Vec::new(),
+            hide_code: false,
         }
     }
 }
@@ -371,7 +381,19 @@ pub fn render_marimo_source(
         "\nimport marimo\n\n__generated_with = \"{PINNED_MARIMO_VERSION}\"\napp = marimo.App(width=\"medium\", app_title={})\n\n",
         py_string_literal(title)
     ));
+    let needs_shared_mo = cells.iter().any(|c| {
+        matches!(
+            c.cell_type,
+            NotebookCellType::Markdown | NotebookCellType::Sql
+        ) || c.params.iter().any(|p| p == "mo")
+            || c.code.contains("mo.")
+            || c.code.lines().any(|l| l.trim() == "import marimo as mo")
+    });
     let mut used_names = HashSet::new();
+    if needs_shared_mo {
+        used_names.insert("_cloak_marimo".to_string());
+        out.push_str("@app.cell(hide_code=True)\ndef _cloak_marimo():\n    import marimo as mo\n    return (mo,)\n\n");
+    }
     for (idx, cell) in cells.iter().enumerate() {
         let base = sanitize_python_ident(&cell.name, idx + 1);
         let mut fn_name = base.clone();
@@ -380,21 +402,66 @@ pub fn render_marimo_source(
             fn_name = format!("{base}_{n}");
             n += 1;
         }
-        out.push_str(&format!("@app.cell\ndef {fn_name}():\n"));
+        let mut param_list: Vec<String> = Vec::new();
+        for p in &cell.params {
+            let clean = sanitize_python_ident(p, 1);
+            if !param_list.contains(&clean) {
+                param_list.push(clean);
+            }
+        }
+        let uses_mo = matches!(
+            cell.cell_type,
+            NotebookCellType::Markdown | NotebookCellType::Sql
+        ) || cell.code.contains("mo.")
+            || cell.code.lines().any(|l| l.trim() == "import marimo as mo");
+        if needs_shared_mo && uses_mo && !param_list.iter().any(|p| p == "mo") {
+            param_list.insert(0, "mo".into());
+        }
+        let decorator = if cell.hide_code || cell.cell_type == NotebookCellType::Markdown {
+            "@app.cell(hide_code=True)"
+        } else {
+            "@app.cell"
+        };
+        out.push_str(&format!(
+            "{decorator}\ndef {fn_name}({}):\n",
+            param_list.join(", ")
+        ));
         match cell.cell_type {
             NotebookCellType::Markdown => out.push_str(&format!(
-                "    import marimo as mo\n    mo.md({})\n    return\n\n",
+                "    mo.md({})\n    return\n\n",
                 py_string_literal(&cell.code)
             )),
             NotebookCellType::Sql => out.push_str(&format!(
-                "    import marimo as mo\n    _df = mo.sql({})\n    _df\n    return\n\n",
+                "    _df = mo.sql({})\n    _df\n    return\n\n",
                 py_string_literal(&cell.code)
             )),
             NotebookCellType::Python => {
+                let mut wrote_any = false;
                 for line in cell.code.lines() {
-                    out.push_str(&format!("    {line}\n"));
+                    if needs_shared_mo && line.trim() == "import marimo as mo" {
+                        continue;
+                    }
+                    let rewritten = if needs_shared_mo && line.trim().starts_with("return ") {
+                        line.replace(", mo)", ")")
+                            .replace("(mo, ", "(")
+                            .replace("return (mo,)", "return")
+                    } else {
+                        line.to_string()
+                    };
+                    if rewritten.trim().is_empty() {
+                        out.push('\n');
+                    } else {
+                        out.push_str(&format!("    {rewritten}\n"));
+                    }
+                    wrote_any = true;
                 }
-                if !cell.code.contains("return") {
+                if !wrote_any {
+                    out.push_str("    pass\n");
+                }
+                if !cell.code.lines().any(|l| {
+                    let t = l.trim();
+                    t == "return" || t.starts_with("return ")
+                }) {
                     out.push_str("    return\n");
                 }
                 out.push('\n');
@@ -835,41 +902,30 @@ impl NotebookService {
         self.create(title, NotebookConsumerOrigin::Bio, vec![], Some(cells))
     }
 
-    /// Public-release BioEmu2-MLX starter notebook for benign Apple Silicon Metal conformational sampling & MD.
+    /// Creates a notebook from one of Cloak's curated reactive Bio/Science templates.
+    pub fn create_from_template(
+        &mut self,
+        kind: NotebookTemplateKind,
+        title_override: Option<&str>,
+    ) -> Result<NotebookDocument, ScienceError> {
+        let nb_title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind.default_title());
+        self.create(
+            nb_title,
+            kind.origin(),
+            kind.dependencies(),
+            Some(build_template_cells(kind)),
+        )
+    }
+
+    /// Public-release BioEmu2-MLX interactive conformational studio notebook.
     pub fn create_bioemu2_analysis(
         &mut self,
         title: Option<&str>,
     ) -> Result<NotebookDocument, ScienceError> {
-        let nb_title = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("BioEmu2-MLX Local Conformational Sampling & MD");
-        let cells = vec![
-            NotebookCell::new(
-                "cell-1",
-                "bioemu2_overview",
-                NotebookCellType::Markdown,
-                "# BioEmu2-MLX · Local Apple Silicon Metal Conformational Sampling & MD\n\n- **Model:** `bios-labs/BioEmu2-MLX` (MIT · ~2 GB weights · Apple Silicon Metal/MLX)\n- **Reported upstream benchmarks (@biosdiscovery):** 9.9–14.5× faster than PyTorch-MPS, 20 ubiquitin structures in 12.7 s, 50 µs adenylate kinase trajectory in 64 min.\n- **Privacy guarantee:** Supply a local alignment (`.a3m`/`.fasta`) via **Inspector → Access** so unpublished sequences never leave your Mac. Network starts **Off**.",
-            ),
-            NotebookCell::new(
-                "cell-2",
-                "local_mlx_env_check",
-                NotebookCellType::Python,
-                "import importlib.util, platform\nimport marimo as mo\nis_apple_silicon = platform.system() == 'Darwin' and platform.machine() == 'arm64'\nhas_mlx = importlib.util.find_spec('mlx') is not None\nhas_bioemu = importlib.util.find_spec('bioemu') is not None\nmo.md(f'Apple Silicon: **{is_apple_silicon}** · MLX: **{has_mlx}** · bioemu: **{has_bioemu}**')\nreturn (has_bioemu, has_mlx, is_apple_silicon, mo)",
-            ),
-            NotebookCell::new(
-                "cell-3",
-                "local_alignment_scaffold",
-                NotebookCellType::Python,
-                "import marimo as mo\nalignment_path = mo.ui.text(label='Local MSA alignment path (read-only grant)', placeholder='/path/to/local_ubiquitin.a3m')\nnum_samples = mo.ui.slider(5, 100, value=20, label='Equilibrium conformations')\nmo.vstack([alignment_path, num_samples])\nreturn (alignment_path, num_samples)",
-            ),
-        ];
-        self.create(
-            nb_title,
-            NotebookConsumerOrigin::Bio,
-            vec!["mlx".into()],
-            Some(cells),
-        )
+        self.create_from_template(NotebookTemplateKind::BioEmu2Mlx, title)
     }
 
     pub fn import_ipynb(

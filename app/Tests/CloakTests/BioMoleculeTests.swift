@@ -215,6 +215,11 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(science?.license == "MIT")
         #expect(science?.resourceSummary.contains("0 ctx") == false)
         #expect(science?.resourceSummary.contains("MLX + Metal") == true)
+        let allScience = LocalModelCatalog.records(for: .science, memoryGiB: 16, chipTier: .base)
+        #expect(allScience.count >= 5)
+        for expectedID in ["bioemu2-mlx", "esmc-300m", "esm2-650m-mlx", "biomistral-7b", "medgemma-4b"] {
+            #expect(allScience.contains { $0.id == expectedID })
+        }
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

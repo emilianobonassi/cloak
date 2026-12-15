@@ -1906,6 +1906,12 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
     let svc = || cloak_core::NotebookService::open(&dir).map_err(err);
     match op {
         "notebooks.snapshot" => val(svc()?.snapshot()),
+        "notebooks.templates" => Ok(json!({ "templates": cloak_core::notebook_template_catalog() })),
+        "notebooks.create_from_template" => {
+            let kind = cloak_core::NotebookTemplateKind::parse(req("templateId")?)
+                .ok_or_else(|| FfiError::invalid("unsupported notebook templateId"))?;
+            val(svc()?.create_from_template(kind, opt("title")).map_err(err)?)
+        }
         "notebooks.create" => {
             let deps = params.get("dependencies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             let origin = params.get("origin").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();

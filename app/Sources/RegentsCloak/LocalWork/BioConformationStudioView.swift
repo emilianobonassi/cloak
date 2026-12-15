@@ -13,11 +13,15 @@ struct BioHardwareGaugeStrip: View {
     let openNotebook: @MainActor (String) -> Void
     let onExternalURL: (URL) -> Void
     @State private var copiedSetup = false
+    @State private var showMoreBioModels = false
 
     private var hardware: MacHardwareProfile { .current }
     private var gpuName: String { MTLCreateSystemDefaultDevice()?.name ?? hardware.brandString }
+    private var allScienceModels: [TestedModelRecord] {
+        LocalModelCatalog.records(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
+    }
     private var scienceModel: TestedModelRecord? {
-        LocalModelCatalog.recommended(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
+        allScienceModels.first ?? LocalModelCatalog.recommended(for: .science, memoryGiB: hardware.memoryGiB, chipTier: Self.chipTier(hardware.tier))
     }
 
     var body: some View {
@@ -50,6 +54,49 @@ struct BioHardwareGaugeStrip: View {
                     }
                     .buttonStyle(.cloakPush).controlSize(.small)
                 }
+            }
+            Divider().padding(.leading, 14)
+            let extraModels = allScienceModels.dropFirst()
+            if !extraModels.isEmpty {
+                Button {
+                    showMoreBioModels.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: showMoreBioModels ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
+                        Text("More Local Bio Models")
+                            .font(.callout).foregroundStyle(.primary)
+                        Spacer(minLength: 8)
+                        Text(verbatim: "\(extraModels.count) models · ESMC, ESM-2, BioMistral, MedGemma")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showMoreBioModels {
+                    ForEach(Array(extraModels)) { extra in
+                        Divider().padding(.leading, 28)
+                        AppleSettingsRow(extra.name, subtitle: "\(extra.usedFor) · \(extra.resourceSummary)") {
+                            if let url = extra.repositoryURL {
+                                AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+                            }
+                        }
+                    }
+                }
+                Divider().padding(.leading, 14)
+            }
+            AppleSettingsRow(
+                "Science Notebook Templates",
+                subtitle: "Interactive offline marimo dashboards for BioEmu2-MLX, BioDAOs & Bio × AI meta-analysis"
+            ) {
+                Menu("Open Template") {
+                    Button("BioEmu2-MLX · Conformational Studio") { Task { await store.openScienceTemplate(templateID: "bioemu2-mlx", onOpenNotebook: openNotebook) } }
+                    Button("Bio Protocol BioDAOs · Research Portfolio") { Task { await store.openScienceTemplate(templateID: "biodao-portfolio", onOpenNotebook: openNotebook) } }
+                    Button("Bio × AI · Evidence & Meta-Analysis") { Task { await store.openScienceTemplate(templateID: "bio-ai-evidence", onOpenNotebook: openNotebook) } }
+                    Button("Local Apple Silicon Bio Models") { Task { await store.openScienceTemplate(templateID: "local-bio-models", onOpenNotebook: openNotebook) } }
+                }
+                .controlSize(.small)
             }
             Divider().padding(.leading, 14)
             AppleSettingsRow(
