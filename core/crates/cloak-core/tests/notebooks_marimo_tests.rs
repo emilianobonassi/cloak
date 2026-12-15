@@ -1,5 +1,6 @@
 use std::fs;
 
+use cloak_core::notebooks::{NotebookCell, NotebookCellType, render_marimo_source};
 use cloak_core::{
     AuxiliaryRuntimeKind, HubConflictChoice, HubExclusiveEditorLock, HubSyncPrecondition,
     MARIMO_SANDBOX_HONESTY_NOTICE, MAX_HUB_EXTERNAL_JWT_TTL_SECS, MarimoExportFormat,
@@ -1193,4 +1194,97 @@ fn curated_bio_templates_emit_single_marimo_import_and_valid_reactive_dag() {
             kind
         );
     }
+
+    // Security regression: BioEmu2 template escapes local PDB filenames for SVG/HTML and quotes shell args.
+    let bio_doc = svc
+        .create_from_template(NotebookTemplateKind::BioEmu2Mlx, None)
+        .unwrap();
+    let bio_src = fs::read_to_string(&bio_doc.source_path).unwrap();
+    assert!(bio_src.contains("_html.escape(_source_label)"));
+    assert!(bio_src.contains("_shlex.quote(local_pdb_path.value.strip())"));
+}
+
+#[test]
+fn render_marimo_source_rewrites_top_level_mo_returns_and_respects_identifier_boundaries() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+
+    // 1. Live regression from create_bio_analysis: `return (citations, mo)` must become a 1-tuple `return (citations,)`.
+    let analysis = svc
+        .create_bio_analysis("Aging Study", "Summary", vec!["10.1000/test-doi".into()])
+        .unwrap();
+    let analysis_src = fs::read_to_string(&analysis.source_path).unwrap();
+    assert_eq!(analysis_src.matches("import marimo as mo").count(), 1);
+    assert!(
+        analysis_src.contains("    return (citations,)\n"),
+        "expected 1-tuple return (citations,), got:\n{analysis_src}"
+    );
+    assert!(!analysis_src.contains("return (citations)\n"));
+
+    // 2. All return forms (left/middle/right/bare/unparenthesized) + nested `def` preservation.
+    let cells = vec![
+        NotebookCell::new(
+            "c1",
+            "left_mo",
+            NotebookCellType::Python,
+            "import marimo as mo\nx = mo.md('hi')\nreturn (mo, x)",
+        ),
+        NotebookCell::new(
+            "c2",
+            "mid_mo",
+            NotebookCellType::Python,
+            "a = 1\nb = 2\nmo.md('mid')\nreturn (a, mo, b)",
+        ),
+        NotebookCell::new(
+            "c3",
+            "bare_mo",
+            NotebookCellType::Python,
+            "mo.md('only')\nreturn mo",
+        ),
+        NotebookCell::new(
+            "c4",
+            "unparen_mo",
+            NotebookCellType::Python,
+            "k = mo.md('k')\nreturn k, mo",
+        ),
+        NotebookCell::new(
+            "c5",
+            "nested_def",
+            NotebookCellType::Python,
+            "def _helper(mo):\n    return (1, mo)\nres = _helper(None)",
+        ),
+    ];
+    let rendered = render_marimo_source("Rewrite Checks", &[], &cells);
+    assert_eq!(rendered.matches("import marimo as mo").count(), 1);
+    assert!(
+        rendered.contains("    return (x,)\n"),
+        "left_mo failed:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("    return (a, b)\n"),
+        "mid_mo failed:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("def bare_mo(mo):\n    mo.md('only')\n    return\n"),
+        "bare_mo failed:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("def unparen_mo(mo):\n    k = mo.md('k')\n    return (k,)\n"),
+        "unparen_mo failed:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("def nested_def():\n    def _helper(mo):\n        return (1, mo)\n    res = _helper(None)\n    return\n"),
+        "nested_def must preserve inner return and emit cell-level trailing return:\n{rendered}"
+    );
+
+    // 3. Identifier boundary: `"demo.py"`, `"memo.txt"`, `"thermo.csv"`, `"bioemu2_demo.pdb"` must NOT inject `mo`.
+    let non_mo_cells = vec![NotebookCell::new(
+        "c1",
+        "plain_paths",
+        NotebookCellType::Python,
+        "paths = ['demo.py', 'memo.txt', 'thermo.csv', 'bioemu2_demo.pdb']",
+    )];
+    let plain_rendered = render_marimo_source("No False Positive Mo", &[], &non_mo_cells);
+    assert!(!plain_rendered.contains("_cloak_marimo"));
+    assert!(plain_rendered.contains("def plain_paths():\n"));
 }

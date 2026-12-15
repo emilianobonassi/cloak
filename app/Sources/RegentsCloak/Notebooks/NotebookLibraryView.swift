@@ -94,9 +94,10 @@ struct NotebookLibraryView: View {
                         Button("Local Apple Silicon Bio Models") { Task { await store.createFromTemplate("local-bio-models") } }
                     }
                     .controlSize(.small)
+                    .disabled(store.isBusy)
                     Button { Task { await store.importNotebookFromPanel() } } label: {
                         Label("Import…", systemImage: "square.and.arrow.down")
-                    }.buttonStyle(.cloakPush).controlSize(.small)
+                    }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                 }
             }.padding(12)
             Divider()
@@ -195,24 +196,24 @@ struct NotebookLibraryView: View {
                     }
                     AppleSettingsGroup {
                         AppleSettingsRow("BioEmu2-MLX · Conformational Studio", subtitle: "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser") {
-                            Button("Open") { Task { await store.createFromTemplate("bioemu2-mlx") } }.buttonStyle(.cloakProminent).controlSize(.small)
+                            Button("Open") { Task { await store.createFromTemplate("bioemu2-mlx") } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
                         }
                         Divider().padding(.leading, 14)
                         AppleSettingsRow("Bio Protocol BioDAOs · Research Portfolio", subtitle: "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX") {
-                            Button("Open") { Task { await store.createFromTemplate("biodao-portfolio") } }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Open") { Task { await store.createFromTemplate("biodao-portfolio") } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                         }
                         Divider().padding(.leading, 14)
                         AppleSettingsRow("Bio × AI · Evidence & Meta-Analysis", subtitle: "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity") {
-                            Button("Open") { Task { await store.createFromTemplate("bio-ai-evidence") } }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Open") { Task { await store.createFromTemplate("bio-ai-evidence") } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                         }
                         Divider().padding(.leading, 14)
                         AppleSettingsRow("Local Apple Silicon Bio Models", subtitle: "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit") {
-                            Button("Open") { Task { await store.createFromTemplate("local-bio-models") } }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Open") { Task { await store.createFromTemplate("local-bio-models") } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                         }
                     }
                     HStack(spacing: 10) {
-                        Button("Blank Notebook") { Task { await store.createNotebook() } }.buttonStyle(.cloakPush)
-                        Button("Import .ipynb / .py…") { Task { await store.importNotebookFromPanel() } }.buttonStyle(.cloakPush)
+                        Button("Blank Notebook") { Task { await store.createNotebook() } }.buttonStyle(.cloakPush).disabled(store.isBusy)
+                        Button("Import .ipynb / .py…") { Task { await store.importNotebookFromPanel() } }.buttonStyle(.cloakPush).disabled(store.isBusy)
                     }
                 }
                 .padding(24)

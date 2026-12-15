@@ -138,7 +138,7 @@ struct BioEvidenceWorkbenchView: View {
                 summary: "Local-first research notebook and disclosure preview for literature, patents, clinical trials, and public databases.",
                 fields: [
                     CloakAgentField("Query Kind", store.researchQueryKind),
-                    CloakAgentField("Safety Boundary", "LiteratureEvidenceOnly (binder design / wet-lab / pathogen queries fail closed)"),
+                    CloakAgentField("Safety Boundary", "LiteratureEvidenceOnly (binder design, wet-lab & pathogen queries blocked automatically)"),
                     CloakAgentField("Correctness Label", "Not Evaluated by Cloak"),
                 ],
                 mcpTools: ["cloak_bio_search_research", "cloak_bio_research", "cloak_bio_get_research_result"]

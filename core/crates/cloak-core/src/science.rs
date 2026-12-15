@@ -1771,7 +1771,7 @@ impl ScienceController {
             chain_id: 8453,
             contract_address: "0xECdF4f05384056507485C90aeAb0a83268760D6E".into(),
             evidence_state: EvidenceState::SourceObserved,
-            privacy_note: "Local confidential room. Private encrypted sync stays fail-closed until upstream MoleculeEnvelope is verified (never zero-knowledge).".into(),
+            privacy_note: "Local confidential room. Private encrypted sync stays blocked until upstream MoleculeEnvelope is verified (never zero-knowledge).".into(),
         };
         self.journal::<Vec<MoleculeLab>>("local-labs.json")
             .mutate(|list| {
@@ -2623,7 +2623,7 @@ pub fn science_mcp_tool_definitions() -> Vec<Value> {
     out.extend([
         mcp_tool_def("cloak_bio_research", "Literature/evidence ONLY (never design or wet-lab).", json!({"question":{"type":"string"},"queryKind":{"type":"string","enum":["papers","patents","clinicalTrials","publicDatabase","evidenceSynthesis"]}}), &["question"]),
         mcp_tool_def("cloak_bio_stage_openlabs_post", "Stage OpenLabs post draft with Two-Way Disclosure scan & frozen SHA-256.", json!({"title":{"type":"string"},"body":{"type":"string"},"citations":{"type":"array","items":{"type":"string"}},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["title", "body"]),
-        mcp_tool_def("cloak_bio_propose_launch_action", "Prepare Launchpad intent (fails closed on unverified contracts; never signs).", json!({"launchId":{"type":"string"},"action":{"type":"string"},"contractAddress":{"type":"string"},"chainId":{"type":"integer"}}), &["launchId", "action"]),
+        mcp_tool_def("cloak_bio_propose_launch_action", "Prepare Launchpad intent (blocks unverified contracts automatically; never signs).", json!({"launchId":{"type":"string"},"action":{"type":"string"},"contractAddress":{"type":"string"},"chainId":{"type":"integer"}}), &["launchId", "action"]),
         mcp_tool_def("cloak_mol_stage_upload", "Stage upload: reject symlinks, scan secrets/privateTerms, freeze SHA-256.", json!({"labId":{"type":"string"},"fileName":{"type":"string"},"mimeType":{"type":"string"},"sourcePath":{"type":"string"},"inlineContent":{"type":"string"},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["labId", "fileName"]),
         mcp_tool_def("cloak_mol_propose_upload", "Queue staged Molecule upload for human review.", json!({"labId":{"type":"string"},"stageId":{"type":"string"},"visibility":{"type":"string","enum":["localConfidential","public","privateEncryptedLocally"]}}), &["labId", "stageId"]),
         mcp_tool_def("cloak_mol_propose_role_change", "Propose Contributor/Viewer/AgentContributor role (Owner non-delegable).", json!({"labId":{"type":"string"},"memberId":{"type":"string"},"role":{"type":"string","enum":["contributor","viewer","agentContributor"]}}), &["labId", "memberId", "role"]),

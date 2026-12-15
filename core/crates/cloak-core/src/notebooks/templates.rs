@@ -197,7 +197,7 @@ return (cutoff_a, frame_idx, local_pdb_path, num_samples, system_dd, temp_k)
                 "num_samples",
             ],
             r####"
-import math as _math, pathlib as _pathlib
+import html as _html, math as _math, pathlib as _pathlib, shlex as _shlex
 
 def _parse_local_pdb(path_str):
     _p = _pathlib.Path(path_str.strip()).expanduser()
@@ -227,18 +227,20 @@ def _parse_local_pdb(path_str):
         return [(p[0] - _cx, p[1] - _cy, p[2] - _cz) for p in _pts]
     _rc = _center(_ref)
     _rmsds, _rgs = [], []
-    for _f in _frames[:60]:
+    _capped = _frames[:60]
+    for _f in _capped:
         _fc = _center(_f)
         _m = min(len(_rc), len(_fc))
         _rmsds.append(_math.sqrt(sum((_fc[i][0]-_rc[i][0])**2 + (_fc[i][1]-_rc[i][1])**2 + (_fc[i][2]-_rc[i][2])**2 for i in range(_m)) / _m))
         _rgs.append(_math.sqrt(sum(p[0]**2 + p[1]**2 + p[2]**2 for p in _fc) / len(_fc)))
-    return (_p.name, _rmsds, _rgs, len(_ref))
+    return (_p.name, _rmsds, _rgs, len(_ref), _capped)
 
 _loaded = _parse_local_pdb(local_pdb_path.value)
 _sys = system_dd.value
 _n_frames = 30
+_loaded_frames = None
 if _loaded:
-    _source_label, _rmsds, _rgs, _n_res = _loaded
+    _source_label, _rmsds, _rgs, _n_res, _loaded_frames = _loaded
     _n_frames = len(_rmsds)
 else:
     _source_label = f"Built-in benchmark trace · {_sys}"
@@ -274,6 +276,7 @@ _pts = " ".join(f"{x},{y}" for x, y in (_xy(i, v) for i, v in enumerate(_rmsds))
 _area = f"{_pad},{_h-_pad} {_pts} {_w-_pad},{_h-_pad}"
 _cx, _cy = _xy(_cur_i, _cur_rmsd)
 _cut_y = round(_h - _pad - (_h - 2 * _pad) * (cutoff_a.value / _max_y), 1)
+_safe_source_label = _html.escape(_source_label)
 _traj_svg = f"""<svg viewBox="0 0 {_w} {_h}" style="width:100%;max-width:640px;height:auto;font-family:-apple-system,sans-serif">
   <rect width="{_w}" height="{_h}" rx="10" fill="#18191d" stroke="#2c2e36"/>
   <line x1="{_pad}" y1="{_cut_y}" x2="{_w-_pad}" y2="{_cut_y}" stroke="#ff9f0a" stroke-dasharray="4 4" stroke-width="1.2"/>
@@ -282,21 +285,43 @@ _traj_svg = f"""<svg viewBox="0 0 {_w} {_h}" style="width:100%;max-width:640px;h
   <polyline points="{_pts}" fill="none" stroke="#0a84ff" stroke-width="2.2"/>
   <line x1="{_cx}" y1="14" x2="{_cx}" y2="{_h-_pad}" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
   <circle cx="{_cx}" cy="{_cy}" r="5" fill="#30d158" stroke="#18191d" stroke-width="1.5"/>
-  <text x="{_pad}" y="17" fill="#e5e7eb" font-size="11" font-weight="600">Cα-RMSD Trajectory · {_source_label}</text>
+  <text x="{_pad}" y="17" fill="#e5e7eb" font-size="11" font-weight="600">Center-of-Mass Cα-RMSD · {_safe_source_label}</text>
   <text x="{_w-_pad}" y="17" text-anchor="end" fill="#30d158" font-size="11" font-weight="600">Frame {_cur_i+1}/{len(_rmsds)} · {_cur_rmsd:.2f} Å · Rg {_cur_rg:.1f} Å</text>
 </svg>"""
 
-# SVG 2: Contact Map heatmap (20x20 coarse-grained Cα contact blocks)
+# SVG 2: Contact Map heatmap (20x20 coarse-grained Cα contacts from loaded PDB frame or schematic preset)
 _cells_svg = []
 _grid = 20
-for _r in range(_grid):
-    for _c in range(_grid):
-        _d = abs(_r - _c)
-        _alpha = 0.88 if _d <= 1 else (0.55 if _d == 2 else (0.48 if abs(_r + _c - (_grid - 1)) <= 1 and _r > 3 and _c > 3 else 0.06))
-        _cells_svg.append(f'<rect x="{12 + _c*11}" y="{22 + _r*11}" width="9.5" height="9.5" rx="1.5" fill="rgba(10,132,255,{_alpha:.2f})"/>')
+if _loaded_frames is not None:
+    _active_ca = _loaded_frames[_cur_i]
+    _m_ca = len(_active_ca)
+    _sample = [_active_ca[min(_m_ca - 1, int(_k * _m_ca / _grid))] for _k in range(_grid)]
+    for _r in range(_grid):
+        for _c in range(_grid):
+            _dx = _sample[_r][0] - _sample[_c][0]
+            _dy = _sample[_r][1] - _sample[_c][1]
+            _dz = _sample[_r][2] - _sample[_c][2]
+            _dist = _math.sqrt(_dx * _dx + _dy * _dy + _dz * _dz)
+            _alpha = 0.90 if _dist <= 5.5 else (0.58 if _dist <= 8.0 else (0.24 if _dist <= 11.0 else 0.06))
+            _cells_svg.append(f'<rect x="{12 + _c*11}" y="{22 + _r*11}" width="9.5" height="9.5" rx="1.5" fill="rgba(10,132,255,{_alpha:.2f})"/>')
+    _contact_title = f"Loaded Cα Contact Map (Frame {_cur_i+1} · ≤ 8 Å)"
+else:
+    _openness = min(1.0, max(0.0, (_cur_rmsd - 0.8) / 4.2))
+    for _r in range(_grid):
+        for _c in range(_grid):
+            _d = abs(_r - _c)
+            if "Ubiquitin" in _sys:
+                _alpha = 0.88 if _d <= 1 else (0.58 if abs(_r + _c - 18) <= 1 and _r <= 12 and _c <= 12 else (0.45 if abs(_r - _c) == 9 and _r >= 10 else 0.06))
+            elif "BPTI" in _sys:
+                _alpha = 0.88 if _d <= 1 else (0.62 if (_r, _c) in ((1, 17), (17, 1), (4, 12), (12, 4), (9, 16), (16, 9)) else (0.46 if abs(_r + _c - 15) <= 1 and 4 <= _r <= 11 else 0.06))
+            else:
+                _lid = (3 <= _r <= 7 and 12 <= _c <= 16) or (3 <= _c <= 7 and 12 <= _r <= 16)
+                _alpha = 0.88 if _d <= 1 else (0.52 if _d == 2 else (max(0.08, 0.72 - 0.58 * _openness) if _lid else 0.06))
+            _cells_svg.append(f'<rect x="{12 + _c*11}" y="{22 + _r*11}" width="9.5" height="9.5" rx="1.5" fill="rgba(10,132,255,{_alpha:.2f})"/>')
+    _contact_title = f"Schematic Cα Contact Map ({_n_res} aa · ≤ 8 Å)"
 _contact_svg = f"""<svg viewBox="0 0 245 252" style="width:100%;max-width:250px;height:auto;font-family:-apple-system,sans-serif">
   <rect width="245" height="252" rx="10" fill="#18191d" stroke="#2c2e36"/>
-  <text x="12" y="15" fill="#e5e7eb" font-size="10.5" font-weight="600">Cα Contact Map ({_n_res} aa · ≤ 8 Å)</text>
+  <text x="12" y="15" fill="#e5e7eb" font-size="10.5" font-weight="600">{_html.escape(_contact_title)}</text>
   {''.join(_cells_svg)}
 </svg>"""
 
@@ -304,7 +329,7 @@ _occ_table = mo.ui.table(
     [{"Basin": n, "ΔG (kcal/mol)": g, f"Occupancy @ {temp_k.value} K": f"{p:.1f}%"} for n, p, g in _occ],
     selection=None,
 )
-_in_flag = f"--msa \"{local_pdb_path.value.strip()}\"" if local_pdb_path.value.strip().endswith((".a3m", ".fasta")) else "--pdb-id 1UBQ"
+_in_flag = f"--msa {_shlex.quote(local_pdb_path.value.strip())}" if local_pdb_path.value.strip().endswith((".a3m", ".fasta")) else "--pdb-id 1UBQ"
 _cmd = f"bioemu2-mlx sample {_in_flag} --num-samples {num_samples.value} --out ./bioemu2_out"
 _below_cutoff = sum(1 for v in _rmsds if v <= cutoff_a.value)
 
@@ -316,7 +341,7 @@ mo.ui.tabs({
     ], gap=0.6),
     "Cα Contact Map": mo.hstack([
         mo.Html(_contact_svg),
-        mo.md("### Secondary-Structure Topology\n- **Main diagonal (`|i − j| ≤ 2`):** Local α-helix backbone contacts.\n- **Anti-diagonal band:** Antiparallel β-sheet hydrogen-bond registry.\n- **Privacy:** Drop a granted `.pdb` path above to compute exact per-frame RMSD and radius of gyration offline."),
+        mo.md("### Secondary-Structure Topology\n- **Main diagonal (`|i − j| ≤ 2`):** Local α-helix backbone contacts.\n- **Off-diagonal bands:** Domain / β-sheet contacts (schematic until a local `.pdb` is loaded; switches to coarse-grained Cα distances for loaded `.pdb` frames).\n- **Privacy:** Drop a granted `.pdb` path above to compute offline center-of-mass Cα-RMSD (translation-centered, without Kabsch rotational superposition) and radius of gyration."),
     ], gap=1.0),
     "Run BioEmu2-MLX Locally": mo.vstack([
         mo.md(f"Run directly on Apple Silicon (no Linux/CUDA cloud required):\n```bash\ngit clone https://huggingface.co/bios-labs/BioEmu2-MLX\ncd BioEmu2-MLX && python3 -m pip install -e .\n{_cmd}\n```\nThen paste `./bioemu2_out/samples.pdb` into the **local `.pdb` path** field above to plot your real sampled trajectory."),
@@ -584,7 +609,7 @@ _fit_svg = f'<svg viewBox="0 0 520 {_mh}" style="width:100%;max-width:600px;heig
 mo.vstack([
     mo.Html(_fit_svg),
     mo.ui.table(_rows, selection=None),
-    mo.md("All five models are cataloged under **Settings → Local Models → Science** and keep unpublished sequences & assay tables on your Mac."),
+    mo.md("**BioEmu2-MLX** appears under **Settings → Local Models → Science**; all four companion models are cataloged under **Settings → Local Models → Testing → More Models** and **Work → Bio → More Local Bio Models**."),
 ], gap=0.75)
 return
 "####,

@@ -262,7 +262,7 @@ struct BioMoleculeAirlockView: View {
             if let lab = activeLab {
                 let labSummary = ScienceUI.nonEmpty(lab.summary, "")
                 let ev = ScienceUI.evidenceStatus(lab.evidenceState, readOnlySuffix: true)
-                let envelopeText = activeSnap?.envelopeVerified == true ? "Verified" : "Unverified (fail-closed)"
+                let envelopeText = activeSnap?.envelopeVerified == true ? "Verified" : "Unverified (local-only until verified)"
                 VStack(alignment: .leading, spacing: 10) {
                     if !labSummary.isEmpty {
                         ScienceUI.wrappedNote(labSummary, color: .primary, lineLimit: 3).help(labSummary)

@@ -97,7 +97,7 @@ pub struct NotebookCell {
 }
 
 impl NotebookCell {
-    fn new(id: &str, name: &str, cell_type: NotebookCellType, code: impl Into<String>) -> Self {
+    pub fn new(id: &str, name: &str, cell_type: NotebookCellType, code: impl Into<String>) -> Self {
         Self {
             cell_id: id.into(),
             name: name.into(),
@@ -371,6 +371,85 @@ pub fn build_pep723_header(dependencies: &[String]) -> String {
     )
 }
 
+fn is_plain_python_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+fn code_uses_mo(code: &str) -> bool {
+    if code
+        .lines()
+        .any(|l| !l.starts_with(' ') && !l.starts_with('\t') && l.trim() == "import marimo as mo")
+    {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"mo." {
+            let boundary_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.');
+            if boundary_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_top_level_return(line: &str) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let trimmed = line.trim();
+    trimmed == "return" || trimmed.starts_with("return ") || trimmed.starts_with("return(")
+}
+
+fn rewrite_top_level_return_strip_mo(line: &str) -> String {
+    if !is_top_level_return(line) {
+        return line.to_string();
+    }
+    let trimmed = line.trim();
+    if trimmed == "return" {
+        return "return".to_string();
+    }
+    let expr = trimmed.strip_prefix("return").unwrap_or("").trim();
+    let inner = if expr.starts_with('(') && expr.ends_with(')') && expr.len() >= 2 {
+        expr[1..expr.len() - 1].trim()
+    } else {
+        expr
+    };
+    let mut idents: Vec<&str> = Vec::new();
+    for part in inner.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if !is_plain_python_ident(tok) {
+            return line.to_string();
+        }
+        idents.push(tok);
+    }
+    if !idents.iter().any(|&id| id == "mo") {
+        return line.to_string();
+    }
+    let kept: Vec<&str> = idents.into_iter().filter(|&id| id != "mo").collect();
+    match kept.as_slice() {
+        [] => "return".to_string(),
+        [single] => format!("return ({single},)"),
+        many => format!("return ({})", many.join(", ")),
+    }
+}
+
 pub fn render_marimo_source(
     title: &str,
     dependencies: &[String],
@@ -386,8 +465,7 @@ pub fn render_marimo_source(
             c.cell_type,
             NotebookCellType::Markdown | NotebookCellType::Sql
         ) || c.params.iter().any(|p| p == "mo")
-            || c.code.contains("mo.")
-            || c.code.lines().any(|l| l.trim() == "import marimo as mo")
+            || code_uses_mo(&c.code)
     });
     let mut used_names = HashSet::new();
     if needs_shared_mo {
@@ -412,8 +490,7 @@ pub fn render_marimo_source(
         let uses_mo = matches!(
             cell.cell_type,
             NotebookCellType::Markdown | NotebookCellType::Sql
-        ) || cell.code.contains("mo.")
-            || cell.code.lines().any(|l| l.trim() == "import marimo as mo");
+        ) || code_uses_mo(&cell.code);
         if needs_shared_mo && uses_mo && !param_list.iter().any(|p| p == "mo") {
             param_list.insert(0, "mo".into());
         }
@@ -438,13 +515,15 @@ pub fn render_marimo_source(
             NotebookCellType::Python => {
                 let mut wrote_any = false;
                 for line in cell.code.lines() {
-                    if needs_shared_mo && line.trim() == "import marimo as mo" {
+                    if needs_shared_mo
+                        && !line.starts_with(' ')
+                        && !line.starts_with('\t')
+                        && line.trim() == "import marimo as mo"
+                    {
                         continue;
                     }
-                    let rewritten = if needs_shared_mo && line.trim().starts_with("return ") {
-                        line.replace(", mo)", ")")
-                            .replace("(mo, ", "(")
-                            .replace("return (mo,)", "return")
+                    let rewritten = if needs_shared_mo {
+                        rewrite_top_level_return_strip_mo(line)
                     } else {
                         line.to_string()
                     };
@@ -458,10 +537,7 @@ pub fn render_marimo_source(
                 if !wrote_any {
                     out.push_str("    pass\n");
                 }
-                if !cell.code.lines().any(|l| {
-                    let t = l.trim();
-                    t == "return" || t.starts_with("return ")
-                }) {
+                if !cell.code.lines().any(is_top_level_return) {
                     out.push_str("    return\n");
                 }
                 out.push('\n');

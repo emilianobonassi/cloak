@@ -56,8 +56,9 @@ struct BioHardwareGaugeStrip: View {
                 }
             }
             Divider().padding(.leading, 14)
-            let extraModels = allScienceModels.dropFirst()
+            let extraModels = Array(allScienceModels.dropFirst())
             if !extraModels.isEmpty {
+                let extraNames = extraModels.map(\.name).joined(separator: ", ")
                 Button {
                     showMoreBioModels.toggle()
                 } label: {
@@ -67,7 +68,7 @@ struct BioHardwareGaugeStrip: View {
                         Text("More Local Bio Models")
                             .font(.callout).foregroundStyle(.primary)
                         Spacer(minLength: 8)
-                        Text(verbatim: "\(extraModels.count) models · ESMC, ESM-2, BioMistral, MedGemma")
+                        Text(verbatim: "\(extraModels.count) models · \(extraNames)")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
@@ -75,7 +76,7 @@ struct BioHardwareGaugeStrip: View {
                 }
                 .buttonStyle(.plain)
                 if showMoreBioModels {
-                    ForEach(Array(extraModels)) { extra in
+                    ForEach(extraModels) { extra in
                         Divider().padding(.leading, 28)
                         AppleSettingsRow(extra.name, subtitle: "\(extra.usedFor) · \(extra.resourceSummary)") {
                             if let url = extra.repositoryURL {
@@ -97,6 +98,7 @@ struct BioHardwareGaugeStrip: View {
                     Button("Local Apple Silicon Bio Models") { Task { await store.openScienceTemplate(templateID: "local-bio-models", onOpenNotebook: openNotebook) } }
                 }
                 .controlSize(.small)
+                .disabled(store.isBusy)
             }
             Divider().padding(.leading, 14)
             AppleSettingsRow(

@@ -123,7 +123,7 @@ struct BioFundingIPView: View {
                 summary: "Compile-time manifest of Molecule & Bio Protocol contracts. Runtime API responses cannot widen write eligibility.",
                 fields: [
                     CloakAgentField("Entries", "\(contracts.count)"),
-                    CloakAgentField("Write Policy", "Fail-closed unless Live-verified in official registry"),
+                    CloakAgentField("Write Policy", "Read-only unless Live-verified in official registry"),
                 ],
                 mcpTools: ["cloak_mol_get_tokenization", "cloak_bio_list_launches"]
             ),
@@ -166,7 +166,7 @@ private struct BioLaunchRow: View {
                     CloakAgentField("Evidence Grade", ev.title),
                     CloakAgentField("Chain ID", "\(listing.chainId)", monospaced: true),
                     CloakAgentField("Contract", listing.contractAddress, monospaced: true),
-                    CloakAgentField("Writes Supported", listing.writeSupported ? "Yes" : "No (fail-closed)"),
+                    CloakAgentField("Writes Supported", listing.writeSupported ? "Yes" : "No (read-only until verified)"),
                 ],
                 mcpTools: ["cloak_bio_list_launches", "cloak_bio_propose_launch_action"]
             ),

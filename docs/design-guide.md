@@ -49,7 +49,7 @@ Colored pill/tag clusters are an AI-generated UI smell. **Remove them by default
 
 ## 4. Cloak UI Element Labeling Scheme & "Agent Details"
 
-Non-technical humans should never see internal evidence grades (`Source-observed (Read-Only)`), raw chain IDs (`Chain 8453`), protocol fail-closed states (`Envelope Unverified · Fail-Closed`), raw `0x...` addresses, or MCP tool names cluttering primary screens. Yet power users and coding agents need exact, copyable references to discuss and automate every surface.
+Non-technical humans should never see internal evidence grades (`Source-observed (Read-Only)`), raw chain IDs (`Chain 8453`), unverified-protocol technical states, raw `0x...` addresses, or MCP tool names cluttering primary screens. Yet power users and coding agents need exact, copyable references to discuss and automate every surface.
 
 ### Standard Element Naming Scheme
 Every annotated UI element has two identifiers:
