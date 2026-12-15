@@ -110,19 +110,98 @@ fn hello_answer(code: i32) -> Result<bool, AppError> {
         _ => HELLO_FAILED,
     }.into()))
 }
+#[cfg(any(windows, test))]
+struct HelloCancelSlot<T> {
+    cancelled: bool,
+    item: Option<T>,
+}
+#[cfg(any(windows, test))]
+impl<T> Default for HelloCancelSlot<T> {
+    fn default() -> Self {
+        Self { cancelled: false, item: None }
+    }
+}
+#[cfg(any(windows, test))]
+impl<T> HelloCancelSlot<T> {
+    fn register(&mut self, item: T, cancel: impl FnOnce(T)) {
+        if self.cancelled {
+            cancel(item);
+        } else {
+            self.item = Some(item);
+        }
+    }
+    fn cancel(&mut self, cancel: impl FnOnce(T)) {
+        self.cancelled = true;
+        if let Some(item) = self.item.take() {
+            cancel(item);
+        }
+    }
+    fn disarm(&mut self) {
+        self.item = None;
+    }
+}
+#[cfg(windows)]
+struct CancelHelloOnDrop(
+    Arc<std::sync::Mutex<HelloCancelSlot<windows_future::IAsyncOperation<windows::Security::Credentials::UI::UserConsentVerificationResult>>>>,
+);
+#[cfg(windows)]
+impl CancelHelloOnDrop {
+    fn disarm(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.disarm();
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for CancelHelloOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.cancel(|op| {
+                let _ = op.Cancel();
+            });
+        }
+    }
+}
 #[cfg(windows)]
 pub(crate) async fn confirm_owner_for(app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
     use tauri::Manager;
+    use windows::{
+        Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier},
+        Win32::{Foundation::HWND, System::WinRT::IUserConsentVerifierInterop},
+        core::{HSTRING, factory},
+    };
     let failed = || AppError::Vault(HELLO_FAILED.into());
-    let (hwnd, prompt_owned) = (app.get_webview_window("main").ok_or_else(failed)?.hwnd().map_err(|_| failed())?.0 as isize, prompt.to_string());
-    let code = tauri::async_runtime::spawn_blocking(move || -> windows::core::Result<i32> {
-        use windows::{Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier}, Win32::{Foundation::HWND, System::WinRT::IUserConsentVerifierInterop}, core::{HSTRING, factory}};
-        let interop = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        // SAFETY: `hwnd` is the live handle of Cloak's main window, which owns the prompt.
-        let answer: windows_future::IAsyncOperation<UserConsentVerificationResult> = unsafe { interop.RequestVerificationForWindowAsync(HWND(hwnd as *mut core::ffi::c_void), &HSTRING::from(prompt_owned)) }?;
-        Ok(answer.get()?.0)
-    }).await.map_err(|_| failed())?.map_err(|_| failed())?;
-    hello_answer(code)
+    let hwnd = app.get_webview_window("main").ok_or_else(failed)?.hwnd().map_err(|_| failed())?.0 as isize;
+    let prompt_owned = prompt.to_string();
+    let cancel_slot = Arc::new(std::sync::Mutex::new(HelloCancelSlot::<
+        windows_future::IAsyncOperation<UserConsentVerificationResult>,
+    >::default()));
+    let guard = CancelHelloOnDrop(Arc::clone(&cancel_slot));
+    let slot_for_spawn = Arc::clone(&cancel_slot);
+    let op = tauri::async_runtime::spawn_blocking(
+        move || -> windows::core::Result<windows_future::IAsyncOperation<UserConsentVerificationResult>> {
+            let interop = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+            // SAFETY: `hwnd` is the live handle of Cloak's main window, which owns the prompt.
+            let answer: windows_future::IAsyncOperation<UserConsentVerificationResult> = unsafe {
+                interop.RequestVerificationForWindowAsync(
+                    HWND(hwnd as *mut core::ffi::c_void),
+                    &HSTRING::from(prompt_owned),
+                )
+            }?;
+            if let Ok(mut slot) = slot_for_spawn.lock() {
+                slot.register(answer.clone(), |op| {
+                    let _ = op.Cancel();
+                });
+            }
+            Ok(answer)
+        },
+    )
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?;
+    let result = op.await.map_err(|_| failed())?;
+    guard.disarm();
+    hello_answer(result.0)
 }
 #[cfg(any(target_os = "linux", test))]
 fn polkit_action_for_prompt(prompt: &str) -> (&'static str, &'static str) {
@@ -735,6 +814,26 @@ mod tests {
     fn only_a_verified_windows_hello_answer_shows_a_key() {
         assert!(matches!(hello_answer(0), Ok(true)) && matches!(hello_answer(6), Ok(false)));
         for r in [1, 2, 3, 4, 5, 7, -1] { assert!(matches!(hello_answer(r), Err(AppError::Vault(_)))); }
+    }
+    #[test]
+    fn hello_cancel_slot_cancels_on_timeout_and_pre_register_race() {
+        let mut cancelled = Vec::new();
+        let mut s1 = HelloCancelSlot::default();
+        s1.register(101u32, |id| cancelled.push(id));
+        s1.cancel(|id| cancelled.push(id));
+        s1.cancel(|id| cancelled.push(id));
+        assert_eq!(cancelled, vec![101]);
+
+        let mut s2 = HelloCancelSlot::default();
+        s2.cancel(|id: u32| cancelled.push(id));
+        s2.register(202u32, |id| cancelled.push(id));
+        assert_eq!(cancelled, vec![101, 202]);
+
+        let mut s3 = HelloCancelSlot::default();
+        s3.register(303u32, |id| cancelled.push(id));
+        s3.disarm();
+        s3.cancel(|id| cancelled.push(id));
+        assert_eq!(cancelled, vec![101, 202]);
     }
     #[test]
     fn a_top_up_is_uncertain_only_when_it_may_have_reached_venice() {

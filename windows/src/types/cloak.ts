@@ -82,7 +82,7 @@ export interface AppStateSnapshot {
   chutesE2eeEnabled?: boolean;
   offlineSessionEnforced?: boolean;
   orbioTor?: boolean;
-  configLoadError?: string | null; quarantinedConfigPath?: string | null; secretBacking?: SecretBackingDto | null;
+  configLoadError?: string | null; quarantinedConfigPath?: string | null; secretBacking?: SecretBackingDto | null; credentialsLocked?: boolean; credentialsLockedReason?: string | null;
 }
 export interface DetectedCodingTool { id: string; name: string; path: string; wired: boolean; wsl: boolean; linkedAppId?: string | null; contextMcpWired?: boolean; supportsContextMcp?: boolean; }
 export interface WireOutcome { toolId: string; toolName: string; mode: string; configPath: string; summary: string; launchHint: string | null; }
@@ -139,7 +139,7 @@ export interface ProviderDefinitionDto {
   };
 }
 export interface OpenRouterPkceDto { authUrl: string; callbackUrl: string; state: string; challenge: string; expiresAt: string; }
-export interface ProviderCredentialsStatusDto { hasNearKey: boolean; hasVeniceKey: boolean; hasSurplusKey?: boolean; configuredProviders?: string[]; providerKeyMeta?: Record<string, ProviderKeyMetadataDto>; nearSidecarAvailable: boolean; nearSidecarPath: string | null; senderSidecarAvailable: boolean; torSocksAvailable: boolean; torSocksAddr?: string | null; activeLocalServerUrl: string | null; secretBacking?: SecretBackingDto | null; }
+export interface ProviderCredentialsStatusDto { hasNearKey: boolean; hasVeniceKey: boolean; hasSurplusKey?: boolean; configuredProviders?: string[]; providerKeyMeta?: Record<string, ProviderKeyMetadataDto>; nearSidecarAvailable: boolean; nearSidecarPath: string | null; senderSidecarAvailable: boolean; torSocksAvailable: boolean; torSocksAddr?: string | null; activeLocalServerUrl: string | null; secretBacking?: SecretBackingDto | null; credentialsLocked?: boolean; credentialsLockedReason?: string | null; }
 export interface SmartPrivateSuggestionDto { preset: SmartPrivatePreset; route: Exclude<DoorRoute, "local">; ready: boolean; }
 export interface NearAttestationResultDto { ok: boolean; model: string; modelServers: number; gpus: number; modelKeyFingerprint: string | null; tlsProtocol: string | null; tlsKeyExchange: string | null; hybridPqc: boolean; summary: string; }
 export interface PhalaCheckResultDto { ok: boolean; summary: string; proof: PhalaProof | null; }

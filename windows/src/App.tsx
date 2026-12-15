@@ -84,7 +84,7 @@ function MainShell() {
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
   const [state, setState] = useState<AppStateSnapshot | null>(null), [tools, setTools] = useState<DetectedCodingTool[]>([]), [apps, setApps] = useState<ConnectedAppDto[]>([]), [grants, setGrants] = useState<PermissionGrant[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]);
-  const [localServers, setLocalServers] = useState<DiscoveredLocalServerDto[]>([]), [ragFolders, setRagFolders] = useState<RagFolderDto[]>([]), [credentialsStatus, setCredentialsStatus] = useState<ProviderCredentialsStatusDto | null>(null), [phase3Status, setPhase3Status] = useState<Phase3RuntimeStatusDto | null>(null), [torBusy, setTorBusy] = useState(false);
+  const [localServers, setLocalServers] = useState<DiscoveredLocalServerDto[]>([]), [ragFolders, setRagFolders] = useState<RagFolderDto[]>([]), [credentialsStatus, setCredentialsStatus] = useState<ProviderCredentialsStatusDto | null>(null), [phase3Status, setPhase3Status] = useState<Phase3RuntimeStatusDto | null>(null), [torBusy, setTorBusy] = useState(false), [unlockingCreds, setUnlockingCreds] = useState(false);
   const history = useChatHistory(), [theme, setTheme] = useLocalStorageState<ThemePref>(THEME_KEY, "system", parseTheme), [statusMessage, setStatusMessage] = useState(""), [loadError, setLoadError] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<ActiveOverlay>(null), [checkUpdates, setCheckUpdates] = useState(false);
   const preview: BrowserPreviewKind = activeOverlay?.kind === "preview" ? activeOverlay.preview : null;
@@ -227,6 +227,19 @@ function MainShell() {
     finally { if (part === "tor") setTorBusy(false); }
   };
   const handleStartAgain = (part: StopPart) => runDaemonOp(part, "start");
+  const handleRetryUnlockCredentials = async () => {
+    if (unlockingCreds) return;
+    setUnlockingCreds(true);
+    try {
+      setState(await cloakIpc.retryUnlockCredentials());
+      cloakIpc.getProviderCredentialsStatus().then(setCredentialsStatus, () => {});
+      announce("Saved wallets and API keys unlocked");
+    } catch (err) {
+      announce(errText(err));
+    } finally {
+      setUnlockingCreds(false);
+    }
+  };
   const handleStartCloak = (stop?: AbortSignal): Promise<void> => {
     const run = cloakStarts.current.then(async () => {
       let torStarted = false, vmStarted = false;
@@ -324,6 +337,11 @@ function MainShell() {
           {state.configLoadError && (
             <AlertBanner tone="err" role="alert" className="mb-4" title="Settings file unreadable — running in Local PC only mode" actions={<>{state.quarantinedConfigPath && <CopyButton value={state.quarantinedConfigPath} label="Copy backup path" onAnnounce={announce} />}<button type="button" className="cloak-btn-primary" onClick={() => void runState(() => cloakIpc.acknowledgeCorruptConfig(), "Acknowledged unreadable settings")}>Acknowledge &amp; Resume</button></>}>
               <p className="text-sec">{state.configLoadError}{state.quarantinedConfigPath ? ` A backup copy was saved at ${state.quarantinedConfigPath}.` : ""}</p>
+            </AlertBanner>
+          )}
+          {state.credentialsLocked && (
+            <AlertBanner tone="warn" role="alert" className="mb-4" title="Saved wallets & API keys are locked" actions={<button type="button" disabled={unlockingCreds} className="cloak-btn-primary" onClick={() => void handleRetryUnlockCredentials()}>{unlockingCreds ? "Unlocking…" : "Retry Unlock"}</button>}>
+              <p className="text-sec">Cloak kept your saved wallets and API keys untouched because it couldn’t unlock them yet. Unlock your system keyring, then retry.{state.credentialsLockedReason ? ` (${state.credentialsLockedReason})` : ""}</p>
             </AlertBanner>
           )}
           {(sphere === "settings" || sphere === "chat") && history.error && <p role="alert" className="mb-3 text-sm">{history.error}</p>}

@@ -107,6 +107,8 @@ pub_dtos! {
         #[serde(default, skip_serializing_if = "Option::is_none")] config_load_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] quarantined_config_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] secret_backing: Option<SecretBackingDto>,
+        #[serde(default)] credentials_locked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] credentials_locked_reason: Option<String>,
     }
     struct ConnectedAppDto {
         id: String, name: String, key_prefix: String, route: Option<DoorRoute>, effective_route: DoorRoute, #[serde(default)] route_blocked: bool, local_only: bool, model_override: Option<String>,
@@ -155,7 +157,7 @@ pub_dtos! {
     struct TripwirePromptEvent { id: String, app_name: String, destination: String, secret_kinds: Vec<String>, can_reroute_local: bool, timeout_seconds: u32 }
     struct DiscoveredLocalServerDto { kind: String, base_url: String, models: Vec<String>, effort_models: Vec<String>, active: bool, #[serde(default)] execution_locality: String, #[serde(default)] locality_note: String, #[serde(default)] target_evidence: Vec<cloak_door::TargetEvidence> }
     struct RagFolderDto { id: String, path: String, name: String, file_count: usize, chunk_count: usize, tag_count: usize, wikilink_count: usize, last_indexed_at: Option<String>, watching: bool }
-    struct ProviderCredentialsStatusDto { has_near_key: bool, has_venice_key: bool, has_surplus_key: bool, configured_providers: Vec<String>, provider_key_meta: BTreeMap<String, cloak_core::ProviderKeyMetadata>, near_sidecar_available: bool, near_sidecar_path: Option<String>, sender_sidecar_available: bool, tor_socks_available: bool, tor_socks_addr: Option<String>, active_local_server_url: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] secret_backing: Option<SecretBackingDto> }
+    struct ProviderCredentialsStatusDto { has_near_key: bool, has_venice_key: bool, has_surplus_key: bool, configured_providers: Vec<String>, provider_key_meta: BTreeMap<String, cloak_core::ProviderKeyMetadata>, near_sidecar_available: bool, near_sidecar_path: Option<String>, sender_sidecar_available: bool, tor_socks_available: bool, tor_socks_addr: Option<String>, active_local_server_url: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] secret_backing: Option<SecretBackingDto>, #[serde(default)] credentials_locked: bool, #[serde(default, skip_serializing_if = "Option::is_none")] credentials_locked_reason: Option<String> }
     struct SmartPrivateSuggestionDto { preset: SmartPrivatePreset, route: DoorRoute, ready: bool }
     #[derive(Default)] struct NearAttestationResultDto { ok: bool, model: String, model_servers: usize, gpus: usize, model_key_fingerprint: Option<String>, gateway_tls_sha256: Option<String>, tls_protocol: Option<String>, tls_key_exchange: Option<String>, hybrid_pqc: bool, summary: String }
     struct PhalaCheckResultDto { ok: bool, summary: String, proof: Option<cloak_door::PhalaProof> }
