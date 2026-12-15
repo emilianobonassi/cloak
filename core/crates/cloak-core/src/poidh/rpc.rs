@@ -22,7 +22,7 @@ use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 pub const MAX_RPC_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_ABI_STRING_BYTES: usize = 64 * 1024;
-const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+pub(crate) const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +91,19 @@ pub struct OnChainVoteTracker {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OnChainClaim {
+    pub id: u64,
+    pub issuer: String,
+    pub bounty_id: u64,
+    pub bounty_issuer: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: u64,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PoidhChainVerification {
     pub status: PoidhVerificationStatus,
     pub network: PoidhNetwork,
@@ -111,6 +124,10 @@ pub struct PoidhChainVerification {
     pub vote_tracker: Option<OnChainVoteTracker>,
     pub min_bounty_wei: Option<String>,
     pub min_contribution_wei: Option<String>,
+    #[serde(default)]
+    pub ever_had_external_contributor: Option<bool>,
+    #[serde(default)]
+    pub participant_count: Option<u64>,
     pub mismatches: Vec<String>,
 }
 
@@ -168,6 +185,16 @@ pub fn encode_uint256_call(signature: &str, value: u64) -> String {
     format!("0x{}", hex::encode(data))
 }
 
+pub fn encode_uint256_uint256_call(signature: &str, a: u64, b: u64) -> String {
+    let mut data = Vec::with_capacity(68);
+    data.extend_from_slice(&function_selector(signature));
+    data.extend_from_slice(&[0u8; 24]);
+    data.extend_from_slice(&a.to_be_bytes());
+    data.extend_from_slice(&[0u8; 24]);
+    data.extend_from_slice(&b.to_be_bytes());
+    format!("0x{}", hex::encode(data))
+}
+
 pub fn encode_address_call(signature: &str, address: &str) -> Result<String, PoidhError> {
     if !is_valid_evm_address(address) {
         return Err(PoidhError::InvalidAddress);
@@ -180,7 +207,7 @@ pub fn encode_address_call(signature: &str, address: &str) -> Result<String, Poi
     Ok(format!("0x{}", hex::encode(data)))
 }
 
-fn u256_be_to_decimal(word: &[u8]) -> String {
+pub(crate) fn u256_be_to_decimal(word: &[u8]) -> String {
     let mut digits: Vec<u8> = vec![0];
     for &byte in word {
         let mut carry = u16::from(byte);
@@ -224,7 +251,7 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
-fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
+pub(crate) fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
     let stripped = raw.trim().strip_prefix("0x").ok_or_else(|| PoidhError::RpcDecode("RPC result missing 0x prefix.".into()))?;
     if stripped.len() % 2 != 0 {
         return Err(PoidhError::RpcDecode("RPC hex result has odd length.".into()));
@@ -232,7 +259,7 @@ fn decode_hex_result(raw: &str) -> Result<Vec<u8>, PoidhError> {
     hex::decode(stripped).map_err(|_| PoidhError::RpcDecode("RPC result is not valid hex.".into()))
 }
 
-fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
+pub(crate) fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
     if word.len() != 32 || word[..24].iter().any(|&b| b != 0) {
         return Err(PoidhError::RpcDecode("ABI uint256 overflows u64.".into()));
     }
@@ -241,7 +268,7 @@ fn word_to_u64(word: &[u8]) -> Result<u64, PoidhError> {
     Ok(u64::from_be_bytes(tail))
 }
 
-fn word_to_address(word: &[u8]) -> Result<String, PoidhError> {
+pub(crate) fn word_to_address(word: &[u8]) -> Result<String, PoidhError> {
     if word.len() != 32 || word[..12].iter().any(|&b| b != 0) {
         return Err(PoidhError::RpcDecode("ABI address word has non-zero padding.".into()));
     }
@@ -264,6 +291,97 @@ pub fn decode_uint256_word(bytes: &[u8]) -> Result<String, PoidhError> {
         return Err(PoidhError::RpcDecode("Expected 32-byte uint256 ABI word.".into()));
     }
     Ok(u256_be_to_decimal(&bytes[..32]))
+}
+
+pub fn decode_bool_word(bytes: &[u8]) -> Result<bool, PoidhError> {
+    if bytes.len() < 32 {
+        return Err(PoidhError::RpcDecode("Expected 32-byte bool ABI word.".into()));
+    }
+    match word_to_u64(&bytes[..32])? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PoidhError::RpcDecode("Invalid ABI bool word (expected 0 or 1).".into())),
+    }
+}
+
+pub(crate) fn decode_participants_count_abi(bytes: &[u8]) -> Result<usize, PoidhError> {
+    if bytes.len() < 64 {
+        return Err(PoidhError::RpcDecode("getParticipants response truncated.".into()));
+    }
+    let offset = usize::try_from(word_to_u64(&bytes[0..32])?)
+        .map_err(|_| PoidhError::RpcDecode("getParticipants offset overflow.".into()))?;
+    let len_end = offset
+        .checked_add(32)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| PoidhError::RpcDecode("getParticipants offset out of bounds.".into()))?;
+    let count = usize::try_from(word_to_u64(&bytes[offset..len_end])?)
+        .map_err(|_| PoidhError::RpcDecode("getParticipants length overflow.".into()))?;
+    let needed = count
+        .checked_mul(32)
+        .and_then(|n| len_end.checked_add(n))
+        .ok_or_else(|| PoidhError::RpcDecode("getParticipants array overflow.".into()))?;
+    if needed > bytes.len() {
+        return Err(PoidhError::RpcDecode("getParticipants array truncated.".into()));
+    }
+    Ok(count)
+}
+
+/// Decodes `PoidhV3.claims(uint256)` tuple:
+/// `(uint256 id, address issuer, uint256 bountyId, address bountyIssuer, string name, string description, uint256 createdAt, bool accepted)`.
+pub fn decode_claim_tuple(bytes: &[u8]) -> Result<OnChainClaim, PoidhError> {
+    if bytes.len() < 8 * 32 {
+        return Err(PoidhError::RpcDecode("Claim ABI response shorter than 8 words.".into()));
+    }
+    Ok(OnChainClaim {
+        id: word_to_u64(&bytes[0..32])?,
+        issuer: word_to_address(&bytes[32..64])?,
+        bounty_id: word_to_u64(&bytes[64..96])?,
+        bounty_issuer: word_to_address(&bytes[96..128])?,
+        name: decode_abi_string(bytes, &bytes[128..160])?,
+        description: decode_abi_string(bytes, &bytes[160..192])?,
+        created_at: word_to_u64(&bytes[192..224])?,
+        accepted: decode_bool_word(&bytes[224..256])?,
+    })
+}
+
+/// Decodes `PoidhV3.getClaimsByBountyId(uint256, uint256)` returning non-empty claims only.
+pub fn decode_claims_array(bytes: &[u8]) -> Result<Vec<OnChainClaim>, PoidhError> {
+    if bytes.len() < 64 {
+        return Err(PoidhError::RpcDecode("Claims array ABI response truncated.".into()));
+    }
+    let arr_off = usize::try_from(word_to_u64(&bytes[0..32])?)
+        .map_err(|_| PoidhError::RpcDecode("Claims array offset overflow.".into()))?;
+    let len_end = arr_off
+        .checked_add(32)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| PoidhError::RpcDecode("Claims array offset out of bounds.".into()))?;
+    let len = usize::try_from(word_to_u64(&bytes[arr_off..len_end])?)
+        .map_err(|_| PoidhError::RpcDecode("Claims array length overflow.".into()))?;
+    if len > 64 {
+        return Err(PoidhError::RpcDecode("Claims array exceeds 64-item cap.".into()));
+    }
+    let elems_base = len_end;
+    let offsets_end = len
+        .checked_mul(32)
+        .and_then(|n| elems_base.checked_add(n))
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| PoidhError::RpcDecode("Claims element offsets truncated.".into()))?;
+    let _ = offsets_end;
+    let mut claims = Vec::with_capacity(len);
+    for i in 0..len {
+        let word_start = elems_base + i * 32;
+        let rel = usize::try_from(word_to_u64(&bytes[word_start..word_start + 32])?)
+            .map_err(|_| PoidhError::RpcDecode("Claim element offset overflow.".into()))?;
+        let elem_start = elems_base
+            .checked_add(rel)
+            .filter(|&s| s < bytes.len())
+            .ok_or_else(|| PoidhError::RpcDecode("Claim element offset out of bounds.".into()))?;
+        let claim = decode_claim_tuple(&bytes[elem_start..])?;
+        if claim.issuer != ZERO_ADDRESS {
+            claims.push(claim);
+        }
+    }
+    Ok(claims)
 }
 
 /// Decodes `PoidhV3.bounties(uint256)` tuple:
@@ -314,7 +432,7 @@ fn resolve_rpc_endpoint(network: PoidhNetwork, policy: &PoidhRpcPolicy) -> Resul
     Ok(parsed.as_str().to_string())
 }
 
-async fn send_rpc_batch(
+pub(crate) async fn send_rpc_batch(
     network: PoidhNetwork,
     policy: &PoidhRpcPolicy,
     batch: Vec<Value>,
@@ -359,7 +477,7 @@ async fn send_rpc_batch(
     Ok((endpoint, decision.use_tor, by_id))
 }
 
-fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Result<String, PoidhError> {
+pub(crate) fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Result<String, PoidhError> {
     let entry = by_id.get(&id).ok_or_else(|| PoidhError::RpcDecode(format!("Missing JSON-RPC response for {label}.")))?;
     if let Some(err) = entry.get("error") {
         let msg = err.get("message").and_then(Value::as_str).unwrap_or("RPC error");
@@ -369,7 +487,7 @@ fn extract_result_hex(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Resu
         .ok_or_else(|| PoidhError::RpcDecode(format!("Missing hex result for {label}.")))
 }
 
-fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(), PoidhError> {
+pub(crate) fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(), PoidhError> {
     let hex_chain = extract_result_hex(by_id, 1, "eth_chainId")?;
     let trimmed = hex_chain.trim().strip_prefix("0x").ok_or_else(|| PoidhError::RpcDecode("Invalid eth_chainId hex.".into()))?;
     let actual = u64::from_str_radix(trimmed, 16).map_err(|_| PoidhError::RpcDecode("Unparseable eth_chainId.".into()))?;
@@ -379,7 +497,7 @@ fn verify_rpc_chain_id(by_id: &HashMap<u64, Value>, expected: u64) -> Result<(),
     Ok(())
 }
 
-fn opt_hex_bytes(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Option<Vec<u8>> {
+pub(crate) fn opt_hex_bytes(by_id: &HashMap<u64, Value>, id: u64, label: &str) -> Option<Vec<u8>> {
     extract_result_hex(by_id, id, label).ok().and_then(|h| decode_hex_result(&h).ok())
 }
 
@@ -400,6 +518,8 @@ pub async fn verify_bounty_on_chain(
         call(4, encode_uint256_call("bountyVotingTracker(uint256)", id.contract_id)),
         call(5, encode_empty_call("MIN_BOUNTY_AMOUNT()")),
         call(6, encode_empty_call("MIN_CONTRIBUTION()")),
+        call(7, encode_uint256_call("everHadExternalContributor(uint256)", id.contract_id)),
+        call(8, encode_uint256_call("getParticipants(uint256)", id.contract_id)),
     ];
     let (rpc_endpoint, verified_via_tor, by_id) = send_rpc_batch(id.network, policy, batch).await?;
     verify_rpc_chain_id(&by_id, id.chain_id)?;
@@ -424,6 +544,8 @@ pub async fn verify_bounty_on_chain(
         vote_tracker: None,
         min_bounty_wei: opt_hex_bytes(&by_id, 5, "MIN_BOUNTY_AMOUNT").and_then(|b| decode_uint256_word(&b).ok()),
         min_contribution_wei: opt_hex_bytes(&by_id, 6, "MIN_CONTRIBUTION").and_then(|b| decode_uint256_word(&b).ok()),
+        ever_had_external_contributor: opt_hex_bytes(&by_id, 7, "everHadExternalContributor").and_then(|b| decode_bool_word(&b).ok()),
+        participant_count: opt_hex_bytes(&by_id, 8, "getParticipants").and_then(|b| decode_participants_count_abi(&b).ok()).map(|n| n as u64),
         mismatches: Vec::new(),
     };
 
@@ -527,4 +649,21 @@ pub async fn query_pending_withdrawals(
         verified_via_tor,
         checked_at_utc: Utc::now().to_rfc3339(),
     })
+}
+
+/// Reads up to 10 on-chain claims for a POIDH v3 bounty via `getClaimsByBountyId(uint256,uint256)`.
+pub async fn query_bounty_claims_on_chain(
+    id: &PoidhCanonicalId,
+    offset: u64,
+    policy: &PoidhRpcPolicy,
+) -> Result<Vec<OnChainClaim>, PoidhError> {
+    let call_data = encode_uint256_uint256_call("getClaimsByBountyId(uint256,uint256)", id.contract_id, offset);
+    let batch = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{"to": &id.contract_address, "data": call_data}, "latest"]}),
+    ];
+    let (_, _, by_id) = send_rpc_batch(id.network, policy, batch).await?;
+    verify_rpc_chain_id(&by_id, id.chain_id)?;
+    let bytes = decode_hex_result(&extract_result_hex(&by_id, 2, "getClaimsByBountyId")?)?;
+    decode_claims_array(&bytes)
 }

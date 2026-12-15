@@ -7,6 +7,7 @@ struct PoidhWorkspaceView: View {
     let projectID: UUID?
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
+    let readLiveContext: @MainActor () -> PoidhLiveAuthContext
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
@@ -23,15 +24,22 @@ struct PoidhWorkspaceView: View {
             projectID: projectID,
             connection: connection,
             policy: policy,
+            readLiveContext: readLiveContext,
             networkNotice: networkNotice,
             chatAvailable: chatAvailable,
             onExternalURL: onExternalURL,
             openChat: openChat
         )
             .onChange(of: projectID, initial: true) { _, id in store.proofProjectID = id }
-            .onChange(of: connection, initial: true) { _, next in store.connect(next) }
+            .onChange(of: connection, initial: true) { _, next in
+                store.liveContextProvider = readLiveContext
+                store.connect(next)
+            }
             .task(id: activeRead) {
                 if let activeRead { await store.load(activeRead) }
+            }
+            .task(id: policy.dataDir) {
+                await store.refreshWalletStatus(policy: policy)
             }
             .onDisappear { store.connect(.hidden) }
     }
@@ -42,12 +50,16 @@ struct PoidhBrowser: View {
     let projectID: UUID?
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
+    let readLiveContext: @MainActor () -> PoidhLiveAuthContext
     let networkNotice: String?
     let chatAvailable: Bool
     let onExternalURL: (URL) -> Void
     let openChat: (PoidhID, String?) -> Void
     @State private var withdrawalAddress = ""
     @State private var withdrawalNetwork: PoidhID.Network = .base
+    @State private var walletNetwork: PoidhID.Network = .base
+    @State private var activeActionSheet: PoidhActionSheetMode?
+    @State private var opsVisibleLimit = 10
     @State private var visibleLimit = 50
     @State private var compactCompareIndex = 0
     @State private var noteLimits: [PoidhID: Int] = [:]
@@ -104,6 +116,15 @@ struct PoidhBrowser: View {
             store.clearProof()
         }
         .onChange(of: policy) { _, _ in store.clearProof() }
+        .sheet(item: $activeActionSheet) { sheetMode in
+            PoidhTransactionReviewSheet(
+                store: store,
+                mode: sheetMode,
+                policy: policy,
+                connection: connection,
+                readLiveContext: readLiveContext
+            )
+        }
     }
 
     private func header(_ review: [PoidhBounty], compact: Bool, now: Date) -> some View {
@@ -126,6 +147,8 @@ struct PoidhBrowser: View {
                         Button("Cancel read") { store.cancel() }.fixedSize()
                             .accessibilityHint("Stops the public read. Any file save continues.")
                     } else if count == 0 && networkNotice == nil && !store.isLink {
+                        Button("New Bounty…") { activeActionSheet = .createBounty(draft: nil) }
+                            .fixedSize()
                         Button(store.page == nil ? "Load bounties" : "Refresh list") { store.start(.recent) }
                             .fixedSize().accessibilityIdentifier("cloak.poidh.load")
                     }
@@ -183,7 +206,7 @@ struct PoidhBrowser: View {
             } else {
                 Text(count == 0
                      ? "Load up to 100 listings from poidh.xyz. Search and comparison stay on this Mac."
-                     : "Loading details shares the ID with poidh.xyz. Briefs open in a fresh isolated local Chat draft. Nothing is sent automatically.")
+                     : "Loading details shares the ID with poidh.xyz. Briefs open in a fresh isolated local Chat draft. On-chain actions always require review and Touch ID.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -304,8 +327,12 @@ struct PoidhBrowser: View {
                             : "Load bounties first to search loaded titles and requirements, or paste a canonical https://poidh.xyz/… link."))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
-                    withdrawalDisclosure(compact: compact)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
+                    ScrollView {
+                        withdrawalDisclosure(compact: compact)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                    }
+                    .frame(maxHeight: 260)
                 }
             }
         }
@@ -384,6 +411,16 @@ struct PoidhBrowser: View {
                     Button(store.verifyingIDs.contains(bounty.id) ? "Verifying…" : "Verify on chain") { Task { await store.verifyOnChain(bounty, policy: policy) } }
                         .controlSize(.small).disabled(busy || store.verifyingIDs.contains(bounty.id)).fixedSize()
                         .accessibilityLabel("Verify \(bounty.id.label) on POIDH v3 contract")
+                    Button(
+                        store.loadingClaimsIDs.contains(bounty.id)
+                            ? "Loading claims…"
+                            : (store.claimPages[bounty.id] == nil ? "On-chain claims" : "Refresh claims")
+                    ) {
+                        Task { await store.loadOnChainClaims(for: bounty.id, policy: readLiveContext().policy) }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || store.loadingClaimsIDs.contains(bounty.id))
+                    .fixedSize()
                 }
             }
             Divider()
@@ -413,6 +450,9 @@ struct PoidhBrowser: View {
                         Text("Issuer comments").font(.headline)
                         ForEach(Array(bounty.issuerNotes.prefix(noteLimit).enumerated()), id: \.offset) { i, note in clampedBody(note, key: "note:\(bounty.id.label):\(i)", limit: 1_200) }
                         PagedListFooter(total: bounty.issuerNotes.count, visible: noteLimitBinding, step: 20, noun: "comments")
+                    }
+                    if let claimsPage = store.claimPages[bounty.id] {
+                        onChainClaimsSection(bounty, page: claimsPage)
                     }
                     Divider()
                     Text(PoidhBounty.mediaNote).font(.callout)
@@ -452,6 +492,7 @@ struct PoidhBrowser: View {
                     .disabled(busy || store.checkingProof)
                     .accessibilityLabel(checking ? "Checking proof for \(bounty.id.label)" : "Check proof file for \(bounty.id.label)")
                     .help("Checks supported metadata and readable text locally. Nothing is uploaded.")
+                    openBountyActionButtons(bounty)
                 }
                 if !chatAvailable {
                     TMFlowLayout(spacing: 8) {
@@ -464,9 +505,204 @@ struct PoidhBrowser: View {
             } else {
                 Text(bounty.stage == .open ? "No proof description listed." : "Closed to new submissions.")
                     .foregroundStyle(.secondary)
+                if networkNotice == nil {
+                    TMFlowLayout(spacing: 8) {
+                        if bounty.stage == .open { openBountyActionButtons(bounty) }
+                        governanceActionButtons(bounty, now: now)
+                    }
+                }
             }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func openBountyActionButtons(_ bounty: PoidhBounty) -> some View {
+        if networkNotice == nil {
+            let isIssuer = isPoidhIssuerWallet(bounty)
+            if !isIssuer {
+                Button("Submit Proof Claim…") {
+                    activeActionSheet = .createClaim(id: bounty.id, title: bounty.displayTitle)
+                }
+                .disabled(busy)
+                .help("Prepare, simulate, and review a POIDH v3 claim transaction before signing with Touch ID.")
+                if bounty.multiplayer {
+                    Button("Add ETH to Pool…") {
+                        activeActionSheet = .joinOpenBounty(
+                            id: bounty.id,
+                            title: bounty.displayTitle,
+                            minContributionWei: store.verifications[bounty.id]?.minContributionWei
+                        )
+                    }
+                    .disabled(busy)
+                    .help("Contribute ETH to this open multiplayer bounty after on-chain simulation and Touch ID.")
+                    Button("Leave Pool…") {
+                        activeActionSheet = .governanceAction(
+                            id: bounty.id,
+                            title: bounty.displayTitle,
+                            actionTitle: "Leave Open Bounty Pool",
+                            summary: "Withdraws your open-bounty contribution into pendingWithdrawals (unavailable while a vote is active).",
+                            action: .withdrawFromOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                        )
+                    }
+                    .disabled(busy)
+                }
+            } else {
+                Button("Cancel Bounty…") {
+                    let act: PoidhTxActionRequest = bounty.multiplayer
+                        ? .cancelOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                        : .cancelSoloBounty(bountyUrl: bounty.id.url.absoluteString)
+                    activeActionSheet = .governanceAction(
+                        id: bounty.id,
+                        title: bounty.displayTitle,
+                        actionTitle: bounty.multiplayer ? "Cancel Open Bounty" : "Cancel Solo Bounty",
+                        summary: "Cancels this bounty on POIDH v3 and credits your refund to pendingWithdrawals.",
+                        action: act
+                    )
+                }
+                .disabled(busy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func governanceActionButtons(_ bounty: PoidhBounty, now: Date) -> some View {
+        if bounty.stage == .voting {
+            let deadlinePassed = bounty.voteDeadline.map { now >= $0 } ?? false
+            if !deadlinePassed {
+                Button("Vote Yes…") {
+                    activeActionSheet = .governanceAction(
+                        id: bounty.id,
+                        title: bounty.displayTitle,
+                        actionTitle: "Vote Yes on Claim",
+                        summary: "Casts your contribution-weighted Yes vote in the active POIDH v3 vote round.",
+                        action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: true)
+                    )
+                }
+                .disabled(busy)
+                Button("Vote No…") {
+                    activeActionSheet = .governanceAction(
+                        id: bounty.id,
+                        title: bounty.displayTitle,
+                        actionTitle: "Vote No on Claim",
+                        summary: "Casts your contribution-weighted No vote in the active POIDH v3 vote round.",
+                        action: .voteClaim(bountyUrl: bounty.id.url.absoluteString, voteYes: false)
+                    )
+                }
+                .disabled(busy)
+            }
+            Button("Resolve Vote…") {
+                activeActionSheet = .governanceAction(
+                    id: bounty.id,
+                    title: bounty.displayTitle,
+                    actionTitle: "Resolve Contributor Vote",
+                    summary: "Resolves this vote round on chain once the on-chain deadline has passed.",
+                    action: .resolveVote(bountyUrl: bounty.id.url.absoluteString)
+                )
+            }
+            .disabled(busy)
+        } else if bounty.stage == .canceled && bounty.multiplayer && !isPoidhIssuerWallet(bounty) {
+            Button("Claim Refund…") {
+                activeActionSheet = .governanceAction(
+                    id: bounty.id,
+                    title: bounty.displayTitle,
+                    actionTitle: "Claim Canceled Pool Refund",
+                    summary: "Credits your contribution from this canceled open bounty to pendingWithdrawals.",
+                    action: .claimRefundFromCancelledOpenBounty(bountyUrl: bounty.id.url.absoluteString)
+                )
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func isPoidhIssuerWallet(_ bounty: PoidhBounty) -> Bool {
+        guard let addr = store.walletStatus?.walletAddress else { return false }
+        let issuer = store.verifications[bounty.id]?.onChainIssuer ?? bounty.issuer
+        return addr.lowercased() == issuer.lowercased()
+    }
+
+    @ViewBuilder
+    private func onChainClaimsSection(_ bounty: PoidhBounty, page: PoidhClaimsPageState) -> some View {
+        let claims = page.items
+        let isIssuer = isPoidhIssuerWallet(bounty)
+        let hasExternal = store.verifications[bounty.id]?.everHadExternalContributor ?? bounty.contributors
+        let loadingClaims = store.loadingClaimsIDs.contains(bounty.id)
+        Divider()
+        Text(page.headingLabel).font(.headline).monospacedDigit()
+        Text(page.statusCaption)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if let err = page.lastError {
+            Text(verbatim: "Claims load error: \(err)")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !claims.isEmpty {
+            ForEach(claims) { claim in
+                AdaptiveSplitRow(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TMFlowLayout(spacing: 6) {
+                            Text(verbatim: "#\(claim.id) · \(claim.name)")
+                                .font(.callout.weight(.medium))
+                            if claim.accepted {
+                                StatusPill("Accepted", .ready).fixedSize()
+                            }
+                        }
+                        if !claim.description.isEmpty {
+                            Text(verbatim: claim.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                        }
+                        Text(verbatim: "Claimant: \(claim.issuer)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                } trailing: {
+                    if isIssuer && bounty.stage == .open && !claim.accepted && networkNotice == nil {
+                        HStack(spacing: 6) {
+                            if !bounty.multiplayer || !hasExternal {
+                                Button("Accept…") {
+                                    activeActionSheet = .governanceAction(
+                                        id: bounty.id,
+                                        title: bounty.displayTitle,
+                                        actionTitle: "Accept Claim #\(claim.id)",
+                                        summary: "Finalizes bounty, credits claimant pendingWithdrawals (minus 2.5% fee), and transfers claim NFT.",
+                                        action: .acceptClaim(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
+                                    )
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                            if bounty.multiplayer {
+                                Button("Start Vote…") {
+                                    activeActionSheet = .governanceAction(
+                                        id: bounty.id,
+                                        title: bounty.displayTitle,
+                                        actionTitle: "Start Vote for Claim #\(claim.id)",
+                                        summary: "Starts a 48-hour contribution-weighted vote on claim #\(claim.id).",
+                                        action: .submitClaimForVote(bountyUrl: bounty.id.url.absoluteString, claimId: claim.id)
+                                    )
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
+            if page.hasMore && networkNotice == nil {
+                Button(loadingClaims ? "Loading more…" : "Load more claims") {
+                    Task { await store.loadOnChainClaims(for: bounty.id, policy: readLiveContext().policy, loadMore: true) }
+                }
+                .controlSize(.small)
+                .disabled(busy || loadingClaims)
+                .fixedSize()
+            }
+        }
     }
 
     @ViewBuilder private func clampedBody(_ text: String, key: String, limit: Int) -> some View {
@@ -499,28 +735,259 @@ struct PoidhBrowser: View {
 
     private func withdrawalDisclosure(compact: Bool) -> some View {
         let addrBinding = Binding(get: { withdrawalAddress }, set: { withdrawalAddress = String($0.prefix(64)) })
-        return DisclosureGroup("Check withdrawable ETH (v3 pull-payment)") {
-            VStack(alignment: .leading, spacing: 8) {
-                AdaptiveSplitRow(minSpacer: nil) {
-                    TextField("0x EVM address", text: addrBinding).textFieldStyle(.roundedBorder).environment(\.layoutDirection, .leftToRight)
-                } trailing: {
-                    HStack(spacing: 8) {
-                        Picker("Chain", selection: $withdrawalNetwork) { ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) } }.labelsHidden().fixedSize()
-                        Button(store.checkingWithdrawal ? "Checking…" : "Check") {
-                            Task { await store.checkPendingWithdrawals(network: withdrawalNetwork, address: withdrawalAddress, policy: policy) }
-                        }.disabled(store.checkingWithdrawal || networkNotice != nil || !validWithdrawalAddress).fixedSize()
+        let pendingCount = store.ops.filter { $0.status.needsReconciliation }.count
+        let disclosureTitle = pendingCount > 0
+            ? "POIDH Work Wallet & Activity (\(pendingCount.formatted()) in flight)"
+            : "POIDH Work Wallet & Activity"
+        return DisclosureGroup(disclosureTitle) {
+            VStack(alignment: .leading, spacing: 12) {
+                walletSummarySection
+                if !store.drafts.isEmpty {
+                    Divider()
+                    localDraftsSection
+                }
+                Divider()
+                recentOpsSection
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Check withdrawable ETH for any address (read-only)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    AdaptiveSplitRow(minSpacer: nil) {
+                        TextField("0x EVM address", text: addrBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .environment(\.layoutDirection, .leftToRight)
+                    } trailing: {
+                        HStack(spacing: 8) {
+                            Picker("Chain", selection: $withdrawalNetwork) {
+                                ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                            Button(store.checkingWithdrawal ? "Checking…" : "Check") {
+                                Task {
+                                    await store.checkPendingWithdrawals(
+                                        network: withdrawalNetwork,
+                                        address: withdrawalAddress,
+                                        policy: policy
+                                    )
+                                }
+                            }
+                            .disabled(store.checkingWithdrawal || networkNotice != nil || !validWithdrawalAddress)
+                            .fixedSize()
+                        }
+                    }
+                    if !withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validWithdrawalAddress {
+                        Text("Enter a valid 42-character 0x EVM address.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let check = store.withdrawalCheck {
+                        Text(verbatim: "\(check.network.capitalized) Withdrawable ETH: \(check.amountEth) (\(check.verifiedViaTor ? "Tor" : "Direct HTTPS"))")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let err = store.withdrawalError {
+                        Text(verbatim: err)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if !withdrawalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validWithdrawalAddress {
-                    Text("Enter a valid 42-character 0x EVM address.").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.top, 6)
+        }
+    }
+
+    @ViewBuilder
+    private var walletSummarySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let status = store.walletStatus, status.configured, let address = status.walletAddress {
+                AdaptiveSplitRow(spacing: 8) {
+                    HStack(spacing: 6) {
+                        StatusPill("EOA Ready", .ready, symbol: "key.fill").fixedSize()
+                        Text(address)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(address)
+                            .environment(\.layoutDirection, .leftToRight)
+                        CopyButton("Copy POIDH wallet address", side: 18, text: address)
+                    }
+                } trailing: {
+                    HStack(spacing: 8) {
+                        Picker("Wallet chain", selection: $walletNetwork) {
+                            ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        let checkingBalance = store.loadingBalanceNetworks.contains(walletNetwork)
+                        Button(checkingBalance ? "Checking…" : "Check Balance") {
+                            Task { await store.refreshWalletBalance(network: walletNetwork, policy: policy) }
+                        }
+                        .controlSize(.small)
+                        .disabled(checkingBalance || networkNotice != nil)
+                        .fixedSize()
+                    }
                 }
-                if let check = store.withdrawalCheck {
-                    Text(verbatim: "\(check.network.capitalized) Withdrawable ETH: \(check.amountEth) (\(check.verifiedViaTor ? "Tor" : "Direct HTTPS"))")
-                        .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                } else if let err = store.withdrawalError {
-                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let bal = store.walletBalances[walletNetwork] {
+                    AdaptiveSplitRow(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: "\(walletNetwork.name) Balance: \(bal.balanceEth) · Pending withdrawal: \(bal.pendingWithdrawalEth)")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: "\(bal.verifiedViaTor ? "Tor" : "Direct HTTPS") · \(bal.isEoa ? "Standard EOA verified" : "Warning: contract code detected")")
+                                .font(.caption2)
+                                .foregroundStyle(bal.isEoa ? .secondary : .red)
+                        }
+                    } trailing: {
+                        if bal.hasWithdrawable && bal.isEoa && networkNotice == nil {
+                            Button("Withdraw ETH…") {
+                                activeActionSheet = .withdraw(network: walletNetwork, amountEth: bal.pendingWithdrawalEth)
+                            }
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                    }
+                }
+            } else {
+                AdaptiveSplitRow(spacing: 8) {
+                    Text("No POIDH Work Wallet on this Mac yet. Create an isolated EOA wallet to prepare proof claims, join open pools, or withdraw winnings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button(store.loadingWallet ? "Creating…" : "Create POIDH Wallet") {
+                        Task { await store.createWallet(policy: policy) }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.loadingWallet)
+                    .fixedSize()
                 }
             }
+            if let err = store.walletError {
+                Text(verbatim: err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localDraftsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Private Local Drafts (\(store.drafts.count.formatted()))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ForEach(store.drafts.prefix(10)) { draft in
+                AdaptiveSplitRow(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(draft.name) · \(draft.amountEth)")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                        Text(verbatim: "\(draft.network.capitalized) · \(draft.isOpen ? "Open funding" : "Solo")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } trailing: {
+                    HStack(spacing: 6) {
+                        Button("Open") { activeActionSheet = .createBounty(draft: draft) }
+                            .controlSize(.mini)
+                            .fixedSize()
+                        Button("Delete") { Task { await store.deleteDraft(draft.draftId, policy: policy) } }
+                            .controlSize(.mini)
+                            .fixedSize()
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var recentOpsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Transaction Activity")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Refresh List") {
+                    Task { await store.refreshOps(policy: policy) }
+                }
+                .controlSize(.mini)
+                .fixedSize()
+            }
+            if store.ops.isEmpty {
+                Text("No POIDH transactions prepared or sent on this Mac yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(store.ops.prefix(opsVisibleLimit)) { op in
+                    AdaptiveSplitRow(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            TMFlowLayout(spacing: 6) {
+                                StatusPill(op.status.label, opTone(op.status)).fixedSize()
+                                Text(verbatim: "\(op.actionLabel) · \(op.network.capitalized)")
+                                    .font(.caption.weight(.medium))
+                                if op.valueWei != "0" {
+                                    Text(op.valueEth)
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let txHash = op.txHash {
+                                HStack(spacing: 4) {
+                                    Text(verbatim: "\(txHash.prefix(14))…\(txHash.suffix(6))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .help(txHash)
+                                        .environment(\.layoutDirection, .leftToRight)
+                                    CopyButton("Copy transaction hash", side: 16, text: txHash)
+                                    if let block = op.blockNumber {
+                                        Text("Block \(block.formatted())")
+                                            .font(.caption2)
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            if let err = op.lastError {
+                                Text(verbatim: err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    } trailing: {
+                        if op.status.needsReconciliation && networkNotice == nil {
+                            Button(store.reconcilingOpIDs.contains(op.opId) ? "Checking…" : "Refresh Status") {
+                                Task { await store.reconcileOp(op.opId, policy: readLiveContext().policy) }
+                            }
+                            .controlSize(.mini)
+                            .disabled(store.reconcilingOpIDs.contains(op.opId))
+                            .fixedSize()
+                        }
+                    }
+                }
+                PagedListFooter(total: store.ops.count, visible: $opsVisibleLimit, step: 10, noun: "transactions")
+            }
+        }
+    }
+
+    private func opTone(_ status: PoidhOpStatusDTO) -> Tone {
+        switch status {
+        case .confirmed: .ready
+        case .reverted, .failedPreSend: .blocked
+        case .dispatching, .submitted: .working
+        case .prepared: .attention
         }
     }
 

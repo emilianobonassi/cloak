@@ -1,12 +1,15 @@
 //! Shared cross-platform POIDH v3 core: canonical v3 contract registry (Ethereum, Base, Arbitrum),
 //! live `eth_call` on-chain verification & read-only `pendingWithdrawals` lookup (`rpc`),
-//! local EXIF/metadata & disclosure preflight for proof artifacts, and read-only `cloak_poidh_*` MCP (`mcp`).
+//! local EXIF/metadata & disclosure preflight for proof artifacts, strictly read-only
+//! `cloak_poidh_*` MCP (`mcp`), and human-supervised EOA wallet + transaction prepare/sign/reconcile (`tx`).
 //!
-//! Strictly read-only & zero-custody: never signs transactions, never embeds third-party upload secrets,
-//! and enforces fail-closed `SecurityProfile` / `Strict Offline Session` / Tor egress rules.
+//! Security boundary: MCP remains strictly read-only (`canSign: false`, `canSubmit: false`);
+//! on-chain signing is restricted to explicit human-approved foreground flows with EOA checks,
+//! simulation, JCS intent binding, and `0600` pre-dispatch op journaling.
 
 pub mod mcp;
 pub mod rpc;
+pub mod tx;
 
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -29,11 +32,27 @@ pub use mcp::{
     poidh_mcp_tool_definitions,
 };
 pub use rpc::{
-    OnChainBounty, OnChainBountyStage, OnChainVoteTracker, PoidhChainVerification,
+    OnChainBounty, OnChainBountyStage, OnChainClaim, OnChainVoteTracker, PoidhChainVerification,
     PoidhExpectedSnapshot, PoidhPendingWithdrawal, PoidhRpcPolicy, PoidhVerificationStatus,
-    decode_bounty_tuple, decode_uint256_word, decode_voting_tracker, encode_address_call,
-    encode_empty_call, encode_uint256_call, evaluate_poidh_egress, format_wei_exact,
-    function_selector, query_pending_withdrawals, verify_bounty_on_chain,
+    decode_bool_word, decode_bounty_tuple, decode_claim_tuple, decode_claims_array,
+    decode_uint256_word, decode_voting_tracker, encode_address_call, encode_empty_call,
+    encode_uint256_call, encode_uint256_uint256_call, evaluate_poidh_egress, format_wei_exact,
+    function_selector, query_bounty_claims_on_chain, query_pending_withdrawals,
+    verify_bounty_on_chain,
+};
+pub use tx::{
+    PoidhChainBalance, PoidhExecuteTxRequest, PoidhLocalDraft, PoidhOpRecord, PoidhOpStatus,
+    PoidhPrepareTxRequest, PoidhTxAction, PoidhWalletStatus, SIG_ACCEPT_CLAIM,
+    SIG_CANCEL_OPEN_BOUNTY, SIG_CANCEL_SOLO_BOUNTY, SIG_CLAIM_REFUND_CANCELLED, SIG_CREATE_CLAIM,
+    SIG_CREATE_OPEN_BOUNTY, SIG_CREATE_SOLO_BOUNTY, SIG_JOIN_OPEN_BOUNTY, SIG_RESOLVE_VOTE,
+    SIG_SUBMIT_CLAIM_FOR_VOTE, SIG_VOTE_CLAIM, SIG_WITHDRAW, SIG_WITHDRAW_FROM_OPEN_BOUNTY,
+    create_poidh_wallet, delete_poidh_draft, encode_create_bounty_calldata,
+    encode_create_claim_calldata, encode_join_open_bounty_calldata, encode_single_uint256_calldata,
+    encode_two_uint256_calldata, encode_vote_claim_calldata, encode_withdraw_calldata,
+    execute_prepared_poidh_tx, export_poidh_wallet_entry, import_poidh_wallet,
+    import_poidh_wallet_entry, is_allowed_m3_selector, is_allowed_v3_selector, list_poidh_drafts,
+    list_poidh_ops, poidh_wallet_status, prepare_poidh_tx, query_poidh_wallet_balance,
+    reconcile_poidh_op, save_poidh_draft,
 };
 
 pub const MAX_PROOF_PREFLIGHT_BYTES: usize = 25 * 1024 * 1024;
@@ -42,8 +61,10 @@ pub const MAX_PROOF_URL_CHARS: usize = 2048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PoidhNetwork {
+    #[serde(alias = "mainnet", alias = "eth")]
     Ethereum,
     Base,
+    #[serde(alias = "arb")]
     Arbitrum,
 }
 
@@ -171,6 +192,14 @@ pub enum PoidhError {
     RpcUnavailable(String),
     #[error("{0}")]
     RpcDecode(String),
+    #[error("{0}")]
+    Wallet(String),
+    #[error("{0}")]
+    TxRejected(String),
+    #[error("{0}")]
+    IntentMismatch(String),
+    #[error("{0}")]
+    Journal(String),
 }
 
 impl PoidhError {
@@ -187,6 +216,10 @@ impl PoidhError {
             Self::OversizedFile => "poidh_oversized_file",
             Self::RpcUnavailable(_) => "poidh_rpc_unavailable",
             Self::RpcDecode(_) => "poidh_rpc_decode",
+            Self::Wallet(_) => "poidh_wallet",
+            Self::TxRejected(_) => "poidh_tx_rejected",
+            Self::IntentMismatch(_) => "poidh_intent_mismatch",
+            Self::Journal(_) => "poidh_journal",
         }
     }
 }
