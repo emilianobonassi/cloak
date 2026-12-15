@@ -488,7 +488,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await MainActor.run { nearMode.noteKeyVerified() }
                         return data
                     } catch {
-                        if error.kind == .key { await MainActor.run { nearMode.noteKeyRejected() } }
+                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) { await MainActor.run { nearMode.noteKeyRejected() } }
+                        throw error
+                    }
+                },
+                nearStream: { body, onChunk in
+                    let (route, proofAge, defaultModel, allowedModels, requireSignature) = await MainActor.run {
+                        let s = AppSettings.standard
+                        return (resolveNearRoute(), s.proofFreshness, s.nearModel, nearMode.allowedModelIDs, s.nearRequireSignature)
+                    }
+                    guard let route else {
+                        throw LocalServerDiscovery.DiscoveryError.unreachable("Start Cloak to route NEAR AI through Tor, or turn off Tor for NEAR in Settings.")
+                    }
+                    do {
+                        let res = try await near.completeStream(defaultModel: defaultModel, allowedModels: allowedModels, route: route, proofAge: proofAge, key: { try NearKeychain.key() }, body: body, requireSignature: requireSignature, onChunk: onChunk)
+                        await MainActor.run { nearMode.noteKeyVerified() }
+                        return res
+                    } catch let error as NearStop {
+                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) { await MainActor.run { nearMode.noteKeyRejected() } }
                         throw error
                     }
                 },

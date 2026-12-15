@@ -26,8 +26,8 @@ extension Chat {
             if conversation.nearModel == nil { conversation.nearModel = targetNearModel; update(conversation) }
             guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
             runSendTask(turn) {
-                do throws(NearStop) {
-                    let answer = try await self.nearMode.send(turn, in: shielded.wire, route: route, model: targetNearModel)
+                do {
+                    let answer = try await self.nearMode.send(turn, in: shielded.wire, route: route, model: targetNearModel, restoreMap: shielded.map.isEmpty ? nil : shielded.map)
                     if let signature = answer.signature { self.sentCloudReceipts[turn]?.nearSignature = signature }
                     let modelMeta = self.nearMode.models.first { $0.id == targetNearModel } ?? NearModel.defaultCatalog.first { $0.id == targetNearModel }
                     let usage = CloudUsageReceipt.forNearCompletion(
@@ -35,9 +35,15 @@ extension Chat {
                         inputPerMillionUSD: modelMeta?.inputPricePerMillion.map { Decimal($0) },
                         outputPerMillionUSD: modelMeta?.outputPricePerMillion.map { Decimal($0) })
                     self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: answer.tokens, nearSignature: answer.signature, usage: usage)
-                } catch {
+                } catch is CancellationError {
+                    self.sent(turn, in: id, answer: nil, tokens: nil)
+                } catch let error as NearStop {
                     if error.sent { self.applyUsageReceipt(.unresolvedNear(reason: error.kind.rawValue), for: turn) }
                     self.finish(turn, in: id, .failure(.near(error)))
+                } catch {
+                    let stop = NearStop(kind: .reply, sent: true, text: error.localizedDescription)
+                    self.applyUsageReceipt(.unresolvedNear(reason: stop.kind.rawValue), for: turn)
+                    self.finish(turn, in: id, .failure(.near(stop)))
                 }
             }
             return

@@ -24,7 +24,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use chat::{
-    ask, ask_with_options, ask_with_policy, check, check_with_policy, Answered, Kept, Passed, Stop,
+    ask, ask_stream_with_options, ask_with_options, ask_with_policy, check, check_with_policy,
+    Answered, Kept, Passed, Stop, StreamAnswered,
 };
 pub use dcap_qvl::{QuoteCollateralV3, TcbStatus};
 pub use fetch::{
@@ -32,15 +33,16 @@ pub use fetch::{
     Fetched, TlsSession,
 };
 pub use gpu::{verify_gpu, GpuRefusal};
-pub use helper::respond;
+pub use helper::{respond, respond_streaming};
 pub use phala::{
     fetch_phala_attestation, fetch_phala_collateral, phala_ask, phala_check, phala_models,
     verify_phala, PhalaAnswered, PhalaPassed, PhalaPins, PhalaProof, PhalaRefusal, Receipt,
     Upstream,
 };
 pub use signature::{
-    expected_signature_text, verify_response_signature, SignatureError, SignatureKind,
-    SignatureOutcome, VerifiedSignature,
+    expected_signature_text, expected_signature_text_from_hashes, verify_response_signature,
+    verify_response_signature_digests, SignatureError, SignatureKind, SignatureOutcome,
+    VerifiedSignature,
 };
 pub use verify::{verify_intel, Refusal, Who};
 

@@ -184,7 +184,7 @@ private struct TurnCard: View {
                         NearReplyVerification(signature: turn.nearSignature ?? sentReceipt?.nearSignature, answer: answer) { AnswerText(text: answer) }
                     } else { AnswerText(text: answer) }
                 } accessory: { answerAccessory(answer: answer) }
-            } else if let text = chat.veniceMode.partial[turn.id]?.text ?? chat.surplusMode.partial[turn.id]?.text, !text.isEmpty {
+            } else if let text = chat.veniceMode.partial[turn.id]?.text ?? chat.surplusMode.partial[turn.id]?.text ?? chat.nearMode.partial[turn.id]?.text, !text.isEmpty {
                 Pane(title: "Answer", count: nil, mark: .added) { AnswerText(text: text) }
             }
 
@@ -209,6 +209,7 @@ private struct TurnCard: View {
                     if let sending {
                         Busy(title: "Sending", started: sending.started)
                         if chat.veniceMode.partial[turn.id] != nil { Button("Stop") { chat.veniceMode.stop(turn.id) }.controlSize(.small) }
+                        else if chat.nearMode.partial[turn.id] != nil { Button("Stop") { chat.nearMode.stop(turn.id) }.controlSize(.small) }
                     } else if let autoStart = chat.autoStarting, isStarting {
                         Busy(title: "Starting Cloak", started: autoStart.started)
                     } else if open {

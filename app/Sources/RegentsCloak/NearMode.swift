@@ -1,8 +1,10 @@
 import CloakChat
+import CloakDoor
 import CloakSupervisor
 import Foundation
 import Observation
 import os
+import Synchronization
 
 /// Shared Tor identity pair + Keychain lifecycle for NEAR-helper-backed modes (`NearMode`, `PhalaMode`).
 @MainActor
@@ -66,8 +68,10 @@ final class NearMode: NearKeyedMode {
         let tlsCipherSuite: String?; let isHybridPostQuantum: Bool
     }
 
+    struct Partial: Sendable, Equatable { let press: UInt64; let text: String }
     let near: Near; let supervisor: Supervisor; let settings: AppSettings; let traces: NearTraces
     var hasKey: Bool?
+    private(set) var partial: [UUID: Partial] = [:]
     private(set) var keyVerification = KeyVerification.unchecked
     private(set) var cryptoSessions: [CryptoSessionEntry] = []
     private(set) var models: [NearModel] = NearModel.defaultCatalog
@@ -79,6 +83,8 @@ final class NearMode: NearKeyedMode {
     private(set) var checkStop: NearStop?
     @ObservationIgnored private var checks = 0
     @ObservationIgnored private var checkGeneration = 0
+    @ObservationIgnored private var presses: UInt64 = 0
+    @ObservationIgnored private var activeStreamTasks: [UUID: Task<(text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?), any Error>] = [:]
     @ObservationIgnored var keyGeneration: UInt64 = 0
     var serviceIdentity = Chat.newIdentity()
     var intelIdentity = Chat.newIdentity()
@@ -123,7 +129,15 @@ final class NearMode: NearKeyedMode {
 
     var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsNear, useTor: settings.nearTor) }
 
-    func clearSensitiveState() { checkGeneration += 1; checks = 0; proofsByModel = [:]; checkStop = nil; checking = nil; keyVerification = .unchecked; cryptoSessions = []; modelsError = nil; hasLoadedLiveModels = false; models = NearModel.defaultCatalog }
+    func clearSensitiveState() {
+        checkGeneration += 1; checks = 0; proofsByModel = [:]; checkStop = nil; checking = nil
+        activeStreamTasks.values.forEach { $0.cancel() }; activeStreamTasks = [:]; partial = [:]
+        keyVerification = .unchecked; cryptoSessions = []; modelsError = nil; hasLoadedLiveModels = false; models = NearModel.defaultCatalog
+    }
+    func stop(_ turn: UUID) {
+        partial[turn] = nil
+        activeStreamTasks[turn]?.cancel()
+    }
     func noteKeyVerified() { if hasKey == true { keyVerification = .verified } }
     func noteKeyRejected() { if hasKey == true { keyVerification = .rejected } }
 
@@ -176,28 +190,73 @@ final class NearMode: NearKeyedMode {
         }
     }
 
-    func send(_ turn: UUID, in conversation: Conversation, route: NearRoute, model: String? = nil) async throws(NearStop) -> (text: String, tokens: Tokens?, signature: NearResponseSignature?) {
+    func send(
+        _ turn: UUID, in conversation: Conversation, route: NearRoute, model: String? = nil, restoreMap: RedactionMap? = nil
+    ) async throws -> (text: String, tokens: Tokens?, signature: NearResponseSignature?) {
         guard !settings.offlineSessionEnforced else {
             throw NearStop(kind: .request, sent: false, text: "NEAR AI is disabled while Offline Session is enabled.")
         }
         guard settings.effectiveSecurityProfile.allowsNear else { throw NearStop(kind: .request, sent: false, text: settings.effectiveSecurityProfile.refusalMessage(for: "NEAR AI")) }
         let target = model ?? conversation.nearModel ?? selectedModelID, gen = checkGeneration
-        do throws(NearStop) {
-            let answer = try await near.ask(model: target, route: route, proofAge: settings.proofFreshness, key: { try NearKeychain.key() }, turn: turn, in: conversation, requireSignature: settings.nearRequireSignature)
+        let requireSig = settings.nearRequireSignature
+        let proofAge = settings.proofFreshness
+
+        presses &+= 1; let press = presses
+        partial[turn] = Partial(press: press, text: "")
+        struct StreamAcc { var unscrubber: StreamingUnscrubber?; var shown = "" }
+        let acc = Mutex(StreamAcc(unscrubber: restoreMap.flatMap { $0.isEmpty ? nil : StreamingUnscrubber(map: $0) }))
+        let nearClient = near
+        let streamTask = Task<(text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?), any Error> {
+            try await nearClient.askStream(
+                model: target, route: route, proofAge: proofAge, key: { try NearKeychain.key() },
+                turn: turn, in: conversation, requireSignature: requireSig,
+                onDelta: { [weak self] piece in
+                    guard !requireSig else { return }
+                    let snapshot = acc.withLock { st -> String in
+                        let out = st.unscrubber?.push(piece) ?? piece
+                        st.shown += out
+                        return st.shown
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.route != nil, let cur = self.partial[turn], cur.press == press, snapshot.count >= cur.text.count else { return }
+                        self.partial[turn] = Partial(press: press, text: snapshot)
+                    }
+                }
+            )
+        }
+        activeStreamTasks[turn] = streamTask
+        defer {
+            if activeStreamTasks[turn] == streamTask { activeStreamTasks[turn] = nil }
+            if partial[turn]?.press == press { partial[turn] = nil }
+        }
+        do {
+            let answer = try await withTaskCancellationHandler {
+                try await streamTask.value
+            } onCancel: {
+                streamTask.cancel()
+            }
             if self.route == route && checkGeneration == gen {
                 proofsByModel[target] = answer.proof; recordCryptoSession(from: answer.proof, route: route); checkStop = nil; keyVerification = .verified
             }
             return (answer.text, answer.tokens, answer.signature)
-        } catch {
-            if self.route == route && checkGeneration == gen {
-                rotateTorIfNeeded(after: error, useTor: settings.nearTor)
-                switch error.kind {
-                case .fetch, .refused, .pin, .helper, .ended: proofsByModel.removeValue(forKey: target); checkStop = error
-                case .status where [401, 403].contains(error.code): keyVerification = .rejected
-                case .key, .reply, .receipt, .line, .request, .connect, .send, .status: break
-                }
-            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as NearStop {
+            if Task.isCancelled || streamTask.isCancelled { throw CancellationError() }
+            recordSendFailure(error, for: target, route: route, gen: gen)
             throw error
+        }
+    }
+
+    private func recordSendFailure(_ error: NearStop, for target: String, route: NearRoute, gen: Int) {
+        if self.route == route && checkGeneration == gen {
+            rotateTorIfNeeded(after: error, useTor: settings.nearTor)
+            switch error.kind {
+            case .fetch, .refused, .pin, .helper, .ended: proofsByModel.removeValue(forKey: target); checkStop = error
+            case .reply, .connect: proofsByModel.removeValue(forKey: target)
+            case .status where [401, 403].contains(error.code): keyVerification = .rejected
+            case .key, .receipt, .line, .request, .send, .status: break
+            }
         }
     }
 

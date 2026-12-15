@@ -1,4 +1,4 @@
-use std::collections::BTreeMap; use std::net::SocketAddr; use std::path::{Path, PathBuf}; use std::process::Stdio; use std::sync::{Arc, Mutex}; use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashSet}; use std::net::SocketAddr; use std::path::{Path, PathBuf}; use std::process::Stdio; use std::sync::{Arc, LazyLock, Mutex}; use std::time::{Duration, Instant};
 use axum::http::StatusCode; use cloak_core::{ CloakConfig, DoorRoute, EncryptedCredentialStore, SURPLUS_API_ORIGIN, SURPLUS_BASE_USDC,
     SURPLUS_DEFAULT_MAX_TURN_MICRO_USD, SURPLUS_ROUTE_PROBE_MAX_MICRO_USD, SURPLUS_ROUTE_PROBE_MAX_TOKENS, SURPLUS_UPTO_PERMIT2_PROXY, SpendPolicy, SurplusCatalogModel,
     SurplusEip3009Transfer, SurplusPaymentGuard, SurplusPaymentScheme, SurplusPermit2Transfer,
@@ -20,6 +20,7 @@ const PHALA_RECEIPT_WORDS: &str = "Phala's signed receipt for this reply was mis
 const SEALED_VM_WORDS: &str = "zkAPI Anon Inference needs the Sealed VM. Start it in Private Cloud, then try again.";
 const SIGNATURE_INVALID_STOP: &str = "the reply was refused: response signature failed verification:";
 const SIGNATURE_REQUIRED_STOP: &str = "the reply was refused: required response signature unavailable:";
+const MAX_BUFFERED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 fn locate_sidecar(env_var: &str, stem: &str, guest_subdir: &str, extra_dev_rel: Option<&str>) -> Option<PathBuf> {
     let bin = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
     let guest_rel = format!("guest/{guest_subdir}/target/release");
@@ -80,6 +81,18 @@ fn near_stop(failure: DoorFailure, sent: bool) -> NearAskStop { NearAskStop { fa
 fn helper_words(service: DoorRoute, what: &str) -> String { format!("Cloak's {} helper {what}", service.provider_name()) }
 fn helper_unreadable(service: DoorRoute, detail: &str) -> DoorFailure {
     DoorFailure::new(StatusCode::BAD_GATEWAY, "invalid_upstream_response", helper_words(service, "may be damaged. Install Cloak again, then try again.")).with_detail(detail) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearStreamFinal {
+    pub proof: NearAttestationProof,
+    pub signature: NearResponseSignature,
+    pub chunk_count: u64,
+}
+
+pub struct NearStreamHandle {
+    pub rx: tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>,
+    pub outcome: tokio::sync::oneshot::Receiver<Result<NearStreamFinal, NearAskStop>>,
+}
+
 #[derive(Debug, Clone)] pub struct NearSidecarClient { sidecar_path: PathBuf }
 impl NearSidecarClient {
     pub fn new(sidecar_path: impl Into<PathBuf>) -> Self { Self { sidecar_path: sidecar_path.into() } }
@@ -99,6 +112,199 @@ impl NearSidecarClient {
         let req = json!({ "request": "ask", "model": model, "route": route.line(), "proof_age": proof_age_secs,
             "key": api_key, "body": body_val, "require_pq": require_pq, "require_signature": require_signature, });
         let answer = self.exchange(DoorRoute::Near, &req).await.map_err(|b| near_stop(b.failure, b.delivered))?; parse_near_ask_answer(&answer, route.via_tor()) }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_stream(
+        &self,
+        model: &str,
+        api_key: &str,
+        openai_body: &[u8],
+        route: NearRoute,
+        proof_age_secs: u64,
+        require_pq: bool,
+        require_signature: bool,
+        redaction_map: Option<cloak_core::RedactionMap>,
+    ) -> Result<NearStreamHandle, NearAskStop> {
+        if api_key.trim().is_empty() {
+            return Err(near_stop(DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS), false));
+        }
+        let mut body_obj = match serde_json::from_slice::<Value>(openai_body) {
+            Ok(Value::Object(map)) => map,
+            _ => return Err(near_stop(DoorFailure::unreadable_request("the NEAR chat body is not JSON"), false)),
+        };
+        if body_obj.get("model").and_then(Value::as_str).is_none_or(|m| m.trim().is_empty() || m == "cloak-local") {
+            body_obj.insert("model".into(), Value::String(model.to_owned()));
+        }
+        body_obj.insert("stream".into(), Value::Bool(true));
+        body_obj.entry("stream_options").or_insert_with(|| json!({ "include_usage": true }));
+        let req = json!({
+            "request": "ask_stream", "model": model, "route": route.line(), "proof_age": proof_age_secs,
+            "key": api_key, "body": Value::Object(body_obj), "require_pq": require_pq, "require_signature": require_signature,
+        });
+        let mut line = serde_json::to_vec(&req)
+            .map_err(|_| near_stop(DoorFailure::unreadable_request("the cloak-near request did not serialize"), false))?;
+        line.push(b'\n');
+
+        let mut helper = {
+            let mut slot = NEAR_HELPER.lock().await;
+            let kept = slot.take().filter(|k| k.path == self.sidecar_path)
+                .and_then(|mut k| matches!(k.child.try_wait(), Ok(None)).then_some(k));
+            match kept {
+                Some(h) => h,
+                None => self.start(DoorRoute::Near).map_err(|f| near_stop(f, false))?,
+            }
+        };
+
+        let use_tor = route.via_tor();
+        let quit_words = helper_words(DoorRoute::Near, "quit before it answered. Try again.");
+        let quit = |d: String| DoorFailure::new(StatusCode::BAD_GATEWAY, "near_sidecar_io", quit_words.clone()).with_detail(d);
+        let timeout_fail = || {
+            DoorFailure::new(StatusCode::GATEWAY_TIMEOUT, "near_timed_out", format!("{} took too long to check its hardware or answer. Try again.", DoorRoute::Near.provider_name()))
+                .with_detail(format!("no answer from cloak-near in {} seconds", SIDECAR_TIMEOUT.as_secs()))
+        };
+
+        let mut delivered = false;
+        let (first_val, first_len) = tokio::time::timeout(SIDECAR_TIMEOUT, async {
+            helper.stdin.write_all(&line).await.map_err(|e| quit(format!("writing the request to cloak-near: {e}")))?;
+            helper.stdin.flush().await.map_err(|e| quit(format!("flushing the request to cloak-near: {e}")))?;
+            delivered = true;
+            let mut resp = String::new();
+            let n = helper.stdout.read_line(&mut resp).await.map_err(|e| quit(format!("reading the answer from cloak-near: {e}")))?;
+            if n == 0 || resp.trim().is_empty() {
+                return Err(DoorFailure::new(StatusCode::BAD_GATEWAY, "near_sidecar_empty", quit_words.clone()).with_detail("cloak-near exited without an answer"));
+            }
+            let val = serde_json::from_str::<Value>(resp.trim()).map_err(|_| helper_unreadable(DoorRoute::Near, "the cloak-near answer is not JSON"))?;
+            Ok((val, resp.len()))
+        }).await.unwrap_or_else(|_| Err(timeout_fail())).map_err(|f| near_stop(f, delivered))?;
+
+        let return_helper = |h: RunningHelper| async move {
+            let mut slot = NEAR_HELPER.lock().await;
+            if slot.is_none() { *slot = Some(h); }
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        let mut translator = crate::provider_stream::IncrementalSseTranslator::new(
+            DoorRoute::Near.destination_host(),
+            Some(model.to_owned()),
+            redaction_map,
+        );
+        // When require_signature is enabled, withhold all chunks until `replied` confirms
+        // `/v1/signature/{id}` passed so unsigned/tampered tokens are never surfaced live.
+        let mut buffered_chunks: Vec<Value> = Vec::new();
+        let mut buffered_bytes: usize = 0;
+
+        match first_val.get("answer").and_then(Value::as_str) {
+            Some("stopped") => {
+                let stop = parse_near_stopped(&first_val, use_tor);
+                return_helper(helper).await;
+                return Err(stop);
+            }
+            Some("replied") => {
+                return_helper(helper).await;
+                return Err(near_stop(
+                    DoorFailure::new(StatusCode::BAD_GATEWAY, "near_empty_reply", "NEAR returned an empty stream."),
+                    true,
+                ));
+            }
+            Some("chunk") => {
+                let Some(chunk) = first_val.get("chunk") else {
+                    return Err(near_stop(helper_unreadable(DoorRoute::Near, "the helper's stream chunk has no chunk object"), true));
+                };
+                if require_signature {
+                    buffered_bytes = buffered_bytes.saturating_add(first_len);
+                    if buffered_bytes > MAX_BUFFERED_STREAM_BYTES {
+                        return Err(near_stop(
+                            DoorFailure::new(StatusCode::BAD_GATEWAY, "near_stream_too_large", "NEAR stream exceeded safety buffer before signature verification."),
+                            true,
+                        ));
+                    }
+                    buffered_chunks.push(chunk.clone());
+                } else {
+                    let frame = format!("data: {chunk}\n\n");
+                    for ev in translator.push_bytes(frame.as_bytes()) {
+                        let _ = tx.send(ev).await;
+                    }
+                }
+            }
+            _ => return Err(near_stop(helper_unreadable(DoorRoute::Near, "cloak-near answered an ask_stream unexpectedly"), true)),
+        }
+
+        tokio::spawn(async move {
+            async fn finish_err(
+                tx: &tokio::sync::mpsc::Sender<crate::provider_stream::StreamEvent>,
+                outcome_tx: tokio::sync::oneshot::Sender<Result<NearStreamFinal, NearAskStop>>,
+                stop: NearAskStop,
+            ) {
+                let _ = tx.send(crate::provider_stream::failure_to_stream_event(&stop.failure)).await;
+                let _ = outcome_tx.send(Err(stop));
+            }
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let read_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => { drop(helper); return; }
+                    res = tokio::time::timeout(SIDECAR_TIMEOUT, helper.stdout.read_line(&mut buf)) => res,
+                };
+                let val = match read_res {
+                    Ok(Ok(0)) => return finish_err(&tx, outcome_tx, near_stop(DoorFailure::new(StatusCode::BAD_GATEWAY, "near_sidecar_empty", quit_words.clone()).with_detail("cloak-near exited mid-stream"), true)).await,
+                    Ok(Ok(_)) => match serde_json::from_str::<Value>(buf.trim()) {
+                        Ok(v) => v,
+                        Err(_) => return finish_err(&tx, outcome_tx, near_stop(helper_unreadable(DoorRoute::Near, "a cloak-near stream line is not JSON"), true)).await,
+                    },
+                    Ok(Err(e)) => return finish_err(&tx, outcome_tx, near_stop(DoorFailure::new(StatusCode::BAD_GATEWAY, "near_sidecar_io", quit_words.clone()).with_detail(format!("reading stream from cloak-near: {e}")), true)).await,
+                    Err(_) => return finish_err(&tx, outcome_tx, near_stop(DoorFailure::new(StatusCode::GATEWAY_TIMEOUT, "near_timed_out", format!("{} timed out mid-stream. Try again.", DoorRoute::Near.provider_name())), true)).await,
+                };
+                match val.get("answer").and_then(Value::as_str) {
+                    Some("chunk") => {
+                        let Some(chunk) = val.get("chunk") else {
+                            return finish_err(&tx, outcome_tx, near_stop(helper_unreadable(DoorRoute::Near, "a stream chunk omitted `chunk`"), true)).await;
+                        };
+                        if require_signature {
+                            buffered_bytes = buffered_bytes.saturating_add(buf.len());
+                            if buffered_bytes > MAX_BUFFERED_STREAM_BYTES {
+                                drop(helper);
+                                return finish_err(&tx, outcome_tx, near_stop(
+                                    DoorFailure::new(StatusCode::BAD_GATEWAY, "near_stream_too_large", "NEAR stream exceeded safety buffer before signature verification."),
+                                    true,
+                                )).await;
+                            }
+                            buffered_chunks.push(chunk.clone());
+                        } else {
+                            for ev in translator.push_bytes(format!("data: {chunk}\n\n").as_bytes()) {
+                                if tx.send(ev).await.is_err() { drop(helper); return; }
+                            }
+                        }
+                    }
+                    Some("replied") => {
+                        let final_res = parse_near_stream_replied(&val);
+                        { let mut slot = NEAR_HELPER.lock().await; if slot.is_none() { *slot = Some(helper); } }
+                        match final_res {
+                            Ok(meta) => {
+                                for chunk in buffered_chunks.drain(..) {
+                                    for ev in translator.push_bytes(format!("data: {chunk}\n\n").as_bytes()) {
+                                        if tx.send(ev).await.is_err() { return; }
+                                    }
+                                }
+                                for ev in translator.push_bytes(b"data: [DONE]\n\n") { let _ = tx.send(ev).await; }
+                                let _ = outcome_tx.send(Ok(meta));
+                            }
+                            Err(stop) => finish_err(&tx, outcome_tx, stop).await,
+                        }
+                        return;
+                    }
+                    Some("stopped") => {
+                        let stop = parse_near_stopped(&val, use_tor);
+                        { let mut slot = NEAR_HELPER.lock().await; if slot.is_none() { *slot = Some(helper); } }
+                        return finish_err(&tx, outcome_tx, stop).await;
+                    }
+                    _ => return finish_err(&tx, outcome_tx, near_stop(helper_unreadable(DoorRoute::Near, "unexpected cloak-near stream answer"), true)).await,
+                }
+            }
+        });
+
+        Ok(NearStreamHandle { rx, outcome: outcome_rx })
+    }
     pub async fn phala_models(&self, route: NearRoute) -> Result<Vec<u8>, DoorFailure> {
         parse_phala_models_answer(&self.exchange(DoorRoute::Phala, &json!({"request": "phala_models", "route": route.line()})).await?, route.via_tor()) }
     pub async fn phala_check(&self, route: NearRoute, proof_age_secs: u64) -> Result<PhalaProof, DoorFailure> {
@@ -146,18 +352,25 @@ impl NearSidecarClient {
         let _job = child.id().and_then(|pid| cloak_core::ProcessJobObject::attach_pid(pid).ok());
         let stdin = child.stdin.take().ok_or_else(|| io_err("stdin"))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| io_err("stdout"))?);
-        NEAR_HELPER_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+        if pid > 0
+            && let Ok(mut pids) = ACTIVE_NEAR_HELPER_PIDS.lock()
+        {
+            pids.insert(pid);
+        }
         Ok(RunningHelper { path: self.sidecar_path.clone(), pid, child, stdin, stdout, _job })
     }
 }
 
 pub fn shutdown_near_helper() {
-    let pid = NEAR_HELPER_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut slot) = NEAR_HELPER.try_lock() && let Some(mut h) = slot.take() {
         let _ = h.child.start_kill();
-        return;
     }
-    if pid > 0 {
+    let remaining: Vec<u32> = ACTIVE_NEAR_HELPER_PIDS
+        .lock()
+        .map(|mut pids| pids.drain().collect())
+        .unwrap_or_default();
+    for pid in remaining {
+        if pid == 0 { continue; }
         #[cfg(unix)]
         {
             let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
@@ -173,7 +386,7 @@ pub fn shutdown_near_helper() {
     }
 }
 
-static NEAR_HELPER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ACTIVE_NEAR_HELPER_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static NEAR_HELPER: tokio::sync::Mutex<Option<RunningHelper>> = tokio::sync::Mutex::const_new(None);
 
 struct RunningHelper {
@@ -188,13 +401,10 @@ struct RunningHelper {
 impl Drop for RunningHelper {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        if self.pid > 0 {
-            let _ = NEAR_HELPER_PID.compare_exchange(
-                self.pid,
-                0,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            );
+        if self.pid > 0
+            && let Ok(mut pids) = ACTIVE_NEAR_HELPER_PIDS.lock()
+        {
+            pids.remove(&self.pid);
         }
     }
 }
@@ -253,15 +463,31 @@ fn proof_answer<W: DeserializeOwned, P: From<W>>(service: DoorRoute, val: &Value
 pub fn parse_near_models_answer(val: &Value, use_tor: bool) -> Result<Vec<u8>, DoorFailure> { models_answer(DoorRoute::Near, val, use_tor) }
 pub fn parse_near_check_answer(val: &Value, use_tor: bool) -> Result<NearAttestationProof, DoorFailure> { proof_answer::<WireProofLine, _>(DoorRoute::Near, val, use_tor) }
 #[derive(Deserialize)] struct WireReplied { proof: WireProofLine, reply: Value, signature: NearResponseSignature }
+#[derive(Deserialize)] struct WireStreamReplied { proof: WireProofLine, chunk_count: u64, signature: NearResponseSignature }
+fn parse_near_stopped(val: &Value, use_tor: bool) -> NearAskStop {
+    let bad = |d: &str| near_stop(helper_unreadable(DoorRoute::Near, d), true);
+    let Some(sent) = val.get("sent").and_then(Value::as_bool) else { return bad("the helper's stop has no sent flag"); };
+    let text = val.get("text").and_then(Value::as_str).unwrap_or_default();
+    let signature_block = if text.starts_with(SIGNATURE_INVALID_STOP) {
+        Some(NearSignatureBlock::Invalid)
+    } else if text.starts_with(SIGNATURE_REQUIRED_STOP) {
+        Some(NearSignatureBlock::RequiredButUnavailable)
+    } else {
+        None
+    };
+    NearAskStop { failure: parse_stopped_failure(DoorRoute::Near, val, use_tor), sent, signature_block }
+}
+fn parse_near_stream_replied(val: &Value) -> Result<NearStreamFinal, NearAskStop> {
+    let r: WireStreamReplied = serde_json::from_value(val.clone())
+        .map_err(|_| near_stop(helper_unreadable(DoorRoute::Near, "the helper's stream completion did not read"), true))?;
+    Ok(NearStreamFinal { proof: r.proof.into(), signature: r.signature, chunk_count: r.chunk_count })
+}
 pub fn parse_near_ask_answer(val: &Value, use_tor: bool) -> Result<NearCompletionResult, NearAskStop> { let bad = |d: &str| near_stop(helper_unreadable(DoorRoute::Near, d), true);
     match val.get("answer").and_then(Value::as_str) { Some("replied") => {
             let r: WireReplied = serde_json::from_value(val.clone()).map_err(|_| bad("the helper's reply did not read"))?;
             let reply_bytes = serde_json::to_vec(&r.reply).map_err(|_| bad("the helper's reply did not serialize"))?;
             Ok(NearCompletionResult { proof: r.proof.into(), reply_bytes, signature: r.signature }) } Some("stopped") => {
-            let Some(sent) = val.get("sent").and_then(Value::as_bool) else { return Err(bad("the helper's stop has no sent flag")); };
-            let text = val.get("text").and_then(Value::as_str).unwrap_or_default(); let signature_block = if text.starts_with(SIGNATURE_INVALID_STOP) {
-                Some(NearSignatureBlock::Invalid) } else if text.starts_with(SIGNATURE_REQUIRED_STOP) { Some(NearSignatureBlock::RequiredButUnavailable) } else { None };
-            Err(NearAskStop { failure: parse_stopped_failure(DoorRoute::Near, val, use_tor), sent, signature_block }) }
+            Err(parse_near_stopped(val, use_tor)) }
         _ => Err(bad("cloak-near answered an ask unexpectedly")), } }
 pub fn parse_phala_models_answer(val: &Value, use_tor: bool) -> Result<Vec<u8>, DoorFailure> { models_answer(DoorRoute::Phala, val, use_tor) }
 pub fn parse_phala_check_answer(val: &Value, use_tor: bool) -> Result<PhalaProof, DoorFailure> { proof_answer::<WirePhalaProof, _>(DoorRoute::Phala, val, use_tor) }
@@ -804,6 +1030,23 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<cloak_core::RedactionMap>) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             if route == DoorRoute::Local { return self.local.complete_stream(route, openai_body, identity, redaction_map).await; }
+            if route == DoorRoute::Near {
+                let s = self.current_settings();
+                if s.near_require_signature {
+                    // Withhold unsigned/unverified tokens until `/v1/signature/{id}` succeeds.
+                    let raw = self.complete(route, openai_body, identity).await?;
+                    return crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map);
+                }
+                let via = self.proof_route(route, s.near_tor)?;
+                let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
+                    .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
+                let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
+                    .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into());
+                let handle = self.build_near_client(route).await?
+                    .ask_stream(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, false, redaction_map).await
+                    .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
+                return Ok(handle.rx);
+            }
             if route == DoorRoute::Surplus {
                 let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials();
                 if api_key.is_none() && wallet.is_none() {
@@ -967,8 +1210,13 @@ mod tests { use super::*;
         assert!(String::from_utf8_lossy(&adapter.complete(DoorRoute::Venice, ask(), &id).await.unwrap()).contains("\"helper\""));
         assert!(h_asked.lock().unwrap().iter().any(|r| r["op"] == "venice_sign")); }
     #[cfg(unix)]
+    static NEAR_HELPER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn near_and_phala_share_the_helper_subprocess_and_tor_gate() { use std::os::unix::fs::PermissionsExt; let dir = tempfile::tempdir().unwrap();
+    async fn near_and_phala_share_the_helper_subprocess_and_tor_gate() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt; let dir = tempfile::tempdir().unwrap();
         let mock = dir.path().join("mock-cloak-near");
         std::fs::write(&mock, concat!("#!/bin/sh\nn=0\nwhile IFS= read -r line; do\nn=$((n+1))\ncase \"$line\" in\n", "  *'\"request\":\"phala_models\"'*) printf '{\"answer\":\"models\",\"sent\":false,\"models\":{\"object\":\"list\",\"data\":[{\"id\":\"qwen/qwen3.8-27b\"}]}}\\n' ;;\n  *'\"request\":\"phala_check\"'*) printf '{\"answer\":\"passed\",\"sent\":false,\"proof\":{\"passed_at\":1764630000,\"keyset_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"not_after\":1764633600,\"tls_key_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"app_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"compose_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repo_url\":\"https://example.invalid/gateway\",\"repo_commit\":\"be2eb41be2eb41be2eb41be2eb41be2eb41be2eb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"}}\\n' ;;\n  *'\"request\":\"phala_ask\"'*) case \"$line\" in\n    *'\"key\":\"no-receipt\"'*) printf '{\"answer\":\"replied\",\"sent\":true,\"proof\":{\"passed_at\":1764630000,\"keyset_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"not_after\":1764633600,\"tls_key_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"app_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"compose_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repo_url\":\"https://example.invalid/gateway\",\"repo_commit\":\"be2eb41be2eb41be2eb41be2eb41be2eb41be2eb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"},\"reply\":{\"id\":\"chatcmpl-2\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Phala reply\"}}]}}\\n' ;;\n    *'\"model\":\"qwen/qwen3.8-27b\"'*) printf '{\"answer\":\"replied\",\"sent\":true,\"proof\":{\"passed_at\":1764630000,\"keyset_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"not_after\":1764633600,\"tls_key_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"app_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"compose_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repo_url\":\"https://example.invalid/gateway\",\"repo_commit\":\"be2eb41be2eb41be2eb41be2eb41be2eb41be2eb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"},\"reply\":{\"id\":\"chatcmpl-2\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Phala reply\"}}]},\"receipt\":{\"id\":\"rcpt-1\",\"served_at\":1764630001,\"key_id\":\"k1\",\"request_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"response_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"upstream\":[{\"session_id\":\"33\",\"model_id\":\"qwen/qwen3.8-27b\",\"host\":\"host-1\",\"tee_source\":\"gateway\"}]}}\\n' ;;\n    *) printf '{\"answer\":\"stopped\",\"sent\":false,\"stop\":\"connect\",\"text\":\"refused\"}\\n' ;;\n  esac ;;\n", "  *'\"request\":\"check\"'*) printf '{\"answer\":\"passed\",\"sent\":false,\"proof\":{\"passed_at\":1764630000,\"model_servers\":2,\"gpus\":4,\"model_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"gateway_tls_key_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"}}\\n' ;;\n  *'\"request\":\"ask\"'*) printf '{\"answer\":\"replied\",\"sent\":true,\"proof\":{\"passed_at\":1764630000,\"model_servers\":2,\"gpus\":4,\"model_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"gateway_tls_key_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"},\"reply\":{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Attested reply\"}}]},\"signature\":{\"status\":\"verified\",\"kind\":\"provider_tee\",\"chat_id\":\"chatcmpl-1\",\"signing_algo\":\"ed25519\",\"signing_address\":\"0x123\",\"request_hash\":\"11\",\"response_hash\":\"22\"}}\\n' ;;\n  *) printf '{\"answer\":\"models\",\"sent\":false,\"models\":{\"object\":\"list\",\"data\":[{\"id\":\"Qwen/Qwen3.8-27B\"},{\"id\":\"line-%s\"}]}}\\n' \"$n\" ;;\nesac\ndone\n")).unwrap();
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap(); let client = NearSidecarClient::new(&mock);
@@ -998,7 +1246,134 @@ mod tests { use super::*;
         let gone = NearSidecarClient::new(dir.path().join("missing")).phala_models(NearRoute::Direct).await.unwrap_err();
         assert!(gone.message.contains("Phala helper") && !gone.message.contains("NEAR"));
         shutdown_near_helper();
-        assert_eq!(NEAR_HELPER_PID.load(Ordering::SeqCst), 0);
+        assert!(ACTIVE_NEAR_HELPER_PIDS.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn near_ask_stream_emits_live_restored_text_keeps_tool_calls_masked_and_returns_proof_signature() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = dir.path().join("mock-cloak-near-stream");
+        std::fs::write(&mock, concat!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in\n",
+            "  *'\"request\":\"ask_stream\"'*)\n",
+            "    printf '{\"answer\":\"chunk\",\"chunk\":{\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi [EM\"},\"finish_reason\":null}]}}\\n'\n",
+            "    printf '{\"answer\":\"chunk\",\"chunk\":{\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AIL_1]!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"send\",\"arguments\":\"{\\\\\"to\\\\\":\\\\\"[EMAIL_1]\\\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}}\\n'\n",
+            "    printf '{\"answer\":\"chunk\",\"chunk\":{\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}}\\n'\n",
+            "    printf '{\"answer\":\"replied\",\"sent\":true,\"proof\":{\"passed_at\":1764630000,\"model_servers\":2,\"gpus\":4,\"model_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"gateway_tls_key_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tls_protocol\":\"TLS 1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"},\"chunk_count\":3,\"signature\":{\"status\":\"verified\",\"kind\":\"provider_tee\",\"chat_id\":\"chatcmpl-s1\",\"signing_algo\":\"ed25519\",\"signing_address\":\"aa\",\"request_hash\":\"11\",\"response_hash\":\"22\"}}\\n'\n",
+            "    ;;\n",
+            "  *) printf '{\"answer\":\"stopped\",\"sent\":false,\"stop\":\"request\",\"text\":\"unexpected\"}\\n' ;;\n",
+            "esac\ndone\n",
+        )).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = NearSidecarClient::new(&mock);
+        let mut map = cloak_core::RedactionMap::new();
+        let _ = map.mask("Email alice@example.com", &[]);
+        let mut handle = client.ask_stream(
+            "Qwen/Qwen3.8-27B", "sk-test", br#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}],"stream":false}"#,
+            NearRoute::Direct, 600, false, false, Some(map),
+        ).await.unwrap();
+        let (mut text, mut tool_args, mut completed) = (String::new(), String::new(), false);
+        while let Some(ev) = handle.rx.recv().await {
+            match ev {
+                crate::provider_stream::StreamEvent::TextDelta { text: t } => text.push_str(&t),
+                crate::provider_stream::StreamEvent::Completed { tool_calls, usage, .. } => {
+                    completed = true;
+                    assert_eq!(usage.as_ref().and_then(|u| u.prompt_tokens), Some(12));
+                    tool_args = tool_calls[0].arguments.clone();
+                }
+                _ => {}
+            }
+        }
+        assert!(completed);
+        assert_eq!(text, "Hi alice@example.com!");
+        assert_eq!(tool_args, "{\"to\":\"[EMAIL_1]\"}");
+        let meta = handle.outcome.await.unwrap().unwrap();
+        assert_eq!(meta.chunk_count, 3);
+        assert_eq!(meta.proof.gpus, 4);
+        assert!(matches!(meta.signature, NearResponseSignature::Verified { kind: NearSigner::ModelServer, .. }));
+        shutdown_near_helper();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn near_ask_stream_withholds_all_tokens_when_require_signature_fails() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = dir.path().join("mock-cloak-near-sig-fail");
+        std::fs::write(&mock, concat!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n",
+            "  printf '{\"answer\":\"chunk\",\"chunk\":{\"id\":\"chatcmpl-bad\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"LEAKED\"},\"finish_reason\":\"stop\"}]}}\\n'\n",
+            "  printf '{\"answer\":\"stopped\",\"sent\":true,\"stop\":\"reply\",\"text\":\"the reply was refused: response signature failed verification: bad sig\"}\\n'\n",
+            "done\n",
+        )).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = NearSidecarClient::new(&mock);
+        let mut handle = client.ask_stream(
+            "Qwen/Qwen3.8-27B", "sk-test", br#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}]}"#,
+            NearRoute::Direct, 600, false, true, None,
+        ).await.unwrap();
+        let (mut saw_text, mut saw_failed) = (false, false);
+        while let Some(ev) = handle.rx.recv().await {
+            match ev {
+                crate::provider_stream::StreamEvent::TextDelta { .. } => saw_text = true,
+                crate::provider_stream::StreamEvent::Failed { .. } => saw_failed = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_text, "require_signature=true must withhold all tokens before signature passes");
+        assert!(saw_failed);
+        let stop = handle.outcome.await.unwrap().unwrap_err();
+        assert_eq!(stop.signature_block, Some(NearSignatureBlock::Invalid));
+        shutdown_near_helper();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn near_ask_stream_rejects_zero_chunk_empty_reply_and_shutdown_kills_detached_stream() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let empty_mock = dir.path().join("mock-cloak-near-empty");
+        std::fs::write(&empty_mock, concat!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n",
+            "  printf '{\"answer\":\"replied\",\"sent\":true,\"proof\":{\"passed_at\":1764630000,\"model_servers\":1,\"gpus\":2,\"model_key\":\"aa\",\"gateway_tls_key_sha256\":\"bb\"},\"chunk_count\":0,\"signature\":{\"status\":\"unavailable\",\"detail\":\"none\"}}\\n'\n",
+            "done\n",
+        )).unwrap();
+        std::fs::set_permissions(&empty_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = NearSidecarClient::new(&empty_mock).ask_stream(
+            "Qwen/Qwen3.8-27B", "sk-test", br#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}]}"#,
+            NearRoute::Direct, 600, false, false, None,
+        ).await.err().expect("zero-chunk reply must fail");
+        assert_eq!(err.failure.code, "near_empty_reply");
+        shutdown_near_helper();
+
+        let slow_mock = dir.path().join("mock-cloak-near-slow");
+        std::fs::write(&slow_mock, concat!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n",
+            "  case \"$line\" in\n",
+            "    *'\"request\":\"check\"'*) printf '{\"answer\":\"passed\",\"sent\":false,\"proof\":{\"passed_at\":1764630000,\"model_servers\":1,\"gpus\":2,\"model_key\":\"aa\",\"gateway_tls_key_sha256\":\"bb\"}}\\n' ;;\n",
+            "    *) printf '{\"answer\":\"chunk\",\"chunk\":{\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}}\\n'; exec sleep 30 ;;\n",
+            "  esac\n",
+            "done\n",
+        )).unwrap();
+        std::fs::set_permissions(&slow_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = NearSidecarClient::new(&slow_mock);
+        let handle = client.ask_stream(
+            "Qwen/Qwen3.8-27B", "sk-test", br#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}]}"#,
+            NearRoute::Direct, 600, false, false, None,
+        ).await.unwrap();
+        // Occupy idle NEAR_HELPER slot with a second helper while first stream is still detached & live.
+        let _ = client.check("Qwen/Qwen3.8-27B", NearRoute::Direct, 600, false).await.unwrap();
+        assert!(ACTIVE_NEAR_HELPER_PIDS.lock().unwrap().len() >= 2);
+        shutdown_near_helper();
+        // The detached streaming helper MUST have been terminated even though NEAR_HELPER slot was occupied.
+        let stop = tokio::time::timeout(Duration::from_secs(5), handle.outcome).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(stop.failure.code, "near_sidecar_empty" | "near_sidecar_io"), "got {}", stop.failure.code);
+        assert!(ACTIVE_NEAR_HELPER_PIDS.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -310,11 +310,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:3f78835bff25003e1b2776a673013ecba21e2a3684131334df130249b098b206",
+        "liveFilesSha256": "sha256:5f12efc34062a913054a24de8f48e0ac9294152e16a206a7677cb24328242832",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:3f78835bff25003e1b2776a673013ecba21e2a3684131334df130249b098b206",
+            "expectedFilesSha256": "sha256:5f12efc34062a913054a24de8f48e0ac9294152e16a206a7677cb24328242832",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -322,7 +322,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:3f78835bff25003e1b2776a673013ecba21e2a3684131334df130249b098b206",
+            "expectedFilesSha256": "sha256:5f12efc34062a913054a24de8f48e0ac9294152e16a206a7677cb24328242832",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,7 +565,7 @@
       "executionLocation": "directCloudHost",
       "accountLinkage": "accountApiKey",
       "retentionKind": "zeroRetentionContract",
-      "cancellationSemantics": "providerDependent",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,

@@ -55,8 +55,9 @@ fn spawn_downgrade_middlebox(cfg: Arc<ServerConfig>) -> (SocketAddr, Arc<AtomicU
 fn chaos_vector1_middlebox_tls_downgrades_abort_before_byte_zero() {
     for (label, cfg) in [("TLS 1.3 classical-only X25519", classical_only_server_config()), ("TLS 1.2 downgrade", tls12_downgrade_config())] {
         let (addr, app_bytes, h) = spawn_downgrade_middlebox(cfg);
-        let err = send_with_options(&proof(pinned()), &chaos_route(addr, "chaos"), &roots(), MODEL, SECRET_API_KEY, &chat_body(), true, false)
-            .expect_err(&format!("{label} MUST be refused"));
+        let Err(err) = send_with_options(&proof(pinned()), &chaos_route(addr, "chaos"), &roots(), MODEL, SECRET_API_KEY, &chat_body(), true, false) else {
+            panic!("{label} MUST be refused");
+        };
         assert!(!err.sent(), "{label}: {err:?}");
         let wire = h.join().unwrap();
         assert_eq!(app_bytes.load(Ordering::SeqCst), 0, "{label} leaked {} bytes", wire.len());
@@ -75,7 +76,7 @@ fn chaos_vector1_preflight_report_ita_and_models_abort_before_byte_zero_on_downg
             0 => fetch_report_with_policy(&route, MODEL, &roots(), true).err(),
             1 => fetch_ita_tokens_with_policy(&route, MODEL, &nonce, &roots(), true).err(),
             _ => fetch_models_with_roots(&route, &roots(), true).err(),
-        }.expect(&format!("{label} MUST refuse classical X25519"));
+        }.unwrap_or_else(|| panic!("{label} MUST refuse classical X25519"));
         assert!(err.to_string().contains("post-quantum"), "{label}: {err}");
         assert_eq!(app_bytes.load(Ordering::SeqCst), 0, "{label} leaked {} bytes", h.join().unwrap().len());
     }

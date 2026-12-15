@@ -46,7 +46,7 @@ pub use serving_router::{
 pub use cloud::{
     CloudRouteSettings, CompositeUpstreamAdapter, DEFAULT_NEAR_MODEL, NEAR_KEY_WORDS, NearAskStop,
     NearAttestationProof, NearCompletionResult, NearResponseSignature, NearRoute,
-    NearSidecarClient, NearSignatureBlock, NearSigner, DEFAULT_PHALA_MODEL, PHALA_KEY_WORDS, PhalaAskStop,
+    NearSidecarClient, NearSignatureBlock, NearSigner, NearStreamFinal, NearStreamHandle, DEFAULT_PHALA_MODEL, PHALA_KEY_WORDS, PhalaAskStop,
     PhalaCompletionResult, PhalaProof, PhalaReceipt, PhalaUpstream, SURPLUS_WALLET_WORDS, SurplusClient,
     SurplusCompletionResult, SurplusGuardReader, SurplusGuardWriter, SurplusStreamHandle, VENICE_KEY_WORDS,
     VENICE_WALLET_WORDS, VeniceClient,

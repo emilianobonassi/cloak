@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cloak_near::{respond, Kept, PhalaPins, Pins};
+use cloak_near::{respond_streaming, Kept, PhalaPins, Pins};
 
 const PINS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference/near-pins.json"));
 const PHALA_PINS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference/phala-pins.json"));
@@ -32,7 +32,10 @@ fn main() -> ExitCode {
             Ok(_) => {}
             Err(e) => { eprintln!("cloak-near: reading standard input: {e}"); return ExitCode::FAILURE; }
         }
-        if let Err(e) = writeln!(output, "{}", respond(&line, &pins, &phala_pins, &mut kept)).and_then(|()| output.flush()) {
+        if let Err(e) = respond_streaming(&line, &pins, &phala_pins, &mut kept, &mut |out| {
+            writeln!(output, "{out}")?;
+            output.flush()
+        }) {
             eprintln!("cloak-near: writing standard output: {e}");
             return ExitCode::FAILURE;
         }

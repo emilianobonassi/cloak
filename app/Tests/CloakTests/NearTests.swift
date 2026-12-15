@@ -1,6 +1,7 @@
 import CloakChat
 import CryptoKit
 import Foundation
+import os
 import Testing
 
 /// Proof before sending, in NEAR mode: the `ask` line Cloak writes to the
@@ -145,5 +146,223 @@ struct NearTests {
         let choiceFn = try #require(choice["function"] as? [String: Any])
         #expect(choiceFn["name"] as? String == "read_file")
         #expect(choiceFn["extra"] == nil)
+
+        let streamClean = try Near.sanitizedChatPayload(from: raw, stream: true)
+        #expect(streamClean["stream"] as? Bool == true)
+        let streamOpts = try #require(streamClean["stream_options"] as? [String: Any])
+        #expect(streamOpts["include_usage"] as? Bool == true)
+    }
+
+    @Test func askStreamAndCompleteStreamDecodeIncrementalChunksAndSignature() async throws {
+        let folder = URL(filePath: "/tmp").appending(path: "cloak-near-stream-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let kept = folder.appending(path: "line")
+        let helper = folder.appending(path: "cloak-near")
+        let chunk0 = #"{"answer":"chunk","chunk":{"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}}"#
+        let chunk1 = #"{"answer":"chunk","chunk":{"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"content":"lo!"},"finish_reason":"stop"}]}}"#
+        let chunk2 = #"{"answer":"chunk","chunk":{"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}}"#
+        let done = #"{"answer":"replied","sent":true,"proof":{"passed_at":1795125440,"model_servers":2,"gpus":8,"model_key":"00","gateway_tls_key_sha256":"ff","tls_protocol":"TLS 1.3","tls_key_exchange":"X25519MLKEM768"},"chunk_count":3,"signature":{"status":"verified","kind":"provider_tee","chat_id":"chatcmpl-s1","signing_algo":"ed25519","signing_address":"aa","request_hash":"11","response_hash":"22"}}"#
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              printf '%s\\n' "$line" > '\(kept.path)'
+              printf '%s\\n' '\(chunk0)'
+              printf '%s\\n' '\(chunk1)'
+              printf '%s\\n' '\(chunk2)'
+              printf '%s\\n' '\(done)'
+            done
+            """
+        try Data(script.utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let sha256 = SHA256.hash(data: try Data(contentsOf: helper)).map { String(format: "%02x", $0) }.joined()
+        let near = Near(helper: helper, sha256: sha256)
+        defer { near.stop() }
+
+        let turn = Turn(original: "hi", reworded: nil)
+        let deltas = OSAllocatedUnfairLock(initialState: [String]())
+        let answered = try await near.askStream(
+            route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, turn: turn.id,
+            in: Conversation(turns: [turn]), requireSignature: true,
+            onDelta: { piece in deltas.withLock { $0.append(piece) } }
+        )
+        #expect(answered.text == "Hello!")
+        #expect(deltas.withLock { $0 } == ["Hel", "lo!"])
+        #expect(answered.tokens == Tokens(input: 9, output: 3))
+        #expect(answered.signature?.kind == .providerTee)
+        #expect(answered.proof.isHybridPostQuantumTLS == true)
+
+        let rawReq = Data(#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}],"stream":true}"#.utf8)
+        let streamedChunks = OSAllocatedUnfairLock(initialState: [Data]())
+        let streamRes = try await near.completeStream(
+            route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, body: rawReq, requireSignature: true,
+            onChunk: { data in streamedChunks.withLock { $0.append(data) } }
+        )
+        #expect(streamedChunks.withLock { $0.count } == 3)
+        #expect(streamRes.signature?.kind == .providerTee)
+        let sentLine = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: kept)) as? [String: Any])
+        #expect(sentLine["request"] as? String == "ask_stream")
+    }
+
+    @Test func requireSignatureWithholdsAllChunksOnVerificationFailure() async throws {
+        let folder = URL(filePath: "/tmp").appending(path: "cloak-near-sigfail-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let helper = folder.appending(path: "cloak-near")
+        let chunk = #"{"answer":"chunk","chunk":{"id":"chatcmpl-bad","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"role":"assistant","content":"LEAKED"},"finish_reason":"stop"}]}}"#
+        let stopped = #"{"answer":"stopped","sent":true,"stop":"reply","text":"the reply was refused: response signature failed verification: bad sig"}"#
+        let script = """
+            #!/bin/sh
+            while IFS= read -r _line; do
+              printf '%s\\n' '\(chunk)'
+              printf '%s\\n' '\(stopped)'
+            done
+            """
+        try Data(script.utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let sha256 = SHA256.hash(data: try Data(contentsOf: helper)).map { String(format: "%02x", $0) }.joined()
+        let near = Near(helper: helper, sha256: sha256)
+        defer { near.stop() }
+
+        let deltas = OSAllocatedUnfairLock(initialState: [String]())
+        let turn = Turn(original: "hi", reworded: nil)
+        do {
+            _ = try await near.askStream(
+                route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, turn: turn.id,
+                in: Conversation(turns: [turn]), requireSignature: true,
+                onDelta: { piece in deltas.withLock { $0.append(piece) } }
+            )
+            Issue.record("expected signature failure stop")
+        } catch let stop as NearStop {
+            #expect(stop.signatureFailure == .invalid)
+        }
+        #expect(deltas.withLock { $0 }.isEmpty, "requireSignature=true must withhold all deltas until signature passes")
+
+        let streamedChunks = OSAllocatedUnfairLock(initialState: [Data]())
+        let rawReq = Data(#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}],"stream":true}"#.utf8)
+        do {
+            _ = try await near.completeStream(
+                route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, body: rawReq, requireSignature: true,
+                onChunk: { d in streamedChunks.withLock { $0.append(d) } }
+            )
+            Issue.record("expected signature failure stop")
+        } catch let stop as NearStop {
+            #expect(stop.signatureFailure == .invalid)
+        }
+        #expect(streamedChunks.withLock { $0 }.isEmpty, "requireSignature=true must withhold all SSE chunks until signature passes")
+    }
+
+    @Test func detachedStreamDoesNotBlockActorCheckAndCancelsCleanly() async throws {
+        let folder = URL(filePath: "/tmp").appending(path: "cloak-near-cancel-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let helper = folder.appending(path: "cloak-near")
+        let chunk = #"{"answer":"chunk","chunk":{"id":"chatcmpl-slow","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}}"#
+        let passed = #"{"answer":"passed","sent":false,"proof":{"passed_at":1795125440,"model_servers":1,"gpus":8,"model_key":"00","gateway_tls_key_sha256":"ff"}}"#
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              case "$line" in
+                *'"request":"check"'*)
+                  printf '%s\\n' '\(passed)'
+                  ;;
+                *)
+                  printf '%s\\n' '\(chunk)'
+                  exec sleep 30
+                  ;;
+              esac
+            done
+            """
+        try Data(script.utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let sha256 = SHA256.hash(data: try Data(contentsOf: helper)).map { String(format: "%02x", $0) }.joined()
+        let near = Near(helper: helper, sha256: sha256)
+        defer { near.stop() }
+
+        let (gotStream, gotCont) = AsyncStream<Void>.makeStream()
+        let turn = Turn(original: "hi", reworded: nil)
+        let streamTask = Task {
+            try await near.askStream(
+                route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, turn: turn.id,
+                in: Conversation(turns: [turn]), requireSignature: false,
+                onDelta: { _ in gotCont.yield(()) }
+            )
+        }
+        var it = gotStream.makeAsyncIterator()
+        _ = await it.next()
+
+        // While streamTask is waiting inside blocking pipe IO, actor Near must remain responsive!
+        let proof = try await near.check(route: .direct, proofAge: .everyMessage)
+        #expect(proof.gpus == 8)
+
+        streamTask.cancel()
+        do {
+            _ = try await streamTask.value
+            Issue.record("expected CancellationError on cancelled stream")
+        } catch is CancellationError {
+            // Expected clean cancellation.
+        }
+    }
+
+    @Test func lateCancelDuringBufferedFlushDoesNotKillRestoredHelper() async throws {
+        let folder = URL(filePath: "/tmp").appending(path: "cloak-near-latecancel-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pidFile = folder.appending(path: "pids")
+        let helper = folder.appending(path: "cloak-near")
+        let chunk0 = #"{"answer":"chunk","chunk":{"id":"chatcmpl-lc","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"role":"assistant","content":"A"},"finish_reason":null}]}}"#
+        let chunk1 = #"{"answer":"chunk","chunk":{"id":"chatcmpl-lc","object":"chat.completion.chunk","model":"Qwen/Qwen3.8-27B","choices":[{"index":0,"delta":{"content":"B"},"finish_reason":"stop"}]}}"#
+        let done = #"{"answer":"replied","sent":true,"proof":{"passed_at":1795125440,"model_servers":1,"gpus":4,"model_key":"00","gateway_tls_key_sha256":"ff"},"chunk_count":2,"signature":{"status":"verified","kind":"provider_tee","chat_id":"chatcmpl-lc","signing_algo":"ed25519","signing_address":"aa","request_hash":"11","response_hash":"22"}}"#
+        let passed = #"{"answer":"passed","sent":false,"proof":{"passed_at":1795125440,"model_servers":1,"gpus":4,"model_key":"00","gateway_tls_key_sha256":"ff"}}"#
+        let script = """
+            #!/bin/sh
+            printf '%s\\n' "$$" >> '\(pidFile.path)'
+            while IFS= read -r line; do
+              case "$line" in
+                *'"request":"check"'*) printf '%s\\n' '\(passed)' ;;
+                *)
+                  printf '%s\\n' '\(chunk0)'
+                  printf '%s\\n' '\(chunk1)'
+                  printf '%s\\n' '\(done)'
+                  ;;
+              esac
+            done
+            """
+        try Data(script.utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let sha256 = SHA256.hash(data: try Data(contentsOf: helper)).map { String(format: "%02x", $0) }.joined()
+        let near = Near(helper: helper, sha256: sha256)
+        defer { near.stop() }
+
+        let (enteredFlush, enteredCont) = AsyncStream<Void>.makeStream()
+        let (allowResume, resumeCont) = AsyncStream<Void>.makeStream()
+        let rawReq = Data(#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}],"stream":true}"#.utf8)
+        let task = Task {
+            try await near.completeStream(
+                route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, body: rawReq, requireSignature: true,
+                onChunk: { _ in
+                    enteredCont.yield(())
+                    var it = allowResume.makeAsyncIterator()
+                    _ = await it.next()
+                }
+            )
+        }
+        var it = enteredFlush.makeAsyncIterator()
+        _ = await it.next()
+        task.cancel()
+        resumeCont.yield(())
+        resumeCont.finish()
+        do {
+            _ = try await task.value
+            Issue.record("expected CancellationError during buffered chunk flush")
+        } catch is CancellationError {
+            // Expected cancellation during post-replied buffered flush.
+        }
+
+        // Restored helper process must still be alive (no second process spawned!).
+        let proof = try await near.check(route: .direct, proofAge: .everyMessage)
+        #expect(proof.gpus == 4)
+        let spawnedPIDs = try String(contentsOf: pidFile, encoding: .utf8).split(separator: "\n")
+        #expect(spawnedPIDs.count == 1, "late cancel during buffered flush must not kill the restored shared helper")
     }
 }

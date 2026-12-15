@@ -316,3 +316,72 @@ internal actor SurplusStreamSink {
         return headersSent
     }
 }
+
+/// Incremental SSE sink for NEAR AI E2EE v4 authenticated streaming over CloakDoor.
+/// Lazily writes HTTP 200 SSE headers on the first authenticated chunk so pre-send errors
+/// still return exact HTTP JSON status codes, and emits `[DONE]` only after `encrypted_end`
+/// and `/v1/signature/{id}` pass.
+internal actor NearStreamSink {
+    struct Summary: Sendable {
+        let usageJSON: Data?
+        let restoredCount: Int
+    }
+
+    private var filter: SurplusDoorSSEFilter
+    private let extraHeaders: [(String, String)]
+    private let connection: any Link
+    private var headersSent = false
+
+    init(redactionMap: RedactionMap?, extraHeaders: [(String, String)], connection: any Link) {
+        self.filter = SurplusDoorSSEFilter(redactionMap: redactionMap)
+        self.extraHeaders = extraHeaders
+        self.connection = connection
+    }
+
+    func acceptChunkJSON(_ chunkJSON: Data) async throws {
+        if !headersSent {
+            await connection.write(SurplusDoorSSEFilter.sseResponseHead(headers: extraHeaders), final: false)
+            headersSent = true
+        }
+        var line = Data("data: ".utf8)
+        line.append(chunkJSON)
+        line.append(contentsOf: "\n\n".utf8)
+        let transformed: Data
+        do {
+            transformed = try filter.push(line)
+        } catch {
+            throw Failure(502, "near_stream_failed", "NEAR stream chunk exceeded safety limit.")
+        }
+        if !transformed.isEmpty {
+            await connection.write(SurplusDoorSSEFilter.chunkedFrame(transformed), final: false)
+        }
+    }
+
+    var didSendHeaders: Bool { headersSent }
+
+    func finishSuccess() async throws -> Summary {
+        guard headersSent else {
+            throw Failure(502, "near_empty_reply", "NEAR returned an empty stream.")
+        }
+        let doneFrame = (try? filter.push(Data("data: [DONE]\n\n".utf8))) ?? Data("data: [DONE]\n\n".utf8)
+        if !doneFrame.isEmpty {
+            await connection.write(SurplusDoorSSEFilter.chunkedFrame(doneFrame), final: false)
+        }
+        await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
+        connection.cancel()
+        return Summary(usageJSON: filter.usageJSON, restoredCount: filter.restoredCount)
+    }
+
+    func finishFailure(_ error: Failure) async -> Bool {
+        if headersSent {
+            let tail = filter.finishEOF()
+            if !tail.isEmpty {
+                await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false)
+            }
+            await connection.write(SurplusDoorSSEFilter.chunkedFrame(SurplusDoorSSEFilter.errorSSEFrame(code: error.code, message: error.message)), final: false)
+            await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
+            connection.cancel()
+        }
+        return headersSent
+    }
+}

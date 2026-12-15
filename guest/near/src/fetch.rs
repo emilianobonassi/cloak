@@ -466,15 +466,21 @@ impl Answer {
     }
 }
 
-pub(crate) fn request(
-    tls: &mut Tls,
+pub(crate) enum StreamResponse {
+    /// HTTP 200 body streamed completely; holds SHA-256 of the exact dechunked HTTP body bytes.
+    Ok([u8; 32]),
+    /// Non-200 HTTP response read completely (up to `error_limit`).
+    Status(Answer),
+}
+
+fn send_and_read_head<'a>(
+    tls: &'a mut Tls,
     method: &str,
     host: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
-    limit: usize,
-) -> Result<Answer, FetchError> {
+) -> Result<(Reader<'a>, Answer), FetchError> {
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
     );
@@ -496,20 +502,128 @@ pub(crate) fn request(
         let (k, v) = line.split_once(':').ok_or_else(|| FetchError::Malformed("a broken header".into()))?;
         Ok((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
     }).collect::<Result<Vec<_>, FetchError>>()?;
-    let mut answer = Answer { status, headers, body: Vec::new() };
+    let answer = Answer { status, headers, body: Vec::new() };
     if answer.header("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
         return Err(FetchError::Compressed);
     }
-    answer.body = if answer.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        reader.chunked(limit)?
+    Ok((reader, answer))
+}
+
+fn read_body(reader: &mut Reader<'_>, answer: &Answer, limit: usize) -> Result<Vec<u8>, FetchError> {
+    if answer.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        reader.chunked(limit)
     } else if let Some(len) = answer.header("content-length") {
         let len: usize = len.parse().map_err(|_| FetchError::Malformed("a broken length".into()))?;
         if len > limit { return Err(FetchError::Malformed(format!("a body over {limit} bytes"))); }
-        reader.take(len)?
+        reader.take(len)
     } else {
-        reader.rest(limit)?
-    };
+        reader.rest(limit)
+    }
+}
+
+pub(crate) fn request(
+    tls: &mut Tls,
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limit: usize,
+) -> Result<Answer, FetchError> {
+    let (mut reader, mut answer) = send_and_read_head(tls, method, host, path, headers, body)?;
+    answer.body = read_body(&mut reader, &answer, limit)?;
     Ok(answer)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_stream<E>(
+    tls: &mut Tls,
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limit: usize,
+    error_limit: usize,
+    mut on_bytes: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<Result<StreamResponse, E>, FetchError> {
+    let (mut reader, mut answer) = send_and_read_head(tls, method, host, path, headers, body)?;
+    if answer.status != 200 {
+        answer.body = read_body(&mut reader, &answer, error_limit)?;
+        return Ok(Ok(StreamResponse::Status(answer)));
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0usize;
+    let mut emit = |slice: &[u8]| -> Result<Result<(), E>, FetchError> {
+        if slice.is_empty() {
+            return Ok(Ok(()));
+        }
+        total = total.checked_add(slice.len()).ok_or_else(|| FetchError::Malformed(format!("a body over {limit} bytes")))?;
+        if total > limit {
+            return Err(FetchError::Malformed(format!("a body over {limit} bytes")));
+        }
+        hasher.update(slice);
+        Ok(on_bytes(slice))
+    };
+
+    if answer.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        loop {
+            let line = reader.until(b"\r\n", 1024)?;
+            let mut remaining = std::str::from_utf8(&line).ok()
+                .and_then(|l| usize::from_str_radix(l.split(';').next()?.trim(), 16).ok())
+                .ok_or_else(|| FetchError::Malformed("a broken chunk".into()))?;
+            if remaining == 0 {
+                while !reader.until(b"\r\n", HEAD_LIMIT)?.is_empty() {}
+                break;
+            }
+            while remaining > 0 {
+                if reader.buffer.is_empty() && !reader.more()? {
+                    return Err(FetchError::Malformed("a body cut short".into()));
+                }
+                let take = remaining.min(reader.buffer.len());
+                let res = emit(&reader.buffer[..take])?;
+                reader.buffer.drain(..take);
+                if let Err(err) = res {
+                    return Ok(Err(err));
+                }
+                remaining -= take;
+            }
+            if reader.take(2)? != b"\r\n" {
+                return Err(FetchError::Malformed("a broken chunk".into()));
+            }
+        }
+    } else if let Some(len) = answer.header("content-length") {
+        let mut remaining: usize = len.parse().map_err(|_| FetchError::Malformed("a broken length".into()))?;
+        if remaining > limit {
+            return Err(FetchError::Malformed(format!("a body over {limit} bytes")));
+        }
+        while remaining > 0 {
+            if reader.buffer.is_empty() && !reader.more()? {
+                return Err(FetchError::Malformed("a body cut short".into()));
+            }
+            let take = remaining.min(reader.buffer.len());
+            let res = emit(&reader.buffer[..take])?;
+            reader.buffer.drain(..take);
+            if let Err(err) = res {
+                return Ok(Err(err));
+            }
+            remaining -= take;
+        }
+    } else {
+        loop {
+            if !reader.buffer.is_empty() {
+                let bytes = std::mem::take(&mut reader.buffer);
+                if let Err(err) = emit(&bytes)? {
+                    return Ok(Err(err));
+                }
+            }
+            if !reader.more()? {
+                break;
+            }
+        }
+    }
+
+    Ok(Ok(StreamResponse::Ok(hasher.finalize().into())))
 }
 
 struct Reader<'a> { tls: &'a mut Tls, buffer: Vec<u8> }
