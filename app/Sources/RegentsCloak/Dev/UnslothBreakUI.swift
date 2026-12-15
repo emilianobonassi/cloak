@@ -1161,7 +1161,15 @@ final class BreakUIStore {
             let name = i == 0 && isW ? "Qwen 3.8 27B · Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen [TEE]" : "NEAR Model #\(i + 1)"
             return NearModel(id: id, name: name, contextLength: isW ? 2_097_152 : 262_144, inputPricePerMillion: isW ? 12.5 : 0.08, outputPricePerMillion: isW ? 45.0 : 0.50, supportsImages: true, supportsTools: true, supportsReasoning: true, isRedTeam: i % 5 == 4)
         }
-        let proof = mode == .empty ? nil : NearProof(passedAt: isW ? Date(timeIntervalSince1970: 0) : .now, modelServers: isW ? 1284 : 4, gpus: isW ? 10_272 : 32, tlsProtocol: "TLSv1.3", tlsCipherSuite: "TLS_AES_256_GCM_SHA384", tlsKeyExchange: "X25519MLKEM768")
+        let proofDict: [String: Any] = [
+            "passedAt": (isW ? Date(timeIntervalSince1970: 0) : Date.now).timeIntervalSinceReferenceDate,
+            "modelServers": isW ? 1284 : 4,
+            "gpus": isW ? 10_272 : 32,
+            "tlsProtocol": "TLSv1.3",
+            "tlsCipherSuite": "TLS_AES_256_GCM_SHA384",
+            "tlsKeyExchange": "X25519MLKEM768",
+        ]
+        let proof: NearProof? = mode == .empty ? nil : (try? JSONSerialization.data(withJSONObject: proofDict)).flatMap { try? JSONDecoder().decode(NearProof.self, from: $0) }
         m.applyBreakUIFixture(
             hasKey: mode != .empty,
             keyVerification: mode == .empty ? .unchecked : (isW ? .rejected : .verified),
@@ -1308,13 +1316,10 @@ final class BreakUIStore {
             projectName: isW ? "Q3 Board Deck — FINAL (revised) v12 [approved by legal] · Benachrichtigungseinstellungen" : "Cloak Docs",
             privateTermsCount: isW ? 1_284 : 3
         )
-        let est = CloudCostEstimate(
-            estimatedInputTokens: isW ? 128_400 : 120,
+        let est = CloudCostEstimate.estimate(
+            wireMessages: wire,
             inputPerMillionUSD: isW ? Decimal(15) : Decimal(3),
             outputPerMillionUSD: isW ? Decimal(75) : Decimal(15),
-            estimatedInputMicroUSD: isW ? 1_926_000 : 360,
-            estimatedReplyLowMicroUSD: isW ? 20_000_000 : 4_000,
-            estimatedReplyHighMicroUSD: isW ? 95_000_000 : 15_000,
             protocolMaxHoldMicroUSD: isW ? 125_000_000 : 50_000,
             fundingKind: .walletPayment,
             availableCapacityNote: isW ? "$0.12 USDC remaining on Base wallet — below $95.00 upper estimate for Benachrichtigungseinstellungen." : "$25.00 USDC available",
@@ -1351,13 +1356,16 @@ final class BreakUIStore {
             adaptedParams: nil, paymentTxHash: "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
             modelRequested: prepared.modelName
         )
-        let sig = NearResponseSignature(
-            status: .verified, kind: .providerTee,
-            chatId: "chatcmpl_9f8e7d6c5b4a3210deadbeefcafebabe", signingAlgo: "ed25519",
-            signingAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-            requestHash: "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
-            responseHash: "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-        )
+        let sigDict: [String: Any] = [
+            "status": "verified",
+            "kind": "provider_tee",
+            "chatId": "chatcmpl_9f8e7d6c5b4a3210deadbeefcafebabe",
+            "signingAlgo": "ed25519",
+            "signingAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "requestHash": "0x9f8e7d6c5b4a3210deadbeefcafebabe0123456789abcdef0123456789abcdef",
+            "responseHash": "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        ]
+        let sig: NearResponseSignature? = (try? JSONSerialization.data(withJSONObject: sigDict)).flatMap { try? JSONDecoder().decode(NearResponseSignature.self, from: $0) }
         let sent = SentCloudReceipt(from: prepared, sentAt: isW ? Date(timeIntervalSince1970: 0) : .now, restoredPlaceholderCount: repls.count, nearSignature: sig, usage: usage, surplusReceipt: sr)
         return (prepared, sent)
     }
