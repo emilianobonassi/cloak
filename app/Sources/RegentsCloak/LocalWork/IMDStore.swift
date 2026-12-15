@@ -423,7 +423,9 @@ final class IMDStore {
 
     func createDedicatedWallet() {
         guard let policy, !walletBusy else { return }
-        walletBusy = true; walletError = nil; walletNotice = nil
+        walletBusy = true
+        walletError = nil
+        walletNotice = nil
         struct DirReq: Encodable, Sendable { let dataDir: String }
         let dirReq = DirReq(dataDir: policy.dataDir)
         Task {
@@ -463,7 +465,9 @@ final class IMDStore {
 
     func refreshOnChainWallet(rpcURL: String? = nil) {
         guard let policy, !walletBusy, available else { return }
-        walletBusy = true; walletError = nil; walletNotice = nil
+        walletBusy = true
+        walletError = nil
+        walletNotice = nil
         Task {
             defer { walletBusy = false }
             do {
@@ -483,7 +487,9 @@ final class IMDStore {
         mainnetOptInRequired: Bool = true
     ) {
         guard let policy, !walletBusy else { return }
-        walletBusy = true; walletError = nil; walletNotice = nil
+        walletBusy = true
+        walletError = nil
+        walletNotice = nil
         struct Req: Encodable, Sendable {
             let dataDir: String
             let allowedRecipients: [String]
@@ -517,7 +523,9 @@ final class IMDStore {
 
     func approvePermit2(amountAtomic: String, mainnetOptIn: Bool, rpcURL: String? = nil) {
         guard let initialPolicy = policy, !walletBusy, available else { return }
-        walletBusy = true; walletError = nil; walletNotice = nil
+        walletBusy = true
+        walletError = nil
+        walletNotice = nil
         let isRevoke = amountAtomic == "0"
         let reason = isRevoke
             ? "Authenticate to revoke IMD Permit2 allowance on Ethereum."
@@ -570,7 +578,10 @@ final class IMDStore {
         settings: AppSettings
     ) {
         guard let policy, let check = draftCheck, check.disclosureScan.passed, !paidBusy, available else { return }
-        paidBusy = true; paidError = nil; paidNotice = nil; preparedQuote = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
+        preparedQuote = nil
         let gen = draftCheckGen
         let trimmedURL = publicSourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let project = settings.activeProjectProfile
@@ -635,7 +646,10 @@ final class IMDStore {
         mainnetOptIn: Bool
     ) {
         guard let policy, let pre = preflight, pre.blockers.isEmpty, !paidBusy, available else { return }
-        paidBusy = true; paidError = nil; paidNotice = nil; preparedQuote = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
+        preparedQuote = nil
         let gen = draftCheckGen
         let trimmedURL = publicSourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         struct Req: Encodable, Sendable {
@@ -680,7 +694,9 @@ final class IMDStore {
             paidError = "This quote has expired. Request a fresh quote before paying."
             return
         }
-        paidBusy = true; paidError = nil; paidNotice = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
         let gen = draftCheckGen
         let amtLabel = imdFormatAtomicDisplay(quote.review.amountAtomic)
         let reason = "Authenticate to authorize \(amtLabel) on Ethereum for IMD order \(quote.orderId)."
@@ -749,7 +765,9 @@ final class IMDStore {
 
     func dismissProposal(_ proposalID: String, reason: String = "Dismissed by user") {
         guard let policy, !paidBusy else { return }
-        paidBusy = true; paidError = nil; paidNotice = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
         struct Req: Encodable, Sendable { let dataDir, proposalId, reason: String }
         let req = Req(dataDir: policy.dataDir, proposalId: proposalID, reason: reason)
         Task {
@@ -771,7 +789,9 @@ final class IMDStore {
 
     func reconcileOrder(_ operationID: String) {
         guard let policy, !paidBusy, available else { return }
-        paidBusy = true; paidError = nil; paidNotice = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
         struct Req: Encodable, Sendable {
             let dataDir, securityProfile, operationId: String
             let offlineSessionEnforced, viaTor: Bool
@@ -800,7 +820,9 @@ final class IMDStore {
 
     func recoverOrdersByPayer() {
         guard let policy, !paidBusy, available else { return }
-        paidBusy = true; paidError = nil; paidNotice = nil
+        paidBusy = true
+        paidError = nil
+        paidNotice = nil
         struct Req: Encodable, Sendable {
             let dataDir, securityProfile: String
             let offlineSessionEnforced, viaTor: Bool

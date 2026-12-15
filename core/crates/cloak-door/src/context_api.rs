@@ -514,9 +514,16 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                     private_terms: &private_terms,
                                     private_corpus: &private_corpus,
                                 };
-                                dispatch_imd_mcp_tool(n, &args, &ctx)
-                                    .await
-                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
+                                dispatch_imd_mcp_tool(n, &args, &ctx).await.map_err(
+                                    |(st, code, msg)| {
+                                        DoorFailure::new(
+                                            StatusCode::from_u16(st)
+                                                .unwrap_or(StatusCode::BAD_REQUEST),
+                                            code,
+                                            msg,
+                                        )
+                                    },
+                                )
                             }
                             Err(e) => Err(e),
                         }

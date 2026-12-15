@@ -581,7 +581,6 @@ fn candidate_openssl_bins() -> Vec<PathBuf> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_report(
     mode: PqcAuditMode,
     target_label: String,
@@ -673,21 +672,25 @@ pub fn scan_machine() -> PqcAuditReport {
             not_in_use.push(format!("{} ({} not found)", r.technology, r.bin));
         }
     }
-    #[allow(unused_mut)]
-    let mut ssh_cfgs: Vec<(PathBuf, &str)> = crate::storage::user_home_dir()
-        .map(|h| vec![(h.join(".ssh").join("config"), "~/.ssh/config")])
-        .unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    ssh_cfgs.extend([
-        (
-            PathBuf::from("/private/etc/ssh/ssh_config"),
-            "/etc/ssh/ssh_config",
-        ),
-        (
-            PathBuf::from("/private/etc/ssh/crypto/apple.conf"),
-            "/etc/ssh/crypto/apple.conf",
-        ),
-    ]);
+    let mac_cfgs: Vec<(PathBuf, &str)> = if cfg!(target_os = "macos") {
+        vec![
+            (
+                PathBuf::from("/private/etc/ssh/ssh_config"),
+                "/etc/ssh/ssh_config",
+            ),
+            (
+                PathBuf::from("/private/etc/ssh/crypto/apple.conf"),
+                "/etc/ssh/crypto/apple.conf",
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    let ssh_cfgs: Vec<(PathBuf, &str)> = crate::storage::user_home_dir()
+        .map(|h| (h.join(".ssh").join("config"), "~/.ssh/config"))
+        .into_iter()
+        .chain(mac_cfgs)
+        .collect();
     #[cfg(all(unix, not(target_os = "macos")))]
     ssh_cfgs.push((PathBuf::from("/etc/ssh/ssh_config"), "/etc/ssh/ssh_config"));
     for (p, label) in ssh_cfgs {
@@ -1011,7 +1014,6 @@ pub fn evaluate_tls_probe_gate(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn parse_tls_probe_outputs(
     host: &str,
     port: u16,
@@ -1022,7 +1024,13 @@ pub fn parse_tls_probe_outputs(
     mixed_out: &str,
 ) -> PqcTlsProbeResult {
     let verify = format!(
-        "openssl s_client -connect {host}:{port} -servername {host} -tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 | grep -E 'New, |Negotiated TLS1.3 group|alert'"
+        concat!(
+            "openssl s_client -connect {host}:{port} -servername {host} ",
+            "-tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 ",
+            "| grep -E 'New, |Negotiated TLS1.3 group|alert'"
+        ),
+        host = host,
+        port = port,
     );
     let grp = |out: &str| {
         out.lines().find_map(|l| {
@@ -1276,10 +1284,19 @@ pub fn probe_tls_endpoint(req: &PqcTlsProbeRequest) -> Result<PqcTlsProbeResult,
     });
     let Some((ssl_bin, ssl_ver)) = ssl_35 else {
         let cmd = format!(
-            "brew install openssl@3 && $(brew --prefix openssl@3)/bin/openssl s_client -connect {}:{} -servername {} -tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 | grep -E 'New, |Negotiated TLS1.3 group|alert'",
+            concat!(
+                "brew install openssl@3 && ",
+                "$(brew --prefix openssl@3)/bin/openssl s_client -connect {}:{} ",
+                "-servername {} -tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 ",
+                "| grep -E 'New, |Negotiated TLS1.3 group|alert'"
+            ),
             target.host, target.port, target.host
         );
-        let summary = "OpenSSL 3.5+ is required locally to probe X25519MLKEM768 (macOS /usr/bin/openssl is LibreSSL). Install `brew install openssl@3`.".to_owned();
+        let summary = concat!(
+            "OpenSSL 3.5+ is required locally to probe X25519MLKEM768 ",
+            "(macOS /usr/bin/openssl is LibreSSL). Install `brew install openssl@3`."
+        )
+        .to_owned();
         let mut finding = make_finding(
             "tls-endpoint",
             &format!("tls-no-ssl35-{}", target.host),

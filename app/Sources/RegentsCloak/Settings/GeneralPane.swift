@@ -258,7 +258,7 @@ struct GeneralPane: View {
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Operating EVM Wallets")
-                    Text("Venice, Boundless, Surplus, Arc, OpenGradient, Taskmarket, POIDH, Arkhai · exported via encrypted .cloakvault v1.").font(.caption).foregroundStyle(.secondary)
+                    Text("Venice, Boundless, Surplus, Arc, OpenGradient, Taskmarket, POIDH, Arkhai, IMD · exported via encrypted .cloakvault v1.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             LabeledContent {
