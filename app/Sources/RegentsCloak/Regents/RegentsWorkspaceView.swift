@@ -13,12 +13,6 @@ extension AppSettings {
 
 struct RegentsItem: Decodable, Sendable {
     let title, detail, kind, url, op, input: String
-    var icon: String {
-        ["techtree": "point.3.connected.trianglepath.dotted", "keyfleet": "person.3.fill",
-         "patchbay": "bubble.left.and.bubble.right.fill", "autolaunch": "chart.line.uptrend.xyaxis",
-         "chainagent": "link", "siwa": "key.fill", "protocol": "building.columns.fill", "mobile": "iphone",
-         "cloak": "macbook", "defend": "shield.lefthalf.filled"][kind] ?? "doc"
-    }
     var brandColor: Color {
         switch kind {
         case "techtree": Color(red: 0.06, green: 0.73, blue: 0.51); case "keyfleet": Color(red: 0.39, green: 0.40, blue: 0.95)
@@ -34,12 +28,10 @@ struct RegentsItem: Decodable, Sendable {
 }
 
 private struct RegentsLogoBadge: View {
-    let kind, icon: String; let color: Color; var size: CGFloat = 30
+    let color: Color; var size: CGFloat = 30
     var body: some View {
-        Group {
-            if kind == "cloak" { RegentsMarkGlyph(width: size * 0.58).foregroundStyle(color) }
-            else { Image(systemName: icon).font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(color) }
-        }.frame(width: size, height: size).background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+        RegentsMarkGlyph(width: size * 0.58).foregroundStyle(color)
+            .frame(width: size, height: size).background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous).strokeBorder(color.opacity(0.24), lineWidth: 0.75))
     }
 }
@@ -171,7 +163,7 @@ struct RegentsWorkspaceView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) { RegentsMarkGlyph(width: 16); Text("Regents").font(.callout.weight(.medium)) }
                     .foregroundStyle(.secondary).padding(10)
-                sidebarItem(title: "All Apps", icon: "square.grid.2x2", tint: .secondary, kind: RegentsSession.gallerySlug, pinnedSection: false, focusOrder: focusOrder)
+                sidebarItem(title: "All Apps", tint: .secondary, kind: RegentsSession.gallerySlug, pinnedSection: false, focusOrder: focusOrder)
                 if !pinnedEntries.isEmpty {
                     Text("Pinned").font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 8)
                     ForEach(pinnedEntries, id: \.kind) { entry in sidebarRow(entry, pinnedSection: true, focusOrder: focusOrder) }
@@ -187,19 +179,18 @@ struct RegentsWorkspaceView: View {
     }
 
     private func sidebarRow(_ entry: RegentsItem, pinnedSection: Bool, focusOrder: [String]) -> some View {
-        sidebarItem(title: entry.title, icon: entry.icon, tint: entry.brandColor, kind: entry.kind, pinnedSection: pinnedSection, focusOrder: focusOrder)
+        sidebarItem(title: entry.title, tint: entry.brandColor, kind: entry.kind, pinnedSection: pinnedSection, focusOrder: focusOrder)
     }
 
-    private func sidebarItem(title: String, icon: String, tint: Color, kind: String, pinnedSection: Bool, focusOrder: [String]) -> some View {
+    private func sidebarItem(title: String, tint: Color, kind: String, pinnedSection: Bool, focusOrder: [String]) -> some View {
         let active = kind == slug
         let focusTag = pinnedSection ? "pinned:\(kind)" : kind
         let axID = pinnedSection ? "cloak.regents.pinned.\(kind)" : "cloak.regents.product.\(kind)"
         return Button { session.slug = kind } label: {
             HStack(spacing: 8) {
                 Group {
-                    if kind == "techtree" { BrandLogoView(asset: .techtree, size: 15) }
-                    else if kind == "cloak" { RegentsMarkGlyph(width: 13).foregroundStyle(active ? Color.accentColor : tint) }
-                    else { Image(systemName: icon).font(.callout).foregroundStyle(active ? Color.accentColor : tint) }
+                    if kind == RegentsSession.gallerySlug { Image(systemName: "square.grid.2x2").font(.callout).foregroundStyle(active ? Color.accentColor : tint) }
+                    else { RegentsMarkGlyph(width: 14).foregroundStyle(tint) }
                 }.frame(width: 16)
                 Text(verbatim: title).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -231,7 +222,21 @@ struct RegentsWorkspaceView: View {
             onSearchFixes: { session.slug = "patchbay" }
         )
         if !saved.isEmpty {
-            SectionGroup("Drafts on this Mac") { ForEach(saved, id: \.kind) { e in row(e.title, session.notes[e.kind]?.title, e.icon, tint: e.brandColor) { edit(e.kind) } } }
+            SectionGroup("Drafts on this Mac") {
+                ForEach(saved, id: \.kind) { e in
+                    Button { edit(e.kind) } label: {
+                        HStack(spacing: 12) {
+                            RegentsLogoBadge(color: e.brandColor, size: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: e.title).font(.callout.weight(.medium)).lineLimit(1)
+                                if let title = session.notes[e.kind]?.title, !title.isEmpty { Text(verbatim: title).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }.padding(14).contentShape(Rectangle()).background(.background, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+                    }.buttonStyle(.tactile(cornerRadius: 10))
+                }
+            }
         }
         AdaptiveSplitRow(trailingWrap: .trailing) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -251,7 +256,7 @@ struct RegentsWorkspaceView: View {
                         .badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 10) {
-                            RegentsLogoBadge(kind: entry.kind, icon: entry.icon, color: entry.brandColor, size: 32)
+                            RegentsLogoBadge(color: entry.brandColor, size: 32)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(verbatim: entry.title).font(.callout.weight(.semibold)).lineLimit(1)
                                 Text(verbatim: entry.categoryLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -278,8 +283,7 @@ struct RegentsWorkspaceView: View {
             Label("All Regents Apps", systemImage: "chevron.left").font(.caption.weight(.medium)).foregroundStyle(.secondary)
         }.buttonStyle(.plain)
         HStack(alignment: .center, spacing: 10) {
-            if product.kind == "techtree" { BrandLogoView(asset: .techtree, size: 30) }
-            else { RegentsLogoBadge(kind: product.kind, icon: product.icon, color: product.brandColor, size: 34) }
+            RegentsLogoBadge(color: product.brandColor, size: 34)
             Text(product.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             TMFlowLayout(spacing: 8) {

@@ -14,6 +14,8 @@ mkdir -p "$METAL_DIR" "$AIR_DIR" "$(dirname "$DEST")"
 
 # Build the small Rust naga WGSL -> MSL translator (zero Node.js dependency).
 export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
 NAGA_BIN="scripts/naga-shader-gen/target/release/naga-shader-gen"
 if [ ! -x "$NAGA_BIN" ] || [ "scripts/naga-shader-gen/src/main.rs" -nt "$NAGA_BIN" ] || [ "scripts/naga-shader-gen/Cargo.toml" -nt "$NAGA_BIN" ]; then
     cargo build --manifest-path scripts/naga-shader-gen/Cargo.toml --release -j "${CLOAK_BUILD_JOBS:-2}"
@@ -25,7 +27,7 @@ for wgsl in shaders/*.wgsl; do
     metal_file="$METAL_DIR/$name.metal"
     air_file="$AIR_DIR/$name.air"
     "$NAGA_BIN" "$wgsl" "$metal_file"
-    xcrun metal -O2 -std=macos-metal2.4 -c "$metal_file" -o "$air_file"
+    xcrun metal -O2 -std=macos-metal2.4 -mmacosx-version-min=26.0 -c "$metal_file" -o "$air_file"
     AIR_FILES="$AIR_FILES $air_file"
 done
 

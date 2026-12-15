@@ -42,28 +42,57 @@ private final class CloakMetalLibraryCache {
     }
 }
 
+final class CloakOcclusionMTKView: MTKView {
+    var onWindowChanged: (@MainActor (NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChanged?(window)
+    }
+}
+
+private final class ShaderObserverBag: @unchecked Sendable {
+    private var appTokens: [NSObjectProtocol] = []
+    private var windowTokens: [NSObjectProtocol] = []
+
+    func addAppObserver(_ token: NSObjectProtocol) { appTokens.append(token) }
+
+    func setWindowObservers(_ tokens: [NSObjectProtocol]) {
+        for old in windowTokens { NotificationCenter.default.removeObserver(old) }
+        windowTokens = tokens
+    }
+
+    func removeAll() {
+        setWindowObservers([])
+        for token in appTokens { NotificationCenter.default.removeObserver(token) }
+        appTokens.removeAll()
+    }
+
+    deinit { removeAll() }
+}
+
 /// Shared Apple Silicon `MTKView` host with spring-damped uniforms, Low Power Mode pacing,
-/// Reduce Motion static rendering, and automatic 0% GPU pause when hidden.
+/// Reduce Motion static rendering, and automatic 0% GPU pause when occluded, minimized, or hidden.
 struct CloakMetalCanvas: NSViewRepresentable {
     let program: CloakShaderProgram; let params: CloakShaderParams; let paused: Bool
     func makeCoordinator() -> Coordinator { Coordinator(program: program) }
 
-    func makeNSView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: CloakMetalLibraryCache.shared.device)
+    func makeNSView(context: Context) -> CloakOcclusionMTKView {
+        let view = CloakOcclusionMTKView(frame: .zero, device: CloakMetalLibraryCache.shared.device)
         view.colorPixelFormat = .bgra8Unorm; view.clearColor = MTLClearColor(red: 0.04, green: 0.044, blue: 0.058, alpha: 1)
         view.preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 60
-        view.framebufferOnly = true; view.isPaused = paused; view.enableSetNeedsDisplay = paused; view.delegate = context.coordinator
-        context.coordinator.sync(params, view: view)
-        if paused { view.needsDisplay = true }
+        view.framebufferOnly = true; view.delegate = context.coordinator
+        context.coordinator.attach(view: view, params: params, requestedPaused: paused)
         return view
     }
 
-    func updateNSView(_ view: MTKView, context: Context) {
-        let wasPaused = view.isPaused
-        context.coordinator.sync(params, view: view)
+    func updateNSView(_ view: CloakOcclusionMTKView, context: Context) {
         view.preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 60
-        view.isPaused = paused; view.enableSetNeedsDisplay = paused
-        if paused && (wasPaused != paused || context.coordinator.needsRedraw) { context.coordinator.needsRedraw = false; view.needsDisplay = true }
+        context.coordinator.update(view: view, params: params, requestedPaused: paused)
+    }
+
+    static func dismantleNSView(_ nsView: CloakOcclusionMTKView, coordinator: Coordinator) {
+        coordinator.teardown(view: nsView)
     }
 
     @MainActor final class Coordinator: NSObject, MTKViewDelegate {
@@ -72,19 +101,109 @@ struct CloakMetalCanvas: NSViewRepresentable {
             var time, hover, posture, mode, rate, progress, maskPulse, blockPulse, clickAge, activeLane, blockLane, activeCount: Float
         }
         private let program: CloakShaderProgram; private let startTime = CACurrentMediaTime()
+        private let observers = ShaderObserverBag()
+        private weak var view: CloakOcclusionMTKView?
+        private weak var observedWindow: NSWindow?
         private var lastTime = CACurrentMediaTime(), current = CloakShaderParams(), target = CloakShaderParams()
         private var clickAge: Float = 9, lastSeed: UInt32 = 0
+        private var requestedPaused = false
         var needsRedraw = false
+
         init(program: CloakShaderProgram) { self.program = program }
+
+        func attach(view: CloakOcclusionMTKView, params: CloakShaderParams, requestedPaused: Bool) {
+            self.view = view
+            self.requestedPaused = requestedPaused
+            sync(params, view: view)
+            let center = NotificationCenter.default
+            for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+                observers.addAppObserver(center.addObserver(forName: name, object: NSApp, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.applyPauseState(forceRedrawIfStatic: false) }
+                })
+            }
+            view.onWindowChanged = { [weak self] window in
+                self?.observe(window: window)
+            }
+            observe(window: view.window)
+            applyPauseState(forceRedrawIfStatic: true)
+        }
+
+        func update(view: CloakOcclusionMTKView, params: CloakShaderParams, requestedPaused: Bool) {
+            self.view = view
+            let requestedChanged = self.requestedPaused != requestedPaused
+            self.requestedPaused = requestedPaused
+            sync(params, view: view)
+            if observedWindow !== view.window { observe(window: view.window) }
+            applyPauseState(forceRedrawIfStatic: requestedChanged)
+        }
+
+        func teardown(view: CloakOcclusionMTKView) {
+            view.onWindowChanged = nil
+            view.isPaused = true
+            view.enableSetNeedsDisplay = true
+            view.delegate = nil
+            observedWindow = nil
+            self.view = nil
+            observers.removeAll()
+        }
+
+        private func observe(window: NSWindow?) {
+            observedWindow = window
+            guard let window else {
+                observers.setWindowObservers([])
+                applyPauseState(forceRedrawIfStatic: false)
+                return
+            }
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+            ]
+            observers.setWindowObservers(names.map { name in
+                center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.applyPauseState(forceRedrawIfStatic: false) }
+                }
+            })
+            applyPauseState(forceRedrawIfStatic: true)
+        }
+
+        private func isHiddenOrOccluded(_ view: MTKView) -> Bool {
+            if NSApp?.isHidden == true { return true }
+            guard let window = view.window else { return true }
+            return window.isMiniaturized || !window.occlusionState.contains(.visible)
+        }
+
+        private func applyPauseState(forceRedrawIfStatic: Bool) {
+            guard let view else { return }
+            let occluded = isHiddenOrOccluded(view)
+            let effectivePaused = requestedPaused || occluded
+            let wasPaused = view.isPaused
+            view.isPaused = effectivePaused
+            view.enableSetNeedsDisplay = effectivePaused
+            if !effectivePaused && wasPaused {
+                lastTime = CACurrentMediaTime()
+            } else if effectivePaused && !occluded && (forceRedrawIfStatic || wasPaused != effectivePaused || needsRedraw) {
+                needsRedraw = false
+                view.needsDisplay = true
+            }
+        }
 
         func sync(_ next: CloakShaderParams, view: MTKView) {
             if target != next { needsRedraw = true }
             target = next
-            if lastSeed != next.pulseSeed { lastSeed = next.pulseSeed; clickAge = 0; needsRedraw = true; if view.isPaused { view.needsDisplay = true } }
+            if lastSeed != next.pulseSeed {
+                lastSeed = next.pulseSeed; clickAge = 0; needsRedraw = true
+                if view.isPaused && !isHiddenOrOccluded(view) { view.needsDisplay = true }
+            }
         }
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { if view.isPaused { view.needsDisplay = true } }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            if view.isPaused && !isHiddenOrOccluded(view) { view.needsDisplay = true }
+        }
 
         func draw(in view: MTKView) {
+            guard !isHiddenOrOccluded(view) else { return }
             guard let pipe = CloakMetalLibraryCache.shared.pipeline(for: program), let queue = CloakMetalLibraryCache.shared.queue,
                   let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor else { return }
             let now = CACurrentMediaTime(), dt = Float(min(0.05, max(0.001, now - lastTime))); lastTime = now

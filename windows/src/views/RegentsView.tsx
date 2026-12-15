@@ -1,8 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight, Crown, KeyRound, LayoutGrid, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, KeyRound, LayoutGrid, Sparkles } from "lucide-react";
 import { ExternalBrowserConfirmModal, Modal } from "../components/Controls";
 import { RegentsCrown } from "../components/BrandMark";
-import { IntegrationLogo } from "../components/ProviderLogos";
 import { errText, formatDateTime } from "../lib/format";
 import { useCopyText, useGuardedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
@@ -12,11 +11,12 @@ import { humanizeSlug } from "../lib/uiHelpers";
 import { StatusNote } from "../components/primitives";
 import { SECURITY_PROFILE_META, type AppStateSnapshot, type RegentsItem, type RegentsReply } from "../types/cloak";
 
-const icons: Record<string, typeof Users> = { gallery: LayoutGrid, techtree: Network, keyfleet: Users, patchbay: MessageSquare,
-  autolaunch: LineChart, chainagent: Link2, siwa: KeyRound, protocol: Layers, mobile: Smartphone, defend: ShieldCheck };
-const iconColors: Record<string, string> = { techtree: "bg-emerald-500/15 text-emerald-500", keyfleet: "bg-indigo-500/15 text-indigo-500", patchbay: "bg-amber-500/15 text-amber-500",
+const crownBadgeColors: Record<string, string> = { techtree: "bg-emerald-500/15 text-emerald-500", keyfleet: "bg-indigo-500/15 text-indigo-500", patchbay: "bg-amber-500/15 text-amber-500",
   autolaunch: "bg-rose-500/15 text-rose-500", chainagent: "bg-cyan-500/15 text-cyan-500", siwa: "bg-violet-500/15 text-violet-500", protocol: "bg-yellow-500/15 text-yellow-500",
   mobile: "bg-blue-500/15 text-blue-500", cloak: "bg-teal-500/15 text-teal-500", defend: "bg-red-500/15 text-red-500" };
+const crownTextColors: Record<string, string> = { techtree: "text-emerald-500", keyfleet: "text-indigo-500", patchbay: "text-amber-500",
+  autolaunch: "text-rose-500", chainagent: "text-cyan-500", siwa: "text-violet-500", protocol: "text-yellow-500",
+  mobile: "text-blue-500", cloak: "text-teal-500", defend: "text-red-500" };
 const groups: Record<string, string> = { techtree: "Apps", siwa: "Account", mobile: "On your devices" };
 const actions: Record<string, string> = {
   fixes: "Search fixes", threads: "Search threads", experiments: "Compare experiments", publications: "Browse publications",
@@ -157,9 +157,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   function shortcut(id: string, label: string, resume = false) {
     const product = catalog.find((p) => p.kind === id);
     if (!product) return null;
-    const Icon = icons[id];
     return <button type="button" key={id} className={listRow} onClick={() => show(id, resume)}>
-      <span className="shrink-0 rounded-lg bg-info-bg text-info p-2.5">{id === "techtree" ? <IntegrationLogo id="techtree" className="h-[18px] w-[18px]" /> : Icon ? <Icon aria-hidden="true" size={18} /> : <RegentsCrown />}</span>
+      <span className={`shrink-0 inline-flex items-center justify-center rounded-lg h-9 w-9 ${crownBadgeColors[id] ?? "bg-info-bg text-info"}`}><RegentsCrown className="w-[18px] h-auto" /></span>
       <span className="flex-1 min-w-0"><strong className="block font-semibold" dir="auto">{label}</strong>
         <span className="block text-sec text-[12.5px]">{resume ? product.title : product.detail}</span></span>
       <ChevronRight size={16} className="shrink-0 text-sec rtl:rotate-180" aria-hidden="true" />
@@ -169,26 +168,26 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   return <div className="@container mx-auto max-w-6xl pb-8">
     <div className="rounded-xl border border-hairline bg-card @min-[940px]:grid @min-[940px]:grid-cols-[192px_minmax(0,1fr)]">
       <div className="flex items-center gap-3 border-b border-hairline p-3 @min-[940px]:hidden">
-        <label className="flex shrink-0 items-center gap-2 text-sec" htmlFor="regents-product"><Crown aria-hidden="true" size={15} />Regents</label>
+        <label className="flex shrink-0 items-center gap-2 text-sec" htmlFor="regents-product"><RegentsCrown className="w-4 h-auto shrink-0" />Regents</label>
         <select id="regents-product" aria-label="Regents product" className="cloak-input min-w-0 flex-1" value={slug} onChange={(e) => show(e.target.value)}>
           <option value="gallery">All Apps</option>
           {catalog.map((p) => <option key={p.kind} value={p.kind}>{p.title}</option>)}
         </select>
       </div>
       <aside className="hidden @min-[940px]:block border-e border-hairline bg-subtle rounded-s-xl p-3">
-        <h2 className="flex items-center gap-2.5 px-3 pt-2 pb-5 text-sec font-normal"><Crown aria-hidden="true" size={15} />Regents</h2>
+        <h2 className="flex items-center gap-2.5 px-3 pt-2 pb-5 text-sec font-normal"><RegentsCrown className="w-4 h-auto shrink-0" />Regents</h2>
         <div role="tablist" aria-orientation="vertical" aria-label="Regents products" onKeyDown={moveTabFocus} className="space-y-1">
           <button type="button" role="tab" aria-selected={slug === "gallery"} tabIndex={slug === "gallery" ? 0 : -1} data-testid="cloak.regents.product.gallery" onClick={() => show("gallery")}
             className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 cursor-pointer ${slug === "gallery" ? "bg-info-bg text-info font-semibold" : "hover:bg-hover"}`}>
             <LayoutGrid aria-hidden="true" size={15} className="shrink-0" /><span className="truncate">All Apps</span>
           </button>
           {catalog.map(({ kind, title: name }) => {
-            const Icon = icons[kind], active = slug === kind;
+            const active = slug === kind;
             return <Fragment key={kind}>
               {groups[kind] && <div className="px-3 pt-4 pb-1 text-[11px] font-medium uppercase tracking-wider text-sec">{groups[kind]}</div>}
               <button type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} data-testid={`cloak.regents.product.${kind}`} onClick={() => show(kind)}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 cursor-pointer ${active ? "bg-info-bg text-info font-semibold" : "hover:bg-hover"}`}>
-                {kind === "techtree" ? <IntegrationLogo id="techtree" className="h-[15px] w-[15px] shrink-0" /> : Icon ? <Icon aria-hidden="true" size={15} className="shrink-0" /> : <RegentsCrown className="w-[15px] shrink-0" />}<span className="truncate">{name}</span>
+                <RegentsCrown className={`w-[15px] h-auto shrink-0 ${crownTextColors[kind] ?? "text-info"}`} /><span className="truncate">{name}</span>
               </button>
             </Fragment>;
           })}
@@ -198,7 +197,14 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
       <section role="tabpanel" aria-label={title} className="min-w-0 p-5 sm:p-7 space-y-5 [overflow-wrap:anywhere]">
         <header className={row + " justify-between"}>
           <div className="min-w-0 flex-auto">
-            <h2 className="flex items-center gap-2 text-[22px] font-semibold tracking-tight">{slug === "techtree" && <IntegrationLogo id="techtree" className="h-6 w-6 shrink-0" />}<span>{title}</span></h2>
+            <h2 className="flex items-center gap-2.5 text-[22px] font-semibold tracking-tight">
+              {slug !== "gallery" && (
+                <span className={`shrink-0 inline-flex items-center justify-center rounded-lg h-8 w-8 ${crownBadgeColors[slug] ?? "bg-info-bg text-info"}`}>
+                  <RegentsCrown className="w-[18px] h-auto" />
+                </span>
+              )}
+              <span>{title}</span>
+            </h2>
             <p className="text-sec">{current.detail}</p>
           </div>
           {(slug === "gallery" || slug === "siwa") && <button type="button" data-testid={actionId("pair")} className="cloak-btn-primary inline-flex items-center gap-2" aria-haspopup="dialog" onClick={() => onOpenAgents(slug === "siwa" ? selected?.input : undefined)}>
@@ -223,16 +229,15 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
           {Object.keys(drafts).length > 0 && <><h3 className="font-semibold">Drafts · This session only</h3>
             <div className="divide-y divide-hairline rounded-xl border border-hairline">{Object.entries(drafts).map(([key, d]) => shortcut(key, d.title || "Untitled draft", true))}</div></>}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {catalog.map((p) => {
-              const Icon = icons[p.kind];
-              return <button type="button" key={p.kind} onClick={() => show(p.kind)} className="text-start rounded-xl border border-hairline bg-subtle/40 hover:bg-hover p-4 space-y-2 transition cursor-pointer">
+            {catalog.map((p) => (
+              <button type="button" key={p.kind} onClick={() => show(p.kind)} className="text-start rounded-xl border border-hairline bg-subtle/40 hover:bg-hover p-4 space-y-2 transition cursor-pointer">
                 <div className="flex items-center gap-2.5">
-                  <span className={`shrink-0 rounded-lg p-2 ${iconColors[p.kind] ?? "bg-info-bg text-info"}`}>{Icon ? <Icon aria-hidden="true" size={16} /> : <RegentsCrown className="w-4" />}</span>
+                  <span className={`shrink-0 inline-flex items-center justify-center rounded-lg h-8 w-8 ${crownBadgeColors[p.kind] ?? "bg-info-bg text-info"}`}><RegentsCrown className="w-[18px] h-auto" /></span>
                   <strong className="font-semibold truncate">{p.title}</strong>
                 </div>
                 <p className="text-sec text-[12.5px] line-clamp-2">{p.detail}</p>
-              </button>;
-            })}
+              </button>
+            ))}
           </div>
           <p className="text-sec">No account required. Choose what to share before going online.</p>
         </> : <>

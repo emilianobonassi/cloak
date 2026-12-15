@@ -44,6 +44,9 @@ struct CloakShadersAndConduitTests {
         let attrs = try FileManager.default.attributesOfItem(atPath: metallibURL.path)
         let bytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
         #expect(bytes > 4_096, "CloakShaders.metallib appears empty (\(bytes) bytes)")
+        let rawMetallib = try Data(contentsOf: metallibURL)
+        #expect(rawMetallib.range(of: Data("macosx26.0".utf8)) != nil, "CloakShaders.metallib must target macOS 26.0+")
+        #expect(rawMetallib.range(of: Data("macosx27".utf8)) == nil, "CloakShaders.metallib must not require macOS 27")
 
         guard let device = MTLCreateSystemDefaultDevice() else { return }
         let library = try device.makeLibrary(URL: metallibURL)
