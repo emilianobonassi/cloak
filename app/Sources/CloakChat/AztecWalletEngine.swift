@@ -1,4 +1,3 @@
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import CloakControl
 import CryptoKit
 import Darwin
@@ -222,8 +221,8 @@ public enum AztecWalletError: Error, LocalizedError, Equatable, Sendable {
         case .keychain: "Cloak couldn’t access this Mac’s Keychain for Aztec custody."
         case .hardwareEnclaveUnavailable: "Apple Secure Enclave hardware P-256 signing is unavailable on this Mac. Choose Schnorr (Portable Backup) instead."
         case .offline: "Local only or Strict Offline Session blocks Aztec network access."
-        case .packNotInstalled: "Install the SHA-256-verified Aztec runtime pack (anon_funds_aztec) first."
-        case .pinVerificationFailed(let d): "Refusing to launch cloak-aztec-helper: \(d)"
+        case .packNotInstalled: "Install the SHA-256-verified Aztec runtime pack first."
+        case .pinVerificationFailed(let d): "Refusing to launch Aztec helper: \(d)"
         case .stopped: "The sandboxed Aztec helper stopped unexpectedly."
         case .unreadable: "The Aztec helper returned an unreadable response."
         case .worker(_, let message): message
@@ -718,4 +717,3 @@ public actor AztecWalletEngine {
         return try await call(.SignAndPersist, params: SignP(reviewId: reviewId, requireLiveProof: requireLiveProof))
     }
 }
-#endif

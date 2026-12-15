@@ -1,4 +1,3 @@
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import AppKit
 import CloakChat
 import CloakSupervisor
@@ -6,6 +5,7 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 private enum AztecTab: String, CaseIterable, Identifiable {
+    case zkMoney = "zk.money"
     case assets = "Assets"
     case permissions = "Permissions"
     case activity = "Activity"
@@ -71,16 +71,27 @@ private struct AztecQRCodeView: View {
 struct AztecWalletView: View {
     private static let releasesURL = URL(string: "https://github.com/regents-ai/cloak/releases")!
     private static let docsURL = URL(string: "https://docs.aztec.network")!
+    private static let zkMoneyURL = URL(string: "https://wallet.zk.money")!
     private static let minBackupPassphraseLength = 12
     private static let customTokenTag = "__custom__"
 
     @Bindable var wallet: AztecWallet = .shared
-    @State private var selectedTab: AztecTab = .assets
+    var onOpenEvmWallet: (() -> Void)? = nil
+    @State private var selectedTab: AztecTab = .zkMoney
     @State private var selectedAccountType: AztecAccountType = .schnorr
     @State private var showTechnicalDetails = false
+    @State private var showOxideDetails = false
     @State private var showAdvancedFees = false
     @State private var historyLimit = 25
     @State private var activeSheet: AztecWalletSheet?
+
+    @State private var zkHandleInput = ""
+    @State private var zkLinkInput = ""
+    @State private var zkReqHandleInput = ""
+    @State private var zkReqAmountInput = ""
+    @State private var zkReqNoteInput = ""
+    @State private var zkFundAsset: ZkMoneyFundingAsset = .dai
+    @State private var zkFundAmountInput = "100"
 
     @State private var receiveTokenTag = ""
     @State private var receiveCustomToken = ""
@@ -206,6 +217,7 @@ struct AztecWalletView: View {
                 headerRow(needsReconcile: needsReconcile)
                 if wallet.account != nil {
                     Picker("Section", selection: $selectedTab) {
+                        Text("zk.money").tag(AztecTab.zkMoney)
                         Text("Assets").tag(AztecTab.assets)
                         Text(wallet.activeAuthWitCount > 0 ? "Permissions (\(wallet.activeAuthWitCount))" : "Permissions")
                             .tag(AztecTab.permissions)
@@ -228,17 +240,38 @@ struct AztecWalletView: View {
             }
 
             if !wallet.hasLocalHelperBinary || packState.isBusy {
-                Section("Aztec Runtime Pack") {
-                    RuntimePackInstallCard(
-                        title: "Aztec private runtime",
-                        pack: pack, state: packState, fallbackURL: Self.releasesURL,
-                        summary: "Installs the verified Aztec helper, Apple Silicon Barretenberg prover, and CRS pack.",
-                        offlineNotice: "Switch out of Local only to download over Tor.",
-                        online: wallet.online, busyNote: busyNote, routeLabel: "over Tor",
-                        errorDetail: wallet.lastError,
-                        onStart: { Task { await wallet.installRuntimePack() } },
-                        onCancel: { Launch.supervisor.runtimePacks.cancel(.aztec) }
-                    )
+                Section("Local Proving Runtime") {
+                    if pack != nil || packState.isBusy {
+                        RuntimePackInstallCard(
+                            title: "Aztec private runtime",
+                            pack: pack, state: packState, fallbackURL: Self.releasesURL,
+                            summary: "Downloads the verified Aztec helper, Apple Silicon ZK prover, and BN254 CRS over Tor.",
+                            offlineNotice: "Switch out of Local only to download over Tor.",
+                            online: wallet.online, busyNote: busyNote, routeLabel: "over Tor",
+                            errorDetail: wallet.lastError,
+                            onStart: { Task { await wallet.installRuntimePack() } },
+                            onCancel: { Launch.supervisor.runtimePacks.cancel(.aztec) }
+                        )
+                    } else {
+                        InlineNoticeBanner(
+                            "Local private account proving uses the optional Aztec proving runtime pack. zk.money handle lookup, paylink inspection, Oxide enclave checks, and EVM funding below work right now.",
+                            title: "Optional Proving Pack Not Yet Staged", tone: .working, symbol: "shippingbox"
+                        )
+                        HStack {
+                            Text("Install the signed Aztec proving runtime pack once released to unlock local Aztec accounts.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                activeSheet = .externalURL(Self.releasesURL)
+                            } label: {
+                                Label("Releases", systemImage: "arrow.up.right")
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
 
@@ -248,6 +281,8 @@ struct AztecWalletView: View {
 
             if let acct = wallet.account {
                 switch selectedTab {
+                case .zkMoney:
+                    zkMoneySections(unlocked: true)
                 case .assets:
                     assetsTabSections(account: acct, needsReconcile: needsReconcile)
                 case .permissions:
@@ -256,6 +291,7 @@ struct AztecWalletView: View {
                     activityTabSections(needsReconcile: needsReconcile)
                 }
             } else {
+                zkMoneySections(unlocked: false)
                 lockedOnboardingSection
             }
         }
@@ -315,6 +351,7 @@ struct AztecWalletView: View {
 
         return AdaptiveSplitRow {
             HStack(spacing: 8) {
+                BrandLogoView(asset: .aztec, size: 18)
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
@@ -330,7 +367,7 @@ struct AztecWalletView: View {
                         .truncationMode(.tail)
                 }
                 if needsReconcile {
-                    ShieldedWalletPill(words: "Needs reconcile", color: .orange, flexible: true)
+                    ShieldedWalletPill(words: "Needs reconcile", color: .orange, flexible: true, sep: true)
                 }
             }
         } trailing: {
@@ -356,8 +393,278 @@ struct AztecWalletView: View {
         }
     }
 
+    @ViewBuilder
+    private func zkMoneySections(unlocked: Bool) -> some View {
+        if let err = wallet.zkMoneyError {
+            Section { ShieldedWalletProblemText(message: err) }
+        }
+
+        Section("zk.money Handles (yourname.zk.money)") {
+            Text("Look up or check availability of human-readable zk.money tags on Ethereum NameRegistry over Tor instead of raw 0x addresses.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            AdaptiveSplitRow {
+                TextField("Handle", text: $zkHandleInput, prompt: Text("alice.zk.money or @alice"))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(wallet.zkMoneyBusy)
+            } trailing: {
+                Button(wallet.zkMoneyBusy ? "Checking…" : "Look Up") {
+                    Task { await wallet.resolveZkMoneyHandle(zkHandleInput) }
+                }
+                .buttonStyle(.cloakProminent)
+                .fixedSize()
+                .disabled(!wallet.online || wallet.zkMoneyBusy || zkHandleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let lookup = wallet.zkMoneyHandleLookup {
+                switch lookup {
+                case .available(_, let handle, let nameHashHex):
+                    LabeledContent("Status") {
+                        Text(verbatim: "\(handle) is available")
+                            .foregroundStyle(.green)
+                    }
+                    LabeledContent("ENS NameHash") {
+                        ShieldedWalletAddress(address: nameHashHex, sensitive: false, copyLabel: "Copy nameHash")
+                    }
+                    AdaptiveSplitRow {
+                        Text("Claim this handle via Oxide NameRegistry & ClaimFPC on wallet.zk.money.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        Button {
+                            activeSheet = .externalURL(Self.zkMoneyURL)
+                        } label: {
+                            Label("Claim on zk.money", systemImage: "arrow.up.right")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                case .resolved(_, let handle, let l1Acct, let l2Addr, let rollupVer, let hasSipa, let current):
+                    LabeledContent("Handle") { Text(verbatim: handle).font(.callout.weight(.medium)) }
+                    LabeledContent("Aztec L2 Address") {
+                        ShieldedWalletAddress(address: l2Addr, copyLabel: "Copy Aztec address")
+                    }
+                    LabeledContent("Rollup & SIPA") {
+                        Text(verbatim: "\(current ? "Current v6 rollup" : "Older rollup #\(rollupVer)") · \(hasSipa ? "SIPA stealth key active" : "No SIPA key")")
+                            .font(.caption)
+                            .foregroundStyle(current ? .green : .orange)
+                    }
+                    LabeledContent("Oxide L1 Account") {
+                        ShieldedWalletAddress(address: l1Acct, sensitive: false, copyLabel: "Copy L1 account")
+                    }
+                    if unlocked && current {
+                        Button("Send to \(handle)…") {
+                            resetDrafts()
+                            syncDefaultTokenTags()
+                            sendRawInput = handle
+                            wallet.clearInspectedRequest()
+                            wallet.lastError = nil
+                            activeSheet = .send
+                        }
+                        .controlSize(.small)
+                        .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing)
+                    }
+                }
+            }
+        }
+
+        Section("zk.money Paylinks & Payment Requests") {
+            Text("Inspect wallet.zk.money/paylink# and /request# links locally in memory without sending bearer secrets over the network, or mint a shareable DAI payment request.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            AdaptiveSplitRow {
+                TextField("Paylink or Request URL", text: $zkLinkInput, prompt: Text("https://wallet.zk.money/request#… or /paylink#…"))
+                    .textFieldStyle(.roundedBorder)
+                    .monospaced()
+            } trailing: {
+                Button("Inspect") { wallet.inspectZkMoneyLink(zkLinkInput) }
+                    .fixedSize()
+                    .disabled(zkLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let inspected = wallet.zkMoneyInspectedLink {
+                switch inspected {
+                case .request(let req):
+                    let sym = req.tokenSymbol ?? "DAI"
+                    LabeledContent("Requester") { Text(verbatim: "\(req.requesterTag).zk.money").font(.callout.weight(.medium)) }
+                    LabeledContent("Amount") {
+                        Text(verbatim: AztecAmountFormatter.format(atomic: req.amountAtomic, decimals: req.tokenDecimals, symbol: sym))
+                            .monospacedDigit()
+                    }
+                    if let note = req.sanitizedNote {
+                        LabeledContent("Note") { Text(verbatim: note).fixedSize(horizontal: false, vertical: true) }
+                    }
+                    if let sipa = req.sipaAddress {
+                        LabeledContent("L1 SIPA Deposit") { ShieldedWalletAddress(address: sipa, sensitive: false) }
+                    }
+                    if unlocked {
+                        Button("Pay Request…") {
+                            resetDrafts()
+                            syncDefaultTokenTags()
+                            sendRawInput = zkLinkInput
+                            if req.amountAtomic != "0" {
+                                sendAmountDecimal = AztecAmountFormatter.format(atomic: req.amountAtomic, decimals: req.tokenDecimals)
+                            }
+                            let targetTok = req.tokenAddress ?? ZkMoneyProfile.daiL2Address
+                            if wallet.availableTokens.contains(where: { $0.l2TokenAddress.caseInsensitiveCompare(targetTok) == .orderedSame }) {
+                                sendTokenTag = targetTok
+                            } else {
+                                sendTokenTag = Self.customTokenTag
+                                sendCustomToken = targetTok
+                            }
+                            wallet.clearInspectedRequest()
+                            activeSheet = .send
+                        }
+                        .controlSize(.small)
+                        .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing)
+                    }
+                case .paylink(let pl):
+                    InlineNoticeBanner(
+                        "Bearer escrow decoded locally (raw secret not stored). Claiming escrowed private DAI requires the local Aztec prover pack and Touch ID.",
+                        title: pl.paylinkType == "paylinkEmail" ? "Email Paylink Escrow" : "Direct Paylink Escrow",
+                        tone: .attention, symbol: "link.badge.plus"
+                    )
+                    LabeledContent("Rollup Target") {
+                        Text(verbatim: pl.rollupMatchesV6 ? "Aztec v6 Mainnet (chain \(pl.chainId))" : "Chain \(pl.chainId) · Rollup \(pl.rollupVersion)")
+                            .font(.caption)
+                            .foregroundStyle(pl.rollupMatchesV6 ? .green : .orange)
+                    }
+                    LabeledContent("Fallback Key Hash") { ShieldedWalletAddress(address: pl.fallbackKeyHashHex, sensitive: false) }
+                }
+            }
+            DisclosureGroup {
+                TextField("Your zk.money Handle", text: $zkReqHandleInput, prompt: Text("yourname.zk.money"))
+                TextField("Amount (DAI)", text: $zkReqAmountInput, prompt: Text("e.g. 50.00")).monospacedDigit()
+                TextField("Note (Optional)", text: $zkReqNoteInput, prompt: Text("Plain text memo"))
+                Button("Generate Request Link & QR") {
+                    wallet.generateZkMoneyRequestLink(handle: zkReqHandleInput, amountDecimal: zkReqAmountInput, note: zkReqNoteInput)
+                }
+                .disabled(zkReqHandleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || zkReqAmountInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if let generated = wallet.zkMoneyRequestLink {
+                    HStack {
+                        Spacer()
+                        AztecQRCodeView(payload: generated)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Text(verbatim: generated).font(.caption2.monospaced()).lineLimit(2).truncationMode(.middle)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        ShieldedCopyButton(text: generated, sensitive: false, label: "Copy").fixedSize()
+                    }
+                }
+            } label: {
+                Text("Create zk.money Request Link")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        }
+
+        Section("Fund Private DAI (Ethereum → Oxide DAI)") {
+            Picker("Funding Asset", selection: $zkFundAsset) {
+                Text("DAI").tag(ZkMoneyFundingAsset.dai)
+                Text("USDC → DAI").tag(ZkMoneyFundingAsset.usdc)
+                Text("USDT → DAI").tag(ZkMoneyFundingAsset.usdt)
+            }
+            .pickerStyle(.segmented)
+            TextField("Deposit Amount (\(zkFundAsset.rawValue))", text: $zkFundAmountInput, prompt: Text("Under 2,500 recommended"))
+                .monospacedDigit()
+            if let quote = ZkMoneyFundingQuote.evaluate(
+                asset: zkFundAsset,
+                amountDecimal: zkFundAmountInput,
+                portalTxCapAtomic: wallet.zkMoneyOxideStatus?.portalTxCapAtomic
+            ) {
+                if !quote.withinPolicyLimit {
+                    InlineNoticeBanner(
+                        "Amount exceeds the $5,000 zk.money per-operation limit. Lower the amount before depositing.",
+                        title: "Over Limit", tone: .blocked, symbol: "exclamationmark.octagon.fill"
+                    )
+                } else if !quote.withinEarlyLaunchCap {
+                    InlineNoticeBanner(
+                        "zk.money recommends keeping early deposits under $2,500 while proving safeguards mature.",
+                        title: "Early-Launch Cap Guidance", tone: .attention, symbol: "exclamationmark.triangle.fill"
+                    )
+                }
+                Text(verbatim: quote.disclosure)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            LabeledContent("Oxide DAI Portal") {
+                ShieldedWalletAddress(address: ZkMoneyProfile.daiPortalAddress, sensitive: false, copyLabel: "Copy Oxide DAI portal")
+            }
+            AdaptiveSplitRow {
+                if let onOpenEvmWallet {
+                    Button("Fund from Cloak EVM Wallet") { onOpenEvmWallet() }
+                        .buttonStyle(.cloakProminent)
+                        .controlSize(.small)
+                }
+            } trailing: {
+                Button {
+                    activeSheet = .externalURL(Self.zkMoneyURL)
+                } label: {
+                    Label("Open wallet.zk.money", systemImage: "arrow.up.right")
+                }
+                .controlSize(.small)
+            }
+        }
+
+        Section("Oxide AWS Nitro Enclave Verification") {
+            let status = wallet.zkMoneyOxideStatus
+            AdaptiveSplitRow {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        status == nil
+                            ? "Oxide Nitro Enclave PCR0 pinned (unverified this session)"
+                            : (status!.pcr0MatchesOnChain ? "PCR0 verified on Ethereum TeeRegistry" : "On-chain PCR0 mismatch detected")
+                    )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(status == nil ? Color.primary : (status!.pcr0MatchesOnChain ? Color.green : Color.red))
+                    Text("Independent AWS Nitro Enclave checks balance invariants alongside Aztec ZK proofs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } trailing: {
+                Button(wallet.zkMoneyBusy ? "Verifying…" : "Verify over Tor") {
+                    Task { await wallet.verifyOxideEnclaveAndPortal() }
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(!wallet.online || wallet.zkMoneyBusy)
+            }
+            if let status {
+                if let avail = status.portalAvailableAtomic {
+                    LabeledContent("Portal Available Capacity") {
+                        Text(verbatim: AztecAmountFormatter.format(atomic: avail, decimals: 18, symbol: "DAI"))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                if let cap = status.portalTxCapAtomic {
+                    LabeledContent("Portal Max Single Tx") {
+                        Text(verbatim: AztecAmountFormatter.format(atomic: cap, decimals: 18, symbol: "DAI"))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            DisclosureGroup(isExpanded: $showOxideDetails) {
+                LabeledContent("TeeRegistry (L1)") { ShieldedWalletAddress(address: ZkMoneyProfile.teeRegistry, sensitive: false) }
+                LabeledContent("Pinned PCR0") { ShieldedWalletAddress(address: ZkMoneyProfile.expectedPCR0Hex, sensitive: false) }
+                LabeledContent("Frozen Notes Refund") { ShieldedWalletAddress(address: ZkMoneyProfile.frozenNotesRefundVerifier, sensitive: false) }
+                LabeledContent("Mainnet L2 Signing") {
+                    Text(AztecNetwork.isMainnetEnabled ? "Enabled" : "Locked off until audit completes")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } label: {
+                Text("Oxide contracts & emergency refund verifiers")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        }
+    }
+
     private var lockedOnboardingSection: some View {
-        Section("Private Account") {
+        Section("Private Account (Testnet & Sandbox)") {
             Text("Hold and send confidential notes on Aztec with local Apple Silicon proving and Tor routing. Keys stay on this Mac.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -562,7 +869,7 @@ struct AztecWalletView: View {
             }
             LabeledContent("Signing Protection") {
                 Text(verbatim: wallet.signingProtectionLabel)
-                    .foregroundStyle(wallet.p256LocalKeyMissing ? .orange : .secondary)
+                    .foregroundStyle(wallet.p256LocalKeyMissing ? Color.orange : Color.secondary)
             }
             HStack(spacing: 8) {
                 Button("Export Encrypted Backup…") {
@@ -751,6 +1058,8 @@ struct AztecWalletView: View {
         @ViewBuilder footer: () -> Footer
     ) -> some View {
         let isLocked = locked ?? wallet.busy
+        let builtContent = content()
+        let builtFooter = footer()
         return ActionSheetChrome(
             title: title,
             subtitle: subtitle,
@@ -766,13 +1075,13 @@ struct AztecWalletView: View {
                 if let err = wallet.lastError {
                     Section { ShieldedWalletProblemText(message: err) }
                 }
-                content()
+                builtContent
             }
             .formStyle(.grouped)
             .frame(maxHeight: maxHeight)
             .textSelection(.enabled)
         } footer: {
-            footer()
+            builtFooter
         }
         .modalEditingGuard(isLocked)
     }
@@ -877,6 +1186,15 @@ struct AztecWalletView: View {
                     LabeledContent("Network Route") {
                         Text(verbatim: review.whoCanSeeThis.outsideServices).fixedSize(horizontal: false, vertical: true)
                     }
+                    LabeledContent("Oxide Enclave") {
+                        Text(
+                            wallet.zkMoneyOxideStatus?.pcr0MatchesOnChain == true
+                                ? "AWS Nitro PCR0 verified on L1 TeeRegistry"
+                                : "AWS Nitro PCR0 pinned (verify in zk.money tab)"
+                        )
+                        .foregroundStyle(wallet.zkMoneyOxideStatus?.pcr0MatchesOnChain == true ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } footer: {
                 Button("Back") { wallet.clearPendingReview() }.disabled(wallet.proving)
@@ -903,10 +1221,10 @@ struct AztecWalletView: View {
                 symbol: "paperplane",
                 width: 540
             ) {
-                Section("Recipient or Payment Link") {
+                Section("Recipient, zk.money Handle, or Link") {
                     TextField(
-                        "Payment Link or Address", text: $sendRawInput,
-                        prompt: Text("cloak-aztec-pay:v1:… or 0x…"), axis: .vertical
+                        "Handle, Payment Link, or Address", text: $sendRawInput,
+                        prompt: Text("alice.zk.money, wallet.zk.money/request#…, cloak-aztec-pay:v1:…, or 0x…"), axis: .vertical
                     )
                     .lineLimit(2...3)
                     .monospaced()
@@ -1125,7 +1443,7 @@ struct AztecWalletView: View {
             title: isClaiming ? "Awaiting L2 Bridge Claim Finality" : "Claim Private Bridge Notes",
             subtitle: isClaiming
                 ? "Finality is verified on-chain via Reconcile once the native prover broadcast confirms."
-                : "Re-derives your claim secret locally and submits a private L2 claim via the native Barretenberg prover.",
+                : "Re-derives your claim secret locally and submits a private L2 claim via the native Aztec ZK prover.",
             symbol: "tray.and.arrow.down.fill",
             width: 500,
             maxHeight: 350
@@ -1133,7 +1451,7 @@ struct AztecWalletView: View {
             if !proverActive {
                 Section {
                     InlineNoticeBanner(
-                        "Install and activate the verified Aztec PXE + native Barretenberg prover runtime before claiming private L1→L2 bridge notes.",
+                        "Install and activate the verified local Aztec proving runtime before claiming private L1→L2 bridge notes.",
                         title: "Prover Runtime Required", tone: .attention, symbol: "cpu"
                     )
                 }
@@ -1364,4 +1682,3 @@ struct AztecWalletView: View {
         restorePassphrase = ""
     }
 }
-#endif

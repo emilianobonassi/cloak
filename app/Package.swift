@@ -57,7 +57,6 @@ let package = Package(
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
-            exclude: ["Dev/Logos"],
             resources: [.copy("Resources/Logos"), .copy("Resources/CloakShaders.metallib")]),
         .executableTarget(
             name: "CloakWidgets",

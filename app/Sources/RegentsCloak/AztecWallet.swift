@@ -1,4 +1,3 @@
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import CloakChat
 import CloakControl
 import CloakSupervisor
@@ -119,7 +118,7 @@ private struct AztecRecoveryEnvelopeHeader: Decodable {
     let metadata: Metadata
 }
 
-/// Dev-gated `@MainActor` coordinator for sandboxed Aztec Private Alpha (non-eager `ifInitialized`).
+/// `@MainActor` coordinator for sandboxed Aztec Private (Testnet Alpha & Local Sandbox; Mainnet compile-locked off).
 @MainActor @Observable
 final class AztecWallet {
     private nonisolated static let maxInspectRequestBytes = 16_384
@@ -156,6 +155,12 @@ final class AztecWallet {
     private(set) var p256LocalKeyMissing = false
     private(set) var torBootstrapping = false
     private(set) var cachedDebugHelperReady = false
+    private(set) var zkMoneyBusy = false
+    private(set) var zkMoneyHandleLookup: ZkMoneyHandleLookup?
+    private(set) var zkMoneyOxideStatus: ZkMoneyOxideVerification?
+    private(set) var zkMoneyInspectedLink: ZkMoneyInspectedLink?
+    private(set) var zkMoneyRequestLink: String?
+    var zkMoneyError: String?
     var lastError: String?
 
     @ObservationIgnored private let vault = AztecWalletVault()
@@ -314,6 +319,12 @@ final class AztecWallet {
         balances = nil
         authWits = []
         paymentRequest = nil
+        zkMoneyBusy = false
+        zkMoneyHandleLookup = nil
+        zkMoneyOxideStatus = nil
+        zkMoneyInspectedLink = nil
+        zkMoneyRequestLink = nil
+        zkMoneyError = nil
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         if let eng = engine {
             engine = nil
@@ -335,7 +346,7 @@ final class AztecWallet {
             stillValid: { [weak self] in
                 guard let self else { return false }
                 return self.transportDecision == .torRequired && self.sessionGen == gen
-                    && (self.busy || self.engine != nil || Launch.supervisor.runtimePacks.state(for: .aztec).isBusy)
+                    && (self.busy || self.zkMoneyBusy || self.engine != nil || Launch.supervisor.runtimePacks.state(for: .aztec).isBusy)
             },
             onConnected: { [weak self] in self?.torBootstrapping = false },
             onError: { [weak self] _ in self?.torBootstrapping = false }
@@ -344,9 +355,119 @@ final class AztecWallet {
     }
 
     func stopTemporaryPackTorIfIdle() {
-        guard engine == nil, !busy, !Launch.supervisor.runtimePacks.state(for: .aztec).isBusy else { return }
+        guard engine == nil, !busy, !zkMoneyBusy, !Launch.supervisor.runtimePacks.state(for: .aztec).isBusy else { return }
         torLauncher.stop()
         torBootstrapping = false
+    }
+
+    func clearZkMoneyInspectedLink() {
+        zkMoneyInspectedLink = nil
+        zkMoneyError = nil
+    }
+
+    func clearZkMoneyRequestLink() { zkMoneyRequestLink = nil }
+
+    func inspectZkMoneyLink(_ raw: String) {
+        zkMoneyError = nil
+        zkMoneyInspectedLink = nil
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            zkMoneyError = "Paste a https://wallet.zk.money/request#… or /paylink#… link."
+            return
+        }
+        guard let parsed = ZkMoneyLinkCodec.inspect(urlString: trimmed) else {
+            zkMoneyError = "Not a valid zk.money payment request or paylink URL."
+            return
+        }
+        zkMoneyInspectedLink = parsed
+    }
+
+    func generateZkMoneyRequestLink(handle: String, amountDecimal: String, note: String) {
+        zkMoneyError = nil
+        zkMoneyRequestLink = nil
+        guard let cleanTag = ZkMoneyTagCodec.normalize(handle) else {
+            zkMoneyError = "Enter a valid zk.money handle (e.g. alice.zk.money)."
+            return
+        }
+        guard let atomic = AztecAmountFormatter.parseDecimalToAtomic(amountDecimal, decimals: 18) else {
+            zkMoneyError = "Enter a valid positive DAI amount."
+            return
+        }
+        guard let link = ZkMoneyLinkCodec.encodeV3RequestLink(
+            requesterTag: cleanTag,
+            amountAtomic: atomic,
+            tokenDecimals: 18,
+            tokenSymbol: "DAI",
+            tokenAddress: ZkMoneyProfile.daiL2Address,
+            networkId: "mainnet",
+            requesterAddress: account?.accountAddress,
+            note: note
+        ) else {
+            zkMoneyError = "Could not encode zk.money payment request link."
+            return
+        }
+        zkMoneyRequestLink = link
+    }
+
+    func resolveZkMoneyHandle(_ raw: String) async {
+        guard !zkMoneyBusy else { return }
+        zkMoneyError = nil
+        zkMoneyHandleLookup = nil
+        guard online else {
+            zkMoneyError = AztecWalletError.offline.localizedDescription
+            return
+        }
+        let gen = sessionGen
+        zkMoneyBusy = true
+        defer {
+            if sessionGen == gen { zkMoneyBusy = false }
+            stopTemporaryPackTorIfIdle()
+        }
+        do {
+            let (session, cleanup, rpcURL) = try await makeZkMoneyTorL1Session()
+            defer { cleanup() }
+            let lookup = try await ZkMoneyL1Client.resolveHandle(raw, rpcURL: rpcURL, session: session)
+            guard sessionGen == gen else { return }
+            zkMoneyHandleLookup = lookup
+        } catch {
+            if sessionGen == gen { zkMoneyError = error.localizedDescription }
+        }
+    }
+
+    func verifyOxideEnclaveAndPortal() async {
+        guard !zkMoneyBusy else { return }
+        zkMoneyError = nil
+        guard online else {
+            zkMoneyError = AztecWalletError.offline.localizedDescription
+            return
+        }
+        let gen = sessionGen
+        zkMoneyBusy = true
+        defer {
+            if sessionGen == gen { zkMoneyBusy = false }
+            stopTemporaryPackTorIfIdle()
+        }
+        do {
+            let (session, cleanup, rpcURL) = try await makeZkMoneyTorL1Session()
+            defer { cleanup() }
+            let status = try await ZkMoneyL1Client.verifyOxideEnclaveAndPortal(rpcURL: rpcURL, session: session)
+            guard sessionGen == gen else { return }
+            zkMoneyOxideStatus = status
+        } catch {
+            if sessionGen == gen { zkMoneyError = error.localizedDescription }
+        }
+    }
+
+    private func makeZkMoneyTorL1Session() async throws -> (URLSession, @Sendable () -> Void, URL) {
+        guard let rpcURL = AztecBrokerPolicy.allowsBrokerURL(
+            ZkMoneyProfile.defaultMainnetL1RpcURL, network: .testnet, decision: transportDecision
+        ) else {
+            throw AztecWalletError.offline
+        }
+        let torRoute = try await runtimePackTransport()
+        guard case .torUnixSocket = torRoute else { throw AztecWalletError.offline }
+        let built = try await RuntimePackManager.makeSessionAsync(for: torRoute, delegate: CloakNoRedirectDelegate.shared)
+        return (built.session, built.cleanup, rpcURL)
     }
 
     func installRuntimePack() async {
@@ -433,12 +554,55 @@ final class AztecWallet {
         struct InspectP: Encodable { let raw: String }
         await runAccountOp { eng, opID in
             inspectedRequest = nil
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { throw Self.fail("invalid_params", "Paste a payment link or Aztec address.") }
-            guard trimmed.utf8.count <= Self.maxInspectRequestBytes else {
+            var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { throw Self.fail("invalid_params", "Paste a payment link, zk.money handle, or Aztec address.") }
+            guard candidate.utf8.count <= Self.maxInspectRequestBytes else {
                 throw Self.fail("invalid_params", "Payment link exceeds the 16 KiB limit.")
             }
-            let inspected: AztecInspectedRequest = try await eng.call(.InspectRequest, params: InspectP(raw: trimmed))
+            if let zkLink = ZkMoneyLinkCodec.inspect(urlString: candidate) {
+                zkMoneyInspectedLink = zkLink
+                switch zkLink {
+                case .paylink(let pl):
+                    guard activeOpID == opID else { return }
+                    inspectedRequest = AztecInspectedRequest(
+                        valid: true,
+                        requiresPublicHandshake: false,
+                        kind: "zkmoney_bearer_claim_link",
+                        recipient: nil,
+                        tokenAddress: ZkMoneyProfile.daiL2Address,
+                        amountAtomic: nil,
+                        memoSanitizedPlainText: nil,
+                        warning: "Decoded zk.money \(pl.paylinkType) bearer escrow (rollup \(pl.rollupVersion), \(pl.rollupMatchesV6 ? "matches v6" : "different rollup")). Raw claim secret stays unstored; claiming requires the active Aztec prover pack.",
+                        expired: false,
+                        networkMismatch: !pl.rollupMatchesV6
+                    )
+                    return
+                case .request(let req):
+                    if let addr = req.requesterAddress, addr.count == 66 {
+                        candidate = addr
+                    } else if online {
+                        let (session, cleanup, rpcURL) = try await makeZkMoneyTorL1Session()
+                        defer { cleanup() }
+                        if case .resolved(_, _, _, let l2, _, _, true) = try await ZkMoneyL1Client.resolveHandle(req.requesterTag, rpcURL: rpcURL, session: session) {
+                            candidate = l2
+                        }
+                    }
+                }
+            } else if candidate.lowercased().hasSuffix(".zk.money") || candidate.hasPrefix("@") {
+                guard online else { throw AztecWalletError.offline }
+                let (session, cleanup, rpcURL) = try await makeZkMoneyTorL1Session()
+                defer { cleanup() }
+                switch try await ZkMoneyL1Client.resolveHandle(candidate, rpcURL: rpcURL, session: session) {
+                case .resolved(_, _, _, let l2, _, _, let current):
+                    guard current else {
+                        throw Self.fail("stale_rollup", "This zk.money handle is registered on an older Aztec rollup.")
+                    }
+                    candidate = l2
+                case .available(_, let handle, _):
+                    throw Self.fail("handle_not_found", "\(handle) is not registered on zk.money yet.")
+                }
+            }
+            let inspected: AztecInspectedRequest = try await eng.call(.InspectRequest, params: InspectP(raw: candidate))
             guard activeOpID == opID else { return }
             inspectedRequest = inspected
         }
@@ -670,7 +834,7 @@ final class AztecWallet {
             guard sessionGen == gen, routeEpoch == epoch, online else { throw AztecWalletError.stopped }
             provingStageLabel = balances?.proverActive == true
                 ? "Simulating & generating Apple Silicon proof…"
-                : "Checking local PXE + Barretenberg prover…"
+                : "Checking local Aztec prover runtime…"
             let signed = try await eng.authorizeAndSign(
                 reviewId: prepared.reviewId,
                 proposalDigest: prepared.proposalDigest,
@@ -871,4 +1035,3 @@ final class AztecWallet {
         }
     }
 }
-#endif

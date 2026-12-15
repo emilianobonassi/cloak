@@ -9,9 +9,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case railgun = "RAILGUN"
     case zcash = "Zcash (ZEC)"
     case pqaiEthereum = "PQAI Ethereum"
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-    case aztec = "Aztec (Dev)"
-    #endif
+    case aztec = "Aztec"
     case tacit = "Tacit"
     case seal = "SEAL (Sepolia)"
     case zama = "Zama"
@@ -29,9 +27,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .privacyPools, .railgun: "evm"
         case .zcash: "zcash"
         case .pqaiEthereum: "pqai"
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: "aztec"
-        #endif
         case .tacit: "tacit"
         case .seal: "seal"
         case .zama: "zama"
@@ -45,9 +41,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .railgun: "private.railgun"
         case .zcash: "private.zcash"
         case .pqaiEthereum: "private.pqai"
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: "private.aztec"
-        #endif
         case .tacit: "private.tacit"
         case .seal: "private.seal"
         case .zama: "private.zama"
@@ -106,7 +100,6 @@ enum PrivateFundsLifecycle {
                 PqaiEthereumSession.ifInitialized?.stopForQuit()
             }
         ))
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         coordinator.registerAdapter(.init(
             id: "aztec",
             deactivate: { _ in
@@ -119,7 +112,6 @@ enum PrivateFundsLifecycle {
                 AztecWallet.ifInitialized?.stopForQuit()
             }
         ))
-        #endif
         coordinator.registerAdapter(.init(
             id: "zama",
             deactivate: { _ in

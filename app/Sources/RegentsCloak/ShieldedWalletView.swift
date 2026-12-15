@@ -91,10 +91,8 @@ struct ShieldedWalletView: View {
                 onSelectRail: { rail = $0 },
                 onExternalURL: { confirmExternalURL = $0 }
             )
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec:
-            AztecWalletView()
-        #endif
+            AztecWalletView(onOpenEvmWallet: { rail = .privacyPools })
         case .tacit:
             TacitWorkspaceView()
         case .seal:
@@ -164,9 +162,7 @@ private struct PrivateRailIcon: View {
         case .railgun: .railgun
         case .zcash: .zcash
         case .pqaiEthereum: nil
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: .aztec
-        #endif
         case .tacit: .tacit
         case .seal: .seal
         case .zama: nil
@@ -205,9 +201,7 @@ private struct PrivateFundsSidebar: View {
                 sidebarButton(.pqaiEthereum)
                 sidebarButton(.tacit)
                 sidebarButton(.seal)
-                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                 sidebarButton(.aztec)
-                #endif
                 sidebarButton(.zama)
             }
             .padding(10)
@@ -328,18 +322,14 @@ private struct PrivateFundsOverviewView: View {
                 subtitle: "Confidential tokens — encrypted amounts with Cloak review, Access view, and agent proposals (addresses stay public).",
                 websiteURL: URL(string: "https://docs.zama.org")
             ),
-        ]
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        items.append(
             PrivateRailCatalogItem(
                 rail: .aztec,
-                badge: "Dev Alpha · Tor",
+                badge: "Testnet & Sandbox · Tor",
                 badgeColor: .purple,
-                subtitle: "Sandboxed Aztec v6 private notes, BN254 UltraHonk, and single-use receive requests over Tor.",
-                websiteURL: URL(string: "https://docs.aztec.network")
-            )
-        )
-        #endif
+                subtitle: "Native zk.money handles & paylinks, Oxide enclave verification, and sandboxed Aztec v6 private notes over Tor.",
+                websiteURL: URL(string: "https://wallet.zk.money")
+            ),
+        ]
         return items
     }()
 

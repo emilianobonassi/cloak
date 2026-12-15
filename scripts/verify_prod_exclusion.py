@@ -6,7 +6,10 @@ Verifies that a production `Cloak.app` contains:
    or unshipped JS SDK bundles, Node/Bun worker runtimes, or Groth16/ZK proving artifacts
    (`.zkey`, `.wasm`, `.r1cs`, `.ptau`, `.circom`) anywhere inside the bundle.
 2. Zero unexpected dynamic library links (`otool -L`) to node/bun/rapidsnark/lean dev runtimes.
-Note: `cloak-wallet` and `Shielded-Wallet-Notices.txt` are intentionally shipped in v0.9.0+ Anon Funds.
+Note: `cloak-wallet`, `Shielded-Wallet-Notices.txt`, and public Aztec Sandbox/Testnet UI/engine
+symbols + `aztec.png` logo are intentionally shipped in v0.11.2+ Private; optional runtime packs
+(`cloak-aztec-helper`, `barretenberg`, `aztec-pxe`, `@aztec-labs`, `@aztec-foundation`,
+`anon_funds_aztec`, `bb`, `bn254_g1.dat`) and `cloak_aztec_mainnet_audited` remain strictly forbidden.
 """
 
 from __future__ import annotations
@@ -24,7 +27,6 @@ FORBIDDEN_FILENAME_EXACT = {
     "cloak-pq-frames",
     "cloak-lean-bench",
     "cloak-aztec-helper",
-    "aztec.png",
     "cloak-seal-helper",
     "seal",
     "seal-cli",
@@ -79,7 +81,7 @@ FORBIDDEN_DYLIB_RE = re.compile(
 )
 
 FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
-    rb"(cloak_dev_private_funds|dev-private-funds|cloak-aztec-helper|@aztec-labs|@aztec-foundation|barretenberg|aztec-pxe|AztecWalletView|AztecWalletEngine|cloak_aztec_mainnet_audited|cloak_seal_helper|cloak_seal_mainnet_audited|cloak_zama_mainnet_audited)",
+    rb"(cloak_dev_private_funds|dev-private-funds|cloak-aztec-helper|@aztec-labs|@aztec-foundation|barretenberg|aztec-pxe|cloak_aztec_mainnet_audited|cloak_seal_helper|cloak_seal_mainnet_audited|cloak_zama_mainnet_audited)",
     re.IGNORECASE,
 )
 DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}

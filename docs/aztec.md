@@ -1,13 +1,14 @@
-# Aztec Private Rail (Dev-Preview)
+# Aztec Private Rail (Testnet & Sandbox)
 
-## Compile-Time Release Exclusion Gate
+## Release Boundary & Mainnet Compile Lock
 
-All Aztec Private UI and mainnet activation paths are strictly compile-time gated and compiled **out** of production releases:
+Aztec Private (**Testnet Alpha** and **Local Sandbox**) ships in public Private Funds on macOS with strict custody, sandbox, and Mainnet safety gates:
 
-- **macOS Swift UI (`RegentsCloak`):** `#if DEBUG || CLOAK_SHIELDED_WALLET_DEV` (`AztecWallet.swift`, `AztecWalletView.swift`, `PrivateFundsLifecycle.swift`, `SettingsChrome.swift`, `ShieldedWalletView.swift`).
-- **Mainnet compile lock (`CloakChat` & `cloak-aztec-helper`):** `#if CLOAK_AZTEC_MAINNET_AUDITED` (`false` in Alpha/Beta) and Rust `option_env!("CLOAK_AZTEC_MAINNET_AUDITED")` — zero runtime environment-variable unlock.
-- **Release verification:**
-  - `scripts/verify_prod_exclusion.py` rejects any shipped `Cloak.app` bundle containing `cloak-aztec-helper`, `bb`, `bn254_g1.dat`, `anon_funds_aztec`, `@aztec-*`, `barretenberg`, or `aztec-pxe`.
+- **Public macOS UI & Engine (`RegentsCloak` & `CloakChat`):** Compiled into Stable and Beta `Cloak.app` for **Testnet Alpha**, **Local Sandbox**, and native **`zk.money`** (`aztec-labs-eng/zkmoney-public` `prod-v6` / Oxide `dab3d38be`) read-only handle lookup (`yourname.zk.money` via L1 `NameRegistry` + `AccountMetadataRegistry` over Tor), CBOR paylink/payment-request inspection & v3 request generation, DAI/USDC/USDT → Private DAI funding quotes (`< $2,500` early-launch guidance, `$5,000` policy limit), and live Oxide AWS Nitro Enclave `TeeRegistry.PCR0_HASH()` verification (`AztecWalletEngine.swift`, `AztecZkMoney.swift`, `AztecWallet.swift`, `AztecWalletView.swift`, `PrivateFundsLifecycle.swift`, `SettingsChrome.swift`, `ShieldedWalletView.swift`).
+- **Runtime pack staging (`app/manifest.py`, `app/build.sh`, `app/release.sh`):** Optional `anon_funds_aztec` pack (`cloak-aztec-helper`, Apple Silicon `bb`, BN254 CRS) is staged and notarized outside `Cloak.app` and pinned by SHA-256 into `Contents/Resources/manifest.json` so users can install over Tor on demand.
+- **Mainnet compile lock (`CloakChat` & `cloak-aztec-helper`):** `#if CLOAK_AZTEC_MAINNET_AUDITED` (`false` in Stable/Beta) and Rust `option_env!("CLOAK_AZTEC_MAINNET_AUDITED")` — zero runtime environment-variable unlock.
+- **Release bundle exclusion verification:**
+  - `scripts/verify_prod_exclusion.py` rejects any shipped `Cloak.app` bundle containing `cloak-aztec-helper`, `bb`, `bn254_g1.dat`, `anon_funds_aztec`, `@aztec-labs`, `@aztec-foundation`, `barretenberg`, `aztec-pxe`, `cloak_aztec_mainnet_audited`, `.wasm`, `.zkey`, `node`/`bun`/`deno`, or `cloak-wallet-testchain`.
   - `scripts/build_cloak_ffi.sh` blocks `Aztec` symbols from release `libcloak_ffi.a`.
 
 ## External Helper & Sandbox Boundary
@@ -21,7 +22,7 @@ Aztec custody and proving live in a separate Rust workspace (`cloak-aztec-helper
   - Communicates over line-delimited stdio JSON-RPC v1 (`schemaVersion: 1`) with 64 KiB `Darwin.poll`/`Darwin.read` + `Darwin.memset_s` buffer zeroization and `SIGTERM` + 250 ms `SIGKILL` teardown on lock/cancel/quit.
 - **Host-Brokered Networking (`AztecBrokerPolicy` & `AztecBrokerHTTP`):**
   - All external HTTP/RPC traffic is brokered by Cloak over an isolated per-wallet Tor circuit (`SingleFlightTorLauncher`) with session-level `CloakNoRedirectDelegate.shared`, `URLSession.cloakBoundedData(for:maxBytes: 12 MiB)`, and explicit `300...399` `redirect_blocked` refusal (loopback `.sandbox` sessions additionally set `connectionProxyDictionary = [:]`).
-  - Blocks all network actions when `SecurityProfile == .localOnly` or `offlineSessionEnforced == true`.
+  - Blocks all network requests when `SecurityProfile == .localOnly` or `offlineSessionEnforced == true`.
   - Blocks canonical and non-canonical IPv4/IPv6/DNS SSRF targets (loopback HTTP `http://127.0.0.1` permitted strictly on `.sandbox` when online).
   - Enforces allowlisted broker roles (`aztec_sync`, `aztec_submit`, `aztec_fpc`, `aztec_l1_read`, `aztec_l1_submit`), HTTP methods (`GET`/`POST`), and active `opId` binding.
 
@@ -38,9 +39,9 @@ Aztec custody and proving live in a separate Rust workspace (`cloak-aztec-helper
    - Untrusted payment memos are sanitized of ASCII controls / BiDi overrides and rendered via `Text(verbatim:)`.
    - Fee rail defaults to `private_fpc`; `native_fee_juice` and public `non_interactive_handshake()` require explicit opt-in toggles and a *"Who can see this?"* review sheet before Touch ID (`OwnerAuth`, `bypassGrace: true`) and per-session HMAC-SHA256 `v1:` approval signing.
    - Unloads loaded local LLM models (`beforeProving`) before proving to preserve macOS unified memory headroom.
-4. **BN254 & Public L1 `Olla` Boundary:**
+4. **BN254 & Public L1 Token Boundary:**
    - Displays a persistent BN254 advisory (Aztec UltraHonk uses BN254; keep shielded balances modest).
-   - Public L1 `Olla` is strictly excluded from Private Funds.
+   - Non-shielded public L1 ecosystem tokens remain outside Private Funds.
 
 ## Local Dev Preview (`DEBUG` Builds)
 

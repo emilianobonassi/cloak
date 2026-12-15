@@ -280,7 +280,7 @@ fragment = {
     "runtime_packs": [
         {
             "id": "anon_funds_aztec",
-            "title": "Aztec Private Runtime (Dev Preview)",
+            "title": "Aztec Private Runtime (Testnet & Sandbox)",
             "summary": "Sandboxed cloak-aztec-helper, native Apple Silicon Barretenberg prover, and SHA-256-pinned BN254 Chonk CRS.",
             "archive_url": archive_url,
             "archive_size": int(archive_size),
