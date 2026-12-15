@@ -2581,6 +2581,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] is_remote: bool,
                 security_profile: Option<SecurityProfile>,
                 #[serde(default)] offline_session_enforced: Option<bool>,
+                require_tor: Option<bool>,
                 tor_socks_port: Option<u16>,
                 tor_socks_unix_path: Option<String>,
                 #[serde(default)] private_corpus: Vec<[String; 2]>
@@ -2612,6 +2613,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 is_remote: p.is_remote,
                 security_profile: eff_sp,
                 offline_session_enforced: eff_off,
+                require_tor: p.require_tor,
                 tor_socks_port: p.tor_socks_port,
                 tor_socks_unix_path: p.tor_socks_unix_path,
                 private_corpus: corpus,

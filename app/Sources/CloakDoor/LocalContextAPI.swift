@@ -632,6 +632,7 @@ enum LocalContextAPI {
                 if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
                 if op == "imd.mcp_call" { payload["viaTor"] = snapshot.tokenTor }
+                else { payload["requireTor"] = snapshot.tokenTor }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
                 let probe: String?
                 if op == "imd.mcp_call", name == "cloak_imd_draft_request" {

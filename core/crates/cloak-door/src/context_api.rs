@@ -546,6 +546,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 is_remote,
                                 security_profile: profile,
                                 offline_session_enforced: offline,
+                                require_tor: None,
                                 tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
                                 tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
                                 private_corpus,

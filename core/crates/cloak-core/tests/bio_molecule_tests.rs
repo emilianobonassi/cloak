@@ -797,12 +797,14 @@ fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
     // SM-I8: Stale offline_session_enforced=true in science/config.json must not brick MCP when live ctx is online PrivateCloud.
     ctrl.config.offline_session_enforced = true;
     ctrl.config.privacy_profile = SciencePrivacyProfile::LocalOnly;
+    ctrl.config.require_tor = false;
     ctrl.save_config().unwrap();
     let online_ctx = ScienceMcpContext {
         caller_label: Some("claude-code".into()),
         is_remote: false,
         security_profile: Some(SecurityProfile::PrivateCloud),
         offline_session_enforced: Some(false),
+        require_tor: Some(false),
         ..Default::default()
     };
     let preview = dispatch_science_mcp_tool_with_context(
@@ -813,4 +815,45 @@ fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
     )
     .unwrap();
     assert_eq!(preview["mode"], json!("literatureEvidenceOnly"));
+
+    // Watchdog P1 #2: PrivateCloud + require_tor=true (either persisted in config.json or live ctx.require_tor=Some(true))
+    // with no Tor socket MUST fail with TorRequired instead of silently permitting clearnet.
+    ctrl.config.offline_session_enforced = false;
+    ctrl.config.require_tor = true;
+    ctrl.save_config().unwrap();
+    let persisted_tor_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        require_tor: None,
+        ..Default::default()
+    };
+    let tor_err_persisted = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &persisted_tor_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(tor_err_persisted.1, "tor_required");
+
+    ctrl.config.require_tor = false;
+    ctrl.save_config().unwrap();
+    let live_tor_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        require_tor: Some(true),
+        ..Default::default()
+    };
+    let tor_err_live = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &live_tor_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(tor_err_live.1, "tor_required");
 }

@@ -2776,6 +2776,7 @@ pub struct ScienceMcpContext {
     pub is_remote: bool,
     pub security_profile: Option<SecurityProfile>,
     pub offline_session_enforced: Option<bool>,
+    pub require_tor: Option<bool>,
     pub tor_socks_port: Option<u16>,
     pub tor_socks_unix_path: Option<String>,
     pub private_corpus: Vec<(String, String)>,
@@ -2886,14 +2887,21 @@ pub fn dispatch_science_mcp_tool_with_context(
         .clone()
         .or_else(|| ctrl.config.tor_socks_unix_path.clone());
     ctrl.sync_runtime_gate(eff_sp, eff_off, eff_port, eff_unix);
-    if ctx.security_profile.is_some() || ctx.offline_session_enforced.is_some() {
-        ctrl.config.privacy_profile = if eff_off || eff_sp == SecurityProfile::LocalOnly {
-            SciencePrivacyProfile::LocalOnly
-        } else {
-            SciencePrivacyProfile::ResearchNetwork
-        };
-        ctrl.config.allow_anon_public_reads = !eff_off && eff_sp != SecurityProfile::LocalOnly;
-        ctrl.config.require_tor = eff_sp != SecurityProfile::PrivateCloud || eff_off;
+    if ctx.security_profile.is_some()
+        || ctx.offline_session_enforced.is_some()
+        || ctx.require_tor.is_some()
+    {
+        if ctx.security_profile.is_some() || ctx.offline_session_enforced.is_some() {
+            ctrl.config.privacy_profile = if eff_off || eff_sp == SecurityProfile::LocalOnly {
+                SciencePrivacyProfile::LocalOnly
+            } else {
+                SciencePrivacyProfile::ResearchNetwork
+            };
+            ctrl.config.allow_anon_public_reads = !eff_off && eff_sp != SecurityProfile::LocalOnly;
+        }
+        ctrl.config.require_tor = (eff_sp != SecurityProfile::PrivateCloud)
+            || eff_off
+            || ctx.require_tor.unwrap_or(ctrl.config.require_tor);
     }
     let actor = ctx.caller_label.as_deref();
     let out = match name {

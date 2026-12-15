@@ -695,6 +695,43 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(nbSnap.dirtyTransientOutputsLost == false)
         #expect(nbSnap.executionHistory.first?.exitStatus == "running")
 
+        // Watchdog P1 #1: notebooks.interrupt clears active_run_id and records interrupted status.
+        struct InterruptReq: Encodable { let dataDir, documentId: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.interrupt", params: InterruptReq(dataDir: dir.path, documentId: doc.documentId))
+        let snapAfterStop: SnapOut = try CloakFFI.invoke("notebooks.snapshot", params: ["dataDir": dir.path])
+        let nbStopped = try #require(snapAfterStop.notebooks.first(where: { $0.documentId == doc.documentId }))
+        #expect(nbStopped.executionHistory.first?.exitStatus == "interrupted_by_user")
+
+        // Watchdog P1 #2: science.mcp_call respects live requireTor=true under privateCloud without Tor socket.
+        struct ScienceMcpReq: Encodable {
+            let dataDir, name, securityProfile: String
+            let offlineSessionEnforced, requireTor: Bool
+            let arguments: [String: String]
+        }
+        struct BioResOut: Decodable { let mode: String }
+        do {
+            let _: BioResOut = try CloakFFI.invoke("science.mcp_call", params: ScienceMcpReq(
+                dataDir: dir.path,
+                name: "cloak_bio_research",
+                securityProfile: "privateCloud",
+                offlineSessionEnforced: false,
+                requireTor: true,
+                arguments: ["question": "Summarize published senolytics endpoints", "queryKind": "papers"]
+            ))
+            Issue.record("Expected requireTor=true under privateCloud without Tor socket to fail with tor_required")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "tor_required")
+        }
+        let directOk: BioResOut = try CloakFFI.invoke("science.mcp_call", params: ScienceMcpReq(
+            dataDir: dir.path,
+            name: "cloak_bio_research",
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false,
+            requireTor: false,
+            arguments: ["question": "Summarize published senolytics endpoints", "queryKind": "papers"]
+        ))
+        #expect(directOk.mode == "literatureEvidenceOnly")
+
         // SM-I9: Hub preview -> mutate dep -> hub_propose_publish with stale expectedPayloadSha256 throws.
         struct PreviewReq: Encodable { let dataDir, documentId, hubUrl, remoteProject, securityProfile: String; let offlineSessionEnforced: Bool }
         struct PreviewOut: Decodable { let payloadSha256: String; let readyForPublish: Bool }

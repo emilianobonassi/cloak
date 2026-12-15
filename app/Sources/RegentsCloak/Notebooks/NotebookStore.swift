@@ -94,16 +94,17 @@ private final class NotebookProcessGuard: @unchecked Sendable {
         let descendants = rootPID > 0 ? descendantPIDs(of: rootPID) : []
         for child in descendants.reversed() { _ = Darwin.kill(child, SIGTERM) }
         if p.isRunning { p.terminate() } else if rootPID > 0 { _ = Darwin.kill(rootPID, SIGTERM) }
-        let escalate = {
+        let escalate: @Sendable () -> Void = {
             for _ in 0..<10 {
+                let rootAlive = rootPID > 0 && Darwin.kill(rootPID, 0) == 0
                 let anyChildAlive = descendants.contains { Darwin.kill($0, 0) == 0 }
-                if !p.isRunning && !anyChildAlive { return }
+                if !rootAlive && !anyChildAlive { return }
                 Darwin.usleep(25_000)
             }
             for child in descendants.reversed() {
                 if Darwin.kill(child, 0) == 0 { _ = Darwin.kill(child, SIGKILL) }
             }
-            if p.isRunning, rootPID > 0 { _ = Darwin.kill(rootPID, SIGKILL) }
+            if rootPID > 0 && Darwin.kill(rootPID, 0) == 0 { _ = Darwin.kill(rootPID, SIGKILL) }
         }
         if synchronous {
             escalate()
@@ -245,7 +246,7 @@ final class NotebookStore {
         guard let spec = activeLaunchSpec,
               settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud else { return }
         let activeDoc = snapshot?.notebooks.first { $0.documentId == spec.documentId }
-        if let activeDoc, activeDoc.networkPolicy != .off {
+        if activeDoc == nil || activeDoc?.networkPolicy != .off {
             stopActiveSession()
             setNotice("Stopped notebook session because offline or local-only mode was turned on.")
         }
@@ -359,7 +360,7 @@ final class NotebookStore {
                 || cur?.runtimeKind != runtime.rawValue
                 || cur?.networkPolicy != network
             if trust == .sourceOnly || changed {
-                stopActiveSession()
+                await stopActiveSessionAndSync()
             }
         }
         let netVal: Any = switch network {
@@ -532,7 +533,7 @@ final class NotebookStore {
             return
         }
         let ctx = await buildHubDisclosureContext(docID: docID)
-        var args: [String: Any] = [
+        let args: [String: Any] = [
             "documentId": docID,
             "securityProfile": settings.effectiveSecurityProfile.rawValue,
             "offlineSessionEnforced": settings.offlineSessionEnforced,
@@ -604,7 +605,7 @@ final class NotebookStore {
     }
 
     func launchEmbeddedEditor(docID: String, readOnlyApp: Bool = false) async {
-        stopActiveSession()
+        await stopActiveSessionAndSync()
         runtimeSetupSpec = nil
         noticeText = nil
         launchGeneration &+= 1
@@ -675,7 +676,7 @@ final class NotebookStore {
                 ], preserveError: true)
                 await loadSnapshot(selecting: selectedNotebookID)
             } else if proc.isRunning {
-                stopActiveSession()
+                await stopActiveSessionAndSync()
                 setError("Notebook took too long to start locally on 127.0.0.1:\(spec.port). Try clicking Run again.")
             } else {
                 activeLaunchSpec = nil
@@ -875,18 +876,43 @@ final class NotebookStore {
     }
 
     func interruptActiveRun(docID: String) async {
-        stopActiveSession()
+        stopActiveSession(markInterrupted: false)
         if let _: NotebookDocumentDTO = await call("notebooks.interrupt", ["documentId": docID]) {
             setNotice("Stopped notebook. Your file is saved.")
             await loadSnapshot(selecting: docID)
         }
     }
 
-    func stopActiveSession() {
+    func stopActiveSession(markInterrupted: Bool = true) {
+        let stoppedDocID = activeLaunchSpec?.documentId
         launchGeneration &+= 1
         activeEditorURL = nil
         activeLaunchSpec = nil
         procGuard.terminate()
+        if markInterrupted, let stoppedDocID {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let _: NotebookDocumentDTO? = await self.call(
+                    "notebooks.interrupt",
+                    ["documentId": stoppedDocID],
+                    preserveError: true
+                )
+                await self.loadSnapshot(selecting: self.selectedNotebookID)
+            }
+        }
+    }
+
+    private func stopActiveSessionAndSync(markInterrupted: Bool = true) async {
+        let stoppedDocID = activeLaunchSpec?.documentId
+        stopActiveSession(markInterrupted: false)
+        if markInterrupted, let stoppedDocID {
+            let _: NotebookDocumentDTO? = await call(
+                "notebooks.interrupt",
+                ["documentId": stoppedDocID],
+                preserveError: true
+            )
+            await loadSnapshot(selecting: selectedNotebookID)
+        }
     }
 
     func handleWebViewRecovery(docID: String, reason: String) {
