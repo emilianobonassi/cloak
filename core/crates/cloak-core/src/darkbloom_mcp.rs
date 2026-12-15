@@ -657,9 +657,11 @@ mod tests {
         }
     }
 
+    type MockControlResponse = (&'static str, u16, String, Option<fn(&Value) -> bool>);
+
     fn spawn_mock_control(
         expected_token: &'static str,
-        responses: Vec<(&'static str, u16, String, Option<fn(&Value) -> bool>)>,
+        responses: Vec<MockControlResponse>,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
