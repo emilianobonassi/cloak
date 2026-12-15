@@ -17,18 +17,29 @@ public enum DarkbloomError: Error, Equatable, Sendable {
 }
 
 public enum DarkbloomAction: Equatable, Sendable {
-    case download(model: String), remove(model: String), cancel(operation: String), stop, link, accountSignIn
+    case download(model: String), remove(model: String), cancel(operation: String)
+    case switchModels([String]), stop, update, link, accountSignIn, autopilotPause, autopilotResume
+
+    private struct Payload: Encodable { let id, action: String; var model, operation: String?; var models: [String]? }
 
     public var body: Data {
-        var f = ["id": UUID().uuidString.lowercased()]
-        switch self {
-        case .download(let m): f["action"] = "download"; f["model"] = m
-        case .remove(let m): f["action"] = "remove"; f["model"] = m
-        case .cancel(let op): f["action"] = "cancel"; f["operation"] = op
-        case .stop: f["action"] = "stop"; case .link: f["action"] = "link"; case .accountSignIn: f["action"] = "account-signin"
+        let id = UUID().uuidString.lowercased()
+        let p: Payload = switch self {
+        case .download(let m): Payload(id: id, action: "download", model: m)
+        case .remove(let m): Payload(id: id, action: "remove", model: m)
+        case .cancel(let op): Payload(id: id, action: "cancel", operation: op)
+        case .switchModels(let ms): Payload(id: id, action: "switch", models: ms)
+        case .stop: Payload(id: id, action: "stop"); case .update: Payload(id: id, action: "update")
+        case .link: Payload(id: id, action: "link"); case .accountSignIn: Payload(id: id, action: "account-signin")
+        case .autopilotPause: Payload(id: id, action: "autopilot_pause"); case .autopilotResume: Payload(id: id, action: "autopilot_resume")
         }
-        return try! JSONEncoder().encode(f)
+        return try! JSONEncoder().encode(p)
     }
+}
+
+public struct DarkbloomRelease: Decodable, Equatable, Sendable {
+    public var version, publishedAt, notes: String?
+    public init(version: String? = nil, publishedAt: String? = nil, notes: String? = nil) { self.version = version; self.publishedAt = publishedAt; self.notes = notes }
 }
 
 public struct DarkbloomReasons: Equatable, Sendable {
@@ -58,46 +69,68 @@ private extension KeyedDecodingContainer {
 
 public struct DarkbloomSnapshot: Decodable, Equatable, Sendable {
     public var `protocol`: Int; public var version, state: String; public var linked: Bool
-    public var accountRevision, resourceRevision, providerStatus, catalogError: String?
+    public var accountRevision, resourceRevision, providerStatus, readiness, catalogError: String?
+    public var pair: Pair?; public var autopilot: Autopilot?
     public var models: [Model]; public var operations: [Operation]; public var memory: Memory
     public var endpoint: Endpoint?; public var link: Link?; public var account: Account?
     public var machine: Machine?; public var settings: Settings?; public var activity: Activity?
     public var metrics, stats: Metrics?
 
     public init(
-        protocol: Int = 1, version: String = "0.10.19", linked: Bool = false, accountRevision: String? = nil, resourceRevision: String? = nil,
+        protocol: Int = 1, version: String = "0.10.26", linked: Bool = false, accountRevision: String? = nil, resourceRevision: String? = nil,
         state: String = "stopped", providerStatus: String? = nil, models: [Model] = [], operations: [Operation] = [],
         memory: Memory = Memory(totalGb: 48, pinBudgetGb: 32), endpoint: Endpoint? = nil, link: Link? = nil, account: Account? = nil,
-        machine: Machine? = nil, settings: Settings? = nil, catalogError: String? = nil, activity: Activity? = nil, metrics: Metrics? = nil, stats: Metrics? = nil
+        machine: Machine? = nil, settings: Settings? = nil, catalogError: String? = nil, activity: Activity? = nil, metrics: Metrics? = nil, stats: Metrics? = nil,
+        readiness: String? = nil, pair: Pair? = nil, autopilot: Autopilot? = nil
     ) {
         self.protocol = `protocol`; self.version = version; self.linked = linked; self.accountRevision = accountRevision; self.resourceRevision = resourceRevision
-        self.state = state; self.providerStatus = providerStatus; self.models = models; self.operations = operations; self.memory = memory
-        self.endpoint = endpoint; self.link = link; self.account = account; self.machine = machine; self.settings = settings
-        self.catalogError = catalogError; self.activity = activity; self.metrics = metrics; self.stats = stats
+        self.state = state; self.providerStatus = providerStatus; self.readiness = readiness; self.pair = pair; self.autopilot = autopilot
+        self.models = models; self.operations = operations; self.memory = memory; self.endpoint = endpoint; self.link = link; self.account = account
+        self.machine = machine; self.settings = settings; self.catalogError = catalogError; self.activity = activity; self.metrics = metrics; self.stats = stats
     }
 
     public var liveMetrics: Metrics? { metrics ?? stats }
     public var providerName: String? { [machine?.name, settings?.name].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } }
 
-    public struct Activity: Decodable, Equatable, Sendable {
-        public var startedAt: Double?
-        public var requests, countedRequests, tokens, processedTokens, processedInputTokens, processedOutputTokens: Int?
-        public var earningsMicroUsd: UInt64?
-        public var resolvedRequests: Int? { requests ?? countedRequests }
-        public var resolvedTokens: Int? { processedOutputTokens ?? processedTokens ?? tokens }
+    public struct Pair: Decodable, Equatable, Sendable {
+        public var model, state: String?; public var leads: Bool?
+        public init(model: String? = nil, state: String? = nil, leads: Bool? = nil) { self.model = model; self.state = state; self.leads = leads }
+    }
 
-        public init(startedAt: Double? = nil, requests: Int? = nil, countedRequests: Int? = nil, tokens: Int? = nil, processedTokens: Int? = nil, processedInputTokens: Int? = nil, processedOutputTokens: Int? = nil, earningsMicroUsd: UInt64? = nil) {
-            self.startedAt = startedAt; self.requests = requests; self.countedRequests = countedRequests; self.tokens = tokens
-            self.processedTokens = processedTokens; self.processedInputTokens = processedInputTokens; self.processedOutputTokens = processedOutputTokens; self.earningsMicroUsd = earningsMicroUsd
+    public struct Autopilot: Decodable, Equatable, Sendable {
+        public var enabled, paused: Bool; public var selected, pinned: [String]; public var phase: String?
+        public init(enabled: Bool = false, paused: Bool = false, selected: [String] = [], pinned: [String] = [], phase: String? = nil) {
+            self.enabled = enabled; self.paused = paused; self.selected = selected; self.pinned = pinned; self.phase = phase
+        }
+    }
+
+    public struct Activity: Decodable, Equatable, Sendable {
+        public struct ModelLoad: Decodable, Equatable, Sendable {
+            public var model, state: String; public var running, waiting: Int
+            public init(model: String, state: String, running: Int = 0, waiting: Int = 0) { self.model = model; self.state = state; self.running = running; self.waiting = waiting }
         }
 
-        private enum CodingKeys: String, CodingKey { case startedAt, requests, countedRequests, tokens, processedTokens, processedInputTokens, processedOutputTokens, earningsMicroUsd }
+        public var startedAt: Double?
+        public var requests, countedRequests, tokens, processedTokens, processedInputTokens, processedOutputTokens, cachedInputTokens: Int?
+        public var earningsMicroUsd: UInt64?; public var models: [ModelLoad]?
+        public var resolvedRequests: Int? { requests ?? countedRequests }
+        public var resolvedTokens: Int? { processedOutputTokens ?? processedTokens ?? tokens }
+        public var activeRequests: Int? { models.map { $0.reduce(0) { $0 + max(0, $1.running) } } }
+        public var waitingRequests: Int? { models.map { $0.reduce(0) { $0 + max(0, $1.waiting) } } }
+
+        public init(startedAt: Double? = nil, requests: Int? = nil, countedRequests: Int? = nil, tokens: Int? = nil, processedTokens: Int? = nil, processedInputTokens: Int? = nil, processedOutputTokens: Int? = nil, earningsMicroUsd: UInt64? = nil, cachedInputTokens: Int? = nil, models: [ModelLoad]? = nil) {
+            self.startedAt = startedAt; self.requests = requests; self.countedRequests = countedRequests; self.tokens = tokens
+            self.processedTokens = processedTokens; self.processedInputTokens = processedInputTokens; self.processedOutputTokens = processedOutputTokens
+            self.cachedInputTokens = cachedInputTokens; self.earningsMicroUsd = earningsMicroUsd; self.models = models
+        }
+
+        private enum CodingKeys: String, CodingKey { case startedAt, requests, countedRequests, tokens, processedTokens, processedInputTokens, processedOutputTokens, cachedInputTokens, earningsMicroUsd, models }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             startedAt = try? c.decode(Double.self, forKey: .startedAt)
             requests = c.flexInt(.requests); countedRequests = c.flexInt(.countedRequests); tokens = c.flexInt(.tokens)
-            processedTokens = c.flexInt(.processedTokens); processedInputTokens = c.flexInt(.processedInputTokens)
-            processedOutputTokens = c.flexInt(.processedOutputTokens); earningsMicroUsd = c.flexUInt64(.earningsMicroUsd)
+            processedTokens = c.flexInt(.processedTokens); processedInputTokens = c.flexInt(.processedInputTokens); processedOutputTokens = c.flexInt(.processedOutputTokens)
+            cachedInputTokens = c.flexInt(.cachedInputTokens); earningsMicroUsd = c.flexUInt64(.earningsMicroUsd); models = try? c.decode([ModelLoad].self, forKey: .models)
         }
     }
 
@@ -143,8 +176,8 @@ public struct DarkbloomSnapshot: Decodable, Equatable, Sendable {
     }
 
     public struct Memory: Decodable, Equatable, Sendable {
-        public var totalGb: Double; public var pinBudgetGb: Double?
-        public init(totalGb: Double, pinBudgetGb: Double? = nil) { self.totalGb = totalGb; self.pinBudgetGb = pinBudgetGb }
+        public var totalGb: Double; public var pinBudgetGb, activeGb: Double?
+        public init(totalGb: Double, pinBudgetGb: Double? = nil, activeGb: Double? = nil) { self.totalGb = totalGb; self.pinBudgetGb = pinBudgetGb; self.activeGb = activeGb }
     }
     public struct Endpoint: Decodable, Equatable, Sendable {
         public var baseUrl: String; public var authenticated: Bool
@@ -202,17 +235,28 @@ public struct DarkbloomSetup: Equatable, Sendable {
     public var job: Job?; public var listens, route: String?
     public init(job: Job? = nil, listens: String? = nil, route: String? = nil) { self.job = job; self.listens = listens; self.route = route }
 
-    public static func route(in toml: String) -> String? {
-        var local = false
+    public struct LocalConfig: Equatable, Sendable {
+        public var route: String?; public var meFirst: Bool?; public var meFirstIdleMinutes: Int?
+        public init(route: String? = nil, meFirst: Bool? = nil, meFirstIdleMinutes: Int? = nil) { self.route = route; self.meFirst = meFirst; self.meFirstIdleMinutes = meFirstIdleMinutes }
+    }
+
+    public static func localConfig(in toml: String) -> LocalConfig {
+        var local = false, cfg = LocalConfig()
         for line in toml.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
             if text.hasPrefix("[") { local = text == "[local]"; continue }
             let parts = text.split(separator: "=", maxSplits: 1)
-            guard local, parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "route" else { continue }
-            return parts[1].split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard local, parts.count == 2 else { continue }
+            let key = parts[0].trimmingCharacters(in: .whitespaces)
+            let value = parts[1].split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if key == "route" { cfg.route = value }
+            else if key == "me_first", value == "true" || value == "false" { cfg.meFirst = (value == "true") }
+            else if key == "me_first_idle_minutes" { cfg.meFirstIdleMinutes = Int(value) }
         }
-        return nil
+        return cfg
     }
+
+    public static func route(in toml: String) -> String? { localConfig(in: toml).route }
 
     public static func loopback(_ address: String) -> Bool { address == "127.0.0.1" || address == "::1" }
 }

@@ -10,14 +10,23 @@ struct DarkbloomMonitorSection: View {
     var body: some View {
         if let snapshot = mode.snapshot {
             let routableCount = snapshot.models.filter { $0.registration == "routable" }.count
-            let memoryUsed = snapshot.models.filter(\.loaded).compactMap(\.memoryGb).filter { $0.isFinite && $0 >= 0 }.reduce(0, +)
+            let autopilotPool = snapshot.models.filter { $0.registration == "autopilot" }.count
+            let estimatedMemory = snapshot.models.filter(\.loaded).compactMap(\.memoryGb).filter { $0.isFinite && $0 >= 0 }.reduce(0, +)
+            let memoryUsed = snapshot.memory.activeGb.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? estimatedMemory
             let live = snapshot.liveMetrics
+            let activeRequests = snapshot.activity?.activeRequests ?? live?.resolvedActive
+            let waitingRequests = snapshot.activity?.waitingRequests ?? 0
             Section("Live Monitor") {
                 LabeledContent("Health") {
                     if snapshot.state == "running" {
                         if mode.setup.job?.mode == .onlyMe { StatusPill("Healthy", .ready) }
                         else if routableCount > 0 {
                             HStack(spacing: 6) { StatusPill("Live", .ready); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
+                        } else if let ap = snapshot.autopilot, ap.enabled, snapshot.providerStatus == "online" {
+                            HStack(spacing: 6) {
+                                StatusPill(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready)
+                                if autopilotPool > 0 { Text("\(autopilotPool.formatted()) in pool").monospacedDigit().foregroundStyle(.secondary) }
+                            }
                         } else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention) }
                         else if let status = Self.cleanStatus(snapshot.providerStatus) { StatusPill(status, .attention) }
                         else { StatusPill("Joining", .working) }
@@ -43,7 +52,11 @@ struct DarkbloomMonitorSection: View {
                 if let tps = live?.resolvedTPS, tps.isFinite, tps >= 0 { LabeledContent("Throughput") { Text("\(tps, format: .number.precision(.fractionLength(1))) tokens/s").monospacedDigit() } }
                 if let served = live?.resolvedRequests ?? snapshot.activity?.resolvedRequests, served >= 0 {
                     LabeledContent("Requests") {
-                        if let active = live?.resolvedActive, active > 0 { Text("\(served.formatted()) (\(active.formatted()) active)").monospacedDigit() }
+                        let liveParts = [
+                            activeRequests.flatMap { $0 > 0 ? "\($0.formatted()) active" : nil },
+                            waitingRequests > 0 ? "\(waitingRequests.formatted()) waiting" : nil,
+                        ].compactMap(\.self)
+                        if !liveParts.isEmpty { Text("\(served.formatted()) (\(liveParts.joined(separator: ", ")))").monospacedDigit() }
                         else { Text(served.formatted()).monospacedDigit().foregroundStyle(.secondary) }
                     }
                 }
@@ -52,6 +65,9 @@ struct DarkbloomMonitorSection: View {
                 }
                 if let tokens = snapshot.activity?.resolvedTokens, tokens > 0 {
                     LabeledContent("Output Tokens") { Text(tokens.formatted()).monospacedDigit().foregroundStyle(.secondary) }
+                }
+                if let cached = snapshot.activity?.cachedInputTokens, cached > 0 {
+                    LabeledContent("Cached Prompt Tokens") { Text(cached.formatted()).monospacedDigit().foregroundStyle(.secondary) }
                 }
                 if let uptime = live?.uptimeSeconds, uptime.isFinite, uptime >= 0, uptime < 1e11 {
                     LabeledContent("Uptime") { Text(Duration.seconds(uptime).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated))).monospacedDigit().foregroundStyle(.secondary) }

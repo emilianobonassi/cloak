@@ -88,6 +88,7 @@ public final class DarkbloomMode {
     private var runtime = Runtime.looking; private var found: Darkbloom.Found?; private var failure: DarkbloomFailure?
     private var starting = false; private var asked: [String: String] = [:]
     public private(set) var snapshot: DarkbloomSnapshot?; public private(set) var pricing: DarkbloomPricing?
+    public private(set) var latestRelease: DarkbloomRelease?; public private(set) var checkingUpdate = false
     public private(set) var refreshingModels = false; public private(set) var modelRefreshError: String?
     public private(set) var cloudEarnings: DarkbloomCloudEarnings?; public private(set) var cloudEarningsError: String?
     public private(set) var refreshingEarnings = false; public private(set) var earningsUpdatedAt: Date?
@@ -106,7 +107,9 @@ public final class DarkbloomMode {
     @ObservationIgnored private var following: Task<Void, Never>?; @ObservationIgnored private var pricingTask: Task<Void, Never>?
     @ObservationIgnored private var capabilitiesTask: Task<Void, Never>?; @ObservationIgnored private var modelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var earningsTask: Task<Void, Never>?; @ObservationIgnored private var startTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseTask: Task<Void, Never>?; @ObservationIgnored private var releaseGeneration: UInt64 = 0
     @ObservationIgnored private var diagnosticTask: Task<Void, Never>?; @ObservationIgnored private var diagnosticGeneration: UInt64 = 0
+    @ObservationIgnored private var lastReleaseCheckedAt: Date?; @ObservationIgnored private var lastReleaseCheckedVersion: String?
     @ObservationIgnored private var qosReconcilePending = false; @ObservationIgnored private var isMonitoringQoS = false
     @ObservationIgnored private var isWindowOpen = false; @ObservationIgnored private var isFollowing = false; @ObservationIgnored private var networkServingAllowed = true
     @ObservationIgnored private var qosNow: @Sendable () -> Date = { .now }
@@ -115,11 +118,12 @@ public final class DarkbloomMode {
     @ObservationIgnored private var startGeneration: UInt64 = 0; @ObservationIgnored private var followGeneration: UInt64 = 0
     @ObservationIgnored private var earningsGeneration: UInt64 = 0
     @ObservationIgnored private var activeWorkLeaseId: UInt64?
+    @ObservationIgnored private var leasedModelBytes: UInt64 = 0
 
     private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
         guard let leaseId = activeWorkLeaseId else { return }
         if let expectedLeaseId, expectedLeaseId != leaseId { return }
-        activeWorkLeaseId = nil
+        activeWorkLeaseId = nil; leasedModelBytes = 0
         parts.releaseWorkLease(leaseId)
     }
 
@@ -161,12 +165,16 @@ public final class DarkbloomMode {
         if starting { return .loading }
         let running = snapshot.operations.first { $0.state == "running" }
         if running?.action == "stop" || snapshot.state == "draining" { return .stopping }
+        if running?.action == "switch" { return .loading }
         if let running, running.action == "download", running.model == recommended?.id { return .downloading(running.progress) }
         switch snapshot.state {
         case "starting": return .loading
         case "running":
+            let autopilotReady = snapshot.autopilot?.enabled == true && snapshot.providerStatus == "online"
             let ready = setup.job?.mode == .onlyMe ? snapshot.endpoint != nil
-                : (snapshot.models.contains { $0.serving && ($0.loaded || $0.registration == "routable") } || (snapshot.endpoint != nil && snapshot.providerStatus == "online"))
+                : (snapshot.models.contains { $0.serving && ($0.loaded || $0.registration == "routable") }
+                   || autopilotReady
+                   || (snapshot.endpoint != nil && snapshot.providerStatus == "online"))
             return ready ? .serving : .loading
         case "stopped":
             if setup.job?.mode == .onlyMe, setup.job?.running == true { return .loading }
@@ -186,6 +194,13 @@ public final class DarkbloomMode {
     }
 
     public var version: String? { found?.version }
+    public var updateAvailableVersion: String? { latestRelease?.version.flatMap { Darkbloom.isUpdateAvailable(installed: found?.version, latest: $0) ? $0 : nil } }
+    public var isUpdating: Bool { snapshot?.operations.contains { $0.state == "running" && $0.action == "update" } == true }
+    public var pairSummary: String? {
+        guard let pair = snapshot?.pair else { return nil }
+        let parts = [pair.state.map { $0.replacingOccurrences(of: "_", with: " ").capitalized } ?? "Paired", pair.model, pair.leads.map { $0 ? "Leader" : "Follower" }]
+        return parts.compactMap { s in s.flatMap { $0.isEmpty ? nil : $0 } }.joined(separator: " · ")
+    }
 
     public var eligibleModels: [DarkbloomSnapshot.Model] {
         guard let snapshot, let room else { return [] }
@@ -321,26 +336,54 @@ public final class DarkbloomMode {
 
     public func signInAccount() { failure = nil; ask(.accountSignIn, failing: "Couldn't sign in") }
 
+    public func checkForUpdate(force: Bool = false) {
+        guard networkServingAllowed, let control = found?.control, let installed = found?.version else { return }
+        if !force, lastReleaseCheckedVersion == installed, let at = lastReleaseCheckedAt, Date.now.timeIntervalSince(at) < 3_600 { return }
+        lastReleaseCheckedVersion = installed; lastReleaseCheckedAt = .now
+        releaseTask?.cancel(); releaseGeneration &+= 1; let gen = releaseGeneration; checkingUpdate = true
+        releaseTask = Task {
+            defer { if self.releaseGeneration == gen { self.checkingUpdate = false } }
+            if let fetched = try? await control.release(), !Task.isCancelled, self.releaseGeneration == gen, self.networkServingAllowed, fetched.version != nil { latestRelease = fetched }
+        }
+    }
+
+    private func askFromCloak(_ action: DarkbloomAction, failing words: String) {
+        guard found?.control != nil else { return }
+        lastCloakActionAt = .now; lastChangeFromCLI = false; ask(action, failing: words)
+    }
+
+    public func updateRuntime() { if networkServingAllowed, !isUpdating { askFromCloak(.update, failing: "Update failed") } }
+    public func setAutopilotPaused(_ paused: Bool) {
+        guard paused || networkServingAllowed else { return }
+        askFromCloak(paused ? .autopilotPause : .autopilotResume, failing: paused ? "Couldn't pause Autopilot" : "Couldn't resume Autopilot")
+    }
+    public func switchModel() {
+        guard startBlock == nil, let model = recommended else { return }
+        let policy = parts.qosPolicy(), targetBytes = Self.estimatedBytes(for: model)
+        let wantInUse = ServingQoS.shouldServeWhileInUse(policy: policy, modelMemoryGB: Self.need(model))
+        let qosMatches = setup.job?.allowWhileInUse == wantInUse
+            && (!supportsComputeCap || (setup.job?.computePercent ?? 100) == (wantInUse ? policy.inUseComputePercent : policy.idleComputePercent))
+        let currentBytes = snapshot?.models.filter { isModelServing($0) }.map(Self.estimatedBytes(for:)).max() ?? 0
+        let leaseCovers = activeWorkLeaseId != nil && targetBytes <= leasedModelBytes && targetBytes <= currentBytes
+        if changes.isEmpty, !resourcePolicyNeedsApply, qosMatches, leaseCovers, snapshot?.state == "running", setup.job?.mode != .onlyMe, found?.control != nil {
+            askFromCloak(.switchModels([model.id]), failing: "Couldn't switch model")
+        } else { start() }
+    }
+
+    private static func estimatedBytes(for model: DarkbloomSnapshot.Model) -> UInt64 {
+        UInt64(max(1.0, need(model) ?? 4.0) * 1_073_741_824)
+    }
+
     public func close() {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { isWindowOpen = false; return }
         #endif
-        isWindowOpen = false
-        isFollowing = false
-        refreshingModels = false
-        refreshingEarnings = false
-        runningDiagnostic = false
-        earningsGeneration &+= 1
-        diagnosticGeneration &+= 1
-        modelRefreshError = nil
-        shownKey = nil
-        for t in [following, pricingTask, capabilitiesTask, modelRefreshTask, earningsTask, diagnosticTask] { t?.cancel() }
-        following = nil
-        pricingTask = nil
-        capabilitiesTask = nil
-        modelRefreshTask = nil
-        earningsTask = nil
-        diagnosticTask = nil
+        isWindowOpen = false; isFollowing = false; refreshingModels = false; refreshingEarnings = false
+        checkingUpdate = false; runningDiagnostic = false; modelRefreshError = nil; shownKey = nil
+        earningsGeneration &+= 1; releaseGeneration &+= 1; diagnosticGeneration &+= 1
+        for t in [following, pricingTask, capabilitiesTask, modelRefreshTask, earningsTask, releaseTask, diagnosticTask] { t?.cancel() }
+        following = nil; pricingTask = nil; capabilitiesTask = nil; modelRefreshTask = nil
+        earningsTask = nil; releaseTask = nil; diagnosticTask = nil
         if isMonitoringQoS { rescheduleQoSBoundaryTimer() }
     }
 
@@ -348,7 +391,7 @@ public final class DarkbloomMode {
 
     public func start() {
         guard startBlock == nil, let found, let model = recommended else { return }
-        let estimatedBytes = UInt64(max(1.0, Self.need(model) ?? 4.0) * 1_073_741_824)
+        let estimatedBytes = Self.estimatedBytes(for: model)
         startTask?.cancel(); startGeneration &+= 1; let gen = startGeneration
         failure = nil; lastCloakActionAt = .now; lastChangeFromCLI = false; starting = true
         let policy = parts.qosPolicy(), cap = supportsComputeCap
@@ -359,7 +402,7 @@ public final class DarkbloomMode {
         appliedLaunchSignature = policy.launchFlagSignature(supportsComputeCap: cap)
         startTask = Task {
             let acquiredLeaseId: UInt64
-            if let existing = activeWorkLeaseId {
+            if let existing = activeWorkLeaseId, estimatedBytes <= leasedModelBytes {
                 acquiredLeaseId = existing
             } else {
                 switch await parts.acquireWorkLease(estimatedBytes) {
@@ -368,7 +411,7 @@ public final class DarkbloomMode {
                         self.parts.releaseWorkLease(leaseId)
                         return
                     }
-                    activeWorkLeaseId = leaseId
+                    activeWorkLeaseId = leaseId; leasedModelBytes = estimatedBytes
                     acquiredLeaseId = leaseId
                 case .failure(let denial):
                     if self.startGeneration == gen {
@@ -378,34 +421,23 @@ public final class DarkbloomMode {
                     return
                 }
             }
-            do throws(DarkbloomFailure) {
-                try await parts.run(found.binary, args, "Couldn't start")
-                guard self.startGeneration == gen, !Task.isCancelled else {
-                    if self.startGeneration == gen, !self.parts.isDaemonAlive() {
-                        self.releaseWorkLeaseIfHeld(expectedLeaseId: acquiredLeaseId)
-                    }
-                    return
-                }
-                let refreshed = await parts.readSetup(snapshot?.endpoint != nil)
-                guard self.startGeneration == gen, !Task.isCancelled else {
-                    if self.startGeneration == gen, !self.parts.isDaemonAlive() {
-                        self.releaseWorkLeaseIfHeld(expectedLeaseId: acquiredLeaseId)
-                    }
-                    return
-                }
-                self.setup = refreshed; self.lastSetupReadAt = .now
-                if refreshed.job?.running == false && !self.parts.isDaemonAlive() {
+            var keepLease = false
+            defer {
+                if !keepLease, self.startGeneration == gen, !self.parts.isDaemonAlive() {
                     self.releaseWorkLeaseIfHeld(expectedLeaseId: acquiredLeaseId)
                 }
-            } catch {
-                if self.startGeneration == gen {
-                    if !self.parts.isDaemonAlive() {
-                        self.releaseWorkLeaseIfHeld(expectedLeaseId: acquiredLeaseId)
-                    }
-                    if !Task.isCancelled { failure = error }
-                }
+                if self.startGeneration == gen { starting = false }
             }
-            if self.startGeneration == gen { starting = false }
+            do throws(DarkbloomFailure) {
+                try await parts.run(found.binary, args, "Couldn't start")
+                guard self.startGeneration == gen, !Task.isCancelled else { return }
+                let refreshed = await parts.readSetup(snapshot?.endpoint != nil)
+                guard self.startGeneration == gen, !Task.isCancelled else { return }
+                self.setup = refreshed; self.lastSetupReadAt = .now
+                keepLease = (refreshed.job?.running != false)
+            } catch {
+                if self.startGeneration == gen, !Task.isCancelled { failure = error }
+            }
         }
     }
 
@@ -531,6 +563,8 @@ public final class DarkbloomMode {
         localBurstResumeTask?.cancel(); localBurstResumeTask = nil
         pricingTask?.cancel(); pricingTask = nil
         earningsTask?.cancel(); earningsTask = nil; earningsGeneration &+= 1; refreshingEarnings = false
+        releaseTask?.cancel(); releaseTask = nil; releaseGeneration &+= 1; checkingUpdate = false
+        latestRelease = nil; lastReleaseCheckedAt = nil; lastReleaseCheckedVersion = nil
         let wasNetwork = (servingMode == .network)
         let hadNetworkIntent = alsoServe || wasNetwork || pausedByQoS || localBurstYielded
         alsoServe = false; pausedByQoS = false; localBurstYielded = false
@@ -632,11 +666,6 @@ public final class DarkbloomMode {
         if !deferred, isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: retryPause ? parts.reconnectDelay : nil) }
     }
 
-    private func probeControl(version: String?) async -> (DarkbloomControlClient, DarkbloomSnapshot)? {
-        guard let ctrl = try? parts.discoverControl(), let snap = try? await ctrl.state(), snap.protocol == 1, snap.version == version else { return nil }
-        return (ctrl, snap)
-    }
-
     private func syncAlsoServe(snapshot: DarkbloomSnapshot, setup: DarkbloomSetup) -> Bool {
         let active = ["starting", "running", "draining"].contains(snapshot.state) || setup.job?.running == true
         let live = networkServingAllowed && active && (setup.job?.mode == .both || setup.job?.mode == .network)
@@ -647,18 +676,24 @@ public final class DarkbloomMode {
 
     private func refreshSnapshotOnce() async {
         var freshSnapshot: DarkbloomSnapshot?
-        if found == nil || found?.control == nil {
-            guard case .ready(var ready) = try? await parts.find() else { return }
-            if ready.control == nil, parts.isDaemonAlive() {
-                try? await parts.run(ready.binary, ["desktop", "ensure"], "Couldn't connect")
-                if let (ctrl, snap) = await probeControl(version: ready.version) { ready.control = ctrl; ready.snapshot = snap }
+        do throws(DarkbloomFailure) {
+            if found == nil || found?.control == nil {
+                guard let ready = try await resolveFind() else { return }
+                found = ready
+                if ready.control == nil, parts.isDaemonAlive(), let (_, snap) = try await reverifyRuntime(ensuring: true) {
+                    freshSnapshot = snap
+                } else {
+                    freshSnapshot = ready.snapshot
+                }
             }
-            found = ready; freshSnapshot = ready.snapshot
-        }
-        if freshSnapshot == nil, let control = found?.control {
-            if let snap = try? await control.state() { freshSnapshot = snap }
-            else if let (ctrl, snap) = await probeControl(version: found?.version) { found?.control = ctrl; freshSnapshot = snap }
-            else { return }
+            if freshSnapshot == nil, let control = found?.control {
+                if let snap = try? await control.state(), snap.version == found?.version { freshSnapshot = snap }
+                else if let (ctrl, snap) = try await probeOrReverify(ensuring: false) { found?.control = ctrl; freshSnapshot = snap }
+                else { return }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            found = nil; snapshot = nil; runtime = .refused(error); return
         }
         guard let freshSnapshot, !Task.isCancelled else { return }
         let freshSetup = await parts.readSetup(freshSnapshot.endpoint != nil); guard !Task.isCancelled else { return }
@@ -713,20 +748,47 @@ public final class DarkbloomMode {
             guard !Task.isCancelled else { return }
             found = f; refreshCapabilities(binary: f.binary)
             guard let control = f.control, let first = f.snapshot else {
-                snapshot = nil; runtime = .offline; await waitForCLIControl(binary: f.binary); return
+                snapshot = nil; runtime = .offline; await waitForCLIControl(); return
             }
             await accept(first); await reports(control)
-        } catch { guard !Task.isCancelled else { return }; snapshot = nil; runtime = .refused(error) }
+        } catch { guard !Task.isCancelled else { return }; found = nil; snapshot = nil; runtime = .refused(error) }
     }
 
-    private func waitForCLIControl(binary: URL) async {
+    private var isTerminalMissingOrOutdated: Bool { switch runtime { case .missing, .outdated: true; default: false } }
+
+    private func reverifyRuntime(ensuring: Bool) async throws(DarkbloomFailure) -> (DarkbloomControlClient, DarkbloomSnapshot)? {
+        Darkbloom.invalidateBinaryCache()
+        guard var refreshed = try await resolveFind() else { found = nil; return nil }
+        if refreshed.control == nil, ensuring || parts.isDaemonAlive() {
+            try await parts.run(refreshed.binary, ["desktop", "ensure"], "Couldn't connect")
+            guard let again = try await resolveFind() else { found = nil; return nil }; refreshed = again
+        }
+        guard let control = refreshed.control, let snap = refreshed.snapshot, snap.protocol == 1, snap.version == refreshed.version else { return nil }
+        found = refreshed; refreshCapabilities(binary: refreshed.binary); lastReleaseCheckedAt = nil; lastReleaseCheckedVersion = nil
+        return (control, snap)
+    }
+
+    private func probeOrReverify(ensuring: Bool) async throws(DarkbloomFailure) -> (DarkbloomControlClient, DarkbloomSnapshot)? {
+        guard let ctrl = try? parts.discoverControl(), let snap = try? await ctrl.state(), snap.protocol == 1 else { return nil }
+        return snap.version == found?.version ? (ctrl, snap) : try await reverifyRuntime(ensuring: ensuring)
+    }
+
+    private func recoverControl(ensuring: Bool) async throws(DarkbloomFailure) -> (DarkbloomControlClient, DarkbloomSnapshot)? {
+        if let recovered = try await probeOrReverify(ensuring: ensuring) { return recovered }
+        guard parts.isDaemonAlive() else { return nil }
+        return try await reverifyRuntime(ensuring: true)
+    }
+
+    private func waitForCLIControl() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: parts.pollInterval); guard !Task.isCancelled else { return }
-            if let (ctrl, snap) = await probeControl(version: found?.version) { found?.control = ctrl; await accept(snap); await reports(ctrl); return }
-            if parts.isDaemonAlive() {
-                try? await parts.run(binary, ["desktop", "ensure"], "Couldn't connect")
-                if let (ctrl, snap) = await probeControl(version: found?.version) { found?.control = ctrl; lastChangeFromCLI = true; await accept(snap); await reports(ctrl); return }
-            }
+            do throws(DarkbloomFailure) {
+                if let (ctrl, snap) = try await recoverControl(ensuring: false) {
+                    found?.control = ctrl; if parts.isDaemonAlive() { lastChangeFromCLI = true }
+                    await accept(snap); await reports(ctrl); return
+                }
+                if isTerminalMissingOrOutdated { return }
+            } catch { guard !Task.isCancelled else { return }; found = nil; snapshot = nil; runtime = .refused(error); return }
         }
     }
 
@@ -735,7 +797,16 @@ public final class DarkbloomMode {
         while !Task.isCancelled {
             do {
                 for try await snap in control.events() {
-                    guard snap.protocol == 1, snap.version == found?.version else { runtime = .offline; return }
+                    guard snap.protocol == 1 else { runtime = .offline; return }
+                    if snap.version != found?.version {
+                        do throws(DarkbloomFailure) {
+                            guard let (nextControl, nextSnap) = try await reverifyRuntime(ensuring: true) else {
+                                if !isTerminalMissingOrOutdated { runtime = .offline }
+                                return
+                            }
+                            control = nextControl; await accept(nextSnap); break
+                        } catch { guard !Task.isCancelled else { return }; found = nil; snapshot = nil; runtime = .refused(error); return }
+                    }
                     await accept(snap)
                 }
                 guard !Task.isCancelled else { return }
@@ -745,12 +816,13 @@ public final class DarkbloomMode {
             } catch {
                 guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: parts.reconnectDelay); guard !Task.isCancelled else { return }
-                if let next = try? parts.discoverControl() { control = next; found?.control = next; continue }
-                if let binary = found?.binary, parts.isDaemonAlive() {
-                    try? await parts.run(binary, ["desktop", "ensure"], "Couldn't connect")
-                    if let next = try? parts.discoverControl() { control = next; found?.control = next; continue }
-                }
-                snapshot = nil; runtime = .offline; if let binary = found?.binary { await waitForCLIControl(binary: binary) }; return
+                do throws(DarkbloomFailure) {
+                    if let (nextControl, nextSnap) = try await recoverControl(ensuring: true) {
+                        control = nextControl; found?.control = nextControl; await accept(nextSnap); continue
+                    }
+                    if isTerminalMissingOrOutdated { return }
+                } catch { guard !Task.isCancelled else { return }; found = nil; snapshot = nil; runtime = .refused(error); return }
+                snapshot = nil; runtime = .offline; await waitForCLIControl(); return
             }
         }
     }
@@ -769,7 +841,7 @@ public final class DarkbloomMode {
         if let prev = observedServingSignature, prev != sig, !(starting || !asked.isEmpty || lastCloakActionAt.map { Date.now.timeIntervalSince($0) < 12 } == true) {
             lastChangeFromCLI = true
         }
-        observedServingSignature = sig; refreshEarnings()
+        observedServingSignature = sig; refreshEarnings(); checkForUpdate()
         if !starting, !linkInFlight, !linkJustSucceeded, !pausedByQoS, !localBurstYielded {
             let active = syncAlsoServe(snapshot: snapshot, setup: setup)
             if active && !wasActive && failure != nil { failure = nil }
@@ -791,6 +863,8 @@ public final class DarkbloomMode {
                 if op.action == "link" { alsoServe = false }
                 if op.action == "stop", pausedByQoS, isOn { pausedByQoS = false; if isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: parts.reconnectDelay) } }
             } else if op.action == "download", op.state == "succeeded" { needsModelNotice = false }
+            else if op.action == "switch", op.state == "succeeded" { lastSetupReadAt = nil }
+            else if op.action == "update", op.state == "succeeded" { latestRelease = nil; lastReleaseCheckedAt = nil; lastReleaseCheckedVersion = nil }
             else if op.action == "link", op.state == "succeeded" { refreshEarnings(force: true); if alsoServe && startBlock == nil { start() } }
             else if op.action == "account-signin", op.state == "succeeded" { cloudEarningsError = nil; refreshEarnings(force: true) }
         }
