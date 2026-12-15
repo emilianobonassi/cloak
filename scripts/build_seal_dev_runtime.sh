@@ -6,7 +6,7 @@
 set -euo pipefail
 
 PINNED_REPO="Polylog-Labs/seal-mono-repo"
-PINNED_COMMIT="01ff3bc3d1bb0b50d1f65e694bd4574c9dfa8def"
+PINNED_COMMIT="64827ac5d7a8d528ac2e086a8aa31c9701b52cda"
 SEPOLIA_CHAIN_ID=11155111
 
 usage() {

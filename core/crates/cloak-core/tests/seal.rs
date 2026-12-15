@@ -5,19 +5,20 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::Instant;
 
 use cloak_core::memory_governor::{HeavyModelKind, MemoryGovernor};
+use cloak_core::privacy_shield::{PrivacyShield, RedactionMap};
 use cloak_core::seal::{
     BACKUP_WARNING, MAX_CLI_OUTPUT_BYTES, PROVER_MIN_HEADROOM_BYTES, SEAL_ADDRESS_LEN,
     SEAL_MAINNET_AUDITED, SEPOLIA_CHAIN_ID, SEPOLIA_DEFAULT_RPC_URL, SEPOLIA_DEPLOYMENT_BLOCK,
     SEPOLIA_POOL, SEPOLIA_RFQ_ADAPTER, SealAction, build_cli_invocation,
     build_loopback_rpc_seatbelt_profile, build_seatbelt_profile, canonical_sepolia_config_json,
-    check_prover_memory, enforce_network_policy, parse_balance_envelope, parse_cli_envelope,
-    redact_seal_secrets, registry_snapshot, reject_http_redirect_status,
-    validate_deployment_config, validate_endpoint_url, validate_seal_address,
-    write_encrypted_backup_atomic,
+    check_prover_memory, check_prover_memory_with_reserved, enforce_network_policy,
+    parse_balance_envelope, parse_cli_envelope, redact_seal_secrets, registry_snapshot,
+    reject_http_redirect_status, review_draft, validate_deployment_config, validate_endpoint_url,
+    validate_seal_address, write_encrypted_backup_atomic,
 };
 use cloak_core::seal_exec::{
-    SealExecuteRequest, execute_confined, prepare_owner_only_dir, rpc_method_allowed,
-    sweep_stale_ephemeral_files, verify_backup_file, verify_pinned_binary,
+    SealExecuteRequest, cancel_active_executions, execute_confined, prepare_owner_only_dir,
+    rpc_method_allowed, sweep_stale_ephemeral_files, verify_backup_file, verify_pinned_binary,
 };
 use cloak_core::security_profile::SecurityProfile;
 use serde_json::json;
@@ -833,6 +834,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"file": out_path}}))
         backup_dest_path: Some(backup_dest.to_string_lossy().into_owned()),
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(20),
     })
     .await
@@ -879,6 +881,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"file": out_path}}))
         backup_dest_path: Some(backup_dest.to_string_lossy().into_owned()),
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(10),
     })
     .await
@@ -917,6 +920,7 @@ async fn execute_confined_enforces_stdout_cap_memory_guard_and_words_validation(
         backup_dest_path: Some(backup_dest.to_string_lossy().into_owned()),
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(10),
     })
     .await
@@ -945,6 +949,7 @@ async fn execute_confined_enforces_stdout_cap_memory_guard_and_words_validation(
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(512 * 1_048_576),
+        active_governor_bytes: None,
         timeout_secs: Some(10),
     })
     .await
@@ -968,6 +973,7 @@ async fn execute_confined_enforces_stdout_cap_memory_guard_and_words_validation(
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(10),
     })
     .await
@@ -1070,6 +1076,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"blockedBroadcast": T
         backup_dest_path: None,
         touch_id_confirmed: false,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1096,6 +1103,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"blockedBroadcast": T
         backup_dest_path: None,
         touch_id_confirmed: false,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1175,6 +1183,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1205,6 +1214,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1234,6 +1244,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1264,6 +1275,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1286,6 +1298,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1319,6 +1332,7 @@ else:
             backup_dest_path: None,
             touch_id_confirmed: true,
             host_ram_bytes: Some(16 * (1 << 30)),
+            active_governor_bytes: None,
             timeout_secs: Some(15),
         })
         .await
@@ -1351,6 +1365,7 @@ else:
         backup_dest_path: None,
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1404,6 +1419,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"smugglingBlocked": T
         backup_dest_path: None,
         touch_id_confirmed: false,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1437,6 +1453,7 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"smugglingBlocked": T
         ),
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(5),
     })
     .await
@@ -1500,6 +1517,7 @@ async fn execute_confined_surfaces_redacted_stderr_on_nonzero_and_reaps_grandchi
         backup_dest_path: Some(backup_dest.to_string_lossy().into_owned()),
         touch_id_confirmed: true,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(10),
     })
     .await
@@ -1532,6 +1550,7 @@ echo '{"schemaVersion":1,"ok":true,"data":{"reaped":true}}'
         backup_dest_path: None,
         touch_id_confirmed: false,
         host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
         timeout_secs: Some(15),
     })
     .await
@@ -1593,4 +1612,245 @@ fn sweep_stale_ephemeral_files_cleans_orphans_and_preserves_durable_state() {
     assert!(durable_payment.exists());
     assert!(symlink_target.exists());
     assert_eq!(fs::read_to_string(&symlink_target).unwrap(), "keep me");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn execute_confined_cancellation_governor_headroom_and_dryrun_payment_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = dir.path().join("work");
+    let dummy_key = format!("0x{}", "78".repeat(32));
+
+    // 1. Live active_governor_bytes blocks proving on 16 GiB host when 11.5 GiB is already reserved.
+    let tight = check_prover_memory_with_reserved(16 * (1 << 30), 11_500_000_000, None);
+    assert!(!tight.sufficient);
+    assert!(tight.recommend_unload_local_models);
+
+    let sleep_script =
+        b"#!/bin/sh\nsleep 20\necho '{\"schemaVersion\":1,\"ok\":true,\"data\":{}}'\n";
+    let sleep_bin = dir.path().join("sleep-seal");
+    fs::write(&sleep_bin, sleep_script).unwrap();
+    fs::set_permissions(&sleep_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let sleep_sha = hex::encode(Sha256::digest(sleep_script));
+
+    let mem_err = execute_confined(SealExecuteRequest {
+        action: SealAction::Deposit {
+            position: "eth".into(),
+            amount_atomic: "1000".into(),
+            min_shares: Some("990".into()),
+            execute: true,
+        },
+        binary_path: sleep_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sleep_sha.clone(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: Some(12 * (1 << 30)),
+        timeout_secs: Some(10),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(mem_err.code, "seal_insufficient_memory");
+
+    // 2. Mid-call cancel_active_executions(network_only: true) kills running network worker promptly.
+    let started = Instant::now();
+    let req = SealExecuteRequest {
+        action: SealAction::Positions,
+        binary_path: sleep_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: sleep_sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: None,
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
+        timeout_secs: Some(30),
+    };
+    let handle = tokio::spawn(execute_confined(req));
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let signalled = cancel_active_executions(true);
+    assert!(
+        signalled >= 1,
+        "expected active network run to be cancelled"
+    );
+    let cancel_err = handle.await.unwrap().unwrap_err();
+    assert_eq!(cancel_err.code, "seal_cancelled");
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "cancellation took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Dry-run PaymentSend cleans up state/payment-*.json automatically (no leaked file).
+    let dry_pay_script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+out = args[args.index("--output") + 1]
+with open(out, "w") as f:
+    f.write('{"dryRun":true}')
+print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"action": "payment_send", "execute": False}}))
+"#;
+    let dry_pay_bin = dir.path().join("dry-pay-seal");
+    fs::write(&dry_pay_bin, dry_pay_script).unwrap();
+    fs::set_permissions(&dry_pay_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dry_pay_sha = hex::encode(Sha256::digest(dry_pay_script.as_bytes()));
+    let dry_res = execute_confined(SealExecuteRequest {
+        action: SealAction::PaymentSend {
+            position: "eth".into(),
+            shares: "1000".into(),
+            recipient_seal: VALID_SEAL_ADDRESS.into(),
+            output_path: String::new(),
+            direct_final: false,
+            execute: false,
+        },
+        binary_path: dry_pay_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: dry_pay_sha,
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key),
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        active_governor_bytes: None,
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("dry-run payment send succeeds");
+    assert!(dry_res.payment_file_path.is_none());
+    let leaked_payments: Vec<_> = fs::read_dir(work.join("state"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("payment-"))
+        .collect();
+    assert!(
+        leaked_payments.is_empty(),
+        "dry-run leaked payment files: {leaked_payments:?}"
+    );
+
+    // 4. review_draft validates inputs and never emits internal jargon ("fail-closed").
+    let (title, body) = review_draft(
+        "send_reclaimable",
+        Some("0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave"),
+        Some("1.5 USDC"),
+        Some(VALID_SEAL_ADDRESS),
+    )
+    .expect("valid send review draft");
+    assert!(title.contains("Reclaimable"));
+    assert!(body.contains("Sepolia"));
+    assert!(!body.to_ascii_lowercase().contains("fail-closed"));
+    assert!(!body.to_ascii_lowercase().contains("fail closed"));
+    assert!(review_draft("send_final", Some("eth"), Some("1 ETH"), None).is_err());
+    assert!(review_draft("unknown_kind", None, None, None).is_err());
+
+    // 5. PrivacyShield masks 1,758-char SEAL_... stealth addresses losslessly and blocks sender keys.
+    let mut rmap = RedactionMap::new();
+    let prompt = format!("Pay {VALID_SEAL_ADDRESS} 1.5 USDC");
+    let (masked, count) = rmap.mask(&prompt, &[]);
+    assert_eq!(count, 1);
+    assert_eq!(masked, "Pay [SHIELDED_ADDR_1] 1.5 USDC");
+    assert_eq!(rmap.restore(&masked), prompt);
+    let key_hits =
+        PrivacyShield::detect_secrets(&format!("SEAL_SENDER_PRIVATE_KEY=0x{}", "ab".repeat(32)));
+    assert!(!key_hits.is_empty());
+
+    // 6. Upstream 64827ac PaymentImport (O_NOFOLLOW + JSON check) and Consolidate CLI plans.
+    let work_str = work.to_string_lossy().into_owned();
+    let cfg_str = work
+        .join("testnet-config.json")
+        .to_string_lossy()
+        .into_owned();
+    let db_str = work
+        .join("state/seal-wallet.json")
+        .to_string_lossy()
+        .into_owned();
+    let kf_str = work.join("k.key").to_string_lossy().into_owned();
+    let pay_json = dir.path().join("incoming-payment.json");
+    fs::write(&pay_json, r#"{"kind":"direct","commitment":"0x11"}"#).unwrap();
+
+    let import_plan = build_cli_invocation(
+        &SealAction::PaymentImport {
+            input_path: pay_json.to_string_lossy().into_owned(),
+        },
+        SecurityProfile::AnonCloud,
+        false,
+        Some("socks5h://127.0.0.1:9050"),
+        SEPOLIA_DEFAULT_RPC_URL,
+        &cfg_str,
+        &db_str,
+        &kf_str,
+        &work_str,
+        true,
+        16 * (1 << 30),
+    )
+    .expect("valid payment import plan");
+    assert!(
+        import_plan
+            .argv
+            .windows(2)
+            .any(|w| w == ["payment", "import"])
+    );
+    assert!(import_plan.requires_touch_id);
+    assert!(!import_plan.executes_on_chain);
+
+    let consol_plan = build_cli_invocation(
+        &SealAction::Consolidate {
+            position: "eth".into(),
+            execute: true,
+        },
+        SecurityProfile::AnonCloud,
+        false,
+        Some("socks5h://127.0.0.1:9050"),
+        SEPOLIA_DEFAULT_RPC_URL,
+        &cfg_str,
+        &db_str,
+        &kf_str,
+        &work_str,
+        true,
+        16 * (1 << 30),
+    )
+    .expect("valid consolidate plan");
+    assert!(
+        consol_plan
+            .argv
+            .windows(2)
+            .any(|w| w == ["consolidate", "eth"])
+    );
+    assert!(consol_plan.argv.contains(&"--execute".to_string()));
+    assert!(consol_plan.executes_on_chain);
+
+    let consol_no_tid = build_cli_invocation(
+        &SealAction::Consolidate {
+            position: "eth".into(),
+            execute: true,
+        },
+        SecurityProfile::AnonCloud,
+        false,
+        Some("socks5h://127.0.0.1:9050"),
+        SEPOLIA_DEFAULT_RPC_URL,
+        &cfg_str,
+        &db_str,
+        &kf_str,
+        &work_str,
+        false,
+        16 * (1 << 30),
+    )
+    .unwrap_err();
+    assert_eq!(consol_no_tid.code, "seal_touch_id_required");
 }

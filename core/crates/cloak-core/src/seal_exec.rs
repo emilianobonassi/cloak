@@ -7,11 +7,13 @@
 //! on a per-run 256-bit-token-authenticated loopback endpoint (`eth_chainId` offline for
 //! `account export`, or isolated Tor pinned Sepolia HTTPS for live actions).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use rand::RngCore;
@@ -20,16 +22,16 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::seal::{
     MAX_BACKUP_BYTES, MAX_CLI_OUTPUT_BYTES, SealAction, SealBackupReceipt, SealBalanceSnapshot,
     SealError, SealProverMemoryStatus, build_cli_invocation, build_loopback_rpc_seatbelt_profile,
-    canonical_sepolia_config_json, canonicalize_seatbelt_path, ensure, err, parse_balance_envelope,
-    parse_cli_envelope, redact_seal_secrets, reject_http_redirect_status,
-    validate_encrypted_backup_bytes, validate_safe_path, write_atomic_owner_file,
-    write_encrypted_backup_atomic,
+    canonical_sepolia_config_json, canonicalize_seatbelt_path, check_prover_memory_with_reserved,
+    ensure, err, parse_balance_envelope, parse_cli_envelope, redact_seal_secrets,
+    reject_http_redirect_status, validate_encrypted_backup_bytes, validate_safe_path,
+    write_atomic_owner_file, write_encrypted_backup_atomic,
 };
 use crate::security_profile::SecurityProfile;
 use crate::taskmarket_tempo::TorSocksResolver;
@@ -89,6 +91,8 @@ pub struct SealExecuteRequest {
     #[serde(default)]
     pub host_ram_bytes: Option<u64>,
     #[serde(default)]
+    pub active_governor_bytes: Option<u64>,
+    #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
@@ -102,15 +106,99 @@ pub struct SealExecuteResult {
     pub payment_file_path: Option<String>,
     pub prover_memory: SealProverMemoryStatus,
     pub disclosures: Vec<String>,
+    #[serde(default)]
+    pub broadcast_attempted: bool,
+}
+
+struct ActiveExecSlot {
+    id: u64,
+    network_run: bool,
+    tx: watch::Sender<bool>,
+}
+
+fn active_exec_slots() -> &'static StdMutex<Vec<ActiveExecSlot>> {
+    static SLOTS: OnceLock<StdMutex<Vec<ActiveExecSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+fn work_dir_mutex(work_dir: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<BTreeMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(work_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
+}
+
+struct CancelSlotGuard(u64);
+
+impl Drop for CancelSlotGuard {
+    fn drop(&mut self) {
+        let mut slots = active_exec_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slots.retain(|s| s.id != self.0);
+    }
+}
+
+fn register_exec_cancel(network_run: bool) -> (CancelSlotGuard, watch::Receiver<bool>) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(false);
+    active_exec_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ActiveExecSlot {
+            id,
+            network_run,
+            tx,
+        });
+    (CancelSlotGuard(id), rx)
+}
+
+/// Immediately cancels active confined SEAL executions and their loopback RPC bridges.
+/// When `network_only` is true, offline zero-network backup exports are preserved.
+pub fn cancel_active_executions(network_only: bool) -> usize {
+    let slots = active_exec_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut count = 0usize;
+    for slot in slots.iter() {
+        if (!network_only || slot.network_run) && !*slot.tx.borrow() {
+            let _ = slot.tx.send(true);
+            count += 1;
+        }
+    }
+    count
 }
 
 struct TempFileGuard {
     path: PathBuf,
     zeroize_bytes: usize,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf, zeroize_bytes: usize) -> Self {
+        Self {
+            path,
+            zeroize_bytes,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if self.zeroize_bytes > 0 {
             let mut opts = OpenOptions::new();
             opts.write(true);
@@ -137,7 +225,11 @@ impl Drop for TempFileGuard {
                 let _ = f.sync_all();
             }
         }
-        let _ = fs::remove_file(&self.path);
+        if fs::remove_file(&self.path).is_err()
+            && fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_dir())
+        {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -272,14 +364,14 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
 
 #[cfg(target_os = "macos")]
 fn try_clonefile_nofollow(src: &Path, dst: &Path) -> bool {
-    const CLONE_NOFOLLOW: u32 = 0x0001;
+    const CLONE_NOFOLLOW_FLAGS: u32 = 0x0001 | 0x0008; // CLONE_NOFOLLOW | CLONE_NOFOLLOW_ANY
     let (Ok(src_c), Ok(dst_c)) = (
         std::ffi::CString::new(src.as_os_str().as_encoded_bytes()),
         std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()),
     ) else {
         return false;
     };
-    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) == 0 }
+    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW_FLAGS) == 0 }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -323,16 +415,18 @@ pub fn sweep_stale_ephemeral_files(work_dir: &Path, max_age: Duration) -> usize 
             if !is_stale {
                 continue;
             }
-            let sensitive =
-                name.contains("key") || name.contains("words") || name.contains("import");
-            drop(TempFileGuard {
+            let sensitive = name.contains("key")
+                || name.contains("words")
+                || name.contains("import")
+                || name.contains("payment-in");
+            drop(TempFileGuard::new(
                 path,
-                zeroize_bytes: if sensitive {
+                if sensitive {
                     md.len().max(1) as usize
                 } else {
                     0
                 },
-            });
+            ));
             swept += 1;
         }
     }
@@ -386,10 +480,7 @@ fn verify_or_stage_binary(
     if let Some(dir) = stage_dir {
         let dest = dir.join(format!(".cloak-seal-bin-{}", uuid::Uuid::new_v4()));
         if try_clonefile_nofollow(Path::new(&clean), &dest) {
-            let guard = TempFileGuard {
-                path: dest.clone(),
-                zeroize_bytes: 0,
-            };
+            let guard = TempFileGuard::new(dest.clone(), 0);
             let cloned = open_nofollow(&dest.to_string_lossy(), false)
                 .map_err(|e| SealError::new("seal_io_error", e.message))?;
             let cmd = cloned
@@ -425,13 +516,7 @@ fn verify_or_stage_binary(
             let f = wopts
                 .open(&dest)
                 .map_err(map_err("seal_io_error", "Cannot stage binary"))?;
-            staged = Some((
-                f,
-                TempFileGuard {
-                    path: dest,
-                    zeroize_bytes: 0,
-                },
-            ));
+            staged = Some((f, TempFileGuard::new(dest, 0)));
         }
     }
 
@@ -532,10 +617,7 @@ fn write_ephemeral_secret(
             format!("Cannot create ephemeral file: {e}"),
         )
     })?;
-    let guard = TempFileGuard {
-        path,
-        zeroize_bytes: content.len().max(1),
-    };
+    let guard = TempFileGuard::new(path, content.len().max(1));
     f.write_all(content)
         .and_then(|()| f.sync_all())
         .map_err(|e| SealError::new("seal_io_error", format!("Ephemeral write failed: {e}")))?;
@@ -559,12 +641,14 @@ enum RpcBridgeMode {
         client: reqwest::Client,
         upstream_url: String,
         allow_broadcast: bool,
+        broadcast_attempted: Arc<AtomicBool>,
     },
 }
 
 struct SealLoopbackRpcBridge {
     port: u16,
     token: String,
+    broadcast_attempted: Arc<AtomicBool>,
     _shutdown: oneshot::Sender<()>,
     _tor_resolver: Option<TorSocksResolver>,
 }
@@ -573,7 +657,15 @@ impl SealLoopbackRpcBridge {
     async fn start(
         mode: RpcBridgeMode,
         tor_resolver: Option<TorSocksResolver>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<Self, SealError> {
+        let broadcast_attempted = match &mode {
+            RpcBridgeMode::OfflineChainIdOnly => Arc::new(AtomicBool::new(false)),
+            RpcBridgeMode::TorPinnedSepolia {
+                broadcast_attempted,
+                ..
+            } => Arc::clone(broadcast_attempted),
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
             SealError::new(
                 "seal_rpc_bridge_error",
@@ -592,13 +684,21 @@ impl SealLoopbackRpcBridge {
         let (tx, mut rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
                     _ = &mut rx => break,
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
                         let Ok(permit) = sem.clone().try_acquire_owned() else { continue };
-                        let (path, m) = (Arc::clone(&expected_path), mode.clone());
-                        tokio::spawn(async move { let _p = permit; let _ = handle_rpc_conn(stream, &path, &m).await; });
+                        let (path, m, c_rx) = (Arc::clone(&expected_path), mode.clone(), cancel_rx.clone());
+                        tokio::spawn(async move { let _p = permit; let _ = handle_rpc_conn(stream, &path, &m, c_rx).await; });
                     }
                 }
             }
@@ -606,6 +706,7 @@ impl SealLoopbackRpcBridge {
         Ok(Self {
             port,
             token,
+            broadcast_attempted,
             _shutdown: tx,
             _tor_resolver: tor_resolver,
         })
@@ -613,6 +714,10 @@ impl SealLoopbackRpcBridge {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}/{}", self.port, self.token)
+    }
+
+    fn broadcast_attempted(&self) -> bool {
+        self.broadcast_attempted.load(Ordering::SeqCst)
     }
 }
 
@@ -630,6 +735,7 @@ async fn handle_rpc_conn(
     mut stream: TcpStream,
     expected_path: &str,
     mode: &RpcBridgeMode,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), ()> {
     let (mut buf, mut chunk) = (Vec::with_capacity(2048), [0u8; 2048]);
     let header_end = loop {
@@ -724,7 +830,13 @@ async fn handle_rpc_conn(
             client,
             upstream_url,
             allow_broadcast,
+            broadcast_attempted,
         } => {
+            if *cancel_rx.borrow() {
+                let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "SEAL request cancelled by security policy"}}).to_string();
+                write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
+                return Ok(());
+            }
             if !rpc_method_allowed(rpc_method, false, *allow_broadcast) {
                 let msg = if rpc_method == "eth_sendRawTransaction" && !*allow_broadcast {
                     "eth_sendRawTransaction requires Touch ID --execute"
@@ -737,13 +849,23 @@ async fn handle_rpc_conn(
                 write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
                 return Ok(());
             }
-            let Ok(mut resp) = client
+            if rpc_method == "eth_sendRawTransaction" {
+                broadcast_attempted.store(true, Ordering::SeqCst);
+            }
+            let send_fut = client
                 .post(upstream_url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
-                .send()
-                .await
-            else {
+                .send();
+            let send_res = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "SEAL request cancelled by security policy"}}).to_string();
+                    write_http_json(&mut stream, "403 Forbidden", resp.as_bytes()).await;
+                    return Ok(());
+                }
+                res = send_fut => res,
+            };
+            let Ok(mut resp) = send_res else {
                 let resp = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Sepolia Tor RPC unreachable"}}).to_string();
                 write_http_json(&mut stream, "502 Bad Gateway", resp.as_bytes()).await;
                 return Ok(());
@@ -787,6 +909,25 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     let signer_key_in = req.signer_key_hex.take().map(Zeroizing::new);
     let recovery_words_in = req.recovery_words.take().map(Zeroizing::new);
     let work_dir = prepare_owner_only_dir(Path::new(&req.work_dir))?;
+    let is_offline_export = matches!(req.action, SealAction::AccountExport { .. });
+    let (_cancel_guard, mut cancel_rx) = register_exec_cancel(!is_offline_export);
+    let dir_lock = work_dir_mutex(&work_dir);
+    let _db_guard = tokio::select! {
+        _ = cancel_rx.changed() => {
+            return err(
+                "seal_cancelled",
+                "SEAL worker stopped because security policy changed or Private Funds closed.",
+            );
+        }
+        guard = dir_lock.lock() => guard,
+    };
+    if *cancel_rx.borrow() {
+        return err(
+            "seal_cancelled",
+            "SEAL worker stopped because security policy changed or Private Funds closed.",
+        );
+    }
+
     let state_dir = prepare_owner_only_dir(&work_dir.join("state"))?;
     let _ = sweep_stale_ephemeral_files(&work_dir, Duration::from_secs(600));
     let config_path = work_dir.join("testnet-config.json");
@@ -827,8 +968,13 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     };
     drop(signer_key_in);
 
-    let (mut export_staging, mut export_dest, mut words_out_staging, mut payment_out_path) =
-        (None, None, None, None);
+    let (
+        mut export_staging,
+        mut export_dest,
+        mut words_out_staging,
+        mut payment_out_path,
+        mut payment_file_guard,
+    ) = (None, None, None, None, None);
     let effective_action = match req.action {
         SealAction::AccountExport { .. } => {
             let dest = req.backup_dest_path.as_deref().ok_or_else(|| {
@@ -836,10 +982,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
             })?;
             export_dest = Some(validate_safe_path(dest, true)?);
             let stg = state_dir.join(format!("export-{}.json", uuid::Uuid::new_v4()));
-            guards.push(TempFileGuard {
-                path: stg.clone(),
-                zeroize_bytes: 0,
-            });
+            guards.push(TempFileGuard::new(stg.clone(), 0));
             export_staging = Some(stg.clone());
             SealAction::AccountExport {
                 output_path: stg.to_string_lossy().into_owned(),
@@ -847,10 +990,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         }
         SealAction::AccountNew { .. } => {
             let wp = state_dir.join(format!("words-{}.txt", uuid::Uuid::new_v4()));
-            guards.push(TempFileGuard {
-                path: wp.clone(),
-                zeroize_bytes: 4096,
-            });
+            guards.push(TempFileGuard::new(wp.clone(), 4096));
             words_out_staging = Some(wp.clone());
             SealAction::AccountNew {
                 words_out: wp.to_string_lossy().into_owned(),
@@ -876,6 +1016,24 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
             guards.push(g);
             SealAction::AccountImportWords { words_file: p }
         }
+        SealAction::PaymentImport { input_path } => {
+            let raw = read_regular_file_nofollow(Path::new(&input_path), MAX_BACKUP_BYTES)?;
+            let parsed = serde_json::from_slice::<Value>(&raw).map_err(|_| {
+                SealError::new(
+                    "seal_invalid_payment_file",
+                    "SEAL payment file must be valid JSON.",
+                )
+            })?;
+            ensure(
+                parsed.is_object(),
+                "seal_invalid_payment_file",
+                "SEAL payment file must be a JSON object.",
+            )?;
+            let g = write_ephemeral_secret(&work_dir, "payment-in", &raw)?;
+            let p = g.path.to_string_lossy().into_owned();
+            guards.push(g);
+            SealAction::PaymentImport { input_path: p }
+        }
         SealAction::PaymentSend {
             position,
             shares,
@@ -884,10 +1042,9 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
             execute,
             ..
         } => {
-            let p = state_dir
-                .join(format!("payment-{}.json", uuid::Uuid::new_v4()))
-                .to_string_lossy()
-                .into_owned();
+            let p_buf = state_dir.join(format!("payment-{}.json", uuid::Uuid::new_v4()));
+            let p = p_buf.to_string_lossy().into_owned();
+            payment_file_guard = Some(TempFileGuard::new(p_buf, 0));
             if execute {
                 payment_out_path = Some(p.clone());
             }
@@ -903,6 +1060,8 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         other => other,
     };
 
+    let host_ram = req.host_ram_bytes.unwrap_or(16 * 1_073_741_824);
+    let active_gov = req.active_governor_bytes.unwrap_or(0);
     let mut invocation = build_cli_invocation(
         &effective_action,
         req.security_profile,
@@ -914,8 +1073,9 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         &key_file_path.to_string_lossy(),
         &state_dir.to_string_lossy(),
         req.touch_id_confirmed,
-        req.host_ram_bytes.unwrap_or(16 * 1_073_741_824),
+        host_ram,
     )?;
+    invocation.prover_memory = check_prover_memory_with_reserved(host_ram, active_gov, None);
     let needs_prover = invocation.executes_on_chain
         || matches!(
             effective_action,
@@ -927,8 +1087,9 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         "SEAL prover requires at least 750 MiB of available RAM. Pause local AI models and retry.",
     )?;
 
-    let bridge = if matches!(effective_action, SealAction::AccountExport { .. }) {
-        SealLoopbackRpcBridge::start(RpcBridgeMode::OfflineChainIdOnly, None).await?
+    let bridge = if is_offline_export {
+        SealLoopbackRpcBridge::start(RpcBridgeMode::OfflineChainIdOnly, None, cancel_rx.clone())
+            .await?
     } else {
         let normalized_tor = invocation
             .tor_proxy_env
@@ -950,8 +1111,10 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
                 client,
                 upstream_url: req.rpc_url.trim().into(),
                 allow_broadcast: invocation.executes_on_chain,
+                broadcast_attempted: Arc::new(AtomicBool::new(false)),
             },
             Some(resolver),
+            cancel_rx.clone(),
         )
         .await?
     };
@@ -962,24 +1125,50 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         invocation.argv[idx + 1] = bridge.url();
     }
     let sbpl = build_loopback_rpc_seatbelt_profile(&state_dir.to_string_lossy(), bridge.port)?;
-    let (exit_code, stdout, stderr) = run_sandboxed_process(
+    let proc_res = run_sandboxed_process(
         &staged_bin_path,
         &invocation.argv,
         &sbpl,
         &state_dir,
         req.timeout_secs.unwrap_or(120).clamp(5, 300),
+        cancel_rx,
     )
-    .await?;
+    .await;
+    let broadcast_attempted = bridge.broadcast_attempted();
     drop(bridge);
     drop(staged_bin_guard);
 
+    let (exit_code, stdout, stderr) = match proc_res {
+        Ok(triple) => triple,
+        Err(e) if broadcast_attempted => {
+            return err(
+                "seal_post_broadcast_error",
+                format!(
+                    "{} A Sepolia transaction was broadcast before this interruption — sync balances and export an updated encrypted backup.",
+                    e.message
+                ),
+            );
+        }
+        Err(e) => return Err(e),
+    };
+
     let raw_stdout = String::from_utf8_lossy(&stdout);
     if exit_code != 0 {
+        let err_code = if broadcast_attempted {
+            "seal_post_broadcast_error"
+        } else {
+            "seal_cli_error"
+        };
+        let post_note = if broadcast_attempted {
+            " A Sepolia transaction was broadcast before this error — sync balances and export an updated encrypted backup."
+        } else {
+            ""
+        };
         if !raw_stdout.trim().is_empty()
             && let Err(env_err) = parse_cli_envelope(&raw_stdout)
             && env_err.code == "seal_cli_error"
         {
-            return Err(env_err);
+            return err(err_code, format!("{}{post_note}", env_err.message));
         }
         let detail = redact_seal_secrets(&String::from_utf8_lossy(&stderr));
         let fallback = if !detail.trim().is_empty() {
@@ -989,13 +1178,15 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         } else {
             format!("SEAL worker exited with status {exit_code}.")
         };
-        return err("seal_cli_error", fallback);
+        return err(err_code, format!("{fallback}{post_note}"));
     }
     if raw_stdout.trim().is_empty() {
-        return err(
-            "seal_invalid_envelope",
-            "SEAL worker exited without emitting a JSON envelope.",
-        );
+        let code = if broadcast_attempted {
+            "seal_post_broadcast_error"
+        } else {
+            "seal_invalid_envelope"
+        };
+        return err(code, "SEAL worker exited without emitting a JSON envelope.");
     }
     let mut data = parse_cli_envelope(&raw_stdout)?;
     if let Some(map) = data.as_object_mut() {
@@ -1008,6 +1199,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
             | SealAction::Sync
             | SealAction::AccountImportBackup { .. }
             | SealAction::AccountImportWords { .. }
+            | SealAction::PaymentImport { .. }
     ) {
         Some(parse_balance_envelope(&raw_stdout)?)
     } else {
@@ -1026,6 +1218,11 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     } else {
         None
     };
+    if payment_out_path.is_some()
+        && let Some(mut g) = payment_file_guard
+    {
+        g.disarm();
+    }
     drop(guards);
     Ok(SealExecuteResult {
         data,
@@ -1035,6 +1232,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
         payment_file_path: payment_out_path,
         prover_memory: invocation.prover_memory,
         disclosures: invocation.disclosures,
+        broadcast_attempted,
     })
 }
 
@@ -1069,7 +1267,14 @@ async fn run_sandboxed_process(
     seatbelt_profile: &str,
     state_dir: &Path,
     timeout_secs: u64,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), SealError> {
+    if *cancel_rx.borrow() {
+        return err(
+            "seal_cancelled",
+            "SEAL worker stopped because security policy changed or Private Funds closed.",
+        );
+    }
     let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
         .arg("-p")
         .arg(seatbelt_profile)
@@ -1117,8 +1322,30 @@ async fn run_sandboxed_process(
         collected
     });
     let (out_abort, err_abort) = (out_task.abort_handle(), err_task.abort_handle());
+    if *cancel_rx.borrow() {
+        out_abort.abort();
+        err_abort.abort();
+        pg_guard.kill_now();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return err(
+            "seal_cancelled",
+            "SEAL worker stopped because security policy changed or Private Funds closed.",
+        );
+    }
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let (status, stdout_bytes) = tokio::select! {
+            _ = cancel_rx.changed() => {
+                out_abort.abort();
+                err_abort.abort();
+                pg_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return err(
+                    "seal_cancelled",
+                    "SEAL worker stopped because security policy changed or Private Funds closed.",
+                );
+            }
             out = &mut out_task => {
                 let Ok(bytes) = out.unwrap_or(Ok(Vec::new())) else {
                     err_abort.abort();
@@ -1193,6 +1420,7 @@ async fn run_sandboxed_process(
     _seatbelt_profile: &str,
     _state_dir: &Path,
     _timeout_secs: u64,
+    _cancel_rx: watch::Receiver<bool>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), SealError> {
     err(
         "seal_unsupported_platform",

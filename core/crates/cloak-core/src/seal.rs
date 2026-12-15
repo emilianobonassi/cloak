@@ -237,6 +237,13 @@ pub enum SealAction {
         min_shares: Option<String>,
         execute: bool,
     },
+    Consolidate {
+        position: String,
+        execute: bool,
+    },
+    PaymentImport {
+        input_path: String,
+    },
     PaymentSend {
         position: String,
         shares: String,
@@ -342,6 +349,24 @@ pub fn canonical_sepolia_config_json() -> Result<String, SealError> {
     Ok(text)
 }
 
+pub fn check_prover_memory_with_reserved(
+    host_ram_bytes: u64,
+    active_governor_bytes: u64,
+    metal_max_bytes: Option<u64>,
+) -> SealProverMemoryStatus {
+    let usable = physical_usable_budget_bytes(host_ram_bytes, metal_max_bytes);
+    let available = usable.saturating_sub(active_governor_bytes);
+    SealProverMemoryStatus {
+        required_headroom_bytes: PROVER_MIN_HEADROOM_BYTES,
+        usable_budget_bytes: usable,
+        active_governor_bytes,
+        available_headroom_bytes: available,
+        sufficient: available >= PROVER_MIN_HEADROOM_BYTES,
+        recommend_unload_local_models: active_governor_bytes > 0
+            && available < PROVER_MIN_HEADROOM_BYTES.saturating_mul(2),
+    }
+}
+
 pub fn check_prover_memory(
     governor: &MemoryGovernor,
     host_ram_bytes: u64,
@@ -362,7 +387,10 @@ pub fn check_prover_memory(
     }
 }
 
-pub fn registry_snapshot(host_ram_bytes: u64) -> SealRegistrySnapshot {
+pub fn registry_snapshot_with_reserved(
+    host_ram_bytes: u64,
+    active_governor_bytes: u64,
+) -> SealRegistrySnapshot {
     let p = pins();
     SealRegistrySnapshot {
         pins: p.clone(),
@@ -371,8 +399,16 @@ pub fn registry_snapshot(host_ram_bytes: u64) -> SealRegistrySnapshot {
         security_disclosure: SECURITY_DISCLOSURE.into(),
         backup_warning: BACKUP_WARNING.into(),
         pinned_code_hash_count: p.code_hashes.len(),
-        prover_memory: check_prover_memory(&MemoryGovernor::default(), host_ram_bytes, None),
+        prover_memory: check_prover_memory_with_reserved(
+            host_ram_bytes,
+            active_governor_bytes,
+            None,
+        ),
     }
+}
+
+pub fn registry_snapshot(host_ram_bytes: u64) -> SealRegistrySnapshot {
+    registry_snapshot_with_reserved(host_ram_bytes, 0)
 }
 
 pub fn reject_http_redirect_status(status: u16) -> Result<(), SealError> {
@@ -1167,6 +1203,21 @@ pub fn build_cli_invocation(
             ]);
             push_opt(&mut argv, "--min-shares", min_shares, "minShares")?;
         }
+        SealAction::Consolidate { position, execute } => {
+            tid(*execute, "consolidating private SEAL notes")?;
+            (req_tid, on_chain) = (*execute, *execute);
+            argv.extend(["consolidate".into(), validate_position_arg(position)?]);
+        }
+        SealAction::PaymentImport { input_path } => {
+            tid(true, "importing a private SEAL payment file")?;
+            req_tid = true;
+            argv.extend([
+                "payment".into(),
+                "import".into(),
+                validate_safe_path(input_path, true)?,
+            ]);
+            disclosures.push(BACKUP_WARNING.into());
+        }
         SealAction::PaymentSend {
             position,
             shares,
@@ -1361,6 +1412,99 @@ pub(crate) fn write_atomic_owner_file(dest: &Path, bytes: &[u8]) -> Result<(), S
         return err("seal_backup_io", format!("Atomic save failed: {e}"));
     }
     Ok(())
+}
+
+/// Builds a human-readable Private Inbox review checklist for an agent-proposed SEAL Sepolia action.
+/// Performs zero network I/O and never reads or touches wallet keys.
+pub fn review_draft(
+    kind: &str,
+    position: Option<&str>,
+    amount_human: Option<&str>,
+    recipient_seal: Option<&str>,
+) -> Result<(String, String), SealError> {
+    let normalized = kind.trim().to_ascii_lowercase();
+    let (heading, specifics) = match normalized.as_str() {
+        "deposit" => (
+            "SEAL Sepolia Deposit Review",
+            "Deposits are public on Sepolia (funding wallet, token, and amount are visible on-chain). Run Preview Deposit first, then confirm with Touch ID in Cloak → Private → SEAL.",
+        ),
+        "send_reclaimable" => (
+            "SEAL Private Send Review (7-Day Reclaimable)",
+            "Default safe mode: recipient claims privately, or you can reclaim 7 days after its committed root. Confirm with Touch ID in Cloak → Private → SEAL.",
+        ),
+        "send_final" => (
+            "SEAL Private Send Review (Final Direct)",
+            "Final on arrival: recipient receives immediately and you cannot reclaim it. Double-check the recipient fingerprint and confirm with Touch ID in Cloak → Private → SEAL.",
+        ),
+        "convert" => (
+            "SEAL Private Aave V3 Convert Review",
+            "Converts shielded shares between Private Cash and Private Aave V3 Earn inside the Sepolia pool. Quote minShares first, then confirm with Touch ID.",
+        ),
+        "withdraw" => (
+            "SEAL Sepolia Public Withdrawal Review",
+            "Withdrawals are public on Sepolia (recipient 0x address and amount are visible on-chain). Quote minAssets first, then confirm with Touch ID.",
+        ),
+        "rfq" => (
+            "SEAL Private Swap (RFQ) Review",
+            "Contacted quote makers see the trading pair, rounded size, and your accepted proof/nullifiers. Verify the pinned Sepolia RFQ adapter and confirm with Touch ID.",
+        ),
+        "backup" => (
+            "SEAL Encrypted Backup Checklist",
+            "Export an encrypted seal-account backup (0600) offline in Cloak → Private → SEAL and run Verify Backup on the saved file.",
+        ),
+        _ => {
+            return err(
+                "seal_invalid_review_kind",
+                "Expected kind: deposit, send_reclaimable, send_final, convert, withdraw, rfq, or backup.",
+            );
+        }
+    };
+    let pos_line = match position.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("- **Position:** `{}`\n", validate_position_arg(p)?),
+        None => String::new(),
+    };
+    let amt_line = match amount_human.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => {
+            ensure(
+                a.len() <= 48 && !has_forbidden_control_or_bidi(a),
+                "seal_invalid_amount",
+                "Amount preview contains invalid characters.",
+            )?;
+            format!("- **Requested amount:** `{a}`\n")
+        }
+        None => String::new(),
+    };
+    let rec_line = match recipient_seal.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            let summary = validate_seal_address(r)?;
+            format!(
+                "- **Recipient SEAL address:** verified (`{}`, suite {}, {} chars)\n",
+                summary.fingerprint, summary.suite, summary.length
+            )
+        }
+        None => {
+            ensure(
+                !matches!(normalized.as_str(), "send_reclaimable" | "send_final"),
+                "seal_invalid_address",
+                "Private send review drafts require a valid recipient SEAL_... address.",
+            )?;
+            String::new()
+        }
+    };
+    let body = format!(
+        "# {heading}\n\n\
+         - **Network:** Ethereum Sepolia Testnet (`chainId 11155111`; Ethereum mainnet is locked off)\n\
+         - **Pinned Pool:** `{SEPOLIA_POOL}`\n\
+         - **Pinned RFQ Adapter:** `{SEPOLIA_RFQ_ADAPTER}`\n\
+         {pos_line}{amt_line}{rec_line}\n\
+         ## Review Notes\n\n\
+         {specifics}\n\n\
+         ## Important Disclosures\n\n\
+         - {SECURITY_DISCLOSURE}\n\
+         - {BACKUP_WARNING}\n\
+         - This draft was written with no wallet or private-key access. Execute only from Cloak's native Private → SEAL screen with Touch ID.\n"
+    );
+    Ok((heading.into(), body))
 }
 
 /// Atomically writes a cryptographically validated encrypted `seal-account` backup (`0600` + `O_NOFOLLOW`).

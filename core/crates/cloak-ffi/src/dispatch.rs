@@ -593,6 +593,10 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     if !entry.cancel.swap(true, Ordering::SeqCst) { revoked_tasks += 1; }
                 }
             }
+            #[cfg(feature = "dev-private-funds")]
+            if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly) {
+                revoked_tasks += cloak_core::seal_exec::cancel_active_executions(true);
+            }
             Ok(json!({ "policyEpoch": epoch, "securityProfile": p.security_profile, "offlineSessionEnforced": p.offline_session_enforced, "revokedTasks": revoked_tasks }))
         }
         "models.share_status" => {
@@ -2094,7 +2098,8 @@ fn dispatch_seal(op: &str, params: Value) -> FfiResult {
     match op {
         "seal.registry" => {
             let host_ram = default_host_ram_bytes(params.get("hostRamBytes").and_then(Value::as_u64));
-            val(seal::registry_snapshot(host_ram))
+            let active_gov = params.get("activeGovernorBytes").and_then(Value::as_u64).unwrap_or(0);
+            val(seal::registry_snapshot_with_reserved(host_ram, active_gov))
         }
         "seal.validate_address" => {
             let p = ffi_params!(params; address: String);
@@ -2180,6 +2185,10 @@ fn dispatch_seal(op: &str, params: Value) -> FfiResult {
             val(ffi_runtime()
                 .block_on(cloak_core::seal_exec::execute_confined(req))
                 .map_err(map_err)?)
+        }
+        "seal.cancel" => {
+            let network_only = params.get("networkOnly").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({ "cancelled": cloak_core::seal_exec::cancel_active_executions(network_only) }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported seal op: {op}"))),
     }
