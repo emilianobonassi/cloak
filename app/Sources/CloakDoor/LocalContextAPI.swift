@@ -221,7 +221,8 @@ enum LocalContextAPI {
                     return .failure(APIError(
                         status: 403,
                         code: "folder_not_approved",
-                        message: "This tool may only write drafts to Private Inbox, not folder-scoped grants."
+                        message: "This tool may only write drafts to Private Inbox, not folder-scoped grants. "
+                            + "Grant unscoped write_drafts (Private Inbox) in Cloak Permission Center to unblock."
                     ))
                 }
                 if let resolved, resolved != gf { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This grant only allows writing drafts to \(URL(filePath: gf).lastPathComponent).")) }
@@ -351,8 +352,88 @@ enum LocalContextAPI {
                     outcome = .failure(APIError(
                         status: 400,
                         code: "invalid_path",
-                        message: "Choose Pay, STARFISH, Prove, or PQ."
+                        message: "Choose Pay, STARFISH, Prove, or PQ (case-insensitive)."
                     ))
+                }
+            case "cloak_tacit_registry" where remoteLease == nil && allowedTools == nil:
+                let regPurpose = purpose
+                    ?? "Read Tacit/STARFISH registry and action-graph preconditions"
+                switch await pc.authorize(
+                    appID: app.id,
+                    appName: app.name,
+                    scope: .readProjects,
+                    endpoint: endpoint,
+                    purpose: regPurpose
+                ) {
+                case .denied(let c, let m):
+                    outcome = .failure(APIError(status: 403, code: c, message: m))
+                case .allowed:
+                    if let data = try? CloakFFI.invokeRawJSONData("starfish.registry"),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        pc.appendOutcomeAudit(
+                            appID: app.id,
+                            appName: app.name,
+                            endpoint: endpoint,
+                            scope: .readProjects,
+                            purpose: purpose,
+                            detail: "Returned pinned Tacit/STARFISH registry and action-graph preconditions."
+                        )
+                        outcome = .success(obj)
+                    } else {
+                        outcome = .failure(APIError(
+                            status: 500,
+                            code: "registry_unavailable",
+                            message: "Could not load pinned Tacit/STARFISH registry."
+                        ))
+                    }
+                }
+            case "cloak_starfish_verify_archive" where remoteLease == nil && allowedTools == nil:
+                struct ArchiveReq: Encodable { let rawJson: String }
+                let rawJson = (args["rawJson"] as? String) ?? (args["raw_json"] as? String) ?? ""
+                let verifyPurpose = purpose ?? "Verify public STARFISH V2 migration archive offline"
+                switch await pc.authorize(
+                    appID: app.id,
+                    appName: app.name,
+                    scope: .readProjects,
+                    endpoint: endpoint,
+                    purpose: verifyPurpose
+                ) {
+                case .denied(let c, let m):
+                    outcome = .failure(APIError(status: 403, code: c, message: m))
+                case .allowed:
+                    do {
+                        let reqData = try JSONEncoder().encode(ArchiveReq(rawJson: rawJson))
+                        let reqStr = String(decoding: reqData, as: UTF8.self)
+                        let outData = try await Task.detached(priority: .userInitiated) {
+                            try CloakFFI.invokeRawJSONData(
+                                "starfish.verify_archive",
+                                rawParamsJSON: reqStr
+                            )
+                        }.value
+                        let reportObj = (try? JSONSerialization.jsonObject(with: outData)) ?? [:]
+                        pc.appendOutcomeAudit(
+                            appID: app.id,
+                            appName: app.name,
+                            endpoint: endpoint,
+                            scope: .readProjects,
+                            purpose: purpose,
+                            detail: "Verified public STARFISH archive offline."
+                        )
+                        outcome = .success([
+                            "report": reportObj,
+                            "zkProofsVerifiedOffline": false,
+                            "note": "Verified SHA-256 tacit-v2-list commitments, state chain, and "
+                                + "u128 totals offline. SP1/Ziren ZK proofs are NOT verified offline.",
+                        ])
+                    } catch {
+                        outcome = .failure(APIError(
+                            status: 400,
+                            code: "invalid_archive",
+                            message: "\(error.localizedDescription) Provide a complete public "
+                                + "STARFISH JSON archive from genesis (<= 1 MiB) and do not retry "
+                                + "an uncertain move."
+                        ))
+                    }
                 }
             case let zamaTool where (
                 zamaTool == "cloak_zama_status"
@@ -770,6 +851,23 @@ enum LocalContextAPI {
                 "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
                 required: ["path"],
                 props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]
+            ))
+            list.append(mcpTool(
+                "cloak_tacit_registry",
+                "Read Cloak's pinned Tacit/STARFISH V2 + ERC-8810 mainnet contract registry, "
+                    + "quantum status notice, and action-graph unblock preconditions. "
+                    + "Offline, zero wallet access."
+            ))
+            list.append(mcpTool(
+                "cloak_starfish_verify_archive",
+                "Verify a public STARFISH V2 migration archive offline (SHA-256 tacit-v2-list, "
+                    + "state chain, u128 totals). Does not verify SP1/Ziren ZK proofs; "
+                    + "zero wallet access or network.",
+                required: ["rawJson"],
+                props: ["rawJson": [
+                    "type": "string",
+                    "description": "Complete public STARFISH JSON archive from genesis (up to 1 MiB).",
+                ]]
             ))
         }
         if let data = try? CloakFFI.invokeRawJSONData("app_platform.mcp_tools"),

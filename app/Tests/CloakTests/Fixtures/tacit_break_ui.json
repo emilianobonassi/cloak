@@ -112,13 +112,13 @@
       "scheme": "tacit_create3",
       "salt": "0x68575b073de49a94e3e3acf6f3a0d6e3b66267c7004e20000000000000000001",
       "predictedAddress": "0x00001234567890abcdef1234567890abcdef1234",
-      "leadingZeroBits": 19,
-      "leadingZeroBytes": 2,
-      "totalZeroBytes": 3,
-      "calldataGasSaved": 36,
-      "iterationsRun": 50000,
-      "nextNonce": 50000,
-      "elapsedMs": 42
+      "leadingZeroBits": 1,
+      "leadingZeroBytes": 0,
+      "totalZeroBytes": 1,
+      "calldataGasSaved": 12,
+      "iterationsRun": 1,
+      "nextNonce": 1,
+      "elapsedMs": 1
     },
     "proverHealthy": true,
     "proverStatus": "Running on 127.0.0.1:47815 (ok)",
@@ -143,7 +143,13 @@
     "payAsset": "ETH",
     "payAmount": "1",
     "payMemo": "J",
-    "moveRepeat": null
+    "moveRepeat": null,
+    "managedWorkerKind": "tacit-prover",
+    "managedWorkerPid": 4210,
+    "managedWorkerSandboxSummary": "sandbox-exec: loopback localhost:47815 only",
+    "workerLogLines": [
+      "tacit-prover listening on 127.0.0.1:47815"
+    ]
   },
   "Demo": {
     "report": {
@@ -571,7 +577,14 @@
     "payAsset": "TAC",
     "payAmount": "12345678.9",
     "payMemo": "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya",
-    "moveRepeat": 25
+    "moveRepeat": 25,
+    "managedWorkerKind": "tacit-p1ceremony",
+    "managedWorkerPid": 999999,
+    "managedWorkerSandboxSummary": "sandbox-exec: outbound TCP 18518 only (Benachrichtigungseinstellungen · bartholomew.fitzgerald@northwind-industries-holdings.example.com)",
+    "workerLogLines": [
+      "Connecting to 136.36.139.116:18518 · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments",
+      "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · <script>alert(1)</script> **bold**"
+    ]
   },
   "1,000 rows": {
     "report": {

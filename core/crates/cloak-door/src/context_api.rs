@@ -217,6 +217,8 @@ pub fn capabilities_json() -> Value {
     }
     mcp_tools.extend([
         "cloak_tacit_review".to_string(),
+        "cloak_tacit_registry".to_string(),
+        "cloak_starfish_verify_archive".to_string(),
         "cloak_seal_registry".to_string(),
         "cloak_seal_validate_address".to_string(),
         "cloak_seal_draft_review".to_string(),
@@ -283,6 +285,28 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     }
                 },
                 "required": ["path"]
+            }
+        }));
+        all_tools.push(json!({
+            "name": "cloak_tacit_registry",
+            "description": concat!(
+                "Read Cloak's pinned Tacit/STARFISH V2 + ERC-8810 mainnet contract registry, ",
+                "quantum status notice, and action-graph unblock preconditions. ",
+                "Offline, zero wallet access."
+            ),
+            "inputSchema": {"type": "object", "properties": {}}
+        }));
+        all_tools.push(json!({
+            "name": "cloak_starfish_verify_archive",
+            "description": concat!(
+                "Verify a public STARFISH V2 migration archive offline (SHA-256 tacit-v2-list, ",
+                "state chain, u128 totals). Does not verify SP1/Ziren ZK proofs; ",
+                "zero wallet access or network."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"rawJson": {"type": "string"}},
+                "required": ["rawJson"]
             }
         }));
         all_tools.push(json!({
@@ -397,7 +421,11 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(
                                     StatusCode::FORBIDDEN,
                                     "folder_not_approved",
-                                    "cloak_tacit_review may only write drafts to Private Inbox.",
+                                    concat!(
+                                        "cloak_tacit_review may only write drafts to Private Inbox. ",
+                                        "Grant unscoped write_drafts (Private Inbox) in Cloak ",
+                                        "Permission Center to unblock."
+                                    ),
                                 )),
                                 Ok(_) => validate_and_write_draft(
                                     backend, app_id, app_name, &req, None,
@@ -406,6 +434,57 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 Err(e) => Err(e),
                             }
                         }
+                    }
+                }
+                "cloak_tacit_registry" if allowed_tools.is_none() => {
+                    authorize_scope(
+                        backend,
+                        app_id,
+                        app_name,
+                        ContextPermissionScope::ReadProjects,
+                        "MCP tool cloak_tacit_registry",
+                    )
+                    .await
+                    .map(|_| {
+                        serde_json::to_value(cloak_core::starfish::registry_snapshot())
+                            .unwrap_or(json!({}))
+                    })
+                }
+                "cloak_starfish_verify_archive" if allowed_tools.is_none() => {
+                    let raw = args
+                        .get("rawJson")
+                        .or_else(|| args.get("raw_json"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match authorize_scope(
+                        backend,
+                        app_id,
+                        app_name,
+                        ContextPermissionScope::ReadProjects,
+                        "MCP tool cloak_starfish_verify_archive",
+                    )
+                    .await
+                    {
+                        Ok(_) => match cloak_core::starfish::verify_archive(raw) {
+                            Ok(report) => Ok(json!({
+                                "report": report,
+                                "zkProofsVerifiedOffline": false,
+                                "note": concat!(
+                                    "Verified SHA-256 tacit-v2-list commitments, state chain, ",
+                                    "and u128 totals offline. SP1/Ziren ZK proofs are NOT ",
+                                    "verified offline."
+                                )
+                            })),
+                            Err(msg) => Err(DoorFailure::new(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_archive",
+                                format!(
+                                    "{msg} Provide a complete public STARFISH JSON archive \
+                                     from genesis (<= 1 MiB) and do not retry an uncertain move."
+                                ),
+                            )),
+                        },
+                        Err(e) => Err(e),
                     }
                 }
                 "cloak_seal_registry" if allowed_tools.is_none() => {

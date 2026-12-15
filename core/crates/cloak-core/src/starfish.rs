@@ -47,10 +47,20 @@ pub struct TacitContractEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct TacitActionGraphStep {
+    pub action: String,
+    pub tab: String,
+    pub preconditions: Vec<String>,
+    pub unblock_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TacitRegistrySnapshot {
     pub quantum_status_notice: String,
     pub ceremony_transport_disclosure: String,
     pub contracts: Vec<TacitContractEntry>,
+    pub action_graph: Vec<TacitActionGraphStep>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,19 +143,22 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
     let mut moves = Vec::new();
 
     for (idx, block) in archive.blocks.iter().enumerate() {
+        let block_num = idx + 1;
         let pv = block.public_values.trim();
         let pv_hex = pv
             .strip_prefix("0x")
-            .ok_or("Inconsistent block publicValues.")?;
+            .ok_or_else(|| format!("Block #{block_num}: publicValues missing 0x prefix."))?;
         if pv_hex.len() != 1152 || !is_lower_hex(pv_hex) {
-            return Err("Inconsistent block publicValues.".into());
+            return Err(format!(
+                "Block #{block_num}: publicValues must be 1152 lowercase hex chars."
+            ));
         }
         let word = |i: usize| &pv_hex[i * 64..(i + 1) * 64];
         let state = block.state.trim();
         let mig_digest = digest_v2_list(block.migrations.trim(), 6, 52)
-            .ok_or("Inconsistent migrations list.")?;
+            .ok_or_else(|| format!("Block #{block_num}: malformed migrations list."))?;
         let tot_digest = digest_v2_list(block.migration_totals.trim(), 7, 96)
-            .ok_or("Inconsistent migrationTotals list.")?;
+            .ok_or_else(|| format!("Block #{block_num}: malformed migrationTotals list."))?;
         if previous != format!("0x{}", word(0))
             || state != format!("0x{}", word(1))
             || !seen_states.insert(state.to_string())
@@ -153,7 +166,9 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
             || mig_digest != word(15)
             || tot_digest != word(16)
         {
-            return Err("Archive state chain or list digests do not match.".into());
+            return Err(format!(
+                "Block #{block_num}: state chain, relation, or list digest mismatch. Do not retry an uncertain move."
+            ));
         }
 
         let mut totals: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -233,24 +248,24 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
 }
 
 pub fn review_checklist(path: &str) -> Result<(&'static str, &'static str), String> {
-    match path.trim() {
-        "Pay" => Ok((
+    match path.trim().to_ascii_lowercase().as_str() {
+        "pay" => Ok((
             "Tacit · Pay review",
             "Open Private → Tacit → Pay & PQ. Enter amount locally, review the unverified draft line, and verify deposit, sweep, and pool credit separately.",
         )),
-        "STARFISH" | "Starfish" => Ok((
+        "starfish" | "starfish_v2" => Ok((
             "Tacit · Starfish V2 review",
             "Open Private → Tacit → Starfish. Verify any public migration archive before reviewing successor notes. Do not retry an uncertain move.",
         )),
-        "Prove" => Ok((
+        "prove" | "swarm" => Ok((
             "Tacit · Swarm Node review",
             "Open Private → Tacit → Swarm Node. Verify SHA-256 pins before starting tacit-prover or BLS12-381 ceremony, keep ServingQoS active on battery/thermals, and confirm your Cloak payout address.",
         )),
-        "PQ" => Ok((
+        "pq" | "erc8810" => Ok((
             "Tacit · ERC-8810 PQ recovery review",
             "Open Private → Tacit → Pay & PQ. Verify PQRecoveryRegistry (0x0000000000002128fD14004c9f5EA831e93f2022) without pasting raw 24-word seeds into a browser.",
         )),
-        _ => Err("Choose Pay, STARFISH, Prove, or PQ.".into()),
+        _ => Err("Choose Pay, STARFISH, Prove, or PQ (case-insensitive).".into()),
     }
 }
 
@@ -341,12 +356,68 @@ const REGISTRY_ROWS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+const ACTION_GRAPH_ROWS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "starfish_live_status",
+        "Starfish",
+        &[
+            "Security Profile: Anon only (Tor) or All modes",
+            "Offline session disabled",
+        ],
+        "Switch out of Local only / Offline mode; Cloak bootstraps isolated Tor automatically on Fetch Live via Tor.",
+    ),
+    (
+        "starfish_verify_archive",
+        "Starfish",
+        &[
+            "Complete public STARFISH JSON from genesis (<= 1 MiB)",
+            "No symlinks or hidden control/bidi chars",
+        ],
+        "Runs completely offline (also via MCP tool cloak_starfish_verify_archive). Does not verify SP1/Ziren ZK proofs.",
+    ),
+    (
+        "swarm_prover",
+        "Swarm Node",
+        &[
+            "Stage SHA-256-verified tacit-prover-v0.7.1 tar.gz",
+            "ServingQoS ready (AC power & cool thermals)",
+            "All modes + EIP-55 payout address only if remote pool mining is checked",
+        ],
+        "Uncheck remote pool mining to run loopback-only on 127.0.0.1:47815 in Anon only mode.",
+    ),
+    (
+        "swarm_ceremony",
+        "Swarm Node",
+        &[
+            "Verify pinned tacit-p1ceremony-darwin-arm64 binary",
+            "All modes (direct HTTP 18518 forbidden in Anon only)",
+            ">= 22 GB free disk, >= 4 CPU cores, ServingQoS ready, transport opt-in checked",
+        ],
+        "After plugging in AC or freeing disk space, click Re-check Host on the Swarm Node tab.",
+    ),
+    (
+        "pq_coverage",
+        "Pay & PQ",
+        &[
+            "Valid non-zero 42-char EIP-55 Ethereum address",
+            "Security Profile: Anon only (Tor) or All modes",
+        ],
+        "Runs 4-chain ERC-8810 audit over isolated Tor circuits; retry if any individual chain reports an RPC Error.",
+    ),
+];
+
 pub fn registry_snapshot() -> TacitRegistrySnapshot {
     TacitRegistrySnapshot {
         quantum_status_notice: QUANTUM_STATUS_NOTICE.into(),
         ceremony_transport_disclosure: "BLS12-381 Phase-1 ceremony streams ~10 GB down / ~10 GB up over raw HTTP IP 136.36.139.116:18518 authenticated by pinned Ed25519 key 109b804e1e20c7800965130016dcb1550e0de087f6e032057ad822588ee621ab. Explicit opt-in required; isolated from wallet traffic.".into(),
         contracts: REGISTRY_ROWS.iter().map(|&(label, address, category, note)| TacitContractEntry {
             label: label.into(), address: address.into(), category: category.into(), note: note.into(),
+        }).collect(),
+        action_graph: ACTION_GRAPH_ROWS.iter().map(|&(action, tab, preconditions, unblock_hint)| TacitActionGraphStep {
+            action: action.into(),
+            tab: tab.into(),
+            preconditions: preconditions.iter().map(|&p| p.into()).collect(),
+            unblock_hint: unblock_hint.into(),
         }).collect(),
     }
 }
