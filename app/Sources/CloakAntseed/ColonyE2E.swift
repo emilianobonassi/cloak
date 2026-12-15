@@ -49,7 +49,12 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
     public func verifyBuyerBinding(
         workers: [String], channelHex: String, exp: UInt64, ciphertext: Data, sigHex: String, claimedBuyer: String
     ) throws -> (valid: Bool, bindingHex: String?) {
-        struct In: Encodable { let workers: [String]; let channelHex: String; let exp: UInt64; let ciphertextBase64, sigHex, claimedBuyer: String }
+        struct In: Encodable {
+            let workers: [String]
+            let channelHex: String
+            let exp: UInt64
+            let ciphertextBase64, sigHex, claimedBuyer: String
+        }
         struct Out: Decodable { let valid: Bool; let bindingHex: String? }
         let out: Out = try CloakFFI.invoke("colony_crypto.verify_buyer_binding", params: In(
             workers: workers, channelHex: channelHex, exp: exp,
@@ -85,7 +90,12 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
             let pool, worker, payout: String
             let nonce, deadline: UInt64
         }
-        struct Payload: Decodable { let chainId: UInt64; let pool, worker, payout: String; let deadline: UInt64; let signature: String }
+        struct Payload: Decodable {
+            let chainId: UInt64
+            let pool, worker, payout: String
+            let deadline: UInt64
+            let signature: String
+        }
         struct Out: Decodable { let code: String; let payload: Payload }
         let out: Out = try CloakFFI.invoke("colony_crypto.sign_payout_auth", params: In(
             privateKeyHex: privateKeyHex, chainId: chainId, pool: pool, worker: worker,

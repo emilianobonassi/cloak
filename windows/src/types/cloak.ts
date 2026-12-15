@@ -5,7 +5,7 @@ export type FirewallRewriteMode = "review" | "automatic" | "off";
 export type DoorRoute =
   | "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
-  | "malibu" | "chutes" | "phala" | "pearl"
+  | "malibu" | "antseed" | "chutes" | "phala" | "pearl"
   | "orbio_incognito" | "orbio_gateway"
   | "opengradient_private" | "opengradient_verified";
 export type TripwireDecision = "block" | "scrubAndSend" | "rerouteLocal";
@@ -438,7 +438,10 @@ export const DOOR_ROUTE_META: Record<DoorRoute, { label: string; shortLabel: str
   surplus: { label: "Surplus", shortLabel: "Surplus" }, zkapi: { label: "zkAPI", shortLabel: "zkAPI" },
   prime_inference: { label: "Prime Inference", shortLabel: "Prime" }, openrouter: { label: "OpenRouter", shortLabel: "OpenRouter" },
   engy: { label: "Engy (SN53)", shortLabel: "Engy" }, deepinfra: { label: "DeepInfra", shortLabel: "DeepInfra" },
-  akashml: { label: "AkashML", shortLabel: "AkashML" }, malibu: { label: "Malibu", shortLabel: "Malibu" }, chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
+  akashml: { label: "AkashML", shortLabel: "AkashML" },
+  malibu: { label: "Malibu", shortLabel: "Malibu" },
+  antseed: { label: "Antseed P2P", shortLabel: "Antseed" },
+  chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
   phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl Inference", shortLabel: "Pearl" },
   orbio_incognito: { label: "Orbio Incognito", shortLabel: "Orbio (Incognito)" },
   orbio_gateway: { label: "Orbio Gateway", shortLabel: "Orbio" },

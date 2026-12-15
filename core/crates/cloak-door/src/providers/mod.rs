@@ -92,7 +92,10 @@ macro_rules! delegate_compat_hooks {
         match $self {
             Self::Prime(h) => h.$method($($arg),*), Self::OpenRouter(h) => h.$method($($arg),*),
             Self::Engy(h) => h.$method($($arg),*), Self::DeepInfra(h) => h.$method($($arg),*),
-            Self::AkashMl(h) => h.$method($($arg),*), Self::Malibu(h) => h.$method($($arg),*), Self::Antseed(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
+            Self::AkashMl(h) => h.$method($($arg),*),
+            Self::Malibu(h) => h.$method($($arg),*),
+            Self::Antseed(h) => h.$method($($arg),*),
+            Self::Chutes(h) => h.$method($($arg),*),
             Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
         }
     };

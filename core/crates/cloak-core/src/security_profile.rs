@@ -141,8 +141,18 @@ impl DoorRoute {
                 "Malibu API key", "1M free tokens/day on GLM 5.3 Flash Uncensored via Malibu API key (no wallet required).",
             ),
             Self::Antseed => (
-                "antseed", "Antseed", "Antseed (P2P)", "Antseed · Local P2P Buyer (127.0.0.1:8377)", "Antseed P2P", "127.0.0.1:8377", true,
-                "Antseed Base USDC deposit", "Paid per token from your Antseed Base USDC buyer deposit via local proxy (127.0.0.1:8377). Serving peer reads prompt plaintext.",
+                "antseed",
+                "Antseed",
+                "Antseed (P2P)",
+                "Antseed · Local P2P Buyer (127.0.0.1:8377)",
+                "Antseed P2P",
+                "127.0.0.1:8377",
+                true,
+                "Antseed Base USDC deposit",
+                concat!(
+                    "Paid per token from your Antseed Base USDC buyer deposit via local proxy (127.0.0.1:8377). ",
+                    "Serving peer reads prompt plaintext."
+                ),
             ),
             Self::Chutes => (
                 "chutes", "Chutes", "Chutes (SN64)", "Chutes SN64 · Standard HTTPS", "Chutes (SN64)", "llm.chutes.ai", true,

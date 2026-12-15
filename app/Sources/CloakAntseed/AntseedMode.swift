@@ -878,15 +878,26 @@ public final class AntseedMode {
         let chosenColonyModel = localModels.first { $0.id == colony.plan.modelID }
         let runName: (Run) -> String = { run in
             switch run {
-            case .off: "off"; case .starting: "starting"; case .on: "on"
-            case .stopping: "stopping"; case .outside: "outside"; case .failed: "failed"
+            case .off: "off"
+            case .starting: "starting"
+            case .on: "on"
+            case .stopping: "stopping"
+            case .outside: "outside"
+            case .failed: "failed"
             }
         }
         let colonyPhaseName: String = switch colony.phase {
-        case .idle: "idle"; case .starting: "starting"; case .connecting: "connecting"
-        case .waiting: "waiting"; case .sharing: "sharing"; case .paused: "paused"
-        case .retrying: "retrying"; case .stopping: "stopping"; case .stopUnconfirmed: "stop_unconfirmed"
-        case .stopped: "stopped"; case .failed: "failed"
+        case .idle: "idle"
+        case .starting: "starting"
+        case .connecting: "connecting"
+        case .waiting: "waiting"
+        case .sharing: "sharing"
+        case .paused: "paused"
+        case .retrying: "retrying"
+        case .stopping: "stopping"
+        case .stopUnconfirmed: "stop_unconfirmed"
+        case .stopped: "stopped"
+        case .failed: "failed"
         }
         var payload: [String: Any] = [
             "toolInstalled": version != nil,

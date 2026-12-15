@@ -95,9 +95,7 @@ impl OpenAiCompatHooks for AntseedHooks {
             404 => DoorFailure::new(
                 StatusCode::NOT_FOUND,
                 "antseed_model_not_found",
-                format!(
-                    "No connected Antseed peer currently serves the requested model.{suffix}"
-                ),
+                format!("No connected Antseed peer currently serves the requested model.{suffix}"),
             ),
             502 | 503 => DoorFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -122,8 +120,16 @@ mod tests {
     #[test]
     fn pins_strictly_to_loopback_8377() {
         let hooks = AntseedHooks;
-        assert!(hooks.validate_url("http://127.0.0.1:8377/v1/models").is_ok());
-        assert!(hooks.validate_url("http://127.0.0.1:8377/v1/chat/completions").is_ok());
+        assert!(
+            hooks
+                .validate_url("http://127.0.0.1:8377/v1/models")
+                .is_ok()
+        );
+        assert!(
+            hooks
+                .validate_url("http://127.0.0.1:8377/v1/chat/completions")
+                .is_ok()
+        );
         for bad in [
             "https://api.antseed.ai/v1/chat/completions",
             "http://127.0.0.1:8378/v1/chat/completions",

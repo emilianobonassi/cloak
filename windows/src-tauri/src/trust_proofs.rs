@@ -158,7 +158,15 @@ pub fn build_turn_usage(route: DoorRoute, venice_pays: VenicePays, venice_cost: 
         DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes
         | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway =>
             unresolved("account_credit", &format!("{} account", route.display_name()), "Billed to your provider account; per-turn USD cost pending reconciliation.", "Turn stopped or failed — exact provider charge is CostPending/unresolved."),
-        DoorRoute::Antseed => unresolved("wallet_payment", "Antseed Base USDC buyer deposit (127.0.0.1:8377)", "Paid per token from your local Antseed Base USDC buyer deposit (serving peers read prompt plaintext).", "Turn stopped or failed — check Antseed buyer deposit status before retrying."),
+        DoorRoute::Antseed => unresolved(
+            "wallet_payment",
+            "Antseed Base USDC buyer deposit (127.0.0.1:8377)",
+            concat!(
+                "Paid per token from your local Antseed Base USDC buyer deposit ",
+                "(serving peers read prompt plaintext)."
+            ),
+            "Turn stopped or failed — check Antseed buyer deposit status before retrying.",
+        ),
         DoorRoute::OpenGradientPrivate => unresolved("account_credit", "OpenGradient Private (OHTTP · no wallet)", "Confidential OHTTP + local RSA-PSS verified; billed to OpenGradient account.", "Turn stopped or failed before OpenGradient Private completed."),
         DoorRoute::OpenGradientVerified => unresolved("wallet_payment", "OpenGradient Verified (Base $OPG x402)", "Paid per turn in $OPG on Base via Permit2 with pinned enclave TLS & local RSA-PSS verification.", "Turn stopped or failed — check Base $OPG balance before retrying."),
         DoorRoute::Local => usage("account_credit", "Local AI", "settled", "reported", "Local inference on this PC.", Some(0), None, None),

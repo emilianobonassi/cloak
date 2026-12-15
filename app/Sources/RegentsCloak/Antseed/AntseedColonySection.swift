@@ -605,7 +605,11 @@ struct AntseedColonySection: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func cancelProbe() { probe?.cancel(); probe = nil; probeResult = nil }
+    private func cancelProbe() {
+        probe?.cancel()
+        probe = nil
+        probeResult = nil
+    }
 
     private func test(_ model: AntseedLocalModel) {
         guard let url = URL(string: model.baseURL) else { return }

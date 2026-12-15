@@ -159,7 +159,14 @@ pub fn classify_routing_outcome(
         "model_budget_unavailable", "pay_frame_too_large", "pay_stream_closed", "pay_frame_error",
         "pay_invalid_held", "pay_invalid_answer", "pay_unknown_frame", "pearl_upstream_error", "pearl_tor_required",
     ].iter().any(|k| low.contains(k)) || has_code_token(&low, "502") || has_code_token(&low, "503") || has_code_token(&low, "504") {
-        return mk(RoutingOutcomeKind::Unavailable, OUTAGE_SECS, false, !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed), true, false);
+        return mk(
+            RoutingOutcomeKind::Unavailable,
+            OUTAGE_SECS,
+            false,
+            !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed),
+            true,
+            false,
+        );
     }
     // Conservative unknown vendor outcome: allow fallback only when caller permits (never Pearl or Antseed), do not fabricate a 120s outage.
     mk(RoutingOutcomeKind::Unavailable, 0, false, !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed), false, false)
@@ -261,7 +268,14 @@ impl ProviderHealth {
 
     pub fn failover(&self, primary: DoorRoute, preset: SmartPrivatePreset, profile: SecurityProfile, now: Instant) -> Vec<DoorRoute> {
         // OrbioIncognito, Pearl, and Antseed must never silently fall over to another provider.
-        if !primary.is_cloud() || matches!(primary, DoorRoute::OrbioIncognito | DoorRoute::Pearl | DoorRoute::Antseed) { return Vec::new(); }
+        if !primary.is_cloud()
+            || matches!(
+                primary,
+                DoorRoute::OrbioIncognito | DoorRoute::Pearl | DoorRoute::Antseed
+            )
+        {
+            return Vec::new();
+        }
         let core = core_preset_order(preset);
         let mut routes = self.plan(preset, profile, |r| core.contains(&r), now);
         routes.retain(|&r| r != primary);

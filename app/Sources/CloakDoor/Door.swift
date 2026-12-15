@@ -118,7 +118,14 @@ public final class Door {
         public var isCompatCloud: Bool { switch self { case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl: true; default: false } }
         public var providerName: String { switch self {
         case .local: "Local"; case .near: "NEAR AI"; case .venice: "Venice"; case .surplus: "Surplus"; case .tempo: "Boundless"; case .zkapi: "Anon Inference"
-        case .primeInference: "Prime Inference"; case .openRouter: "OpenRouter"; case .engy: "Engy"; case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"; case .malibu: "Malibu"; case .antseed: "Antseed"; case .chutes: "Chutes"
+        case .primeInference: "Prime Inference"
+        case .openRouter: "OpenRouter"
+        case .engy: "Engy"
+        case .deepInfra: "DeepInfra"
+        case .akashMl: "AkashML"
+        case .malibu: "Malibu"
+        case .antseed: "Antseed"
+        case .chutes: "Chutes"
         case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
         case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"; case .phala: "Phala"; case .pearl: "Pearl"
         } }
@@ -127,7 +134,10 @@ public final class Door {
         case .surplus: "Surplus · Base USDC x402 / Key"; case .tempo: "Boundless · Tempo USDC.e"; case .zkapi: "Anon Inference · Unlinkable ETH"
         case .primeInference: "Prime Inference · API Key"; case .openRouter: "OpenRouter · API Key"
         case .engy: "Engy (SN53) · API Key"; case .deepInfra: "DeepInfra · Direct API Key"
-        case .akashMl: "AkashML · Direct API Key"; case .malibu: "Malibu · Apple Silicon Pool"; case .antseed: "Antseed · Local P2P Buyer (Base USDC)"; case .chutes: "Chutes (SN64) · API Key"
+        case .akashMl: "AkashML · Direct API Key"
+        case .malibu: "Malibu · Apple Silicon Pool"
+        case .antseed: "Antseed · Local P2P Buyer (Base USDC)"
+        case .chutes: "Chutes (SN64) · API Key"
         case .orbioIncognito: "Orbio Incognito · Attested Private Text"; case .orbioGateway: "Orbio Gateway · Standard Cloud"
         case .openGradientPrivate: "OpenGradient Private · Confidential OHTTP"; case .openGradientVerified: "OpenGradient Verified · Base $OPG x402"
         case .phala: "Phala · Hardware TEE"; case .pearl: "Pearl Inference · Prepaid USD Key"
@@ -266,7 +276,11 @@ public final class Door {
             case .local: "On this Mac"; case .near: "Hardware-attested NEAR enclave · \(Near.encryptionLabel)"; case .venice: "Venice AI"
             case .surplus: "Surplus Intelligence"; case .tempo: "Tor · Boundless (Tempo USDC.e)"; case .zkapi: "Tor · fresh circuit · unlinkable zkAPI"
             case .primeInference: "Direct HTTPS · Prime Inference"; case .openRouter: "Direct HTTPS · OpenRouter"; case .engy: "Direct HTTPS · Engy (SN53)"
-            case .deepInfra: "Direct HTTPS · DeepInfra"; case .akashMl: "Direct HTTPS · AkashML"; case .malibu: "Direct HTTPS · Malibu"; case .antseed: "Local P2P Buyer (127.0.0.1:8377) · Antseed"; case .chutes: "Standard HTTPS · Chutes (SN64)"
+            case .deepInfra: "Direct HTTPS · DeepInfra"
+            case .akashMl: "Direct HTTPS · AkashML"
+            case .malibu: "Direct HTTPS · Malibu"
+            case .antseed: "Local P2P Buyer (127.0.0.1:8377) · Antseed"
+            case .chutes: "Standard HTTPS · Chutes (SN64)"
             case .orbioIncognito: "Attested E2EE · Orbio Incognito"; case .orbioGateway: "Standard HTTPS · Orbio Gateway"
             case .openGradientPrivate: "Confidential OHTTP · OpenGradient TEE"; case .openGradientVerified: "Pinned TLS + Base $OPG x402 · OpenGradient TEE"
             case .phala: "Hardware-checked Phala gateway"
@@ -1189,7 +1203,13 @@ public final class Door {
         }
         let venicePays: VeniceChat.Pays? = if case .venice(let p) = way { p } else { nil }
         let funding: SpendFundingKind = (route == .near || route == .phala || route == .openGradientPrivate || (route.isCompatCloud && route != .openGradientVerified && route != .antseed) || venicePays == .key) ? .accountCredit : .walletPayment
-        let netID: PaymentNetwork.ID? = switch route { case .zkapi: .ethereum; case .venice: venicePays == .key ? nil : .base; case .surplus, .openGradientVerified, .antseed: .base; case .near, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate: nil; case .tempo, .local: .tempo }
+        let netID: PaymentNetwork.ID? = switch route {
+        case .zkapi: .ethereum
+        case .venice: venicePays == .key ? nil : .base
+        case .surplus, .openGradientVerified, .antseed: .base
+        case .near, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate: nil
+        case .tempo, .local: .tempo
+        }
         let spec = netID.map(PaymentNetwork.network(for:))
         let (slug, asset, method, detail): (String, String, String, String) = switch route {
         case .zkapi: ("zkapi", "ETH", "Ethereum ETH deposit (zkAPI)", "Reserved up to \(estStr) (pending settlement).")

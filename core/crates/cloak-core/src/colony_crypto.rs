@@ -13,10 +13,8 @@ use crate::credentials::keccak256;
 
 /// secp256k1 group order halved: OpenZeppelin `ECDSA.recover` rejects higher `s`.
 const SECP256K1_HALF_ORDER: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d,
-    0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -118,13 +116,17 @@ pub struct PayoutAuthSignResult {
 
 fn strip_hex(raw: &str) -> &str {
     let t = raw.trim();
-    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t)
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t)
 }
 
 fn decode_hex_vec(raw: &str, label: &str) -> Result<Vec<u8>, ColonyCryptoError> {
     let clean = strip_hex(raw);
     if !clean.len().is_multiple_of(2) {
-        return Err(ColonyCryptoError::InvalidInput(format!("invalid {label} hex length")));
+        return Err(ColonyCryptoError::InvalidInput(format!(
+            "invalid {label} hex length"
+        )));
     }
     hex::decode(clean).map_err(|_| ColonyCryptoError::InvalidInput(format!("invalid {label} hex")))
 }
@@ -132,7 +134,9 @@ fn decode_hex_vec(raw: &str, label: &str) -> Result<Vec<u8>, ColonyCryptoError> 
 fn decode_fixed<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], ColonyCryptoError> {
     let bytes = Zeroizing::new(decode_hex_vec(raw, label)?);
     if bytes.len() != N {
-        return Err(ColonyCryptoError::InvalidInput(format!("{label} must be {N} bytes")));
+        return Err(ColonyCryptoError::InvalidInput(format!(
+            "{label} must be {N} bytes"
+        )));
     }
     let mut out = [0u8; N];
     out.copy_from_slice(&bytes);
@@ -164,12 +168,17 @@ fn abi_word_address(addr: &[u8; 20]) -> [u8; 32] {
 }
 
 pub fn abi_u64_saturating(big_endian: &[u8]) -> u64 {
-    let first_non_zero = big_endian.iter().position(|&b| b != 0).unwrap_or(big_endian.len());
+    let first_non_zero = big_endian
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(big_endian.len());
     let significant = &big_endian[first_non_zero..];
     if significant.len() > 8 {
         return u64::MAX;
     }
-    significant.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+    significant
+        .iter()
+        .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
 }
 
 pub fn parse_uint256_decimal(decimal: &str) -> Option<[u8; 32]> {
@@ -233,8 +242,8 @@ pub fn recover_address_from_digest(
         27 | 28 => v_raw - 27,
         _ => return Err(ColonyCryptoError::SignatureForm),
     };
-    let signature = Signature::from_slice(&sig_bytes[..64])
-        .map_err(|_| ColonyCryptoError::SignatureForm)?;
+    let signature =
+        Signature::from_slice(&sig_bytes[..64]).map_err(|_| ColonyCryptoError::SignatureForm)?;
     let recid = RecoveryId::from_byte(v).ok_or(ColonyCryptoError::SignatureForm)?;
     let vk = VerifyingKey::recover_from_prehash(digest, &signature, recid)
         .map_err(|_| ColonyCryptoError::NotTheBuyer)?;
@@ -256,14 +265,20 @@ pub fn address_from_private_key(private_key_hex: &str) -> Result<String, ColonyC
     Ok(lowercase_address(sk.verifying_key()))
 }
 
-pub fn personal_sign_utf8(private_key_hex: &str, message: &str) -> Result<String, ColonyCryptoError> {
+pub fn personal_sign_utf8(
+    private_key_hex: &str,
+    message: &str,
+) -> Result<String, ColonyCryptoError> {
     let sk = parse_signing_key(private_key_hex)?;
     let digest = personal_message_digest(message.as_bytes());
     let sig = sign_digest_rsv(&sk, &digest)?;
     Ok(format!("0x{}", hex::encode(sig)))
 }
 
-pub fn personal_sign_digest_hex(private_key_hex: &str, digest_hex: &str) -> Result<String, ColonyCryptoError> {
+pub fn personal_sign_digest_hex(
+    private_key_hex: &str,
+    digest_hex: &str,
+) -> Result<String, ColonyCryptoError> {
     let sk = parse_signing_key(private_key_hex)?;
     let raw_digest = decode_fixed::<32>(digest_hex, "digest")?;
     let digest = personal_message_digest(&raw_digest);
@@ -284,19 +299,31 @@ pub fn verify_buyer_binding(
     sig_hex: &str,
     claimed_buyer: &str,
 ) -> BuyerBindingResult {
-    let invalid = BuyerBindingResult { valid: false, binding_hex: None, recovered_buyer: None };
+    let invalid = BuyerBindingResult {
+        valid: false,
+        binding_hex: None,
+        recovered_buyer: None,
+    };
     if workers.is_empty() || workers.len() > 3 {
         return invalid;
     }
-    let Ok(channel) = decode_fixed::<32>(channel_hex, "channel") else { return invalid };
-    let Ok(buyer_bytes) = decode_fixed::<20>(claimed_buyer, "buyer") else { return invalid };
-    let Ok(sig) = decode_fixed::<65>(sig_hex, "sig") else { return invalid };
+    let Ok(channel) = decode_fixed::<32>(channel_hex, "channel") else {
+        return invalid;
+    };
+    let Ok(buyer_bytes) = decode_fixed::<20>(claimed_buyer, "buyer") else {
+        return invalid;
+    };
+    let Ok(sig) = decode_fixed::<65>(sig_hex, "sig") else {
+        return invalid;
+    };
 
     let ct_hash = keccak256(ciphertext);
     let mut preimage = Vec::with_capacity(21 + workers.len() * 20 + 32 + 8 + 32);
     preimage.extend_from_slice(b"antseed-worker-e2e/v3");
     for w in workers {
-        let Ok(addr) = decode_fixed::<20>(w, "worker") else { return invalid };
+        let Ok(addr) = decode_fixed::<20>(w, "worker") else {
+            return invalid;
+        };
         preimage.extend_from_slice(&addr);
     }
     preimage.extend_from_slice(&channel);
@@ -310,7 +337,11 @@ pub fn verify_buyer_binding(
     };
     let expected = format!("0x{}", hex::encode(buyer_bytes));
     if recovered != expected {
-        return BuyerBindingResult { valid: false, binding_hex: None, recovered_buyer: Some(recovered) };
+        return BuyerBindingResult {
+            valid: false,
+            binding_hex: None,
+            recovered_buyer: Some(recovered),
+        };
     }
     BuyerBindingResult {
         valid: true,
@@ -333,7 +364,9 @@ pub fn parse_worker_attribution_tail(metadata: &[u8]) -> Option<Vec<(String, u64
         return None;
     }
     let count = usize::from(metadata[metadata.len() - TRAILER_BYTES]);
-    if !(1..=8).contains(&count) || metadata.len() < HEAD_BYTES + TRAILER_BYTES + count * ENTRY_BYTES {
+    if !(1..=8).contains(&count)
+        || metadata.len() < HEAD_BYTES + TRAILER_BYTES + count * ENTRY_BYTES
+    {
         return None;
     }
     let start = metadata.len() - TRAILER_BYTES - count * ENTRY_BYTES;
@@ -359,10 +392,13 @@ pub fn spending_auth_digest(
     chain_id: u64,
     channels_address: &[u8; 20],
 ) -> [u8; 32] {
-    let domain_type = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    let domain_type = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
     let name_hash = keccak256(b"AntseedChannels");
     let version_hash = keccak256(b"1");
-    let auth_type = keccak256(b"SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
+    let auth_type =
+        keccak256(b"SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
 
     let mut domain_buf = Vec::with_capacity(5 * 32);
     domain_buf.extend_from_slice(&domain_type);
@@ -403,7 +439,13 @@ pub fn verify_spending_auth(
         .ok_or_else(|| ColonyCryptoError::InvalidInput("invalid cumulativeAmount".into()))?;
     let metadata = decode_hex_vec(&req.metadata_hex, "metadata")?;
 
-    let digest = spending_auth_digest(&channel, &cumulative_word, &metadata, req.chain_id, &channels_addr);
+    let digest = spending_auth_digest(
+        &channel,
+        &cumulative_word,
+        &metadata,
+        req.chain_id,
+        &channels_addr,
+    );
     let signer = recover_address_from_digest(&digest, &sig, true)?;
     let expected_buyer = format!("0x{}", hex::encode(buyer_addr));
     if signer != expected_buyer {
@@ -420,17 +462,26 @@ pub fn verify_spending_auth(
         Some(entries) => {
             let mut total: u64 = 0;
             for (_, amt) in &entries {
-                total = total.checked_add(*amt).ok_or(ColonyCryptoError::OverAttributed)?;
+                total = total
+                    .checked_add(*amt)
+                    .ok_or(ColonyCryptoError::OverAttributed)?;
                 if total > authorized {
                     return Err(ColonyCryptoError::OverAttributed);
                 }
             }
             let wanted = format!("0x{}", hex::encode(worker_addr));
-            entries.into_iter().find(|(w, _)| w == &wanted).map(|(_, a)| a).unwrap_or(0)
+            entries
+                .into_iter()
+                .find(|(w, _)| w == &wanted)
+                .map(|(_, a)| a)
+                .unwrap_or(0)
         }
     };
 
-    Ok(SpendingAuthVerifyResult { attributed, cumulative: authorized })
+    Ok(SpendingAuthVerifyResult {
+        attributed,
+        cumulative: authorized,
+    })
 }
 
 pub fn payout_authorization_digest(
@@ -463,10 +514,14 @@ pub fn sign_payout_authorization(
     let worker_bytes = decode_fixed::<20>(&req.worker, "worker")?;
     let payout_bytes = decode_fixed::<20>(&req.payout, "payout")?;
     if payout_bytes == [0u8; 20] {
-        return Err(ColonyCryptoError::InvalidInput("zero address cannot receive payouts".into()));
+        return Err(ColonyCryptoError::InvalidInput(
+            "zero address cannot receive payouts".into(),
+        ));
     }
     if format!("0x{}", hex::encode(worker_bytes)) != derived_worker {
-        return Err(ColonyCryptoError::InvalidInput("worker address does not match signing key".into()));
+        return Err(ColonyCryptoError::InvalidInput(
+            "worker address does not match signing key".into(),
+        ));
     }
 
     let digest = payout_authorization_digest(
@@ -503,14 +558,22 @@ pub fn sign_payout_authorization(
 mod tests {
     use super::*;
 
-    const HARDHAT_0_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const HARDHAT_0_KEY: &str =
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     const HARDHAT_0_ADDR: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 
     #[test]
     fn ethereum_address_and_personal_sign_match_antseed_ethers_vectors() {
-        assert_eq!(address_from_private_key(HARDHAT_0_KEY).unwrap(), HARDHAT_0_ADDR);
         assert_eq!(
-            personal_sign_utf8(HARDHAT_0_KEY, "antseed-colony-pool/v1\npool:demo\nnonce:abc").unwrap(),
+            address_from_private_key(HARDHAT_0_KEY).unwrap(),
+            HARDHAT_0_ADDR
+        );
+        assert_eq!(
+            personal_sign_utf8(
+                HARDHAT_0_KEY,
+                "antseed-colony-pool/v1\npool:demo\nnonce:abc"
+            )
+            .unwrap(),
             "0xf205a95a5e2a200ed183a7fe28b968a3b6d851c8837ac4d0ea26a2553dbbf39e62acd609041876574ccc5eb4cb62dcba072509a79cde86304da7243a57abf1211b"
         );
     }
@@ -527,7 +590,10 @@ mod tests {
             deadline: 2_000_000_000,
         })
         .unwrap();
-        assert_eq!(res.digest_hex, "0xdb41b3b2acdc64eee8c7887ce758e6bd8c9f976f6f634b243c4966d31675c577");
+        assert_eq!(
+            res.digest_hex,
+            "0xdb41b3b2acdc64eee8c7887ce758e6bd8c9f976f6f634b243c4966d31675c577"
+        );
         assert_eq!(
             res.signature_hex,
             "0xa7ecd142fa0fddf28b82fb040fc8dac58e1bca88b0a2a6f1157ae651d483775100b623e798ba7d98cf075379d1b69b2463b863ac3b7a465877bd62b5ef5363c91c"
@@ -616,7 +682,8 @@ mod tests {
     fn spending_auth_verifies_attribution_tail_and_rejects_malleable_or_overattributed() {
         let buyer_sk = parse_signing_key(HARDHAT_0_KEY).unwrap();
         let channel = [0xab; 32];
-        let channels = decode_fixed::<20>("0xBA66d3b4fbCf472F6F11D6F9F96aaCE96516F09d", "c").unwrap();
+        let channels =
+            decode_fixed::<20>("0xBA66d3b4fbCf472F6F11D6F9F96aaCE96516F09d", "c").unwrap();
         let w1 = decode_fixed::<20>("0x1111111111111111111111111111111111111111", "w1").unwrap();
         let w2 = decode_fixed::<20>("0x2222222222222222222222222222222222222222", "w2").unwrap();
 
@@ -646,7 +713,13 @@ mod tests {
             channels_address: "0xBA66d3b4fbCf472F6F11D6F9F96aaCE96516F09d".into(),
         })
         .unwrap();
-        assert_eq!(res, SpendingAuthVerifyResult { attributed: 600, cumulative: 1000 });
+        assert_eq!(
+            res,
+            SpendingAuthVerifyResult {
+                attributed: 600,
+                cumulative: 1000
+            }
+        );
 
         // Exceeds deposit -> BeyondReserve
         let err = verify_spending_auth(&SpendingAuthVerifyRequest {

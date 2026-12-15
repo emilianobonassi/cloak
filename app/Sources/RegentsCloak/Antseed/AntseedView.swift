@@ -297,7 +297,11 @@ struct AntseedCopyable: View {
 /// Stacks label above left-aligned value at narrow widths so long URLs/identifiers never form jagged right columns.
 /// Set `allowTruncation: false` for monetary values, counts, and timestamps so digits are never elided.
 struct AntseedKeyValueRow: View {
-    let title: String; let value: String; var monospaced = false; var ltr = false; var allowTruncation = true
+    let title: String
+    let value: String
+    var monospaced = false
+    var ltr = false
+    var allowTruncation = true
     @Environment(\.layoutDirection) private var layoutDirection
     var body: some View {
         let dir: LayoutDirection = ltr ? .leftToRight : layoutDirection

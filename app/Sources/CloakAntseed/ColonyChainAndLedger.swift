@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 
 /// Known Antseed Colony contract deployments & runtime bytecode hashes (matching Antseed `GeneratedContractAddresses`).
@@ -114,25 +115,13 @@ public struct ColonyChainClient: Sendable {
         self.post = post ?? Self.livePost
     }
 
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        static let shared = NoRedirectDelegate()
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            completionHandler(nil)
-        }
-    }
-
-    private static let rpcSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
+    private static let rpcSession = URLSession.cloakEphemeralNoRedirect(
+        requestTimeout: 5,
+        resourceTimeout: 10
+    ) { cfg in
         cfg.urlCredentialStorage = nil
         cfg.httpCookieAcceptPolicy = .never
-        return URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    }
 
     private static let livePost: RPCTransport = { url, body, timeout in
         var req = URLRequest(url: url)

@@ -897,7 +897,19 @@ impl CompositeUpstreamAdapter {
         crate::providers::shared_opengradient_service(self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir), self.tor_socks_proxy())
     }
     fn is_compat_route(route: DoorRoute) -> bool {
-        matches!(route, DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl)
+        matches!(
+            route,
+            DoorRoute::PrimeInference
+                | DoorRoute::OpenRouter
+                | DoorRoute::Engy
+                | DoorRoute::DeepInfra
+                | DoorRoute::AkashMl
+                | DoorRoute::Malibu
+                | DoorRoute::Antseed
+                | DoorRoute::Chutes
+                | DoorRoute::OrbioGateway
+                | DoorRoute::Pearl
+        )
     }
     fn map_orbio_err(e: cloak_core::OrbioError) -> DoorFailure {
         DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY), e.code(), e.to_string())
@@ -937,7 +949,17 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     Ok(client.fetch_catalog(api_key.as_deref()).await?.0) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone()); match zk {
                         Some(zk) => zk.list_models().await, None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } }
                 DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => { Ok(crate::providers::opengradient_models_openai_json()) }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+                route
+                @ (DoorRoute::PrimeInference
+                | DoorRoute::OpenRouter
+                | DoorRoute::Engy
+                | DoorRoute::DeepInfra
+                | DoorRoute::AkashMl
+                | DoorRoute::Malibu
+                | DoorRoute::Antseed
+                | DoorRoute::Chutes
+                | DoorRoute::OrbioGateway
+                | DoorRoute::Pearl) => {
                     let s = self.current_settings();
                     let key = self.resolve_compat_key(route, &s, route == DoorRoute::Pearl).await?;
                     let transport = self.compat_transport(route, &s, &fresh_64_hex_identity()).await?;
@@ -1009,7 +1031,17 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     }.map_err(crate::providers::map_opengradient_error)?;
                     serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream())
                 }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+                route
+                @ (DoorRoute::PrimeInference
+                | DoorRoute::OpenRouter
+                | DoorRoute::Engy
+                | DoorRoute::DeepInfra
+                | DoorRoute::AkashMl
+                | DoorRoute::Malibu
+                | DoorRoute::Antseed
+                | DoorRoute::Chutes
+                | DoorRoute::OrbioGateway
+                | DoorRoute::Pearl) => {
                     let s = self.current_settings();
                     let key = self.resolve_compat_key(route, &s, route != DoorRoute::Antseed).await?.unwrap_or_default();
                     let transport = self.compat_transport(route, &s, identity).await?;

@@ -2249,7 +2249,15 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
     let sent = SentRequestDto {
         turn_id: request.turn_id.to_string(), sent_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         route: request.route, model: request.model.clone(), destination: request.route.destination_host().into(),
-        via_tor: match request.route { DoorRoute::Local | DoorRoute::Antseed => false, DoorRoute::Near => fw.near_tor, DoorRoute::Zkapi => true, DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor, DoorRoute::Pearl => cfg.pearl_tor, _ => fw.token_tor },
+        via_tor: match request.route {
+            DoorRoute::Local | DoorRoute::Antseed => false,
+            DoorRoute::Near => fw.near_tor,
+            DoorRoute::Zkapi => true,
+            DoorRoute::PrimeInference => cfg.prime_tor,
+            DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor,
+            DoorRoute::Pearl => cfg.pearl_tor,
+            _ => fw.token_tor,
+        },
         message: protected_prompt(&protected.data).ok_or_else(unreadable_message)?,
         rewritten_locally: matches!(request.wording, TurnWording::Reworded { .. }),
         masked_count: protected.masked_count as u32, masked_kinds: masked_kinds(&redaction_map),
@@ -2670,7 +2678,17 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
             }
         }
-        route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+        route
+        @ (DoorRoute::PrimeInference
+        | DoorRoute::OpenRouter
+        | DoorRoute::Engy
+        | DoorRoute::DeepInfra
+        | DoorRoute::AkashMl
+        | DoorRoute::Malibu
+        | DoorRoute::Antseed
+        | DoorRoute::Chutes
+        | DoorRoute::OrbioGateway
+        | DoorRoute::Pearl) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -3438,10 +3456,25 @@ rt_cmds! { async
                     .map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model", "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), "name": m.name })).collect();
                 Ok(serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap_or_default())
             }
-            route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+            route
+            @ (DoorRoute::PrimeInference
+            | DoorRoute::OpenRouter
+            | DoorRoute::Engy
+            | DoorRoute::DeepInfra
+            | DoorRoute::AkashMl
+            | DoorRoute::Malibu
+            | DoorRoute::Antseed
+            | DoorRoute::Chutes
+            | DoorRoute::OrbioGateway
+            | DoorRoute::Pearl) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
-                let tr = if route == DoorRoute::Antseed { cloak_door::CompatTransport::direct().map_err(|e| AppError::Runtime(e.message))? } else { compat_transport(rt, via_tor, fresh_64_hex_identity()).await? };
+                let tr = if route == DoorRoute::Antseed {
+                    cloak_door::CompatTransport::direct()
+                        .map_err(|e| AppError::Runtime(e.message))?
+                } else {
+                    compat_transport(rt, via_tor, fresh_64_hex_identity()).await?
+                };
                 cloak_door::compat_list_models(route, &CloudRouteSettings::from_config(&cfg), api_key.as_deref(), tr).await
             }
             DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => Ok(cloak_door::providers::opengradient_models_openai_json()),

@@ -547,7 +547,10 @@ fn unavailable_code(route: DoorRoute) -> &'static str {
         DoorRoute::Surplus => "surplus_unavailable", DoorRoute::Zkapi => "zkapi_unavailable",
         DoorRoute::PrimeInference => "prime_unavailable", DoorRoute::OpenRouter => "openrouter_unavailable",
         DoorRoute::Engy => "engy_unavailable", DoorRoute::DeepInfra => "deepinfra_unavailable",
-        DoorRoute::AkashMl => "akashml_unavailable", DoorRoute::Malibu => "malibu_unavailable", DoorRoute::Antseed => "antseed_unavailable", DoorRoute::Chutes => "chutes_unavailable",
+        DoorRoute::AkashMl => "akashml_unavailable",
+        DoorRoute::Malibu => "malibu_unavailable",
+        DoorRoute::Antseed => "antseed_unavailable",
+        DoorRoute::Chutes => "chutes_unavailable",
         DoorRoute::OrbioIncognito => "orbio_incognito_unavailable", DoorRoute::OrbioGateway => "orbio_gateway_unavailable",
         DoorRoute::OpenGradientPrivate => "opengradient_private_unavailable",
         DoorRoute::OpenGradientVerified => "opengradient_verified_unavailable", DoorRoute::Phala => "phala_unavailable",
@@ -1738,7 +1741,24 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     } else {
         None
     };
-    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Surplus | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
+    let is_streaming_compat = streaming
+        && matches!(wire, WireFormat::ChatCompletions)
+        && matches!(
+            route,
+            DoorRoute::Local
+                | DoorRoute::Near
+                | DoorRoute::Surplus
+                | DoorRoute::PrimeInference
+                | DoorRoute::OpenRouter
+                | DoorRoute::Engy
+                | DoorRoute::DeepInfra
+                | DoorRoute::AkashMl
+                | DoorRoute::Malibu
+                | DoorRoute::Antseed
+                | DoorRoute::Chutes
+                | DoorRoute::OrbioGateway
+                | DoorRoute::Pearl
+        );
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         if let Some(ref mut g) = pearl_guard { g.mark_sent(); }
