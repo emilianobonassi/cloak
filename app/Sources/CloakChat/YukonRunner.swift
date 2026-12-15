@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum YukonLens: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -138,14 +139,37 @@ public enum YukonRunner {
         skillDestinations(home: home).contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
+    private static func ensureNoSymlink(from home: URL, relativeComponents: [String]) throws {
+        var cur = home
+        for seg in relativeComponents {
+            cur = cur.appending(path: seg)
+            var st = stat()
+            if lstat(cur.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                throw YukonSkillError.downloadFailed("Refusing to write guidance through a symbolic link.")
+            }
+        }
+    }
+
     public static func writeSkill(_ content: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> [URL] {
         guard content.contains("name: regents-yukon") else { throw YukonSkillError.invalidFrontmatter }
         let fm = FileManager.default, data = Data(content.utf8)
         let targets = skillDestinations(home: home)
+        var staged: [(tmp: URL, dest: URL)] = []
+        defer {
+            for item in staged {
+                try? fm.removeItem(at: item.tmp)
+            }
+        }
         for dest in targets {
+            let rel = dest.path.hasPrefix(home.path + "/") ? String(dest.path.dropFirst(home.path.count + 1)) : ""
+            let parts = rel.split(separator: "/").map(String.init)
+            if !parts.isEmpty { try ensureNoSymlink(from: home, relativeComponents: parts) }
             try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             let tmp = dest.deletingLastPathComponent().appending(path: ".skill-\(UUID().uuidString).tmp")
             try data.write(to: tmp, options: .atomic)
+            staged.append((tmp, dest))
+        }
+        for (tmp, dest) in staged {
             if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: tmp) } else { try fm.moveItem(at: tmp, to: dest) }
         }
         return targets

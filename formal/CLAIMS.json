@@ -5,8 +5,8 @@
   "checker": "everystate@0.4.4",
   "pinnedBaselineCommit": "f94260c5",
   "suiteSummary": {
-    "tlaModelCount": 47,
-    "tlaConfigCount": 219,
+    "tlaModelCount": 48,
+    "tlaConfigCount": 223,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
     "lean4TheoremCount": 13,
@@ -271,6 +271,21 @@
       ],
       "bounds": "Two concurrent read tokens (A -> Cancel -> A), single detail cache entry with unavailable poisoning, isolated draft send, and explicit external browser confirm sheet",
       "notClaimed": "Does not prove on-chain POIDH v3 smart contract security or network-layer Tor anonymity outside the confirmed link gate"
+    },
+    {
+      "id": "CLOAK-YUKON-01",
+      "model": "formal/models/YukonPublishFSM.tla",
+      "layer": "bounded_tla_state_machine",
+      "property": "NoDoubleDispatch, NoDispatchWithoutValidBinding, NoDispatchOnTamperedArtifact, NoDispatchWithTraceOrEpochDrift, NoWithdrawAfterDispatch",
+      "plantedBugConfig": "YukonPublishUnsafeDoubleDispatch.cfg",
+      "conformanceBugTrace": "formal/conformance/yukon-publish-double-dispatch-bug.jsonl",
+      "codeMapped": [
+        "core/crates/cloak-core/src/yukon_ops.rs",
+        "app/Sources/CloakChat/YukonStore.swift",
+        "windows/src/views/YukonView.tsx"
+      ],
+      "bounds": "Single Yukon submission lifecycle across Staged -> PendingOwnerApproval -> Approved -> Dispatched -> CheckingSubmission -> NeedsAttention/Accepted/Rejected/Promoted/Cancelled/Withdrawn with PolicyEpoch drift, artifact digest tampering, trace-capture guard, and at-most-once dispatch counter",
+      "notClaimed": "Does not execute the external yukon CLI, prove Yukon remote API behavior, or verify cryptographic SHA-256 collision resistance"
     },
     {
       "id": "CLOAK-PP-LEAN-01",

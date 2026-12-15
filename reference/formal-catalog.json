@@ -2,13 +2,13 @@
   "schemaVersion": 2,
   "sourceManifest": "formal/CLAIMS.json",
   "checker": "everystate@0.4.4",
-  "tlaModelCount": 47,
-  "tlaConfigCount": 219,
+  "tlaModelCount": 48,
+  "tlaConfigCount": 223,
   "z3EvaluatedCount": 6,
   "z3UnsupportedCount": 0,
   "lean4TheoremCount": 13,
   "lean4Toolchain": "leanprover/lean4:v4.36.0",
-  "traceConformanceCheckCount": 179,
+  "traceConformanceCheckCount": 186,
   "z3SummaryNote": "6 OpenShell Z3 checks pass in repo CI with zero unsupported outcomes: 4 against cloak-guest-boundary.yaml (valid candidate + network/L4/root rejections) and 2 read-only filesystem write-denial checks against cloak-guest-readonly-boundary.yaml (/opt/cloak/wrapper and /var/lib/cloak-pay). Writable /workspace + /tmp isolation with symlink canonicalization is modeled in GuestFilesystemIsolation.tla.",
   "scopeDisclaimer": "These Everystate TLA+, OpenShell Z3, and Lean 4 specs are checked in the repository's formal/ suite at build/review time, not executed inside the installed app at runtime. Modeled != checked != implemented: bounded models and abstract theorems verify stated properties within their declared scope and assumptions; they do not prove shipped Swift/Rust/TypeScript/Go/Linux binaries bug-free or replace an independent security audit.",
   "statusLegend": {
@@ -1140,6 +1140,30 @@
         "NoStaleReadOverwrite",
         "NoUnavailableDetailDraftingResurrection",
         "NoClearnetOpenWithoutConfirm"
+      ]
+    },
+    {
+      "id": "YukonPublishFSM",
+      "title": "Yukon supervised submission & reconcile",
+      "name": "YukonPublishFSM.tla",
+      "engine": "Everystate TLA+",
+      "scope": "Both apps",
+      "platforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "configCount": 4,
+      "evidenceStatus": "modeled_and_ci_checked_with_trace_conformance",
+      "traceConformanceChecked": true,
+      "devOnly": false,
+      "mappedCode": "core/crates/cloak-core/src/yukon_ops.rs · app/Sources/CloakChat/YukonStore.swift · windows/src/views/YukonView.tsx",
+      "summary": "Enforces exact-effect ApprovalBindingV3 digests, blocks dispatch on tampered artifacts or trace/epoch drift, guarantees at-most-once dispatch, and keeps post-dispatch reconciliation honest.",
+      "invariants": [
+        "AtMostOnceDispatch",
+        "NoDispatchWithTamperedCandidate",
+        "NoDispatchWithoutVerifiedTraceAndPosture",
+        "WithdrawnNeverDispatched"
       ]
     }
   ],

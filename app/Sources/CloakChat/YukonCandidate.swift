@@ -1,7 +1,4 @@
-import CloakControl
 import CloakFFI
-import CryptoKit
-import Darwin
 import Foundation
 
 /// A read-only inventory of local bytes, never an executable checkout or an approved upload.
@@ -48,73 +45,22 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
         return DiffSummary(added: added, changed: changed, removed: removed, byteDelta: current.totalBytes - previous.totalBytes)
     }
 
+    /// Hardened read-only pinned `labinius.fast` inspection via shared `cloak-core::yukon::inspect_checkout`.
     @concurrent public static func inspect(_ root: URL, arm: Bool) async throws -> Self {
-        let checkout = try ApprovedCollectionDirectory(root)
-        let folder = arm ? "solution-arm" : "solution"
-        let source = root.appending(path: folder, directoryHint: .isDirectory)
-        let manifest = try checkout.read(root.appending(path: "benchmark.json"), limit: 65_536)
-        let hash = SHA256.hash(data: manifest).cloakHexString
-        guard hash == supportedManifest else { throw CocoaError(.fileReadCorruptFile) }
-        let solution = try ApprovedCollectionDirectory(source)
-        var files: [Entry] = []
-        var scanInputs: [PreflightInput] = []
-        var remaining = 16 * 1024 * 1024
-        var readFailed = false
-        guard let entries = FileManager.default.enumerator(
-            at: source,
-            includingPropertiesForKeys: nil,
-            errorHandler: { _, _ in
-                readFailed = true
-                return false
-            }
-        ) else {
-            throw CocoaError(.fileReadNoPermission)
-        }
-        for (index, entry) in entries.enumerated() {
-            try Task.checkCancellation()
-            try solution.check()
-            guard index < 4096, let file = entry as? URL else { throw CocoaError(.fileReadNoPermission) }
-            let name = file.lastPathComponent.lowercased()
-            var info = stat()
-            guard !name.hasPrefix(".env"), name != ".git", !name.contains(where: \.isNewline),
-                  lstat(file.path, &info) == 0 else {
-                throw CocoaError(.fileReadNoPermission)
-            }
-            if info.st_mode & S_IFMT == S_IFDIR { continue }
-            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
-                throw CocoaError(.fileReadNoPermission)
-            }
-            let (data, executable) = try solution.readEntry(file, limit: remaining, requireSingleLink: true)
-            remaining -= data.count
-            let relPath = try checkout.relativePath(of: file)
-            let isBinary = data.contains(0) || !isValidUTF8(data)
-            if !isBinary, let text = String(data: data, encoding: .utf8) {
-                scanInputs.append(PreflightInput(path: relPath, content: text))
-            }
-            files.append(Entry(
-                id: relPath, digest: SHA256.hash(data: data).cloakHexString,
-                bytes: data.count, binary: isBinary, executable: executable
-            ))
-        }
-        if readFailed { throw CocoaError(.fileReadNoPermission) }
-        try solution.check()
-        try checkout.check()
-        guard !files.isEmpty else { throw CocoaError(.fileReadUnknown) }
-        // Run offline PrivacyShield scan in memory before discarding source bytes.
-        let findings: [YukonPreflightFinding]? = (try? CloakFFI.invoke(
-            "yukon.preflight_scan", params: PreflightPayload(files: scanInputs)
-        ) as YukonPreflightReply)?.findings
-        return Self(
-            date: .now, files: files.sorted { $0.id < $1.id },
-            manifest: hash, folder: folder, reviewedAt: nil, preflightFindings: findings, manifestVerified: true
-        )
+        try await invokeInspect(root: root, arm: arm, editablePaths: [])
     }
 
     /// Hardened read-only unpinned pre-flight inspection over track-declared `editablePaths`
-    /// via `cloak-core::yukon::inspect_checkout`. Never verifies manifest or authorizes review/publication.
+    /// via shared `cloak-core::yukon::inspect_checkout`. Never verifies manifest or authorizes review/publication.
     @concurrent public static func inspectUnpinned(_ root: URL, editablePaths: [String]) async throws -> Self {
+        try await invokeInspect(root: root, arm: nil, editablePaths: editablePaths)
+    }
+
+    private static func invokeInspect(root: URL, arm: Bool?, editablePaths: [String]) async throws -> Self {
+        try Task.checkCancellation()
         struct InspectReq: Encodable, Sendable {
             let rootDir: String
+            let arm: Bool?
             let editablePaths: [String]
         }
         struct InspectReply: Decodable, Sendable {
@@ -126,27 +72,12 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
         }
         let reply: InspectReply = try CloakFFI.invoke(
             "yukon.inspect_checkout",
-            params: InspectReq(rootDir: root.path, editablePaths: editablePaths)
+            params: InspectReq(rootDir: root.path, arm: arm, editablePaths: editablePaths)
         )
         return Self(
             date: .now, files: reply.files.sorted { $0.id < $1.id },
             manifest: reply.manifestSha256 ?? "unpinned", folder: reply.scopeLabel,
             reviewedAt: nil, preflightFindings: reply.preflightFindings, manifestVerified: reply.manifestVerified
         )
-    }
-
-    private struct PreflightInput: Encodable, Sendable { let path, content: String }
-    private struct PreflightPayload: Encodable, Sendable { let files: [PreflightInput] }
-
-    private static func isValidUTF8(_ data: Data) -> Bool {
-        var decoder = UTF8()
-        var iterator = data.makeIterator()
-        while true {
-            switch decoder.decode(&iterator) {
-            case .scalarValue: continue
-            case .emptyInput: return true
-            case .error: return false
-            }
-        }
     }
 }

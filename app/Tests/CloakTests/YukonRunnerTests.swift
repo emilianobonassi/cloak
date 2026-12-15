@@ -63,7 +63,7 @@ struct YukonRunnerTests {
     }
 
     @Test("Launch command enforces privateCloud, offlineSessionEnforced, quotes agentCLI, and rejects HTTP skill URLs")
-    func adversarialLaunchAndSkillHardening() async {
+    func adversarialLaunchAndSkillHardening() async throws {
         let injected = YukonRunnerConfig(enabled: true, fleetID: "pf_9", lens: .systems, agentCLI: "claude; rm -rf /")
         let cmd = YukonRunner.launchCommand(config: injected, doorPort: 8742, apiKey: "ck_test")
         #expect(cmd.contains("securityProfile 2>/dev/null || echo privateCloud)\" = \"privateCloud\""))
@@ -80,5 +80,30 @@ struct YukonRunnerTests {
         } catch {
             Issue.record("Unexpected error: \(error)")
         }
+
+        let httpsURL = YukonRunnerConfig.skillURL
+        for (profile, offline) in [(SecurityProfile.localOnly, false), (.anonCloud, false), (.privateCloud, true)] {
+            do {
+                _ = try await YukonRunner.installSkill(from: httpsURL, securityProfile: profile, offlineSessionEnforced: offline)
+                Issue.record("Expected installSkill to fail closed for \(profile) / offline=\(offline)")
+            } catch YukonSkillError.downloadFailed(let msg) {
+                #expect(msg.contains("All modes") || msg.contains("Offline Session"))
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+
+        // SM-10: writeSkill refuses to write through symlinked destinations and leaves zero .tmp files.
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-skill-sym-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let agentsSkills = tmp.appending(path: ".agents/skills")
+        try FileManager.default.createDirectory(at: agentsSkills, withIntermediateDirectories: true)
+        let outside = tmp.appending(path: "outside-target")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: agentsSkills.appending(path: "regents-yukon"), withDestinationURL: outside)
+        #expect(throws: YukonSkillError.self) {
+            _ = try YukonRunner.writeSkill("---\nname: regents-yukon\n---\n", home: tmp)
+        }
+        #expect(!FileManager.default.fileExists(atPath: outside.appending(path: "SKILL.md").path))
     }
 }

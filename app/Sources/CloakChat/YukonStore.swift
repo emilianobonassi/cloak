@@ -126,6 +126,7 @@ public final class YukonStore {
     public typealias WriteStateHandler = @Sendable (_ data: Data, _ file: URL) throws -> Void
     public typealias WriteSkillHandler = @Sendable (_ content: String) throws -> [URL]
     public typealias PreflightHandler = @Sendable (_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply
+    public typealias OwnerAuthHandler = @Sendable (_ reason: String) async throws -> Void
 
     public var page = Page.challenges {
         didSet {
@@ -151,22 +152,28 @@ public final class YukonStore {
     public var notice: String?
 
     public private(set) var cache = YukonCacheFile()
+    public private(set) var stagedOps: [YukonSubmissionOpDTO] = []
+    public private(set) var stagingOp = false
+    public private(set) var busyOpIDs: Set<UUID> = []
     public private(set) var cacheNeedsSave = false
     public private(set) var retryAfter: Date?
     public private(set) var activeOp: ActiveOp = .idle
     private var pendingReceipts: [UUID: YukonPinnedReceipt] = [:]
     private var task: Task<Void, Never>?
     private var opToken: UInt64 = 0
+    private var opsToken: UInt64 = 0
     @ObservationIgnored private var draftToken: UInt64 = 0
     private var restored = false
     private var transport = TransportPolicy(visible: false, securityProfile: "localOnly", offline: true, viaTor: true, torProxy: nil)
     private let directory: URL
+    private let opsDataDir: URL?
     private let now: @Sendable () -> Date
     private let invokeRead: ReadHandler
     private let invokeCancel: CancelHandler
     private let writeState: WriteStateHandler
     private let writeSkill: WriteSkillHandler
     private let invokePreflight: PreflightHandler
+    private let authenticateOwner: OwnerAuthHandler
     private var stateFile: URL { directory.appending(path: "state.json") }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
@@ -221,20 +228,27 @@ public final class YukonStore {
 
     public init(
         directory: URL = Places.support.appending(path: "Yukon/v1"),
+        opsDataDir: URL? = nil,
         now: @escaping @Sendable () -> Date = { .now },
         invokeRead: ReadHandler? = nil,
         invokeCancel: CancelHandler? = nil,
         writeState: WriteStateHandler? = nil,
         writeSkill: WriteSkillHandler? = nil,
-        invokePreflight: PreflightHandler? = nil
+        invokePreflight: PreflightHandler? = nil,
+        authenticateOwner: OwnerAuthHandler? = nil
     ) {
         self.directory = directory
+        let defaultDir = Places.support.appending(path: "Yukon/v1")
+        self.opsDataDir = opsDataDir ?? (directory == defaultDir ? nil : directory)
         self.now = now
         self.invokeRead = invokeRead ?? Self.defaultRead
         self.invokeCancel = invokeCancel ?? Self.defaultCancel
         self.writeState = writeState ?? { try Places.writeOwnerOnlyAtomically($0, to: $1) }
         self.writeSkill = writeSkill ?? { try YukonRunner.writeSkill($0) }
         self.invokePreflight = invokePreflight ?? Self.defaultPreflight
+        self.authenticateOwner = authenticateOwner ?? { reason in
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+        }
     }
 
     public func isRateLimited(at date: Date? = nil) -> Bool {
@@ -268,7 +282,10 @@ public final class YukonStore {
     }
 
     public func connect(_ policy: TransportPolicy) {
-        if transport.visible != policy.visible { cancelDraft() }
+        if transport.visible != policy.visible {
+            cancelDraft()
+            if !policy.visible { opsToken &+= 1 }
+        }
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { transport = policy; return }
         #endif
@@ -334,6 +351,7 @@ public final class YukonStore {
     }
 
     public func select(_ track: YukonTrack) {
+        guard !pickingFolder else { return }
         let changingTrack = track.id != cache.selected?.id
         let stoppedOp = changingTrack ? (activeOp != .idle) : (activeOp.requestID != nil)
         if stoppedOp { cancel(notice: "Previous operation stopped when changing tracks.") }
@@ -341,6 +359,8 @@ public final class YukonStore {
         if !stoppedOp { notice = nil }
         if changingTrack {
             cancelDraft()
+            opsToken &+= 1
+            stagedOps = []
             resultQuery = ""
             if track.labinius, let existing = cache.byTrack[track.id], !existing.candidates.allSatisfy({ $0.matches(arm: track.isArmPilot) }) {
                 cache.byTrack[track.id]?.candidates = []
@@ -596,6 +616,7 @@ public final class YukonStore {
     }
 
     public func refresh(results: Bool = false) {
+        guard !pickingFolder else { return }
         let track = results ? cache.selected : nil
         if results && !selectedInCatalog { return }
         var req: [String: String] = ["op": track == nil ? "catalog" : "history"]
@@ -697,7 +718,7 @@ public final class YukonStore {
     }
 
     public func clearSavedData() {
-        guard activeOp == .idle else { return }
+        guard activeOp == .idle, !pickingFolder else { return }
         confirmingClear = false
         if FileManager.default.fileExists(atPath: directory.path) {
             do { try FileManager.default.removeItem(at: directory) }
@@ -707,13 +728,21 @@ public final class YukonStore {
             }
         }
         cancelDraft()
+        opsToken &+= 1
+        stagedOps = []
         cache = YukonCacheFile()
         pendingReceipts = [:]
         cacheNeedsSave = false
         retryAfter = nil
         resetCatalogFilters()
         resultQuery = ""
-        notice = "Saved Yukon data cleared from this Mac."
+        notice = "Saved Yukon data cleared from this Mac. Active submission recovery records, if any, are preserved."
+        struct EmptyP: Encodable, Sendable {}
+        struct ClearReply: Decodable, Sendable { let cleared: Int }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let _: ClearReply? = try? await self.invokeOps("clear_local", payload: EmptyP())
+        }
     }
 
     @discardableResult
@@ -749,5 +778,222 @@ public final class YukonStore {
     nonisolated private static func defaultPreflight(_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply {
         struct Payload: Encodable, Sendable { let notes: String; let privateTerms: [String] }
         return try await CloakFFI.invokeDetached("yukon.preflight_scan", params: Payload(notes: notes, privateTerms: privateTerms))
+    }
+
+    // MARK: - Durable Frozen Candidate & Review Operations (`cloak-core::yukon_ops`)
+
+    private struct OpsEnvelope<P: Encodable & Sendable>: Encodable, Sendable {
+        let dataDir: String?
+        let action: String
+        let payload: P
+        let securityProfile: String
+        let offlineSessionEnforced: Bool
+        let policyEpoch: UInt64?
+        let privateTerms: [String]
+    }
+    private struct OpsListReply: Decodable, Sendable { let ops: [YukonSubmissionOpDTO] }
+    private struct OpsSingleReply: Decodable, Sendable { let op: YukonSubmissionOpDTO }
+
+    private func invokeOps<P: Encodable & Sendable, R: Decodable & Sendable>(
+        _ action: String,
+        payload: P,
+        privateTerms: [String] = []
+    ) async throws -> R {
+        let req = OpsEnvelope(
+            dataDir: opsDataDir?.path, action: action, payload: payload,
+            securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
+            policyEpoch: nil, privateTerms: privateTerms
+        )
+        return try await CloakFFI.invokeDetached("yukon.ops", params: req)
+    }
+
+    public func refreshOps(for trackID: UUID? = nil) async {
+        struct ListP: Encodable, Sendable { let trackId: String? }
+        let target = trackID ?? cache.selected?.id
+        let token = opsToken
+        if let reply: OpsListReply = try? await invokeOps("list", payload: ListP(trackId: target?.uuidString.lowercased())) {
+            guard token == opsToken, target == cache.selected?.id else { return }
+            stagedOps = reply.ops
+        }
+    }
+
+    @discardableResult
+    public func stageCandidate(_ candidate: YukonCandidate, for track: YukonTrack) async -> YukonSubmissionOpDTO? {
+        guard !stagingOp, !isBusy, !pickingFolder else { return nil }
+        guard let findings = candidate.preflightFindings, findings.isEmpty else {
+            notice = "Privacy Shield pre-flight is missing or flagged secrets. Re-inspect before freezing."
+            return nil
+        }
+        stagingOp = true
+        defer { stagingOp = false }
+        let token = opsToken
+        struct InspectionPayload: Encodable, Sendable {
+            let inspectedAt, scopeLabel: String
+            let manifestSha256: String?
+            let manifestVerified: Bool
+            let totalBytes: Int
+            let files: [YukonCandidate.Entry]
+            let preflightFindings: [YukonPreflightFinding]
+        }
+        struct StageP: Encodable, Sendable {
+            let trackId, trackName, trackTitle: String
+            let evaluationId, closesAt: String?
+            let maxSubmissionBytes: UInt64?
+            let inspection: InspectionPayload
+        }
+        let evalID = UUID(uuidString: String(track.evalKey.prefix { $0 != ":" }))?.uuidString.lowercased()
+        let insp = InspectionPayload(
+            inspectedAt: candidate.date.ISO8601Format(), scopeLabel: candidate.folder,
+            manifestSha256: candidate.isManifestVerified ? candidate.manifest : nil,
+            manifestVerified: candidate.isManifestVerified, totalBytes: candidate.totalBytes,
+            files: candidate.files, preflightFindings: findings
+        )
+        do {
+            let reply: OpsSingleReply = try await invokeOps(
+                "stage",
+                payload: StageP(
+                    trackId: track.id.uuidString.lowercased(), trackName: track.name, trackTitle: track.displayTitle,
+                    evaluationId: evalID, closesAt: track.closesAt, maxSubmissionBytes: track.maxSubmissionBytes, inspection: insp
+                )
+            )
+            if token == opsToken, cache.selected?.id == track.id {
+                await refreshOps(for: track.id)
+                notice = "Candidate frozen (\(String(reply.op.candidateSha256.prefix(19)))). Add model, harness, and review in Submissions."
+            }
+            return reply.op
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func proposeSubmission(
+        opId: UUID,
+        model: String,
+        harness: String,
+        publicNote: String,
+        privateTerms: [String] = []
+    ) async -> YukonSubmissionOpDTO? {
+        guard !busyOpIDs.contains(opId) else { return nil }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        struct ProposeP: Encodable, Sendable { let opId, model, harness, publicNote: String }
+        do {
+            let reply: OpsSingleReply = try await invokeOps(
+                "propose",
+                payload: ProposeP(opId: opId.uuidString.lowercased(), model: model, harness: harness, publicNote: publicNote),
+                privateTerms: privateTerms
+            )
+            if token == opsToken, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = "Proposal ready for explicit owner review."
+            }
+            return reply.op
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func approveSubmission(opId: UUID) async -> YukonSubmissionOpDTO? {
+        guard !busyOpIDs.contains(opId) else { return nil }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        let selectedTrack = cache.selected?.id
+        do {
+            try await authenticateOwner("Approve frozen Yukon submission plan locally (no automatic CLI submit).")
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+            return nil
+        }
+        guard token == opsToken, transport.visible, cache.selected?.id == selectedTrack else {
+            notice = "Approval cancelled because the active track or view changed."
+            return nil
+        }
+        struct ApproveP: Encodable, Sendable { let opId, approvingDeviceId: String; let ttlSecs: Int }
+        do {
+            let reply: OpsSingleReply = try await invokeOps(
+                "approve",
+                payload: ApproveP(opId: opId.uuidString.lowercased(), approvingDeviceId: "cloak-macos-owner", ttlSecs: 300)
+            )
+            if token == opsToken, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit stays disabled until verified."
+            }
+            return reply.op
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+            return nil
+        }
+    }
+
+    public func withdrawProposal(opId: UUID) async {
+        guard !busyOpIDs.contains(opId) else { return }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        struct WithdrawP: Encodable, Sendable { let opId: String }
+        do {
+            let reply: OpsSingleReply = try await invokeOps("withdraw", payload: WithdrawP(opId: opId.uuidString.lowercased()))
+            if token == opsToken, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = "Proposal withdrawn."
+            }
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+        }
+    }
+
+    public func reconcileSubmission(opId: UUID) async {
+        guard !busyOpIDs.contains(opId) else { return }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        struct ReconcileP: Encodable, Sendable { let opId: String; let receipts: [YukonReceipt] }
+        let rows = trackState.history?.submissions ?? []
+        do {
+            let reply: OpsSingleReply = try await invokeOps("reconcile", payload: ReconcileP(opId: opId.uuidString.lowercased(), receipts: rows))
+            if token == opsToken, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = reply.op.statusNote ?? "Reconciliation updated."
+            }
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+        }
+    }
+
+    @discardableResult
+    public func resolveNeedsAttention(opId: UUID, remoteSubmissionId: UUID?, resolutionNote: String) async -> YukonSubmissionOpDTO? {
+        guard !busyOpIDs.contains(opId) else { return nil }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        struct ResolveP: Encodable, Sendable {
+            let opId: String
+            let remoteSubmissionId: String?
+            let resolutionNote: String
+        }
+        do {
+            let reply: OpsSingleReply = try await invokeOps(
+                "resolve",
+                payload: ResolveP(
+                    opId: opId.uuidString.lowercased(),
+                    remoteSubmissionId: remoteSubmissionId?.uuidString.lowercased(),
+                    resolutionNote: resolutionNote
+                )
+            )
+            if token == opsToken, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = reply.op.statusNote ?? "Resolved manually."
+            }
+            return reply.op
+        } catch {
+            if token == opsToken { notice = error.localizedDescription }
+            return nil
+        }
     }
 }

@@ -282,6 +282,10 @@ MODEL_CHECKS = [
     ("PoidhReadAndIsolation", "PoidhUnsafeStaleRead", 12, "invariant", "NoStaleReadOverwrite"),
     ("PoidhReadAndIsolation", "PoidhUnsafeDraftResurrect", 12, "invariant", "NoUnavailableDetailDraftingResurrection"),
     ("PoidhReadAndIsolation", "PoidhUnsafeDirectLink", 12, "invariant", "NoClearnetOpenWithoutConfirm"),
+    ("YukonPublishFSM", "YukonPublishFSM", 0, "ok", None),
+    ("YukonPublishFSM", "YukonPublishUnsafeDoubleDispatch", 12, "invariant", "AtMostOnceDispatch"),
+    ("YukonPublishFSM", "YukonPublishUnsafeTamperedArtifact", 12, "invariant", "NoDispatchWithTamperedCandidate"),
+    ("YukonPublishFSM", "YukonPublishUnsafeTraceOrEpochDrift", 12, "invariant", "NoDispatchWithoutVerifiedTraceAndPosture"),
 ]
 
 CONFORM_CHECKS = [
@@ -620,6 +624,13 @@ CONFORM_CHECKS = [
     ("PoidhReadAndIsolation", "PoidhUnsafeContextLeak", "poidh-context-leak-bug.jsonl", 12, "NoLocalContextLeakToIsolatedDraft"),
     ("PoidhReadAndIsolation", "PoidhReadAndIsolation", "poidh-direct-link-bug.jsonl", 20, None),
     ("PoidhReadAndIsolation", "PoidhUnsafeDirectLink", "poidh-direct-link-bug.jsonl", 12, "NoClearnetOpenWithoutConfirm"),
+    ("YukonPublishFSM", "YukonPublishFSM", "yukon-publish-valid.jsonl", 0, None),
+    ("YukonPublishFSM", "YukonPublishFSM", "yukon-publish-double-dispatch-bug.jsonl", 20, None),
+    ("YukonPublishFSM", "YukonPublishUnsafeDoubleDispatch", "yukon-publish-double-dispatch-bug.jsonl", 12, "AtMostOnceDispatch"),
+    ("YukonPublishFSM", "YukonPublishFSM", "yukon-publish-tampered-artifact-bug.jsonl", 20, None),
+    ("YukonPublishFSM", "YukonPublishUnsafeTamperedArtifact", "yukon-publish-tampered-artifact-bug.jsonl", 12, "NoDispatchWithTamperedCandidate"),
+    ("YukonPublishFSM", "YukonPublishFSM", "yukon-publish-trace-epoch-bug.jsonl", 20, None),
+    ("YukonPublishFSM", "YukonPublishUnsafeTraceOrEpochDrift", "yukon-publish-trace-epoch-bug.jsonl", 12, "NoDispatchWithoutVerifiedTraceAndPosture"),
 ]
 
 POLICY_BOUNDARY = "cloak-guest-boundary.yaml"

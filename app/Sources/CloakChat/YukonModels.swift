@@ -289,6 +289,51 @@ public enum YukonExportKind: String, Sendable {
     case trackBrief = "Track research brief"
 }
 
+/// Durable staged / proposed / approved / reconciling Yukon submission record from `cloak-core::yukon_ops`.
+public struct YukonSubmissionOpDTO: Codable, Identifiable, Equatable, Sendable {
+    public struct ApprovalSummary: Codable, Equatable, Sendable {
+        public let expiresAtRfc3339: String
+    }
+
+    public let opId: UUID
+    public let createdAt, updatedAt, phase, proposedBy: String
+    public let trackId: UUID
+    public let trackName, trackTitle, scopeLabel, candidateSha256: String
+    public let manifestVerified: Bool
+    public let totalBytes: Int
+    public let files: [YukonCandidate.Entry]
+    public let model, harness: String?
+    public let publicNote: String
+    public let approval: ApprovalSummary?
+    public let approvalDigest: String?
+    public let dispatchCount: Int
+    public let remoteSubmissionId: UUID?
+    public let officialScore, rejectionReason, promotionStatus, statusNote: String?
+    public let nativeCliSubmitEnabled: Bool
+
+    public var id: UUID { opId }
+    public func isApprovalExpired(at now: Date) -> Bool {
+        guard phase == "approved", let raw = approval?.expiresAtRfc3339, let exp = yukonDate(raw) else { return false }
+        return exp <= now
+    }
+    public var phaseLabel: String {
+        switch phase {
+        case "staged": "Staged"
+        case "pendingOwnerApproval": "Awaiting review"
+        case "approved": "Approved locally"
+        case "dispatched": "Dispatched"
+        case "checkingSubmission": "Checking receipt"
+        case "needsAttention": "Needs attention"
+        case "accepted": "Accepted"
+        case "rejected": "Rejected"
+        case "promoted": "Promoted"
+        case "cancelled": "Cancelled"
+        case "withdrawn": "Withdrawn"
+        default: "Unknown"
+        }
+    }
+}
+
 public func yukonDate(_ value: String) -> Date? {
     let parsed = (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
         ?? (try? Date(value, strategy: .iso8601))

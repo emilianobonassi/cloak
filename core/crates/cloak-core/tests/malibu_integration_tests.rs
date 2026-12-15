@@ -91,6 +91,7 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         offline_session_enforced: false,
         tor_socks_port: None,
         tor_socks_unix_path: None,
+        private_terms: Vec::new(),
         private_corpus: Vec::new(),
     };
     let remote_err = dispatch_domain_mcp_tool_sync(
@@ -112,6 +113,7 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         offline_session_enforced: false,
         tor_socks_port: None,
         tor_socks_unix_path: None,
+        private_terms: Vec::new(),
         private_corpus: Vec::new(),
     };
     let desc = dispatch_domain_mcp_tool_sync(

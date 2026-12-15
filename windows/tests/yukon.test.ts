@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildDraftText, buildGuardedAgentCommand, diffInspections, medianMs, receiptMatches,
-  trackMatches, trackStateLabel, validTrials,
+  summarizeDoorAttribution, trackMatches, trackStateLabel, validTrials,
   type YukonCheckoutInspectReply, type YukonExperiment, type YukonReceipt, type YukonTrack,
 } from "../src/lib/yukon.ts";
 
@@ -101,4 +101,18 @@ test("Yukon draft builder marks local estimates unverified and reports honest Un
   assert.equal(text.includes("Dead ends falsified:"), true);
   assert.equal(text.includes("Actual solver model: Unknown"), true);
   assert.equal(text.includes("Trace capture: Unknown"), true);
+
+  const observed = summarizeDoorAttribution([
+    { appName: "Claude Code", route: "phala", model: "claude-sonnet-4", promptTokens: 1200, completionTokens: 300, costMicroUsd: 2500, secretsBlocked: 1 },
+    { appName: "Other App", route: "local", model: "qwen", promptTokens: 900, completionTokens: 100, costMicroUsd: 0, secretsBlocked: 0 },
+  ], "claude");
+  assert.equal(observed.requestCount, 1);
+  assert.deepEqual(observed.models, ["claude-sonnet-4"]);
+  assert.deepEqual(observed.routes, ["phala"]);
+  assert.equal(observed.promptTokens + observed.completionTokens, 1500);
+  assert.equal(observed.secretsBlocked, 1);
+
+  const observedDraft = buildDraftText({ kind: "Submission note", track: sampleTrack, deadEnds: [], attribution: observed });
+  assert.equal(observedDraft.includes("Observed via Cloak Incognito (this session): model=claude-sonnet-4; route=phala; requests=1; tokens=1500; spend=$0.0025; secretsBlocked=1"), true);
+  assert.equal(observedDraft.includes("Actual solver model: Unknown"), false);
 });

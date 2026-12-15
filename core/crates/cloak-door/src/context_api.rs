@@ -514,33 +514,48 @@ pub async fn handle_mcp_jsonrpc_scoped(
                 n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh")) => {
                     let is_remote = allowed_tools.is_some();
                     let action = args.get("action").and_then(Value::as_str);
-                    let required_scope: Option<ContextPermissionScope> = match n {
-                        "cloak_regents_describe" | "cloak_regents_prepare" => None,
-                        "cloak_mol_stage_upload" => Some(if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles }),
-                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" | "cloak_arkhai_propose_deal" => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_notebook_attach_file" => Some(ContextPermissionScope::ReadLibraryFiles),
-                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => Some(ContextPermissionScope::ReadProjects),
-                        _ if n.starts_with("cloak_notebook_") => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_models_adopt_scan" => Some(ContextPermissionScope::ReadLibraryFiles),
-                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => Some(ContextPermissionScope::ReadMemory),
-                        "cloak_lora_plan_or_propose" if action == Some("propose") => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => Some(ContextPermissionScope::ReadLibraryFiles),
-                        "cloak_yukon_inspect_checkout" => Some(ContextPermissionScope::ReadLibraryFiles),
-                        "cloak_yukon_ledger" if action != Some("list") => Some(ContextPermissionScope::WriteDrafts),
+                    let required_scopes: &[ContextPermissionScope] = match n {
+                        "cloak_regents_describe" | "cloak_regents_prepare" => &[],
+                        "cloak_mol_stage_upload" if is_remote && args.get("inlineContent").is_some() => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_mol_stage_upload" => &[ContextPermissionScope::ReadLibraryFiles],
+                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" | "cloak_arkhai_propose_deal" => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_notebook_attach_file" => &[ContextPermissionScope::ReadLibraryFiles],
+                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => &[ContextPermissionScope::ReadProjects],
+                        _ if n.starts_with("cloak_notebook_") => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_models_adopt_scan" => &[ContextPermissionScope::ReadLibraryFiles],
+                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => &[ContextPermissionScope::ReadMemory],
+                        "cloak_lora_plan_or_propose" if action == Some("propose") => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => &[ContextPermissionScope::ReadLibraryFiles],
+                        "cloak_yukon_inspect_checkout" => &[ContextPermissionScope::ReadLibraryFiles],
+                        "cloak_yukon_stage_candidate" => &[ContextPermissionScope::ReadLibraryFiles, ContextPermissionScope::WriteDrafts],
+                        "cloak_yukon_propose_submission" => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_yukon_ledger" if action != Some("list") => &[ContextPermissionScope::WriteDrafts],
                         #[cfg(feature = "dev-private-funds")]
-                        "cloak_zama_propose_payment" => Some(ContextPermissionScope::WriteDrafts),
-                        "cloak_darkbloom_switch_model" | "cloak_darkbloom_autopilot" => Some(ContextPermissionScope::WriteDrafts),
-                        _ => Some(ContextPermissionScope::ReadProjects),
+                        "cloak_zama_propose_payment" => &[ContextPermissionScope::WriteDrafts],
+                        "cloak_darkbloom_switch_model" | "cloak_darkbloom_autopilot" => &[ContextPermissionScope::WriteDrafts],
+                        _ => &[ContextPermissionScope::ReadProjects],
                     };
-                    let auth_res = match required_scope {
-                        Some(scope) => authorize_scope(backend, app_id, app_name, scope, &format!("MCP tool {n}")).await.map(|_| ()),
-                        None => Ok(()),
-                    };
+                    let mut auth_res: Result<(), DoorFailure> = Ok(());
+                    for &scope in required_scopes {
+                        if let Err(e) = authorize_scope(backend, app_id, app_name, scope, &format!("MCP tool {n}")).await {
+                            auth_res = Err(e);
+                            break;
+                        }
+                    }
                     match auth_res {
                         Ok(()) => {
                             let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
+                            let private_terms: Vec<String> = if domain_needs_private_corpus(n) {
+                                backend
+                                    .read_projects()
+                                    .into_iter()
+                                    .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             let rt = backend.taskmarket_runtime_context();
                             let offline = backend.offline_session_enforced();
                             let profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
@@ -551,6 +566,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 offline_session_enforced: offline,
                                 tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
                                 tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
+                                private_terms,
                                 private_corpus,
                             };
                             let data_dir = backend.taskmarket_data_dir();

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     io::Read,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
@@ -710,19 +710,61 @@ pub struct YukonCheckoutInspectReply {
     pub preflight_findings: Vec<YukonPreflightFinding>,
 }
 
-fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<(Vec<u8>, Option<bool>), YukonError> {
-    let err = || YukonError::new("yukon_inspect_failed", "Checkout contains unsupported links, hidden metadata, or unreadable files.");
-    let mut opts = OpenOptions::new();
+fn is_reparse_or_symlink(meta: &cap_std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    if cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
+        return true;
+    }
+    false
+}
+
+fn read_regular_file_in_dir(
+    dir: &cap_std::fs::Dir,
+    name: &str,
+    limit: usize,
+) -> Result<(Vec<u8>, Option<bool>), YukonError> {
+    let err = || {
+        YukonError::new(
+            "yukon_inspect_failed",
+            "Checkout contains unsupported links, hidden metadata, or unreadable files.",
+        )
+    };
+    let lmeta = dir.symlink_metadata(name).map_err(|_| err())?;
+    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
+        return Err(err());
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use cap_std::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(path).map_err(|_| err())?;
-    let meta = file.metadata().map_err(|_| err())?;
-    if !meta.is_file() || meta.len() > limit as u64 {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let std_file = dir.open_with(name, &opts).map_err(|_| err())?.into_std();
+    let meta = std_file.metadata().map_err(|_| err())?;
+    if !meta.is_file() {
         return Err(err());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(err());
+        }
+    }
+    if meta.len() > limit as u64 {
+        return Err(YukonError::new(
+            "yukon_oversized",
+            "Checkout exceeded the 16 MiB safety limit.",
+        ));
     }
     #[cfg(unix)]
     let executable = {
@@ -735,11 +777,35 @@ fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<(Vec<u8>, Opti
     #[cfg(not(unix))]
     let executable = None;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(limit));
-    file.take((limit as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|_| err())?;
+    std_file
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| err())?;
     if buf.len() > limit {
-        return Err(YukonError::new("yukon_oversized", "Checkout exceeded the 16 MiB safety limit."));
+        return Err(YukonError::new(
+            "yukon_oversized",
+            "Checkout exceeded the 16 MiB safety limit.",
+        ));
     }
     Ok((buf, executable))
+}
+
+fn open_subdir_no_symlink(
+    parent: &cap_std::fs::Dir,
+    name: &str,
+    not_found_msg: Option<&str>,
+) -> Result<cap_std::fs::Dir, YukonError> {
+    let err = || {
+        YukonError::new(
+            "yukon_inspect_failed",
+            not_found_msg.unwrap_or("Checkout contains symlinks, hidden metadata, or unsupported entries."),
+        )
+    };
+    let meta = parent.symlink_metadata(name).map_err(|_| err())?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(err());
+    }
+    parent.open_dir(name).map_err(|_| err())
 }
 
 fn validate_relative_scope_path(raw: &str) -> Result<PathBuf, YukonError> {
@@ -768,9 +834,18 @@ fn validate_relative_scope_path(raw: &str) -> Result<PathBuf, YukonError> {
     Ok(clean)
 }
 
-fn visit_checkout_target(
-    root: &Path,
-    target: &Path,
+fn is_blocked_checkout_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".env")
+        || matches!(lower.as_str(), ".git" | ".ssh" | ".gnupg" | ".aws" | ".kube")
+        || name.chars().any(char::is_control)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_checkout_entry(
+    parent: &cap_std::fs::Dir,
+    rel_prefix: &str,
+    name: &str,
     remaining: &mut usize,
     entries: &mut usize,
     seen_ids: &mut HashSet<String>,
@@ -778,40 +853,43 @@ fn visit_checkout_target(
     scan_inputs: &mut Vec<YukonPreflightFile>,
 ) -> Result<(), YukonError> {
     let err = || YukonError::new("yukon_inspect_failed", "Checkout contains symlinks, hidden metadata, or unsupported entries.");
-    let meta = fs::symlink_metadata(target).map_err(|_| err())?;
-    if meta.file_type().is_symlink() {
+    if is_blocked_checkout_name(name) {
         return Err(err());
     }
-    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with(".env") || matches!(lower.as_str(), ".git" | ".ssh" | ".gnupg" | ".aws" | ".kube") || name.chars().any(char::is_control) {
-            return Err(err());
-        }
+    let meta = parent.symlink_metadata(name).map_err(|_| err())?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(err());
     }
     *entries += 1;
     if *entries > CHECKOUT_MAX_ENTRIES {
         return Err(YukonError::new("yukon_oversized", "Checkout exceeded the 4,096-entry safety limit."));
     }
+    let rel_id = if rel_prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{rel_prefix}/{name}")
+    };
     if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(target).map_err(|_| err())?
-            .map(|r| r.map(|e| e.path()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| err())?;
-        children.sort();
-        for child in children {
-            visit_checkout_target(root, &child, remaining, entries, seen_ids, files, scan_inputs)?;
+        let sub = open_subdir_no_symlink(parent, name, None)?;
+        let mut child_names = Vec::new();
+        for item in sub.entries().map_err(|_| err())? {
+            let entry = item.map_err(|_| err())?;
+            let cname = entry.file_name().into_string().map_err(|_| err())?;
+            child_names.push(cname);
+        }
+        child_names.sort();
+        for cname in child_names {
+            visit_checkout_entry(&sub, &rel_id, &cname, remaining, entries, seen_ids, files, scan_inputs)?;
         }
         return Ok(());
     }
     if !meta.is_file() {
         return Err(err());
     }
-    let rel = target.strip_prefix(root).map_err(|_| err())?;
-    let rel_id = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
     if !seen_ids.insert(rel_id.clone()) {
         return Ok(());
     }
-    let (data, executable) = read_regular_file_bounded(target, *remaining)?;
+    let (data, executable) = read_regular_file_in_dir(parent, name, *remaining)?;
     *remaining = remaining.saturating_sub(data.len());
     let binary = data.contains(&0) || std::str::from_utf8(&data).is_err();
     if !binary && let Ok(text) = std::str::from_utf8(&data) {
@@ -828,7 +906,8 @@ fn visit_checkout_target(
 }
 
 /// Hardened read-only cross-platform checkout inspector + offline `PrivacyShield` leak scan.
-/// Supports pinned `labinius.fast` (`manifest_verified = true`) and unpinned safe `editable_paths`
+/// Uses capability-scoped `cap_std::fs::Dir` traversal (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`)
+/// across pinned `labinius.fast` (`manifest_verified = true`) and unpinned safe `editable_paths`
 /// pre-flight (`manifest_verified = false`, e.g. `MLX.fast`). Never executes code or persists source bytes.
 pub fn inspect_checkout(req: YukonCheckoutInspectRequest) -> Result<YukonCheckoutInspectReply, YukonError> {
     reject_symlink_path(&req.root_dir)
@@ -838,6 +917,8 @@ pub fn inspect_checkout(req: YukonCheckoutInspectRequest) -> Result<YukonCheckou
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(YukonError::new("yukon_inspect_failed", "Checkout path must be a real directory."));
     }
+    let root_handle = cap_std::fs::Dir::open_ambient_dir(&req.root_dir, cap_std::ambient_authority())
+        .map_err(|_| YukonError::new("yukon_inspect_failed", "Checkout directory could not be opened."))?;
     let mut seen_ids = HashSet::new();
     let mut files = Vec::new();
     let mut scan_inputs = Vec::new();
@@ -845,20 +926,19 @@ pub fn inspect_checkout(req: YukonCheckoutInspectRequest) -> Result<YukonCheckou
     let mut entries = 0usize;
     let (scope_label, manifest_sha256, manifest_verified) = if req.editable_paths.is_empty() {
         let is_arm = req.arm.ok_or_else(|| YukonError::new("yukon_invalid_scope", "Provide either arm=true/false for labinius.fast or explicit editablePaths."))?;
-        let manifest_path = req.root_dir.join("benchmark.json");
-        let (manifest_bytes, _) = read_regular_file_bounded(&manifest_path, 65_536)?;
+        let (manifest_bytes, _) = read_regular_file_in_dir(&root_handle, "benchmark.json", 65_536)?;
         let hash = hex::encode(Sha256::digest(&manifest_bytes));
         if hash != LABINIUS_MANIFEST_SHA256 {
             return Err(YukonError::new("yukon_manifest_mismatch", "benchmark.json did not match the pinned labinius.fast manifest."));
         }
         let folder = if is_arm { "solution-arm" } else { "solution" };
-        let target = req.root_dir.join(folder);
-        let target_meta = fs::symlink_metadata(&target)
+        let folder_meta = root_handle
+            .symlink_metadata(folder)
             .map_err(|_| YukonError::new("yukon_inspect_failed", format!("Pinned folder '{folder}' not found.")))?;
-        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+        if is_reparse_or_symlink(&folder_meta) || !folder_meta.is_dir() {
             return Err(YukonError::new("yukon_inspect_failed", format!("Pinned '{folder}' must be a real directory.")));
         }
-        visit_checkout_target(&req.root_dir, &target, &mut remaining, &mut entries, &mut seen_ids, &mut files, &mut scan_inputs)?;
+        visit_checkout_entry(&root_handle, "", folder, &mut remaining, &mut entries, &mut seen_ids, &mut files, &mut scan_inputs)?;
         (folder.to_owned(), Some(hash), true)
     } else {
         if req.editable_paths.len() > 16 {
@@ -867,17 +947,25 @@ pub fn inspect_checkout(req: YukonCheckoutInspectRequest) -> Result<YukonCheckou
         let mut labels = Vec::new();
         for raw in &req.editable_paths {
             let rel = validate_relative_scope_path(raw)?;
-            let mut acc = req.root_dir.clone();
-            for comp in rel.components() {
-                acc.push(comp);
-                let meta = fs::symlink_metadata(&acc)
-                    .map_err(|_| YukonError::new("yukon_inspect_failed", format!("Editable path not found: {}", rel.display())))?;
-                if meta.file_type().is_symlink() {
-                    return Err(YukonError::new("yukon_inspect_failed", "Symlinks inside editable paths are blocked."));
-                }
+            let segs: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let (leaf, parents) = segs
+                .split_last()
+                .ok_or_else(|| YukonError::new("yukon_invalid_scope", "Editable path cannot be empty."))?;
+            let mut cur_dir = root_handle
+                .try_clone()
+                .map_err(|_| YukonError::new("yukon_inspect_failed", "Could not access checkout directory."))?;
+            let mut prefix_parts = Vec::new();
+            for seg in parents {
+                let not_found = format!("Editable path not found: {}", rel.display());
+                cur_dir = open_subdir_no_symlink(&cur_dir, seg, Some(&not_found))?;
+                prefix_parts.push(seg.as_str());
             }
+            let prefix = prefix_parts.join("/");
             labels.push(rel.to_string_lossy().replace('\\', "/"));
-            visit_checkout_target(&req.root_dir, &acc, &mut remaining, &mut entries, &mut seen_ids, &mut files, &mut scan_inputs)?;
+            visit_checkout_entry(&cur_dir, &prefix, leaf, &mut remaining, &mut entries, &mut seen_ids, &mut files, &mut scan_inputs)?;
         }
         (labels.join(", "), None, false)
     };
@@ -946,7 +1034,11 @@ pub const YUKON_MCP_READ_TOOLS: &[&str] = &[
     "cloak_yukon_preflight_scan",
     "cloak_yukon_inspect_checkout",
 ];
-pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &["cloak_yukon_ledger"];
+pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &[
+    "cloak_yukon_ledger",
+    "cloak_yukon_stage_candidate",
+    "cloak_yukon_propose_submission",
+];
 
 pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
     use crate::app_platform::mcp_tool_def as td;
@@ -971,16 +1063,39 @@ pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
             "status": { "type": "string", "enum": ["planned", "running", "deadEnd", "win", "promoted"] },
             "notes": { "type": "string" }
         }), &["action"], true),
+        td("cloak_yukon_stage_candidate", "Freeze a verified, secret-free local checkout inside a user workspace as a staged Yukon candidate (SHA-256 JCS digest; never executes code or publishes).", json!({
+            "rootDir": { "type": "string" },
+            "trackId": { "type": "string" }, "trackName": { "type": "string" }, "trackTitle": { "type": "string" },
+            "evaluationId": { "type": "string" }, "closesAt": { "type": "string" }, "baseRev": { "type": "string" },
+            "maxSubmissionBytes": { "type": "integer", "minimum": 1 },
+            "arm": { "type": "boolean" },
+            "editablePaths": { "type": "array", "items": { "type": "string" } }
+        }), &["rootDir", "trackId", "trackName"], true),
+        td("cloak_yukon_propose_submission", "Attach explicit model/harness attribution and a Privacy Shield-checked public note to a staged Yukon candidate for explicit human review (never approves or submits).", json!({
+            "opId": { "type": "string" }, "model": { "type": "string" }, "harness": { "type": "string" },
+            "publicNote": { "type": "string" },
+            "reusedSubmissionIds": { "type": "array", "items": { "type": "string" } },
+            "coauthors": { "type": "array", "items": { "type": "string" } },
+            "disclosures": { "type": "array", "items": { "type": "string" } }
+        }), &["opId", "model", "harness"], true),
     ]
 }
 
-fn guard_ledger_text(raw: &str, max_chars: usize) -> Result<String, (u16, &'static str, String)> {
+fn guard_ledger_text(
+    data_dir: &Path,
+    raw: &str,
+    max_chars: usize,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+) -> Result<String, (u16, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
-    if !verdict.allowed {
+    let terms = crate::yukon_ops::load_effective_private_terms(data_dir, private_terms);
+    let enriched = crate::taskmarket::collect_private_corpus_from_data_dir(data_dir, trimmed, private_corpus);
+    let verdict = guard_untrusted_text(trimmed, DEFAULT_GUARD_MAX_BYTES, &terms, &enriched);
+    if !verdict.allowed || !verdict.leak_scan.corpus_overlap_hits.is_empty() {
         return Err((
             400,
             "disclosure_guard_blocked",
@@ -1031,7 +1146,25 @@ fn confine_mcp_checkout_root(
     if !canon_root.starts_with(&canon_home) || canon_root == canon_home {
         return Err(deny("Checkout rootDir must be a workspace subdirectory inside the user's home directory."));
     }
-    if let Ok(canon_data) = fs::canonicalize(data_dir)
+    let canon_data = fs::canonicalize(data_dir).ok().or_else(|| {
+        let mut cur = data_dir;
+        let mut tail = Vec::new();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(base) = fs::canonicalize(parent) {
+                let mut rebuilt = base;
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                return Some(rebuilt);
+            }
+            cur = parent;
+        }
+        None
+    });
+    if let Some(canon_data) = canon_data
         && (canon_root.starts_with(&canon_data) || canon_data.starts_with(&canon_root))
     {
         return Err(deny("Cloak application data directory is blocked from checkout inspection."));
@@ -1095,6 +1228,70 @@ pub fn dispatch_yukon_mcp_tool(
             let reply = inspect_checkout(req).map_err(|e| (400, e.code(), e.to_string()))?;
             serde_json::to_value(reply).map_err(|e| (500, "serialize_error", e.to_string()))
         }
+        "cloak_yukon_stage_candidate" => {
+            let root_str = args.get("rootDir").and_then(Value::as_str).unwrap_or("");
+            let track_id = args.get("trackId").and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| (400, "invalid_params", "Valid trackId UUID is required.".into()))?;
+            let track_name = args.get("trackName").and_then(Value::as_str).unwrap_or("").to_owned();
+            let editable_paths: Vec<String> = args.get("editablePaths").and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                .unwrap_or_default();
+            let confined = confine_mcp_checkout_root(Path::new(root_str), &editable_paths, data_dir, home_dir)?;
+            let inspection = inspect_checkout(YukonCheckoutInspectRequest {
+                root_dir: confined,
+                arm: args.get("arm").and_then(Value::as_bool),
+                editable_paths,
+            })
+            .map_err(|e| (400, e.code(), e.to_string()))?;
+            let op = crate::yukon_ops::stage_candidate(
+                data_dir,
+                crate::yukon_ops::YukonStageCandidateInput {
+                    track_id,
+                    track_name,
+                    track_title: args.get("trackTitle").and_then(Value::as_str).map(ToOwned::to_owned),
+                    evaluation_id: args.get("evaluationId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()),
+                    closes_at: args.get("closesAt").and_then(Value::as_str).map(ToOwned::to_owned),
+                    base_rev: args.get("baseRev").and_then(Value::as_str).map(ToOwned::to_owned),
+                    max_submission_bytes: args.get("maxSubmissionBytes").and_then(Value::as_u64).map(|n| n as usize),
+                    inspection,
+                },
+                ctx.caller_label.clone(),
+            )
+            .map_err(|e| (if e.code() == "secret_detected" { 403 } else { 400 }, e.code(), e.to_string()))?;
+            Ok(json!({
+                "opId": op.op_id,
+                "phase": op.phase,
+                "candidateSha256": op.candidate_sha256,
+                "scopeLabel": op.scope_label,
+                "fileCount": op.files.len(),
+                "totalBytes": op.total_bytes,
+                "manifestVerified": op.manifest_verified,
+                "reviewRequired": true,
+                "canPublishDirectly": false
+            }))
+        }
+        "cloak_yukon_propose_submission" => {
+            let input: crate::yukon_ops::YukonProposeSubmissionInput = serde_json::from_value(args.clone())
+                .map_err(|e| (400, "invalid_params", format!("Invalid proposal parameters: {e}")))?;
+            let op = crate::yukon_ops::propose_submission(
+                data_dir,
+                input,
+                &ctx.private_terms,
+                &ctx.private_corpus,
+                ctx.caller_label.clone(),
+            )
+                .map_err(|e| (if e.code() == "disclosure_guard_blocked" { 403 } else { 400 }, e.code(), e.to_string()))?;
+            Ok(json!({
+                "opId": op.op_id,
+                "phase": op.phase,
+                "candidateSha256": op.candidate_sha256,
+                "model": op.model,
+                "harness": op.harness,
+                "reviewRequired": true,
+                "canPublishDirectly": false
+            }))
+        }
         "cloak_yukon_ledger" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let journal = OwnerOnlyJournal::<YukonMcpLedger>::new(data_dir.join("yukon").join("ledger.json"));
@@ -1117,8 +1314,8 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "count": items.len(), "entries": items }))
                 }
                 "add_hypothesis" => {
-                    let track_id = guard_ledger_text(args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128)?;
-                    let hypothesis = guard_ledger_text(args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240)?;
+                    let track_id = guard_ledger_text(data_dir, args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_terms, &ctx.private_corpus)?;
+                    let hypothesis = guard_ledger_text(data_dir, args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_terms, &ctx.private_corpus)?;
                     if track_id.is_empty() || hypothesis.is_empty() {
                         return Err((400, "invalid_params", "trackId and hypothesis are required.".into()));
                     }
@@ -1126,8 +1323,8 @@ pub fn dispatch_yukon_mcp_tool(
                         l @ ("profiler" | "transfer" | "systems" | "contrarian") => l.to_owned(),
                         _ => return Err((400, "invalid_params", "Unsupported lens.".into())),
                     };
-                    let target_file = guard_ledger_text(args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160)?;
-                    let notes = guard_ledger_text(args.get("notes").and_then(Value::as_str).unwrap_or(""), 600)?;
+                    let target_file = guard_ledger_text(data_dir, args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_terms, &ctx.private_corpus)?;
+                    let notes = guard_ledger_text(data_dir, args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_terms, &ctx.private_corpus)?;
                     let baseline_ms = args.get("baselineMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
                     let entry = YukonLedgerEntry {
                         id: Uuid::new_v4(), track_id,
@@ -1170,7 +1367,7 @@ pub fn dispatch_yukon_mcp_tool(
                         _ => return Err((400, "invalid_params", "Valid status is required.".into())),
                     };
                     let notes = match args.get("notes").and_then(Value::as_str) {
-                        Some(raw) => Some(guard_ledger_text(raw, 600)?),
+                        Some(raw) => Some(guard_ledger_text(data_dir, raw, 600, &ctx.private_terms, &ctx.private_corpus)?),
                         None => None,
                     };
                     let updated = journal.mutate(|ledger| {

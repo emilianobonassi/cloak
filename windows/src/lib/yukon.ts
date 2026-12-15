@@ -48,6 +48,63 @@ export interface YukonCheckoutInspectReply {
   totalBytes: number; files: YukonCheckoutEntry[]; preflightFindings: YukonPreflightFinding[];
 }
 
+export interface YukonSubmissionOp {
+  opId: string;
+  createdAt: string;
+  updatedAt: string;
+  phase: string;
+  proposedBy: string;
+  trackId: string;
+  trackName: string;
+  trackTitle: string;
+  scopeLabel: string;
+  manifestVerified: boolean;
+  totalBytes: number;
+  files: YukonCheckoutEntry[];
+  model?: string | null;
+  harness?: string | null;
+  publicNote: string;
+  candidateSha256: string;
+  approval?: { expiresAtRfc3339: string } | null;
+  approvalDigest?: string | null;
+  dispatchCount: number;
+  remoteSubmissionId?: string | null;
+  officialScore?: string | null;
+  promotionStatus?: string | null;
+  statusNote?: string | null;
+  nativeCliSubmitEnabled: boolean;
+}
+
+export interface YukonObservedAttribution {
+  requestCount: number;
+  models: string[];
+  routes: string[];
+  promptTokens: number;
+  completionTokens: number;
+  costMicroUsd: number;
+  secretsBlocked: number;
+}
+
+export function summarizeDoorAttribution(
+  entries: ReadonlyArray<{ appName: string; route: string; model: string; promptTokens?: number; completionTokens?: number; costMicroUsd?: number; secretsBlocked?: number }>,
+  agentCli: string,
+): YukonObservedAttribution {
+  const needle = agentCli.trim().toLowerCase();
+  const matched = needle
+    ? entries.filter((e) => e.appName.toLowerCase().includes(needle))
+    : [];
+  const models = Array.from(new Set(matched.map((e) => e.model.trim()).filter(Boolean)));
+  const routes = Array.from(new Set(matched.map((e) => e.route.trim()).filter(Boolean)));
+  let promptTokens = 0, completionTokens = 0, costMicroUsd = 0, secretsBlocked = 0;
+  for (const e of matched) {
+    promptTokens += Math.max(0, Math.trunc(e.promptTokens ?? 0));
+    completionTokens += Math.max(0, Math.trunc(e.completionTokens ?? 0));
+    costMicroUsd += Math.max(0, Math.trunc(e.costMicroUsd ?? 0));
+    secretsBlocked += Math.max(0, Math.trunc(e.secretsBlocked ?? 0));
+  }
+  return { requestCount: matched.length, models, routes, promptTokens, completionTokens, costMicroUsd, secretsBlocked };
+}
+
 export type YukonExperimentStatus = "Planned" | "Running" | "Dead end" | "Frontier win" | "Promoted";
 export type YukonLens = "profiler" | "transfer" | "systems" | "contrarian";
 
@@ -149,7 +206,14 @@ export function buildGuardedAgentCommand(opts: { track: YukonTrack; agent: strin
   return `${header}\nANTHROPIC_BASE_URL=http://127.0.0.1:${opts.doorPort} OPENAI_BASE_URL=http://127.0.0.1:${opts.doorPort}/v1 ANTHROPIC_API_KEY=${shKey} OPENAI_API_KEY=${shKey} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ${shSingleQuote(safeAgent)} # benchmark=${shSingleQuote(bench)}`;
 }
 
-export function buildDraftText(opts: { kind: "Submission note" | "GitHub Discussion draft" | "Track research brief"; track: YukonTrack; experiment?: YukonExperiment; receipt?: YukonReceipt; deadEnds: YukonExperiment[] }): string {
+export function buildDraftText(opts: {
+  kind: "Submission note" | "GitHub Discussion draft" | "Track research brief";
+  track: YukonTrack;
+  experiment?: YukonExperiment;
+  receipt?: YukonReceipt;
+  deadEnds: YukonExperiment[];
+  attribution?: YukonObservedAttribution;
+}): string {
   const unit = opts.track.pilot === "arm" || opts.track.pilot === "x86" ? " ms" : "";
   const lines = [`## Yukon ${opts.kind} — ${opts.track.title}`, `- Benchmark: \`${opts.track.name}\` (\`${opts.track.id.toLowerCase()}\`)`, `- Metric: ${opts.track.measure}`];
   if (opts.experiment) {
@@ -166,6 +230,14 @@ export function buildDraftText(opts: { kind: "Submission note" | "GitHub Discuss
     if (evaluatedRev ?? submittedRev) lines.push(`- Revision: \`${evaluatedRev ?? submittedRev}\``);
   }
   if (opts.deadEnds.length > 0) lines.push("- Dead ends falsified:", ...opts.deadEnds.slice(0, 5).map((d) => `  - [${d.lens}] ${d.hypothesis}`));
-  lines.push("- Actual solver model: Unknown (unverified outside active Cloak Incognito session)", "- Trace capture: Unknown (Cloak does not invoke the Yukon CLI)");
+  if (opts.attribution && opts.attribution.requestCount > 0) {
+    const usd = (opts.attribution.costMicroUsd / 1_000_000).toFixed(4);
+    const modelStr = opts.attribution.models.length > 0 ? opts.attribution.models.join(", ") : "Unknown";
+    const routeStr = opts.attribution.routes.length > 0 ? opts.attribution.routes.join(", ") : "Unobserved";
+    lines.push(`- Observed via Cloak Incognito (this session): model=${modelStr}; route=${routeStr}; requests=${opts.attribution.requestCount}; tokens=${opts.attribution.promptTokens + opts.attribution.completionTokens}; spend=$${usd}; secretsBlocked=${opts.attribution.secretsBlocked}`);
+  } else {
+    lines.push("- Actual solver model: Unknown (no Cloak Incognito traffic observed this session)");
+  }
+  lines.push("- Trace capture: Unknown (Cloak does not invoke the Yukon CLI)");
   return lines.join("\n");
 }

@@ -236,7 +236,7 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
 export function previewRpc<TRes>(cmd: string, args?: Record<string, unknown>): TRes {
   if (cmd === "regents_companion") return "idle" as TRes;
   if (cmd === "regents_work" || cmd === "regents_agent" || cmd === "open_regents_url") throw new Error("Open Regents in the Cloak desktop app.");
-  if (cmd === "yukon_read" || cmd === "yukon_preflight_scan" || cmd === "yukon_inspect_checkout" || cmd === "open_yukon_url") throw new Error("Open Yukon in the Cloak desktop app.");
+  if (cmd === "yukon_read" || cmd === "yukon_preflight_scan" || cmd === "yukon_inspect_checkout" || cmd === "yukon_ops" || cmd === "open_yukon_url") throw new Error("Open Yukon in the Cloak desktop app.");
   if (cmd === "taskmarket_action") {
     const cfg = getPreviewConfig();
     const appState = basePreviewRpc<T.AppStateSnapshot>("get_app_state");

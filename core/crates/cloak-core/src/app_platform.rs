@@ -683,7 +683,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         prefixes: &["cloak_yukon_"],
         read_tools: crate::yukon::YUKON_MCP_READ_TOOLS,
         propose_tools: crate::yukon::YUKON_MCP_PROPOSE_TOOLS,
-        corpus_tools: &[],
+        corpus_tools: &["cloak_yukon_propose_submission", "cloak_yukon_ledger"],
         remote_safe: false,
         remote_propose_safe: false,
         remote_private_cloud_only: true,
@@ -996,6 +996,7 @@ pub struct DomainMcpCallContext {
     pub offline_session_enforced: bool,
     pub tor_socks_port: Option<u16>,
     pub tor_socks_unix_path: Option<String>,
+    pub private_terms: Vec<String>,
     pub private_corpus: Vec<(String, String)>,
 }
 
@@ -1075,7 +1076,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 offline_session_enforced: Some(ctx.offline_session_enforced),
                 has_tor_socket: ctx.tor_socks_port.is_some()
                     || ctx.tor_socks_unix_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                private_terms: Vec::new(),
+                private_terms: ctx.private_terms.clone(),
                 private_corpus: ctx.private_corpus.clone(),
             };
             dispatch_arkhai_mcp_tool_with_context(data_dir, name, args, &actx)
@@ -1375,6 +1376,45 @@ pub fn collect_pending_proposals(
                 title, "Review changed or unsaved Yukon benchmark receipt before committing.", "Yukon Workbench",
                 PendingProposalStatus::Pending, row.get("savedAt").and_then(Value::as_str).unwrap_or(""), None, None,
             ));
+        }
+    }
+
+    let yukon_ops_path = data_dir.join("yukon").join("ops.json");
+    if let Ok(Some(journal)) = read_bounded_json::<crate::yukon_ops::YukonOpsJournal>(&yukon_ops_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+        for op in journal.ops.into_iter().filter(|o| o.phase.is_pending_review()) {
+            let expired = op
+                .closes_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dl| dl.with_timezone(&Utc) <= now);
+            let (status, stale_reason) = if expired {
+                (PendingProposalStatus::Stale, Some("Yukon track deadline has passed.".into()))
+            } else if blocked_posture && op.phase != crate::yukon_ops::YukonOpPhase::Staged {
+                (PendingProposalStatus::Stale, Some("Yukon submission review requires All modes (PrivateCloud) with Offline Session off.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            let title = match op.phase {
+                crate::yukon_ops::YukonOpPhase::NeedsAttention => format!("Reconcile Yukon attempt · {}", op.track_title),
+                crate::yukon_ops::YukonOpPhase::PendingOwnerApproval => format!("Review Yukon proposal · {}", op.track_title),
+                _ => format!("Staged Yukon candidate · {}", op.track_title),
+            };
+            items.push(PendingProposalItem {
+                id: op.op_id.to_string(),
+                domain_id: "yukon".into(),
+                domain_title: "Yukon".into(),
+                sphere: "localWork".into(),
+                tab_id: "yukon".into(),
+                target_id: Some(op.track_id.to_string()),
+                title,
+                exact_effect: format!("{} · {} files ({} B) · {}", op.scope_label, op.files.len(), op.total_bytes, op.candidate_sha256.chars().take(19).collect::<String>()),
+                proposed_by: op.proposed_by,
+                status,
+                created_at: op.updated_at,
+                cost_micro_usd: Some(0),
+                stale_reason,
+            });
         }
     }
 

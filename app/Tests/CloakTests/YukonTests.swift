@@ -1,4 +1,5 @@
 @testable import CloakChat
+import CloakControl
 import CloakFFI
 import Foundation
 import Synchronization
@@ -626,5 +627,82 @@ struct YukonTests {
         ])
         #expect(!unpinned.isManifestVerified)
         #expect(!unpinned.matches(arm: true))
+    }
+
+    @MainActor
+    @Test("Phase 2-3 durable ops FFI: stage -> propose -> local ApprovalBindingV3 -> withdraw round-trip")
+    func opsStageProposeApproveWithdrawRoundtrip() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-ops-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let track: YukonTrack = try Self.decode([
+            "id": "7fad96f1-b6aa-4799-9fa9-39ea77e9ebf6",
+            "name": "Holindauer/labinius-fast/arm",
+            "status": "open",
+            "title": "labinius.fast · ARM",
+            "requirements": "Apple silicon",
+            "measure": "Lower wins",
+            "evalKey": "1:scalar:-",
+            "pilot": "arm",
+            "crypto": true,
+            "linuxRequired": false,
+            "canInspect": true,
+            "summaryLines": [],
+            "ruleLines": [],
+        ])
+        let store = YukonStore(
+            directory: tmp.appending(path: "state"),
+            opsDataDir: tmp.appending(path: "data"),
+            invokeRead: { _, _ in YukonFFIReply(kind: "catalog", tracks: [track], fetchedAt: Date.now.ISO8601Format()) },
+            authenticateOwner: { _ in }
+        )
+        store.connect(Self.onlinePolicy)
+        await store.waitForIdle()
+        store.select(track)
+
+        let cand: YukonCandidate = try Self.decode([
+            "date": 300.0,
+            "files": [["id": "solution-arm/lib.rs", "digest": String(repeating: "a", count: 64), "bytes": 128, "binary": false]],
+            "manifest": "unpinned",
+            "folder": "solution-arm",
+            "manifestVerified": false,
+            "preflightFindings": [] as [String],
+        ])
+        let staged = try #require(await store.stageCandidate(cand, for: track))
+        #expect(staged.phase == "staged")
+        #expect(staged.candidateSha256.hasPrefix("sha256:"))
+
+        let proposed = try #require(await store.proposeSubmission(opId: staged.opId, model: "claude-sonnet-4", harness: "claude", publicNote: "Unrolled inner loop"))
+        #expect(proposed.phase == "pendingOwnerApproval")
+
+        let deniedStore = YukonStore(
+            directory: tmp.appending(path: "state-denied"),
+            opsDataDir: tmp.appending(path: "data"),
+            invokeRead: { _, _ in YukonFFIReply(kind: "catalog", tracks: [track], fetchedAt: Date.now.ISO8601Format()) },
+            authenticateOwner: { _ in throw OwnerAuth.Failure.cancelled }
+        )
+        deniedStore.connect(Self.onlinePolicy)
+        await deniedStore.waitForIdle()
+        #expect(await deniedStore.approveSubmission(opId: staged.opId) == nil)
+        await store.refreshOps(for: track.id)
+        #expect(store.stagedOps.first(where: { $0.opId == staged.opId })?.phase == "pendingOwnerApproval")
+
+        let approved = try #require(await store.approveSubmission(opId: staged.opId))
+        #expect(approved.phase == "approved")
+        #expect(approved.approvalDigest?.hasPrefix("sha256:") == true)
+        #expect(!approved.nativeCliSubmitEnabled)
+
+        await store.withdrawProposal(opId: staged.opId)
+        #expect(store.stagedOps.first(where: { $0.opId == staged.opId })?.phase == "withdrawn")
+
+        // SM-1: Unscanned candidate (preflightFindings == nil) MUST refuse to freeze.
+        let unscanned: YukonCandidate = try Self.decode([
+            "date": 300.0,
+            "files": [["id": "solution-arm/lib.rs", "digest": String(repeating: "b", count: 64), "bytes": 64, "binary": false]],
+            "manifest": "unpinned",
+            "folder": "solution-arm",
+            "manifestVerified": false,
+        ])
+        #expect(await store.stageCandidate(unscanned, for: track) == nil)
+        #expect(store.notice?.contains("pre-flight") == true)
     }
 }

@@ -241,6 +241,30 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let req: cloak_core::yukon::YukonCheckoutInspectRequest = serde_json::from_value(params).map_err(|e| FfiError::invalid(e.to_string()))?;
             val(cloak_core::yukon::inspect_checkout(req).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
+        "yukon" if op == "yukon.ops" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, action: String, #[serde(default)] payload: Value, #[serde(default)] security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, #[serde(default)] policy_epoch: Option<u64>, #[serde(default)] private_terms: Vec<String>);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let policy_state = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (profile, offline) = effective_regents_policy(p.security_profile.unwrap_or(policy_state.security_profile), p.offline_session_enforced);
+            let persisted_epoch = cloak_core::PolicyEpochStore::open(&dir)
+                .current(Utc::now())
+                .map_err(|e| FfiError::new("policy_epoch_corrupt", e.to_string()))?
+                .map(|s| s.policy_epoch)
+                .unwrap_or(0);
+            let live_epoch = policy_state.policy_epoch.max(persisted_epoch);
+            let epoch = match p.policy_epoch.filter(|&e| e > 0) {
+                Some(req_epoch) if live_epoch > 0 && req_epoch != live_epoch => {
+                    return Err(FfiError::new(
+                        "policy_epoch_drift",
+                        format!("policy_epoch_drift: expected epoch {req_epoch}, live epoch is {live_epoch}"),
+                    ));
+                }
+                Some(req_epoch) => req_epoch,
+                None => live_epoch,
+            };
+            cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &p.action, p.payload, profile, offline, epoch, &p.private_terms)
+                .map_err(|e| FfiError::new(e.code(), e.to_string()))
+        }
         "yukon" if op == "yukon.cancel" => {
             let p = ffi_params!(params; request_id: String);
             cloak_core::yukon::cancel_request(&p.request_id);
@@ -2370,6 +2394,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_session_enforced: Option<bool>,
                 tor_socks_port: Option<u16>,
                 tor_socks_unix_path: Option<String>,
+                #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<[String; 2]>
             );
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
@@ -2401,6 +2426,7 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 offline_session_enforced: eff_off,
                 tor_socks_port: p.tor_socks_port,
                 tor_socks_unix_path: p.tor_socks_unix_path,
+                private_terms: p.private_terms,
                 private_corpus: corpus,
             };
             cloak_core::dispatch_domain_mcp_tool_sync(&dir, &home, &p.name, &p.arguments, &ctx)

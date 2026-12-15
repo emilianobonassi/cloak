@@ -1,6 +1,6 @@
 # Regents Cloak Formal State-Machine & Policy Checks (`Everystate` + `OpenShell Z3`)
 
-**Mac, Windows & Linux 0.11.1 (Stable release line, 2026-12-14).** Unified `reference/formal-catalog.json` reports **47 Everystate TLA+ models (219 configs)**, **6 decisive OpenShell Z3 containment checks**, and **13 Lean 4 `CloakPPv2` theorems** (`179` trace checks) across macOS, Windows, and Linux Trust & Proofs surfaces. Formal checks verify modeled invariants in CI and do not substitute for desktop clean-installer verification or an external security audit.
+**Mac, Windows & Linux 0.11.1 (Stable release line, 2026-12-14).** Unified `reference/formal-catalog.json` reports **48 Everystate TLA+ models (223 configs)**, **6 decisive OpenShell Z3 containment checks**, and **13 Lean 4 `CloakPPv2` theorems** (`186` trace checks) across macOS, Windows, and Linux Trust & Proofs surfaces. Formal checks verify modeled invariants in CI and do not substitute for desktop clean-installer verification or an external security audit.
 
 **Mac 0.11.0 Beta · pending.** The model suite is unchanged. Verify the task, network and copy feedback in the app separately.
 
@@ -28,7 +28,7 @@ paired with OpenShell Z3 SMT policy containment checks (`openshell-prover`).
 > PQ-Frames/LeanPCS prototypes remain dev-gated (`-DCLOAK_SHIELDED_WALLET_DEV`, `0` symbols
 > in production `Cloak.app`).
 
-## State-Machine Models (`Everystate TLA+` — 219 configs across 47 models + 13 Lean 4 theorems)
+## State-Machine Models (`Everystate TLA+` — 223 configs across 48 models + 13 Lean 4 theorems)
 
 | Model | Code mapped | Invariants & liveness checked | Planted-bug configs |
 | --- | --- | --- | --- |
@@ -61,7 +61,7 @@ paired with OpenShell Z3 SMT policy containment checks (`openshell-prover`).
 | `EphemeralAllocationAndAck.tla` | `wallet/engine/src/session.rs`, `PrivateWalletDepositBridge.swift` | `NoPhantomFundedVault`, `NoSubmitWithStaleRiskAck`, `CeremonyFailClosedAndGenMatch` | `EphemeralUnsafePhantomFunded`, `EphemeralUnsafeStaleRiskAck`, `EphemeralUnsafeFailOpenCeremony` |
 | `AgentHomeAuthority.tla` | `core/crates/cloak-core/src/agent_home.rs`, `PermissionCenter.swift`, `LocalContextAPI.swift` | `NoHardBlockedScopeGranted`, `NoAgentSelfEscalation`, `ChildGrantNeverWidensParent`, `NoClearnetUnderLocalOrAnon` | `AgentHomeUnsafeHardBlockGrant`, `AgentHomeUnsafeSelfEscalation`, `AgentHomeUnsafeChildWidening`, `AgentHomeUnsafeClearnetBypass` |
 | `AgentHomeProposalAndHandoff.tla` | `core/crates/cloak-core/src/agent_home.rs`, `PersonalAgentHome.swift` | `NoCommitOnStalePolicyEpoch`, `NoDeliveryOfTamperedHandoff`, `NoFalseStoppedWithoutConfirm` | `AgentHomeUnsafeEpochDrift`, `AgentHomeUnsafeTamperedHandoff`, `AgentHomeUnsafeLieStopped` |
-| Additional 15 runtime/provider/audit models | `RuntimePackLifecycle`, `WalletSessionCoordinator`, `PrivacyPoolsWorkerAndReconcile`, `WalletEnginePersistenceAndRetry`, `DarkbloomAndSglQoS`, `MemoryGovernorAndKvCache`, `ParallelDownloadLifecycle`, `OrbioOAuthAndPrivateText`, `OpenGradientOhttpAndX402`, `EmergencyLockdownPropagation`, `McpFirewallAndBudgetGrants`, `CircleGatewayAndTempoPersistence`, `MultiWindowHudAndHibernation`, `MacOsModelDownloadAndDirectSender`, `PhoneCompanionBrokerAndLock`, `ChatTurnAndDraftLifecycle` | Full safety invariants, temporal liveness, and planted-bug checks (see `formal/STATUS.md` & `formal/check.py` for the complete 47-model / 219-config inventory) | Checked on every `./formal/check.sh` run |
+| Additional runtime/provider/audit models | `RuntimePackLifecycle`, `WalletSessionCoordinator`, `PrivacyPoolsWorkerAndReconcile`, `WalletEnginePersistenceAndRetry`, `DarkbloomAndSglQoS`, `MemoryGovernorAndKvCache`, `ParallelDownloadLifecycle`, `OrbioOAuthAndPrivateText`, `OpenGradientOhttpAndX402`, `EmergencyLockdownPropagation`, `McpFirewallAndBudgetGrants`, `CircleGatewayAndTempoPersistence`, `MultiWindowHudAndHibernation`, `MacOsModelDownloadAndDirectSender`, `PhoneCompanionBrokerAndLock`, `ChatTurnAndDraftLifecycle`, `YukonPublishFSM` | Full safety invariants, temporal liveness, and planted-bug checks (see `formal/STATUS.md` & `formal/check.py` for the complete 48-model / 223-config inventory) | Checked on every `./formal/check.sh` run |
 
 See [`formal/STATUS.md`](STATUS.md), [`formal/TRUST.md`](TRUST.md), and [`formal/CLAIMS.json`](CLAIMS.json) for the four-layer evidence breakdown, Trusted Computing Base assumptions, and machine-readable claim manifest.
 

@@ -100,6 +100,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: 6
         case .pearl: 6
         case .arkhai: 5
+        case .yukon: 6
         case .malibu: 2
         default: 0
         }
