@@ -818,6 +818,8 @@ fn parse_order_status_snapshot(
     let payment_status = opt_str(&val, &["paymentStatus", "settlementStatus"])
         .unwrap_or("")
         .to_ascii_lowercase();
+    let refund_status_raw = opt_str(&val, &["refundStatus", "refund_status"]);
+    let refund_tx_hash = opt_str(&val, &["refundTxHash", "refund_tx_hash"]).map(str::to_string);
     let tx_hash =
         opt_str(&val, &["txHash", "paymentTxHash", "settlementTxHash"]).map(str::to_string);
     let payment_settled = val
@@ -827,6 +829,15 @@ fn parse_order_status_snapshot(
     let job_id = parse_opt_uuid(&val, &["jobId", "job_id"]);
     let goal_id = parse_opt_uuid(&val, &["goalId", "goal_id"]);
 
+    if status == "refunded"
+        || payment_status == "refunded"
+        || refund_status_raw.is_some_and(|s| s.eq_ignore_ascii_case("refunded"))
+    {
+        return Ok(ImdReconcileSnapshot::Refunded {
+            order_id,
+            tx_hash: refund_tx_hash.or(tx_hash),
+        });
+    }
     if matches!(
         status.as_str(),
         "refused_after_payment" | "refused" | "rejected_after_payment"
@@ -840,7 +851,7 @@ fn parse_order_status_snapshot(
             reason: opt_str(&val, &["refusalReason", "reason", "error", "message"])
                 .unwrap_or("Admission refused after payment settlement.")
                 .to_string(),
-            refund_status: opt_str(&val, &["refundStatus", "refund_status"])
+            refund_status: refund_status_raw
                 .unwrap_or("Not verified by IMD")
                 .to_string(),
         });
@@ -1050,6 +1061,12 @@ impl ImdPaidController {
             ));
         }
         let output_kind = validate_v1_output_kind(params.output_kind)?;
+        let brief_len = params.brief.trim().chars().count();
+        if brief_len == 0 || brief_len > 8_000 {
+            return Err(ImdPaidFlowError::Blocked(
+                "IMD request brief must be 1..=8000 characters.".into(),
+            ));
+        }
         let clean_url = validate_optional_https_url(params.public_source_url)?;
         let payer = to_eip55_checksum(&parse_nonzero_address(params.payer_address)?);
         let bounds = if output_kind == "research_goal" {
@@ -1283,6 +1300,7 @@ impl ImdPaidController {
             &BeginImdOperationParams {
                 operation_id: &prepared.operation_id,
                 request_key: &prepared.request_key,
+                order_id: Some(&order_id),
                 bearer_secret_id: &prepared.bearer_secret_id,
                 review: &prepared.review,
                 policy_version: &prepared.policy_version,
@@ -1318,7 +1336,27 @@ impl ImdPaidController {
             }
         };
 
-        // Atomically consume linked proposal BEFORE broadcast so concurrent approvals cannot double-buy.
+        // Pre-broadcast SignedPending locks Permit2 and syncs exact signed deadline before
+        // consuming any linked proposal or broadcasting the signed payload.
+        if let Err(err) = ImdOperationJournal::mark_signed_pending(
+            ctx.data_dir,
+            &prepared.operation_id,
+            Some(&order_id),
+            &signed.payment_hash_hex,
+            Some(signed.permit2_deadline),
+        ) {
+            let _ = ImdOperationJournal::reconcile_order(
+                ctx.data_dir,
+                &prepared.operation_id,
+                ImdReconcileSnapshot::PaymentFailed {
+                    reason: err.to_string(),
+                },
+            );
+            return Err(err.into());
+        }
+
+        // Atomically consume linked proposal BEFORE broadcast so concurrent approvals cannot
+        // double-buy; roll back SignedPending cleanly if proposal was already consumed/dismissed.
         if let Some(pid) = params.proposal_id
             && let Err(err) =
                 ImdProposalStore::mark_approved(ctx.data_dir, pid, &prepared.operation_id)
@@ -1332,14 +1370,6 @@ impl ImdPaidController {
             );
             return Err(err);
         }
-
-        // Pre-broadcast SignedPending locks Permit2 before signed payload leaves device.
-        ImdOperationJournal::mark_signed_pending(
-            ctx.data_dir,
-            &prepared.operation_id,
-            Some(&order_id),
-            &signed.payment_hash_hex,
-        )?;
 
         let submit_body = json!({ "quoteSignature": signed.quote_signature_hex });
         let raw = match ctx
@@ -1430,7 +1460,15 @@ impl ImdPaidController {
             .into_iter()
             .find(|e| e.operation_id == operation_id)
             .ok_or_else(|| ImdJournalError::OperationNotFound(operation_id.into()))?;
-        if entry.payment_track.is_terminal() {
+        let fully_settled_terminal =
+            matches!(entry.payment_track, OrderPaymentTrack::Refunded { .. })
+                || (matches!(entry.payment_track, OrderPaymentTrack::Confirmed { .. })
+                    && matches!(
+                        entry.admission_track,
+                        OrderAdmissionTrack::Accepted { job_id, goal_id }
+                            if job_id.is_some() || goal_id.is_some()
+                    ));
+        if fully_settled_terminal {
             return Ok(entry);
         }
         let order_id = entry

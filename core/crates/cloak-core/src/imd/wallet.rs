@@ -386,7 +386,7 @@ fn rpc_result_hex<'a>(item: &'a Value, label: &str) -> Result<&'a str, ImdWallet
         .ok_or_else(|| ImdWalletError::Rpc(format!("{label} missing hex result")))
 }
 
-fn parse_rpc_batch_hex<'a>(arr: &'a [Value], id: u64) -> Result<&'a str, ImdWalletError> {
+fn parse_rpc_batch_hex(arr: &[Value], id: u64) -> Result<&str, ImdWalletError> {
     let item = arr
         .iter()
         .find(|v| v.get("id").and_then(Value::as_u64) == Some(id))

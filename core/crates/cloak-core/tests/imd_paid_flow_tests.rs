@@ -726,7 +726,26 @@ async fn end_to_end_paid_flow_handles_preflight_quote_tampering_safe_reject_unce
         Err(ImdPaidFlowError::Unreachable(_))
     ));
     assert_eq!(drop_http.calls().len(), 2);
+    assert_eq!(drop_http.calls()[0].method, "POST");
+    assert_eq!(drop_http.calls()[0].path, "/requests/ord-drop-1/submit");
     assert!(drop_http.calls()[1].had_payment_sig);
+    assert!(
+        drop_http.calls()[1]
+            .body
+            .as_ref()
+            .and_then(|b| b.get("quoteSignature"))
+            .is_some()
+    );
+    // SM-A5: journal deadline matches exact signed Permit2 deadline (now + maxTimeoutSeconds=300),
+    // not the looser quote expiresAt - 1 (now + 599).
+    let expected_signed_deadline = u64::try_from(now.timestamp()).unwrap() + 300;
+    let pending_st = ImdOperationJournal::load_state(tmp.path()).unwrap();
+    let pending_entry = pending_st
+        .entries
+        .iter()
+        .find(|e| e.operation_id == prepared2.operation_id)
+        .unwrap();
+    assert_eq!(pending_entry.deadline, expected_signed_deadline);
     // Linked proposal is immediately consumed pre-broadcast so a second approve cannot double-buy
     assert_eq!(ImdProposalStore::pending_count(tmp.path()).unwrap(), 0);
     assert!(matches!(
@@ -777,7 +796,36 @@ async fn end_to_end_paid_flow_handles_preflight_quote_tampering_safe_reject_unce
         serde_json::to_string(&ImdPaidController::sanitized_order_summary(&reconciled)).unwrap();
     assert!(!summary_json.contains(&prepared2.bearer_secret_id));
 
-    // Re-polling an already-terminal operation is a zero-network no-op
+    // SM-A2: Re-polling Confirmed + RefusedAfterPayment can observe a later Refunded settlement,
+    // transitioning to OrderPaymentTrack::Refunded without double-counting spend.
+    let refund_http = MockPaidHttp::new(vec![ok_json_response(
+        200,
+        json!({
+            "orderId": "ord-drop-1",
+            "status": "refunded",
+            "refundTxHash": "0xfeed"
+        }),
+    )]);
+    let refunded = ImdPaidController::reconcile_operation_remote(
+        tmp.path(),
+        &store,
+        &refund_http,
+        &prepared2.operation_id,
+        &policy,
+        || policy.clone(),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        refunded.payment_track,
+        OrderPaymentTrack::Refunded {
+            tx_hash: Some("0xfeed".into()),
+        }
+    );
+    assert_eq!(refund_http.calls().len(), 1);
+
+    // Re-polling an already-terminal Refunded operation is a zero-network no-op
     let noop_http = MockPaidHttp::new(vec![]);
     let same = ImdPaidController::reconcile_operation_remote(
         tmp.path(),
@@ -790,8 +838,57 @@ async fn end_to_end_paid_flow_handles_preflight_quote_tampering_safe_reject_unce
     )
     .await
     .unwrap();
-    assert_eq!(same.payment_track, reconciled.payment_track);
+    assert_eq!(same.payment_track, refunded.payment_track);
     assert!(noop_http.calls().is_empty());
+
+    // SM-B4a: request_quote rejects empty or >8000-char briefs locally without hitting HTTP
+    let unused_http = MockPaidHttp::new(vec![]);
+    assert!(matches!(
+        ImdPaidController::request_quote(
+            tmp.path(),
+            &store,
+            &unused_http,
+            &QuoteRequestParams {
+                output_kind: "report",
+                brief: "   ",
+                public_source_url: None,
+                normalized_input_hash: INPUT_HASH,
+                payer_address: TEST_PAYER,
+                requested_goal_steps: None,
+                allow_purchased_child_jobs: false,
+                mainnet_opt_in: true,
+            },
+            &policy,
+            || policy.clone(),
+            now,
+        )
+        .await,
+        Err(ImdPaidFlowError::Blocked(_))
+    ));
+    let long_brief = "a".repeat(8_001);
+    assert!(matches!(
+        ImdPaidController::request_quote(
+            tmp.path(),
+            &store,
+            &unused_http,
+            &QuoteRequestParams {
+                output_kind: "report",
+                brief: &long_brief,
+                public_source_url: None,
+                normalized_input_hash: INPUT_HASH,
+                payer_address: TEST_PAYER,
+                requested_goal_steps: None,
+                allow_purchased_child_jobs: false,
+                mainnet_opt_in: true,
+            },
+            &policy,
+            || policy.clone(),
+            now,
+        )
+        .await,
+        Err(ImdPaidFlowError::Blocked(_))
+    ));
+    assert!(unused_http.calls().is_empty());
 
     // Step 5: Public bearer-less GET /requests/paid-by/:address recovery merges unseen orders
     let rec_job_id = Uuid::new_v4();
