@@ -135,18 +135,20 @@ struct BioHardwareGaugeStrip: View {
 
 /// Upgrade #1: Native Metal-backed SceneKit 3D Protein Conformation Viewer + Trajectory Scrubber & RMSD Trace.
 struct BioConformationStudioView: View {
+    @Bindable var store: BioStore
     let settings: AppSettings
     let isLocalOnly: Bool
     let openBioEmu2Notebook: (URL?, String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    @State private var preset: BioTrajectoryPreset = .ubiquitin
-    @State private var loadedPDB: ParsedPDBBackbone?
     @State private var progress: Double = 0.25
     @State private var isPlaying = false
     @State private var isDropTargeted = false
     @State private var loadError: String?
     @State private var pdbLoadGeneration: UInt64 = 0
+
+    private var preset: BioTrajectoryPreset { store.conformationPreset }
+    private var loadedPDB: ParsedPDBBackbone? { store.loadedPDB }
 
     private var canScrub: Bool { loadedPDB?.isTrajectory ?? true }
     private var totalFrames: Int { loadedPDB?.frameCount ?? preset.frameCount }
@@ -205,15 +207,27 @@ struct BioConformationStudioView: View {
                 }.frame(minWidth: 0, alignment: .leading)
             } trailing: {
                 TMFlowLayout(spacing: 6) {
-                    Picker("Preset", selection: $preset) {
+                    Picker("Preset", selection: $store.conformationPreset) {
                         ForEach(BioTrajectoryPreset.allCases) { Text(verbatim: $0.rawValue).tag($0) }
                     }
                     .labelsHidden().controlSize(.small).frame(maxWidth: 200)
-                    .onChange(of: preset) { _, _ in pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
+                    .onChange(of: store.conformationPreset) { _, _ in
+                        pdbLoadGeneration &+= 1
+                        isPlaying = false
+                        progress = 0.25
+                        store.loadedPDB = nil
+                        loadError = nil
+                    }
                     Button { pickLocalPDB() } label: { Label("Open .pdb…", systemImage: "cube") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     if loadedPDB != nil {
-                        Button("Reset") { pdbLoadGeneration &+= 1; loadedPDB = nil; loadError = nil }
+                        Button("Reset") {
+                            pdbLoadGeneration &+= 1
+                            isPlaying = false
+                            progress = 0.25
+                            store.loadedPDB = nil
+                            loadError = nil
+                        }
                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                 }
@@ -425,7 +439,7 @@ struct BioConformationStudioView: View {
             case .success(let parsed):
                 isPlaying = false
                 progress = 0.0
-                loadedPDB = parsed
+                store.loadedPDB = parsed
                 loadError = nil
             case .failure(let err):
                 loadError = err.message(fileName: url.lastPathComponent)

@@ -194,6 +194,12 @@ struct BioResearchPreviewResponseDTO: Codable, Sendable {
     let disclosurePreview: BioDisclosurePreviewDTO
 }
 
+struct CorpusOverlapHitDTO: Codable, Sendable {
+    let sourceLabel: String
+    let matchedWords: Int
+    let snippet: String
+}
+
 struct ArtifactLeakScanDTO: Codable, Sendable {
     let passed: Bool
     let secretCount: Int
@@ -210,7 +216,11 @@ struct ArtifactLeakScanDTO: Codable, Sendable {
         piiCount = (try? c.decode(Int.self, forKey: .piiCount)) ?? 0
         binaryUnscanned = (try? c.decode(Bool.self, forKey: .binaryUnscanned)) ?? false
         privateTermHits = (try? c.decode([String].self, forKey: .privateTermHits)) ?? []
-        corpusOverlapHits = (try? c.decode([String].self, forKey: .corpusOverlapHits)) ?? []
+        if let structured = try? c.decode([CorpusOverlapHitDTO].self, forKey: .corpusOverlapHits) {
+            corpusOverlapHits = structured.map { "\($0.sourceLabel) (\($0.matchedWords)w): \($0.snippet)" }
+        } else {
+            corpusOverlapHits = (try? c.decode([String].self, forKey: .corpusOverlapHits)) ?? []
+        }
         findings = (try? c.decode([String].self, forKey: .findings)) ?? []
     }
 }

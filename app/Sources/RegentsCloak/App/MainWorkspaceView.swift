@@ -307,6 +307,8 @@ struct MainWorkspaceView: View {
             }
             if !settings.isSphereVisible(selection.sphere) { selection.navigate(to: .chat) }
         }
+        .onChange(of: settings.offlineSessionEnforced) { _, _ in localSelection.cachedNotebookStore?.handlePolicyChange() }
+        .onChange(of: settings.securityProfile) { _, _ in localSelection.cachedNotebookStore?.handlePolicyChange() }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading).buttonStyle(.cloakPush)
         .sheet(item: $selection.activeSheet) { sheet in
             Group {
@@ -349,6 +351,7 @@ struct MainWorkspaceView: View {
             let openNotebookFromWork: @MainActor (String) -> Void = { notebookID in
                 localSelection.selectedNotebookID = notebookID
                 localSelection.autoLaunchNotebookID = notebookID
+                localSelection.autoLaunchNonce &+= 1
                 localSelection.page = .notebooks
                 selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, localWorkTabRaw: LocalWorkTab.bio.rawValue, label: "Bio"))
             }

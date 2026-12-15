@@ -6,7 +6,7 @@ import SwiftUI
 struct NotebookLibraryView: View {
     @Bindable var settings: AppSettings
     @Bindable var selection: LocalWorkspaceView.Selection
-    @State private var store: NotebookStore
+    let store: NotebookStore
     @State private var showAllWarnings = false
     @State private var copiedInstallCommand = false
     @State private var copiedLocalAddress = false
@@ -18,7 +18,7 @@ struct NotebookLibraryView: View {
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
         self.settings = settings
         self.selection = selection
-        self._store = State(initialValue: NotebookStore(settings: settings))
+        self.store = selection.notebookStore(settings: settings)
     }
 
     private var activeSnapshot: NotebookLibrarySnapshotDTO? {
@@ -43,14 +43,14 @@ struct NotebookLibraryView: View {
             }
         }
         .textSelection(.enabled)
-        .task(id: selection.selectedNotebookID) {
+        .task(id: "\(selection.selectedNotebookID ?? ""):\(selection.autoLaunchNonce)") {
             await store.loadSnapshot(selecting: selection.selectedNotebookID)
             if let autoID = selection.autoLaunchNotebookID,
                autoID == selection.selectedNotebookID,
                let doc = store.snapshot?.notebooks.first(where: { $0.documentId == autoID }),
                doc.provenance.origin != "import",
                doc.proposedEdits.allSatisfy(\.committed),
-               store.activeLaunchSpec?.documentId != doc.documentId,
+               (store.activeEditorURL == nil || store.activeLaunchSpec?.documentId != doc.documentId),
                store.hasLocalMarimoBinary {
                 selection.autoLaunchNotebookID = nil
                 await store.runNotebook(doc)
@@ -58,7 +58,10 @@ struct NotebookLibraryView: View {
                 selection.autoLaunchNotebookID = nil
             }
         }
-        .onChange(of: store.selectedNotebookID) { _, _ in
+        .onChange(of: store.selectedNotebookID) { _, newID in
+            if selection.selectedNotebookID != newID {
+                selection.selectedNotebookID = newID
+            }
             showAllWarnings = false
             copiedInstallCommand = false
             copiedLocalAddress = false
@@ -66,10 +69,6 @@ struct NotebookLibraryView: View {
         }
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
-        .onDisappear {
-            store.stopActiveSession()
-            store.cancelRuntimeInstall()
-        }
         .alert(
             "Run imported notebook?",
             isPresented: Binding(
@@ -198,6 +197,8 @@ struct NotebookLibraryView: View {
                     }
                     MarimoWebView(url: url, allowedPort: spec.port) { target in
                         confirmExternalURL = target
+                    } onLoadFailure: { reason in
+                        store.handleWebViewRecovery(docID: doc.documentId, reason: reason)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     sourcePreviewPane(doc)
@@ -586,6 +587,7 @@ struct NotebookLibraryView: View {
                         Text(verbatim: activeSnapshot?.sandboxHonestyNotice ?? "").font(.caption2).foregroundStyle(.orange)
                         Button("Check WebAssembly Compatibility") { Task { await store.checkWasm(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
+                            .disabled(store.isBusy)
                         if let rep = store.wasmReport {
                             LabeledContent("WebAssembly") {
                                 Text(verbatim: rep.compatible ? "Compatible" : "Needs Local Python (\(rep.incompatiblePackages.joined(separator: ", ")))")
@@ -610,7 +612,9 @@ struct NotebookLibraryView: View {
                         }
                         HStack {
                             TextField("e.g. polars>=1.0", text: $store.newDependencySpec).textFieldStyle(.roundedBorder)
-                            Button("Add") { Task { await store.addDependency(docID: doc.documentId) } }.controlSize(.small)
+                            Button("Add") { Task { await store.addDependency(docID: doc.documentId) } }
+                                .controlSize(.small)
+                                .disabled(store.newDependencySpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
                         }
                     }
                 case .access:
@@ -627,6 +631,7 @@ struct NotebookLibraryView: View {
                         }
                         Button("Share Read-Only File…") { Task { await store.attachReadOnlyFile(docID: doc.documentId) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
+                            .disabled(store.isBusy)
                     }
                 case .provenance:
                     Section("Notebook Details") {
@@ -646,7 +651,9 @@ struct NotebookLibraryView: View {
                     Section("Agent Access") {
                         TMFlowLayout(spacing: 6) {
                             ForEach(["inspect", "suggest", "drive"], id: \.self) { p in
-                                Button(p.capitalized) { Task { await store.applyAgentPreset(docID: doc.documentId, preset: p) } }.controlSize(.small)
+                                Button(p.capitalized) { Task { await store.applyAgentPreset(docID: doc.documentId, preset: p) } }
+                                    .controlSize(.small)
+                                    .disabled(store.isBusy)
                             }
                         }
                         LabeledContent("Read Source", value: doc.permission.readSource ? "Yes" : "No")
@@ -656,6 +663,7 @@ struct NotebookLibraryView: View {
                         LabeledContent("Publish to Hub", value: (doc.permission.publish ?? false) ? "Allowed" : "Blocked")
                         Button("Preview Agent Edit") { Task { await store.proposeSampleAgentEdit(doc: doc) } }
                             .buttonStyle(.cloakPush).controlSize(.small)
+                            .disabled(store.isBusy)
                             .help("Queue a sample agent cell diff to preview inline review.")
                     }
                 case .export:
@@ -672,6 +680,7 @@ struct NotebookLibraryView: View {
                             ], id: \.0) { fmt, label in
                                 Button(label) { Task { await store.exportNotebook(docID: doc.documentId, format: fmt) } }
                                     .buttonStyle(.cloakPush).controlSize(.small)
+                                    .disabled(store.isBusy)
                             }
                         }
                         if let exp = store.lastExport {
@@ -704,8 +713,11 @@ struct NotebookLibraryView: View {
             TMFlowLayout(spacing: 6) {
                 Button("Save Hub") {
                     let raw = hubTokenDraft
-                    hubTokenDraft = ""
-                    Task { _ = await store.saveHubConfiguration(token: raw) }
+                    Task {
+                        if await store.saveHubConfiguration(token: raw) {
+                            hubTokenDraft = ""
+                        }
+                    }
                 }
                 .buttonStyle(.cloakProminent).controlSize(.small)
                 .disabled(store.hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)

@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakDoor
 import CloakFFI
 import CloakSupervisor
 import Foundation
@@ -159,12 +160,22 @@ final class BioStore {
     private var syncGeneration: UInt64 = 0
     private var envCheckGeneration: UInt64 = 0
     private var stageGeneration: UInt64 = 0
+    private var researchPreviewGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
     var selectedSubTab: BioSubTab = .explore
+    var conformationPreset: BioTrajectoryPreset = .ubiquitin
+    var loadedPDB: ParsedPDBBackbone?
     var snap: ScienceWorkspaceSnapshotDTO?
-    var selectedLabID = "mol-local-draft-lab"
+    var selectedLabID = "mol-local-draft-lab" {
+        didSet {
+            if oldValue != selectedLabID {
+                stageGeneration &+= 1
+                stagedPayload = nil
+            }
+        }
+    }
     var labFiles: [LabFileEntryDTO] = []
     var labRoles: [LabRoleAssignmentDTO] = []
     var labProvenance: [LabProvenanceRecordDTO] = []
@@ -179,17 +190,39 @@ final class BioStore {
         }
     }
 
-    var researchQuestion = "" { didSet { if oldValue != researchQuestion { researchPreview = nil } } }
-    var researchQueryKind = "papers" { didSet { if oldValue != researchQueryKind { researchPreview = nil } } }
+    var researchQuestion = "" {
+        didSet {
+            if oldValue != researchQuestion {
+                researchPreviewGeneration &+= 1
+                researchPreview = nil
+            }
+        }
+    }
+    var researchQueryKind = "papers" {
+        didSet {
+            if oldValue != researchQueryKind {
+                researchPreviewGeneration &+= 1
+                researchPreview = nil
+            }
+        }
+    }
     var researchPreview: BioResearchPreviewResponseDTO?
     var noteSynthesisDraft = ""
     var noteCitationsDraft = ""
-    var openLabsDraftTitle = ""
-    var openLabsDraftBody = ""
-    var openLabsDraftCitations = ""
+    var openLabsDraftTitle = "" {
+        didSet { if oldValue != openLabsDraftTitle { stagedOpenLabsDraft = nil } }
+    }
+    var openLabsDraftBody = "" {
+        didSet { if oldValue != openLabsDraftBody { stagedOpenLabsDraft = nil } }
+    }
+    var openLabsDraftCitations = "" {
+        didSet { if oldValue != openLabsDraftCitations { stagedOpenLabsDraft = nil } }
+    }
     var stagedOpenLabsDraft: OpenLabsPostDraftDTO?
     var stagedPayload: StagedSciencePayloadDTO?
-    var customPrivateTerms = ""
+    var customPrivateTerms = "" {
+        didSet { if oldValue != customPrivateTerms { stagedOpenLabsDraft = nil } }
+    }
     var inlineDraftName = "assay-note.md"
     var inlineDraftText = ""
     var stageVisibility = "localConfidential"
@@ -200,8 +233,15 @@ final class BioStore {
         BioEnvCheckItem(name: "MLX", ready: false, detail: "Checking…"),
         BioEnvCheckItem(name: "BioEmu2", ready: false, detail: "Checking…"),
     ]
-    var errorText: String?
-    var noticeText: String?
+    var errorText: String? {
+        didSet { if errorText != nil { noticeText = nil } }
+    }
+    var noticeText: String? {
+        didSet { if noticeText != nil { errorText = nil } }
+    }
+
+    private func setError(_ message: String) { errorText = message }
+    func setNotice(_ message: String) { noticeText = message }
 
     init(settings: AppSettings, supervisor: Supervisor) {
         self.settings = settings
@@ -267,7 +307,7 @@ final class BioStore {
         let allowAnonPublicReads = !offline && profile != .localOnly
         var params: [String: Any] = [
             "dataDir": dataDir,
-            "securityProfile": settings.securityProfile.rawValue,
+            "securityProfile": profile.rawValue,
             "privacyProfile": derivedPrivacy,
             "offlineSessionEnforced": offline,
             "requireTor": requireTor,
@@ -277,14 +317,14 @@ final class BioStore {
         return params
     }
 
-    private func tracked<T>(_ op: () async throws -> T) async -> T? {
+    private func tracked<T>(preserveError: Bool = false, _ op: () async throws -> T) async -> T? {
         inFlightCount += 1
-        errorText = nil
+        if !preserveError { errorText = nil }
         defer { inFlightCount = max(0, inFlightCount - 1) }
-        do { return try await op() } catch { errorText = error.localizedDescription; return nil }
+        do { return try await op() } catch { setError(error.localizedDescription); return nil }
     }
 
-    func syncAndLoad() async {
+    func syncAndLoad(clearError: Bool = false) async {
         syncGeneration &+= 1
         let gen = syncGeneration
         let cfg = gateParams()
@@ -294,7 +334,7 @@ final class BioStore {
             let roles: [LabRoleAssignmentDTO]?
             let provenance: [LabProvenanceRecordDTO]?
         }
-        let res: (ScienceWorkspaceSnapshotDTO, LabBundleRes)? = await tracked {
+        let res: (ScienceWorkspaceSnapshotDTO, LabBundleRes)? = await tracked(preserveError: !clearError) {
             let workspace: ScienceWorkspaceSnapshotDTO = try await ScienceFFI.call("science.update_config", cfg)
             let resolved = workspace.labs.first(where: { $0.labId == labID })?.labId
                 ?? workspace.labs.first?.labId ?? labID
@@ -306,6 +346,10 @@ final class BioStore {
         labFiles = bundle.files
         labRoles = bundle.roles ?? []
         labProvenance = bundle.provenance ?? []
+        if !workspace.networkGate.allowed {
+            researchPreviewGeneration &+= 1
+            researchPreview = nil
+        }
         if let first = workspace.labs.first?.labId,
            !workspace.labs.contains(where: { $0.labId == selectedLabID }) {
             selectedLabID = first
@@ -313,10 +357,6 @@ final class BioStore {
     }
 
     func selectLab(_ labID: String) async {
-        if selectedLabID != labID {
-            stageGeneration &+= 1
-            stagedPayload = nil
-        }
         selectedLabID = labID
         await syncAndLoad()
     }
@@ -324,6 +364,8 @@ final class BioStore {
     func previewLiteratureResearch() async {
         let q = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        researchPreviewGeneration &+= 1
+        let gen = researchPreviewGeneration
         researchPreview = nil
         let kind = researchQueryKind
         var args = gateParams()
@@ -331,7 +373,9 @@ final class BioStore {
         args["queryKind"] = kind
         if let preview: BioResearchPreviewResponseDTO = await tracked({
             try await ScienceFFI.call("bio.preview_research", args)
-        }), researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines) == q, researchQueryKind == kind {
+        }), gen == researchPreviewGeneration,
+           researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines) == q,
+           researchQueryKind == kind {
             researchPreview = preview
         }
     }
@@ -343,6 +387,44 @@ final class BioStore {
             .filter { !$0.isEmpty }
     }
 
+    /// Builds merged global + project + local custom private terms AND local-folder RAG corpus
+    /// so Desktop GUI Molecule Lab & OpenLabs airlock match MCP disclosure protection 1:1.
+    private func buildDisclosureContext(probeText: String, sourcePath: String? = nil) async -> (terms: [String], corpus: [[String]]) {
+        let project = settings.activeProjectProfile
+        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
+            active: project, globalTermsRaw: settings.doorPrivateTerms
+        )
+        var terms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
+        for extra in parsedPrivateTerms() where !terms.contains(where: { $0.caseInsensitiveCompare(extra) == .orderedSame }) {
+            terms.append(extra)
+        }
+        let folders = ProjectProfileResolver.effectiveApprovedFolders(
+            active: project, globalFolders: settings.localApprovedFolders
+        )
+        let useMemory = settings.localUseMemory
+        let syncHermes = settings.localSyncHermesMemory
+        let (projectName, projectNotes) = (project?.name, project?.localNotes)
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let diskText: String = {
+                guard let path = sourcePath, !path.isEmpty,
+                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
+                else { return "" }
+                return text
+            }()
+            let probe = String((diskText.isEmpty ? probeText : diskText).prefix(8_000))
+            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: probe,
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: projectName,
+                projectNotes: projectNotes,
+                folders: folders
+            )
+        }.value
+        return (terms, corpus)
+    }
+
     func pickAndStageLabFile() async {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -352,23 +434,25 @@ final class BioStore {
         await stageLabFile(at: url)
     }
 
-    private func performStageUpload(args baseArgs: [String: Any], targetLab: String, draftLabel: Bool) async {
+    private func performStageUpload(args baseArgs: [String: Any], targetLab: String, probeText: String, sourcePath: String?, draftLabel: Bool) async {
         stageGeneration &+= 1
         let gen = stageGeneration
+        let ctx = await buildDisclosureContext(probeText: probeText, sourcePath: sourcePath)
+        guard gen == stageGeneration, selectedLabID == targetLab else { return }
         var args = baseArgs
-        let terms = parsedPrivateTerms()
-        if !terms.isEmpty { args["privateTerms"] = terms }
+        if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
+        if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
         if let staged: StagedSciencePayloadDTO = await tracked({
             try await ScienceFFI.call("molecule.stage_upload", args)
         }), gen == stageGeneration, selectedLabID == targetLab {
             stagedPayload = staged
             let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
             if staged.readyForReview {
-                noticeText = draftLabel
+                setNotice(draftLabel
                     ? "Draft ‘\(staged.fileName)’ passed privacy check and is ready for review."
-                    : "‘\(staged.fileName)’ (\(size)) passed privacy check and is ready for review."
+                    : "‘\(staged.fileName)’ (\(size)) passed privacy check and is ready for review.")
             } else {
-                noticeText = "Held back ‘\(staged.fileName)’: found secrets, local file overlap, or private terms."
+                setNotice("Held back ‘\(staged.fileName)’: found secrets, local file overlap, or private terms.")
             }
         }
     }
@@ -391,6 +475,8 @@ final class BioStore {
                 "fileName": url.lastPathComponent, "mimeType": mime, "sourcePath": url.path,
             ],
             targetLab: targetLab,
+            probeText: url.lastPathComponent,
+            sourcePath: url.path,
             draftLabel: false
         )
     }
@@ -406,6 +492,8 @@ final class BioStore {
                 "fileName": name, "mimeType": "text/markdown", "inlineContent": text,
             ],
             targetLab: targetLab,
+            probeText: "\(name)\n\(text)",
+            sourcePath: nil,
             draftLabel: true
         )
     }
@@ -429,7 +517,7 @@ final class BioStore {
         }) {
             noteSynthesisDraft = ""
             noteCitationsDraft = ""
-            noticeText = "Saved '\(saved.question.prefix(64))' to your local research notebook."
+            setNotice("Saved '\(saved.question.prefix(64))' to your local research notebook.")
             await syncAndLoad()
         }
     }
@@ -439,7 +527,7 @@ final class BioStore {
         if let res: DelRes = await tracked({
             try await ScienceFFI.call("bio.delete_research_note", ["dataDir": dataDir, "researchId": id])
         }), res.deleted {
-            noticeText = "Removed local research note."
+            setNotice("Removed local research note.")
             await syncAndLoad()
         }
     }
@@ -452,18 +540,23 @@ final class BioStore {
             .split(whereSeparator: { $0 == "\n" || $0 == "," })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let ctx = await buildDisclosureContext(probeText: "\(title)\n\(body)")
+        guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
+              openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
         var args: [String: Any] = [
             "dataDir": dataDir, "title": title, "body": body, "citations": cites,
         ]
-        let terms = parsedPrivateTerms()
-        if !terms.isEmpty { args["privateTerms"] = terms }
+        if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
+        if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
         if let draft: OpenLabsPostDraftDTO = await tracked({
             try await ScienceFFI.call("bio.stage_openlabs_post", args)
         }) {
+            guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
+                  openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
             stagedOpenLabsDraft = draft
-            noticeText = draft.readyForReview
+            setNotice(draft.readyForReview
                 ? "OpenLabs draft passed privacy check."
-                : "OpenLabs draft held back — review the highlighted items below."
+                : "OpenLabs draft held back — review the highlighted items below.")
             await syncAndLoad()
         }
     }
@@ -472,7 +565,8 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("bio.propose_openlabs_post", ["dataDir": dataDir, "draftId": draft.draftId])
         }) {
-            noticeText = "Queued '\(op.summary)' for human review before browser handoff."
+            stagedOpenLabsDraft = nil
+            setNotice("Queued '\(op.summary)' for human review before browser handoff.")
             await syncAndLoad()
         }
     }
@@ -486,7 +580,7 @@ final class BioStore {
             ])
         }) {
             selectedLabID = created.labId
-            noticeText = "Created local confidential data room '\(created.name)'."
+            setNotice("Created local confidential data room '\(created.name)'.")
             await syncAndLoad()
         }
     }
@@ -501,12 +595,14 @@ final class BioStore {
     }
 
     private func authenticateOwner(reason: String) async -> Bool {
+        inFlightCount += 1
+        defer { inFlightCount = max(0, inFlightCount - 1) }
         do {
             try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
             return true
         } catch {
             if error != .cancelled {
-                errorText = error.localizedDescription
+                setError(error.localizedDescription)
             }
             return false
         }
@@ -521,7 +617,7 @@ final class BioStore {
         if let updated: ScienceIdentityStatusDTO = await tracked({
             try await ScienceFFI.call("science.configure_identity", ["dataDir": dataDir, "kind": kind, "secret": trimmed])
         }) {
-            noticeText = "Saved isolated credential for \(updated.label) (owner-only 0600, never exposed to agents)."
+            setNotice("Saved isolated credential for \(updated.label) (owner-only 0600, never exposed to agents).")
             await syncAndLoad()
             return true
         }
@@ -535,7 +631,7 @@ final class BioStore {
         if let updated: ScienceIdentityStatusDTO = await tracked({
             try await ScienceFFI.call("science.clear_identity", ["dataDir": dataDir, "kind": kind])
         }) {
-            noticeText = "Cleared local credential for \(updated.label)."
+            setNotice("Cleared local credential for \(updated.label).")
             await syncAndLoad()
         }
     }
@@ -549,7 +645,8 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("molecule.propose_upload", args)
         }) {
-            noticeText = "Prepared ‘\(op.summary)’ — open Setup, Keys & Activity to approve."
+            stagedPayload = nil
+            setNotice("Prepared ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
             await syncAndLoad()
         }
     }
@@ -564,7 +661,7 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("molecule.propose_role_change", args)
         }) {
-            noticeText = "Prepared role request ‘\(op.summary)’ — open Setup, Keys & Activity to approve."
+            setNotice("Prepared role request ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
             await syncAndLoad()
         }
     }
@@ -580,7 +677,22 @@ final class BioStore {
         if let updated: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("science.approve_op", args)
         }) {
-            noticeText = "Approved ‘\(updated.summary)’."
+            setNotice("Approved ‘\(updated.summary)’.")
+            await syncAndLoad()
+        }
+    }
+
+    func reconcileOperation(_ op: ScienceOperationDTO, remoteCompleted: Bool) async {
+        guard await authenticateOwner(reason: "Reconcile \(op.summary)") else { return }
+        let args: [String: Any] = [
+            "dataDir": dataDir,
+            "opId": op.opId,
+            "remoteCompleted": remoteCompleted,
+        ]
+        if let updated: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("science.reconcile_op", args)
+        }) {
+            setNotice(remoteCompleted ? "Confirmed ‘\(updated.summary)’." : "Marked ‘\(updated.summary)’ as failed.")
             await syncAndLoad()
         }
     }
@@ -589,7 +701,7 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("science.cancel_op", ["dataDir": dataDir, "opId": opID])
         }) {
-            noticeText = "Cancelled operation '\(op.summary)' cleanly."
+            setNotice("Cancelled operation '\(op.summary)' cleanly.")
             await syncAndLoad()
         }
     }

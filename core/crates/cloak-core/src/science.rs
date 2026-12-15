@@ -5,9 +5,10 @@
 //! read-only discovery & unified IP/Tokenization inspector, crash-safe op journal (SM-1/SM-2/SM-3),
 //! and all 20 strictly typed `cloak_bio_*` / `cloak_mol_*` / `cloak_science_*` MCP tools.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -54,7 +55,7 @@ pub enum ScienceError {
     NetworkGateBlocked(String),
     #[error("Tor SOCKS5 proxy is required (no clearnet fallback): {0}")]
     TorRequired(String),
-    #[error("Unverified or unknown contract failed closed: {0}")]
+    #[error("Unverified or unknown contract blocked: {0}")]
     UnverifiedContract(String),
     #[error("Legal authority cannot be delegated to agents: {0}")]
     LegalNonDelegable(String),
@@ -358,7 +359,7 @@ impl ScienceNetworkGate {
                     return block("Anon only blocks Bio/Molecule unless Tor-routed public reads are opted in.");
                 }
                 if !has_tor {
-                    return block("Anon only requires active Tor SOCKS5 — failing closed with zero clearnet fallback.");
+                    return block("Anon only requires active Tor SOCKS5 — blocked with zero clearnet fallback.");
                 }
                 Self { allowed: true, via_tor: true, reason: None }
             }
@@ -584,17 +585,17 @@ pub struct ScienceOpJournal {
     ops: Vec<ScienceOperation>,
 }
 
+static SCIENCE_BOOT_RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
 impl ScienceOpJournal {
-    pub fn open(data_dir: &Path) -> Result<Self, ScienceError> {
-        let path = data_dir.join("science").join("ops-journal.json");
-        let mut ops: Vec<ScienceOperation> = match fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(ScienceError::JournalPersistence(e.to_string())),
-        };
+    fn journal_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("science").join("ops-journal.json")
+    }
+
+    fn recover_interrupted_ops(ops: &mut [ScienceOperation]) -> bool {
         let now = Utc::now();
         let mut changed = false;
-        for op in &mut ops {
+        for op in ops.iter_mut() {
             match op.phase {
                 ScienceOpPhase::PaymentSigned | ScienceOpPhase::Dispatched => {
                     op.phase = ScienceOpPhase::Reconciling;
@@ -618,11 +619,43 @@ impl ScienceOpJournal {
                 _ => {}
             }
         }
-        let journal = Self { path, ops };
-        if changed {
-            save_json_atomic(&journal.path, &journal.ops)?;
+        changed
+    }
+
+    fn boot_key(data_dir: &Path) -> PathBuf {
+        fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    }
+
+    /// Runs file-locked crash recovery at most once per process boot per `data_dir`.
+    pub fn recover_once_per_boot(data_dir: &Path) -> Result<(), ScienceError> {
+        let key = Self::boot_key(data_dir);
+        let set = SCIENCE_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
+        let already = set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
+        if !already {
+            let _ = Self::open(data_dir)?;
         }
-        Ok(journal)
+        Ok(())
+    }
+
+    /// Explicit restart/boot open: atomically recovers any interrupted in-flight ops under file lock.
+    pub fn open(data_dir: &Path) -> Result<Self, ScienceError> {
+        let path = Self::journal_path(data_dir);
+        let (ops, _) = OwnerOnlyJournal::<Vec<ScienceOperation>>::new(path.clone())
+            .read_or_reconcile(|ops| Self::recover_interrupted_ops(ops))
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        let key = Self::boot_key(data_dir);
+        let set = SCIENCE_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        Ok(Self { path, ops })
+    }
+
+    /// Pure read-only live open: never mutates active in-flight ops on snapshot/list/get calls.
+    pub fn open_live(data_dir: &Path) -> Result<Self, ScienceError> {
+        let path = Self::journal_path(data_dir);
+        let ops = OwnerOnlyJournal::<Vec<ScienceOperation>>::new(path.clone())
+            .load_read_only()
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        Ok(Self { path, ops })
     }
 
     pub fn list(&self) -> &[ScienceOperation] {
@@ -637,12 +670,66 @@ impl ScienceOpJournal {
         self.get(op_id).cloned().ok_or_else(|| ScienceError::InvalidState(format!("op {op_id} not found")))
     }
 
+    fn mutate_op_locked<F>(&mut self, op_id: Uuid, f: F) -> Result<ScienceOperation, ScienceError>
+    where
+        F: FnOnce(&mut ScienceOperation) -> Result<bool, ScienceError>,
+    {
+        let path = self.path.clone();
+        reject_symlink_path(&path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            storage::make_owner_only_dir(parent)
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        }
+        let mut inner_err: Option<ScienceError> = None;
+        let lock_res = storage::with_file_lock::<Option<(Vec<ScienceOperation>, ScienceOperation)>, std::io::Error>(
+            &path,
+            || {
+                let mut cur: Vec<ScienceOperation> =
+                    read_bounded_json(&path, crate::app_platform::DEFAULT_JOURNAL_MAX_BYTES)?
+                        .unwrap_or_default();
+                let Some(slot) = cur.iter_mut().find(|x| x.op_id == op_id) else {
+                    inner_err = Some(ScienceError::InvalidState(format!("op {op_id} not found")));
+                    return Ok(None);
+                };
+                match f(slot) {
+                    Ok(changed) => {
+                        let out = slot.clone();
+                        if changed {
+                            let bytes = serde_json::to_vec_pretty(&cur).map_err(std::io::Error::other)?;
+                            storage::write_owner_only_atomically(&path, &bytes)?;
+                        }
+                        Ok(Some((cur, out)))
+                    }
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(None)
+                    }
+                }
+            },
+        )
+        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        if let Some(e) = inner_err {
+            return Err(e);
+        }
+        let (merged, saved) = lock_res
+            .ok_or_else(|| ScienceError::InvalidState(format!("op {op_id} not found")))?;
+        self.ops = merged;
+        Ok(saved)
+    }
+
     pub fn upsert(&mut self, op: ScienceOperation) -> Result<ScienceOperation, ScienceError> {
         let path = self.path.clone();
+        reject_symlink_path(&path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            storage::make_owner_only_dir(parent)
+                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        }
         let (merged, saved) = storage::with_file_lock::<(Vec<ScienceOperation>, ScienceOperation), std::io::Error>(
             &path,
             || {
-                let mut cur: Vec<ScienceOperation> = load_json_or_default(&path);
+                let mut cur: Vec<ScienceOperation> =
+                    read_bounded_json(&path, crate::app_platform::DEFAULT_JOURNAL_MAX_BYTES)?
+                        .unwrap_or_default();
                 if let Some(slot) = cur.iter_mut().find(|x| x.op_id == op.op_id) {
                     *slot = op.clone();
                 } else if let Some(existing) = cur.iter().find(|x| {
@@ -664,40 +751,43 @@ impl ScienceOpJournal {
     }
 
     pub fn approve_op(&mut self, op_id: Uuid, expected_sha: &str, human_ok: bool, via_agent: bool) -> Result<ScienceOperation, ScienceError> {
-        let mut op = self.require_op(op_id)?;
         if via_agent || !human_ok {
             return Err(ScienceError::ApprovalRequired("Human review of exact immutable payload is required.".into()));
         }
-        if op.privacy_profile == SciencePrivacyProfile::Legal {
-            return Err(ScienceError::LegalNonDelegable("Legal acts require human browser handoff.".into()));
-        }
-        if op.phase != ScienceOpPhase::Prepared {
-            return Err(ScienceError::InvalidState(format!("cannot approve op in phase {:?}", op.phase)));
-        }
-        if !op.payload_sha256.eq_ignore_ascii_case(expected_sha.trim()) {
-            return Err(ScienceError::ApprovalRequired("Staged payload hash changed; re-review first.".into()));
-        }
-        op.approved_by_human = true;
-        op.phase = ScienceOpPhase::Approved;
-        op.updated_at = Utc::now();
-        self.upsert(op)
+        let expected_clean = expected_sha.trim().to_string();
+        self.mutate_op_locked(op_id, |op| {
+            if op.privacy_profile == SciencePrivacyProfile::Legal {
+                return Err(ScienceError::LegalNonDelegable("Legal acts require human browser handoff.".into()));
+            }
+            if op.phase != ScienceOpPhase::Prepared {
+                return Err(ScienceError::InvalidState(format!("cannot approve op in phase {:?}", op.phase)));
+            }
+            if !op.payload_sha256.eq_ignore_ascii_case(&expected_clean) {
+                return Err(ScienceError::ApprovalRequired("Staged payload hash changed; re-review first.".into()));
+            }
+            op.approved_by_human = true;
+            op.phase = ScienceOpPhase::Approved;
+            op.updated_at = Utc::now();
+            Ok(true)
+        })
     }
 
     pub fn cancel_op(&mut self, op_id: Uuid, spend_ledger: Option<&mut SpendLedger>) -> Result<ScienceOperation, ScienceError> {
-        let mut op = self.require_op(op_id)?;
-        if matches!(op.phase, ScienceOpPhase::Completed | ScienceOpPhase::Failed | ScienceOpPhase::Cancelled) {
-            return Ok(op);
-        }
-        if matches!(op.phase, ScienceOpPhase::PaymentSigned | ScienceOpPhase::Dispatched) {
-            return Err(ScienceError::InvalidState("cannot cancel in-flight operation; reconcile first".into()));
-        }
-        if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
-            let _ = ledger.reconcile_reservation(res_id, None, None, None, true);
-        }
-        op.phase = ScienceOpPhase::Cancelled;
-        op.action_outcome = ScienceOutcomeTrack::Failed;
-        op.updated_at = Utc::now();
-        self.upsert(op)
+        self.mutate_op_locked(op_id, |op| {
+            if matches!(op.phase, ScienceOpPhase::Completed | ScienceOpPhase::Failed | ScienceOpPhase::Cancelled) {
+                return Ok(false);
+            }
+            if matches!(op.phase, ScienceOpPhase::PaymentSigned | ScienceOpPhase::Dispatched) {
+                return Err(ScienceError::InvalidState("cannot cancel in-flight operation; reconcile first".into()));
+            }
+            if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
+                let _ = ledger.reconcile_reservation(res_id, None, None, None, true);
+            }
+            op.phase = ScienceOpPhase::Cancelled;
+            op.action_outcome = ScienceOutcomeTrack::Failed;
+            op.updated_at = Utc::now();
+            Ok(true)
+        })
     }
 
     pub fn reconcile_op(
@@ -708,47 +798,48 @@ impl ScienceOpJournal {
         via_mcp: bool,
         spend_ledger: Option<&mut SpendLedger>,
     ) -> Result<ScienceOperation, ScienceError> {
-        let mut op = self.require_op(op_id)?;
-        if op.phase == ScienceOpPhase::Prepared {
-            return Err(ScienceError::ApprovalRequired("cannot reconcile unapproved Prepared op".into()));
-        }
-        if via_mcp
-            && !matches!(op.phase, ScienceOpPhase::ChallengeRequested | ScienceOpPhase::PaymentSigned | ScienceOpPhase::Dispatched | ScienceOpPhase::Reconciling)
-        {
-            return Err(ScienceError::ApprovalRequired(format!("cannot reconcile op in {:?} via MCP", op.phase)));
-        }
-        if matches!(op.phase, ScienceOpPhase::Completed | ScienceOpPhase::Failed | ScienceOpPhase::Cancelled) {
-            return Ok(op);
-        }
-        let pay_track = |t| if op.payment_binding.is_some() { t } else { ScienceOutcomeTrack::NotApplicable };
-        match remote_completed {
-            Some(true) => {
-                if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
-                    let amt = op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd);
-                    let _ = ledger.reconcile_reservation(res_id, amt, None, tx_hash.clone(), false);
+        self.mutate_op_locked(op_id, |op| {
+            if op.phase == ScienceOpPhase::Prepared {
+                return Err(ScienceError::ApprovalRequired("cannot reconcile unapproved Prepared op".into()));
+            }
+            if via_mcp
+                && !matches!(op.phase, ScienceOpPhase::ChallengeRequested | ScienceOpPhase::PaymentSigned | ScienceOpPhase::Dispatched | ScienceOpPhase::Reconciling)
+            {
+                return Err(ScienceError::ApprovalRequired(format!("cannot reconcile op in {:?} via MCP", op.phase)));
+            }
+            if matches!(op.phase, ScienceOpPhase::Completed | ScienceOpPhase::Failed | ScienceOpPhase::Cancelled) {
+                return Ok(false);
+            }
+            let pay_track = |t| if op.payment_binding.is_some() { t } else { ScienceOutcomeTrack::NotApplicable };
+            match remote_completed {
+                Some(true) => {
+                    if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
+                        let amt = op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd);
+                        let _ = ledger.reconcile_reservation(res_id, amt, None, tx_hash.clone(), false);
+                    }
+                    op.phase = ScienceOpPhase::Completed;
+                    op.payment_outcome = pay_track(ScienceOutcomeTrack::Confirmed);
+                    op.action_outcome = ScienceOutcomeTrack::Confirmed;
+                    op.tx_hash = tx_hash.or(op.tx_hash.clone());
+                    op.last_error = None;
                 }
-                op.phase = ScienceOpPhase::Completed;
-                op.payment_outcome = pay_track(ScienceOutcomeTrack::Confirmed);
-                op.action_outcome = ScienceOutcomeTrack::Confirmed;
-                op.tx_hash = tx_hash.or(op.tx_hash);
-                op.last_error = None;
-            }
-            Some(false) => {
-                if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
-                    let _ = ledger.reconcile_reservation(res_id, None, None, None, true);
+                Some(false) => {
+                    if let (Some(res_id), Some(ledger)) = (op.spend_reservation_id, spend_ledger) {
+                        let _ = ledger.reconcile_reservation(res_id, None, None, None, true);
+                    }
+                    op.phase = ScienceOpPhase::Failed;
+                    op.payment_outcome = pay_track(ScienceOutcomeTrack::Failed);
+                    op.action_outcome = ScienceOutcomeTrack::Failed;
                 }
-                op.phase = ScienceOpPhase::Failed;
-                op.payment_outcome = pay_track(ScienceOutcomeTrack::Failed);
-                op.action_outcome = ScienceOutcomeTrack::Failed;
+                None => {
+                    op.phase = ScienceOpPhase::Reconciling;
+                    op.payment_outcome = pay_track(ScienceOutcomeTrack::Uncertain);
+                    op.action_outcome = ScienceOutcomeTrack::Uncertain;
+                }
             }
-            None => {
-                op.phase = ScienceOpPhase::Reconciling;
-                op.payment_outcome = pay_track(ScienceOutcomeTrack::Uncertain);
-                op.action_outcome = ScienceOutcomeTrack::Uncertain;
-            }
-        }
-        op.updated_at = Utc::now();
-        self.upsert(op)
+            op.updated_at = Utc::now();
+            Ok(true)
+        })
     }
 }
 
@@ -1566,7 +1657,7 @@ impl ScienceController {
             launches: self.list_launches(),
             tokenization: baseline_tokenization_inspections(),
             contracts: COMPILED_SCIENCE_CONTRACTS.to_vec(),
-            operations: ScienceOpJournal::open(&self.data_dir)?.list().to_vec(),
+            operations: ScienceOpJournal::open_live(&self.data_dir)?.list().to_vec(),
         })
     }
 
@@ -1690,7 +1781,7 @@ impl ScienceController {
         spend_ledger: &mut SpendLedger,
         now: DateTime<Utc>,
     ) -> Result<Uuid, ScienceError> {
-        let journal = ScienceOpJournal::open(&self.data_dir)?;
+        let journal = ScienceOpJournal::open_live(&self.data_dir)?;
         let op = journal.require_op(op_id)?;
         if op.phase != ScienceOpPhase::Approved || !op.approved_by_human {
             return Err(ScienceError::ApprovalRequired(
@@ -1907,13 +1998,41 @@ impl ScienceController {
             false,
         )?;
         staged.lab_id = Some(lab_id.to_string());
-        self.journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
+        let active_stage_ids: HashSet<String> = ScienceOpJournal::open_live(&self.data_dir)
+            .map(|j| {
+                j.list()
+                    .iter()
+                    .filter(|op| matches!(op.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved))
+                    .filter_map(|op| op.stage_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let evicted_paths = self
+            .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
             .mutate(|all| {
                 all.insert(0, staged.clone());
-                all.truncate(MAX_STAGED_SCIENCE_UPLOADS);
-                Ok(())
+                let mut evicted = Vec::new();
+                if all.len() > MAX_STAGED_SCIENCE_UPLOADS {
+                    let mut kept = Vec::with_capacity(all.len());
+                    let mut non_referenced_count = 0usize;
+                    for entry in all.drain(..) {
+                        if active_stage_ids.contains(&entry.stage_id) {
+                            kept.push(entry);
+                        } else if non_referenced_count < MAX_STAGED_SCIENCE_UPLOADS {
+                            non_referenced_count += 1;
+                            kept.push(entry);
+                        } else {
+                            evicted.push(entry.staged_path);
+                        }
+                    }
+                    *all = kept;
+                }
+                Ok(evicted)
             })
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        for path in evicted_paths {
+            self.remove_staged_file_if_owned(&path);
+        }
         Ok(staged)
     }
 
@@ -1971,7 +2090,7 @@ impl ScienceController {
             } else {
                 ScienceIdentityKind::CloakUser
             },
-            format!("mol-upload-{stage_id}"),
+            format!("mol-upload-{stage_id}-{}", visibility.trim().to_ascii_lowercase()),
             staged.frozen_sha256.clone(),
             format!(
                 "Molecule upload · {} -> {} ({visibility})",
@@ -1990,7 +2109,7 @@ impl ScienceController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        ScienceOpJournal::open(&self.data_dir)?.upsert(op)
+        ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
     pub fn propose_role_change(
@@ -2034,11 +2153,84 @@ impl ScienceController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        ScienceOpJournal::open(&self.data_dir)?.upsert(op)
+        ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
+    }
+
+    fn remove_staged_file_if_owned(&self, path: &Path) {
+        let staging_root = self.data_dir.join("science").join("staging");
+        if path.starts_with(&staging_root)
+            && reject_any_symlink_in_path(path).is_ok()
+            && path.is_file()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn cleanup_consumed_stage(&self, stage_id: &str) {
+        if let Ok(removed) = self
+            .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
+            .mutate(|all| {
+                let mut paths = Vec::new();
+                all.retain(|entry| {
+                    if entry.stage_id == stage_id {
+                        paths.push(entry.staged_path.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                Ok(paths)
+            })
+        {
+            for path in removed {
+                self.remove_staged_file_if_owned(&path);
+            }
+        }
+    }
+
+    pub fn cancel_op_with_ledger(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
+        let mut journal = ScienceOpJournal::open_live(&self.data_dir)?;
+        let needs_ledger = journal
+            .get(op_id)
+            .and_then(|o| o.spend_reservation_id)
+            .is_some();
+        let mut ledger = needs_ledger
+            .then(|| SpendLedger::open_live(Some(self.data_dir.join("spend-ledger.json")), 200));
+        let op = journal.cancel_op(op_id, ledger.as_mut())?;
+        if op.kind == ScienceOpKind::MoleculeStageUpload
+            && let Some(ref sid) = op.stage_id
+        {
+            let still_referenced = journal.list().iter().any(|other| {
+                other.op_id != op.op_id
+                    && other.stage_id.as_deref() == Some(sid.as_str())
+                    && matches!(other.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved)
+            });
+            if !still_referenced {
+                self.cleanup_consumed_stage(sid);
+            }
+        }
+        Ok(op)
+    }
+
+    pub fn reconcile_op_with_ledger(
+        &self,
+        op_id: Uuid,
+        remote_completed: Option<bool>,
+        tx_hash: Option<String>,
+        via_mcp: bool,
+    ) -> Result<ScienceOperation, ScienceError> {
+        let mut journal = ScienceOpJournal::open_live(&self.data_dir)?;
+        let needs_ledger = journal
+            .get(op_id)
+            .and_then(|o| o.spend_reservation_id)
+            .is_some();
+        let mut ledger = needs_ledger
+            .then(|| SpendLedger::open_live(Some(self.data_dir.join("spend-ledger.json")), 200));
+        journal.reconcile_op(op_id, remote_completed, tx_hash, via_mcp, ledger.as_mut())
     }
 
     /// Human-only approval binding exact SHA-256, then applying local-draft data-room or role changes.
-    /// Runs ALL fail-closed pre-checks BEFORE mutating `ops-journal.json` so rejected calls never
+    /// Runs ALL pre-checks BEFORE mutating `ops-journal.json` so rejected calls never
     /// leave forbidden or drifted operations persisted as `Approved`.
     pub fn approve_and_apply_op(
         &self,
@@ -2047,7 +2239,7 @@ impl ScienceController {
         human_ok: bool,
         via_agent: bool,
     ) -> Result<ScienceOperation, ScienceError> {
-        let mut journal = ScienceOpJournal::open(&self.data_dir)?;
+        let mut journal = ScienceOpJournal::open_live(&self.data_dir)?;
         let preview = journal.require_op(op_id)?;
         if via_agent || !human_ok {
             return Err(ScienceError::ApprovalRequired(
@@ -2076,7 +2268,7 @@ impl ScienceController {
 
         // Pre-validate all domain-specific invariants BEFORE persisting `Approved` to disk.
         let mut verified_local_stage: Option<(String, StagedSciencePayload)> = None;
-        let mut verified_role_apply: Option<(String, String, MoleculeRole, bool)> = None;
+        let mut verified_role_apply: Option<(String, String, MoleculeRole)> = None;
         match preview.kind {
             ScienceOpKind::MoleculeStageUpload => {
                 if preview
@@ -2113,6 +2305,18 @@ impl ScienceController {
                                 "Staged payload hash drifted before local commit.".into(),
                             ));
                         }
+                        reject_any_symlink_in_path(&staged.staged_path)?;
+                        let disk_bytes = fs::read(&staged.staged_path).map_err(|e| {
+                            ScienceError::InvalidState(format!(
+                                "staged payload file missing or unreadable during commit: {e}"
+                            ))
+                        })?;
+                        let actual_disk_sha = sha256_hex_bytes(&disk_bytes);
+                        if !actual_disk_sha.eq_ignore_ascii_case(&preview.payload_sha256) {
+                            return Err(ScienceError::ApprovalRequired(
+                                "Staged file bytes on disk changed since review; re-stage before approving.".into(),
+                            ));
+                        }
                         verified_local_stage = Some((lab_id, staged));
                     }
                 }
@@ -2129,14 +2333,18 @@ impl ScienceController {
                         ));
                     }
                     let lab = self.get_lab(&lab_id)?;
-                    verified_role_apply =
-                        Some((lab_id, member_id, role, lab.category == "localDraft"));
+                    if lab.category != "localDraft" {
+                        return Err(ScienceError::UnverifiedContract(
+                            "Remote Molecule lab role updates are read-only until verified against an official Molecule deployment registry.".into(),
+                        ));
+                    }
+                    verified_role_apply = Some((lab_id, member_id, role));
                 }
             }
             _ => {}
         }
 
-        // All fail-closed pre-checks succeeded; now persist human approval and apply local state.
+        // All pre-checks succeeded; atomically transition Prepared -> Approved under file lock.
         let mut op = journal.approve_op(op_id, expected_sha, human_ok, via_agent)?;
         if let Some((lab_id, staged)) = verified_local_stage {
             let (visibility, enc_label, encrypted_locally) = FileVisibility::from_remote_metadata(
@@ -2235,12 +2443,24 @@ impl ScienceController {
                     Ok(())
                 })
                 .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-            op.phase = ScienceOpPhase::Completed;
-            op.action_outcome = ScienceOutcomeTrack::Confirmed;
-            op.updated_at = now;
-            return journal.upsert(op);
+            let consumed_stage = staged.stage_id.clone();
+            op = journal.mutate_op_locked(op_id, |slot| {
+                slot.phase = ScienceOpPhase::Completed;
+                slot.action_outcome = ScienceOutcomeTrack::Confirmed;
+                slot.updated_at = now;
+                Ok(true)
+            })?;
+            let still_referenced = journal.list().iter().any(|other| {
+                other.op_id != op_id
+                    && other.stage_id.as_deref() == Some(consumed_stage.as_str())
+                    && matches!(other.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved)
+            });
+            if !still_referenced {
+                self.cleanup_consumed_stage(&consumed_stage);
+            }
+            return Ok(op);
         }
-        if let Some((lab_id, member_id, role, is_local_draft)) = verified_role_apply {
+        if let Some((lab_id, member_id, role)) = verified_role_apply {
             let now = Utc::now();
             self.journal::<Vec<LabRoleAssignment>>("lab-roles.json")
                 .mutate(|roles| {
@@ -2261,12 +2481,12 @@ impl ScienceController {
                     Ok(())
                 })
                 .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-            if is_local_draft {
-                op.phase = ScienceOpPhase::Completed;
-                op.action_outcome = ScienceOutcomeTrack::Confirmed;
-                op.updated_at = now;
-                return journal.upsert(op);
-            }
+            return journal.mutate_op_locked(op_id, |slot| {
+                slot.phase = ScienceOpPhase::Completed;
+                slot.action_outcome = ScienceOutcomeTrack::Confirmed;
+                slot.updated_at = now;
+                Ok(true)
+            });
         }
         Ok(op)
     }
@@ -2385,7 +2605,7 @@ impl ScienceController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        ScienceOpJournal::open(&self.data_dir)?.upsert(op)
+        ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
     pub fn list_launches(&self) -> Vec<BioLaunchListing> {
@@ -2464,7 +2684,7 @@ impl ScienceController {
             format!("Human Touch ID + SpendGuard approval required for {clean_action}."),
             None,
         );
-        ScienceOpJournal::open(&self.data_dir)?.upsert(op)
+        ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
     pub fn inspect_tokenization(
@@ -2519,11 +2739,11 @@ impl ScienceController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        ScienceOpJournal::open(&self.data_dir)?.upsert(op)
+        ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
     pub fn get_op(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
-        ScienceOpJournal::open(&self.data_dir)?.require_op(op_id)
+        ScienceOpJournal::open_live(&self.data_dir)?.require_op(op_id)
     }
 
     fn load_research_cache(&self) -> Vec<BiosResearchResult> {
@@ -2653,15 +2873,28 @@ pub fn dispatch_science_mcp_tool_with_context(
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default()
     };
+    ScienceOpJournal::recover_once_per_boot(data_dir).map_err(err)?;
     let mut ctrl = ScienceController::open(data_dir).map_err(err)?;
     let eff_sp = ctx.security_profile.unwrap_or(ctrl.config.security_profile);
-    let eff_off = ctx.offline_session_enforced.unwrap_or(false) || ctrl.config.offline_session_enforced;
+    let eff_off = match ctx.offline_session_enforced {
+        Some(live_off) => live_off,
+        None => ctrl.config.offline_session_enforced,
+    };
     let eff_port = ctx.tor_socks_port.or(ctrl.config.tor_socks_port);
     let eff_unix = ctx
         .tor_socks_unix_path
         .clone()
         .or_else(|| ctrl.config.tor_socks_unix_path.clone());
     ctrl.sync_runtime_gate(eff_sp, eff_off, eff_port, eff_unix);
+    if ctx.security_profile.is_some() || ctx.offline_session_enforced.is_some() {
+        ctrl.config.privacy_profile = if eff_off || eff_sp == SecurityProfile::LocalOnly {
+            SciencePrivacyProfile::LocalOnly
+        } else {
+            SciencePrivacyProfile::ResearchNetwork
+        };
+        ctrl.config.allow_anon_public_reads = !eff_off && eff_sp != SecurityProfile::LocalOnly;
+        ctrl.config.require_tor = eff_sp != SecurityProfile::PrivateCloud || eff_off;
+    }
     let actor = ctx.caller_label.as_deref();
     let out = match name {
         "cloak_bio_search_research" => json!({"results": ctrl.search_research(req("query")?, args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize).map_err(err)?}),
@@ -2710,15 +2943,14 @@ pub fn dispatch_science_mcp_tool_with_context(
                 .unwrap_or(false);
             json!({"operation": ctrl.propose_tokenization(req("labId")?, opt("summary").unwrap_or(""), accept_legal, actor).map_err(err)?})
         }
-        "cloak_science_list_ops" => json!({"operations": ScienceOpJournal::open(data_dir).map_err(err)?.list()}),
+        "cloak_science_list_ops" => json!({"operations": ScienceOpJournal::open_live(data_dir).map_err(err)?.list()}),
         "cloak_science_get_op" => {
             let id = Uuid::parse_str(req("opId")?).map_err(|e| (400, "invalid_request", e.to_string()))?;
             json!({"operation": ctrl.get_op(id).map_err(err)?})
         }
         "cloak_science_reconcile_op" => {
             let id = Uuid::parse_str(req("opId")?).map_err(|e| (400, "invalid_request", e.to_string()))?;
-            let mut j = ScienceOpJournal::open(data_dir).map_err(err)?;
-            json!({"operation": j.reconcile_op(id, None, None, true, None).map_err(err)?})
+            json!({"operation": ctrl.reconcile_op_with_ledger(id, None, None, true).map_err(err)?})
         }
         _ => return Err((400, "unknown_tool", format!("Unknown science MCP tool '{name}'"))),
     };

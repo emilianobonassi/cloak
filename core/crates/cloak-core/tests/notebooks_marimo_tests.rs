@@ -1306,3 +1306,150 @@ fn render_marimo_source_rewrites_top_level_mo_returns_and_respects_identifier_bo
         "MCP callers must not be able to forge origin='bio'"
     );
 }
+
+#[test]
+fn state_machine_audit_locked_index_live_open_and_hub_sha_binding() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+    let doc = svc
+        .create(
+            "Concurrent & Live Run NB",
+            NotebookConsumerOrigin::Library,
+            vec![],
+            None,
+        )
+        .unwrap();
+    svc.set_trust_and_runtime(
+        &doc.document_id,
+        NotebookTrustLevel::LocalTrusted,
+        NotebookRuntimeKind::LocalPython,
+        NotebookNetworkPolicy::Off,
+        SecurityProfile::LocalOnly,
+        false,
+    )
+    .unwrap();
+
+    // SM-I2: Live reads via open_live and MCP list/outputs MUST NOT corrupt active_run_id.
+    let run = svc
+        .run_cells(
+            &doc.document_id,
+            vec!["cell-2".into()],
+            SecurityProfile::LocalOnly,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(run.exit_status, "running");
+
+    let live_read = NotebookService::open_live(dir.path()).unwrap();
+    let live_doc = live_read.get(&doc.document_id).unwrap();
+    assert_eq!(
+        live_doc.active_run_id.as_deref(),
+        Some(run.record_id.as_str())
+    );
+    assert!(!live_doc.dirty_transient_outputs_lost);
+
+    // Calling MCP cloak_notebook_list must NOT clear active_run_id either.
+    let mcp_ctx = NotebookMcpContext::default();
+    let _ = dispatch_notebook_mcp_tool_with_context(
+        dir.path(),
+        "cloak_notebook_list",
+        &json!({}),
+        &mcp_ctx,
+    )
+    .unwrap();
+    let still_live = NotebookService::open_live(dir.path()).unwrap();
+    assert_eq!(
+        still_live
+            .get(&doc.document_id)
+            .unwrap()
+            .active_run_id
+            .as_deref(),
+        Some(run.record_id.as_str())
+    );
+    // Second concurrent run_cells must still be blocked while active_run_id is live.
+    let mut svc2 = NotebookService::open_live(dir.path()).unwrap();
+    assert!(matches!(
+        svc2.run_cells(
+            &doc.document_id,
+            vec![],
+            SecurityProfile::LocalOnly,
+            false,
+            false
+        ),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // SM-I1: Concurrent mutations on two open_live handles must NOT clobber each other.
+    let mut handle_a = NotebookService::open_live(dir.path()).unwrap();
+    let mut handle_b = NotebookService::open_live(dir.path()).unwrap();
+    handle_a
+        .add_dependency(&doc.document_id, "polars>=1.0", false)
+        .unwrap();
+    handle_b
+        .propose_cell_edit(
+            &doc.document_id,
+            "cell-2",
+            "import marimo as mo\nmo.md('updated')\nreturn (mo,)",
+            "concurrent agent edit",
+            "claude-code",
+            false,
+        )
+        .unwrap();
+    let merged = NotebookService::open_live(dir.path()).unwrap();
+    let merged_doc = merged.get(&doc.document_id).unwrap();
+    assert!(merged_doc.dependencies.iter().any(|d| d == "polars>=1.0"));
+    assert_eq!(merged_doc.proposed_edits.len(), 1);
+
+    // SM-I9: propose_publish_with_expected_sha rejects stale preview SHA after mutation.
+    let preview = merged
+        .preview_hub_publish(
+            &doc.document_id,
+            Some("https://hub.lab.example"),
+            Some("bio-project"),
+            &[],
+            &[],
+            SecurityProfile::PrivateCloud,
+            false,
+        )
+        .unwrap();
+    let mut mut_svc = NotebookService::open_live(dir.path()).unwrap();
+    mut_svc
+        .add_dependency(&doc.document_id, "scipy>=1.14", false)
+        .unwrap();
+    assert!(matches!(
+        mut_svc.propose_publish_with_expected_sha(
+            &doc.document_id,
+            Some("https://hub.lab.example"),
+            Some("bio-project"),
+            "Cloak User",
+            &[],
+            &[],
+            SecurityProfile::PrivateCloud,
+            false,
+            false,
+            Some(&preview.payload_sha256),
+        ),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+
+    // SM-I3: record_local_session_started tracks Runs and survives open_live until interrupt / boot open.
+    let ui_rec = mut_svc
+        .record_local_session_started(&doc.document_id, SecurityProfile::LocalOnly, false)
+        .unwrap();
+    assert_eq!(ui_rec.exit_status, "running");
+    let after_ui = NotebookService::open_live(dir.path()).unwrap();
+    assert_eq!(
+        after_ui
+            .get(&doc.document_id)
+            .unwrap()
+            .active_run_id
+            .as_deref(),
+        Some(ui_rec.record_id.as_str())
+    );
+    // Explicit boot open recovers the simulated crash cleanly.
+    let boot_recovered = NotebookService::open(dir.path()).unwrap();
+    let rec_doc = boot_recovered.get(&doc.document_id).unwrap();
+    assert!(rec_doc.active_run_id.is_none());
+    assert!(rec_doc.dirty_transient_outputs_lost);
+}

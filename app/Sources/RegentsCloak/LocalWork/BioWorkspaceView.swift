@@ -125,12 +125,25 @@ struct BioWorkspaceView: View {
                 .applyBreakUILayoutDirection()
         }
         .task { store.refreshLocalEnvChecks() }
-        .task(id: [settings.securityProfile.rawValue, "\(settings.offlineSessionEnforced)", "\(settings.tokenTor)", supervisor.torSocket ?? ""]) {
+        .task(id: syncTaskID) {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive { return }
             #endif
             await store.syncAndLoad()
         }
+    }
+
+    private var syncTaskID: [String] {
+        var parts = [
+            settings.securityProfile.rawValue,
+            "\(settings.offlineSessionEnforced)",
+            "\(settings.tokenTor)",
+            supervisor.torSocket ?? "",
+        ]
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        parts.append("\(BreakUIStore.shared.isActive)")
+        #endif
+        return parts
     }
 
     private var headerBar: some View {
@@ -154,7 +167,7 @@ struct BioWorkspaceView: View {
                         .help("Controlled by Cloak's global Security setting (Local, Tor, or Allow All).")
                     Button {
                         store.refreshLocalEnvChecks()
-                        Task { await store.syncAndLoad() }
+                        Task { await store.syncAndLoad(clearError: true) }
                     } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.cloakPush).controlSize(.small).accessibilityLabel("Refresh Bio & Molecule")
                 }
@@ -188,7 +201,7 @@ struct BioWorkspaceView: View {
         @Bindable var store = store
         let isLocalOnly = activeSnap?.networkGate.allowed != true
         BioHardwareGaugeStrip(store: store, openNotebook: openNotebook, onExternalURL: onExternalURL)
-        BioConformationStudioView(settings: settings, isLocalOnly: isLocalOnly) { pdbURL, summary in
+        BioConformationStudioView(store: store, settings: settings, isLocalOnly: isLocalOnly) { pdbURL, summary in
             Task { await store.openBioEmu2Notebook(pdbURL: pdbURL, summary: summary, onOpenNotebook: openNotebook) }
         }
         openLabsIndexSection
@@ -386,7 +399,12 @@ struct BioWorkspaceView: View {
                                             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                                             .disabled(store.isBusy)
                                     }
-                                    if op.phase == "prepared" || op.phase == "approved" {
+                                    if op.phase == "reconciling" || op.phase == "challengeRequested" {
+                                        Button("Mark Failed") { Task { await store.reconcileOperation(op, remoteCompleted: false) } }
+                                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                                            .disabled(store.isBusy)
+                                    }
+                                    if op.phase == "prepared" || op.phase == "approved" || op.phase == "reconciling" || op.phase == "challengeRequested" {
                                         Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
                                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                                             .disabled(store.isBusy)
@@ -438,9 +456,9 @@ struct BioWorkspaceView: View {
                 Button("Save Locally") {
                     let raw = identitySecretInput
                     let kind = ident.kind
-                    identitySecretInput = ""
                     Task {
                         if await store.configureIdentity(kind: kind, secret: raw) {
+                            identitySecretInput = ""
                             editingIdentity = nil
                         }
                     }

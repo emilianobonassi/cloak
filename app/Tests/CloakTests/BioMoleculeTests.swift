@@ -617,4 +617,112 @@ struct BioMoleculeAndNotebookFFITests {
         )
         #expect(mcpCreated.notebook.provenance.origin != "bio")
     }
+
+    @Test("State-machine audit P0/P1 FFI regressions: privateCorpus staging, live session tracking, and Hub SHA binding")
+    func stateMachineAuditFFIRegressions() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secretPhrase = "Proprietary senescence assay protocol omega-9941 internal memo"
+
+        // SM-I6a (P0): molecule.stage_upload and bio.stage_openlabs_post enforce privateCorpus via FFI.
+        struct StageUploadReq: Encodable {
+            let dataDir, labId, fileName, mimeType, inlineContent: String
+            let privateCorpus: [[String]]
+        }
+        struct CorpusOverlapHitOut: Decodable {
+            let sourceLabel: String
+            let matchedWords: Int
+            let snippet: String
+        }
+        struct LeakScanOut: Decodable { let corpusOverlapHits: [CorpusOverlapHitOut] }
+        struct DisclosureOut: Decodable { let leakScan: LeakScanOut }
+        struct StagedOut: Decodable { let readyForReview: Bool; let disclosure: DisclosureOut }
+
+        let molStaged: StagedOut = try CloakFFI.invoke("molecule.stage_upload", params: StageUploadReq(
+            dataDir: dir.path,
+            labId: "mol-local-draft-lab",
+            fileName: "cohort-notes.md",
+            mimeType: "text/markdown",
+            inlineContent: "Sharing \(secretPhrase) externally",
+            privateCorpus: [["Project Notes", secretPhrase]]
+        ))
+        #expect(molStaged.readyForReview == false)
+        #expect(molStaged.disclosure.leakScan.corpusOverlapHits.first?.sourceLabel == "Project Notes")
+        #expect((molStaged.disclosure.leakScan.corpusOverlapHits.first?.matchedWords ?? 0) >= 8)
+
+        struct OpenLabsStageReq: Encodable {
+            let dataDir, title, body: String
+            let privateCorpus: [[String]]
+        }
+        let olStaged: StagedOut = try CloakFFI.invoke("bio.stage_openlabs_post", params: OpenLabsStageReq(
+            dataDir: dir.path,
+            title: "Cohort Summary",
+            body: "Referencing \(secretPhrase) in draft",
+            privateCorpus: [["Project Notes", secretPhrase]]
+        ))
+        #expect(olStaged.readyForReview == false)
+        #expect(olStaged.disclosure.leakScan.corpusOverlapHits.first?.sourceLabel == "Project Notes")
+        #expect((olStaged.disclosure.leakScan.corpusOverlapHits.first?.matchedWords ?? 0) >= 8)
+
+        // SM-I2 + SM-I3 + SM-I9: live session tracking survives snapshot, and Hub propose rejects drifted SHA.
+        struct CreateReq: Encodable { let dataDir, title: String }
+        struct NBDocOut: Decodable { let documentId: String }
+        let doc: NBDocOut = try CloakFFI.invoke("notebooks.create", params: CreateReq(dataDir: dir.path, title: "SM Audit NB"))
+
+        struct TrustReq: Encodable { let dataDir, documentId, trustState, runtimeKind, securityProfile: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.set_trust_and_runtime", params: TrustReq(
+            dataDir: dir.path, documentId: doc.documentId, trustState: "localTrusted", runtimeKind: "localPython", securityProfile: "localOnly"
+        ))
+
+        struct SessionReq: Encodable { let dataDir, documentId, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct ExecOut: Decodable { let recordId, exitStatus: String }
+        let rec: ExecOut = try CloakFFI.invoke("notebooks.record_session_start", params: SessionReq(
+            dataDir: dir.path, documentId: doc.documentId, securityProfile: "localOnly", offlineSessionEnforced: false
+        ))
+        #expect(rec.exitStatus == "running")
+
+        struct SnapOut: Decodable {
+            let notebooks: [NB]
+            struct NB: Decodable {
+                let documentId: String
+                let dirtyTransientOutputsLost: Bool
+                let executionHistory: [ExecOut]
+            }
+        }
+        let snap: SnapOut = try CloakFFI.invoke("notebooks.snapshot", params: ["dataDir": dir.path])
+        let nbSnap = try #require(snap.notebooks.first(where: { $0.documentId == doc.documentId }))
+        #expect(nbSnap.dirtyTransientOutputsLost == false)
+        #expect(nbSnap.executionHistory.first?.exitStatus == "running")
+
+        // SM-I9: Hub preview -> mutate dep -> hub_propose_publish with stale expectedPayloadSha256 throws.
+        struct PreviewReq: Encodable { let dataDir, documentId, hubUrl, remoteProject, securityProfile: String; let offlineSessionEnforced: Bool }
+        struct PreviewOut: Decodable { let payloadSha256: String; let readyForPublish: Bool }
+        let prev: PreviewOut = try CloakFFI.invoke("notebooks.hub_preview_publish", params: PreviewReq(
+            dataDir: dir.path, documentId: doc.documentId, hubUrl: "https://hub.lab.example",
+            remoteProject: "bio-sm", securityProfile: "privateCloud", offlineSessionEnforced: false
+        ))
+        #expect(prev.readyForPublish == true)
+
+        struct AddDepReq: Encodable { let dataDir, documentId, packageSpec: String }
+        let _: NBDocOut = try CloakFFI.invoke("notebooks.add_dependency", params: AddDepReq(
+            dataDir: dir.path, documentId: doc.documentId, packageSpec: "polars>=1.0"
+        ))
+
+        struct ProposeHubReq: Encodable {
+            let dataDir, documentId, hubUrl, remoteProject, securityProfile, expectedPayloadSha256: String
+            let offlineSessionEnforced: Bool
+        }
+        struct PropOut: Decodable { let proposalId: String }
+        do {
+            let _: PropOut = try CloakFFI.invoke("notebooks.hub_propose_publish", params: ProposeHubReq(
+                dataDir: dir.path, documentId: doc.documentId, hubUrl: "https://hub.lab.example",
+                remoteProject: "bio-sm", securityProfile: "privateCloud",
+                expectedPayloadSha256: prev.payloadSha256, offlineSessionEnforced: false
+            ))
+            Issue.record("Expected stale expectedPayloadSha256 to be rejected after dependency mutation")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "approval_required")
+        }
+    }
 }

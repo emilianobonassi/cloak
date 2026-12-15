@@ -661,3 +661,156 @@ fn watchdog_p0_rejected_approve_and_apply_never_persists_approved_on_disk() {
     assert_eq!(persisted_sha_drift.phase, ScienceOpPhase::Prepared);
     assert!(!persisted_sha_drift.approved_by_human);
 }
+
+#[test]
+fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
+    let dir = tempdir().unwrap();
+    let mut ctrl = ScienceController::open(dir.path()).unwrap();
+    let corpus = vec![(
+        "Private Memo".to_string(),
+        "Confidential biomarker cohort delta-7742 with unreleased assay calibration curve".to_string(),
+    )];
+
+    // SM-I6a (P0): Both stage_upload and stage_openlabs_post detect local privateCorpus overlap.
+    let corpus_hit = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "overlap.md",
+            "text/markdown",
+            None,
+            Some(b"Notes referencing confidential biomarker cohort delta-7742 with unreleased assay calibration curve"),
+            false,
+            &corpus,
+        )
+        .unwrap();
+    assert!(!corpus_hit.ready_for_review);
+    assert!(!corpus_hit.disclosure.leak_scan.corpus_overlap_hits.is_empty());
+
+    let ol_hit = ctrl
+        .stage_openlabs_post(
+            "Overlap Draft",
+            "Confidential biomarker cohort delta-7742 with unreleased assay calibration curve",
+            vec![],
+            &corpus,
+        )
+        .unwrap();
+    assert!(!ol_hit.ready_for_review);
+    assert!(!ol_hit.disclosure.leak_scan.corpus_overlap_hits.is_empty());
+
+    // SM-I6b: Tampering staged file bytes on disk after staging is caught by approve_and_apply_op.
+    let tamper_stage = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "tamper.md",
+            "text/markdown",
+            None,
+            Some(b"Clean literature bibliography v1"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let tamper_op = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &tamper_stage.stage_id, "localConfidential", None)
+        .unwrap();
+    fs::write(&tamper_stage.staged_path, b"TAMPERED ON DISK").unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(tamper_op.op_id, &tamper_op.payload_sha256, true, false),
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+    assert_eq!(
+        ScienceOpJournal::open_live(dir.path()).unwrap().get(tamper_op.op_id).unwrap().phase,
+        ScienceOpPhase::Prepared
+    );
+    // Cancelling cleans up the staged file on disk.
+    let cancelled = ctrl.cancel_op_with_ledger(tamper_op.op_id).unwrap();
+    assert_eq!(cancelled.phase, ScienceOpPhase::Cancelled);
+    assert!(!tamper_stage.staged_path.exists());
+    // CAS lock: approving a Cancelled op cannot resurrect it.
+    assert!(matches!(
+        ctrl.approve_and_apply_op(tamper_op.op_id, &tamper_op.payload_sha256, true, false),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // SM-I6b + SM-I6c: Distinct visibility gets distinct idempotency key; commit removes staging file.
+    let clean_stage = ctrl
+        .stage_upload(
+            "mol-local-draft-lab",
+            "clean-cleanup.md",
+            "text/markdown",
+            None,
+            Some(b"Clean benign citation summary"),
+            false,
+            &[],
+        )
+        .unwrap();
+    let op_local = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &clean_stage.stage_id, "localConfidential", None)
+        .unwrap();
+    let op_pub = ctrl
+        .propose_upload_with_actor("mol-local-draft-lab", &clean_stage.stage_id, "public", None)
+        .unwrap();
+    assert_ne!(op_local.op_id, op_pub.op_id);
+    let _ = ctrl.cancel_op_with_ledger(op_pub.op_id).unwrap();
+    assert!(clean_stage.staged_path.exists(), "still referenced by op_local");
+    let committed = ctrl
+        .approve_and_apply_op(op_local.op_id, &op_local.payload_sha256, true, false)
+        .unwrap();
+    assert_eq!(committed.phase, ScienceOpPhase::Completed);
+    assert!(!clean_stage.staged_path.exists(), "consumed stage must be unlinked");
+
+    // SM-I7: Non-local watched lab role change cannot mutate lab-roles.json.
+    let watched_role_op = ctrl
+        .propose_role_change("mol-watched-base-lab-01", "bob.eth", "contributor")
+        .unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(watched_role_op.op_id, &watched_role_op.payload_sha256, true, false),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+    assert!(!ctrl
+        .list_roles("mol-watched-base-lab-01")
+        .unwrap()
+        .iter()
+        .any(|r| r.member_id == "bob.eth"));
+
+    // SM-I7: open_live preserves live PaymentSigned ops (only explicit boot open recovers).
+    let mut live_op = ScienceOperation::new_prepared(
+        ScienceOpKind::BiosLiteratureResearch,
+        SciencePrivacyProfile::ResearchNetwork,
+        ScienceIdentityKind::CloakWallet,
+        "idem-live-flight".into(),
+        "e".repeat(64),
+        "In-flight payment".into(),
+        "Payment".into(),
+        None,
+    );
+    live_op.phase = ScienceOpPhase::PaymentSigned;
+    ScienceOpJournal::open_live(dir.path()).unwrap().upsert(live_op.clone()).unwrap();
+    assert_eq!(
+        ScienceOpJournal::open_live(dir.path()).unwrap().get(live_op.op_id).unwrap().phase,
+        ScienceOpPhase::PaymentSigned
+    );
+    assert_eq!(
+        ScienceOpJournal::open(dir.path()).unwrap().get(live_op.op_id).unwrap().phase,
+        ScienceOpPhase::Reconciling
+    );
+
+    // SM-I8: Stale offline_session_enforced=true in science/config.json must not brick MCP when live ctx is online PrivateCloud.
+    ctrl.config.offline_session_enforced = true;
+    ctrl.config.privacy_profile = SciencePrivacyProfile::LocalOnly;
+    ctrl.save_config().unwrap();
+    let online_ctx = ScienceMcpContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: Some(false),
+        ..Default::default()
+    };
+    let preview = dispatch_science_mcp_tool_with_context(
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Summarize published senolytics endpoints", "queryKind": "papers" }),
+        &online_ctx,
+    )
+    .unwrap();
+    assert_eq!(preview["mode"], json!("literatureEvidenceOnly"));
+}
